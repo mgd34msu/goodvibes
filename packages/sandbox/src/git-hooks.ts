@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
 import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment, quote } from './git-filters.ts';
+import { explainHookName } from './git-identity.ts';
 import { isPathAtOrInside, listStandInRoots } from './paths.ts';
 import { foldersOfPerson, removeWithContents, sessionFolder } from './session-folder.ts';
 import { runContained, unrefTimer } from './spawn.ts';
@@ -77,7 +78,7 @@ export async function findCommitHooks(
   const named = async (at: CommitHook): Promise<CommitHookProgram[]> => {
     if (!isSet.has(at)) return [];
     const res = await ask('hook', 'list', '-z', at);
-    if (res.exitCode === 128) fault ??= res.stderr.replace(/^fatal: /gm, '').trim();
+    if (res.exitCode === 128) fault ??= explainHookName(res.stderr, worktree).replace(/^fatal: /gm, '').trim();
     return (res.exitCode === 0 ? res.stdout.split('\0') : []).flatMap((name) => {
       const command = commands.get(name);
       if (command?.trim() === '') fault ??= `The setting hook.${name}.command is empty.`;
@@ -149,7 +150,7 @@ function commandInSandbox(
 }
 
 /** What the safety flags and the environment of Git runs would otherwise hand down to the Git runs of a hook. */
-const NOT_FOR_HOOKS = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER';
+const NOT_FOR_HOOKS = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER LANGUAGE';
 
 /** Of a longer output the end is shown, where a program says what went wrong. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -206,11 +207,13 @@ export class CommitHookRun {
       const inSight = [worktree, gitFolder, ...foldersOfPerson(realpathSync(homeFolder()))];
       const isShown = (path: string): boolean => inSight.some((folder) => isPathAtOrInside(path, folder));
       const shown = new Set<string>();
+      const language = process.env['LANGUAGE'];
+      const ownLanguage = language ? `export LANGUAGE=${quote(language)}\n` : '';
       for (const at of new Set(hooks.programs.map((program) => program.at))) {
         const steps = hooks.programs.flatMap((program, i) => (program.at === at ? [this.stepFor(program, i, input, isShown, shown)] : []));
         const script = join(this.folder, at);
         // As Git does it, all of them run, also when one has failed.
-        writeFileSync(script, `#!/bin/sh\nunset ${NOT_FOR_HOOKS}\nfailed=0\n${steps.join('')}exit "$failed"\n`, { mode: 0o700, flag: 'wx' });
+        writeFileSync(script, `#!/bin/sh\nunset ${NOT_FOR_HOOKS}\n${ownLanguage}failed=0\n${steps.join('')}exit "$failed"\n`, { mode: 0o700, flag: 'wx' });
         // Git leaves out what it can't start, and says nothing.
         accessSync(script, constants.X_OK);
       }

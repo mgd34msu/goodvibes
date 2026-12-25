@@ -2,7 +2,7 @@ import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, r
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
-import { isOwnWorktreeSetting, withoutPersonalHooks } from '@goodvibes/sandbox';
+import { isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
 
 const MAX_GIT_CONFIG_BYTES = 512 * 1024;
 const MAX_GITFILE_BYTES = 8 * 1024;
@@ -22,37 +22,6 @@ const SKIP_MODULE_INTERNAL_DIRS: ReadonlySet<string> = new Set([
   'hooks',
   'info',
   'branches',
-]);
-
-const KNOWN_GIT_HOOK_EVENTS: ReadonlySet<string> = new Set([
-  'applypatch-msg',
-  'pre-applypatch',
-  'post-applypatch',
-  'pre-commit',
-  'pre-merge-commit',
-  'prepare-commit-msg',
-  'commit-msg',
-  'post-commit',
-  'pre-rebase',
-  'post-checkout',
-  'post-merge',
-  'pre-push',
-  'pre-receive',
-  'update',
-  'proc-receive',
-  'post-receive',
-  'post-update',
-  'reference-transaction',
-  'push-to-checkout',
-  'pre-auto-gc',
-  'post-rewrite',
-  'sendemail-validate',
-  'fsmonitor-watchman',
-  'p4-changelist',
-  'p4-prepare-changelist',
-  'p4-post-changelist',
-  'p4-pre-submit',
-  'post-index-change',
 ]);
 
 const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -213,6 +182,8 @@ export function buildHardenedGitEnv(
   out['GIT_ASKPASS'] = 'true';
   out['GIT_ALLOW_PROTOCOL'] = options?.allowHttpsProtocol === true ? 'https' : '';
   out['GIT_NO_LAZY_FETCH'] = '1';
+  // Some of what Git says is read here, and all of it stands between texts in English.
+  out['LANGUAGE'] = 'C';
   return out;
 }
 
@@ -1321,7 +1292,6 @@ interface ConfigNeutralizationFindings {
   readonly gpgFormats: Set<string>;
   readonly gpgDefaultKeyCommands: Set<string>;
   readonly hooks: Set<string>;
-  readonly hookEnabled: Set<string>;
   readonly credentialHelpers: Set<string>;
   readonly remoteProxies: Set<string>;
   readonly remoteReceivePacks: Set<string>;
@@ -1485,17 +1455,8 @@ function inspectConfigFileRecursive(
     } else if (entry.section === 'lfs' && /^(?:extension|customtransfer)\./i.test(entry.subsection ?? '')) {
       findings.lfsPrograms = true;
     } else if (entry.section === 'hook' && entry.subsection !== undefined) {
-      if (entry.key === 'command' || entry.key === 'event') {
-        const sub = assertNeutralizableSubsection(entry.subsection, 'hook', normalized);
-        if (KNOWN_GIT_HOOK_EVENTS.has(sub.toLowerCase())) {
-          throw new ForgeGitHardeningError(
-            `Refusing repo-local "hook.${sub}.${entry.key}" colliding with known Git hook event name in "${normalized}"`,
-          );
-        }
-        findings.hooks.add(sub);
-      } else if (entry.key === 'enabled') {
-        findings.hookEnabled.add(assertNeutralizableSubsection(entry.subsection, 'hook', normalized));
-      }
+      // Without an event a command never runs, and what is switched off per call stays off whatever the files say.
+      if (entry.key === 'event') findings.hooks.add(entry.subsection);
     } else if (entry.section === 'credential' && entry.subsection !== undefined) {
       if (entry.key === 'helper') {
         findings.credentialHelpers.add(assertNeutralizableSubsection(entry.subsection, 'credential', normalized));
@@ -1743,7 +1704,6 @@ export function buildHardenedGitArgs(
       gpgFormats: new Set<string>(),
       gpgDefaultKeyCommands: new Set<string>(),
       hooks: new Set<string>(),
-      hookEnabled: new Set<string>(),
       credentialHelpers: new Set<string>(),
       remoteProxies: new Set<string>(),
       remoteReceivePacks: new Set<string>(),
@@ -1823,18 +1783,7 @@ export function buildHardenedGitArgs(
         '-c', `filter.${name}.required=false`,
       );
     }
-    for (const name of [...findings.hooks].sort()) {
-      hardenedFlags.push(
-        '-c', `hook.${name}.event=`,
-        '-c', `hook.${name}.command=`,
-        '-c', `hook.${name}.enabled=false`,
-      );
-    }
-    for (const name of [...findings.hookEnabled].sort()) {
-      if (!findings.hooks.has(name)) {
-        hardenedFlags.push('-c', `hook.${name}.enabled=false`);
-      }
-    }
+    for (const name of [...findings.hooks].sort()) hardenedFlags.push(...withoutHook(name));
     for (const name of [...findings.credentialHelpers].sort()) {
       hardenedFlags.push('-c', `credential.${name}.helper=`);
     }

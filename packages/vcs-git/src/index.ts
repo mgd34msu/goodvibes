@@ -658,7 +658,8 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
       sandboxPolicy: 'contain',
       boundary: requireContainment ? 'required' : 'host-allowed',
       noOtherPrograms: !filters.active && !hookRun,
-      ...(hookRun ? { sessionFolder: hookRun.sessionFolder } : {}),      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+      ...(hookRun ? { sessionFolder: hookRun.sessionFolder } : {}),
+      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });

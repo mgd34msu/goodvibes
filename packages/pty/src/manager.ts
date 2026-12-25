@@ -87,6 +87,7 @@ export interface PtyProgramRun {
   /** The exit code, once everything the program printed has been read. */
   readonly ended: Promise<number>;
   printed(): string;
+  write(text: string): void;
   close(): Promise<void>;
 }
 
@@ -551,6 +552,7 @@ export class PtyManager {
       ptyId: info.ptyId,
       ended,
       printed: () => this.readBuffer(info.ptyId, own),
+      write: (text) => this.write(info.ptyId, text, own),
       close: () => this.kill(info.ptyId, own),
     };
   }

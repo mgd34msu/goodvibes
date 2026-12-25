@@ -491,6 +491,8 @@ export interface SignInTerminal {
   readonly exited: Promise<number>;
   /** The last of what the program printed, as plain text. */
   printed(): string;
+  /** Types into it. */
+  write(text: string): void;
   close(): Promise<void>;
 }
 

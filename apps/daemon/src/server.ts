@@ -1101,8 +1101,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       { requireOsContainment: () => policy.requiresOsContainment(), resolveCallerContext: resolvePtyCallerContext },
     );
     harnessProviderService.openTerminal = (program) => {
-      const { ptyId, ended, printed, close } = pty.runProgram(program);
-      return { ptyId, exited: ended, printed, close };
+      const { ptyId, ended, printed, write, close } = pty.runProgram(program);
+      return { ptyId, exited: ended, printed, write, close };
     };
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
     const github = new GitHubForgeService({

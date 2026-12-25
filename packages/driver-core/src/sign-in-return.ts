@@ -45,11 +45,11 @@ export function checkedReturnAddress(expected: SignInReturn, pasted: string): UR
   if (origin !== expected.origin || pathname !== expected.path || username || password || text.includes('#')) {
     throw new Error(`That is not the page this sign-in ends on. Its address begins with ${expected.origin.replace('http://', '')}${expected.path}`);
   }
-  if (only(query, 'state') !== expected.state) {
+  if (query.has('state') && only(query, 'state') !== expected.state) {
     throw new Error('That address belongs to another sign-in. Open the page shown here and copy the address you end on.');
   }
   const answers = [...query.getAll('code'), ...query.getAll('error')];
-  if (answers.length !== 1 || !answers[0]) {
+  if (!query.has('state') || answers.length !== 1 || !answers[0]) {
     throw new Error('The answer is missing from that address. Copy it again, from its beginning to its end.');
   }
   return address;

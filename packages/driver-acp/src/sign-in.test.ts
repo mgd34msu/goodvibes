@@ -111,18 +111,41 @@ describe('signing in to ACP agents', () => {
     expect(refused).not.toContain('the-wrong-key');
     expect(vault.size).toBe(0);
 
-    await accounts.answer(flowId, { kind: 'form', values: { AGENT_KEY: 'the-right-key' } });
-    await until(flowId, 'signed-in');
-    expect(accounts.driver(account).ownVariables()).toEqual({ AGENT_KEY: 'the-right-key' });
-    expect(accounts.driver({ acpAgentId: 'two' }).ownVariables()).toEqual({});
+    const enterKey = async (id: string): Promise<void> => {
+      await until(id, 'waiting');
+      await accounts.answer(id, { kind: 'form', values: { AGENT_KEY: 'the-right-key' } });
+      await until(id, 'signed-in');
+      expect(accounts.driver(account).ownVariables()).toEqual({ AGENT_KEY: 'the-right-key' });
+      expect(accounts.driver({ acpAgentId: 'two' }).ownVariables()).toEqual({});
+    };
+    await enterKey(flowId);
     await accounts.signOut(account);
+    expect(vault.size).toBe(0);
+    await enterKey((await accounts.start({ ...account, method: 'key' })).flowId);
+
+    // Signed in another way, the agent must not go on with the account of the key.
+    const other = await accounts.start({ ...account, method: 'browser' });
+    await until(other.flowId, 'waiting');
+    await accounts.answer(other.flowId, { kind: 'consent', agrees: true });
+    await until(other.flowId, 'signed-in');
+    expect(accounts.driver(account).ownVariables()).toEqual({});
     expect(vault.size).toBe(0);
   });
 
-  test('in a terminal the agent gets the arguments and variables of the method, and its last lines say why it failed', async () => {
-    const { accounts, state } = signedOutAgent();
+  test('in a terminal the agent gets the arguments and variables of the method and what the user answers, and its last lines say why it failed', async () => {
+    const { accounts, state, until } = signedOutAgent();
     const opened: Array<{ readonly argv: readonly string[]; readonly login: string | undefined }> = [];
-    const terminal = (exitCode: number): SignInTerminal => ({ ptyId: 'pty', exited: Promise.resolve(exitCode), printed: () => 'Starting\n\nWrong code\n', close: async () => {} });
+    const typed: string[] = [];
+    const terminal = (exitCode: number): SignInTerminal => {
+      const { promise: exited, resolve } = Promise.withResolvers<number>();
+      return {
+        ptyId: 'pty',
+        exited,
+        printed: () => 'Starting\n\nWrong code\n',
+        write: (text) => { if (typed.push(text) % 2 === 0) resolve(exitCode); },
+        close: async () => {},
+      };
+    };
     const run = async (exitCode: number): Promise<DriverAuthFlowSnapshot | undefined> => {
       const { flowId } = await accounts.start({
         acpAgentId: 'one',
@@ -132,6 +155,8 @@ describe('signing in to ACP agents', () => {
           return terminal(exitCode);
         },
       });
+      await until(flowId, 'waiting');
+      for (const text of ['someone', '12-34']) await accounts.answer(flowId, { kind: 'text', text });
       for (;;) {
         const flow = accounts.getFlow(flowId);
         if (flow?.status === 'failed' || flow?.status === 'signed-in') return flow;
@@ -142,5 +167,6 @@ describe('signing in to ACP agents', () => {
     state.isSignedIn = true;
     expect(await run(0)).toMatchObject({ status: 'signed-in' });
     expect(opened[0]).toEqual({ argv: ['one-program', '--acp', '--login'], login: '1' });
+    expect(typed).toEqual(['someone\r', '12-34\r', 'someone\r', '12-34\r']);
   });
 });

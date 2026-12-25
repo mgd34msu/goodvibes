@@ -35,6 +35,8 @@ const SIGN_OUT_TIMEOUT_MS = 60_000;
 /** Of what a program printed in its terminal before it gave up. */
 const TOLD_LINES = 5;
 const TOLD_CHARS = 500;
+/** More than this a terminal does not take in one line. */
+const MAX_TERMINAL_LINE_CHARS = 4_095;
 /** Where an agent keeps its sign-in depends on these. */
 const PLACE_VARIABLES = /^(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA)$|_HOME$|_CONFIG_DIR$/i;
 
@@ -182,6 +184,11 @@ export class AcpAccounts {
     }
   }
 
+  private forgetValues(account: ProgramAccount): void {
+    this.options.secrets.delete(this.secretKey(account));
+    this.update(account, { hasValuesFor: undefined });
+  }
+
   /** What a sign-in that was seen holds for: it no longer counts once one of these is different. */
   private setupOf(driver: AcpAgentDriver): string {
     const env = driver.environment();
@@ -295,10 +302,13 @@ export class AcpAccounts {
       await orAborted(Promise.resolve(options.stopSessions?.()), stage.signal);
       if (method.type === 'env_var') await this.takeValues(driver, method.fields, stage, options);
       else {
-        if (method.type === 'agent') await this.signInItself(driver, method.id, stage, options.remote === true);
-        else await this.signInInTerminal(driver, method, stage, options);
+        // With the values of an earlier sign-in the agent would stay with that account.
+        const plain = this.options.driverFor(options.acpAgentId, {});
+        if (method.type === 'agent') await this.signInItself(plain, method.id, stage, options.remote === true);
+        else await this.signInInTerminal(plain, method, stage, options);
         stage.checking(`${driver.displayName} opens a conversation to see whether the sign-in worked…`);
-        await this.check(driver, stage.signal);
+        await this.check(plain, stage.signal);
+        this.forgetValues(options);
       }
       this.noteSignIn(options, true);
       this.options.onChanged({ acpAgentId: options.acpAgentId, profileId: options.profileId });
@@ -326,7 +336,7 @@ export class AcpAccounts {
         if (answer.kind !== 'consent') throw new Error('Say whether the page may be opened.');
         return answer.agrees;
       });
-      if (agrees) stage.show({ kind: 'page', url }, 'Finish the sign-in on the page. This goes on by itself then.');
+      if (agrees) stage.show({ kind: 'page', url }, 'Finish the sign-in on the page. The rest happens by itself.');
       else stage.checking(`${name} was told that the page is not opened…`);
       return { action: agrees ? 'accept' : 'decline' };
     };
@@ -359,9 +369,18 @@ export class AcpAccounts {
       env: { ...driver.environment(), ...method.env },
       cwd: resolveSafeProbeCwd(),
     });
+    const typeAnswers = async (): Promise<never> => {
+      for (;;) {
+        await stage.answer((answer) => {
+          if (answer.kind !== 'text') throw new Error(`Type an answer for ${driver.displayName}.`);
+          if (answer.text.length > MAX_TERMINAL_LINE_CHARS) throw new Error('That is too long for one line of a terminal.');
+          terminal.write(`${answer.text}\r`);
+        });
+      }
+    };
     try {
       stage.show({ kind: 'terminal', ptyId: terminal.ptyId }, `Answer ${driver.displayName} in its terminal.`);
-      const exitCode = await orAborted(terminal.exited, stage.signal);
+      const exitCode = await orAborted(Promise.race([terminal.exited, typeAnswers()]), stage.signal);
       if (exitCode !== 0) throw new Error(lastWords(terminal.printed()) || `${driver.displayName} ended with exit code ${exitCode}.`);
     } finally {
       await terminal.close();
@@ -420,8 +439,7 @@ export class AcpAccounts {
     } catch (err) {
       return { ok: false, detail: sanitizeDriverErrorText(err) };
     }
-    this.options.secrets.delete(this.secretKey(account));
-    this.update(account, { hasValuesFor: undefined });
+    this.forgetValues(account);
     this.noteSignIn(account, false);
     return { ok: true };
   }

@@ -87,7 +87,20 @@ export async function partOfPdf(bytes: Uint8Array, first: number, last: number):
   const writer = module._malloc(8);
   module.HEAP32.set([1, write], writer / 4);
   if (!module._FPDF_SaveAsCopy(part, writer, 0)) throw new Error('It is damaged.');
-  return new Uint8Array(Buffer.concat(pieces));
+  return new Uint8Array(withoutTime(Buffer.concat(pieces)));
+}
+
+/**
+ * PDFium writes into a new file when it was made and an ID that is never the same. Without them the same pages are the
+ * same file each time, and a provider knows a conversation again that it has in its cache.
+ */
+function withoutTime(made: Buffer): Buffer {
+  const date = /\/CreationDate\(D:(?=\d{14}[^)]*\)\/Creator\(PDFium\))/.exec(made.toString('latin1', 0, 4096));
+  if (date) made.write('20000101000000', date.index + date[0].length, 'latin1');
+  const trailer = made.lastIndexOf('trailer');
+  const id = trailer < 0 ? null : /\/ID\[<([0-9A-F]+)><\1>\]/.exec(made.toString('latin1', trailer));
+  if (id) made.write(`/ID[<${'0'.repeat(id[1]!.length)}><${'0'.repeat(id[1]!.length)}>]`, trailer + id.index, 'latin1');
+  return made;
 }
 
 async function drawn(document: PDFiumDocument, number: number, side: number): Promise<Picture | undefined> {

@@ -120,7 +120,7 @@ export class Connections {
 
   private async shown(entry: ConnectionEntry): Promise<Connection> {
     const { id, name, address, format, keyName, models, problem } = entry;
-    return { id, name, address, format, key: await this.keyOf(entry), keyName, models, problem };
+    return { id, name, address, format, key: await this.keyOf(entry), keyName, hold: this.native.keyHold(id), models, problem };
   }
 
   private async keyOf({ id, keyName, spec }: ConnectionEntry): Promise<ConnectionKey> {

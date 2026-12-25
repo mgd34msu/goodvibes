@@ -17,6 +17,7 @@ import {
   type AttachmentRecord,
   type AutonomyLevel,
   type EventEnvelope,
+  type KeyHold,
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
@@ -691,6 +692,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           apiKeyEnv?: string;
           altApiKeyEnv?: string;
           configured: boolean;
+          hold?: KeyHold;
           localOnly?: boolean;
           isConnection?: boolean;
           defaultModels?: readonly string[];
@@ -733,6 +735,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ...(p.apiKeyEnv ? { apiKeyEnv: p.apiKeyEnv } : {}),
         ...(p.altApiKeyEnv ? { altApiKeyEnv: p.altApiKeyEnv } : {}),
         configured: p.configured,
+        hold: p.hold,
         ...(p.localOnly ? { localOnly: true } : {}),
         ...(subKind ? { subscriptionProvider: subKind } : {}),
         defaultModels,

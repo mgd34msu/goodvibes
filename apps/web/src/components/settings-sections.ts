@@ -1,3 +1,5 @@
+import type { KeyHold } from '@goodvibes/contracts/key-hold';
+
 export type SettingsSection =
   | 'appearance'
   | 'providers'
@@ -87,6 +89,7 @@ export interface ProviderEntry {
   readonly defaultModels?: readonly string[] | undefined;
   readonly apiKeyEnv?: string | undefined;
   readonly configured: boolean;
+  readonly hold?: KeyHold | undefined;
   /** A proxy or model server the user added. */
   readonly isConnection?: boolean | undefined;
 }

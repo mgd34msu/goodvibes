@@ -5,6 +5,7 @@ import {
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
   KEEPS_CONVERSATIONS,
+  keyHoldLine,
   PROGRAM_NAMES,
   programAccountLine,
   programServerNote,
@@ -12,6 +13,7 @@ import {
   programVersionLine,
   updateForTerminal,
   type Connection,
+  type KeyHold,
   type ProgramAccountStatus,
   type ProgramRef,
   type ProgramServer,
@@ -350,6 +352,7 @@ export interface ProviderModalEntry {
   readonly apiKeyEnv?: string | undefined;
   readonly altApiKeyEnv?: string | undefined;
   readonly configured: boolean;
+  readonly hold?: KeyHold | undefined;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
   readonly program?: ProgramAccountEntry | undefined;
@@ -468,6 +471,21 @@ function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail
   ];
 }
 
+function holdOf({ connection, hold }: ProviderModalEntry): KeyHold | undefined {
+  return typeof connection === 'object' ? connection.hold : hold;
+}
+
+function providerStatusLine(entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine {
+  const hold = holdOf(entry);
+  if (hold) {
+    return { text: `Status: ● ${entry.subscriptionProvider ? 'sign-in' : 'key'} ${keyHoldLine(hold)}`, style: { fg: tokens.warning } };
+  }
+  return {
+    text: `Status: ${entry.configured ? '● signed in / configured' : '○ not configured'}`,
+    style: { fg: entry.configured ? tokens.success : tokens.warning },
+  };
+}
+
 function connectionLines(connection: Connection | 'new', entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
   if (connection === 'new') {
     return [
@@ -481,7 +499,7 @@ function connectionLines(connection: Connection | 'new', entry: ProviderModalEnt
   return [
     { text: said(connection.name), style: { fg: tokens.text, bold: true } },
     { text: said(connection.address), style: { fg: tokens.brand } },
-    { text: said(`${CONNECTION_FORMAT_NAMES[connection.format]} · ${connectionKeyLine(connection)}`), style: { fg: entry.configured ? tokens.textMuted : tokens.warning } },
+    { text: said(`${CONNECTION_FORMAT_NAMES[connection.format]} · ${connectionKeyLine(connection)}`), style: { fg: entry.configured && !connection.hold ? tokens.textMuted : tokens.warning } },
     ...(connection.problem ? [{ text: said(`Not used: ${connection.problem}`), style: { fg: tokens.warning } }] : []),
     { text: '' },
     { text: `Press Enter to test, change or remove it${entry.configured ? ', or Ctrl+O for its models' : ''}.`, style: { fg: tokens.brand } },
@@ -567,21 +585,24 @@ export function buildProvidersModal(input: {
       return { ...place, mark: '+', markFg: tokens.brand, label: 'Add a connection…', desc: sanitizeDisplayText(p.displayName) };
     }
     const modelCount = p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : undefined;
+    const hold = holdOf(p);
     return {
       ...place,
       mark: p.configured ? '●' : '○',
-      markFg: p.configured ? tokens.success : tokens.textFaint,
+      markFg: hold ? tokens.warning : p.configured ? tokens.success : tokens.textFaint,
       ...(p.connection
         ? { label: sanitizeDisplayText(p.connection.name), desc: sanitizeDisplayText(p.connection.address) }
         : { label: p.id, desc: p.displayName ?? p.id }),
       right: p.connection?.problem
         ? 'not used'
-        : p.program
-          ? ACCOUNT_STATE_LABELS[p.program.status.state]
-          : p.subscriptionProvider
-            ? (p.configured ? 'sub · on' : 'OAuth sub')
-            : modelCount ?? (p.configured ? 'ready' : 'off'),
-      rightFg: p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
+        : hold
+          ? keyHoldLine(hold)
+          : p.program
+            ? ACCOUNT_STATE_LABELS[p.program.status.state]
+            : p.subscriptionProvider
+              ? (p.configured ? 'sub · on' : 'OAuth sub')
+              : modelCount ?? (p.configured ? 'ready' : 'off'),
+      rightFg: hold ? tokens.warning : p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
       muted: !p.configured && !hasOwnSignIn(p),
     };
   });
@@ -692,7 +713,7 @@ export function buildProvidersModal(input: {
           { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
           { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
           { text: '' },
-          { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
+          providerStatusLine(focused, tokens),
           { text: '' },
         );
       }
@@ -714,7 +735,7 @@ export function buildProvidersModal(input: {
         { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
         { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
         { text: '' },
-        { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
+        providerStatusLine(focused, tokens),
       );
       if (focused.subscriptionProvider) {
         lines.push({

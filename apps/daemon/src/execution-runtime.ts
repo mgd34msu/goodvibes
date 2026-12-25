@@ -15,7 +15,6 @@ import {
   hasHarnessWritePayload,
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
-import { CredentialPoolManager } from '@goodvibes/driver-native';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
   createPythonPtcTool,
@@ -100,7 +99,6 @@ export interface SessionWorkspaceResolution {
 }
 
 export interface DaemonExecutionRuntime {
-  readonly credentialPool: CredentialPoolManager;
   readonly acpRegistry: DynamicAcpRegistry;
   readonly secretRefStore: OneUseSecretRefStore;
   readonly pythonPtc: PythonPtcKernelManager;
@@ -164,18 +162,7 @@ export function promptOfSignal(signalName: string, payload: unknown): string {
 const SUSPENSION_WAKEUP_OUTBOX_KIND = 'turn.suspension.wakeup';
 const SUSPENSION_POLL_CAP_MS = 30_000;
 
-export function createDaemonExecutionRuntime(
-  daemon: DaemonContext,
-  existingCredentialPool?: CredentialPoolManager | undefined,
-): DaemonExecutionRuntime {
-  const credentialPool =
-    existingCredentialPool
-    ?? new CredentialPoolManager({
-      secretStore: daemon.secrets,
-      ...(daemon.dbPath !== ':memory:' ? { metadataPath: join(daemon.dataDir, 'credential-pool.json') } : {}),
-      now: daemon.clockNow,
-    });
-
+export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecutionRuntime {
   const acpRegistry = new DynamicAcpRegistry({
     policy: () => daemon.managedPolicy,
     requireOsContainment: () => daemon.policy.requiresOsContainment(),
@@ -504,7 +491,6 @@ export function createDaemonExecutionRuntime(
   ) => {
     mcpGateway.revokeBySession(sessionId);
     secretRefStore.clearSession(sessionId);
-    credentialPool.clearSessionAffinity(sessionId);
     await pythonPtc.teardownSession(sessionId).catch(() => {});
 
     // Collect all daemon-managed worktrees (primary + attached multi-repo workspaces) to clean up safely
@@ -885,7 +871,6 @@ export function createDaemonExecutionRuntime(
   };
 
   const getAllSecretValues = (): readonly string[] => [
-    ...credentialPool.getAllPoolSecretValues(),
     ...secretRefStore.getActiveSecretValues(),
     ...mcpGateway.getActiveTokenValues(),
   ];
@@ -903,7 +888,6 @@ export function createDaemonExecutionRuntime(
   };
 
   return {
-    credentialPool,
     acpRegistry,
     secretRefStore,
     pythonPtc,

@@ -30,7 +30,6 @@ import {
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import {
-  CredentialPoolManager,
   NativeAgentDriver,
   type DecisionRouterTier,
 } from '@goodvibes/driver-native';
@@ -80,7 +79,6 @@ import type { ProgramAccounts } from './program-accounts.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
 import { ownPrices } from './usage-history.ts';
 
-const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
 
 export function registerAcpRegistryForDriverRegistry(
@@ -817,11 +815,6 @@ export function createDaemonDrivers(deps: {
   const harnessProviderService = new HarnessProviderService((id) => drivers.get(id), {
     ...(dbPath !== ':memory:' ? { modelsFile: join(dataDir, 'program-models.json') } : {}),
   });
-  const credentialPool = new CredentialPoolManager({
-    secretStore: secrets,
-    ...(dbPath !== ':memory:' ? { metadataPath: join(dataDir, 'credential-pool.json') } : {}),
-  });
-  credentialPoolByRegistry.set(drivers, credentialPool);
 
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
@@ -847,7 +840,6 @@ export function createDaemonDrivers(deps: {
       tools: directToolsRegistry,
       exposure,
       taintLedger: policy.taintLedger,
-      credentialPool,
       judgmentPort: () => live.currentJudgmentPort,
       resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
       secretResolver: (k) => secrets.resolveRef(k),
@@ -1445,8 +1437,7 @@ export function attachDistributedAndExecutionServices(
   daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
   daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
   daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);
-  const pool = credentialPoolByRegistry.get(daemonCtx.drivers);
-  daemonCtx.execution = createDaemonExecutionRuntime(daemonCtx, pool);
+  daemonCtx.execution = createDaemonExecutionRuntime(daemonCtx);
   if (cleanupRefs) cleanupRefs.execution = daemonCtx.execution;
   acpRegistryByDriverRegistry.set(daemonCtx.drivers, daemonCtx.execution.acpRegistry);
   daemonCtx.externalProtocols = new ExternalProtocolsHandler(daemonCtx);

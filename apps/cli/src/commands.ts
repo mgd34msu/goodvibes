@@ -7,6 +7,7 @@ import {
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
   DRIVER_IDS,
+  keyHoldLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
@@ -15,6 +16,7 @@ import {
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
+  type KeyHold,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
@@ -1001,7 +1003,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const q = filter.toLowerCase();
-        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
+        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; hold?: KeyHold; defaultModels?: readonly string[] }> }>('providers.list', {});
         const matched = res.providers.filter((p) => {
           const label = p.displayName ?? p.name ?? p.id;
           return !q || p.id.toLowerCase().includes(q) || label.toLowerCase().includes(q);
@@ -1009,7 +1011,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         for (const p of matched.slice(0, 30)) {
           const label = p.displayName ?? p.name ?? p.id;
           const firstModel = p.defaultModels?.[0] ?? '';
-          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})\n`);
+          const hold = p.hold ? ` · ${keyHoldLine(p.hold)}` : '';
+          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})${hold}\n`);
         }
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },

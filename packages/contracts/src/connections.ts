@@ -2,6 +2,7 @@
  * Connections: the proxies and model servers a person added, as the service and its clients see them.
  * Without zod, so the web app's first load stays small.
  */
+import { keyHoldLine, type KeyHold } from './key-hold.ts';
 
 /** The wire formats a connection can speak. */
 export const CONNECTION_FORMATS = ['openai', 'anthropic', 'gemini'] as const;
@@ -28,6 +29,7 @@ export interface Connection {
   readonly key: ConnectionKey;
   /** The variable or stored name the file gives for the key. */
   readonly keyName?: string | undefined;
+  readonly hold?: KeyHold | undefined;
   /** The names of models that were typed in, as the address takes them. */
   readonly models: readonly string[];
   /** Why an entry written by hand can't be used. */
@@ -94,7 +96,11 @@ export function connectionNameOf(address: string): string {
 }
 
 /** What is known about the key of a connection, in a few words. */
-export function connectionKeyLine({ key, keyName }: Pick<Connection, 'key' | 'keyName'>): string {
+export function connectionKeyLine({ hold, ...key }: Pick<Connection, 'key' | 'keyName' | 'hold'>): string {
+  return hold ? `${keyLine(key)}, ${keyHoldLine(hold)}` : keyLine(key);
+}
+
+function keyLine({ key, keyName }: Pick<Connection, 'key' | 'keyName'>): string {
   switch (key) {
     case 'stored': return 'key stored';
     case 'variable': return `key from ${keyName ?? 'a variable'}`;

@@ -192,7 +192,7 @@ export function registerProviderRpcs(
             ...((programs[p.id.toLowerCase()] ?? 'native') === 'native' ? {} : { defaultModels: [] }),
           })),
           ...pluginProviders,
-        ],
+        ].map((p) => (p.configured ? { ...p, hold: nativeDriver?.keyHold(p.id) } : p)),
       };
     },
   });

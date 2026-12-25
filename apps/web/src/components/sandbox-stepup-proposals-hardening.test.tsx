@@ -24,7 +24,7 @@ import {
   inspectSandboxedHtmlDocument,
 } from '../lib/sandbox-html-csp.ts';
 import { ChatView } from './ChatView.tsx';
-import { CredentialsAndAcpPanel } from './CredentialsAndAcpPanel.tsx';
+import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
@@ -992,19 +992,24 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     });
     expect(plugClient.calls.filter((c) => c.method === 'plugins.verify')).toHaveLength(2);
 
-    // 4. CredentialsAndAcpPanel: providers.credentials.list triggers StepUpVerificationModal on 428
-    const credClient = new StepUpTestClient({
-      'providers.credentials.list': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('providers.credentials.list');
-        return { slots: [{ providerId: 'openai', slotId: 'primary', label: 'Primary Key' }] };
+    // 4. AcpAgentsPanel: acp.agents.install triggers StepUpVerificationModal on 428
+    const acpClient = new StepUpTestClient({
+      'acp.agents.list': () => ({ agents: [], presets: [] }),
+      'acp.agents.install': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('acp.agents.install');
+        return { ok: true };
       },
     });
     await act(async () => {
-      root.render(<CredentialsAndAcpPanel client={credClient} connected onNotify={() => {}} />);
+      root.render(<AcpAgentsPanel client={acpClient} connected onNotify={() => {}} />);
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(rootEl, 'List Slots');
+      changeInput(rootEl.querySelector('input[placeholder*="registry manifest"]')!, 'https://registry.example/acp.json');
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      clickBtnByText(rootEl, 'Install ACP Agent');
       await flushMicrotasks();
     });
     expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
@@ -1012,7 +1017,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       clickBtnByText(win.document.body, 'Verify with Passkey');
       await flushMicrotasks();
     });
-    expect(rootEl.textContent).toContain('Primary Key');
+    expect(acpClient.calls.filter((c) => c.method === 'acp.agents.install')).toHaveLength(2);
 
     // 5. EcosystemOpsPanel: skills.proposals.list triggers StepUpVerificationModal on 428
     const ecoClient = new StepUpTestClient({

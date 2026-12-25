@@ -40,7 +40,7 @@ import { readBoundedMcpResource } from './mcp-gateway.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
-// ACP Registry, Provider Credential Pools, MCP Apps & One-Use Secret Prompts)
+// ACP Registry, MCP Apps & One-Use Secret Prompts)
 // ---------------------------------------------------------------------------
 
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -587,109 +587,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       daemon.drivers.get('acp')?.forgetAccount?.({ acpAgentId: p.id.trim().toLowerCase() });
       daemon.programAccounts.forgetAgent(p.id.trim().toLowerCase());
       return { ok: true, removed: removedFromRegistry || removedFromDb };
-    },
-  });
-
-  // =========================================================================
-  // E3: Per-Provider Multi-Credential Rotation Pools (`providers.credentials.*`)
-  // =========================================================================
-
-  ctx.registerRpc({
-    method: 'providers.credentials.list',
-    riskClass: 'admin',
-    description: 'List credential pool slot metadata for one or all providers (never returns raw secrets)',
-    inputSchema: z.object({
-      providerId: z.string().trim().min(1).max(64).optional(),
-    }).optional(),
-    handler: async (p) => {
-      const execution = requireExecution();
-      const slots = execution.credentialPool.listSlots(p?.providerId);
-      return { slots };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'providers.credentials.add',
-    riskClass: 'admin',
-    description: 'Add or update a credential slot in a provider rotation pool (stored in encrypted vault)',
-    inputSchema: z.object({
-      providerId: z.string().trim().min(1).max(64),
-      slotId: z.string().trim().min(1).max(64).optional(),
-      label: z.string().trim().min(1).max(128).optional(),
-      secret: z.string().min(1),
-      priority: z.number().int().min(0).max(10_000).optional(),
-    }),
-    handler: async (p) => {
-      const execution = requireExecution();
-      const slot = execution.credentialPool.addSlot({
-        providerId: p.providerId,
-        ...(p.slotId ? { slotId: p.slotId } : {}),
-        ...(p.label ? { label: p.label } : {}),
-        secretValue: p.secret,
-        ...(p.priority !== undefined ? { priority: p.priority } : {}),
-      });
-      execution.onSecretChanged(`provider.pool.${slot.providerId}.${slot.slotId}`);
-      return { ok: true, slot };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'providers.credentials.remove',
-    riskClass: 'admin',
-    description: 'Remove a credential slot from a provider rotation pool and delete its vault secret',
-    inputSchema: z.object({
-      providerId: z.string().trim().min(1).max(64),
-      slotId: z.string().trim().min(1).max(64),
-    }),
-    handler: async (p) => {
-      const execution = requireExecution();
-      const removed = execution.credentialPool.removeSlot(p.providerId, p.slotId);
-      if (removed) {
-        execution.onSecretChanged(`provider.pool.${p.providerId}.${p.slotId}`);
-      }
-      return { ok: true, removed };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'providers.credentials.rotate',
-    riskClass: 'admin',
-    description: 'Rotate the active credential pool slot for a provider or specific session',
-    inputSchema: z.object({
-      providerId: z.string().trim().min(1).max(64),
-      slotId: z.string().trim().min(1).max(64).optional(),
-      sessionId: z.string().min(1).optional(),
-      reason: z.string().max(256).optional(),
-    }),
-    handler: async (p) => {
-      const execution = requireExecution();
-      const result = execution.credentialPool.rotateSlot({
-        providerId: p.providerId,
-        ...(p.slotId ? { targetSlotId: p.slotId } : {}),
-        ...(p.sessionId ? { sessionId: p.sessionId } : {}),
-      });
-      return {
-        ok: true,
-        ...result,
-        ...(p.reason ? { reason: p.reason } : {}),
-      };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'providers.credentials.test',
-    riskClass: 'admin',
-    description: 'Verify vault presence and health status of a provider credential pool slot',
-    inputSchema: z.object({
-      providerId: z.string().trim().min(1).max(64),
-      slotId: z.string().trim().min(1).max(64),
-    }),
-    handler: async (p) => {
-      const execution = requireExecution();
-      return execution.credentialPool.testSlot({
-        providerId: p.providerId,
-        slotId: p.slotId,
-      });
     },
   });
 

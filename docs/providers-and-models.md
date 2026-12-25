@@ -14,6 +14,10 @@ GoodVibes v4.4.0 supports **54 built-in native providers**, custom user-defined 
 3. **Local loopback runtime probing**: Discovers running local models on **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), **llama.cpp** (`127.0.0.1:8080`), **vLLM** (`127.0.0.1:8000`), and **SGLang** (`127.0.0.1:30000`) (`free` / local tier — never misclassified as paid subscriptions).
 4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in WebUI / Desktop.
 
+### Keys
+
+A provider has one key or one sign-in; a new one takes its place. Keys are typed in under **Settings → Providers** or in `/providers` and stored encrypted. When a provider refuses its key or allows no more requests for now, the lists there say `refused` or `rate limited until …` beside it, and so does `goodvibes providers`. After a short rate limit GoodVibes waits and asks again by itself.
+
 ### Connections to Your Own Proxies and Model Servers
 
 A proxy (LiteLLM and others) or a model server of your own is a connection. In the web app connections are under **Settings → Providers → Connections**, in the terminal app at the top of `/providers`. **Add a connection** needs an address on this computer, in your network or on the internet, and a key if the server wants one:

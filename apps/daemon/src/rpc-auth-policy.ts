@@ -802,7 +802,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'workspace.trust.list': SCOPED_READ_FORBIDDEN,
   'workspace.trust.set': ADMIN_FORBIDDEN_RELAY,
   'workspace.trust.status': SCOPED_READ_FORBIDDEN,
-  // Multi-Repo Workspaces, Durable Signals, Non-Linear Trees, ACP Registry, Credential Pools, MCP Apps & Secret Prompts
+  // Multi-Repo Workspaces, Durable Signals, Non-Linear Trees, ACP Registry, MCP Apps & Secret Prompts
   'session.workspace.attach': SCOPED_WRITE_FORBIDDEN,
   'session.workspace.detach': SCOPED_WRITE_FORBIDDEN,
   'session.signal': SCOPED_WRITE_PEER_SESSION_REQUIRED,
@@ -813,11 +813,6 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'acp.agents.public': SCOPED_READ_FORBIDDEN,
   'acp.agents.install': ADMIN_FORBIDDEN_RELAY,
   'acp.agents.remove': ADMIN_FORBIDDEN_RELAY,
-  'providers.credentials.list': ADMIN_FORBIDDEN_RELAY,
-  'providers.credentials.add': ADMIN_FORBIDDEN_RELAY,
-  'providers.credentials.remove': ADMIN_FORBIDDEN_RELAY,
-  'providers.credentials.rotate': ADMIN_FORBIDDEN_RELAY,
-  'providers.credentials.test': ADMIN_FORBIDDEN_RELAY,
   'mcp.apps.readResource': ADMIN_FORBIDDEN_RELAY,
   'mcp.apps.callTool': ADMIN_FORBIDDEN_RELAY,
   'mcp.apps.updateModelContext': ADMIN_SESSION_REQUIRED_RELAY,

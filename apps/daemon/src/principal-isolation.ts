@@ -142,7 +142,6 @@ export const USER_NON_ADMIN_DENIED_PREFIXES = [
   'hooks.',
   'ha.',
   'acp.',
-  'providers.credentials.',
   'secretPrompt.',
   'contracts.',
   'kanban.',

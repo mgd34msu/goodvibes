@@ -97,6 +97,7 @@ import {
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import { Connections } from './connections.ts';
 import { letGoOfFormerAccounts, takeOverNamedAccount } from './former-accounts.ts';
+import { keepOneKeyEach } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
@@ -990,6 +991,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     await stopLeftoverPrograms(dataDir);
 
     takeOverNamedAccount({ dataDir, sink });
+    if (dbPath !== ':memory:') {
+      try {
+        keepOneKeyEach({ dataDir, secrets, sink });
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] The keys of providers that had several are sorted out at the next start: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const programAccounts = new ProgramAccounts({
       sink,
       secrets,

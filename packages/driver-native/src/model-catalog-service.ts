@@ -137,7 +137,7 @@ interface ProviderModelsCacheFile {
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
 const MODELS_DEV_CACHE_VERSION = 2;
 export const SYNTHETIC_MULTI_PROVIDER_ID = 'multi';
-const CLOUD_PROVIDERS = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
+export const CLOUD_PROVIDERS: ReadonlySet<string> = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000;
 const PROVIDER_MODELS_TTL_MS = 60 * 60 * 1000;
 const MAX_MODELS_DEV_BYTES = 16 * 1024 * 1024;
@@ -797,10 +797,10 @@ export class ModelCatalogService {
    * A model for a session that has none: of the first provider the user is signed in to, else of a server that
    * runs on this machine. A session keeps the one it has (`current`) while its provider is there.
    */
-  async automaticModel(hasMoreKeys: (providerId: string) => boolean, current?: string): Promise<string | undefined> {
+  async automaticModel(current?: string): Promise<string | undefined> {
     this.hydrateFromDisk();
     const providers = (await (this.options.listProvidersAsync?.() ?? this.options.listProviders()))
-      .filter((p) => p.configured || hasMoreKeys(p.id))
+      .filter((p) => p.configured)
       // Being signed in to a cloud on this machine doesn't mean that it has models to offer.
       .sort((a, b) => Number(CLOUD_PROVIDERS.has(a.id)) - Number(CLOUD_PROVIDERS.has(b.id)));
     if (current && providers.some((p) => current.toLowerCase().startsWith(`${p.id.toLowerCase()}/`))) return current;

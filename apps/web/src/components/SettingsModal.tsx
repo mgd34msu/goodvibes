@@ -10,6 +10,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
 } from '@goodvibes/contracts';
+import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import {
@@ -956,7 +957,9 @@ export function SettingsModal(props: {
                           {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.apiKeyEnv}</div>}
                         </div>
                         <div className="gv-row">
-                          <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'configured' : 'unconfigured'}</span>
+                          {p.hold
+                            ? <span className="gv-pill gv-pill-warn">{keyHoldLine(p.hold)}</span>
+                            : <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'configured' : 'unconfigured'}</span>}
                           {p.apiKeyEnv && (
                             <button
                               type="button"

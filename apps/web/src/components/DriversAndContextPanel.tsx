@@ -7,8 +7,8 @@ import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
-const CredentialsAndAcpPanel = lazy(() =>
-  import('./CredentialsAndAcpPanel.tsx').then((m) => ({ default: m.CredentialsAndAcpPanel })),
+const AcpAgentsPanel = lazy(() =>
+  import('./AcpAgentsPanel.tsx').then((m) => ({ default: m.AcpAgentsPanel })),
 );
 
 export interface DriversAndContextPanelProps {
@@ -122,8 +122,8 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
         </div>
       </div>
 
-      <Suspense fallback={<div className="gv-card gv-muted">Loading ACP Registry &amp; Credential Pools…</div>}>
-        <CredentialsAndAcpPanel client={client} connected={connected} onNotify={onNotify} />
+      <Suspense fallback={<div className="gv-card gv-muted">Loading ACP Registry…</div>}>
+        <AcpAgentsPanel client={client} connected={connected} onNotify={onNotify} />
       </Suspense>
 
       {resultJson && (

@@ -532,6 +532,38 @@ function stripSensitiveHeadersForCrossOrigin(headers: Record<string, string>): R
   return out;
 }
 
+/** The signals that have their lasting listener. */
+const keptRunning = new WeakSet<AbortSignal>();
+const listenOn = (): void => {};
+
+/**
+ * Bun ends a time limit when the last listener is taken off its signal, and a listener added later never hears of it.
+ * One that stays has the limit go on over further addresses and redirects. It does not keep the program running.
+ */
+function keepRunning(signal: AbortSignal): void {
+  if (keptRunning.has(signal)) return;
+  keptRunning.add(signal);
+  signal.addEventListener('abort', listenOn, { once: true });
+}
+
+function abortReason(signal: AbortSignal | undefined): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+/** Looking an address up can't be stopped, but nothing waits for it longer than `signal` allows. */
+function withinLimit<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  keepRunning(signal);
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => reject(abortReason(signal));
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
 /**
  * Perform a single HTTP/HTTPS request pinned to a pre-validated IP address using `node:http`/`node:https`
  * while preserving the original `Host` header, TLS SNI (`servername`), and certificate hostname verification,
@@ -571,16 +603,13 @@ export function pinnedHttpRequest(
   };
 
   return new Promise<Response>((resolve, reject) => {
-    const makeAbortError = (): Error => {
-      if (init?.signal?.reason instanceof Error) return init.signal.reason;
-      const err = new Error('The operation was aborted.');
-      err.name = 'AbortError';
-      return err;
-    };
-    if (init?.signal?.aborted) {
+    const signal = init?.signal;
+    const makeAbortError = (): Error => abortReason(signal);
+    if (signal?.aborted) {
       reject(makeAbortError());
       return;
     }
+    if (signal) keepRunning(signal);
     let settled = false;
     const settleResolve = (resp: Response): void => {
       if (settled) return;
@@ -791,11 +820,11 @@ export async function fetchSafePublicText(
     return resolveSafePublicDestination(target, undefined, { requireHttps: options?.requireHttps });
   };
 
-  let current = await resolveDest(rawUrl);
+  const signal = options?.signal ?? AbortSignal.timeout(15_000);
+  let current = await withinLimit(resolveDest(rawUrl), signal);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
   let activeHeaders: Record<string, string> = { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}`, ...(options?.headers ?? {}) };
-  const signal = options?.signal ?? AbortSignal.timeout(15_000);
 
   for (let hop = 0; hop <= 5; hop += 1) {
     const resp = usePinnedRealSocket && current.addresses.length > 0
@@ -817,7 +846,7 @@ export async function fetchSafePublicText(
       if (!location) {
         return { status: resp.status, ok: false, finalUrl: current.url.toString(), text: '', truncated: false };
       }
-      const next = await resolveDest(new URL(location, current.url).toString());
+      const next = await withinLimit(resolveDest(new URL(location, current.url).toString()), signal);
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
         throw new Error(`Redirect loop detected at ${nextKey}`);
@@ -863,13 +892,11 @@ export async function pinnedHttpsFetch(
 ): Promise<Response> {
   const fetchFn: PinnedHttpsFetchImpl = options?.fetchImpl ?? fetch;
   const usePinnedRealSocket = options?.fetchImpl === undefined;
-  const dest: ResolvedDestination = options?.dnsLookupFn
-    ? await resolveSafePublicDestination(rawUrl, options.dnsLookupFn, { requireHttps: true })
-    : usePinnedRealSocket
-      ? await resolveSafePublicDestination(rawUrl, undefined, { requireHttps: true })
-      : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
-
   const signal = options?.signal ?? AbortSignal.timeout(30_000);
+  const dest: ResolvedDestination = options?.dnsLookupFn || usePinnedRealSocket
+    ? await withinLimit(resolveSafePublicDestination(rawUrl, options?.dnsLookupFn, { requireHttps: true }), signal)
+    : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
+
   const fetchBody: BodyInit | undefined =
     options?.body === undefined
       ? undefined

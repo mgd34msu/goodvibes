@@ -2063,23 +2063,36 @@ export class CalendarStore {
     return mark > 0 ? ev.id.slice(0, mark) : ev.id;
   }
 
-  /** Remember that the user deleted an event of a feed, or with `dateIso` one date of it: the feed still has it. */
-  private rememberDeleted(ev: CalendarEventRecord, dateIso?: string): void {
-    if (!ev.subscriptionId) return;
+  /** Whether an event comes from Google or a CalDAV server without an account here: with the values in the environment. */
+  private static isFromEnvironment(ev: CalendarEventRecord): boolean {
+    return !ev.accountId && !ev.subscriptionId && (Boolean(ev.remoteHref) || ev.id.startsWith('gcal_'));
+  }
+
+  /** The id a deleted event is remembered by. The dates of a Google series are events of their own; `seriesUid` stands for all of them. */
+  private static deletedId(ev: CalendarEventRecord, seriesUid?: string): string {
+    return seriesUid ? gcalEventId(ev.calendarId, seriesUid) : CalendarStore.seriesIdOf(ev);
+  }
+
+  /** Remember that the user deleted an event, or with `dateIso` one date of it, that was only deleted here: its calendar still has it. */
+  private rememberDeleted(ev: CalendarEventRecord, what: { readonly dateIso?: string; readonly seriesUid?: string | undefined } = {}): void {
+    if (!ev.subscriptionId && !CalendarStore.isFromEnvironment(ev)) return;
     this.db.query(
       `INSERT INTO mod_calendar_deleted (event_id, calendar_id, dates_json) VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN NULL ELSE json_array(?3) END)
        ON CONFLICT(event_id) DO UPDATE SET
          dates_json = CASE WHEN ?3 IS NULL OR dates_json IS NULL THEN NULL ELSE json_insert(dates_json, '$[#]', ?3) END`,
-    ).run(CalendarStore.seriesIdOf(ev), ev.calendarId, dateIso ?? null);
+    ).run(CalendarStore.deletedId(ev, what.seriesUid), ev.calendarId, what.dateIso ?? null);
   }
 
-  /** An event of a feed without what the user deleted of it. Undefined when nothing is left. */
-  private withoutDeleted(inFeed: ParsedIcsEvent): ParsedIcsEvent | undefined {
+  /** What the user deleted of an event: `dates_json` lists the dates of a series, without it the whole event. */
+  private deletedOf(id: string): { readonly dates_json: string | null } | null {
+    return this.db.query<{ dates_json: string | null }, [string]>('SELECT dates_json FROM mod_calendar_deleted WHERE event_id = ?').get(id);
+  }
+
+  /** An event of a feed or a CalDAV calendar without what the user deleted of it. Undefined when nothing is left. */
+  private withoutDeleted(inFile: ParsedIcsEvent): ParsedIcsEvent | undefined {
     // An event without a UID is known by what it says, so that it can be told apart at the next sync.
-    const ev = { ...inFeed, id: inFeed.id ?? icsEventId(inFeed.calendarId, JSON.stringify(inFeed)) };
-    const deleted = this.db.query<{ dates_json: string | null }, [string]>(
-      'SELECT dates_json FROM mod_calendar_deleted WHERE event_id = ?',
-    ).get(CalendarStore.seriesIdOf(ev));
+    const ev = { ...inFile, id: inFile.id ?? icsEventId(inFile.calendarId, JSON.stringify(inFile)) };
+    const deleted = this.deletedOf(CalendarStore.seriesIdOf(ev));
     if (!deleted) return ev;
     if (deleted.dates_json === null) return undefined;
     const dates = JSON.parse(deleted.dates_json) as string[];
@@ -2535,7 +2548,9 @@ export class CalendarStore {
         if (resolvedHref === null) continue;
         uidsByHref.set(resolvedHref, icsUids(res.icsData));
         const parsed = parseIcsEvents(res.icsData, calendarId, acc?.id, localZone);
-        for (const ev of parsed) {
+        for (const inFile of parsed) {
+          const ev = acc ? inFile : this.withoutDeleted(inFile);
+          if (!ev) continue;
           if (ev.id) storedIds.add(ev.id);
           try {
             storedIds.add(this.upsert({
@@ -2778,6 +2793,10 @@ export class CalendarStore {
           const id = cleanItemId ? gcalEventId(safeCalendarId, cleanItemId, accountId) : undefined;
           const isOver = endMs + (item.start?.dateTime ? 0 : DAY_MS) <= nowMs;
           if (isOver && !(id && this.get(id))) return;
+          if (id && !accountId) {
+            if (this.deletedOf(id)) return;
+            if (item.recurringEventId && this.deletedOf(gcalEventId(safeCalendarId, item.recurringEventId))) return;
+          }
           this.upsert({
             ...(id && cleanItemId ? { id, remoteUid: cleanItemId } : {}),
             calendarId: safeCalendarId,
@@ -2949,7 +2968,7 @@ export class CalendarStore {
       }
     }
     this.db.transaction(() => {
-      this.rememberDeleted(stored, dateIso);
+      this.rememberDeleted(stored, { dateIso });
       if (changed) this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
       const current = series ? this.get(series.id) : null;
       if (!current) return;
@@ -2981,7 +3000,7 @@ export class CalendarStore {
     }
     this.assertNotDisposed();
     return this.db.transaction(() => {
-      this.rememberDeleted(stored);
+      this.rememberDeleted(stored, { seriesUid });
       if (seriesUid) {
         this.db.query('DELETE FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ?')
           .run(seriesUid, stored.calendarId, stored.accountId ?? null);

@@ -57,7 +57,7 @@ const MOD_CALENDAR_V2_ACCOUNT_EVENTS = `
    WHERE account_id IS NOT NULL AND account_id NOT IN (SELECT id FROM mod_calendar_accounts);
 `;
 
-// The events the user deleted that their feed still has: `dates_json` lists the deleted dates of a series, NULL is the whole event.
+// The events the user deleted here that their feed or calendar still has: `dates_json` lists the deleted dates of a series, NULL is the whole event.
 const MOD_CALENDAR_V4_DELETED_DDL = `
   CREATE TABLE IF NOT EXISTS mod_calendar_deleted (
     event_id TEXT PRIMARY KEY,

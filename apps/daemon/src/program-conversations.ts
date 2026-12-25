@@ -54,7 +54,11 @@ interface OpenProgram {
   readonly conversations: Promise<StoredConversations>;
   uses: number;
   closing?: ReturnType<typeof setTimeout> | undefined;
+  /** It ends with its last use instead of waiting for another one. */
+  endsUnused?: boolean;
 }
+
+const keyOf = (program: Program): string => `${programKey(program.driverId, program.acpAgentId)} ${program.profileId ?? ''}`;
 
 async function isFolder(path: string): Promise<boolean> {
   return stat(path).then((found) => found.isDirectory(), () => false);
@@ -142,6 +146,8 @@ export class ProgramConversations {
         failed.push({ id, reason: reason || 'The conversation could not be imported.' });
       }
     });
+    // An agent has opened what it handed over. It must not hold a conversation that goes on here.
+    if (program.driverId === 'acp') this.endUnused(program);
     return { imported, failed };
   }
 
@@ -179,7 +185,7 @@ export class ProgramConversations {
     request: (conversations: StoredConversations) => Promise<T>,
   ): Promise<T> {
     if (this.daemon.live.daemonStopped) throw new Error('GoodVibes is stopping.');
-    const key = `${programKey(program.driverId, program.acpAgentId)} ${program.profileId ?? ''}`;
+    const key = keyOf(program);
     let entry = this.open.get(key);
     if (!entry) {
       const driver = this.daemon.drivers.get(program.driverId);
@@ -211,8 +217,20 @@ export class ProgramConversations {
       return;
     }
     if (entry.uses > 0) return;
+    if (entry.endsUnused) {
+      this.close(key, entry);
+      return;
+    }
     entry.closing = setTimeout(() => this.close(key, entry), KEPT_OPEN_MS);
     unrefTimer(entry.closing);
+  }
+
+  private endUnused(program: Program): void {
+    const key = keyOf(program);
+    const entry = this.open.get(key);
+    if (!entry) return;
+    entry.endsUnused = true;
+    if (entry.uses === 0) this.close(key, entry);
   }
 
   private close(key: string, entry: OpenProgram): void {

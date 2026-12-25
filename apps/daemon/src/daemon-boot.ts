@@ -965,6 +965,10 @@ export function createDaemonDrivers(deps: {
         assertBareAcpAllowed(probe?.acpAgentId);
         return acpAgentDriver(probe?.acpAgentId).probeModels();
       },
+      openConversations: async (asked) => {
+        assertBareAcpAllowed(asked.acpAgentId);
+        return acpAgentDriver(asked.acpAgentId).openConversations(asked);
+      },
       startSession: async (sessionOpts) => {
         const onModels = (models: readonly ProgramModel[]): void =>
           harnessProviderService.noteModels('acp', models, { acpAgentId: sessionOpts.acpAgentId });

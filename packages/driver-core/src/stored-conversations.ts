@@ -112,7 +112,7 @@ export class StoredMessages {
   constructor(private readonly maxChars = MAX_KEPT_CHARS) {}
 
   user(sent: string, at: number | undefined, attached: readonly AttachmentRecord[] = []): void {
-    const content = withoutHandoffPrefix(sent);
+    const content = asWritten(sent);
     if (!content.trim() && attached.length === 0) return;
     const attachments = attached.slice(0, MAX_ATTACHMENTS);
     const message = this.begin('user', at, attachments);
@@ -310,12 +310,12 @@ export class StoredMessages {
   }
 }
 
-const HANDOFF_SECTION = /^\s*<(system_context|prior_conversation_handoff)>\n[\s\S]*?\n<\/\1>\s*/;
+const OWN_SECTION = /^\s*<(system_context|prior_conversation_handoff|goodvibes_level)>\n[\s\S]*?\n<\/\1>\s*/;
 
-/** A message as the user wrote it, without what `formatHandoffPrefix` once put in front of it. */
-function withoutHandoffPrefix(message: string): string {
+/** A message as the user wrote it, without what GoodVibes once put in front of it for the program. */
+function asWritten(message: string): string {
   let words = message;
-  while (HANDOFF_SECTION.test(words)) words = words.replace(HANDOFF_SECTION, '');
+  while (OWN_SECTION.test(words)) words = words.replace(OWN_SECTION, '');
   return words;
 }
 

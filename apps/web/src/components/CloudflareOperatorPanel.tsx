@@ -124,6 +124,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const trimmedPolicyId = policyId.trim();
   const newAppName = (accessAppName ?? DEFAULT_APP_NAME).trim();
   const newPolicyName = (policyName ?? DEFAULT_POLICY_NAME).trim();
+  const newPolicyEmail = policyEmail.trim();
   const appChanges = {
     ...(accessAppName?.trim() ? { name: accessAppName.trim() } : {}),
     ...(accessAppDomain.trim() ? { domain: accessAppDomain.trim() } : {}),
@@ -698,7 +699,8 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !newPolicyName}
+              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !newPolicyName || !newPolicyEmail}
+              title={newPolicyEmail ? undefined : 'Enter the email this policy is for'}
               onClick={() => void runOp(
                 'cloudflare.access.policies.create',
                 () => callWithStepUp('cloudflare.access.policies.create', {
@@ -707,7 +709,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
                   policy: {
                     name: newPolicyName,
                     decision: policyDecision ?? 'allow',
-                    include: policyEmail.trim() ? [{ email: { email: policyEmail.trim() } }] : [{ everyone: {} }],
+                    include: [{ email: { email: newPolicyEmail } }],
                   },
                 }),
                 'Created Access policy',

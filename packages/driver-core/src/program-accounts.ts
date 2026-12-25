@@ -18,6 +18,8 @@ export interface AccountStart {
   readonly fields: Readonly<Record<string, string>>;
   /** The folder with the sign-in and conversations, where the user has set another one than the program's own. */
   readonly folder?: string | undefined;
+  /** The profile of Antigravity that a setting named up to 4.3. */
+  readonly profile?: string | undefined;
   /** Another one means that the program has to be started again for the settings to count. */
   readonly fingerprint: string;
 }

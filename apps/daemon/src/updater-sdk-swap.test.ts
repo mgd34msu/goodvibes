@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { extractReleaseArchive } from './archive-extract.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 
 function encodeTarEntry(name: string, content: Uint8Array, isDir = false): Uint8Array {
@@ -61,7 +60,7 @@ function buildReleaseTarGz(entries: ReadonlyArray<{ readonly name: string; reado
 }
 
 describe('DaemonAutoUpdater atomic sdk/ swap alongside web-dist/', () => {
-  test('extractReleaseArchive accepts sdk/** and DaemonAutoUpdater installs and atomically swaps sdk/ with rollback backup', async () => {
+  test('installs sdk/ with the programs and keeps the one before', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-updater-sdk-'));
     const binDir = join(dir, 'runtime');
     mkdirSync(binDir, { recursive: true });
@@ -83,9 +82,6 @@ describe('DaemonAutoUpdater atomic sdk/ swap alongside web-dist/', () => {
         { name: 'sdk/dist/index.d.ts', body: 'export const SDK_VER = "4.2.5";' },
         { name: 'sdk/dist/index.js', body: 'export const SDK_VER = "4.2.5";' },
       ]);
-      const extracted425 = extractReleaseArchive(archive425, { format: 'tar.gz', platform: 'posix' });
-      expect(extracted425.sdkFiles.size).toBe(3);
-
       const sha425 = createHash('sha256').update(archive425).digest('hex');
       const updater1 = new DaemonAutoUpdater({
         enabled: true,

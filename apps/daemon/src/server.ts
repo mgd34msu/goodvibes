@@ -101,7 +101,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
-import { letGoOfFormerAccounts, takeOverNamedAccount } from './former-accounts.ts';
+import { letGoOfFormerAccounts, takeOverNamedAccounts } from './former-accounts.ts';
 import { keepOneKeyEach } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
@@ -1032,8 +1032,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
-    takeOverNamedAccount({ dataDir, sink });
     // The version before still needs all it had when a start that only checks fails.
+    if (!options.checkStartOnly) takeOverNamedAccounts({ dataDir, secrets, sink });
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
         keepOneKeyEach({ dataDir, secrets, sink });
@@ -1107,7 +1107,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const program = modelChoices.programOf(session);
       return programAccounts.refusal(program, session.projectId) === undefined
         && hasConversation(programAccounts.conversationPlace(program), conversation);
-    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true, channelReplies);
+    }, {
+      stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
+      goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
+    }, channelReplies);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1876,6 +1879,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }
 }
 
+export { CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,

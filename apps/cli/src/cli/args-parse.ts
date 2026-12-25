@@ -265,8 +265,9 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     '  goodvibes doctor routing',
   ].join('\n'),
   service: [
-    'goodvibes service <print|status|check|install|start|stop|restart|uninstall> [systemd|launchd]',
+    'goodvibes service <print|status|check|install|start|stop|restart|refresh|uninstall> [systemd|launchd]',
     'Manages the user-level background daemon service.',
+    '`refresh` is for after an installation: once the running replies are finished, it starts the GoodVibes that runs again with the installed version, however it was started.',
   ].join('\n'),
   mcp: [
     'goodvibes mcp [list|serve|import|add|change|remove <id>|repin <server>|oauth <server>] — Manage MCP servers, tool schema pins, OAuth, or MCP stdio',
@@ -997,7 +998,7 @@ export function generateShellCompletion(shell: string): string {
   if (shell === 'fish') {
     return [
       ...Object.keys(SUBCOMMAND_ALIASES).map((c) => `complete -c goodvibes -n "__fish_use_subcommand" -a "${c}"`),
-      'complete -c goodvibes -n "__fish_seen_subcommand_from service" -a "print status check install start stop restart uninstall"',
+      'complete -c goodvibes -n "__fish_seen_subcommand_from service" -a "print status check install start stop restart refresh uninstall"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from ps fleet" -a "list inspect stop clean wait"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from mcp" -a "list serve import add change remove repin oauth"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from plugin" -a "status reload panel run unload bundles init validate sign verify trust"',
@@ -1046,7 +1047,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes mcp [list|serve|import|add|change|remove|repin|oauth] Manage MCP servers, tool pins, OAuth, or MCP stdio server',
     '  goodvibes plugin <status|reload|bundles|init|validate|sign|verify|trust> Manage plugins & signed bundles',
     '  goodvibes setup | auth | doctor [explain|routing|hooks] [--strict] | status',
-    '  goodvibes service <print|status|check|install|start|stop|restart|uninstall>',
+    '  goodvibes service <print|status|check|install|start|stop|restart|refresh|uninstall>',
     '  goodvibes providers|models [list|current|use <m>|discover <p>] | drivers | sessions [list|show|export|resume|import]',
     '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
     '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',

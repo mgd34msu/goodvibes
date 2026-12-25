@@ -16,7 +16,7 @@ Most AI coding tools live inside a single terminal tab: close the tab and work s
 
 Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
 
-Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings, sign-in and accounts.
+Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), your own proxies and model servers, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings and sign-in.
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete v4.4.0 release notes.
 
@@ -163,7 +163,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
 | [docs/migration-v3.md](docs/migration-v3.md) | One-way read-only migration from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) to v4 (`~/.goodvibes/v4/`) and `--archive-v3` |
 | [docs/terminal-app.md](docs/terminal-app.md) | Interactive TUI guide, workspace modals, keyboard shortcuts, Work Tree, and themes |
-| [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, custom `providers.json`, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
+| [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, your own proxies and model servers, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
 | [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, System One / Jev decision batteries, bounded shell AST walker, `never-run` rails, and exposure taint |
 | [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | Web UI loopback auto-connect, Tauri Desktop app, Multi-Host Pool, QR pairing, Noise-NK E2EE relay, WebAuthn step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node |
 | [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 37 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
@@ -179,6 +179,8 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 
 [MIT](LICENSE).
 
+What else is built into GoodVibes, under which licenses and where its source is: an installed GoodVibes has the list and all license texts in `~/.goodvibes/v4/runtime/web-dist/licenses`, the desktop packages in their folder `licenses`. The list begins with how to use your own version of the parts under the LGPL ([`licenses/LIST.txt`](licenses/LIST.txt)).
+
 <!-- source: docs/README.md -->
 # GoodVibes v4 Documentation
 
@@ -192,7 +194,7 @@ Welcome to the GoodVibes v4.4.0 documentation. Every guide below reflects the li
 ## Using GoodVibes
 
 - [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, 73 declarative slash commands, collision-free keyboard shortcuts, Work Tree inspection, `--ssh` remote workspaces, inline shell (`!` / `!!`), and 14 bundled themes.
-- [Providers, Models & Subscriptions](providers-and-models.md) — 54 built-in providers, custom `~/.goodvibes/v4/providers.json`, live `models.dev` catalog refresh, local runtime discovery, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` failover pools, persisted defaults, all 7 `AgentDriver` harnesses, and working with Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents.
+- [Providers, Models & Subscriptions](providers-and-models.md) — 54 built-in providers, connections to your own proxies and model servers, live `models.dev` catalog refresh, local runtime discovery, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` failover pools, persisted defaults, all 7 `AgentDriver` harnesses, and working with Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents.
 - [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, 22 core security / 84 total System One / Jev decision batteries, bounded shell AST walker & `ProductReachProbe`, `never-run` hard safety rails, managed policy, and persistent exposure taint boundaries.
 - [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI with local loopback browser auto-connect, Tauri v2 Desktop shell, Multi-Host Connection Pool, QR device pairing, zero-knowledge Noise-NK E2EE relay, WebAuthn passkey step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node.
 - [Opt-In Modules, MCP & Extensibility](modules-and-mcp.md) — Directory of all 37 opt-in `defineModule(...)` modules, MCP pinning / OAuth 2.1 / elicitation / Gateway, skills, hooks, and Ed25519-signed QuickJS-isolated plugin bundles.
@@ -257,6 +259,20 @@ Ensure `~/.local/bin` is on your `PATH`.
 
 ---
 
+## Updating
+
+Both kinds of installation are updated from GoodVibes itself:
+
+- **Terminal app:** `/settings`, part **System**, shows the installed and the newest version. **Update to the Newest Version** installs it, and so does `/update`. `/update check` only looks.
+- **Web app:** **Settings → Diagnostics & Health → Daemon Ops & Power** shows the version. **Check Updates** looks for a new one, and **Update** installs it.
+
+The update waits until the running replies are finished. Then the service installs the new version and starts again, and each app says how far it is and how it ended. If the new version doesn't start, or crashes three times in a row soon after its start, the previous one comes back. Everything you did since the update is still there then. What the previous version has no place for, such as a setting that only the new one has, stays in a file named `goodvibes.db.from-…` in the data folder. The next version that works takes it over and removes the file. A terminal window that is open keeps its own version until you open it again.
+
+- **A release** is replaced by the newest release, after its checksum was verified and each of its programs was started once with `--version`. If one doesn't run on this computer or is another version, the installed release stays, and the message says why. This works while automatic updates are off, too.
+- **A Git checkout** gets the newest commit of its branch, as with `git pull --ff-only`, with its packages, its commands and, when you have built it, its web app. If you changed files in the checkout or it has commits of its own, nothing there is touched, and GoodVibes tells you so. The previous version also comes back when the new one can't load a module you have enabled. When an update is cut off, by a power cut for example, the next start of GoodVibes finishes it first, or brings the previous version back. The service must have been started with the `goodvibes` command or as a [background service](#background-daemon-service-management).
+
+---
+
 ## First-Time Launch & Onboarding
 
 1. **Start the daemon** (or let `goodvibes` auto-start a local daemon):
@@ -277,7 +293,7 @@ Ensure `~/.local/bin` is on your `PATH`.
    ```
    Opening `http://localhost:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
 4. **Authenticate a provider or subscription:**
-   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, **Codex** or another agent program, or to store an encrypted API key for any of the **54 built-in providers** (or custom providers in `~/.goodvibes/v4/providers.json`).
+   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, **Codex** or another agent program, or to store an encrypted API key for any of the **54 built-in providers** (or a connection to a proxy or model server of your own).
    - Run `/model` to pick your default model (automatically persisted in `model.default` across restarts).
    - Run `/setup` (or `goodvibes setup`) for the guided multi-topic Onboarding Wizard.
 
@@ -381,6 +397,8 @@ goodvibes --ssh user@host    # Remote SSH workspace session (native driver, remo
 goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared state)
 ```
 
+The folder you start in becomes a project. In a folder below a project you already have, GoodVibes uses that project (the nearest one above) and works in the folder you are in. A project in your home folder counts only for the home folder itself.
+
 ---
 
 ## Screen Layout & Chat Ergonomics
@@ -408,16 +426,16 @@ Every management slash command opens a live, borderless two-column modal instead
 
 | Command | Modal | What You Can Do |
 | --- | --- | --- |
-| `/settings` (`/config`) | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles |
+| `/settings` (`/config`) | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles. **Background Schedules & Watchers** under Automation turns all schedules and file watchers off and on |
 | `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence. With another agent program, the models that program lists for your account, and under **Model options…** what can be set for the one in use |
-| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`), the sign-ins of other agent programs (`claude-code`, `antigravity`, `codex`, ACP agents), encrypted API key entry across all 54 built-in + custom providers, local runtime probes, and live refresh |
+| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`), the sign-ins of other agent programs (`claude-code`, `antigravity`, `codex`, ACP agents), encrypted API key entry for all 54 built-in providers, connections to your own proxies and model servers, local runtime probes, and live refresh |
 | `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) with automatic `drivers.default` persistence; install (`i`) and update (`u`) Claude Code and Antigravity; open the [accounts and settings](providers-and-models.md#accounts-and-settings-of-a-program) of a program (`a`), which are also under `/settings`; import a program's conversations (`o`) |
 | `/autonomy`, `/mode` | **Autonomy Slider** | 6-stop Autonomy Slider (`off`, `low`, `medium`, `high`, `max`, `yolo`) with explicit YOLO confirmation |
 | `/permissions`, `/rules`, `/exposure` | **Permissions & Safety** | Inspect/revoke durable allow/deny rules, add/remove `never-run` hard-deny patterns, and clear session taint exposure |
-| `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit |
+| `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit. In a folder you trust (`t`) Git hooks run on your commits; the window shows which one runs and stops it (`x`). See [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) |
 | `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot. With another agent program, `/compact` lets that program shorten its own conversation |
 | `/usage` (`/cost`) | **Usage** | Cost and tokens of the past 24 hours, 7, 30 or 90 days by program, model, day, project and conversation; own prices (`p`); leave a program out (`Space`) or a model (`x`). See [Usage History](providers-and-models.md#usage-history) |
-| `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers |
+| `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server or give it a key when it asks for it (`Enter`), and sign out (`Ctrl+X`) |
 | `/modules` | **Opt-In Modules** | Search and live-toggle all 37 opt-in modules |
 | `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, create a new session (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`) |
 | `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
@@ -425,7 +443,7 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/setup` (`/onboarding`) | **Onboarding & Setup Wizard** | Guided first-run provider, model, and workspace setup |
 | `/bookmarks` | **Bookmarks & Saved Blocks** | Browse, copy, and manage saved transcript snippets |
 | `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
-| `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`) |
+| `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`). `→` opens an item with its whole text, which scrolls. In `/memory` the text you type filters the list, and the row below it searches the memories for any of the words and for similar ones. In `/work`, `Enter` opens the contract. There you reword, drop and add criteria, which gives it new rounds, choose the candidates and run it, and see how far its attempts are |
 
 ### Additional Daily-Driver & Power Slash Commands
 
@@ -433,7 +451,7 @@ Every management slash command opens a live, borderless two-column modal instead
 - **Fleet & Multi-Host**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host` — list discovered cluster hosts or switch the active daemon host)
 - **Workspace & Checkpoints**: `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
 - **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
-- **Plugins & System**: `/panels` (`/panel` — list, render, or invoke actions on plugin UI panels), `/reload` (hot-reload plugins and refresh daemon state), `/tailscale`, `/bug`, `/status`, `/update`, `/quit` (`/exit`)
+- **Plugins & System**: `/panels` (`/panel` — list, render, or invoke actions on plugin UI panels), `/reload` (hot-reload plugins and refresh daemon state), `/tailscale`, `/bug`, `/status`, `/update` ([update GoodVibes](installation.md#updating); `/update check` only shows the installed and the newest version), `/quit` (`/exit`)
 
 ---
 
@@ -455,12 +473,13 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Alt+Up` or click | Select a Work Tree row (`↑/↓` move, `Enter` or a second click opens, `←/→` fold and unfold, `n` next problem, `y` copy, `s` save, `b` bookmark, `Esc` back) |
 | `Alt+E` or `Ctrl+G E` | Open composer draft in `$VISUAL` / `$EDITOR` |
 | `Shift+Enter` or `Ctrl+J` | Insert newline in composer |
-| `Ctrl+V`, `Ctrl+Shift+V` or `Shift+Insert` | Paste text or an image (native sessions send images with the message; Linux needs `wl-clipboard` or `xclip`; over SSH use your terminal's own paste, text only) |
+| `Ctrl+V`, `Ctrl+Shift+V` or `Shift+Insert` | Paste text or an image (native sessions send images with the message; Linux needs `wl-clipboard` or `xclip`; over SSH use your terminal's own paste, text only). With `--inline` and `--accessible`, paste with your terminal too: several lines stay one message and go out with `Enter`. With `--accessible`, `Ctrl+C` throws them away |
 | `Ctrl+U` / `Ctrl+W` / `Alt+D` / `Alt+K` / `Ctrl+Y` / `Alt+Y` | Emacs Kill Ring editing (kill-to-start, kill-word, kill-line, yank, yank-pop) |
 | `Shift+Arrows` | Keyboard text selection (`y` copy, `Esc` clear) |
 | `?` (empty composer) | Open Keyboard Shortcuts modal |
 | `y` / `a` / `w` / `A` / `n` (pending approval, empty composer) | Approve once / session / workspace / always / deny |
-| `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message |
+| A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
+| `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
 | `Ctrl+D` (empty composer) | Exit TUI |
 
 ### Leader Chords (`Ctrl+G`)
@@ -482,7 +501,7 @@ Every modal with a live search box routes **all printable characters directly in
 - **All search modals:** `Ctrl+U` clears search · `Esc` clears/steps back/closes · `↑/↓` / `PgUp/PgDn` / `Home/End` navigate · `Enter` activates
 - **Model Workspace:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers & Auth
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
-- **MCP Workspace:** `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
+- **MCP Workspace:** `Enter` sign in to the server, give it the key it needs, or reconnect it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit, with its key or variables · `Ctrl+D`/`Del` remove, also a key or variable in the form · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
 
 ---
@@ -511,9 +530,25 @@ GoodVibes v4.4.0 supports **54 built-in native providers**, custom user-defined 
 3. **Local loopback runtime probing**: Discovers running local models on **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), **llama.cpp** (`127.0.0.1:8080`), **vLLM** (`127.0.0.1:8000`), and **SGLang** (`127.0.0.1:30000`) (`free` / local tier — never misclassified as paid subscriptions).
 4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in WebUI / Desktop.
 
-### Custom Providers (`~/.goodvibes/v4/providers.json`)
+### Keys
 
-Add private gateways, self-hosted inference servers, or OpenAI/Anthropic/Gemini-compatible endpoints in `~/.goodvibes/v4/providers.json` (JSON array or `{ "providers": [...] }`):
+A provider has one key or one sign-in; a new one takes its place. Keys are typed in under **Settings → Providers** or in `/providers` and stored encrypted. When a provider refuses its key or allows no more requests for now, the lists there say `refused` or `rate limited until …` beside it, and so does `goodvibes providers`. After a short rate limit GoodVibes waits and asks again by itself.
+
+### Connections to Your Own Proxies and Model Servers
+
+A proxy (LiteLLM and others) or a model server of your own is a connection. In the web app connections are under **Settings → Providers → Connections**, in the terminal app at the top of `/providers`. **Add a connection** needs an address on this computer, in your network or on the internet, and a key if the server wants one:
+
+- The address may be written short (`localhost:4000`) or copied from an example request. GoodVibes finds out the format (OpenAI, Anthropic or Gemini) and adds `/v1` where it is needed.
+- When you save, GoodVibes reads the list of models of the address and says how many there are, or why it could not read them. Type in the names of the models if there is no list. A connection is also saved when its server does not answer.
+- Its models are in the model picker at once, as `<id>/<model>`. The id is made from the name when you add the connection and stays when you change the name.
+- **Test** asks the server whether it answers and takes the key. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
+- The key is stored encrypted, not in the file.
+
+The agent lists connections with `connections_list`, and adds, changes and removes them with `connections_change`. The second one counts as a network action at your autonomy level.
+
+### The File of the Connections (`~/.goodvibes/v4/providers.json`)
+
+Connections are kept in `~/.goodvibes/v4/providers.json` (JSON array or `{ "providers": [...] }`). You can also write them there yourself. They then show up in the settings, and fields GoodVibes does not know stay as they are:
 
 ```json
 {
@@ -531,8 +566,9 @@ Add private gateways, self-hosted inference servers, or OpenAI/Anthropic/Gemini-
 ```
 
 - Supported `protocol` values: `"openai"` (default), `"anthropic"`, or `"gemini"`.
-- Set `"localOnly": true` for loopback-only servers.
-- Custom provider IDs must not collide with built-in provider IDs, the reserved `multi` prefix, or contain `/`, `:`, or whitespace. All base URLs pass canonical service-URL SSRF validation.
+- `apiKeyEnv` names an environment variable or a stored key. Leave it out if the server needs no key. A key that you type in the settings is used instead of it.
+- An id must not be that of a built-in provider or `multi`, and must not contain `/`, `:`, or whitespace. An entry that can't be used is shown in the settings with the reason.
+- The address must be `http` or `https`. Addresses that give out the credentials of a cloud machine are refused.
 
 ### Provider-First Navigation & Separated Search
 
@@ -594,6 +630,18 @@ Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Mod
 
 ---
 
+## Pictures and PDFs
+
+GoodVibes' own agent gives a model every file in the fullest form it reads, whether you attached it, the agent opened it or a tool returned it. Files are read and converted on your machine.
+
+- **Pictures**: PNG and JPEG go as they are. Other formats, such as HEIC, AVIF, TIFF, BMP, GIF and WebP, become a PNG or JPEG when the provider does not take them, with a picture for each page of a TIFF. A photo that says how it is to be turned goes to the model upright. The web app shows all of them in the chat, too, a TIFF page by page.
+- **PDFs**: A model that reads PDFs gets the file itself. A model that reads pictures gets every page as a picture together with its text. A model that reads only text gets the text page by page, and the chat says which pages are only scans, also of earlier PDFs when a chat goes on with such a model.
+- **Long PDFs**: When not all pages fit into the model, the chat says up to which page it went. The agent can read the rest with its `read` tool, which takes a range of pages.
+- **What a model reads**: This comes from `models.dev`, from the provider's own list and, for Ollama and LM Studio, from the server. When none of them says it, a picture is tried and a PDF goes as text; once such a model has taken a picture, it also gets the pages of PDFs as pictures.
+- **When a provider refuses a file**: The message goes out again with the next simpler form. If none is left, the model and you are told what is missing and why.
+
+---
+
 ## Streaming Resilience Across All 4 Native Wire Protocols
 
 All four native streaming adapters (`openai`, `openai-responses`, `anthropic`, `google`) use `classifyResponseStream` to inspect `Content-Type` case-insensitively and peek leading bytes without full-body buffering. Backends or proxies that return SSE frames (`event:` / `data:`) with missing or mismatched `Content-Type` headers (including `chatgpt.com/backend-api/codex/responses`) stream live without JSON parse failures.
@@ -632,9 +680,9 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your compu
   - **Fast mode that did not run**: When Claude Code answers at normal speed although fast mode is on, one line says why.
   - **The autonomy level comes first**: At Off, OpenCode always answers with its plan agent. A mode of an ACP agent that allows more than your autonomy level cannot be picked.
 - **Messages while it works**: `/steer` in the terminal app and `Ctrl+Enter` in the web app put a message into the running reply. GoodVibes' own agent stops its reply for it and goes on from your message, with everything it did so far. Claude Code and OpenCode 2 move commands and helpers they are waiting for to the background, so they read it at once. When a program cannot take a message, it stays in the input box with the reason.
-- **Pictures and files**: Attachments go to every program, also while it works. Pictures are sent as pictures, other files by their path, and short texts also in full. With a Word, Excel or PowerPoint file (`.docx`, `.xlsx`, `.pptx`, up to 16 MB) goes a text file with what it says, because most programs cannot open these themselves. Claude Code also gets PDFs as documents, up to 28 MB and 100 pages in one conversation; after that by their path. Antigravity also gets sound up to 20 MB, text files up to 1 MB and PDFs, and refuses a picture larger than 10 MB. The files it asks GoodVibes for must be in the session's folders or attached.
-- **Model, program and options**: You can change them at any time. A running reply ends as it began; the change applies from the next message. Only Codex takes another speed for a message you put into the running reply. For another autonomy level, folder or list of MCP servers, and in some programs for another model or option, the program has to start again. When that, or a switch to another program or account, would end work it still does in the background, your next message is held back, and you see what would be lost. Once the work is done or you have stopped it, the message goes along with the one after it. A server it has started holds nothing back, because it is never done: it ends when the program starts again. Changed instructions and additional folders wait for the end of the work by themselves. An ACP agent gets the additional folders of a session when it says that it takes them.
-- **Importing conversations**: **Import conversations** lists what you have begun in Claude Code, Codex, OpenCode, Muse and ACP agents outside GoodVibes, newest first. In the web app it is beside a project, in a new conversation and in the settings of the program; in the terminal app press `Ctrl+O` in `/sessions` or `o` in `/drivers`; `goodvibes sessions import` does the same from the command line. The list shows the project's folder, or all folders. Pick one to import and open it, or several at once. You get what you and the program said, its thinking and its tool calls, with their times where the program keeps them, and your next message goes on in the same conversation of the program. A folder that is no project yet becomes one. The original is not changed, and each conversation is in GoodVibes only once. When you use a program with several accounts, the list has the conversations of all that are on and names the account; an imported conversation goes on with that one. Accounts that share their conversations have them in the list once. A very long conversation comes over with its newest part, and a line at its beginning says how much is missing. Nothing is read before you open the list, and a program your organization does not allow is not asked. Claude Code's conversations are read from its files through Anthropic's Agent SDK, without starting it; the other programs start to give their list. An older version of Muse gives none, nor does an ACP agent that does not offer it. Some ACP agents can go on in a conversation without telling what was said in it; the row says that before you import. When a conversation of an ACP agent works in other folders as well, its row names them, and they are attached to the imported conversation. Where an ACP agent can delete its conversations, you can do that in the list too.
+- **Pictures and files**: Attachments go to every program, also while it works. Pictures are sent as pictures, other files by their path, and short texts also in full. With a Word, Excel or PowerPoint file (`.docx`, `.xlsx`, `.pptx`, up to 16 MB) goes a text file with what it says, because most programs cannot open these themselves. A picture in HEIC, AVIF, TIFF, BMP or ICO goes as a PNG or JPEG, with a picture for each page of a TIFF; the original stays beside it. Claude Code also gets PDFs as documents, up to 28 MB and 100 pages in one conversation; after that by their path. A PDF that an MCP server returns through GoodVibes comes as the text and the pictures of its pages, with the path of the file for the pages that do not fit. Antigravity also gets sound up to 20 MB, text files up to 1 MB and PDFs, and refuses a picture larger than 10 MB. The files it asks GoodVibes for must be in the session's folders or attached.
+- **Model, program and options**: You can change them at any time. A running reply ends as it began; the change applies from the next message. Only Codex takes another speed for a message you put into the running reply. For another autonomy level, folder or list of MCP servers, and in some programs for another model or option, the program has to start again. When that, or a switch to another program, would end work it still does in the background, your next message is held back, and you see what would be lost. Once the work is done or you have stopped it, the message goes along with the one after it. A server it has started holds nothing back, because it is never done: it ends when the program starts again. Changed instructions and additional folders wait for the end of the work by themselves. An ACP agent gets the additional folders of a session when it says that it takes them.
+- **Importing conversations**: **Import conversations** lists what you have begun in Claude Code, Codex, OpenCode, Muse and ACP agents outside GoodVibes, newest first. In the web app it is beside a project, in a new conversation and in the settings of the program; in the terminal app press `Ctrl+O` in `/sessions` or `o` in `/drivers`; `goodvibes sessions import` does the same from the command line. The list shows the project's folder, or all folders. Pick one to import and open it, or several at once. You get what you and the program said, its thinking and its tool calls, with their times where the program keeps them, and your next message goes on in the same conversation of the program. A folder that is no project yet becomes one. The original is not changed, and each conversation is in GoodVibes only once. A very long conversation comes over with its newest part, and a line at its beginning says how much is missing. Nothing is read before you open the list, and a program your organization does not allow is not asked. Claude Code's conversations are read from its files through Anthropic's Agent SDK, without starting it; the other programs start to give their list. An older version of Muse gives none, nor does an ACP agent that does not offer it. Some ACP agents can go on in a conversation without telling what was said in it; the row says that before you import. When a conversation of an ACP agent works in other folders as well, its row names them, and they are attached to the imported conversation. Where an ACP agent can delete its conversations, you can do that in the list too.
 - **Task list**: The list a program keeps of its steps is shown as the plan.
 - **Its own commands**: Type `/` to see them after the program has run once in the folder. A command goes to the program alone, as the next message. `/compact` lets the program shorten its own conversation. An ACP agent that has no such command starts again from a shortened transcript.
 - **Long conversations**: Each program shortens its conversation by itself before the model's memory is full. Codex from 0.164 and OpenCode from 2.3.1 write the summary while they go on working, so that you do not wait for it. Codex does this only with OpenAI's own models. GoodVibes turns it on there, unless your settings of Codex say something about `features.async_compaction`. In OpenCode it is on unless your settings turn `compaction.background` off.
@@ -651,40 +699,39 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your compu
 - **MCP servers of Codex and Claude Code that need a sign-in**: When a server from the program's own settings needs one, a line in the reply names it. **Sign in** opens the server's page. On another device the browser ends on an address that does not load there: copy that address and paste it into GoodVibes. Claude Code does this in the running conversation, so when it has been closed, send it a message first. **Do not use this server in GoodVibes** leaves the server out from the next start of the program on, without changing the program's own settings; the line and the program's row under **Settings → Providers** bring it back. It is missing when the program cannot leave out a server with that name. **Do not tell me again** only stops the line. In the terminal app, select the line and press `Enter`.
 - **MCP servers of Antigravity**: Its first message waits until the MCP servers of `~/.gemini` have started, for 10 seconds at most. Stop ends the wait, and the message is not sent.
 - **Work that goes on after Antigravity's answer**: The reply stays open while a helper works or a command it started still runs, and what Antigravity says about the result belongs to it. Your messages reach it during that time. After 30 minutes of nothing but a running command the reply ends, and the command goes on by itself. A server it started does not keep the reply open. Stop ends the reply and that work: Antigravity has 15 seconds to end the reply, and after that GoodVibes ends the program.
-- **After an update, a crash or a restart**: A reply that was cut off goes on by itself: GoodVibes asks the program to continue where it left off. It does not when you had stopped the reply or its work in the background, when it was waiting for your answer, when the session belongs to a chat channel or an agent, or after the fourth crash in a row. Claude Code is told which background work ended with it, and goes on by itself when it was waiting for a helper's result. To turn this off, open **Settings → Harnesses & Routing** in the web app or `/settings` in the terminal and switch off **Go on after a restart**.
+- **After an update, a crash or a restart**: A reply that was cut off goes on by itself: GoodVibes asks the program to continue where it left off. It does not when you had stopped the reply or its work in the background, when it was waiting for your answer, when the session belongs to an agent or got a chat message from outside, or after the fourth crash in a row. Claude Code is told which background work ended with it, and goes on by itself when it was waiting for a helper's result. A reply of GoodVibes' own agent goes on when it answers a chat message, and a chat is told when a reply it waits for does not go on. To turn this off, open **Settings → Harnesses & Routing** in the web app or `/settings` in the terminal and switch off **Go on after a restart**.
 - **Suggested next message**: Switched off at first, in the same place. After a reply to something you typed, Claude Code then predicts what you may want to say next, and the empty message box shows it. Tab or the right arrow takes it over, on a phone the **Use** button, and Escape puts it aside. Each suggestion is one more request on your plan. An ACP agent that can suggest something does so too; one that already runs starts with it in the next session.
 - **Failed requests and limits**: A row in the reply says when a program tries a failed request again, and why. When Claude Code or Codex reaches a usage limit, you see which one and when it resets. Antigravity tells its caller nothing when a request to the model fails, so GoodVibes looks into the conversation's log and says why: the limit is used up and when it resets, Google wants to verify your account, the connection was lost, or the disk is full. When the model no longer accepts a conversation, the next message begins a new one with the history. **Settings → Harnesses & Routing** in the web app shows how much of each limit is used. For Antigravity this needs version 1.5.22 or newer and a Google sign-in; Gemini's models and those of other providers have their own limits.
-- **A program goes silent**: A reply of Antigravity that has sent nothing for 15 minutes ends with an error. So does one of Claude Code when a request to its service has had no answer for 10 minutes. Time in which a tool runs or a request waits for you does not count.
+- **A program goes silent**: A reply of Antigravity that has sent nothing for 15 minutes ends with an error. So does one of Claude Code when a request to its service has had no answer for 10 minutes. A reply of OpenCode has no time limit: GoodVibes asks it whether it still works on the reply, and the reply ends with an error only when OpenCode answers nothing at all any more. Time in which a tool runs or a request waits for you does not count.
 - **Installing and updating**: **Settings → Harnesses & Routing** in the web app, `/drivers` in the terminal and `goodvibes drivers install|update <program>` install and update Claude Code and Antigravity. Installing runs the model provider's own installer, which you see before you start it. Updating runs the program's own updater or the package manager you installed it with. When that needs a password, you get the command for your terminal instead. A version you pinned yourself is left alone, and the newest version shown is the one your package manager would install, so one that its settings hold back is not offered. An update closes the program's idle conversations and does not begin while one is at work; a message you send meanwhile waits for it. When Google's installer does not work on your machine, GoodVibes downloads a copy of Antigravity for itself, checks that it is the file Google names and that it starts, and uses it as long as you have no usable one of your own; you can remove it there. To stop GoodVibes from asking for new versions, switch off **Look for new versions** in the same place.
 - **How Claude Code is started**: GoodVibes runs the `claude` program you have installed through Anthropic's Agent SDK. The copy of Claude Code that comes with the SDK is neither used nor part of GoodVibes' downloads. Its conversation has the name of your session, and gets the new one at once when you rename the session. A conversation of Codex gets the new name too.
 - **Why Claude Code and Antigravity run this way**: For these two in particular, GoodVibes takes the same approach as [T3 Code](https://github.com/pingdotgg/t3code): it works through the model providers' own harnesses and their own sign-in, in a similar way. As far as we know, nobody has been banned for using T3 Code like this, while other tools that do it differently have had problems. We do the same out of an abundance of caution. It is no guarantee: the terms of Anthropic and Google apply to your account.
 
 ### Accounts and Settings of a Program
 
-You can use a program with more than one account, for example a private and a work account of Codex, and set for each how it is started. In the web app, also on a phone, they are under **Settings → Providers**; in the terminal app under **Accounts of Other Programs** in `/settings`, or with `a` in `/drivers`. The programs run on the computer GoodVibes runs on, whose name is shown there.
+Each program is used with one account, and you can set how it is started. In the web app, also on a phone, the programs are under **Settings → Providers**; in the terminal app under **Accounts of Other Programs** in `/settings`, or with `a` in `/drivers`. They run on the computer GoodVibes runs on, whose name is shown there.
 
-- **Adding one**: **Add an account** asks for the program and a name, and the sign-in follows. Another ACP agent is added there too, from the public list of ACP agents or by its command. An agent the list only offers as a download has to be installed first and added by its command.
+- **Adding an ACP agent**: **Add an ACP agent** offers the public list of ACP agents, or takes the command of any other. The sign-in follows. An agent the list only offers as a download has to be installed first and added by its command.
+- **Another account**: Sign in again with it, and it takes the place of the one before.
 - **Settings**: Name, sign-in, limits, path of the program, launch arguments and environment variables, and what else the program has:
   - **Claude Code**: its folder (`CLAUDE_CONFIG_DIR`), and at how many tokens it shortens a conversation. Empty leaves that to Claude Code's own settings.
-  - **Codex**: whether a further account shares the conversations and settings of your first one, or else its folder (`CODEX_HOME`).
+  - **Codex**: its folder (`CODEX_HOME`).
   - **OpenCode**: the address and password of a server that runs already, when GoodVibes is not to start one.
   - **Antigravity**: the sign-in method, and the API key or the Google Cloud project and location it needs.
   - **ACP agents**: the command, its arguments, and the way to sign in that is tried first.
 - **When a change counts**: From the next message. A reply that is running is finished as it began.
-- **Models**: For each account you can hide models, put them in another order, mark favourites, which come first in the list, and add a model the program does not list.
-- **Secret values**: Keys, passwords and the variables you mark as secret are stored encrypted. No screen shows them again; you can replace or delete them. With the 1Password module you can type a reference such as `op://vault/item/field` instead. It is read when the program starts. While 1Password is locked, the account says so and **Read again** tries once more.
-- **On and off**: An account that is off starts nothing and cannot be chosen. You can also leave one out of a single project.
-- **In a conversation**: With two or more accounts, the model picker shows them above the models, and new conversations begin with the one you chose last. A conversation that has begun goes on with another account when both keep their conversations in the same folder, as Codex accounts that share do. With any other account a new conversation of the program begins, and the newest messages go along as text. **Settings → Harnesses & Routing** sets how much, 16,000 tokens at first. The files you attached to these messages are named in them, so the program can open them; thinking and tool results are not in it. A conversation you hand to another machine goes on there with the account that machine uses for the program.
-- **When its account cannot be used**: When the account of a conversation is off, removed or cannot start, your message is not sent, and you see why and which accounts can go on. GoodVibes never changes the account by itself.
-- **Removing one**: Your first account of a program can only be set back to its defaults. Any other is removed with its settings, models and stored values. Its conversations stay readable. The folder with its sign-in stays on the computer unless you choose **Remove and sign out**.
-
-**Codex accounts that share**: Each has a folder of its own with its sign-in and its own memories and logs; conversations, settings and skills are links into the folder of your first Codex. When a real file of your own is where a link should be, both files stay and the account says which one is not shared. Sharing is not possible when Codex keeps its sign-in in the keychain of the computer; the account then says what to change.
+- **Models**: You can hide models, put them in another order, mark favourites, which come first in the list, and add a model the program does not list.
+- **Secret values**: Keys, passwords and the variables you mark as secret are stored encrypted. No screen shows them again; you can replace or delete them. With the 1Password module you can type a reference such as `op://vault/item/field` instead. It is read when the program starts. While 1Password is locked, the program's row says so and **Read again** tries once more.
+- **On and off**: A program that is off answers no conversation. You can also leave it out of a single project. When the program of a conversation is off or cannot start, your message is not sent, and you see why.
+- **Going on in another folder or program**: When you give Claude Code or Codex another folder, or switch a conversation to another program, a new conversation of the program begins, and the newest messages go along as text. **Settings → Harnesses & Routing** sets how much, 16,000 tokens at first. The files you attached to these messages are named in them, so the program can open them; thinking and tool results are not in it. A conversation you hand to another machine goes on there with the account of that machine.
+- **Reset to defaults**: The name, settings, models and stored values go. The sign-in and the conversations stay.
+- **Several accounts from version 4.4 or earlier**: The first account of each program stays with its settings. What was set for the others is deleted; their conversations stay and go on with the account that is left, and what they used stays in the usage history. The folders with their sign-ins are left on the computer.
 
 ### Usage History
 
 **Work → Usage** in the web app and on the phone, and `/usage` in the terminal, show what every program and GoodVibes' own agent used: cost or tokens of the past 24 hours by the hour, or of the past 7, 30 or 90 days by the day, in the time zone of the device you look at. The same figures are divided by program, model, project and conversation, and by kind (new input, input read from and written to the cache, output) and speed. What a conversation used since it began stands beside its context display.
 
-- **Where the figures come from**: For Claude Code, Codex, OpenCode, Muse and Antigravity, GoodVibes reads the records these programs keep on your disk, so what you did with them outside GoodVibes counts too. The folders of all your accounts are read, and one that several accounts share counts once. What an account used stays in the history when you remove the account. GoodVibes opens the records read only, starts no program for it and never opens a sign-in file. Its own agent and ACP agents are counted from GoodVibes' own notes of their replies. **Where the figures come from** on the page, or **Sources** in the terminal, lists every folder and says from which day on the figures are complete.
+- **Where the figures come from**: For Claude Code, Codex, OpenCode, Muse and Antigravity, GoodVibes reads the records these programs keep on your disk, so what you did with them outside GoodVibes counts too. What was used stays in the history when a program gets another account or folder. GoodVibes opens the records read only, starts no program for it and never opens a sign-in file. Its own agent and ACP agents are counted from GoodVibes' own notes of their replies. **Where the figures come from** on the page, or **Sources** in the terminal, lists every folder and says from which day on the figures are complete.
 - **When it reads**: Each time you open the page, and once a day in the background, so nothing is lost when a program deletes old conversations. Only what is new is read, and what was counted is kept in `~/.goodvibes/v4/usage.db`. The page shows what is known at once and says while it is being refreshed.
 - **What it cannot read**: When a program's records cannot be opened, or have a form GoodVibes does not know, the page says so and counts nothing for that program. Antigravity's records have no published form, so an update of it can bring this about.
 - **Switching a program off**: **Settings → Harnesses & Routing** in the web app or `/settings` in the terminal has a switch for each program under **Usage History**.
@@ -714,6 +761,8 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 
 At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
 
+You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
+
 ### How `high` decides
 
 - The decision model sees the action, what you wrote in this conversation, and what the fixed rules noticed about the action. Passwords, keys and card numbers are masked first. So a push or pull request you asked for simply runs.
@@ -722,7 +771,7 @@ At every stop, `yolo` included, the built-in and your own `never-run` rules, OS 
 
 ### Without a decision model
 
-With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer; then GoodVibes tells you once and goes back to it as soon as it answers again. If a managed policy allows no level as high as `max`, they act like `low` instead.
+With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. If a managed policy allows no level as high as `max`, they act like `low` instead.
 
 ### Runs nobody is watching
 
@@ -738,8 +787,9 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 | `low`, `medium`, `high` | Only what you confirm is bought, every time. Without an answer nothing is bought |
 | `max`, `yolo` | Confirmed: bought at once. Declined: not bought. No answer in time: the agent buys it by itself |
 
+- With a private Telegram chat set up as a channel, the request comes there too, and you answer it with "confirm" or "decline". What you asked for in one of your chats is asked about in that chat. In a group it is not asked about, and an answer there does not count.
 - `max` and `yolo` wait 10 minutes for your answer. You change that under **Personal → Payments**, or with the setting `payments.waitMinutes`. The card says at what time it is bought.
-- The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought.
+- The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought. A day begins at midnight in the time zone of your profile, or in that of the computer when the profile has none.
 - A rule for a shop, such as up to $50 at `shop.example.com`, limits what `max` and `yolo` buy there without an answer. Above the amount only what you confirm is bought. At the other stops you confirm every purchase, whatever the rules say.
 - The stop that is set when the time is up decides. After an answer that neither confirms nor declines, only a clear one counts.
 - When the shop asks for more in the end than you were asked about, you are asked again.
@@ -870,9 +920,9 @@ Opening **`http://localhost:4878/`** from a browser on the same machine connects
 
 ### Workspaces & 100% Web/Desktop Parity
 
-- **Chat**: Streaming markdown, syntax highlighting, attachments, queued follow-ups, mid-turn steering (`Ctrl+Enter`), approval cards, Provider-first `ModelPicker` (with persisted defaults & reasoning effort), `CompactionRestoreCard`, `AttemptComparison`, `ArtifactsPanel`, and `BranchCompareDrawer`.
-- **Developer Cockpit**: Active-only **Fleet** orchestration DAG, multi-file **Diff Multibuffer** with hunk staging/reversion, **Multi-tab xterm VT100 PTY**, and **Embedded Live Preview** with dev-server port scanning and scoped preview tunnels.
-- **Work & Automation**: Multi-repo workspaces, Git worktrees, tasks, the [usage history](providers-and-models.md#usage-history) of every program and machine, CI Watch, GitHub/GitLab/Forgejo/Azure DevOps/Bitbucket/Linear/Jira integrations, plus **Automation** (schedules, workflows, watchers, triggers).
+- **Chat**: Streaming markdown, syntax highlighting, attachments, queued follow-ups, mid-turn steering (`Ctrl+Enter`), approval cards and requests for a secret in the chat that asks (the list marks a waiting chat), Provider-first `ModelPicker` (with persisted defaults & reasoning effort), `CompactionRestoreCard`, `AttemptComparison`, `ArtifactsPanel`, and `BranchCompareDrawer`.
+- **Developer Cockpit**: Active-only **Fleet** orchestration DAG, multi-file **Diff Multibuffer** with hunk staging/reversion and commits (with your [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) in a folder you trust), **Multi-tab xterm VT100 PTY**, and **Embedded Live Preview** with dev-server port scanning and scoped preview tunnels.
+- **Work & Automation**: Multi-repo workspaces, Git worktrees, tasks, the [usage history](providers-and-models.md#usage-history) of every program and machine, CI Watch, GitHub/GitLab/Forgejo/Azure DevOps/Bitbucket/Linear/Jira integrations, work contracts (**Change contract** rewords, drops and adds criteria and gives the contract new rounds; the agent can do it too, except for a contract it is working on. **Show Whole Failure** opens all of what a failed attempt ended with, and the next attempt is told the same), plus **Automation** (schedules, workflows, watchers, triggers). **Let schedules and watchers start** under **Schedule Runs** and **Watchers** turns all of them off and on, on every machine of a group. What comes up while it is off is left out; afterwards each schedule goes on with its next time.
 - **Library**: Persistent Memory (with provenance chips & consolidation receipts), Knowledge Wiki/Map/Packet panels, Skills, Hooks, Prompt Templates, and Bookmarks.
 - **Personal**: Calendar, Email, Occasions, Check-ins, Voice, Home Assistant, and Payments (cards and purchases).
 - **Places & Infra**: Remote Access, Paired Devices, Peer Links, Cloudflare Zero Trust, Tailscale, SSH Hosts, Cluster Mesh nodes, and Multi-Host status.
@@ -926,12 +976,14 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 - **Zero-Knowledge E2EE Noise-NK Relay (`@goodvibes/relay-protocol`, `mod-remote-access`)**:
   - Connects remote browsers, phones, and laptops to a local daemon through an untrusted relay without exposing plaintext traffic.
   - Uses a Noise-NK-shaped handshake supporting both **P-256** and **X25519** key agreements, **`aes-256-gcm`** and **`chacha20-poly1305`** AEAD cipher suites, transcript- and counter-bound AAD on every frame for replay protection, and a deterministic **SAS verification code** (`channel.verificationCode`) to verify peer identity out of band.
+  - A browser paired over the relay stays paired when the page is loaded again or closed, and opens with the connection used last. It keeps the pairing encrypted, with a key that cannot be read out of the browser. Signing out in the browser or removing the device in GoodVibes ends the pairing.
   - Self-host your own relay anywhere with:
     ```sh
     goodvibes relay serve --hostname 0.0.0.0 --port 4880
     ```
 - **Cloudflare Zero Trust (`mod-cloudflare`)**:
   - Manages `cloudflared` named and quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
+  - Lists, adds, changes and deletes the DNS records of a zone. **Change Record** gives the record with the entered ID the type, name and content above it. **Upsert Record** never touches the others when a name has several.
   - Supports **Cloudflare Access** Zero Trust policies with `RS256`/`ES256` Access JWT verification, coalesced JWKS caching, and redirect-safe `CF-Access-Client-Id` / `CF-Access-Client-Secret` service-token forwarding (preventing credential leaks across cross-origin or HTTP-downgrade redirects).
 - **Tailscale (`mod-tailscale`)**: Tailnet status, peer discovery, and Tailscale Serve/Funnel integration.
 - **Peer Links (`mod-peer-links`)**: Links between your machines, with restricted worktree controls. The level you pick when you create a link is the upper limit for sessions started or handed over through it; sessions already on the machine keep their own level. A session you hand over goes on at the other machine's level. A lower level you set on the session goes with it, and so does the record of the websites and other sources it had read.
@@ -943,8 +995,10 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 - **Cluster Mesh (`mod-cluster`)**: Connects multiple GoodVibes daemons into an authenticated multi-machine mesh featuring:
   - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
   - Leader election with fencing monotonicity and CRDT-based authority and configuration replication. A machine that joins brings its own `never-run` rules along; from then on the rules of all of them hold on every machine.
-  - Live heartbeat health, capability-based job routing (`/cluster route <capability...>`), and remote dispatch. An agent you send to another machine runs at the lower of the two machines' autonomy levels. When it or a workflow step waits for your answer there, you see that here, with the name of the machine. You stop, pause and resume it from here; a machine that can't be reached is told as soon as it is back. What had begun on another machine is never run a second time on this one.
+  - Live heartbeat health, capability-based job routing (`/cluster route <capability...>`), and remote dispatch. An agent you send to another machine runs at the lower of the two machines' autonomy levels. When it or a workflow step waits for your answer there, you see that here, with the name of the machine. You stop, pause and resume it from here; a machine that can't be reached is told as soon as it is back. What had begun on another machine is never run a second time on this one. When you turn the link off, it goes on there: its session says so, and the answer arrives in it when the link is on again. An agent or a workflow step goes only to a machine that has the project open, which is recognized by its Git repository, wherever its folder lies there. A project without Git is the same when it has no Git there either and its folder is in the same place in the home folder, or has the same path outside of it. When you name a machine that doesn't have it, nothing starts, and you see which project to open there and which machines have it.
   - Schedules of every machine run once each, on the machine that leads the group when it has the project, otherwise on the machine you made them on. The history says when it was the leading one. The machine you made a schedule on has to be on when it is due.
+  - A file watcher starts its work on the machine where the file changed. A failed CI check is repaired like a schedule runs: once, on the machine that leads the group when it has the project, otherwise on the machine that watches the branch. When several machines watch the same branch, one of them takes the failure, and it counts as an attempt on all of them. A repair you pause goes on when you resume it, and one you stop does not count as an attempt. When the branch fails again while the agent is still at work, the next attempt begins once it has ended, unless a newer run has passed by then.
+  - A message from a chat channel, and the notice of a mail you wait for, is answered on a machine that has that channel or mail account set up. When several have the same one, a single machine answers: the one that leads the group if it is one of them, otherwise one of the others. When it goes off, the next one takes over within about 20 seconds, with the messages that came in meanwhile. The machines have to be linked with each other directly for this, not only through a third one. A session stays on the machine it was begun on, so after a change the chat goes on in a new session.
   - Links that come back by themselves after a restart, a sleep or a lost connection, until you choose **Disconnect**.
 - **Power Management (`mod-power`)**: Prevents OS sleep during long-running autonomous turns and fleet runs (`systemd-inhibit` / `caffeinate`) and reports battery/AC power state to the cluster and connection pool.
 
@@ -988,7 +1042,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-schedules` | `@goodvibes/mod-schedules` | Cron & one-shot scheduled autonomous jobs |
+| `mod-schedules` | `@goodvibes/mod-schedules` | Cron & one-shot scheduled autonomous jobs. Cron times are in the time zone of your profile, without one in that of the computer, unless a schedule names its own |
 | `mod-workflows` | `@goodvibes/mod-workflows` | Multi-step DAG workflows and repeatable routines |
 | `mod-watchers` | `@goodvibes/mod-watchers` | Filesystem and state watchers |
 | `mod-triggers` | `@goodvibes/mod-triggers` | Event-driven automation triggers |
@@ -999,21 +1053,23 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-calendar` | `@goodvibes/mod-calendar` | CalDAV / local calendar events and scheduling |
-| `mod-email` | `@goodvibes/mod-email` | IMAP/SMTP email reading & drafting (marks sessions externally exposed) |
+| `mod-email` | `@goodvibes/mod-email` | Email of your IMAP, Gmail and Outlook accounts: reading, drafting and sending (marks sessions externally exposed). Mail is under Personal in the web app and under Settings, Workspace in the terminal. A reply, yours or the agent's, stays in the conversation of the mail it answers and goes to where that mail wants its answers. A mail is shown with all its texts, and its pictures and files stand between them where they were put. Attached files stay in the mail account until you or the agent open or save one; the pictures of a mail you open in the web app are fetched with it. A file that is only linked from OneDrive or SharePoint is a link |
 | `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles (Telegram, Slack, Discord, Signal, WhatsApp, Matrix) |
 | `mod-checkins` | `@goodvibes/mod-checkins` | Scheduled proactive check-ins governed by PolicyGate |
 | `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |
-| `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines |
+| `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines. The microphone and the wake word take the language of your browser, or the one you pick under **Language You Speak** in the settings (web and terminal). Without a voice name in the settings, Google and Azure read each text with their voice for its language, and in the language you speak when the text doesn't tell; ElevenLabs and OpenAI speak every language with one voice |
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
 | `mod-payments` | `@goodvibes/mod-payments` | Payment cards with their CVV, stored encrypted, and [purchases](autonomy-and-permissions.md#purchases) by the agent within the limit you set per card |
 
 #### Your Account on Chat Channels
 
-A message you send from a chat channel runs at your level, as if you typed it in the terminal.
+A message you send from a chat channel runs at your level, as if you typed it in the terminal. The answer comes back to that chat, and so does what the agent says there later by itself, for example when work in the background has ended or GoodVibes was restarted. What you write in the app in the same session is answered in the app.
 
 - **Slack, Discord, and WhatsApp set to accept any number (`*`)**: Only accounts you have added can write to GoodVibes. Until you add yours, nobody can, and the channel says so. When you set up the channel you get a code. Press **Start** if the channel has that button, then send the code once in the channel from your own account. GoodVibes remembers that account as yours. The code works once, only for that channel, and the agent does not see it. You can also enter your account ID yourself (on WhatsApp, your phone number).
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
 - **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking.
+
+You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off.
 
 The code and the account ID field are in the web app under **Places** → **Channels**. In the terminal app, open `/channels`, select the channel and press `Enter` for a code; press it again for a new one, which replaces the old one.
 
@@ -1037,14 +1093,23 @@ GoodVibes acts as both an **MCP client** (consuming external tool servers) and a
 
 ### Consuming External MCP Servers
 
-Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|import|remove|repin|oauth`):
+Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|import|add|change|remove|repin|oauth`):
 
 - **Transports**: Out-of-process `stdio` (wrapped through `wrapContainedCommand` OS sandboxing), `http` (Streamable HTTP), and `sse`.
-- **OAuth 2.1**: Full RFC 9728 Protected Resource Metadata (PRM) discovery, RFC 8414 / OIDC Authorization Server discovery, CIMD validation, PKCE S256, RFC 7591 Dynamic Client Registration (DCR), RFC 8707/9207 token exchange, and single-flight file-locked rotating refresh-token renewal (`goodvibes mcp oauth <server>`). All OAuth endpoints enforce canonical SSRF checks and store tokens under scoped daemon vault keys (`GOODVIBES_MCP_OAUTH_<NAME>`).
+- **OAuth 2.1**: Full RFC 9728 Protected Resource Metadata (PRM) discovery, first at the address a server names when it refuses and then at the usual ones, RFC 8414 / OIDC Authorization Server discovery, CIMD validation, PKCE S256, RFC 7591 Dynamic Client Registration (DCR), RFC 8707/9207 token exchange, and single-flight file-locked rotating refresh-token renewal (`goodvibes mcp oauth <server>`). A server on this computer (`localhost`, `127.0.0.1` or `::1`) can be signed in to over plain HTTP with `--allow-http`, and one on a private address with `--allow-private-host` (and `--allow-http` too when it has no HTTPS); its sign-in is renewed the same way, and that of no other server. Everywhere else a sign-in is renewed over HTTPS only. All OAuth endpoints enforce canonical SSRF checks and store tokens under scoped daemon vault keys (`GOODVIBES_MCP_OAUTH_<NAME>`).
+- **Signing In**: A server that asks for a sign-in is saved and says "sign-in needed". Choose **Sign in** in its row under **Places** → **MCP Plugins** in the web app, or press `Enter` at it in `/mcp`. The page opens in the browser of the device you sit at, and the server connects by itself once you have signed in. From another device, paste the address the browser ends on, or the code in it. If it fails, the reason stands at the server. **Sign out** (`Ctrl+X` in `/mcp`) deletes the sign-in. A server on this computer or on a private address needs no option here.
+- **Keys**: A server at an address can get a key, sent as `Authorization: Bearer …` or in a header you name. One that refuses because the key is missing or wrong is saved, says "Needs a key" or "The key was refused", and is not tried again until you give it one or press **Reconnect**. The field for the key is in the form that adds a server and in the server's row, behind **Key** when the server works; in `/mcp` press `Enter` at the server, or `Ctrl+E`. You can change and remove the key there later. When a server does not say whether it wants a sign-in or a key, both are offered. A key takes the place of a sign-in, and a sign-in that of a key in `Authorization`.
+- **Variables**: A local program can get environment variables, each a secret or not. They are in the same places: behind **Variables** in the server's row, and below the command in `/mcp`, where a new one is typed as `NAME=value` and `←`/`→` makes it a secret or shows it.
+- **On the Command Line**: `goodvibes mcp add tickets https://mcp.example.com/mcp --key` asks for the key without showing it, and `goodvibes mcp add db --secret DB_PASSWORD --env DB_NAME=shop npx -y some-mcp-server` does the same for a variable. `goodvibes mcp change <id>` changes a server that is there; `goodvibes mcp --help` lists the options.
+- **How They Are Kept**: Keys and secret variables are stored encrypted and never shown again. A reference such as `op://…` works in their place.
 - **For One Project or All**: Each server is for one project or for all of them. Only the sessions of its project get its tools, helpers, schedules and workflows included. You choose it when you add a server, and change it with `Ctrl+E` in `/mcp` or in its row under **Places** → **MCP Plugins** in the web app.
+- **Changes While a Tool Runs**: When you change a server, its key or its sign-in, or press **Reconnect**, calls that run at it come to their end first. Its row says that the change applies then, and new calls wait for the new connection. **Disconnect** ends a server at once.
 - **`.mcp.json` Import**: Press `Ctrl+O` in `/mcp` or run `goodvibes mcp import` to load project `.mcp.json` definitions. The servers are for that project only.
 - **SHA-256 Tool Schema Digest Pinning (`McpToolPinStore`)**: Pins discovered tool definitions by SHA-256 digest to detect silent rug-pull schema mutations on reconnect. Explicitly review and re-approve changed schemas with `goodvibes mcp repin <server>`.
 - **MCP Elicitation (`elicitation/create`)**: Enforces strict JSON-Schema validation over requested fields (`string`, `number`, `integer`, `boolean`, `array` with bounded formats) and resolves prompts through a 3-tier autonomous/owner/decline policy gate (`mcp-elicitation:<server>`), isolated from remote `mcp:<server>:<tool>` rules.
+- **Long Tool Calls**: A call has no time limit. It ends with the server's answer, when the server's process has ended or the connection to it is lost, or when you stop the reply; then the server is told. What a server reports about its progress is shown at the call. When it answers nothing any more, not even whether it is still there, the call says since when, and you decide whether to go on waiting.
+- **Tool Names**: A tool is called `mcp:<server>:<tool>` everywhere in GoodVibes, also in rules and hooks, whatever letters the names have. Providers take fewer names, so a model gets the same tool as `mcp__<server>__<tool>`, or under a shortened name with a checksum when that is too long, has other letters or could mean two tools.
+- **In Other Agent Programs**: Claude Code, Codex, OpenCode, Muse and ACP agents get these servers as well, in your conversations with them in GoodVibes. Only an OpenCode server that you run yourself does not: it has one list of MCP servers for all its conversations, also those outside GoodVibes.
 - **PolicyGate Enforcement**: Every MCP tool call passes through the same Autonomy Slider, System One / Jev decision gate, and exposure taint tracking as built-in tools.
 
 ### Running GoodVibes as an MCP Server
@@ -1058,10 +1123,10 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 ## Skills, Hooks & Sandboxed Plugins
 
 - **Skills (`SKILL.md`)**: Place reusable instructions in a project's `.goodvibes/skills` or `.agents/skills`, for that project only, or in `~/.goodvibes/v4/skills` for all projects, and discover/read them via `/skills` or `goodvibes skills`. A project's own skill takes the place of one with the same name for all projects. A skill whose file is gone is not offered and leaves the list.
-- **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`.
+- **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`. The text of a hook that warns stands in the chat. A command or HTTP hook warns with `{"decision":"warn","reason":"…"}`.
 - **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
-  - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation.
-  - **Worker-Isolated QuickJS-WASM Sandbox & Triple-Parser Macro Blocking**: Sandboxed plugins execute inside dedicated Bun Worker threads (`worker-proxy.ts` / `plugin-worker-entry.ts`) backed by QuickJS-WASM and a `SharedArrayBuffer` Atomics interrupt channel, keeping the main daemon event loop responsive even if a plugin spins synchronously. Plugins receive the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
+  - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation. Set the tier in the settings' Plugins tab, with `Ctrl+T` in the terminal app's `/plugins`, or with `goodvibes plugin trust`.
+  - **Worker-Isolated QuickJS-WASM Sandbox & Triple-Parser Macro Blocking**: Sandboxed plugins execute inside dedicated Bun Worker threads (`worker-proxy.ts` / `plugin-worker-entry.ts`) backed by QuickJS-WASM and a `SharedArrayBuffer` Atomics interrupt channel, keeping the main daemon event loop responsive even if a plugin spins synchronously. Plugins receive the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges. A whole number above 2^53 in a tool's arguments arrives as a BigInt, with all its digits; a tool can return one the same way.
   - **Plugin-Scoped Persistent SQLite KV Storage (`api.storage`)**: Every active plugin gets a namespace-isolated persistent key-value API (`api.storage.{get,set,delete,list}`) backed by the daemon's `plugin_kv_storage` SQLite table with per-plugin quotas (max 500 keys, 64 KiB per value, 2 MiB total per plugin) and automatic cleanup on bundle uninstall.
   - **Signed & SHA-256 Pinned Bundles**: Package plugins, skills, hook packs, or policy packs as USTAR bundles with mandatory `--sha256` pinning (`MAX_BUNDLE_BYTES = 64 MiB`, symlink/path-traversal refusal) and Ed25519 manifest + code-digest signing and verification:
     ```sh
@@ -1073,11 +1138,15 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
     goodvibes plugin bundles install <ref> --sha256 <sha256-hex> [--yes]
     goodvibes plugin trust my-plugin limited --dir ./my-plugin-dist
     ```
+    A running service takes up an install, a removal or a change of trust at once.
   - **Live Reload, Opt-In Dev Hot Reload & Panels**: Reload plugins on the fly with `goodvibes plugin reload` or `/reload`, opt into debounced file-watch hot reload for local `limited` dev plugins via setting `plugins.devHotReload = true` (ignores `.git/`, `node_modules/`, swap files, and symlinks; never escalates `untrusted` or silently rebinds `trusted`; broadcasts `plugin.changed` so WebUI/TUI refresh live), and inspect or trigger plugin UI panels with `goodvibes plugin panel [<panelId> [actionId]]` or `/panels`.
+  - **Log**: What a plugin writes with `api.log(level, message)` stands under "Log" in its row of the settings' Plugins tab, and in the terminal app beside the selected plugin in `/plugins`; Enter opens all of it. The view stays current while it is open. The last 200 lines of each plugin are kept until the service stops.
 
 ### Building Plugins & Opt-In npm Bundling (`--bundle-npm`)
 
 By default, `goodvibes plugin build <dir> [--out <outDir>]` bundles only local relative TypeScript/JavaScript modules inside `<dir>`, keeps `@goodvibes/plugin-sdk` external (injected as an immutable virtual module by QuickJS-WASM), produces a self-contained output directory with **zero `node_modules/` and zero symlinks**, and **rejects all bare npm specifiers fail-closed**. In an output directory that already exists, only files of an earlier build are replaced; anything else stays, and the build stops with the names if one of those files is in the way.
+
+Style sheets the plugin imports (`import './panel.css'`, or `import styles from './panel.module.css'` for class names of its own) become one `index.css`, with the pictures they use written into it. It is loaded with the plugin and applies to the pages its panels draw (`uiHtml`). Such a page loads nothing from outside, so fonts and addresses on the web can't be used in a style sheet.
 
 To bundle pure-JavaScript third-party packages installed locally inside the plugin directory, opt in explicitly with `--bundle-npm`:
 
@@ -1114,7 +1183,7 @@ GoodVibes v4.4.0 is a strict layered workspace built on **Bun 1.3.14**, **strict
 packages/     27 core platform spine, unified driver, protocol, and shared service packages
 modules/      37 opt-in defineModule(...) extensions (lazily loaded, ModuleContext ABI, live-toggleable)
 apps/         4 unified surfaces (cli, daemon, web/PWA, desktop) sharing one daemon & wire protocol
-scripts/      19 automated CI validation checks, isolated test runner, perf benchmarks, docs generator, installers
+scripts/      19 automated CI validation checks, isolated test runner, docs generator, installers
 docs/         User, operator, security, and generated LLM reference docs
 ```
 
@@ -1160,7 +1229,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 
 ### 4. Unified Applications (`apps/`)
 
-- `apps/daemon` — Single-process WAL SQLite daemon serving 678 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
+- `apps/daemon` — Single-process WAL SQLite daemon serving 681 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
 - `apps/web` — Code-split React WebUI & installable mobile PWA (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Service Worker offline/update lifecycle) enforced under a 550 KB eager JS bundle budget.
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP, single-instance handoff, multi-monitor window-state clamping, deep-link validation, host switcher, dedicated preview window, native screenshot capture + annotator, native speech dictation hook, and workspace-contained file reveal/open.
 - `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor with frame coalescing, borderless modal kit, 73 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, `db salvage` / `backup` CLI, and headless `goodvibes run`.
@@ -1199,7 +1268,9 @@ GoodVibes intentionally executes the **native driver (`@goodvibes/driver-native`
 
 ## Auto-Update & Wire Compatibility (`protocolVersion: 1`)
 
-- **Safe multi-binary auto-updater (`apps/daemon/src/auto-updater.ts`, `boot-rollback.ts`)**: Downloads verified release archives (`SHA256SUMS.txt`), defers upgrades while turns or fleet runs are active (`deferred-busy`), stages `goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, and `web-dist` atomically, and automatically rolls back to the previous binary version if a newly upgraded daemon fails startup health verification.
+- **Safe multi-binary auto-updater (`apps/daemon/src/auto-updater.ts`, `boot-rollback.ts`)**: Downloads verified release archives (`SHA256SUMS.txt`), defers upgrades while turns or fleet runs are active (`deferred-busy`), starts each new program once with `--version`, swaps `goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, and `web-dist` atomically, and automatically rolls back to the previous binary version if a newly upgraded daemon fails startup health verification.
+- **The database when a version is undone (`apps/daemon/src/kept-database.ts`)**: Before a new version changes the database, a copy is made. When the version before comes back and cannot read the changed one, that copy is put in place again with every row that was added, changed or deleted since, compared with the copy after the same schema migrations, so that what a migration did isn't taken for the user's work. Rows and columns the old structure has no place for are listed in the changed database, which stays beside it as `goodvibes.db.from-<version>`. Each start takes over from it what has got a place, after the migrations of the core, the daemon and every module, and removes the file once the list is empty.
+- **Updates the user asks for (`apps/daemon/src/updates.ts`, `checkout-update.ts`)**: `daemon.update.check` looks for the newest version, `daemon.update.install` installs it, and `daemon.update.status` says how far it is. A release goes through the auto-updater, also while automatic updates are off. In a Git checkout the packages and the web app of the new commit are prepared beside it, in `.tmp/goodvibes-update`; once nothing runs, the service ends, moves the checkout forward, and starts the new version once to see whether it comes up. That start also loads the enabled opt-in modules, without their setup, so it begins none of their work. If it doesn't come up, the old commit, its packages, its web app and the database go back, and so they do when the new version crashes again and again after its start (the counting of `boot-rollback.ts`). What the update is about to do is written to `update.json` there before the first change. `whole-checkout.ts`, the first import of every program, looks for it, and has the prepared copy finish an update that was cut off before anything else is loaded.
 - **Non-breaking `protocolVersion: 1` wire contract**: The daemon HTTP/WebSocket RPC, cursor-resumable delta stream, and E2EE relay transport maintain backward-compatible `protocolVersion: 1` semantics across non-breaking releases. New RPC methods and event fields are additive and optional, allowing CLI/TUI, WebUI, mobile PWA, and packaged Tauri Desktop clients to upgrade independently across minor and patch versions without forced lockstep restarts or dropped cursors.
 
 ---
@@ -1220,7 +1291,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
 | `ddl:check` | `bun run ddl:check` | All 171 SQLite tables unique across production files (0 duplicates) |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
-| `rpc-auth:check` | `bun run rpc-auth:check` | All 678 RPC methods classified across owner-only, admin, and scoped principals |
+| `rpc-auth:check` | `bun run rpc-auth:check` | All 681 RPC methods classified across owner-only, admin, and scoped principals |
 | `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |
 | `shortcuts:check` | `bun run shortcuts:check` | Zero WebUI/TUI keyboard shortcut collisions and allowlisted `keydown` listeners |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |
@@ -1274,6 +1345,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
 | `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
+| `goodvibes mcp <add\|change> <id> [options] <url \| command...>` | Add an MCP server or change one: `--key[=<key>]` with `--header <name>`, `--no-key`, `--secret <NAME[=value]>`, `--env <NAME=value>`, `--unset <NAME>`, `--stdin`, `--sse`, `--all-projects`, `--this-project`. Options stand before the command of a local program; a key or secret without its value is asked for |
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 37 opt-in modules |
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc` |
@@ -1317,7 +1389,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
 | `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
-| `--just-vibes` / `--yolo` | Shorthand permission mode flags |
+| `--just-vibes` / `--yolo` | Shorthand permission mode flags. In a folder you have said you don't trust, a chat opens at your saved level instead of `yolo` and says so; `--trust --yolo` trusts the folder and uses it |
 | `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (`goodvibes run` only; bare `--answer-permissions` selects `stdin` NDJSON approval protocol and requires `--output stream-json`). `allow` doesn't confirm purchases: the run waits until you answer them in GoodVibes, see [Purchases](autonomy-and-permissions.md#purchases) |
 | `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Tools that run without asking, and tools that never run, for this run and the helpers it starts (`goodvibes run` only; repeatable). `--disallowed-tools` counts at every autonomy level, `yolo` included, and wins when a tool is in both lists. `--allowed-tools` doesn't lift the `never-run` list, your deny rules or `off`. Both lists are for GoodVibes' own agent |
 
@@ -1343,7 +1415,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--source <dir>` / `--archive-v3` | Specify custom v3 source directory or archive loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` (`goodvibes import-v3`) |
 | `--all`, `-a` / `--wide`, `-w` / `--flat` / `--sort <status\|label\|kind>` | Output layout and sorting flags for `goodvibes ps` / `fleet` |
 | `--strict` | Fail with non-zero exit on warnings (`goodvibes doctor --strict`) |
-| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set`) |
+| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set` / `goodvibes mcp add` and `change`) |
 | `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `auth delete`, `plugin bundles install`) |
 | `--quiet`, `-q` / `--verbose` | Reduce or increase diagnostic output |
 | `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs (mutually exclusive; cannot be combined with a replacement prompt) |
@@ -1405,9 +1477,11 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 ### OS Process Containment (`@goodvibes/sandbox`)
 
 - **Linux `bubblewrap` (`bwrap`), Landlock / cgroup v2 & macOS Seatbelt**:
-  - Primary Linux isolation (including Windows via WSL2) runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), tmpfs overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, private per-command temp directories, cgroup v2 resource limits when available, and optional `--unshare-net`.
+  - Primary Linux isolation (including Windows via WSL2) runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, a session of its own without a terminal (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, cgroup v2 resource limits when available, and optional `--unshare-net`.
   - On Linux kernels with Landlock LSM enabled where `bwrap` is unavailable, `@goodvibes/sandbox` detects and falls back to kernel **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
-- **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + the Git folder of its repository (without its hooks and settings, if that folder lies outside of `cwd`) + private temp directory + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
+- **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + the Git folder of its repository (without its hooks and settings, if that folder lies outside of `cwd`) + the temporary folder of the session + your folders (see below) + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
+- **What Commands Can Write To**: Unless the session is read-only, a command of the agent sees your home folder and your folders in places such as `/mnt`, `/srv`, `/run/media` and `/var/tmp` as they are, and what it writes there stays. It can also delete, rename and replace what is there; for entries directly in the home folder or in `~/.config`, that needs Linux 5.9 or later. Keys, sign-ins, browser profiles, shell start files, folders with programs and GoodVibes' own data are closed, wherever the project lies, and writing to them or to the system is an error. `/tmp` is one folder per session, kept on disk under `~/.goodvibes/v4/session-tmp/` until the session is deleted, and shared with the agents the session starts. On macOS commands find it in `TMPDIR`, and `/tmp` itself is closed. Where only Landlock is available, the same goes for `/tmp`, and nothing can be made, deleted or renamed directly in a folder that holds something closed, such as the home folder itself. Plugins and MCP servers do not get your folders.
+- **Git Folders Outside the Project**: In a worktree, a submodule or a subfolder of a repository, the agent's commands can use the Git folder of the repository, and in a folder you trust also one made with `--separate-git-dir`, wherever it lies. Its hooks and settings stay closed, also when another program replaces such a file while the command runs, except for which remote branch belongs to a branch: with `bwrap`, `git push -u`, `git branch`, `git switch` and `git checkout --track` save that. Any other setting is not saved, and the output of the command says so.
 - **Sanitized Child Environments**: For GoodVibes' own agent, tools and MCP servers, strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`). External programs (Claude Code, Codex, OpenCode, Muse, ACP agents) get your own environment.
 - **Canonical Containment Enforcement**: Core shell tools and out-of-process stdio MCP servers of GoodVibes' own agent route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`. With **OS Contained Sandbox** switched off in the settings, the agent's own commands and Python code run without the sandbox; plan sessions, read-only folders, calls that ask for the sandbox or for no network, and a managed policy that requires it keep it. External programs run without the sandbox unless a managed policy requires OS containment, in which case they are contained or do not start.
 
@@ -1431,7 +1505,8 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 
 ### Git Execution Hardening (`@goodvibes/vcs-git`)
 
-- Invokes Git through a strict hardened flag profile disabling hooks (`core.hooksPath=/dev/null`), `core.fsmonitor`, `core.sshCommand`, remote/external protocols (`protocol.*.allow=never`), submodule recursion, external diff/merge/editor/gpg/credential helpers, and automatic GC.
+- **Git Hooks on Your Own Commits**: In a folder you trust, the commits you make in the web Git panel, the terminal's Changes window or with `:wq` run the `pre-commit`, `prepare-commit-msg`, `commit-msg` and `post-commit` hooks that Git would run there, in worktrees and submodules too: the files in `.git/hooks` or `core.hooksPath`, and the hooks set as Git settings (`hook.<name>.command`), the repository's and your own. They get your `PATH` and run in the same sandbox as the agent's commands, without a time limit; you see which one runs and can stop it. In any other folder they are left out, and the panel says so.
+- Everything GoodVibes does with Git itself (checkpoints, status, hand-offs, rewinds) runs without hooks, and all of its Git calls go through a strict hardened flag profile disabling hooks other than those (in files and in settings), `core.fsmonitor`, `core.sshCommand`, remote/external protocols (`protocol.*.allow=never`), submodule recursion, external diff/merge/editor/gpg/credential helpers, and automatic GC.
 - Validates repository layouts, gitfiles, symlinks (bounded hop cap), config includes (bounded depth and file count), and index size limits before executing workspace Git operations (`GitHardeningError`).
 
 ### Per-Principal Daemon Isolation & Remote Access (`apps/daemon`, `@goodvibes/relay-protocol`, `mod-remote-access`, `mod-cloudflare`)
@@ -1579,7 +1654,7 @@ After importing:
 - `/skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]` — Discover, list, read, or govern workspace SKILL.md packages (modules)
 - `/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] <msg...>|remove <id>]` — List, register, or remove lifecycle hooks (modules)
 - `/workflows [list|run <id> [--wait]|runs]` — List or run multi-step DAG workflows (modules)
-- `/schedules [list|toggle <id> <on|off>|delete <id>]` — List, toggle, or delete cron schedules (modules)
+- `/schedules [list|toggle <id> <on|off>|delete <id>]` — List, toggle, or delete schedules (modules)
 - `/channels [list|send <channelId> <message...>]` — List messaging channels or send a channel message (modules)
 - `/templates [list|render <nameOrId> [--project <projectId>] [k=v...]|delete <id>]` — List, render, or delete prompt templates (modules)
 - `/browser [list|open <url>|close <pageId>]` — Open, list, or close SSRF-safe browser page sessions (modules)
@@ -1589,7 +1664,7 @@ After importing:
 - `/bug [note]` — Generate a redacted diagnostic support bundle (system)
 - `/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider>|<ENV_KEY> <value>]` — Sign in to a subscription or a program (ChatGPT, GitHub Copilot, Claude Code, Codex, Antigravity, ACP agents) or store an API key (model)
 - `/reload` — Hot-reload plugins and refresh live daemon, tool, and session state (session)
-- `/update [check|status]` — Check GoodVibes CLI & daemon version status (system)
+- `/update [check|status]` — Update GoodVibes to the newest version, or show the installed and the newest one (system)
 - `/theme [list|goodvibes-dark|goodvibes-neon|dracula|nord|...]` — Open interactive Theme Picker modal with live preview, or switch theme directly (system)
 - `/setup` — Open the interactive Onboarding & Setup Wizard modal (system)
 - `/context` — Open the Context Inspector modal showing token usage breakdown (session)

@@ -1,6 +1,6 @@
-import type { UpdateJob, UpdateOverview } from '@goodvibes/contracts';
+import type { UpdateJob, UpdateOverview, UpdateProblem } from '@goodvibes/contracts';
 import { compareVersions, type DaemonAutoUpdater, type DaemonUpdateStatus } from './auto-updater.ts';
-import type { BootRollbackCoordinator } from './boot-rollback.ts';
+import type { BootReceipt, BootRollbackCoordinator } from './boot-rollback.ts';
 import type { CheckoutUpdate, CheckoutVersion } from './checkout-update.ts';
 
 /** How long the newest version holds, and how long the end of an update is told after a restart. */
@@ -31,10 +31,6 @@ function reasonOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function rejected(version: string): Error {
-  return new Error(`${version} did not run on this computer, so it is not installed again. The next version will be`);
-}
-
 /** The updates the user asks for. Automatic ones are the updater's own. */
 export class Updates {
   private job: UpdateJob | undefined;
@@ -50,11 +46,37 @@ export class Updates {
 
   async overview(): Promise<UpdateOverview> {
     const job = this.job ?? (this.isEndOld ? undefined : this.jobBeforeRestart());
+    const problem = this.problem();
     return {
       installed: await this.installed(),
       ...(this.known ? { newest: this.known.newest, isNewer: this.known.isNewer } : { isNewer: false }),
       ...(job ? { job } : {}),
+      ...(problem ? { problem } : {}),
     };
+  }
+
+  /** Why the newest version is not installed, when it was tried before, also by itself or before a restart. */
+  private problem(): UpdateProblem | undefined {
+    if (!this.known?.isNewer) return undefined;
+    const { newest } = this.known;
+    const { bootRollback } = this.host;
+    if (bootRollback.getRejectedVersion() === newest) {
+      return { message: `It is not installed again: ${this.whyRejected(newest)}. The next version will be.`, isFinal: true };
+    }
+    const last = this.lastFailure(newest);
+    return last && { message: `It could not be installed: ${last.reason.replace(/\.$/, '')}.`, isFinal: false };
+  }
+
+  private lastFailure(version: string): BootReceipt['failed'] {
+    return this.host.bootRollback.getReceipts().findLast(({ failed }) => failed?.version === version)?.failed;
+  }
+
+  private whyRejected(version: string): string {
+    return this.lastFailure(version)?.reason ?? 'it did not run on this computer';
+  }
+
+  private rejected(version: string): Error {
+    return new Error(`${version} is not installed again: ${this.whyRejected(version)}. The next version will be`);
   }
 
   /** Looks for the newest version; an answer of the last hour will do unless `isFresh`. Throws when it cannot be found out. */
@@ -85,7 +107,11 @@ export class Updates {
       const { checkout } = this.host;
       void (checkout ? this.updateCheckout(checkout) : this.updateRelease()).then(
         (message) => { if (message !== undefined) this.job = { status: 'done', message }; },
-        (err) => { this.job = { status: 'failed', message: `The update failed: ${reasonOf(err)}.` }; },
+        (err) => {
+          this.job = { status: 'failed', message: `The update failed: ${reasonOf(err)}.` };
+          // The updater of the releases has written it down itself.
+          if (checkout && this.known?.isNewer && !this.host.ended.aborted) this.noteFailure(this.known.newest, reasonOf(err));
+        },
       );
     }
     return this.overview();
@@ -99,6 +125,12 @@ export class Updates {
 
   private say(message: string): void {
     this.job = { status: 'running', message };
+  }
+
+  private noteFailure(version: string, reason: string, more = ''): void {
+    // Of a version that is not installed again it stays known why.
+    if (this.host.bootRollback.getRejectedVersion() === version) return;
+    this.host.bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${version} failed: ${reason}.${more}`, failed: { version, reason } });
   }
 
   private know(newest: string, isNewer: boolean): void {
@@ -145,7 +177,7 @@ export class Updates {
         this.know(outcome.latestVersion, false);
         return `${version} is the newest version.`;
       case 'held-rejected':
-        throw rejected(outcome.version);
+        throw this.rejected(outcome.version);
       case 'handover-incomplete':
         if (updater.canRestart()) throw new Error(outcome.reason);
         return `${outcome.toVersion} is installed. GoodVibes uses it when it is started again.`;
@@ -176,7 +208,7 @@ export class Updates {
     this.installedLabel = installed.label;
     this.know(newest.label, isNewer);
     if (!isNewer) return `${installed.label} is the newest version.`;
-    if (this.host.bootRollback.getRejectedVersion() === newest.label) throw rejected(newest.label);
+    if (this.host.bootRollback.getRejectedVersion() === newest.label) throw this.rejected(newest.label);
     await checkout.expectUntouched(newest);
     this.say(`Downloading ${newest.label}`);
     await checkout.prepare(newest, this.host.ended);
@@ -209,7 +241,7 @@ export class Updates {
     } catch (err) {
       // The next start finishes it.
       if (checkout.isHalfChanged()) throw err;
-      bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${newest.label} failed: ${reasonOf(err)}. ${old.label} stays.` });
+      this.noteFailure(newest.label, reasonOf(err), ` ${old.label} stays.`);
       await checkout.cleanUp();
     }
   }

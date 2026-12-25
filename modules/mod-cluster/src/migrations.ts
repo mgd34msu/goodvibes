@@ -70,6 +70,9 @@ const JOB_LEASE_V3_INDEXES = `
   CREATE INDEX IF NOT EXISTS idx_mod_cluster_job_leases_session ON mod_cluster_job_leases(worker_session_id) WHERE worker_session_id IS NOT NULL;
 `;
 
+/** What an agent of another machine was started with, so that it goes on here after a restart. */
+const JOB_LEASE_V4_DDL = 'ALTER TABLE mod_cluster_job_leases ADD COLUMN claim_json TEXT;';
+
 export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -103,6 +106,14 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
         if (!known.has(col)) db.exec(`ALTER TABLE mod_cluster_job_leases ADD COLUMN ${col} ${def}`);
       }
       db.exec(JOB_LEASE_V3_INDEXES);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_cluster_mesh_v4_agents_after_a_restart',
+    checksumSource: JOB_LEASE_V4_DDL,
+    up(db: Database): void {
+      db.exec(JOB_LEASE_V4_DDL);
     },
   },
 ];

@@ -194,19 +194,51 @@ WHERE json_valid(conversation_json)
   AND json_extract(conversation_json, '$.profileId') IS NOT NULL AND json_extract(conversation_json, '$.place') IS NULL;
 `;
 
-/** What the user wanted of an MCP server in a program's own settings was kept for each account. */
-function leaveOutServersOfFormerAccounts(db: Database): void {
-  const row = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'drivers.mcpServers'").get();
-  let servers: unknown;
+/** What the setting holds; nothing when it isn't there or can't be read. */
+function settingValue(db: Database, key: string): unknown {
+  const row = db.query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?').get(key);
   try {
-    servers = row ? JSON.parse(row.value_json) : undefined;
+    return row ? JSON.parse(row.value_json) : undefined;
   } catch {
-    // Not readable, and read as nothing.
+    return undefined;
   }
+}
+
+type ServerOfAccount = { readonly driverId?: unknown; readonly profileId?: unknown };
+
+/** What the user wanted of an MCP server in a program's own settings was kept for each account. */
+function changeServersOfAccounts(db: Database, change: (server: ServerOfAccount) => readonly ServerOfAccount[]): void {
+  const servers = settingValue(db, 'drivers.mcpServers');
   if (!Array.isArray(servers)) return;
-  const left = servers.filter((server: unknown) => !(server && typeof server === 'object' && 'profileId' in server));
-  if (left.length < servers.length) {
-    db.query("UPDATE settings SET value_json = ? WHERE key = 'drivers.mcpServers'").run(JSON.stringify(left));
+  const changed = servers.flatMap((server: unknown) => (server && typeof server === 'object' ? change(server) : []));
+  db.query("UPDATE settings SET value_json = ? WHERE key = 'drivers.mcpServers'").run(JSON.stringify(changed));
+}
+
+/** What 4.4 called an account the user added. */
+const ADDED_ACCOUNT_RE = /^a[0-9a-f]{10}$/;
+
+/**
+ * Up to 4.3 a setting could name the one account of a program, and 4.4 made an account of that name of it. Where
+ * it is still the one in use, and nothing was set for the other, it is the one that stays.
+ */
+function keepNamedAccounts(db: Database): void {
+  for (const driverId of ['claude-code', 'antigravity']) {
+    const id = settingValue(db, `drivers.${driverId}.account`);
+    if (typeof id !== 'string' || id === 'default' || ADDED_ACCOUNT_RE.test(id)) continue;
+    const kept = db.query(
+      `UPDATE daemon_program_accounts SET account_id = 'default', account_json = json_set(account_json, '$.profile', account_id)
+       WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = ?2 AND json_valid(account_json)
+         AND NOT EXISTS (SELECT 1 FROM daemon_program_accounts WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = 'default')`,
+    ).run(driverId, id);
+    if (kept.changes === 0) continue;
+    const rename = db.query('UPDATE OR REPLACE settings SET key = ? WHERE key = ?');
+    rename.run(`drivers.${driverId}.model`, `drivers.${driverId}.model.${id}`);
+    rename.run(`drivers.${driverId}.options.default`, `drivers.${driverId}.options.${id}`);
+    changeServersOfAccounts(db, (server) => {
+      if (server.driverId !== driverId) return [server];
+      const { profileId, ...rest } = server;
+      return profileId === id ? [rest] : [];
+    });
   }
 }
 
@@ -652,8 +684,9 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_one_account_each_v9',
     checksumSource: DAEMON_ONE_ACCOUNT_EACH_SQL,
     up(db) {
+      keepNamedAccounts(db);
       db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
-      leaveOutServersOfFormerAccounts(db);
+      changeServersOfAccounts(db, (server) => ('profileId' in server ? [] : [server]));
     },
   },
   {

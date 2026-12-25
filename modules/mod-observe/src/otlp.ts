@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -178,7 +179,7 @@ function clampFiniteNonNegDouble(value: number): number {
 export function buildOtlpTracesPayload(
   spans: readonly ObserveSpanRecord[],
   serviceName = 'goodvibes-daemon',
-  serviceVersion = '4.3.0',
+  serviceVersion = GOODVIBES_VERSION,
   redactionContext?: ExportRedactionContext,
 ): Record<string, unknown> {
   const safeServiceName = redactExportText(serviceName, redactionContext).slice(0, 128);
@@ -230,7 +231,7 @@ export interface OtlpDeltaMetricsParams {
 export function buildOtlpDeltaMetricsPayload(
   params: OtlpDeltaMetricsParams,
   serviceName = 'goodvibes-daemon',
-  serviceVersion = '4.3.0',
+  serviceVersion = GOODVIBES_VERSION,
   redactionContext?: ExportRedactionContext,
 ): Record<string, unknown> {
   const fallbackNow = Date.now();

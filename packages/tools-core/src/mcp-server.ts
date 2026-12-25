@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -122,7 +123,7 @@ export class OperatorMcpServer {
 
   constructor(private readonly options: OperatorMcpServerOptions) {
     this.serverName = options.serverName ?? 'goodvibes-mcp-server';
-    this.serverVersion = options.serverVersion ?? '4.3.0';
+    this.serverVersion = options.serverVersion ?? GOODVIBES_VERSION;
     this.defaultSessionId = options.sessionId ?? 'mcp-server';
     for (const p of options.prompts ?? []) this.promptsByName.set(p.name, p);
     for (const r of options.resources ?? []) this.resourcesByUri.set(r.uri, r);

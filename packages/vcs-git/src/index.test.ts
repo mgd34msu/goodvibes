@@ -45,16 +45,16 @@ describe('vcs-git', () => {
       const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 'sess-1', turnNumber: 1 });
       expect(cp.refName).toStartWith('refs/goodvibes/checkpoints/sess-1/');
 
-      // Mutate file further, then test refusal when driver cannot roll back
+      // Mutate file further: a driver that cannot roll back its conversation still gets the files back
       writeFileSync(join(dir, 'file.txt'), 'v3\n', 'utf8');
-      await expect(
-        restoreHiddenCheckpoint({
-          cwd: dir,
-          checkpoint: cp,
-          rollbackDriver: async () => false,
-        }),
-      ).rejects.toThrow(/Driver refused/);
-      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v3\n');
+      const unrewound = await restoreHiddenCheckpoint({
+        cwd: dir,
+        checkpoint: cp,
+        rollbackDriver: async () => false,
+      });
+      expect(unrewound.driverRolledBack).toBe(false);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v2\n');
+      writeFileSync(join(dir, 'file.txt'), 'v3\n', 'utf8');
 
       // Synchronized rollback succeeds when driver agrees
       const res = await restoreHiddenCheckpoint({
@@ -483,7 +483,6 @@ describe('vcs-git', () => {
       const restored = await restoreHiddenCheckpoint({
         cwd: repo,
         checkpoint: cp,
-        forceFilesystemOnly: true,
       });
       expect(restored.restoredCommitSha).toBe(cp.commitSha);
 
@@ -712,7 +711,7 @@ describe('vcs-git', () => {
     }
   });
 
-  test('restoreHiddenCheckpoint restores files BEFORE invoking rollbackDriver and rolls files back if driver refuses', async () => {
+  test('restoreHiddenCheckpoint restores files BEFORE invoking rollbackDriver and keeps them if the driver fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-restore-order-'));
     try {
       await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
@@ -740,19 +739,17 @@ describe('vcs-git', () => {
       expect(okRes.driverRolledBack).toBe(true);
       expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v2\n');
 
-      // 2. If rollbackDriver throws AFTER files were restored, safety checkpoint rolls files back to v3 cleanly
+      // 2. If rollbackDriver throws AFTER files were restored, the restored files stay
       writeFileSync(join(dir, 'file.txt'), 'v3\n', 'utf8');
-      await expect(
-        restoreHiddenCheckpoint({
-          cwd: dir,
-          checkpoint: cp,
-          rollbackDriver: async () => {
-            expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v2\n');
-            throw new Error('driver crashed');
-          },
-        }),
-      ).rejects.toThrow(/driver crashed/);
-      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v3\n');
+      const failedRes = await restoreHiddenCheckpoint({
+        cwd: dir,
+        checkpoint: cp,
+        rollbackDriver: async () => {
+          throw new Error('driver crashed');
+        },
+      });
+      expect(failedRes.driverRolledBack).toBe(false);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v2\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -44,14 +44,12 @@ export interface RestoreMultiRepoCheckpointGroupInput extends VcsContainmentOpti
   readonly entries: readonly MultiRepoRestoreEntry[];
   readonly cleanUntracked?: boolean | undefined;
   readonly rollbackDriver?: (() => Promise<boolean>) | undefined;
-  readonly forceFilesystemOnly?: boolean | undefined;
   /** Optional restore implementation override for deterministic rollback fault-injection tests. */
   readonly restoreSingleCheckpoint?: ((input: {
     readonly cwd: string;
     readonly checkpoint: CheckpointRecord;
     readonly cleanUntracked?: boolean | undefined;
     readonly skipSafetyCheckpoint?: boolean | undefined;
-    readonly forceFilesystemOnly?: boolean | undefined;
   } & VcsContainmentOptions) => Promise<RollbackSyncResult>) | undefined;
 }
 
@@ -249,7 +247,6 @@ export async function restoreMultiRepoCheckpointGroup(
           checkpoint: target.safetyCheckpoint,
           cleanUntracked: true,
           skipSafetyCheckpoint: true,
-          forceFilesystemOnly: true,
           ...containment,
         });
         rolledBackRepos.push(target.cwd);
@@ -282,7 +279,6 @@ export async function restoreMultiRepoCheckpointGroup(
         checkpoint: item.checkpoint,
         cleanUntracked: input.cleanUntracked,
         skipSafetyCheckpoint: true,
-        forceFilesystemOnly: true,
         ...containment,
       });
       mutated.push(safety);
@@ -305,28 +301,8 @@ export async function restoreMultiRepoCheckpointGroup(
     }
   }
 
-  let driverRolledBack = false;
-  if (input.rollbackDriver) {
-    try {
-      driverRolledBack = await input.rollbackDriver();
-      if (!driverRolledBack && !input.forceFilesystemOnly) {
-        throw new Error(
-          `Driver conversation rollback returned false for multi-repo group "${input.groupId}"`,
-        );
-      }
-    } catch (driverErr) {
-      const causeMessage = driverErr instanceof Error ? driverErr.message : String(driverErr);
-      const { rolledBackRepos, rollbackErrors } = await rollbackRepos([...mutated].reverse());
-      throw new MultiRepoRestoreRollbackError({
-        groupId: input.groupId,
-        failedRepoPath: 'driver',
-        causeMessage,
-        rolledBackRepos,
-        rollbackErrors,
-        safetyCheckpoints: allSafetyCheckpoints,
-      });
-    }
-  }
+  // A driver that cannot rewind its own conversation keeps the restored files.
+  const driverRolledBack = input.rollbackDriver ? await input.rollbackDriver().catch(() => false) : false;
 
   return {
     groupId: input.groupId,

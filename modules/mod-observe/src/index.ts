@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { homedir, platform, release, userInfo } from 'node:os';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DecisionLog } from '@goodvibes/judgment';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_OBSERVE_MIGRATIONS } from './migrations.ts';
 import { platformDecisionRegistry } from '@goodvibes/policy';
 import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
@@ -145,51 +148,9 @@ export class ObserveService {
     this.getDecisionLog = opts.decisionLog;
     this.onVolumeAlert = opts.onVolumeAlert;
 
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_usage_ledger (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        driver_id TEXT NOT NULL,
-        model TEXT NOT NULL,
-        input_tokens INTEGER NOT NULL,
-        output_tokens INTEGER NOT NULL,
-        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-        cost_usd REAL NOT NULL DEFAULT 0,
-        recorded_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_usage_recorded ON mod_usage_ledger(recorded_at);
-      CREATE TABLE IF NOT EXISTS mod_observe_spans (
-        id TEXT PRIMARY KEY,
-        trace_id TEXT NOT NULL,
-        span_id TEXT NOT NULL,
-        parent_span_id TEXT,
-        name TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        start_time_ms INTEGER NOT NULL,
-        end_time_ms INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        attributes_json TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_observe_spans_time ON mod_observe_spans(start_time_ms);
-      CREATE TABLE IF NOT EXISTS mod_observe_otlp_config (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        enabled INTEGER NOT NULL DEFAULT 0,
-        endpoint TEXT NOT NULL DEFAULT '',
-        service_name TEXT NOT NULL DEFAULT 'goodvibes-daemon',
-        export_interval_ms INTEGER NOT NULL DEFAULT 30000,
-        timeout_ms INTEGER NOT NULL DEFAULT 10000,
-        max_queue_size INTEGER NOT NULL DEFAULT 200,
-        max_retries INTEGER NOT NULL DEFAULT 2
-      );
-      CREATE TABLE IF NOT EXISTS mod_observe_volume_budgets (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        enabled INTEGER NOT NULL DEFAULT 0,
-        budgets_json TEXT NOT NULL DEFAULT '[]',
-        interval_ms INTEGER NOT NULL DEFAULT 60000,
-        window_ms INTEGER NOT NULL DEFAULT 3600000,
-        row_limit INTEGER NOT NULL DEFAULT 10000
-      );
-    `);
+    runSchemaMigrations(this.db, 'mod-observe', MOD_OBSERVE_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
 
     const savedOtlp = this.loadOtlpConfig();
     let exporter: OtlpExporter;
@@ -468,7 +429,7 @@ export class ObserveService {
     if (!this.disposed && this.otlp.getConfig().enabled) {
       this.otlp.enqueue(
         'traces',
-        buildOtlpTracesPayload([record], this.otlp.getConfig().serviceName, '4.3.0', redactionCtx),
+        buildOtlpTracesPayload([record], this.otlp.getConfig().serviceName, GOODVIBES_VERSION, redactionCtx),
       );
     }
     return record;
@@ -614,7 +575,7 @@ export class ObserveService {
     return buildOtlpDeltaMetricsPayload(
       params,
       this.otlp.getConfig().serviceName,
-      '4.3.0',
+      GOODVIBES_VERSION,
       this.buildExportRedactionContext(),
     );
   }

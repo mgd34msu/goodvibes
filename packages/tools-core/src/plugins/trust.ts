@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   ALL_PLUGIN_CAPABILITIES,
   HIGH_RISK_PLUGIN_CAPABILITIES,
@@ -63,15 +64,7 @@ export const PLUGIN_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 export const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 export const MAX_MANIFEST_BYTES = 1024 * 1024;
 
-export const DEFAULT_PLUGIN_RUNTIME_VERSION: string = (() => {
-  try {
-    const pkg = JSON.parse(readFileSync(resolve(import.meta.dir, '../../package.json'), 'utf8')) as { version?: unknown };
-    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
-  } catch {
-    // fallback if bundled standalone
-  }
-  return '4.3.0';
-})();
+export const DEFAULT_PLUGIN_RUNTIME_VERSION: string = GOODVIBES_VERSION;
 
 /** Parse a `major.minor.patch` semver tuple (optionally prefixed with `v` or `>=`). */
 export function parseRuntimeSemver(raw: string): readonly [number, number, number] | null {

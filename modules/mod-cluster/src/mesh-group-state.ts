@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
 import {
@@ -166,7 +167,7 @@ export abstract class ClusterGroupStateBase {
     this.clock = opts.clock ?? createSystemClusterClock();
     this.secretStore = opts.secretStore ?? createEphemeralClusterSecretStore();
     this.graceWindowMs = opts.graceWindowMs;
-    this.version = opts.version ?? '4.3.0';
+    this.version = opts.version ?? GOODVIBES_VERSION;
     this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
     this.ensureSchema();
     this.keyring = this.createPersistedKeyring();

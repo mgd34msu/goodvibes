@@ -230,7 +230,7 @@ describe('Multi-repo atomic checkpoints & worktree cleanup', () => {
     expect(existsSync(unmanagedWt)).toBe(true);
   });
 
-  test('driver rollback failure rolls back all restored repos, and cleanupSessionManagedWorktrees spares non-gv/* user branches', async () => {
+  test('driver rollback failure keeps every restored repo, and cleanupSessionManagedWorktrees spares non-gv/* user branches', async () => {
     const base = makeTempDir('gv-vcs-driver-rb-');
     const repoA = join(base, 'repo-a');
     const repoB = join(base, 'repo-b');
@@ -246,28 +246,21 @@ describe('Multi-repo atomic checkpoints & worktree cleanup', () => {
     writeFileSync(join(repoA, 'a.txt'), 'v2-a\n');
     writeFileSync(join(repoB, 'b.txt'), 'v2-b\n');
 
-    let caught: unknown;
-    try {
-      await restoreMultiRepoCheckpointGroup({
-        groupId: group.groupId,
-        entries: [
-          { cwd: repoA, checkpoint: group.checkpoints[0]! },
-          { cwd: repoB, checkpoint: group.checkpoints[1]! },
-        ],
-        rollbackDriver: async () => {
-          throw new Error('driver rollback failed');
-        },
-      });
-    } catch (err) {
-      caught = err;
-    }
+    const restored = await restoreMultiRepoCheckpointGroup({
+      groupId: group.groupId,
+      entries: [
+        { cwd: repoA, checkpoint: group.checkpoints[0]! },
+        { cwd: repoB, checkpoint: group.checkpoints[1]! },
+      ],
+      rollbackDriver: async () => {
+        throw new Error('driver rollback failed');
+      },
+    });
 
-    expect(caught).toBeInstanceOf(MultiRepoRestoreRollbackError);
-    const rbErr = caught as MultiRepoRestoreRollbackError;
-    expect(rbErr.failedRepoPath).toBe('driver');
-    expect(rbErr.safetyCheckpoints).toHaveLength(2);
-    expect(readFileSync(join(repoA, 'a.txt'), 'utf8')).toBe('v2-a\n');
-    expect(readFileSync(join(repoB, 'b.txt'), 'utf8')).toBe('v2-b\n');
+    expect(restored.driverRolledBack).toBe(false);
+    expect(restored.safetyCheckpoints).toHaveLength(2);
+    expect(readFileSync(join(repoA, 'a.txt'), 'utf8')).toBe('v1-a\n');
+    expect(readFileSync(join(repoB, 'b.txt'), 'utf8')).toBe('v1-b\n');
 
     // Managed worktree checked out onto a user branch `feature/payments` MUST remove the worktree WITHOUT force-deleting the user's branch!
     const userBranchWt = join(base, 'wt-user-branch');

@@ -54,7 +54,6 @@ describe('single-repo restoreHiddenCheckpoint atomic rollback on mid-restore fai
         await restoreHiddenCheckpoint({
           cwd: dir,
           checkpoint: cp1,
-          forceFilesystemOnly: true,
         });
       } catch (err) {
         caught = err;

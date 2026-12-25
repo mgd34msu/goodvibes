@@ -14,6 +14,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { redactKnownValues } from '@goodvibes/redaction';
 import { type DnsLookupFn } from '@goodvibes/sandbox';
 import {
+  getToolJsonSchema,
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
@@ -34,9 +35,14 @@ import {
   CompactionManager,
   CompactionQualityError,
   CompactionSnapshotStore,
+  estimateConversationTokens,
+  estimateTextTokens,
   extractCumulativeTrackedFiles,
+  MessageTooLargeError,
+  neededMessages,
   NothingToCompactError,
   routeCompactionStrategy,
+  shortenResults,
   shouldAutoCompact,
   type CompactableMessage,
   type CompactionStrategy,
@@ -179,6 +185,8 @@ export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, '
 export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly userMessageId?: string | undefined;
   readonly assistantMessageId?: string | undefined;
+  /** What the user wrote, when the prompt has more than that around it. */
+  readonly userText?: string | undefined;
   /**
    * What the model's conversation got since the last call: before every request after the first, and
    * when the turn has ended in any way. With `summaryId` it is the whole conversation, which a
@@ -771,6 +779,7 @@ export class NativeAgentDriver implements AgentDriver {
           id: turnUserMessageId,
           role: 'user',
           content: prompt,
+          ...(callbacks.userText !== undefined && callbacks.userText !== prompt ? { written: callbacks.userText } : {}),
           ...(callbacks.attachments && callbacks.attachments.length > 0 ? { attachments: callbacks.attachments } : {}),
         });
         let assistantCommitted = false;
@@ -823,6 +832,7 @@ export class NativeAgentDriver implements AgentDriver {
               const { attachments, ...rest } = message;
               history[at] = {
                 ...rest,
+                written: rest.written ?? rest.content,
                 content: `${rest.content}\n\n[The attached files are not here: the model's provider did not take them (${attachments.map((a) => a.name).join(', ')}).]`,
               };
               compactionManager.invalidateCachedUsage('rollback');
@@ -1081,6 +1091,7 @@ export class NativeAgentDriver implements AgentDriver {
             history.push({
               id: nextMessageId(),
               role: 'user',
+              written: '',
               content: formatToolLoadoutDeltaNotice(delta, liveTools),
             });
             lastToolNames = liveNames;
@@ -1201,6 +1212,25 @@ export class NativeAgentDriver implements AgentDriver {
           }, runWireCall);
         };
 
+        const systemTokens = (): number =>
+          estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
+        const toolTokens = (): number =>
+          estimateTextTokens(JSON.stringify(listDirectWireTools().map((t) => [t.name, t.description, getToolJsonSchema(t)])));
+        /** What the instructions and the conversation can take beside the tools and an answer; `undefined` when that is not known. */
+        const limitFor = (mdl: string): number | undefined => {
+          const { tokens, provenance } = this.contextWindows.resolve(mdl);
+          if (provenance === 'fallback' || provenance === 'accepted_floor') return undefined;
+          return tokens - toolTokens() - Math.min(4_096, Math.floor(tokens / 8));
+        };
+        /** What the conversation can take of that. */
+        const roomFor = (mdl: string): number | undefined => {
+          const room = (limitFor(mdl) ?? 0) - systemTokens();
+          return room > 0 ? room : undefined;
+        };
+        /** The size of the newest message among those the model has yet to read, when the user wrote it. */
+        const newestMessageTokens = (needed: readonly CompactableMessage[]): number =>
+          estimateConversationTokens(needed.filter((m) => m.role === 'user' && m.written !== ''));
+
         const extractPoolHttpFailure = (err: unknown) =>
           err instanceof ProviderHttpError
             ? { statusCode: err.statusCode, retryAfterMs: err.retryAfterMs, message: err.message }
@@ -1223,10 +1253,26 @@ export class NativeAgentDriver implements AgentDriver {
                 },
               };
             }
-            if (round > 0) tellConversation();
-
             // Proactive CompactionManager check against learned/catalog context window
             const resolvedWindow = this.contextWindows.resolve(resolvedModel).tokens;
+            let isLeftToProvider = false;
+            const needed = neededMessages(history as readonly CompactableMessage[]);
+            const neededTokens = estimateConversationTokens(needed);
+            const room = neededTokens * 2 > resolvedWindow ? roomFor(resolvedModel) : undefined;
+            if (room !== undefined && neededTokens > room) {
+              // Tokens are only estimated here: near the limit a provider says better by itself what is too long
+              // for the model, while some local models cut it off in silence.
+              const isSure = endpoint.localOnly === true || endpoint.kind === 'ollama' || neededTokens > room * 1.5;
+              const messageTokens = newestMessageTokens(needed);
+              if (messageTokens > room) {
+                if (isSure) throw new MessageTooLargeError(resolvedModel, messageTokens, room);
+                isLeftToProvider = true;
+              } else if (isSure) {
+                const shorter = shortenResults(needed, room) as readonly ConversationMessage[];
+                for (const [i, m] of shorter.entries()) history[history.indexOf(needed[i] as ConversationMessage)] = m;
+              }
+            }
+            if (round > 0) tellConversation();
             const currentEstimatedTokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
             const rawAutoCompactThreshold = typeof this.options.autoCompactThresholdPercent === 'function'
               ? this.options.autoCompactThresholdPercent()
@@ -1242,13 +1288,15 @@ export class NativeAgentDriver implements AgentDriver {
               && projectedForCharCheck.reduce((sum, m) => sum + m.content.length, 0) > explicitMaxChars;
             if (
               !proactiveCompactionSuppressedThisTurn
+              && !isLeftToProvider
               && turnProactiveCompactionCount < MAX_PROACTIVE_COMPACTIONS_PER_TURN
               && (autoDecision.shouldCompact || charBudgetExceeded)
             ) {
-              const nonSystemCount = history.filter((m) => m.role !== 'system').length;
+              const conversation = projectedForCharCheck.filter((m) => m.role !== 'system');
               const routed = routeCompactionStrategy({
                 contextWindow: resolvedWindow,
-                messageCount: nonSystemCount,
+                messageCount: conversation.length,
+                isTooLong: estimateConversationTokens(conversation as readonly CompactableMessage[]) > (roomFor(resolvedModel) ?? Infinity),
               });
               if (routed) {
                 let compactionAllowed = true;
@@ -1296,6 +1344,7 @@ export class NativeAgentDriver implements AgentDriver {
                       trackedModifiedFiles: [...trackedModifiedFiles],
                       trackedReadFiles: [...trackedReadFiles],
                       signal: localAbort.signal,
+                      maxTokens: limitFor(resolvedModel),
                       callDistiller: this.options.preferDistillerCompaction
                         ? async (distillReq) => {
                             const dRes = await invokeWithEndpoint(
@@ -1667,6 +1716,7 @@ export class NativeAgentDriver implements AgentDriver {
               }
 
               // 2. Reactive HTTP 400/413/422 context-length error learning + atomic compaction retry (only mutate history after retry succeeds)
+              let refusedTokens = estimateConversationTokens(wireHistory as readonly CompactableMessage[]);
               let isContextLimitFailure = isContextSizeExceededError(effectivePrimaryErr);
               if (
                 !isContextLimitFailure
@@ -1696,13 +1746,16 @@ export class NativeAgentDriver implements AgentDriver {
               ) {
                 roundContextOverflowRetried = true;
                 turnReactiveCompactionCount += 1;
-                const errText = effectivePrimaryErr instanceof ProviderHttpError
-                  ? `${effectivePrimaryErr.message} ${effectivePrimaryErr.body}`
-                  : (effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr));
-                const statedLimit = extractStatedContextLimit(errText);
-                if (statedLimit !== null) {
-                  this.contextWindows.recordContextWindowRejection(resolvedModel, statedLimit);
-                }
+                const learnLimit = (refusal: unknown): void => {
+                  const errText = refusal instanceof ProviderHttpError
+                    ? `${refusal.message} ${refusal.body}`
+                    : (refusal instanceof Error ? refusal.message : String(refusal));
+                  const statedLimit = extractStatedContextLimit(errText);
+                  if (statedLimit !== null) {
+                    this.contextWindows.recordContextWindowRejection(resolvedModel, statedLimit);
+                  }
+                };
+                learnLimit(effectivePrimaryErr);
                 try {
                   let reactiveAllowed = true;
                   if (this.options.onPreCompact) {
@@ -1738,7 +1791,7 @@ export class NativeAgentDriver implements AgentDriver {
                     const messagesBefore = history.length;
                     const retryEndpoint = endpoint;
                     let retryResponse: ParsedLlmResponse | undefined;
-                    const reactiveOutcome = await compactionManager.run({
+                    const makeShorter = () => compactionManager.run({
                       messages: history as readonly CompactableMessage[],
                       strategy: 'reactive',
                       trigger: 'prompt_too_long',
@@ -1746,7 +1799,10 @@ export class NativeAgentDriver implements AgentDriver {
                       trackedModifiedFiles: [...trackedModifiedFiles],
                       trackedReadFiles: [...trackedReadFiles],
                       signal: localAbort.signal,
+                      // Whatever the model is said to take: it is less than what was just refused.
+                      maxTokens: Math.min(limitFor(resolvedModel) ?? Infinity, Math.floor(refusedTokens * 0.9)),
                       beforeCommit: async (compacted) => {
+                        refusedTokens = estimateConversationTokens(compacted);
                         retryResponse = await invokeWithEndpoint(
                           retryEndpoint,
                           resolvedModel,
@@ -1759,6 +1815,11 @@ export class NativeAgentDriver implements AgentDriver {
                           },
                         );
                       },
+                    });
+                    const reactiveOutcome = await makeShorter().catch((err: unknown) => {
+                      if (deliveredOutput || !isContextSizeExceededError(err)) throw err;
+                      learnLimit(err);
+                      return makeShorter();
                     });
                     const compactedMessages = reactiveOutcome.messages as ConversationMessage[];
                     recoveredFromPrimary = retryResponse;
@@ -1928,6 +1989,12 @@ export class NativeAgentDriver implements AgentDriver {
                       : Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
                   }
                   hasRefusedFiles = !assistantCommitted && isRefusalOfFiles(effectivePrimaryErr);
+                  const messageTokens = isContextLimitFailure ? newestMessageTokens(needed) : 0;
+                  if (messageTokens > (refusedTokens + toolTokens()) / 2) {
+                    const tooLarge = new MessageTooLargeError(currentResolvedModel, messageTokens, roomFor(currentResolvedModel));
+                    if (fallbackErrors.length > 0) tooLarge.message += ` (fallbacks failed: ${fallbackErrors.join('; ')})`;
+                    throw tooLarge;
+                  }
                   const breakerState = errorBreaker.recordAllFailed();
                   if (breakerState === 'break') {
                     throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: consecutive provider error limit (${errorBreaker.consecutiveErrors}) reached`);
@@ -2069,6 +2136,7 @@ export class NativeAgentDriver implements AgentDriver {
                   id: malformedRepairId,
                   turnMessageId: turnAssistantMessageId,
                   role: 'user',
+                  written: '',
                   content: '[Completion Repair] One or more tool call arguments contained invalid JSON. Re-emit the intended tool call(s) with strictly valid JSON arguments without repeating earlier prose.',
                 });
                 pendingRepairUserMessageId = malformedRepairId;
@@ -2088,6 +2156,7 @@ export class NativeAgentDriver implements AgentDriver {
                 id: truncatedRepairId,
                 turnMessageId: turnAssistantMessageId,
                 role: 'user',
+                written: '',
                 content: thinkingOnlyExhaustion
                   ? '[Completion Repair] Your previous response exhausted the token limit during reasoning without producing visible output. Provide a concise, complete answer now.'
                   : '[Completion Repair] Your previous response was truncated at the token limit. Continue seamlessly from exactly where you stopped without repeating earlier text.',
@@ -2160,6 +2229,7 @@ export class NativeAgentDriver implements AgentDriver {
                         id: semanticRepairId,
                         turnMessageId: turnAssistantMessageId,
                         role: 'user',
+                        written: '',
                         content: `[Completion Repair] Response verification flagged: ${defects.join(', ')}. Address these gaps directly using available tools and primary evidence.`,
                       });
                       pendingRepairUserMessageId = semanticRepairId;

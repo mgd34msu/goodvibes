@@ -187,10 +187,10 @@ describe('Native driver tool output limit, SSE parsing, Anthropic content_block_
         replacementContent: 'REDACTED_SUMMARY_ONLY',
       });
 
-      // Turn 1: oversized prompt (>12k tokens) triggers proactive compaction, then HTTP 500 fails the turn
+      // Turn 1: a long prompt triggers proactive compaction, then HTTP 500 fails the turn
       await expect(
         session.sendTurn(
-          `FOLDED_OVERSIZED_TURN ${'Q'.repeat(56_000)}`,
+          `LONG_TURN ${'Q'.repeat(20_000)}`,
           { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
           new AbortController().signal,
         ),

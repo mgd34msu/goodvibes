@@ -2276,6 +2276,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(attachments.length > 0 ? { attachments } : {}),
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
+            ...(driver.id === 'native' ? { userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt } : {}),
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,

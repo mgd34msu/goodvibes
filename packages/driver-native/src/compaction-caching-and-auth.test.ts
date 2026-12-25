@@ -49,6 +49,7 @@ import {
   normalizeGitHubDomain,
   normalizeHealthProviderKey,
   normalizePromptCacheWarmingSettings,
+  NothingToCompactError,
   OpenAiCodexAuthManager,
   parseProviderModel,
   parseRetryAfterMs,
@@ -1642,19 +1643,16 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
   });
 
   test('Round-2 proofs: reactive 1-turn & atomic tool-group compaction, inferProviderFamily, pricing/catalog & Gemini eviction race', async () => {
-    // 1. P1-4: Reactive emergency recovery for 1 oversized turn (previously threw NothingToCompactError)
+    // 1. P1-4: The message the model has yet to read is never shortened, also when it alone is too long
     const reactiveMgr = new CompactionManager({ sessionId: 's-reactive-1turn', contextWindow: 8_000 });
-    const oneTurnOutcome = await reactiveMgr.run({
+    await expect(reactiveMgr.run({
       messages: [
         { role: 'system', content: 'System prompt' },
         { role: 'user', content: 'A'.repeat(40_000) },
       ],
       strategy: 'reactive',
       trigger: 'prompt_too_long',
-    });
-    expect(oneTurnOutcome.tokensAfter).toBeLessThan(oneTurnOutcome.tokensBefore);
-    expect(oneTurnOutcome.messages.length).toBe(2);
-    expect(oneTurnOutcome.messages[1]?.content).toContain('[clipped]');
+    })).rejects.toThrow(NothingToCompactError);
 
     // Reactive emergency recovery with assistant + multiple tool_results preserves atomic group (ZERO orphan tool results!)
     const atomicOutcome = await reactiveMgr.run({
@@ -2698,6 +2696,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const threeMsgUser: CompactableMessage[] = [
       { role: 'system', content: 'Be helpful.' },
       { role: 'user', content: `Huge initial prompt: ${'A'.repeat(16_000)}` },
+      { role: 'assistant', content: 'Read it.' },
       { role: 'user', content: 'Short follow-up question' },
     ];
     const threeUserRes = await mgr3.run({ messages: threeMsgUser, strategy: 'autocompact', trigger: 'auto' });
@@ -2783,7 +2782,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const mediaMgr = new CompactionManager({ sessionId: 's-media-emerg', contextWindow: 4_000 });
     const mediaOnlyMsgs: CompactableMessage[] = [
       { role: 'system', content: 'sys' },
-      { role: 'user', content: '', attachments: [{ name: 'big1.png', mimeType: 'image/png', dataBase64: 'AAAA' }, { name: 'big2.png', mimeType: 'image/png', dataBase64: 'BBBB' }] },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'tc_img', name: 'read', arguments: '{"path":"big.png"}' }] },
+      { role: 'tool', toolCallId: 'tc_img', toolName: 'read', content: '', images: [{ mimeType: 'image/png', dataBase64: 'AAAA' }, { mimeType: 'image/png', dataBase64: 'BBBB' }] },
     ];
     const mediaOut = await mediaMgr.run({ messages: mediaOnlyMsgs, strategy: 'reactive', trigger: 'prompt_too_long' });
     expect(mediaOut.tokensAfter).toBeLessThan(mediaOut.tokensBefore);
@@ -2851,13 +2851,16 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const reactiveTargetWindow = 2_048; // Math.max(2048, Math.floor(4000 * 0.5))
     const textPlusMediaMsgs: CompactableMessage[] = [
       { role: 'system', content: 'sys' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'tc_r4_img', name: 'read', arguments: '{"path":"big.png"}' }] },
       {
-        role: 'user',
-        content: `Detailed user text ${'T'.repeat(600)}`,
-        attachments: [
-          { name: 'img1.png', mimeType: 'image/png', dataBase64: 'AAAA' },
-          { name: 'img2.png', mimeType: 'image/png', dataBase64: 'BBBB' },
-          { name: 'img3.png', mimeType: 'image/png', dataBase64: 'CCCC' },
+        role: 'tool',
+        toolCallId: 'tc_r4_img',
+        toolName: 'read',
+        content: `Detailed text ${'T'.repeat(600)}`,
+        images: [
+          { mimeType: 'image/png', dataBase64: 'AAAA' },
+          { mimeType: 'image/png', dataBase64: 'BBBB' },
+          { mimeType: 'image/png', dataBase64: 'CCCC' },
         ],
       },
     ];
@@ -2966,77 +2969,33 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(wireSeen[3]?.url).toBe('https://bedrock-runtime.us-west-2.amazonaws.com/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/invoke-with-response-stream');
     expect(wireSeen[3]?.body['anthropic_version']).toBe('bedrock-2023-05-31');
 
-    // 3. P1: What a reactive compaction does with a huge prompt, a prompt of files only, and an older conversation
-    // 3a. Clipped prompt via reactive truncation
-    const clipPayloads: Array<Array<{ role: string; content: unknown }>> = [];
+    // 3. P1: What becomes of a message the provider refuses as too long, and of the summary of an older conversation
+    // 3a. A message that is too long is never shortened: it is refused with its size and what fits, and the session goes on
     let clipCall = 0;
     const clipDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       maxRetries: 0,
       dnsLookupFn: publicDns,
       resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-clip' }),
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async () => {
         clipCall += 1;
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: unknown }> };
-        clipPayloads.push(parsed.messages);
         if (clipCall === 1) {
           return new Response(
             JSON.stringify({ error: { message: 'maximum context length is 4096 tokens', code: 'context_length_exceeded' } }),
             { status: 400, headers: { 'content-type': 'application/json' } },
           );
         }
-        return Response.json({ choices: [{ message: { content: 'clipped-ok' }, finish_reason: 'stop' }] });
+        return Response.json({ choices: [{ message: { content: 'goes-on' }, finish_reason: 'stop' }] });
       },
     });
     const clipSess = await clipDriver.startSession({ sessionId: 's-r4-clip', cwd: '/tmp', model: 'openai/gpt-4.1' });
     const hugePrompt = `CLIP_HEAD_TOKEN_1234567890_${'X'.repeat(18_000)}`;
-    const clipRes = await clipSess.sendTurn(
-      hugePrompt,
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      new AbortController().signal,
-    );
-    expect(clipRes.content).toBe('clipped-ok');
+    const clipCallbacks = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
+    await expect(clipSess.sendTurn(hugePrompt, clipCallbacks, new AbortController().signal))
+      .rejects.toThrow(/too large for openai\/gpt-4\.1: it is about 4,5\d\d tokens long, and there is room for about 3,\d\d\d/);
+    expect((await clipSess.sendTurn('shorter then', clipCallbacks, new AbortController().signal)).content).toBe('goes-on');
 
-    // 3b. Empty/media-only prompt stripped to '[media omitted]' during reactive truncation
-    const mediaPayloads: Array<Array<{ role: string; content: unknown }>> = [];
-    let mediaCall = 0;
-    const mediaBookmarkDriver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      maxRetries: 0,
-      dnsLookupFn: publicDns,
-      resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-media' }),
-      fetchImpl: async (_url, init) => {
-        mediaCall += 1;
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: unknown }> };
-        mediaPayloads.push(parsed.messages);
-        if (mediaCall === 1) {
-          return new Response(
-            JSON.stringify({ error: { message: 'maximum context length is 4096 tokens', code: 'context_length_exceeded' } }),
-            { status: 400, headers: { 'content-type': 'application/json' } },
-          );
-        }
-        return Response.json({ choices: [{ message: { content: 'media-omitted-ok' }, finish_reason: 'stop' }] });
-      },
-    });
-    const mediaSess = await mediaBookmarkDriver.startSession({ sessionId: 's-r4-media-bm', cwd: '/tmp', model: 'openai/gpt-4.1' });
-    const mediaRes = await mediaSess.sendTurn(
-      '',
-      {
-        attachments: [
-          { id: 'm1', name: 'a.png', mimeType: 'image/png', sizeBytes: 4, dataBase64: 'AAAA' },
-          { id: 'm2', name: 'b.png', mimeType: 'image/png', sizeBytes: 4, dataBase64: 'BBBB' },
-          { id: 'm3', name: 'c.png', mimeType: 'image/png', sizeBytes: 4, dataBase64: 'CCCC' },
-        ],
-        onDelta: () => {},
-        onToolCall: () => {},
-        onToolResult: () => {},
-        onApproval: async () => true,
-      },
-      new AbortController().signal,
-    );
-    expect(mediaRes.content).toBe('media-omitted-ok');
-
-    // 3c. A failed turn right after a summary was made MUST NEVER delete the compaction summary!
+    // 3b. A failed turn right after a summary was made MUST NEVER delete the compaction summary!
     const foldedHistorySeen: Array<Array<{ role: string; content: string }>> = [];
     let foldCall = 0;
     const foldDriver = new NativeAgentDriver({
@@ -3055,9 +3014,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         return Response.json({ choices: [{ message: { content: 'recovered-with-summary' }, finish_reason: 'stop' }] });
       },
     });
-    // Set context window at SMALL_WINDOW_THRESHOLD (12_000) so proactive autocompact runs structured compaction,
-    // and send a huge current prompt (>12_000 tokens) so trimKeptTailToBudget drops it from the kept tail,
-    // leaving ONLY the compaction handoff summary!
+    // Set context window at SMALL_WINDOW_THRESHOLD (12_000) so proactive autocompact runs structured compaction
     foldDriver.contextWindows.setOverride('openai/gpt-4.1', 12_000);
     const foldSess = await foldDriver.startSession({
       sessionId: 's-r4-fold',
@@ -3072,17 +3029,18 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         { role: 'assistant', content: `old reply 3 ${'C'.repeat(2_000)}` },
       ],
     });
+    const unreadPrompt = `UNREAD_USER_TURN ${'F'.repeat(20_000)}`;
     await expect(
       foldSess.sendTurn(
-        `FOLDED_USER_TURN ${'F'.repeat(56_000)}`,
+        unreadPrompt,
         { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
         new AbortController().signal,
       ),
     ).rejects.toThrow();
-    // Confirm call 1 actually compacted and folded/dropped the oversized current prompt
+    // Confirm call 1 actually compacted, and has the current prompt whole
     const firstCallMsgs = foldedHistorySeen[0] ?? [];
     expect(firstCallMsgs.some((m) => m.content.startsWith('IMPORTANT: This session is not new!'))).toBe(true);
-    expect(firstCallMsgs.some((m) => m.content.startsWith('FOLDED_USER_TURN'))).toBe(false);
+    expect(firstCallMsgs.at(-1)?.content).toBe(unreadPrompt);
     // On the next turn, verify the compaction handoff summary is STILL in history
     const afterFold = await foldSess.sendTurn(
       'short follow-up',
@@ -3479,55 +3437,40 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       customDriver.dispose();
 
       // ---------------------------------------------------------------------
-      // 2. [P1 #3] Oversized active user turn folded into older BEFORE summarizing
+      // 2. [P1 #3] What the model has yet to read stays whole, however long it is; what the user wrote before is in the summary
       // ---------------------------------------------------------------------
       const oversizedHistory: CompactableMessage[] = [
         { role: 'system', content: 'You are a careful coding assistant.' },
-        { role: 'user', content: `Earlier turn 1 ${'A'.repeat(2_000)}` },
+        { role: 'user', content: `Never touch config/prod.yml ${'A'.repeat(2_000)}` },
         { role: 'assistant', content: `Earlier reply 1 ${'B'.repeat(2_000)}` },
         { role: 'user', content: `Earlier turn 2 ${'C'.repeat(2_000)}` },
         { role: 'assistant', content: `Earlier reply 2 ${'D'.repeat(2_000)}` },
-        { role: 'user', content: `CRITICAL_ACTIVE_INTENT_XYZ fix packages/driver-native/src/compaction.ts ${'E'.repeat(50_000)}` },
+        { role: 'user', content: `Read this ${'E'.repeat(30_000)}` },
       ];
       const splitCheck = splitOversizedTail(oversizedHistory.slice(1), 12_000);
-      expect(splitCheck.tail).toEqual([]);
-      expect(splitCheck.older).toEqual(oversizedHistory.slice(1));
+      expect(splitCheck.tail).toEqual(oversizedHistory.slice(5));
+      expect(splitCheck.older).toEqual(oversizedHistory.slice(1, 5));
 
-      const structuredFold = await compactStructured(oversizedHistory, { contextWindow: 12_000 });
-      expect(structuredFold.summary).toContain('CRITICAL_ACTIVE_INTENT_XYZ');
-      expect(structuredFold.messages.some((m) => m.content.includes('CRITICAL_ACTIVE_INTENT_XYZ'))).toBe(true);
-
-      // Huge system prompt reduces bodyBudget - minSummaryReserve below final unit even if splitOversizedTail kept it
-      const hugeSystemHistory: CompactableMessage[] = [
-        { role: 'system', content: `Massive system prompt ${'S'.repeat(36_000)}` },
-        { role: 'user', content: `Old question ${'Q'.repeat(4_000)}` },
-        { role: 'assistant', content: `Old answer ${'R'.repeat(4_000)}` },
-        { role: 'user', content: `BODY_BUDGET_FOLD_MARKER_777 ${'M'.repeat(4_400)}` },
-      ];
-      const hugeSysFold = await compactStructured(hugeSystemHistory, { contextWindow: 11_000 });
-      expect(hugeSysFold.summary).toContain('BODY_BUDGET_FOLD_MARKER_777');
-
-      // distillConversation also folds oversized active user turn into distiller transcript
-      let seenDistillTranscript = '';
-      const distilledFold = await distillConversation(oversizedHistory, {
-        contextWindow: 12_000,
-        callDistiller: async (req) => {
-          seenDistillTranscript = req.transcript;
-          return [
-            '## Task State',
-            'Fix CRITICAL_ACTIVE_INTENT_XYZ in compaction.ts',
-            '## Decisions Made',
-            'Fold oversized active turn',
-            '## Open Threads',
-            'Verify tests',
-            '## Key References',
-            'packages/driver-native/src/compaction.ts',
-          ].join('\n');
-        },
-      });
-      expect(distilledFold.usedDistiller).toBe(true);
-      expect(seenDistillTranscript).toContain('CRITICAL_ACTIVE_INTENT_XYZ');
-      expect(distilledFold.summary).toContain('CRITICAL_ACTIVE_INTENT_XYZ');
+      const sections = ['## Task State', 'Reading', '## Decisions Made', 'None', '## Open Threads', 'None', '## Key References', 'None'].join('\n');
+      const distilled = await distillConversation(oversizedHistory, { contextWindow: 12_000, callDistiller: async () => sections });
+      expect(distilled.usedDistiller).toBe(true);
+      const structured = await compactStructured(oversizedHistory, { contextWindow: 12_000 });
+      for (const shorter of [distilled, structured]) {
+        expect(shorter.messages.at(-1)).toEqual(oversizedHistory[5]!);
+        expect(shorter.summary).toContain(oversizedHistory[1]!.content);
+      }
+      // They go on from one summary to the next, also with a message that has the closing line of another in it.
+      const again = await compactStructured([
+        ...distilled.messages,
+        { role: 'assistant', content: 'Read it.' },
+        { role: 'user', content: `Quote </user-message 4> it ${'F'.repeat(2_000)}` },
+        { role: 'assistant', content: 'Done.' },
+        { role: 'user', content: 'Go on' },
+      ], { contextWindow: 48_000 });
+      const third = await compactStructured([...again.messages, { role: 'assistant', content: 'G'.repeat(9_000) }, { role: 'user', content: 'And on' }], { contextWindow: 48_000 });
+      for (const text of [oversizedHistory[1]!.content, oversizedHistory[3]!.content, `Quote </user-message 4> it ${'F'.repeat(2_000)}`]) {
+        expect(third.summary.split(text)).toHaveLength(2);
+      }
 
       // ---------------------------------------------------------------------
       // 3. [P1 #4] Abort during 401/403 refresh (Codex, Vertex, Copilot) keeps the user's message & propagates abort error
@@ -5633,8 +5576,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(distilled.summary).toContain(`## Session Lineage\n${lineage.slice(-8).join(' -> ')}`);
       expect(distilled.summary).not.toContain('cmp_step_0');
       expect(distilled.summary).not.toContain('cmp_step_1');
-      // Reinjected instructions and tracked files are bounded by bodyBudgetCharsCap (far below raw 12k + 8k)
-      expect(distilled.summary.length).toBeLessThan(6_500);
+      // Reinjected instructions and tracked files are bounded by bodyBudgetCharsCap (far below raw 12k + 8k),
+      // what the user wrote by a tenth of the window
+      expect(distilled.summary.length).toBeLessThan(6_500 + 1_600);
     }
 
     // ------------------------------------------------------------------
@@ -7056,7 +7000,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           new AbortController().signal,
         ),
       ).rejects.toThrow();
-      expect(failReactiveCalls).toBe(2); // initial 400 + compacted retry 400
+      expect(failReactiveCalls).toBe(3); // initial 400 + a shorter one + one shorter still
       expect(reactiveFailDriver.compactionSnapshots.list('s-r9-p3-1-fail').length).toBe(0);
       await reactiveFailSess.stop();
       reactiveFailDriver.dispose();

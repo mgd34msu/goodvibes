@@ -29,6 +29,7 @@ import {
   parseRetryAfterMs,
   ProviderHttpError,
 } from './retry.ts';
+import { TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from './user-messages.ts';
 
 export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
@@ -67,6 +68,8 @@ export interface ConversationMessage {
   turnMessageId?: string | undefined;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** What the user wrote of a user message that holds more than that; empty when the agent wrote it. */
+  written?: string | undefined;
   isError?: boolean | undefined;
   thinkingBlocks?: readonly ThinkingBlockRecord[] | undefined;
   toolCallId?: string | undefined;
@@ -595,10 +598,14 @@ export function compactConversationHistory(
   if (dropped.length === 0) return messages;
   const summaryLines = dropped
     .slice(-12)
-    .map((m) => `[${m.role}] ${m.content.replace(/\s+/g, ' ').slice(0, 160)}`);
+    .map((m) => `[${m.role}] ${withoutUserMessages(m).replace(/\s+/g, ' ').slice(0, 160)}`);
+  const written = userMessagesSection(dropped, Math.floor(maxChars / 8));
   const summaryMessage: ConversationMessage = {
     role: 'user',
-    content: `Earlier conversation summary (${dropped.length} compacted messages):\n${summaryLines.join('\n')}`,
+    content: [
+      `${TRIMMED_HANDOFF_HEADER}${dropped.length} compacted messages):\n${summaryLines.join('\n')}`,
+      ...(written ? [written] : []),
+    ].join('\n\n'),
   };
   return [
     ...system,

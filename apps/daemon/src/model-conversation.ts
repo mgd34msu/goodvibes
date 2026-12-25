@@ -17,9 +17,11 @@ import {
 } from '@goodvibes/kernel';
 
 /** A message for the model as it is kept: without what the store has in another place. */
-interface KeptMessage extends Omit<ConversationMessage, 'content' | 'attachments' | 'images'> {
+interface KeptMessage extends Omit<ConversationMessage, 'content' | 'written' | 'attachments' | 'images'> {
   /** Missing when it is the text of the stored message, or of the stored output of the call. */
   readonly content?: string | undefined;
+  /** Missing also when it is the text of the stored message and the content is more than that. */
+  readonly written?: string | undefined;
   /** The files of the stored message that went along, by id. */
   readonly files?: readonly string[] | undefined;
   readonly hadImages?: boolean | undefined;
@@ -47,10 +49,12 @@ export function keepConversation(
     return m.role === 'user' && m.id ? sink.getMessage(m.id)?.content : undefined;
   };
   addModelMessages(sink.db, turn.sessionId, turn.turnId, messages.map((message): KeptMessage => {
-    const { content, attachments, images, ...rest } = message;
+    const { content, written, attachments, images, ...rest } = message;
+    const text = storedText(message);
     return {
       ...rest,
-      ...(content === storedText(message) ? {} : { content }),
+      ...(content === text ? {} : { content }),
+      ...(written === undefined || written === text ? {} : { written }),
       ...(attachments?.length ? { files: attachments.map((a) => a.id) } : {}),
       ...(images?.length ? { hadImages: true } : {}),
     };
@@ -123,6 +127,7 @@ function givenAgain(sink: EventSink, turn: Turn, entry: KeptMessage, message?: M
   return {
     ...rest,
     ...(message ? { id: message.id } : {}),
+    ...(message && content !== undefined && entry.written === undefined ? { written: message.content } : {}),
     content: hadImages ? `${text}\n[The image is not here any more. Read the file again to see it.]` : text,
     ...(attachments?.length ? { attachments } : {}),
   };
@@ -217,6 +222,7 @@ const MovedMessageSchema = z.object({
   turnMessageId: z.string().optional(),
   role: z.enum(['system', 'user', 'assistant', 'tool']),
   content: z.string().optional(),
+  written: z.string().optional(),
   isError: z.boolean().optional(),
   toolCallId: z.string().optional(),
   toolName: z.string().optional(),
@@ -244,9 +250,10 @@ export function conversationToMove(sink: EventSink, sessionId: string, clean: (t
   return [...listModelMessageParts(sink.db, sessionId)].flatMap(([turnId, parts]) => (!turnIds.has(turnId) ? [] : parts.map((part) => ({
     turnId,
     ...(part.summaryId === undefined ? {} : { summaryId: part.summaryId }),
-    messages: readPart(sink, { sessionId, turnId }, part).map(({ thinkingBlocks: _signed, content, toolCalls, ...rest }) => MovedMessageSchema.parse({
+    messages: readPart(sink, { sessionId, turnId }, part).map(({ thinkingBlocks: _signed, content, written, toolCalls, ...rest }) => MovedMessageSchema.parse({
       ...rest,
       ...(content === undefined ? {} : { content: clean(content) }),
+      ...(written === undefined ? {} : { written: clean(written) }),
       ...(toolCalls ? { toolCalls: toolCalls.map((call) => ({ ...call, arguments: clean(call.arguments) })) } : {}),
     })),
   }))));

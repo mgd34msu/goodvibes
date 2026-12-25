@@ -760,6 +760,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           return undefined;
         }
       },
+      attachedFoldersOf: (sessionId) => (live.daemonStopped || sink.isClosed()
+        ? []
+        : sink.listSessionWorkspaces(sessionId).map((folder) => folder.worktreePath ?? folder.path)),
       getSkillsRegistry: () => live.skillsRegistry,
       getPolicyGate: () => policy,
       requireOsContainment: () => policy.requiresOsContainment(),

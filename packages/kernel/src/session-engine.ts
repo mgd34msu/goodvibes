@@ -44,6 +44,7 @@ import {
   type KeptAnswer,
   type OwnerApproval,
   type RequestContext,
+  type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
 import { readTurnContinuation, type EventSink, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
@@ -125,6 +126,8 @@ export interface PreHookOutcome {
   readonly reason?: string | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
+  /** What the rules of hook packs say about a call that goes on. */
+  readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
 export interface PostHookOutcome {
@@ -1483,6 +1486,7 @@ export class SessionEngine {
     let effectiveExactMatchFields = input.exactMatchFields;
     let effectiveStripQuotedFields = input.stripQuotedFields;
     let hookAdditionalContext: string | undefined;
+    let hookWarnings: readonly RuleWarning[] = [];
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const recordToolExecMeta = (): void => {
       const rawCmd = effectiveCommand ?? (typeof effectiveRawInput?.['command'] === 'string' ? effectiveRawInput['command'] : undefined);
@@ -1570,6 +1574,7 @@ export class SessionEngine {
         if (hookRes.additionalContext) {
           hookAdditionalContext = hookRes.additionalContext;
         }
+        hookWarnings = hookRes.warnings ?? [];
         if (hookRes.decision === 'ask') {
           hookRequestedAsk = true;
           hookAskReason = hookRes.reason ?? 'Pre-tool hook requested owner confirmation';
@@ -1654,6 +1659,10 @@ export class SessionEngine {
       });
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
+    // Once for a turn, however many calls a rule is about.
+    for (const { id, text } of [...hookWarnings, ...(decision.warnings ?? [])]) {
+      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: `rule_${input.turnId}_${id}`.slice(0, 128), text, tone: 'plain' });
+    }
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });

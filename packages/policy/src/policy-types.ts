@@ -77,6 +77,8 @@ export type PolicyDecision =
       readonly modelUnavailableReason?: string | undefined;
       /** Full paths it deletes. */
       readonly deletes?: readonly string[] | undefined;
+      /** What the `warn` rules of policy packs say about it. */
+      readonly warnings?: readonly RuleWarning[] | undefined;
     }
   | {
       readonly action: 'deny';
@@ -99,6 +101,8 @@ export type PolicyDecision =
       readonly detectedDestinations?: readonly string[] | undefined;
       /** Full paths it deletes. */
       readonly deletes?: readonly string[] | undefined;
+      /** What the `warn` rules of policy packs say about it. */
+      readonly warnings?: readonly RuleWarning[] | undefined;
     };
 
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */
@@ -142,11 +146,20 @@ export interface PolicyPackRule {
   readonly scope?: ApprovalScope | undefined;
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
+  /** In a rule that doesn't allow, `*` stands for any part of the name. */
   readonly toolName: string;
   readonly commandPrefix?: string | undefined;
   readonly pathPrefix?: string | undefined;
-  readonly action: 'allow' | 'deny' | 'ask';
+  /** `warn` lets the call go on and tells the user the reason. */
+  readonly action: 'allow' | 'deny' | 'ask' | 'warn';
   readonly reason?: string | undefined;
+}
+
+/** What a rule has to say about a call that goes on. */
+export interface RuleWarning {
+  /** Tells the rule from others, so that one is shown once for a turn. */
+  readonly id: string;
+  readonly text: string;
 }
 
 export type PermissionRule = PolicyPackRule;
@@ -160,7 +173,7 @@ export interface CompiledPolicyPackRule {
   readonly toolName: string;
   readonly commandPrefix?: string | undefined;
   readonly pathPrefix?: string | undefined;
-  readonly action: 'allow' | 'deny' | 'ask';
+  readonly action: 'allow' | 'deny' | 'ask' | 'warn';
   readonly reason?: string | undefined;
 }
 

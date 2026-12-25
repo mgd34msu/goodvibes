@@ -420,8 +420,25 @@ export function isPlainCommand(command: string): boolean {
   return !/['"]/.test(unquoted) && !SHELL_METACHAR_RE.test(unquoted) && !hasUnsafeReadOnlyFlags(command.replace(/['"]/g, ''));
 }
 
+/** `*` stands for any text, also none. */
+function fitsToolName(pattern: string, toolName: string): boolean {
+  const [first = '', ...rest] = pattern.split('*');
+  const last = rest.pop();
+  if (last === undefined) return toolName === first;
+  if (toolName.length < first.length + last.length || !toolName.startsWith(first) || !toolName.endsWith(last)) return false;
+  let from = first.length;
+  for (const part of rest) {
+    const at = toolName.indexOf(part, from);
+    if (at < 0) return false;
+    from = at + part.length;
+  }
+  return from <= toolName.length - last.length;
+}
+
 export function matchRulesFromList<
   T extends {
+    /** Set for a rule of a policy pack. */
+    readonly packId?: string | undefined;
     readonly scope: ApprovalScope;
     readonly sessionId?: string | undefined;
     readonly workspaceRoot?: string | undefined;
@@ -429,12 +446,12 @@ export function matchRulesFromList<
     readonly commandPrefix?: string | undefined;
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
-    readonly action: 'allow' | 'deny' | 'ask';
+    readonly action: 'allow' | 'deny' | 'ask' | 'warn';
   },
 >(
   rules: readonly T[],
   req: PolicyRequest,
-  filterAction?: 'allow' | 'deny' | 'ask',
+  filterAction?: 'allow' | 'deny' | 'ask' | 'warn',
   precomputed?: {
     readonly cmdCandidates?: readonly string[] | undefined;
     readonly candidateCwds?: readonly string[] | undefined;
@@ -526,9 +543,10 @@ export function matchRulesFromList<
     return denyCmdViews;
   };
 
-  const requestWorkspaceScope = resolveRequestWorkspaceScope(req, homeDir);
-  const ruleMatchesRequestWorkspace = (ruleWs: string | undefined, action: 'allow' | 'deny' | 'ask'): boolean => {
+  let knownScope: ReturnType<typeof resolveRequestWorkspaceScope> | undefined;
+  const ruleMatchesRequestWorkspace = (ruleWs: string | undefined, action: T['action']): boolean => {
     if (!ruleWs || !ruleWs.trim()) return false;
+    const requestWorkspaceScope = (knownScope ??= resolveRequestWorkspaceScope(req, homeDir));
     if (action === 'allow') {
       // Strict single-repo scoping: an ALLOW rule for Repo A NEVER authorizes actions targeting Repo B
       // or spanning multiple repos.
@@ -547,7 +565,10 @@ export function matchRulesFromList<
     if (rule.matchKey) continue;
     if (filterAction && rule.action !== filterAction) continue;
     const normRuleTool = rule.toolName.trim().toLowerCase();
-    if (normRuleTool !== normReqTool && normRuleTool !== '*') continue;
+    if (
+      normRuleTool !== normReqTool && normRuleTool !== '*'
+      && !(rule.packId !== undefined && rule.action !== 'allow' && fitsToolName(normRuleTool, normReqTool))
+    ) continue;
     if (rule.scope === 'workspace' && !ruleMatchesRequestWorkspace(rule.workspaceRoot, rule.action)) continue;
     if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
     if (rule.action === 'allow') {
@@ -656,7 +677,8 @@ export function matchRulesFromList<
           && !matchedProgram
           && codeSnippets.some((snippet) => snippetMatchesCommandPrefix(snippet, prefix));
         const matchedOpaque =
-          !matchedCandidate
+          rule.action !== 'warn'
+          && !matchedCandidate
           && !matchedProgram
           && !matchedEmbeddedCode
           && (Boolean(astUnread) || candidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c)));

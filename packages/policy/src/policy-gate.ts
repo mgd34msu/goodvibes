@@ -38,6 +38,7 @@ import {
   type PolicyRequest,
   type PolicyRuleStore,
   type RememberedRule,
+  type RuleWarning,
 } from './policy-types.ts';
 import { commandsOf, sameThing, type KeptAnswer } from './kept-answers.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
@@ -49,6 +50,7 @@ export class PolicyGate {
   private readonly customNeverRun: CompiledNeverRunPattern[] = [];
   private readonly policyPackRules = new Map<string, readonly CompiledPolicyPackRule[]>();
   private readonly policyPackNeverRun = new Map<string, readonly CompiledNeverRunPattern[]>();
+  private readonly attachedFoldersOf = new Map<string, (sessionId: string) => readonly string[]>();
   private readonly ownerApprovals = new Map<string, OwnerApproval[]>();
   private jev?: JevEvaluator | undefined;
   private modelFailing = false;
@@ -373,7 +375,11 @@ export class PolicyGate {
     packId: string,
     rules: readonly PolicyPackRule[],
     neverRunPatterns?: readonly (string | { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined })[],
-    options?: { readonly trustTier?: 'trusted' | 'limited' | undefined },
+    options?: {
+      readonly trustTier?: 'trusted' | 'limited' | undefined;
+      /** The folders attached to a session besides its own. */
+      readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
+    },
   ): void {
     const cleanPackId = packId.trim();
     if (!cleanPackId) throw new Error('policy pack ID cannot be empty');
@@ -436,6 +442,8 @@ export class PolicyGate {
     } else {
       this.policyPackNeverRun.delete(cleanPackId);
     }
+    if (options?.attachedFoldersOf) this.attachedFoldersOf.set(cleanPackId, options.attachedFoldersOf);
+    else this.attachedFoldersOf.delete(cleanPackId);
     this.semanticAllowCache.clear();
   }
 
@@ -443,6 +451,7 @@ export class PolicyGate {
   clearPolicyPackRules(packId: string): boolean {
     const removedRules = this.policyPackRules.delete(packId);
     const removedNeverRun = this.policyPackNeverRun.delete(packId);
+    this.attachedFoldersOf.delete(packId);
     if (removedRules || removedNeverRun) {
       this.semanticAllowCache.clear();
       return true;
@@ -596,21 +605,44 @@ export class PolicyGate {
     return undefined;
   }
 
+  /** The rules of all packs with this action. A path in one that doesn't allow counts from every folder of the session. */
+  private packRulesFor(req: PolicyRequest, action: CompiledPolicyPackRule['action']): CompiledPolicyPackRule[] {
+    const found: CompiledPolicyPackRule[] = [];
+    for (const [packId, rules] of this.policyPackRules) {
+      let attached: readonly string[] | undefined;
+      for (const rule of rules) {
+        if (rule.action !== action) continue;
+        if (rule.pathPrefix && action !== 'allow' && !rule.workspaceRoot) {
+          attached ??= [...(req.additionalWorkspaceRoots ?? []), ...(this.attachedFoldersOf.get(packId)?.(req.sessionId) ?? [])];
+          for (const folder of attached) found.push({ ...rule, workspaceRoot: folder });
+        }
+        found.push(rule);
+      }
+    }
+    return found;
+  }
+
   private matchPolicyPackRules(
     req: PolicyRequest,
-    filterAction?: 'allow' | 'deny' | 'ask',
+    action: 'allow' | 'deny' | 'ask',
     precomputed?: {
       readonly cmdCandidates?: readonly string[] | undefined;
       readonly candidateCwds?: readonly string[] | undefined;
     },
   ): CompiledPolicyPackRule | undefined {
     if (this.policyPackRules.size === 0) return undefined;
-    const allPackRules: CompiledPolicyPackRule[] = [];
-    for (const rules of this.policyPackRules.values()) {
-      for (const rule of rules) allPackRules.push(rule);
+    const rules = this.packRulesFor(req, action);
+    return rules.length > 0 ? matchRulesFromList(rules, req, action, precomputed) : undefined;
+  }
+
+  private policyPackWarnings(req: PolicyRequest): RuleWarning[] {
+    if (this.policyPackRules.size === 0) return [];
+    const said = new Map<string, RuleWarning>();
+    for (const rule of this.packRulesFor(req, 'warn')) {
+      if (said.has(rule.id) || !matchRulesFromList([rule], req, 'warn')) continue;
+      said.set(rule.id, { id: rule.id, text: `${rule.packId}: ${rule.reason ?? `uses ${req.toolName}`}` });
     }
-    if (allPackRules.length === 0) return undefined;
-    return matchRulesFromList(allPackRules, req, filterAction, precomputed);
+    return [...said.values()];
   }
 
   /** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
@@ -622,8 +654,8 @@ export class PolicyGate {
     return checkNeverRunWithPatterns(this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot, rawInput);
   }
 
-  evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {
-    return evaluatePolicyRequest(
+  async evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {
+    const decision = await evaluatePolicyRequest(
       {
         customNeverRun: this.customNeverRun,
         policyPackNeverRun: this.policyPackNeverRun,
@@ -634,9 +666,12 @@ export class PolicyGate {
         semanticAllowCache: this.semanticAllowCache,
         matchMemory: (req, filterAction, precomputed) => this.matchMemory(req, filterAction, precomputed),
         matchKept: (req, deletes, action) => this.matchKept(req, deletes, action),
-        matchPolicyPackRules: (req, filterAction, precomputed) => this.matchPolicyPackRules(req, filterAction, precomputed),
+        matchPolicyPackRules: (req, action, precomputed) => this.matchPolicyPackRules(req, action, precomputed),
       },
       rawReq,
     );
+    if (decision.action === 'deny') return decision;
+    const warnings = this.policyPackWarnings(rawReq);
+    return warnings.length > 0 ? { ...decision, warnings } : decision;
   }
 }

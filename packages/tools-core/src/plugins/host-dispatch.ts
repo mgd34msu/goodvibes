@@ -1,4 +1,5 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
+import type { RuleWarning } from '@goodvibes/policy';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 import {
   isPluginHookStage,
@@ -343,6 +344,9 @@ export async function runPluginHooks(
   const isPreStage = stage.startsWith('pre-');
   const results: PluginHookRunEntry[] = [];
   const additionalContextParts: string[] = [];
+  const warnings: RuleWarning[] = [];
+  const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : undefined;
+  const attachedFolders = (): readonly string[] => (sessionId ? ctx.callbacks.attachedFoldersOf?.(sessionId) ?? [] : []);
   let mergedUpdatedInput: Record<string, unknown> | undefined;
   let invoked = 0;
 
@@ -616,7 +620,7 @@ export async function runPluginHooks(
       hookIdx += 1;
       if (!matchesPluginHookPattern(hook.pattern, stage, target)) continue;
       const currentPayload = buildEffectivePayload();
-      if (hook.match && !matchesHookPackPredicate(hook.match, currentPayload, stage, target)) {
+      if (hook.match && !matchesHookPackPredicate(hook.match, currentPayload, stage, target, attachedFolders)) {
         continue;
       }
       invoked += 1;
@@ -744,7 +748,7 @@ export async function runPluginHooks(
         continue;
       }
       const currentPayload = buildEffectivePayload();
-      if (!matchesHookPackPredicate(entry.match, currentPayload, stage, target)) {
+      if (!matchesHookPackPredicate(entry.match, currentPayload, stage, target, attachedFolders)) {
         continue;
       }
       invoked += 1;
@@ -793,6 +797,7 @@ export async function runPluginHooks(
 
       if (entry.type === 'warn' && entry.message) {
         ctx.callbacks.log?.(pack.id, 'warn', entry.message);
+        warnings.push({ id: `${pack.id}_${entry.id}`, text: `${pack.id}: ${entry.message}` });
       }
       const entryResult = {
         id: entry.id,
@@ -819,7 +824,7 @@ export async function runPluginHooks(
     }
   }
 
-  return { stage, allowed: true, invoked, results, ...buildExtras() };
+  return { stage, allowed: true, invoked, results, ...(warnings.length > 0 ? { warnings } : {}), ...buildExtras() };
   });
 }
 

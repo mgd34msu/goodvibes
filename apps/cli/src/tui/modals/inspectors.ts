@@ -15,6 +15,7 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  wrapLines,
   type InsetLine,
   type KitHint,
   type KitRow,
@@ -519,9 +520,6 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     selected: idx === clamped,
     hitId: `insp:${idx}`,
   }));
-  if (rows.length === 0) {
-    rows.push({ label: input.query ? `No items matching "${input.query}".` : input.emptyMessage, muted: true });
-  }
 
   const hints: KitHint[] = [
     ['↑↓', 'move'],
@@ -547,8 +545,12 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
   searchRow(frame, frame.top, input.query, `Filter ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
   const bodyTop = frame.top + 2;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  const listX1 = twoCol ? frame.l + Math.floor((frame.r - frame.l + 1) * 0.54) : frame.r;
+  if (rows.length === 0) {
+    const nothing = input.query && input.items.length > 0 ? `No items matching "${input.query}".` : input.emptyMessage;
+    rows.push(...wrapLines(nothing, Math.max(1, listX1 - frame.l - 3)).map((label) => ({ label, muted: true })));
+  }
   if (twoCol) {
-    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.54);
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
@@ -561,7 +563,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
             { text: '' },
             ...focused.detailLines.map((line) => ({ text: line, style: { fg: tokens.textMuted } })),
           ]
-        : [{ text: input.emptyMessage, style: { fg: tokens.textFaint } }]),
+        : []),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
     if (focused && !focused.isSearch) frame.canvas.hitTargets.push({ id: 'insp-open', x: p.x, y: p.y, width: p.w, height: p.h });

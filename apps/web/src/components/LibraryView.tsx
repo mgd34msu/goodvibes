@@ -4,7 +4,7 @@ import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@g
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { usePagedList, useStableCallback } from '../lib/use-paged-list.ts';
+import { usePagedList, useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
@@ -70,6 +70,12 @@ const TAB_MODULE: Record<LibraryTab, string> = {
   templates: 'mod-templates',
   bookmarks: 'mod-bookmarks',
 };
+
+/** Says that a list has nothing to show, or that a search found nothing. */
+function EmptyList({ list, isRead, of }: { readonly list: PagedList<{ readonly id: string }>; readonly isRead: boolean; readonly of: string }) {
+  if (list.items.length > 0 || (!list.shownQuery && !isRead)) return null;
+  return <div className="gv-muted" role="status">{list.shownQuery ? `No ${of} found for "${list.shownQuery}".` : `No ${of} saved yet.`}</div>;
+}
 
 export function LibraryView(props: {
   readonly client: GoodVibesClient | null;
@@ -424,6 +430,7 @@ export function LibraryView(props: {
                   <button type="button" className="gv-btn" onClick={() => void loadActive()}>Search</button>
                 </div>
                 <div className="gv-long-list">
+                  <EmptyList list={memoryList} isRead={readyTab === 'memory'} of="memories" />
                   <MemoryRows memories={memoryList.items} onDelete={confirmDeleteMemory} />
                   <ListEnd shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />
                 </div>
@@ -522,6 +529,7 @@ export function LibraryView(props: {
                   onChange={(e) => nodeList.setQuery(e.target.value)}
                 />
                 <div className="gv-long-list">
+                  <EmptyList list={nodeList} isRead={readyTab === 'knowledge'} of="knowledge nodes" />
                   <KnowledgeNodeRows nodes={nodeList.items} onDelete={confirmDeleteNode} />
                   <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
                 </div>
@@ -892,6 +900,7 @@ export function LibraryView(props: {
                   onChange={(e) => bookmarkList.setQuery(e.target.value)}
                 />
                 <div className="gv-long-list">
+                  <EmptyList list={bookmarkList} isRead={readyTab === 'bookmarks'} of="bookmarks" />
                   <BookmarkRows bookmarks={bookmarkList.items} onDelete={confirmDeleteBookmark} />
                   <ListEnd shown={bookmarkList.items.length} hasMore={bookmarkList.hasMore} onMore={bookmarkList.loadMore} />
                 </div>

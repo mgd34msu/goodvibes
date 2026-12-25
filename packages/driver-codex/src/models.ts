@@ -27,14 +27,16 @@ export interface CodexOffer {
   readonly summary?: string | undefined;
 }
 
+/** The user's own settings of Codex, with those of a project's folder; undefined when Codex does not say them. */
+export async function readCodexConfig(request: CodexRequest, cwd?: string): Promise<Fields | undefined> {
+  const answer = await request('config/read', cwd === undefined ? {} : { cwd }, CONFIG_TIMEOUT_MS).catch(() => undefined);
+  return record(record(answer)?.['config']);
+}
+
 /** The models of the account with their options, as the user's settings of Codex have them by default. */
-export async function readCodexModels(request: CodexRequest): Promise<CodexOffer> {
-  const reading = request('config/read', {}, CONFIG_TIMEOUT_MS).then(
-    (answer) => record(record(answer)?.['config']),
-    () => undefined,
-  );
+export async function readCodexModels(request: CodexRequest, userConfig = readCodexConfig(request)): Promise<CodexOffer> {
   const entries = await listEntries(request);
-  const config = await reading;
+  const config = await userConfig;
   const hasPrograms = entries.some((entry) => accessPrograms(entry).length > 1);
   // Codex can be told not to use them with an API key.
   const hasNone = hasPrograms
@@ -75,20 +77,22 @@ function codexModel(entry: Fields, config: Fields | undefined, hasNoPrograms: bo
   if (!id) return [];
   const { displayName } = entry;
   const options: ModelOption[] = [
-    ...thinking(entry),
+    ...thinking(entry, config),
     ...speed(entry, config),
     ...(hasNoPrograms ? [] : cyberAccess(entry, config)),
   ];
   return [{ id, displayName: typeof displayName === 'string' ? displayName : id, options }];
 }
 
-function thinking(entry: Fields): readonly ModelOption[] {
+function thinking(entry: Fields, config: Fields | undefined): readonly ModelOption[] {
   const levels = list(entry['supportedReasoningEfforts']).flatMap((level) => {
     const { reasoningEffort: id, description } = record(level) ?? {};
     return typeof id === 'string' ? [{ id, description: words(description) ?? '' }] : [];
   });
+  // The user's settings can name a level that this model does not have.
+  const own = levels.find(({ id }) => id === config?.['model_reasoning_effort'])?.id;
   return thinkingOption(levels.map(({ id }) => id), {
-    default: words(entry['defaultReasoningEffort']),
+    default: own ?? words(entry['defaultReasoningEffort']),
     descriptions: new Map(levels.map(({ id, description }) => [id, description])),
   });
 }

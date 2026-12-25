@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactLocalText, redactLogText, redactValue } from './index.ts';
+import { redactExportText, redactForDecision, redactLocalText, redactLogText, redactValue } from './index.ts';
 
 describe('@goodvibes/redaction tiers', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
@@ -1039,5 +1039,29 @@ describe('@goodvibes/redaction tiers', () => {
     });
     const plain = 'PWD=/home/me/app2\nTOKEN_LIMIT=4096\n12 pass: ok\ncacheKey: "user:42:profile"\nPASSWORD_FILE=/run/secrets/db\ncompass=north99\n';
     expect(redactLocalText(plain)).toBe(plain);
+  });
+
+  test('a log hides a password behind the option of a program and in a field named for it, and leaves a sentence whole', () => {
+    const password = ['Xq7v', 'Lm2p'].join('');
+    for (const [before, after] of [
+      ['mysql -u root -p', ' shop'], ['curl -sSu dan:', ' https://example.com'], ['{"command":"sshpass -p ', ' ssh dan@host"}'],
+      ['["curl","-u","dan:', '","https://example.com"]'], ['svn co --password ', ' https://example.com/x'], ['docker login -u dan -p ', ' example.com'],
+      ['<db:password type="plain">', '</db:password>'], ['<add key="ApiKey" value="', '" />'], ['- name: DB_PASSWORD\n  value: ', '\n'],
+      ['login failed, password: ', ' from 10.0.0.1'],
+    ]) {
+      expect(redactLogText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
+    }
+    for (const plain of [
+      'Missing token: check your settings', 'Invalid password: must be at least 8 characters', 'docker run -p 8080:80 nginx', 'mysql -u root -p shop',
+      'curl -u "$USER:$PASS" https://example.com', 'Usage: login <user> <password> [options]', '--token string   the token of the account',
+    ]) {
+      expect(redactLogText(plain)).toBe(plain);
+    }
+    // Each on its own is a value, an ordinary word too
+    expect(redactLogText('password: swordfish\ntoken: check\n')).toBe('password: [REDACTED]\ntoken: [REDACTED]\n');
+    // Only logs: a command that is judged, spoken or sent is not one that holds more secrets than before
+    expect(redactForDecision(`mysql -u root -p${password} shop`)).toBe(`mysql -u root -p${password} shop`);
+    expect(redactLocalText(`curl -u dan:${password} x`)).toBe(`curl -u dan:${password} x`);
+    expect(redactForDecision('Missing token: check your settings')).toBe('Missing token: [REDACTED] your settings');
   });
 });

@@ -18,7 +18,8 @@ export class TextScan {
   private quotes: Map<string, { readonly at: number; readonly count: number }> | undefined;
   private levels: (Stretch & { readonly ends: Int32Array }) | undefined;
 
-  constructor(readonly text: string) {}
+  /** With `keepsSentences`, "Missing token: check your settings" holds no value. */
+  constructor(readonly text: string, readonly keepsSentences: boolean) {}
 
   /** Where `re` (with the flag `g`) is found next from `at` on, or the length of the text. */
   next(re: RegExp, at: number): number {
@@ -35,10 +36,12 @@ export class TextScan {
     const { text } = this;
     const last = this.quotes?.get(quote);
     const goesOn = last !== undefined && last.at <= at;
-    let count = goesOn ? last.count : 0;
-    for (let i = goesOn ? last.at : text.lastIndexOf('\n', at - 1) + 1; i < at; i += 1) {
-      if (text[i] === '\n') count = 0;
-      else if (text.startsWith(quote, i) && isQuote(i)) count += 1;
+    const from = goesOn ? last.at : text.lastIndexOf('\n', at - 1) + 1;
+    const part = text.slice(from, at);
+    const lineBreak = part.lastIndexOf('\n');
+    let count = goesOn && lineBreak === -1 ? last.count : 0;
+    for (let i = part.indexOf(quote, lineBreak + 1); i !== -1; i = part.indexOf(quote, i + 1)) {
+      if (isQuote(from + i)) count += 1;
     }
     (this.quotes ??= new Map()).set(quote, { at, count });
     return count;

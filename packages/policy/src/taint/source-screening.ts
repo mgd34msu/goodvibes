@@ -1,6 +1,6 @@
 import { types as nodeTypes } from 'node:util';
 import type { JudgmentPort, JudgmentRetryProgress } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactForDecision } from '@goodvibes/redaction';
 import { askEach } from '../batteries/ask-each.ts';
 import { exportPrivacyBattery } from '../batteries/redaction.ts';
 import { researchReferenceParameterRoleBattery } from '../batteries/security.ts';
@@ -352,7 +352,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
           return { status: 'held', reason: 'stale' };
         }
         const secrets = options.declaredSecrets?.() ?? [];
-        const redactedParts = entry.parts.map((p) => redactLocalText(p, secrets));
+        const redactedParts = entry.parts.map((p) => redactForDecision(p, secrets));
 
         if (port) {
           if (redactedParts.some((p) => unsettledTexts.has(p))) {
@@ -588,7 +588,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
       const containsSecretOrCredential = (text: string): boolean =>
         text.length > 0 && (
           declaredSecrets.some((sec) => text.includes(sec))
-          || redactLocalText(text, declaredSecrets) !== text
+          || redactForDecision(text, declaredSecrets) !== text
         );
 
       // Fail closed if the URL hostname or path (raw OR percent-decoded) embeds a declared secret or verified credential literal
@@ -640,9 +640,9 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
           || parsed.pathname.includes(sec)
           || decodedPathname.includes(sec),
         )
-        || redactLocalText(parsed.hostname, declaredSecrets) !== parsed.hostname
-        || redactLocalText(parsed.pathname, declaredSecrets) !== parsed.pathname
-        || redactLocalText(decodedPathname, declaredSecrets) !== decodedPathname
+        || redactForDecision(parsed.hostname, declaredSecrets) !== parsed.hostname
+        || redactForDecision(parsed.pathname, declaredSecrets) !== parsed.pathname
+        || redactForDecision(decodedPathname, declaredSecrets) !== decodedPathname
       ) {
         return { status: 'held', reason: 'protected-input' };
       }
@@ -685,8 +685,8 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
           }
           if (
             declaredSecrets.some((sec) => rawHash.includes(sec) || decodedHash.includes(sec))
-            || redactLocalText(rawHash, declaredSecrets) !== rawHash
-            || redactLocalText(decodedHash, declaredSecrets) !== decodedHash
+            || redactForDecision(rawHash, declaredSecrets) !== rawHash
+            || redactForDecision(decodedHash, declaredSecrets) !== decodedHash
             || /(?:^|[&?;])(?:token|access_token|id_token|code|secret|key|auth|pat|sid|hmac|sig|signature|session|sessionid|sessid|jsessionid|phpsessid)=/i.test(rawHash)
             || /(?:^|[&?;])(?:token|access_token|id_token|code|secret|key|auth|pat|sid|hmac|sig|signature|session|sessionid|sessid|jsessionid|phpsessid)=/i.test(decodedHash)
           ) {

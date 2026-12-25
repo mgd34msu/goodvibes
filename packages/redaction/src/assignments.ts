@@ -1,5 +1,6 @@
 import { isSecretContent, NAME_CORE_SRC, nameStrength, SPACED_KEY_RE, type NameStrength } from './credential-names.ts';
 import { headerReferenceEnd, isEmptyContent, isReference, MAX_REFERENCE_CHARS, type ValueSite } from './references.ts';
+import { startsSentence } from './sentences.ts';
 import { overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
@@ -169,6 +170,16 @@ export function collectAssignmentSpans(
     if (resume >= text.length) break;
     NAME_RE.lastIndex = Math.max(resume, match.index + 1);
   }
+}
+
+/** The same for a value whose name stands in the field before it: `name: DB_PASSWORD`, `value: ...`. `nameStart` is where `value` starts. */
+export function collectValueSpans(
+  scan: TextScan,
+  { name, strength, nameStart, at }: { readonly name: string; readonly strength: NameStrength; readonly nameStart: number; readonly at: number },
+  outSpans: RedactionSpan[],
+): void {
+  if (at >= scan.text.length) return;
+  readValue({ site: { text: scan.text, scan, name, nameStart, delimiter: ':', tight: false }, strength, isQuoted: true, at }, at, outSpans);
 }
 
 function isHidden({ site, strength }: FoundName, content: string, isTemplate = false): boolean {
@@ -353,6 +364,10 @@ const PLAIN_WORD_RE = /^(?!(?:null|undefined|none|nil|true|false)$)[A-Za-z_][\w-
 function readUnquoted(found: FoundName, at: number, outSpans: RedactionSpan[]): ReadValue {
   const { site } = found;
   const { text } = site;
+  // `Missing token: check your settings`
+  if (site.scan.keepsSentences && site.delimiter === ':' && !site.tight && !found.isQuoted && startsSentence(text, at, site.nameStart)) {
+    return { end: at, resume: at, isReference: true };
+  }
   if (/^(?:(?:set|proxy)[_-])?(?:cookie|authorization)$/i.test(site.name)) {
     const end = headerReferenceEnd(site, at, site.scan.next(HEADER_END_RE, at));
     if (end !== -1) return { end, resume: at, isReference: true };

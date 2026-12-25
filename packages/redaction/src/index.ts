@@ -1,9 +1,12 @@
 import { types as utilTypes } from 'node:util';
 import { collectAssignmentSpans } from './assignments.ts';
 import { collectPaymentCardSpans } from './card-numbers.ts';
+import { collectCommandSpans } from './commands.ts';
 import { isSecretContent, nameStrength } from './credential-names.ts';
+import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
+import { startsSentence } from './sentences.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
@@ -14,15 +17,17 @@ import { HEADER_END_RE, TextScan } from './text-scan.ts';
  *  1. `local`     — Masks verified credentials and payment card material ONLY.
  *                   NEVER hides the owner's `/home/<user>` path or username, and
  *                   NEVER collapses normal truncated code/JSON into `[REDACTED]`.
- *  2. `export`    — Takes out who the owner is, for sessions leaving the owner's machine: the home
+ *  2. `decision`  — The same for what decides about an action, see `redactForDecision`.
+ *  3. `export`    — Takes out who the owner is, for sessions leaving the owner's machine: the home
  *                   folder, the user name and the profile. Credentials stay readable.
- *  3. `log`       — Both of the above, for traces and support bundles.
- *  4. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
+ *  4. `log`       — `local` and `export` together, and passwords on command lines and in named
+ *                   fields, for traces and support bundles.
+ *  5. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
  *                   keys pass string values (still cleaned as a log); all undeclared
  *                   string fields are withheld as `[REDACTED_TEXT]`.
  */
 
-export type RedactionTier = 'local' | 'export' | 'log' | 'telemetry';
+export type RedactionTier = 'local' | 'decision' | 'export' | 'log' | 'telemetry';
 
 export interface ExportRedactionContext {
   readonly homeDirectory?: string | undefined;
@@ -473,7 +478,13 @@ export function redactKnownValues(text: string, values: readonly (string | undef
   return applySpans(text, mergeSpans(text, findKnownValues(text, values.filter((v) => v !== undefined))));
 }
 
-function findSecretSpans(text: string, secretValues: readonly string[]): readonly RedactionSpan[] {
+/**
+ * What a text is looked through for. In a log, passwords on command lines and in named fields are hidden as well. What
+ * decides about an action reads the word after "Missing token:" as a value too, so that it stays as careful as it is.
+ */
+type Reading = 'decision' | 'message' | 'log';
+
+function findSecretSpans(text: string, secretValues: readonly string[], reading: Reading): readonly RedactionSpan[] {
   // Compute exact-secret spans AND all pattern-redactor spans against the ORIGINAL `text`,
   // then merge overlapping/contained spans in a single pass so short exact secrets (e.g. "test",
   // "pass", "http", "3782") can NEVER splice `[REDACTED]` into the middle of tokens, keywords,
@@ -496,12 +507,17 @@ function findSecretSpans(text: string, secretValues: readonly string[]): readonl
   const preKeyIntervals = mergeSpanIntervals(patternSpans);
 
   // 4. Authorization / Cookie headers
-  const scan = new TextScan(text);
+  const scan = new TextScan(text, reading !== 'decision');
   collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans);
   collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans);
 
   // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
   collectAssignmentSpans(scan, preKeyIntervals, patternSpans);
+  // Fields and program options, where the name is not joined to the value: `<password>...</password>`, `mysql -p...`
+  if (reading === 'log') {
+    collectFieldSpans(scan, patternSpans);
+    collectCommandSpans(scan, patternSpans);
+  }
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
   collectSecurityCodeSpans(text, preKeyIntervals, patternSpans);
@@ -512,8 +528,8 @@ function findSecretSpans(text: string, secretValues: readonly string[]): readonl
   return mergeSpans(text, [...exactSpans, ...patternSpans]);
 }
 
-function redactLocalTextCore(text: string, secretValues: readonly string[]): string {
-  return text.length === 0 ? text : applySpans(text, findSecretSpans(text, secretValues));
+function hideSecretsIn(text: string, secretValues: readonly string[], reading: Reading): string {
+  return text.length === 0 ? text : applySpans(text, findSecretSpans(text, secretValues, reading));
 }
 
 /** Hides the rest of an `Authorization:` or `Cookie:` line, unless it holds only a reference or a placeholder. */
@@ -536,7 +552,9 @@ function collectHeaderSpans(
     if (overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
     const name = /^[A-Za-z-]+/.exec(prefix)![0];
     const site = { text, scan, name, nameStart: keyStart, delimiter: ':', tight: prefix.length === name.length + 1 } as const;
-    if (isQuotedCode(text, start, end) || headerReferenceEnd(site, start, end) !== -1) {
+    // `Missing cookie: check your browser settings`
+    const isSentence = scan.keepsSentences && startsSentence(text, start, keyStart) && !text.slice(start, end).includes('=');
+    if (isSentence || isQuotedCode(text, start, end) || headerReferenceEnd(site, start, end) !== -1) {
       headerRe.lastIndex = start;
       continue;
     }
@@ -563,22 +581,31 @@ export function redactPaymentCards(text: string): string {
 
 /** Mask verified credentials and payment cards in plain text without ever throwing on truncated quotes. */
 export function redactLocalText(text: string, secretValues: readonly string[] = []): string {
+  return hideSecrets(text, secretValues, 'message');
+}
+
+/** The same for what decides about an action: whether a command holds a secret is a question of its own there. */
+export function redactForDecision(text: string, secretValues: readonly string[] = []): string {
+  return hideSecrets(text, secretValues, 'decision');
+}
+
+function hideSecrets(text: string, secretValues: readonly string[], reading: Reading): string {
   if (text.length === 0) return text;
   if (!text.includes('\x1b')) {
-    return redactLocalTextCore(text, secretValues);
+    return hideSecretsIn(text, secretValues, reading);
   }
   // Inspect the ANSI-stripped ORIGINAL text first so colorized assignments & JSON (`jq -C`, `bat`,
   // `rich`, `pino-pretty`, `grep --color=always`) never let ANSI escape sequences detach keys from
   // their values or break quoted strings, while preserving benign colored text untouched.
   const stripped = stripAnsiSequences(text);
-  const redactedStripped = redactLocalTextCore(stripped, secretValues);
+  const redactedStripped = hideSecretsIn(stripped, secretValues, reading);
   if (redactedStripped !== stripped) {
     return redactedStripped;
   }
-  let out = redactPayloadBearingAnsiEscapes(text, (payload) => redactLocalTextCore(payload, secretValues));
+  let out = redactPayloadBearingAnsiEscapes(text, (payload) => hideSecretsIn(payload, secretValues, reading));
   const hasAnsiSecretValue = secretValues.some((s) => s.length >= 4 && s.includes('\x1b'));
   if (hasAnsiSecretValue) {
-    out = redactLocalTextCore(out, secretValues);
+    out = hideSecretsIn(out, secretValues, reading);
   }
   return out;
 }
@@ -625,9 +652,9 @@ function applyExportIdentityRedaction(text: string, ctx: ExportRedactionContext)
   return out;
 }
 
-/** Mask credentials, cards and who the owner is, for traces and support bundles. */
+/** Mask credentials, cards and who the owner is, for logs, traces and support bundles. */
 export function redactLogText(text: string, ctx: ExportRedactionContext = {}): string {
-  return redactExportText(redactLocalText(text, ctx.secretValues), ctx);
+  return redactExportText(hideSecrets(text, ctx.secretValues ?? [], 'log'), ctx);
 }
 
 /** Mask who the owner is (home directory, username, profile values) for outbound export. */
@@ -653,6 +680,7 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
 
 function redactTextOfTier(text: string, tier: RedactionTier, ctx: ExportRedactionContext): string {
   if (tier === 'local') return redactLocalText(text, ctx.secretValues);
+  if (tier === 'decision') return redactForDecision(text, ctx.secretValues);
   return tier === 'export' ? redactExportText(text, ctx) : redactLogText(text, ctx);
 }
 
@@ -704,7 +732,7 @@ function classifyKey(
     const flat = normalizeToken(key);
     if (SECRET_KEY_TOKENS.has(flat) || nameStrength(leafName(key)) === 'always') return 'secret';
   }
-  if (tier !== 'local' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
+  if (tier !== 'local' && tier !== 'decision' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
     return 'profile';
   }
   if (tier === 'telemetry' && (!leaf || !TELEMETRY_ALLOWED_STRING_KEYS.has(leaf))) return 'telemetry-text';

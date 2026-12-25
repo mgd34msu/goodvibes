@@ -28,6 +28,8 @@ type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
 interface SkillItem {
   readonly id: string;
+  /** The folder of the only project that has it. */
+  readonly project?: string | undefined;
   readonly name: string;
   readonly description: string;
   readonly path: string;
@@ -35,6 +37,8 @@ interface SkillItem {
   readonly reviewState?: 'draft' | 'approved' | 'rejected' | undefined;
   readonly sourceTier?: string | undefined;
 }
+/** A project can have a skill with the id of one for all projects. */
+const skillKey = (skill: SkillItem): string => `${skill.project ?? ''}:${skill.id}`;
 interface SkillLedgerItem {
   readonly entryId: string;
   readonly seq: number;
@@ -246,9 +250,10 @@ export function LibraryView(props: {
         setLinkFromId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
         setLinkToId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
       } else if (targetTab === 'skills') {
-        await reqClient.call('skills.discover', { projectRoot: activeCwd || '.' });
+        const project = activeCwd && activeCwd !== '.' ? activeCwd : undefined;
+        await reqClient.call('skills.discover', project ? { projectRoot: project } : {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        const res = await reqClient.call<{ skills: SkillItem[] }>('skills.list', {});
+        const res = await reqClient.call<{ skills: SkillItem[] }>('skills.list', project ? { project } : {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSkills(res.skills ?? []);
         setReadyTab('skills');
@@ -284,14 +289,14 @@ export function LibraryView(props: {
     };
   }, [tab, state.connection, activeCwd, client]);
 
-  const loadSkillLedger = async (skillId: string): Promise<void> => {
+  const loadSkillLedger = async (skill: SkillItem): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
     const reqHostGen = hostGenRef.current;
     const reqGen = ++skillLedgerGenRef.current;
     setSkillLedgerLoading(true);
     try {
-      const res = await reqClient.call<{ entries?: SkillLedgerItem[] }>('skills.ledger', { skillId, limit: 20 });
+      const res = await reqClient.call<{ entries?: SkillLedgerItem[] }>('skills.ledger', { skillId: skill.id, project: skill.project ?? '', limit: 20 });
       if (reqGen !== skillLedgerGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'skills') return;
       setSkillLedgerEntries(Array.isArray(res?.entries) ? res.entries : []);
     } catch (err) {
@@ -556,7 +561,9 @@ export function LibraryView(props: {
                     const reviewState = s.reviewState ?? 'approved';
                     const isEnabled = s.enabled !== false;
                     const isDbBacked = s.sourceTier === 'db' || (typeof s.path === 'string' && s.path.startsWith('db://'));
-                    const isHistoryOpen = historySkillId === s.id;
+                    const key = skillKey(s);
+                    const project = s.project ?? '';
+                    const isHistoryOpen = historySkillId === key;
                     const reviewTone = reviewState === 'approved'
                       ? 'gv-pill-ok'
                       : reviewState === 'rejected'
@@ -568,7 +575,7 @@ export function LibraryView(props: {
                         ? 'Rejected'
                         : 'Draft';
                     return (
-                      <div key={s.id} className="gv-card">
+                      <div key={key} className="gv-card">
                         <div className="gv-row-between">
                           <div>
                             <div className="gv-row-wrap" style={{ gap: 6, alignItems: 'center' }}>
@@ -576,6 +583,9 @@ export function LibraryView(props: {
                               <span className={`gv-pill ${reviewTone}`}>{reviewLabel}</span>
                               {!isEnabled && <span className="gv-pill gv-pill-warn">Disabled</span>}
                               {s.sourceTier && <span className="gv-pill">{s.sourceTier}</span>}
+                              <span className="gv-pill" title={s.project}>
+                                {project ? `Only ${state.projects.find((p) => p.path === project)?.name ?? project}` : 'All projects'}
+                              </span>
                             </div>
                             <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
                             <code style={{ fontSize: 11 }}>{s.path}</code>
@@ -592,14 +602,14 @@ export function LibraryView(props: {
                                 try {
                                   const res = await reqClient.call<{ skill: { name: string }; content: string }>(
                                     'skills.read',
-                                    { id: s.id, allowUnapproved: true },
+                                    { id: s.id, project, allowUnapproved: true },
                                   );
                                   if (
                                     reqGen === skillReadGenRef.current
                                     && isCurrentHost(reqClient, reqHostGen)
                                     && activeTabRef.current === 'skills'
                                   ) {
-                                    setSkillPreview({ id: s.id, name: res.skill?.name ?? s.name, content: res.content ?? '' });
+                                    setSkillPreview({ id: key, name: res.skill?.name ?? s.name, content: res.content ?? '' });
                                   }
                                 } catch (err) {
                                   if (reqGen === skillReadGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -619,9 +629,9 @@ export function LibraryView(props: {
                                   setSkillLedgerEntries([]);
                                   setSkillLedgerLoading(false);
                                 } else {
-                                  setHistorySkillId(s.id);
+                                  setHistorySkillId(key);
                                   setSkillLedgerEntries([]);
-                                  void loadSkillLedger(s.id);
+                                  void loadSkillLedger(s);
                                 }
                               }}
                             >
@@ -632,7 +642,7 @@ export function LibraryView(props: {
                               className="gv-btn"
                               aria-label={`${isEnabled ? 'Disable' : 'Enable'} skill ${s.name}`}
                               onClick={() => void runGuardedMutation(
-                                (c) => c.call('skills.governance', { id: s.id, enabled: !isEnabled }),
+                                (c) => c.call('skills.governance', { id: s.id, project, enabled: !isEnabled }),
                                 async () => {
                                   await loadActive('skills');
                                   onNotify(`${isEnabled ? 'Disabled' : 'Enabled'} skill ${s.name}`, 'success');
@@ -647,7 +657,7 @@ export function LibraryView(props: {
                                 className="gv-btn gv-btn-accent"
                                 aria-label={`Approve skill ${s.name}`}
                                 onClick={() => void runGuardedMutation(
-                                  (c) => c.call('skills.governance', { id: s.id, reviewState: 'approved' }),
+                                  (c) => c.call('skills.governance', { id: s.id, project, reviewState: 'approved' }),
                                   async () => {
                                     await loadActive('skills');
                                     onNotify(`Approved skill ${s.name}`, 'success');
@@ -663,7 +673,7 @@ export function LibraryView(props: {
                                 className="gv-btn"
                                 aria-label={`Reject skill ${s.name}`}
                                 onClick={() => void runGuardedMutation(
-                                  (c) => c.call('skills.governance', { id: s.id, reviewState: 'rejected' }),
+                                  (c) => c.call('skills.governance', { id: s.id, project, reviewState: 'rejected' }),
                                   async () => {
                                     await loadActive('skills');
                                     onNotify(`Rejected skill ${s.name}`, 'success');
@@ -684,10 +694,10 @@ export function LibraryView(props: {
                                   confirmLabel: 'Delete Skill',
                                   danger: true,
                                   run: () => runGuardedMutation(
-                                    (c) => c.call('skills.delete', { id: s.id }),
+                                    (c) => c.call('skills.delete', { id: s.id, project }),
                                     async () => {
-                                      setSkillPreview((prev) => (prev?.id === s.id ? null : prev));
-                                      if (historySkillId === s.id) {
+                                      setSkillPreview((prev) => (prev?.id === key ? null : prev));
+                                      if (historySkillId === key) {
                                         skillLedgerGenRef.current += 1;
                                         setHistorySkillId(null);
                                         setSkillLedgerEntries([]);
@@ -707,7 +717,7 @@ export function LibraryView(props: {
                           <div className="gv-dest-stack" style={{ gap: 6, marginTop: 8 }} data-testid={`skill-ledger-panel-${s.id}`}>
                             <div className="gv-row-between">
                               <span className="gv-section-label">Skill Audit Ledger ({skillLedgerEntries.length})</span>
-                              <button type="button" className="gv-btn" onClick={() => void loadSkillLedger(s.id)}>Refresh</button>
+                              <button type="button" className="gv-btn" onClick={() => void loadSkillLedger(s)}>Refresh</button>
                             </div>
                             {skillLedgerLoading ? (
                               <div className="gv-muted" style={{ fontSize: 12 }}>Loading ledger…</div>
@@ -741,7 +751,7 @@ export function LibraryView(props: {
                                             (c) => c.call('skills.rollback', { entryId: entry.entryId, actor: 'webui' }),
                                             async () => {
                                               await loadActive('skills');
-                                              await loadSkillLedger(s.id);
+                                              await loadSkillLedger(s);
                                               onNotify(`Rolled back skill ${s.name} (${entry.entryId})`, 'success');
                                             },
                                           ),

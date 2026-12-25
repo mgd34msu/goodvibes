@@ -51,6 +51,7 @@ import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.t
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { projectFolderFor } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -357,7 +358,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             const sortedRoots = [
               ...new Set([
                 ...sink.listProjects().map((pr) => resolve(pr.path)),
-                record.path,
+                projectFolderFor(sink, record.path),
               ]),
             ].sort((a, b) => a.localeCompare(b));
             live.skillsRegistry.autoDiscover({

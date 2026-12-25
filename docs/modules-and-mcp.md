@@ -106,7 +106,7 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 
 ## Skills, Hooks & Sandboxed Plugins
 
-- **Skills (`SKILL.md`)**: Place reusable instructions in workspace or user skill directories and discover/read them via `/skills` or `goodvibes skills`.
+- **Skills (`SKILL.md`)**: Place reusable instructions in a project's `.goodvibes/skills` or `.agents/skills`, for that project only, or in `~/.goodvibes/v4/skills` for all projects, and discover/read them via `/skills` or `goodvibes skills`. A project's own skill takes the place of one with the same name for all projects. A skill whose file is gone is not offered and leaves the list.
 - **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`.
 - **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
   - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation.

@@ -212,6 +212,13 @@ function inProject(ctx: SlashCommandContext, projectId: string | undefined): str
   return project ? `  in ${sanitizeDisplayText(project.name)}` : '';
 }
 
+/** The folder of the project the open session belongs to. */
+function projectFolder(ctx: SlashCommandContext): string {
+  const { projects, sessions } = ctx.client.getState();
+  const projectId = sessions.find((session) => session.id === ctx.sessionId)?.projectId;
+  return projects.find((project) => project.id === projectId)?.path ?? ctx.cwd;
+}
+
 async function callWithAutoEnable<T>(
   ctx: SlashCommandContext,
   moduleId: string,
@@ -1414,10 +1421,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
+          const project = projectFolder(ctx);
           await ctx.client.call('mcp.servers.add', {
             id: args[1],
-            project: ctx.cwd,
-            ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: ctx.cwd }),
+            project,
+            ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
           });
           ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}" for this project.\n`);
           return;
@@ -1581,14 +1589,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'discover', 'read', 'approve', 'reject', 'enable', 'disable'] : []),
       async run(args, ctx) {
+        const project = projectFolder(ctx);
         if (args[0] === 'discover') {
-          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: ctx.cwd });
+          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: project });
           ctx.write(`Discovered ${res.skills.length} skill(s).\n`);
           return;
         }
         if (args[0] === 'read') {
           if (!args[1]) { ctx.write('Usage: /skills read <id>\n'); return; }
-          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1], allowUnapproved: true });
+          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1], project, allowUnapproved: true });
           ctx.write(`${stripAllAnsi(res.content)}\n`);
           return;
         }
@@ -1608,7 +1617,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx,
             'mod-skills',
             'skills.governance',
-            patch,
+            { ...patch, project },
           );
           const rev = sanitizeDisplayText(updated.reviewState ?? (act === 'approve' ? 'approved' : act === 'reject' ? 'rejected' : 'approved'));
           const en = updated.enabled === false ? 'disabled' : 'enabled';
@@ -1624,13 +1633,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{
-          skills: Array<{ id: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
-        }>(ctx, 'mod-skills', 'skills.list', {});
+          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+        }>(ctx, 'mod-skills', 'skills.list', { project });
         if (res.skills.length === 0) { ctx.write('No skills discovered (run /skills discover).\n'); return; }
         for (const s of res.skills) {
           const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
           const en = s.enabled === false ? 'disabled' : 'enabled';
-          ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)}\n`);
+          const where = s.project ? 'this project' : 'all projects';
+          ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
         }
       },
     }),

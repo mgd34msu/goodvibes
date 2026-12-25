@@ -1063,7 +1063,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         await flushMicrotasks();
       });
       const ledgerCall = client.calls.find((c) => c.method === 'skills.ledger');
-      expect(ledgerCall?.params).toEqual({ skillId: 'skill_db_1', limit: 20 });
+      expect(ledgerCall?.params).toEqual({ skillId: 'skill_db_1', project: '', limit: 20 });
       expect(doc.body.textContent).toContain('sled_002');
 
       // Click Rollback -> confirm dialog -> calls skills.rollback and refreshes
@@ -1098,7 +1098,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         await flushMicrotasks();
       });
       const deleteCall = client.calls.find((c) => c.method === 'skills.delete');
-      expect(deleteCall?.params).toEqual({ id: 'skill_db_1' });
+      expect(deleteCall?.params).toEqual({ id: 'skill_db_1', project: '' });
       expect(doc.body.textContent).not.toContain('Release Checklist');
     } finally {
       act(() => root.unmount());

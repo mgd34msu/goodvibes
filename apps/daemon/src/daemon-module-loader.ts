@@ -82,7 +82,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
-import { createProjectResolver } from './work-project.ts';
+import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
 export const REMOTE_ACCESS_OPT_IN_MODULES: ReadonlySet<string> = new Set([
   'mod-remote-access',
@@ -613,6 +613,8 @@ export function populateOptInCatalog(deps: {
       return sink.listProjects().find((p) => p.id === projectId)?.path;
     },
     listProjects: () => sink.listProjects(),
+    projectFolderOf: (sessionId) => projectFolderOf(sink, sessionId),
+    projectFolderFor: (folder) => projectFolderFor(sink, folder),
     resolveProject: createProjectResolver({
       listProjects: () => sink.listProjects(),
       listSessions: () => sink.listSessions(),

@@ -25,6 +25,7 @@ import {
   type ModalKeyEvent,
   type ModalNav,
   callAutoEnableRpc,
+  projectFolder,
   loadResourceInspector,
   loadRecentCommits,
   loadChangesModalFiles,
@@ -560,7 +561,7 @@ export function handleInspectorModalKey(
     wm.statusNotice = 'Refreshing…';
     actions.renderNow();
     const refreshTask = wm.resourceKind === 'skills'
-      ? callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: tui.cwd }).catch(() => {}).then(() => loadResourceInspector(tui, wm.resourceKind))
+      ? callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: projectFolder(tui) }).catch(() => {}).then(() => loadResourceInspector(tui, wm.resourceKind))
       : loadResourceInspector(tui, wm.resourceKind);
     void refreshTask
       .then((fresh) => {
@@ -583,14 +584,16 @@ export function handleInspectorModalKey(
   }
   if (wm.resourceKind === 'skills' && focused && ev.ctrl && (ev.name === 't' || ev.name === 'a' || ev.name === 'x')) {
     clearModalConfirm(wm);
-    const opKey = `insp:skill-gov:${focused.id}:${ev.name}`;
+    const opKey = `insp:skill-gov:${focused.project}:${focused.id}:${ev.name}`;
     if (isModalInFlight(wm, opKey)) return;
     const currentlyDisabled = focused.status === 'off';
-    const patch = ev.name === 't'
-      ? { id: focused.id, enabled: currentlyDisabled }
-      : ev.name === 'a'
-        ? { id: focused.id, reviewState: 'approved' as const }
-        : { id: focused.id, reviewState: 'rejected' as const };
+    const patch = {
+      id: focused.id,
+      project: focused.project,
+      ...(ev.name === 't'
+        ? { enabled: currentlyDisabled }
+        : { reviewState: ev.name === 'a' ? 'approved' as const : 'rejected' as const }),
+    };
     const actionLabel = ev.name === 't'
       ? (currentlyDisabled ? 'enabled' : 'disabled')
       : ev.name === 'a'
@@ -687,11 +690,11 @@ export function handleInspectorModalKey(
           setModalInFlight(wm, wfOpKey, false);
         });
     } else if (wm.resourceKind === 'skills') {
-      void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id, allowUnapproved: true })
+      void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id, project: focused.project, allowUnapproved: true })
         .then((res) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
             const lines = stripAllAnsi(res.content).split(/\r?\n/).slice(0, 14);
-            wm.items = wm.items.map((item) => item.id === focused.id ? { ...item, detailLines: lines } : item);
+            wm.items = wm.items.map((item) => item.id === focused.id && item.project === focused.project ? { ...item, detailLines: lines } : item);
             wm.statusNotice = `Loaded ${focused.label}`;
             actions.renderNow();
           }

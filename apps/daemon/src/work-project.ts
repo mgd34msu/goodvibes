@@ -56,7 +56,9 @@ export function projectFolderFor(sink: EventSink, folder: string): string {
       LIMIT 1
     `)
     .get(folder, folder);
-  return project?.path ?? folder;
+  if (project) return project.path;
+  const real = resolvePathThroughSymlinks(folder);
+  return sink.listProjects().find((p) => resolvePathThroughSymlinks(p.path) === real)?.path ?? folder;
 }
 
 /** Says which project a workflow, schedule, trigger, watcher or CI watch belongs to when it is made or started. */

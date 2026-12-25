@@ -81,7 +81,7 @@ import type {
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
-import { projectOfFolder } from './work-project.ts';
+import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { conversationTitle, programAsking, programProfileId, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { attachmentFilesDir, removeAttachmentFiles, saveAttachmentFiles } from './attachment-files.ts';
@@ -1326,6 +1326,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     daemon.execution?.registerExecutionTools();
   };
 
+  /** A session is told about the skills of its project and those for every project. */
+  const skillProject = (sessionId: string | undefined): string =>
+    (sessionId ? projectFolderOf(sink, sessionId) : undefined) ?? '';
+
   const buildSystemPromptForSession = async (cwd: string, driverId: DriverId, sessionId?: string): Promise<string> => {
     // An outside program has its own instructions and its own tools.
     const parts: string[] = driverId !== 'native' ? [] : [
@@ -1377,7 +1381,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           parts.push(pinnedTurnOne);
         }
       } else if (live.optInRuntimes.skills) {
-        const activeSkills = live.skillsRegistry.list({ onlyEnabled: true });
+        const activeSkills = live.skillsRegistry.list({ onlyEnabled: true, project: skillProject(sessionId) });
         const indexText = live.optInRuntimes.skills.buildAvailableSkillsIndex(activeSkills);
         if (indexText) parts.push(indexText);
       }
@@ -2010,7 +2014,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
           // Commit Turn-1 skills baseline ONLY once the system prompt is actually delivered to driver.startSession
           if (live.skillsRegistry && live.optInRuntimes.skills && !liveSec.nonOwner && !skillsTurnOneRendered.has(ctx.session.id)) {
-            const activeSkills = live.skillsRegistry.list({ onlyEnabled: true });
+            const activeSkills = live.skillsRegistry.list({ onlyEnabled: true, project: skillProject(ctx.session.id) });
             const tracker = new live.optInRuntimes.skills.SkillsIndexDeltaTracker();
             const snap = tracker.snapshot(activeSkills);
             skillsDeltaTrackers.set(ctx.session.id, tracker);
@@ -2211,11 +2215,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           let triggeredSkillsBlock = '';
           if (live.skillsRegistry && !liveSec.nonOwner) {
             const tracker = skillsDeltaTrackers.get(ctx.session.id);
+            const project = skillProject(ctx.session.id);
             if (tracker && skillsTurnOneRendered.has(ctx.session.id)) {
-              const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true }));
+              const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true, project }));
               skillsDeltaBlock = delta.renderedDelta;
             }
-            const triggered = live.skillsRegistry.matchTriggers(ctx.prompt);
+            const triggered = live.skillsRegistry.matchTriggers(ctx.prompt, { project });
             if (triggered.length > 0) {
               const lines = triggered.map(
                 (m) => `- **${m.skill.name}** (id: \`${m.skill.id}\`, matched: ${m.matchedTriggers.join(', ')}): ${m.skill.description}`,

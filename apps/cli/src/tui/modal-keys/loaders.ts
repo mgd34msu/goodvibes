@@ -375,13 +375,14 @@ export async function loadResourceInspector(
       const res = await callAutoEnableRpc<{
         skills?: Array<{
           id: string;
+          project?: string;
           name: string;
           description: string;
           enabled?: boolean;
           reviewState?: 'draft' | 'approved' | 'rejected';
           sourceTier?: string;
         }>;
-      }>(tui, 'mod-skills', 'skills.list', {}).catch(() => ({ skills: [] }));
+      }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(() => ({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       return {
         title: 'Workspace Skills',
@@ -395,10 +396,12 @@ export async function loadResourceInspector(
             : reviewState === 'approved'
               ? 'ok'
               : 'warn';
+          const where = s.project ? 'this project' : 'all projects';
           return {
             id: s.id,
+            project: s.project ?? '',
             label: s.name,
-            desc: `${s.id} [${reviewState}, ${enabled ? 'enabled' : 'disabled'}]`,
+            desc: `${s.id}, ${where}`,
             right: enabled ? reviewState : `${reviewState}, off`,
             status: itemStatus,
             detailLines: [

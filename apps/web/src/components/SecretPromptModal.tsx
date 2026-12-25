@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { KeyRound, ShieldAlert, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { isEditableKeyTarget } from '../lib/keyboard-shortcut-guards.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -15,8 +16,12 @@ export interface SecretPromptModalProps {
   readonly onResolved?: ((status: 'submitted' | 'cancelled') => void) | undefined;
 }
 
+const isTyping = (dialog?: HTMLElement | null): boolean =>
+  typeof document !== 'undefined' && isEditableKeyTarget(document.activeElement) && !dialog?.contains(document.activeElement);
+
 /**
- * Masked modal for one-use `secret_prompt.requested` events.
+ * Masked modal for one-use `secret_prompt.requested` events. While the person is typing somewhere it waits
+ * as a line with a button, so that it doesn't take their keys; render it with the prompt's id as its key.
  * - Strictly keeps entered secret text in ephemeral React component state only
  *   (NEVER writes to localStorage, sessionStorage, URL, or DOM attributes).
  * - Optional "Save to Vault" checkbox passes explicit `'daemon-needed'` scope literal.
@@ -35,10 +40,21 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
   const [vaultKey, setVaultKey] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [open, setOpen] = useState(() => !isTyping());
 
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const typedIn = useRef<HTMLElement | null>(null);
+  const isEntering = useRef(false);
+  isEntering.current = open && !submitting && secretValue !== '';
+
+  // The prompt before this one gives the focus back to the message only after this one was drawn.
+  useEffect(() => {
+    if (!isTyping(dialogRef.current)) return;
+    typedIn.current = document.activeElement as HTMLElement;
+    setOpen(false);
+  }, []);
 
   // Clear in-memory value whenever prompt identity changes or modal unmounts
   useEffect(() => {
@@ -77,7 +93,7 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
   };
 
   useModalFocusTrap({
-    open: true,
+    open,
     backdropRef,
     dialogRef,
     portalTarget,
@@ -86,6 +102,11 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
       void handleCancel();
     },
   });
+
+  // When the prompt ends elsewhere halfway through the secret, the rest of it must not land in the message.
+  useEffect(() => () => {
+    if (isEntering.current) (document.activeElement as HTMLElement | null)?.blur?.();
+  }, []);
 
   const handleSubmit = async (): Promise<void> => {
     if (!client || submitting || !secretValue) return;
@@ -124,6 +145,34 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
       setSubmitting(false);
     }
   };
+
+  if (!open) {
+    return (
+      <div
+        className="gv-banner"
+        role="status"
+        data-testid="secret-prompt-waiting"
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 12px', fontSize: 12, flexWrap: 'wrap' }}
+      >
+        <span>
+          <KeyRound size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+          <strong>The agent asks for a secret: {prompt.label}</strong>{' '}
+          {prompt.description}
+        </span>
+        <button
+          type="button"
+          className="gv-btn gv-btn-accent"
+          onClick={() => {
+            // So that the focus goes back to the message afterwards.
+            if (typedIn.current?.isConnected) typedIn.current.focus();
+            setOpen(true);
+          }}
+        >
+          Type it
+        </button>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -173,7 +222,7 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
 
           <div className="gv-muted" style={{ fontSize: 11 }}>
             <ShieldAlert size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-            Kept strictly in daemon memory as a single-use <code>secret-ref:</code> handle. Never persisted to transcripts or browser storage.
+            The agent never sees it. It is filled in once, when the agent uses it with a tool, and isn&apos;t kept in the conversation or in this browser.
           </div>
 
           <label className="gv-dest-stack" style={{ gap: 4, fontSize: 12 }}>
@@ -181,6 +230,7 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
             <input
               type="password"
               className="gv-input"
+              data-modal-initial-focus
               aria-label={`Secret value for ${prompt.label}`}
               autoComplete="off"
               spellCheck={false}

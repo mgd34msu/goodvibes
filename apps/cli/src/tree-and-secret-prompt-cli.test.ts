@@ -21,11 +21,13 @@ import {
   extractMcpAppUiUri,
   formatMcpAppTextFallback,
   getActiveTuiSecretPrompt,
+  getSecretPromptRow,
   handleTuiSecretPromptInput,
   handleTuiSessionControlEvent,
   inspectMcpAppResourceFallback,
   parseMcpServerNameFromToolName,
 } from './tui/secret-prompt-handler.ts';
+import { handleTerminalEvent } from './tui/terminal-events.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { createInitialTuiState, type TuiSessionActions } from './tui/tui-state.ts';
 
@@ -350,6 +352,16 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
       })).toBe(true);
       expect(getActiveTuiSecretPrompt(tui)?.prompt.id).toBe('sp_cli_1');
 
+      // Whoever is writing a message goes on writing it, and sends it as a message.
+      const goToField = { kind: 'key', name: 's', ctrl: true } as const;
+      for (const ch of 'hi') handleTerminalEvent(tui, actions, { kind: 'key', name: ch, char: ch });
+      handleTerminalEvent(tui, actions, { kind: 'paste', text: ' there' });
+      expect(tui.composer.getDisplayText()).toBe('hi there');
+      expect(handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'return' })).toBe(false);
+      expect(getActiveTuiSecretPrompt(tui)?.enteredLength).toBe(0);
+      expect(client.calls).toHaveLength(0);
+      handleTerminalEvent(tui, actions, goToField);
+
       const typedSecret = 'my-ephemeral-pass-99';
       for (const ch of typedSecret) {
         expect(handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: ch, char: ch })).toBe(true);
@@ -357,10 +369,12 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
       handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'X', char: 'X' });
       handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'backspace' });
 
-      const combinedStatus = statusLines.join('\n');
-      expect(combinedStatus).not.toContain('my-ephemeral');
-      expect(combinedStatus).not.toContain('pass-99');
-      expect(combinedStatus).toContain('•'.repeat(typedSecret.length));
+      const row = getSecretPromptRow(tui);
+      expect(row?.text).toBe('•'.repeat(typedSecret.length));
+      const shown = JSON.stringify([row, statusLines]);
+      expect(shown).not.toContain('my-ephemeral');
+      expect(shown).not.toContain('pass-99');
+      expect(tui.composer.getDisplayText()).toBe('hi there');
 
       handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'enter' });
       await Promise.resolve();
@@ -384,8 +398,9 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
         type: 'secret_prompt.requested',
         prompt: prompt2,
       });
+      handleTerminalEvent(tui, actions, goToField);
       handleTuiSecretPromptInput(tui, actions, { kind: 'paste', text: 'do-not-submit' });
-      expect(statusLines.join('\n')).not.toContain('do-not-submit');
+      expect(JSON.stringify([getSecretPromptRow(tui), statusLines])).not.toContain('do-not-submit');
 
       handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'escape' });
       await Promise.resolve();
@@ -398,6 +413,19 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
         },
       });
       expect(getActiveTuiSecretPrompt(tui)).toBeNull();
+
+      // The question ends while the secret is being typed: the rest of it must not land in the message.
+      handleTuiSessionControlEvent(tui, actions, { type: 'secret_prompt.requested', prompt: { ...prompt1, id: 'sp_cli_3' } });
+      handleTerminalEvent(tui, actions, goToField);
+      handleTerminalEvent(tui, actions, { kind: 'key', name: 'a', char: 'a' });
+      handleTuiSessionControlEvent(tui, actions, {
+        type: 'secret_prompt.resolved', promptId: 'sp_cli_3', sessionId: 'sess_1', status: 'expired', resolvedAt: 2000,
+      });
+      handleTerminalEvent(tui, actions, { kind: 'key', name: 'b', char: 'b' });
+      handleTerminalEvent(tui, actions, { kind: 'key', name: 'return' });
+      handleTerminalEvent(tui, actions, { kind: 'key', name: 'c', char: 'c' });
+      expect(tui.composer.getDisplayText()).toBe('hi therec');
+      expect(client.calls).toHaveLength(2);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

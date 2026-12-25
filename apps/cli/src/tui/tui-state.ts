@@ -768,6 +768,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
       { id: 'composer.line-end', label: 'Move to line end', defaultBindings: ['ctrl+e', 'end'] },
       { id: 'composer.undo', label: 'Undo composer edit', defaultBindings: ['ctrl+z'] },
       { id: 'composer.paste', label: 'Paste text or an image', defaultBindings: ['ctrl+v', 'ctrl+shift+v', 'shift+insert'] },
+      { id: 'secret.field', label: 'Go to the secret the agent asks for, and back', defaultBindings: ['ctrl+s'] },
       { id: 'composer.word-left', label: 'Move word left', defaultBindings: ['alt+b', 'alt+left', 'ctrl+left'] },
       { id: 'composer.word-right', label: 'Move word right', defaultBindings: ['alt+f', 'alt+right', 'ctrl+right'] },
       { id: 'scroll.page-up', label: 'Scroll transcript page up', defaultBindings: ['pageup'] },

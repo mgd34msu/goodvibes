@@ -1,6 +1,6 @@
 import type { OneUseSecretPromptRecord, SessionEvent } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import type { TerminalEvent } from './compositor.ts';
+import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
 import {
   appendTextToTranscript,
   showNote,
@@ -22,11 +22,15 @@ export interface ActiveSecretPromptBuffer {
   /** Ephemeral in-memory input buffer — NEVER echoed to terminal or logged. */
   draft: string;
   submitting: boolean;
+  /** Set when the prompt ended elsewhere while the person was in the field: what they still type must not reach the message. */
+  over?: string | undefined;
 }
 
 export interface SecretPromptQueueState {
   readonly queue: OneUseSecretPromptRecord[];
   active: ActiveSecretPromptBuffer | null;
+  /** Whether the person went to the field. Until they do, their keys belong to the message. */
+  inField: boolean;
 }
 
 const secretPromptStatesByTui = new WeakMap<TuiSessionState, SecretPromptQueueState>();
@@ -34,7 +38,7 @@ const secretPromptStatesByTui = new WeakMap<TuiSessionState, SecretPromptQueueSt
 function getOrCreateQueueState(tui: TuiSessionState): SecretPromptQueueState {
   let st = secretPromptStatesByTui.get(tui);
   if (!st) {
-    st = { queue: [], active: null };
+    st = { queue: [], active: null, inField: false };
     secretPromptStatesByTui.set(tui, st);
   }
   return st;
@@ -56,19 +60,38 @@ function sanitizePromptMetadata(prompt: OneUseSecretPromptRecord): OneUseSecretP
   };
 }
 
-/**
- * Format a safe masked prompt banner showing ONLY bullet counts (never raw secret chars).
- */
-export function formatMaskedSecretPromptStatus(
-  prompt: OneUseSecretPromptRecord,
-  enteredCharCount: number,
-): string {
-  const mask = enteredCharCount > 0 ? '•'.repeat(Math.min(enteredCharCount, 32)) : '(hidden input)';
-  const scopeParts: string[] = [];
-  if (prompt.allowedToolName) scopeParts.push(`tool=${sanitizeDisplayText(prompt.allowedToolName)}`);
-  if (prompt.allowedHost) scopeParts.push(`host=${sanitizeDisplayText(prompt.allowedHost)}`);
-  const scopeText = scopeParts.length > 0 ? ` [${scopeParts.join(' ')}]` : '';
-  return `Secret required (${sanitizeDisplayText(prompt.label)})${scopeText}: ${mask}  [Enter=submit, Esc=cancel]`;
+/** What the row over the message box shows of the asked-for secret: never what was typed, only dots for it. */
+export function getSecretPromptRow(tui: TuiSessionState): SecretPromptRow | undefined {
+  const st = secretPromptStatesByTui.get(tui);
+  if (!st?.active) return undefined;
+  const { prompt, draft, submitting, over } = st.active;
+  const label = sanitizeDisplayText(prompt.label);
+  const fieldKey = (tui.keybindings.getBindings('secret.field')[0] ?? 'ctrl+s').toLowerCase();
+  if (over) return { title: label, text: over, controls: [{ id: 'back', key: 'esc', label: 'back to your message' }], inField: true };
+  if (submitting) return { title: label, text: '…', controls: [], inField: true };
+  if (st.inField) {
+    return {
+      title: label,
+      text: draft ? '•'.repeat(Math.min([...draft].length, 32)) : '',
+      controls: [
+        { id: 'send', key: 'enter', label: 'send' },
+        { id: 'cancel', key: 'esc', label: 'cancel' },
+        { id: 'back', key: fieldKey, label: 'back' },
+      ],
+      inField: true,
+    };
+  }
+  const about = [
+    prompt.description ?? '',
+    prompt.allowedToolName ? `only for ${prompt.allowedToolName}` : '',
+    prompt.allowedHost ? `only for ${prompt.allowedHost}` : '',
+  ].filter(Boolean).map(sanitizeDisplayText).join(' · ');
+  return {
+    title: 'Secret wanted',
+    text: about ? `${label} · ${about}` : label,
+    controls: [{ id: 'field', key: fieldKey, label: 'type it' }],
+    inField: false,
+  };
 }
 
 /**
@@ -88,12 +111,11 @@ export function getActiveTuiSecretPrompt(tui: TuiSessionState): {
   };
 }
 
-function promoteNextPrompt(st: SecretPromptQueueState): OneUseSecretPromptRecord | null {
-  if (st.active) return st.active.prompt;
+function promoteNextPrompt(st: SecretPromptQueueState): void {
+  if (st.active) return;
+  st.inField = false;
   const next = st.queue.shift();
-  if (!next) return null;
-  st.active = { prompt: next, draft: '', submitting: false };
-  return next;
+  if (next) st.active = { prompt: next, draft: '', submitting: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -194,14 +216,36 @@ export async function inspectMcpAppResourceFallback(
 // TUI Session Loop Integration Hooks
 // ---------------------------------------------------------------------------
 
-/**
- * Intercept keystrokes/paste events while a hidden-echo secret prompt is active in TUI.
- * Returns `true` if handled (preventing characters from ever reaching the composer or stdout).
- */
-export function isSecretPromptActive(tui: TuiSessionState): boolean {
-  return Boolean(secretPromptStatesByTui.get(tui)?.active);
+/** Whether what is typed goes into the hidden field. A window or the search over it has the keys first. */
+export function isInSecretField(tui: TuiSessionState): boolean {
+  const st = secretPromptStatesByTui.get(tui);
+  return Boolean(st?.active && st.inField) && !tui.modal && !tui.activeWorkspaceModal && !tui.search.active;
 }
 
+/** Go between the message and the hidden field. What stands in either of them stays. */
+function switchSecretField(st: SecretPromptQueueState, actions: TuiSessionActions): void {
+  if (st.active?.over) {
+    st.active = null;
+    promoteNextPrompt(st);
+  } else {
+    st.inField = !st.inField;
+  }
+  actions.renderNow();
+}
+
+/** A click on one of the controls in the row of the asked-for secret. */
+export function clickSecretPrompt(tui: TuiSessionState, actions: TuiSessionActions, control: string): void {
+  const st = secretPromptStatesByTui.get(tui);
+  if (!st?.active || st.active.submitting) return;
+  if (control === 'field' || control === 'back') switchSecretField(st, actions);
+  else handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: control === 'send' ? 'return' : 'escape' });
+}
+
+/**
+ * Take the keys and pastes that are meant for the hidden field: the key that goes to it and back, and
+ * everything while the person is in it. Returns `true` if handled, so that nothing of it reaches the
+ * message or the screen.
+ */
 export function handleTuiSecretPromptInput(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -210,14 +254,23 @@ export function handleTuiSecretPromptInput(
   const st = secretPromptStatesByTui.get(tui);
   if (!st?.active) return false;
   if (ev.kind !== 'key' && ev.kind !== 'paste') return false;
+  if (tui.modal || tui.activeWorkspaceModal || tui.search.active) return false;
   const current = st.active;
+  if (ev.kind === 'key' && !current.submitting && tui.keybindings.isBoundTo(ev, 'secret.field')) {
+    switchSecretField(st, actions);
+    return true;
+  }
+  if (!st.inField) return false;
   if (current.submitting) return true;
+  if (current.over) {
+    if (ev.kind === 'key' && (ev.name === 'escape' || ev.name === 'enter' || ev.name === 'return')) switchSecretField(st, actions);
+    return true;
+  }
 
   if (ev.kind === 'paste') {
     const cleanPaste = ev.text.replace(/[\r\n\x00-\x1f\x7f]/g, '');
     if (cleanPaste.length > 0) {
       current.draft += cleanPaste;
-      actions.setTransientStatus(formatMaskedSecretPromptStatus(current.prompt, [...current.draft].length), 15_000);
       actions.renderNow();
     }
     return true;
@@ -230,11 +283,8 @@ export function handleTuiSecretPromptInput(
     const label = current.prompt.label;
     void tui.client.call('secretPrompt.cancel', { promptId }).catch(() => {}).finally(() => {
       if (st.active?.prompt.id === promptId) st.active = null;
-      const next = promoteNextPrompt(st);
-      actions.setTransientStatus(
-        next ? formatMaskedSecretPromptStatus(next, 0) : `Cancelled secret prompt "${sanitizeDisplayText(label)}"`,
-        next ? 15_000 : 3_000,
-      );
+      promoteNextPrompt(st);
+      actions.setTransientStatus(`Cancelled secret prompt "${sanitizeDisplayText(label)}"`, 3_000);
       actions.renderNow();
     });
     return true;
@@ -242,7 +292,7 @@ export function handleTuiSecretPromptInput(
 
   if (ev.name === 'enter' || ev.name === 'return') {
     if (!current.draft) {
-      actions.setTransientStatus(`Secret value cannot be empty (${sanitizeDisplayText(current.prompt.label)}). Press Esc to cancel.`, 4_000);
+      actions.setTransientStatus('Type the secret first, or press Esc to cancel', 4_000);
       return true;
     }
     current.submitting = true;
@@ -253,17 +303,14 @@ export function handleTuiSecretPromptInput(
     void tui.client.call('secretPrompt.submit', { promptId, value: valueToSend })
       .then(() => {
         if (st.active?.prompt.id === promptId) st.active = null;
-        const next = promoteNextPrompt(st);
-        actions.setTransientStatus(
-          next ? formatMaskedSecretPromptStatus(next, 0) : `Submitted one-use secret for "${sanitizeDisplayText(label)}"`,
-          next ? 15_000 : 3_000,
-        );
+        promoteNextPrompt(st);
+        actions.setTransientStatus(`Sent the secret "${sanitizeDisplayText(label)}"`, 3_000);
         actions.renderNow();
       })
       .catch((err) => {
         current.submitting = false;
         const msg = err instanceof Error ? err.message : String(err);
-        actions.setTransientStatus(`Secret prompt error: ${sanitizeDisplayText(msg)}`, 5_000);
+        actions.setTransientStatus(`The secret wasn't sent: ${sanitizeDisplayText(msg)}`, 5_000);
         actions.renderNow();
       });
     return true;
@@ -271,14 +318,12 @@ export function handleTuiSecretPromptInput(
 
   if (ev.name === 'backspace') {
     current.draft = deleteLastCodePoint(current.draft);
-    actions.setTransientStatus(formatMaskedSecretPromptStatus(current.prompt, [...current.draft].length), 15_000);
     actions.renderNow();
     return true;
   }
 
   if (!ev.ctrl && !ev.alt && ev.char && !/[\r\n\x00-\x1f\x7f]/.test(ev.char)) {
     current.draft += ev.char;
-    actions.setTransientStatus(formatMaskedSecretPromptStatus(current.prompt, [...current.draft].length), 15_000);
     actions.renderNow();
     return true;
   }
@@ -304,16 +349,10 @@ export function handleTuiSessionControlEvent(
     if (clean.status !== 'pending') return true;
     if (st.active?.prompt.id !== clean.id && !st.queue.some((q) => q.id === clean.id)) {
       st.queue.push(clean);
+      appendTextToTranscript(tui, `[Secret wanted] ${sanitizeDisplayText(clean.label)}`);
     }
-    const active = promoteNextPrompt(st);
-    if (active) {
-      actions.setTransientStatus(formatMaskedSecretPromptStatus(active, 0), 30_000);
-      appendTextToTranscript(
-        tui,
-        `[One-use secret prompt] ${sanitizeDisplayText(active.label)} (hidden-echo active; type secret + Enter, or Esc to cancel)`,
-      );
-      actions.renderNow();
-    }
+    promoteNextPrompt(st);
+    actions.renderNow();
     return true;
   }
 
@@ -322,15 +361,16 @@ export function handleTuiSessionControlEvent(
     if (st) {
       if (st.active?.prompt.id === event.promptId) {
         st.active.draft = '';
-        st.active = null;
+        if (st.inField && !st.active.submitting) {
+          st.active.over = event.status === 'submitted' ? 'given somewhere else' : event.status === 'expired' ? 'the time ran out' : 'no longer wanted';
+        } else {
+          st.active = null;
+        }
       } else {
         const idx = st.queue.findIndex((q) => q.id === event.promptId);
         if (idx !== -1) st.queue.splice(idx, 1);
       }
-      const next = promoteNextPrompt(st);
-      if (next) {
-        actions.setTransientStatus(formatMaskedSecretPromptStatus(next, 0), 30_000);
-      }
+      promoteNextPrompt(st);
       actions.renderNow();
     }
     return true;

@@ -30,6 +30,7 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
+import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
@@ -678,6 +679,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     transcriptLines: displayLines,
     composer: s.composer,
     pendingApproval,
+    secretPrompt: getSecretPromptRow(s),
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),

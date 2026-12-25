@@ -1536,6 +1536,12 @@ export function App() {
 
           {shareBanners}
 
+          {pendingSecretPrompts[0] && (
+            <Suspense fallback={null}>
+              <SecretPromptModal key={pendingSecretPrompts[0].id} prompt={pendingSecretPrompts[0]} client={activeClientState} onNotify={notify} />
+            </Suspense>
+          )}
+
           {workspaceTrustPrompt && connection === 'connected' && (
             <div
               className="gv-banner"
@@ -2013,12 +2019,6 @@ export function App() {
           />
         </Suspense>
       )}
-      {pendingSecretPrompts.length > 0 && pendingSecretPrompts[0] && (
-        <Suspense fallback={null}>
-          <SecretPromptModal prompt={pendingSecretPrompts[0]} client={activeClientState} onNotify={notify} />
-        </Suspense>
-      )}
-
       {activeStepUpPrompt !== null && connection === 'connected' && (
         <Suspense fallback={null}>
           <StepUpVerificationModal

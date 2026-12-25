@@ -999,12 +999,22 @@ export interface CompositorSearchState {
   readonly rowsToOpen?: number | undefined;
 }
 
+/** The row over the message box for a secret the agent asks for. */
+export interface SecretPromptRow {
+  readonly title: string;
+  readonly text: string;
+  readonly controls: ReadonlyArray<{ readonly id: string; readonly key: string; readonly label: string }>;
+  /** Whether the person types into it at the moment. */
+  readonly inField: boolean;
+}
+
 export interface CompositorRenderState {
   readonly header: CompositorHeaderState;
   readonly splash: SplashOptions;
   readonly transcriptLines: readonly TranscriptRow[];
   readonly composer: ComposerBuffer;
   readonly pendingApproval?: ApprovalRecord | undefined;
+  readonly secretPrompt?: SecretPromptRow | undefined;
   readonly queued: readonly QueuedMessageRecord[];
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: readonly FleetNodeRecord[];
@@ -1458,7 +1468,7 @@ export function buildScreenFrame(
   }
 
   const pluginWidgetRowsCount = state.pluginWidgets ? Math.min(2, state.pluginWidgets.length) : 0;
-  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + pluginWidgetRowsCount;
+  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
@@ -1550,6 +1560,37 @@ export function buildScreenFrame(
         ? fitDisplayWidth(`${leftThrob}${' '.repeat(throbGap)}${escHint}   `, cols)
         : fitDisplayWidth(leftThrob, cols),
     );
+  }
+
+  // The secret the agent asks for, right over the message box, with the way to its hidden field
+  let secretRow: {
+    readonly offset: number;
+    readonly controls: ReadonlyArray<{ readonly id: string; readonly x: number; readonly width: number }>;
+    readonly cursorCol: number;
+  } | undefined;
+  if (state.secretPrompt) {
+    const { title, text, inField } = state.secretPrompt;
+    const drawn = state.secretPrompt.controls.map((c) => {
+      const row = `${renderKeycapPill(c.key, tokens, colorOn)} ${fg(tokens.textMuted)}${c.label}${rst}`;
+      return { id: c.id, row, width: getDisplayWidth(stripAnsi(row)) };
+    });
+    const drawnWidth = (): number => drawn.reduce((sum, c) => sum + c.width + 2, -2);
+    while (drawn.length > 1 && drawnWidth() > cols - 30) drawn.pop();
+    const room = Math.max(8, cols - Math.max(0, drawnWidth()) - 9);
+    const head = truncateDisplay(`▸ ${singleLine(title)}:`, Math.max(6, room - (inField ? 12 : 0)));
+    const rest = truncateDisplay(singleLine(text), Math.max(0, room - getDisplayWidth(head) - 1));
+    const leftWidth = 4 + getDisplayWidth(head) + getDisplayWidth(rest);
+    let x = Math.max(leftWidth + 2, cols - drawnWidth() - 3);
+    footerPreRows.push(fitDisplayWidth(
+      `   ${fg(tokens.warning, { bold: true })}${head}${rst} ${fg(tokens.text)}${rest}${rst}${' '.repeat(x - leftWidth)}${drawn.map((c) => c.row).join('  ')}`,
+      cols,
+    ));
+    const controls = drawn.map((c) => {
+      const at = x;
+      x += c.width + 2;
+      return { id: c.id, x: at, width: c.width };
+    });
+    secretRow = { offset: footerPreRows.length - 1, controls, cursorCol: leftWidth + 1 };
   }
 
   // 3. Borderless Tinted Surface Composer (matches main-tui-cockpit.png & main:composer.ts)
@@ -1871,6 +1912,12 @@ export function buildScreenFrame(
     col: Math.max(1, Math.min(cols, Math.min(Math.max(1, cols - 3), 6 + wrappedComposer.cursorCol))), // "  ┃  " = 5 cols -> 1-based col 6
     visible: !state.modal && !state.search?.active,
   };
+  const secretRowY = secretRow && secretRow.offset >= trimmedBottomCount
+    ? headerRows.length + fittedViewportRows.length + secretRow.offset - trimmedBottomCount - trimmedTopCount
+    : -1;
+  if (secretRow && secretRowY >= 0 && state.secretPrompt?.inField) {
+    cursor = { ...cursor, row: secretRowY + 1, col: Math.min(cols, secretRow.cursorCol) };
+  }
 
   // Populate 2D typed Cell-grid using COW shared rows (zero per-frame 3,000-cell clone!)
   const transcriptStartRow = headerRows.length;
@@ -2011,6 +2058,10 @@ export function buildScreenFrame(
         }
       }
     }
+  }
+
+  if (secretRow && secretRowY >= 0 && !state.modal && !state.search?.active) {
+    for (const c of secretRow.controls) modalHitTargets.push({ id: `secret:${c.id}`, x: c.x, y: secretRowY, width: c.width, height: 1 });
   }
 
   if (state.modal) {

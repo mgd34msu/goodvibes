@@ -8,7 +8,7 @@ import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
 } from './modal-keys/plugins-panels.ts';
-import { handleTuiSessionControlEvent, handleTuiSecretPromptInput, isSecretPromptActive } from './secret-prompt-handler.ts';
+import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
@@ -89,7 +89,7 @@ async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActio
     actions.setTransientStatus('The clipboard is empty');
   } else if (content.kind === 'unavailable') {
     actions.setTransientStatus(content.reason);
-  } else if (tui.modal || tui.search.active || isSecretPromptActive(tui)) {
+  } else if (tui.modal || tui.search.active || isInSecretField(tui)) {
     actions.setTransientStatus('The clipboard holds an image — this field takes text');
   } else if (driver !== 'native') {
     actions.setTransientStatus(`${driver} sessions cannot receive images — start a native session to send one`);
@@ -635,6 +635,10 @@ export function handleTerminalEvent(
             actions.submitPromptText(`/${sel.command}`);
           }
         }
+        return;
+      }
+      if (hit?.id.startsWith('secret:')) {
+        clickSecretPrompt(tui, actions, hit.id.slice('secret:'.length));
         return;
       }
       if (hit?.id.startsWith('approval:')) {

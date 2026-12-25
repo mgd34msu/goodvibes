@@ -6,9 +6,11 @@ import {
   resolveHarnessBinary,
   resolveSafeProbeCwd,
   spawnExternalProgram,
+  thinkingOption,
   type DriverModelInfo,
   type DriverUsageLimits,
   type DriverUsageWindow,
+  type ModelOption,
 } from '@goodvibes/driver-core';
 import {
   runContained,
@@ -154,26 +156,32 @@ export function museModels(answer: unknown): DriverModelInfo[] {
         : typeof r['displayName'] === 'string' && r['displayName'].trim()
           ? r['displayName']
           : id;
-    const variants = Array.isArray(r['variants']) ? r['variants'] : [];
-    const effortLevels = variants
-      .map((v) => (typeof v === 'string' ? v.toLowerCase() : typeof asRecord(v)?.['reasoningEffort'] === 'string' ? String(asRecord(v)!['reasoningEffort']).toLowerCase() : ''))
-      .filter((e) => MUSE_EFFORT_LEVELS.has(e));
-    const defaultEffort = typeof r['defaultReasoningEffort'] === 'string' && MUSE_EFFORT_LEVELS.has(r['defaultReasoningEffort'].toLowerCase())
-      ? r['defaultReasoningEffort'].toLowerCase()
-      : undefined;
-    out.push({
-      id,
-      displayName,
-      ...(effortLevels.length > 0 ? { effortLevels: [...new Set(effortLevels)] } : {}),
-      ...(defaultEffort ? { defaultEffort } : {}),
-    });
+    out.push({ id, displayName, options: museThinking(r) });
   }
   return out;
 }
 
+const level = (value: unknown): string => (typeof value === 'string' ? value.toLowerCase() : '');
+
+/** Muse's words for the thinking levels are its variants. It can say that it does not know a model's. */
+function museThinking(model: Record<string, unknown>): readonly ModelOption[] {
+  const variants = model['variants'];
+  const levels = Array.isArray(variants)
+    ? variants.map((variant: unknown) => level(asRecord(variant)?.['reasoningEffort'] ?? variant)).filter((name) => MUSE_EFFORT_LEVELS.has(name))
+    : ['low', 'medium', 'high', 'xhigh', 'max'];
+  const described = Array.isArray(model['reasoningEffortVariants']) ? model['reasoningEffortVariants'] : [];
+  return thinkingOption(levels, {
+    default: level(model['defaultReasoningEffort']) || (Array.isArray(variants) ? undefined : 'high'),
+    descriptions: new Map(described.map((entry: unknown) => {
+      const { tier, description } = asRecord(entry) ?? {};
+      return [level(tier), typeof description === 'string' ? description : ''];
+    })),
+  });
+}
+
 /**
  * Spawn a short-lived read-only MSP host (`muse serve --disable-shell --disable-write --no-session-log`),
- * send `initialize` + `model/list`, strictly filter `providerId === 'meta'`, extract `effortLevels`,
+ * send `initialize` + `model/list`, strictly filter `providerId === 'meta'`, extract the thinking levels,
  * and shut down unconditionally. Throws when Muse does not start or answer.
  */
 export async function probeMuseModels(options?: {

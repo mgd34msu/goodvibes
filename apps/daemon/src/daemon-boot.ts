@@ -6,7 +6,6 @@ import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   unrefTimer,
   type PermissionMode,
-  type ProgramModel,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AcpAgentDriver,type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
@@ -19,6 +18,7 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   type AgentDriver,
+  type DriverModelList,
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import {
@@ -966,8 +966,8 @@ export function createDaemonDrivers(deps: {
         return acpAgentDriver(probe?.acpAgentId).probeModels();
       },
       startSession: async (sessionOpts) => {
-        const onModels = (models: readonly ProgramModel[]): void =>
-          harnessProviderService.noteModels('acp', models, { acpAgentId: sessionOpts.acpAgentId });
+        const onModels = (list: DriverModelList): void =>
+          harnessProviderService.noteModels('acp', list, { acpAgentId: sessionOpts.acpAgentId });
         const effMode = policy.clampPermissionMode(
           sessionOpts.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
@@ -1021,7 +1021,7 @@ export function createDaemonDrivers(deps: {
       requireOsContainment: requireOsContainmentFn,
       readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
       onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', profileId),
-      onModels: (models, profileId) => harnessProviderService.noteModels('antigravity', models, { profileId }),
+      onModels: (list, profileId) => harnessProviderService.noteModels('antigravity', list, { profileId }),
     }));
   }
 

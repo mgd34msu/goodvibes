@@ -13,11 +13,13 @@ import {
   partitionWorkspaceBinds,
   sessionAutonomyLevel,
   SteerNotPossibleError,
+  thinkingOption,
   type DriverModelInfo,
   type DriverSessionOptions,
   type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
+  type ModelOption,
 } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
 
@@ -265,25 +267,22 @@ function modelsOfProvider(provider: Record<string, unknown> | null): readonly Dr
     const model = asRecord(value);
     const id = text(model?.['id']) ?? key;
     if (!model || !id) return [];
-    const levels = Object.keys(asRecord(model['variants']) ?? {});
     return [{
       id: `${providerId}/${id}`,
       displayName: text(model['name']) ?? id,
       providerId,
       ...(providerName ? { providerName } : {}),
-      ...(levels.length > 0 ? { effortLevels: levels } : {}),
+      options: variantOption(Object.keys(asRecord(model['variants']) ?? {})),
     }];
   });
 }
 
-/** The thinking level to send: only one that the list names for this model. */
-export function thinkingLevelFor(
-  effort: string | undefined,
-  model: string | undefined,
-  models: readonly DriverModelInfo[],
-): string | undefined {
-  if (!effort || !model) return undefined;
-  return models.find(({ id }) => id === model)?.effortLevels?.includes(effort) ? effort : undefined;
+/** The choice that leaves the variant to OpenCode, which does not say which one it takes. */
+export const LEFT_TO_OPENCODE = 'default';
+
+/** The variants of a model, which are its thinking levels. */
+export function variantOption(variants: readonly string[]): readonly ModelOption[] {
+  return variants.length > 0 ? thinkingOption([LEFT_TO_OPENCODE, ...variants], { default: LEFT_TO_OPENCODE }) : [];
 }
 
 /** What the turn has used, with one more request to the model. OpenCode counts the cache and thinking apart. */

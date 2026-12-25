@@ -75,6 +75,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const totalCostUsd = resume?.['totalCostUsd'];
     const headId = resume?.['headId'];
     const title = resume?.['title'];
+    const mode = resume?.['mode'];
     const attached = parseAttached(resume?.['attached']);
     const work = Array.isArray(resume?.['backgroundWork']) ? resume['backgroundWork'].flatMap(parseWork) : [];
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
@@ -95,6 +96,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
         ...(typeof totalCostUsd === 'number' ? { totalCostUsd } : {}),
         ...(typeof headId === 'string' ? { headId } : {}),
         ...(typeof title === 'string' ? { title } : {}),
+        ...(typeof mode === 'string' ? { mode } : {}),
         ...(attached ? { attached } : {}),
         ...(work.length > 0 ? { backgroundWork: work } : {}),
         ...(resume?.['stoppedOnFailure'] === true ? { stoppedOnFailure: true } : {}),

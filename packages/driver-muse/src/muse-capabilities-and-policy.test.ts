@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { thinkingOption } from '@goodvibes/driver-core';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
@@ -113,7 +114,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(sawProbeArgs).toContain('--disable-write');
     expect(sawProbeArgs).toContain('--no-session-log');
     expect(models).toEqual([
-      { id: 'llama-4-maverick', displayName: 'Llama 4 Maverick', effortLevels: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'llama-4-maverick', displayName: 'Llama 4 Maverick', options: thinkingOption(['low', 'high'], { default: 'high' }) },
     ]);
 
     let sawStartParams: Record<string, unknown> | undefined;
@@ -413,7 +414,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       }),
     });
     expect(realSchemaModels).toEqual([
-      { id: 'muse-1', displayName: 'Muse 1', effortLevels: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'muse-1', displayName: 'Muse 1', options: thinkingOption(['low', 'high'], { default: 'high' }) },
     ]);
 
     let sawInit = false;
@@ -615,7 +616,12 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION },
       capabilities: { requestedCapabilities: [] },
     });
-    expect(probed).toEqual([{ id: 'llama-4-maverick', displayName: 'Llama 4 Maverick' }]);
+    expect(probed).toEqual([{
+      id: 'llama-4-maverick',
+      displayName: 'Llama 4 Maverick',
+      // Muse did not say which levels it has, so it is offered those it takes.
+      options: thinkingOption(['low', 'medium', 'high', 'xhigh', 'max'], { default: 'high' }),
+    }]);
 
     let sawModelListAfterInitErr = false;
     await expect(probeMuseModels({

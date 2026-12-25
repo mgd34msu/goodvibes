@@ -2,6 +2,20 @@
  * The programs that can answer a conversation, and the models and commands they report.
  * Without zod, so the web app's first load stays small.
  */
+import {
+  chosenValue,
+  CONTEXT_OPTION,
+  findOption,
+  takesValue,
+  thinkingLevels,
+  thinkingOption,
+  withValue,
+  type ModelOption,
+  type OptionValue,
+} from './model-options.ts';
+
+export * from './model-options.ts';
+
 export const DRIVER_IDS = [
   'native',
   'claude-code',
@@ -41,6 +55,11 @@ export function modelSettingKey(driverId: DriverId, acpAgentId?: string): string
 /** The setting that keeps the thinking level last picked for a program, or for GoodVibes' own agent. */
 export function effortSettingKey(driverId: DriverId, acpAgentId?: string): string {
   return driverId === 'native' ? 'model.reasoningEffort' : `drivers.${programKey(driverId, acpAgentId)}.reasoningEffort`;
+}
+
+/** The setting that keeps what was last set for the models of a program, for one of its accounts. */
+export function optionsSettingKey(driverId: DriverId, acpAgentId: string | undefined, profileId: string | undefined): string {
+  return `drivers.${programKey(driverId, acpAgentId)}.options.${profileId ?? 'default'}`;
 }
 
 /** Whether a setting keeps the model or the thinking level of an outside program. */
@@ -167,38 +186,16 @@ export interface ProgramModel {
   /** Whose model it is, for a program that offers models of several providers. */
   readonly providerId?: string | undefined;
   readonly providerName?: string | undefined;
-  readonly effortLevels?: readonly string[] | undefined;
-  readonly defaultEffort?: string | undefined;
-  /** The highest level the program's settings allow; the ones above it run at this one. */
-  readonly effortCap?: string | undefined;
-}
-
-/** A thinking level's name in a picker. */
-export function effortLevelLabel(model: Pick<ProgramModel, 'effortLevels' | 'effortCap'> | undefined, level: string): string {
-  const cap = model?.effortCap;
-  const levels = model?.effortLevels ?? [];
-  return cap && levels.includes(cap) && levels.indexOf(level) > levels.indexOf(cap) ? `${level} (capped to ${cap})` : level;
-}
-
-/**
- * The chosen thinking level by the name a program's model has for it, `offered` being what that model
- * takes. A model without the level keeps its own default. Unknown levels leave the choice as it is.
- */
-export function offeredEffort(
-  wanted: string | undefined,
-  offered: readonly string[] | undefined,
-): string | undefined {
-  if (!wanted) return undefined;
-  if (offered?.includes(wanted)) return wanted;
-  if (wanted === 'none') return undefined;
-  if (!offered) return wanted;
-  return wanted === 'max' ? ['xhigh', 'high'].find((level) => offered.includes(level)) : undefined;
+  /** What can be set for it; missing while the program has not told, because no conversation used the model yet. */
+  readonly options?: readonly ModelOption[] | undefined;
 }
 
 /** What `drivers.models` answers: the models the program has for its signed-in account. */
 export interface ProgramModels {
   readonly driverId: DriverId;
   readonly models: readonly ProgramModel[];
+  /** What can be set in a conversation that leaves the model to the program. */
+  readonly options?: readonly ModelOption[] | undefined;
   /** When the program gave this list. */
   readonly checkedAt?: number | undefined;
   /** The program should be asked again. */
@@ -214,6 +211,9 @@ export interface ProgramModels {
   } | undefined;
 }
 
+/** What Claude Code adds to a model's name for its larger context window. */
+export const LARGE_CONTEXT = /\[1m\]$/i;
+
 /**
  * The model of a program's list that a conversation's model names. Models picked before the lists
  * came from the programs carry the model provider in front.
@@ -222,7 +222,46 @@ export function findProgramModel(models: readonly ProgramModel[], model: string 
   const asked = acpSelection(model).model;
   if (!asked) return undefined;
   const bare = asked.replace(/^(?:anthropic|openai-codex|openai|meta|antigravity|google|gemini)[:/]/i, '');
-  return models.find((m) => m.id === asked) ?? models.find((m) => m.id === bare);
+  return models.find((m) => m.id === asked)
+    ?? models.find((m) => m.id === bare)
+    ?? models.find((m) => m.id === bare.replace(LARGE_CONTEXT, ''));
+}
+
+/**
+ * What a conversation has set for its model, of what can be set for it. A model picked before the context
+ * window was an option of its own still has the window in its name.
+ */
+export function valuesOf(
+  session: { readonly model?: string | undefined; readonly options?: readonly OptionValue[] | undefined },
+  options: readonly ModelOption[] | undefined,
+): readonly OptionValue[] {
+  const values = session.options ?? [];
+  const contextWindow = findOption(options, CONTEXT_OPTION);
+  return contextWindow && takesValue(contextWindow, '1m')
+    && LARGE_CONTEXT.test(session.model ?? '') && chosenValue(values, CONTEXT_OPTION) === undefined
+    ? withValue(values, CONTEXT_OPTION, '1m')
+    : values;
+}
+
+/**
+ * What can be set for a conversation's model: undefined when that is not known, because the program
+ * lists no such model or has not told yet. A program that does not say what its own default model has
+ * gets the thinking levels of all its models, or GoodVibes' own.
+ */
+export function optionsOf(list: Pick<ProgramModels, 'models' | 'options'> | undefined, model: string | undefined): readonly ModelOption[] | undefined {
+  if (!list || acpSelection(model).model) return findProgramModel(list?.models ?? [], model)?.options;
+  if (list.options) return list.options;
+  // The longest list first, so that the levels stay in the program's order.
+  const levels = list.models.map(({ options }) => thinkingLevels(options)?.choices.map(({ id }) => id) ?? [])
+    .sort((a, b) => b.length - a.length)
+    .flat();
+  return thinkingOption(levels.length > 0 ? levels : REASONING_EFFORTS);
+}
+
+/** An option by its id, as the model has it or else another one of the same program. */
+export function namedOption(list: Pick<ProgramModels, 'models' | 'options'>, model: string | undefined, id: string): ModelOption | undefined {
+  return [optionsOf(list, model), list.options, ...list.models.map(({ options }) => options)]
+    .flatMap((options) => findOption(options, id) ?? [])[0];
 }
 
 /** What `session.commands` answers. Without `program` GoodVibes' own agent answers the session. */

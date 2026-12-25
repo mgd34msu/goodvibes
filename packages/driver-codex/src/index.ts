@@ -25,8 +25,8 @@ import {
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
-import { record, type Fields } from './fields.ts';
-import { listCodexModels } from './models.ts';
+import { record } from './fields.ts';
+import { readCodexModels, type CodexRequest } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
 import { codexUsageLimits } from './usage-limits.ts';
 
@@ -106,14 +106,14 @@ export class CodexAgentDriver implements AgentDriver {
 
   /** Starts Codex, asks it, and ends it again. Throws when it does not start or answer. */
   private async askAppServer<T>(
-    ask: (request: (method: string, params: Fields) => Promise<unknown>) => Promise<T>,
+    ask: (request: CodexRequest) => Promise<T>,
     timeoutMs = QUESTION_TIMEOUT_MS,
   ): Promise<T> {
     const program = this.spawnAppServer(resolveSafeProbeCwd());
     const server = new CodexAppServer(program);
     try {
       await server.initialize(timeoutMs);
-      return await ask((method, params) => server.request(method, params, { timeoutMs }));
+      return await ask((method, params, limitMs = timeoutMs) => server.request(method, params, { timeoutMs: limitMs }));
     } finally {
       await server.close();
       await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
@@ -145,12 +145,17 @@ export class CodexAgentDriver implements AgentDriver {
       if (!account && answer?.['requiresOpenaiAuth'] === true) {
         throw new ProgramSignInNeededError('Codex is not signed in.');
       }
-      let models = await listCodexModels(request);
+      let offer = await readCodexModels(request);
       // Codex reads its account's list online while it starts; until then it answers with an earlier one.
       if (account?.['type'] === 'chatgpt' && await this.hasReadModelsSince(startedAt)) {
-        models = await listCodexModels(request);
+        offer = await readCodexModels(request);
       }
-      return { models, ...(typeof account?.['email'] === 'string' ? { account: account['email'] } : {}) };
+      const { models, defaultModel } = offer;
+      return {
+        models,
+        options: models.find(({ id }) => id === defaultModel)?.options,
+        ...(typeof account?.['email'] === 'string' ? { account: account['email'] } : {}),
+      };
     }, MODELS_TIMEOUT_MS);
   }
 

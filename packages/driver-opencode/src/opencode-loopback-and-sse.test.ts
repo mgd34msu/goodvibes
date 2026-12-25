@@ -58,7 +58,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
     });
 
     const models = await driver.probeModels();
-    expect(models).toEqual({ models: [{ id: 'openai/gpt-4.1', displayName: 'GPT-4.1', providerId: 'openai' }] });
+    expect(models).toEqual({ models: [{ id: 'openai/gpt-4.1', displayName: 'GPT-4.1', providerId: 'openai', options: [] }], options: [] });
 
     const sess = await driver.startSession({ sessionId: 's_oc', cwd: '/tmp/ws' });
     let approvalCalls = 0;

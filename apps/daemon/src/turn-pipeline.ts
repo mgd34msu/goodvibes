@@ -12,9 +12,11 @@ import {
   type AutonomyLevel,
   type DriverId,
   type EventEnvelope,
+  type OptionValue,
   type PermissionMode,
   type ToolActivitySummary,
   nameProgramWork,
+  sameValues,
   unrefTimer,
 } from '@goodvibes/contracts';
 import {
@@ -77,6 +79,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { asDriverChoice } from './model-choices.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
@@ -308,6 +311,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     programActivities,
     cutOffWork,
     nextMessages,
+    modelChoices,
     activeTurnPowerReasons,
     turnVirtualModelOverridesStorage,
     skillsDeltaTrackers,
@@ -1517,6 +1521,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         });
         recordedModel = effectiveModel;
         resolvedDriverId = driver.id;
+        const written = driver.id !== 'native' && driver.id === ctx.session.driverId ? ctx.options ?? [] : [];
+        const lost = written.length > 0 ? modelChoices.lost(ctx.session, ctx.session.model, written) : [];
+        /** What the user has set for the program's model, without what it no longer has. */
+        const chosen = asDriverChoice(written.filter(({ id }) => !lost.some((value) => value.id === id)));
         // GoodVibes' own agent reads the transcript itself.
         if (driver.id === 'native') undelivered.clear(ctx.session.id);
         assertDriverAllowedByManagedPolicy(ctx.session.driverId);
@@ -1582,6 +1590,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const named = driver.id === 'acp' ? acpSelection(effectiveModel) : { model: effectiveModel };
           const acpAgentId = driver.id === 'acp' ? ov?.acpAgentId?.trim() || named.acpAgentId : undefined;
           const reasoning = ov?.reasoningEffort
+            ?? chosen.reasoningEffort
             ?? sink.getSetting<string | undefined>(effortSettingKey(driver.id, acpAgentId), undefined)
             ?? sink.getSetting<string | undefined>('model.reasoningEffort', undefined);
           const baseSystemPrompt = await buildSystemPromptForSession(cwd, driver.id, ctx.session.id);
@@ -1614,8 +1623,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (driver.id !== 'native' && entry.mcpGeneration !== live.mcpConfigGeneration) return 'list of MCP servers';
           if (entry.cwd !== cwd) return 'folder';
           if (entry.model !== effectiveModel && (!sec.driverModel || !entry.session.setModel)) return 'model';
+          if (entry.session.setOptions) return undefined;
           if (entry.reasoningEffort !== sec.reasoning && !entry.session.setReasoningEffort) return 'thinking level';
-          return undefined;
+          return sameValues(entry.options, chosen.options) ? undefined : 'setting of the model';
         };
         const canReuseCached = async (
           entry: typeof cached,
@@ -1650,10 +1660,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           let updateFailedWhileEvicted = false;
           if (effectiveModel && effectiveModel !== candidate.model) {
             awaitedUpdate = true;
+            const { reasoning } = liveSec;
             try {
               // An ACP agent is sent its own model name; `candidate.model` stays the full one.
-              await candidate.session.setModel?.(liveSec.driverModel ?? effectiveModel);
+              await candidate.session.setModel?.(liveSec.driverModel ?? effectiveModel, { reasoningEffort: reasoning, options: chosen.options });
               candidate.model = effectiveModel;
+              if (candidate.session.setOptions) {
+                candidate.reasoningEffort = reasoning;
+                candidate.options = chosen.options;
+              }
             } catch (err) {
               if (activeDriverSessions.get(ctx.session.id) === candidate) {
                 throw err;
@@ -1676,11 +1691,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             && await canReuseCached(candidate, liveSec);
           if (stillValidAfterModel) {
             let awaitedReasoning = false;
-            if (candidate.reasoningEffort !== liveSec.reasoning && candidate.session.setReasoningEffort) {
+            const { reasoning } = liveSec;
+            const hasOldOptions = candidate.reasoningEffort !== reasoning || !sameValues(candidate.options, chosen.options);
+            if (hasOldOptions && (candidate.session.setOptions || candidate.session.setReasoningEffort)) {
               awaitedReasoning = true;
               try {
-                await candidate.session.setReasoningEffort(liveSec.reasoning);
-                candidate.reasoningEffort = liveSec.reasoning;
+                await (candidate.session.setOptions
+                  ? candidate.session.setOptions({ reasoningEffort: reasoning, options: chosen.options })
+                  : candidate.session.setReasoningEffort?.(reasoning));
+                candidate.reasoningEffort = reasoning;
+                candidate.options = chosen.options;
               } catch (err) {
                 if (activeDriverSessions.get(ctx.session.id) === candidate) {
                   throw err;
@@ -1817,6 +1837,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(resume?.turns ? { resumeTurns: resume.turns } : {}),
               ...(resume?.headId ? { resumeHeadId: resume.headId } : {}),
               ...(resume?.title ? { resumeTitle: resume.title } : {}),
+              ...(resume?.mode ? { resumeMode: resume.mode } : {}),
               ...(resume?.attached ? { resumeAttached: resume.attached } : {}),
               ...(resume?.backgroundWork ? { resumeBackgroundWork: resume.backgroundWork } : {}),
               ...(resume?.stoppedOnFailure ? { resumeStoppedOnFailure: true } : {}),
@@ -1848,6 +1869,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(attemptProfileId ? { profileId: attemptProfileId } : {}),
               ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
               ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
+              ...(chosen.options?.length ? { options: chosen.options } : {}),
               ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
               ...(mcpServers.length > 0 ? { mcpServers } : {}),
               ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
@@ -1956,6 +1978,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             profileId: liveSec.profileId,
             cwd,
             reasoningEffort: liveSec.reasoning,
+            options: chosen.options,
             systemPrompt: liveSec.systemPrompt,
             permissionMode: liveSec.effPermMode,
             autonomyLevel: liveSec.autonomyLevel,
@@ -2304,6 +2327,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             }
             retryRow = undefined;
           };
+          const sayNote = (callId: string, note: string): void => {
+            const at = Date.now();
+            turnCallbacks.onToolCall({ callId, toolName: 'sandbox_warning', status: 'done', label: note, detail: note, startedAt: at, finishedAt: at });
+            void turnCallbacks.onToolResult(callId, 'done', note);
+          };
+          /** The message goes without what the program does not take, and the conversation says so once. */
+          const leaveOut = (refused: readonly OptionValue[], why: 'does not have' | 'did not take'): void => {
+            if (live.daemonStopped || sink.isClosed()) return;
+            const note = modelChoices.leaveOut(ctx.session.id, ctx.session.model, refused, why);
+            if (note) sayNote(`options-refused-${ctx.turnId}-${refused.map(({ id }) => id).join('-')}`, note);
+          };
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
             userMessageId: ctx.userMessageId,
@@ -2321,12 +2355,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // A new conversation holds nothing until the program has its first message.
               isPromptSent = false;
               program.seenThrough = seenBefore = undefined;
-              const callId = `sandbox-warning-reopen-${ctx.turnId}`;
-              const note = `The earlier conversation with ${programAsking(driver.id)} could not be reopened. A new one was started with the history.`;
-              const at = Date.now();
-              turnCallbacks.onToolCall({ callId, toolName: 'sandbox_warning', status: 'done', label: note, detail: note, startedAt: at, finishedAt: at });
-              void turnCallbacks.onToolResult(callId, 'done', note);
+              sayNote(
+                `sandbox-warning-reopen-${ctx.turnId}`,
+                `The earlier conversation with ${programAsking(driver.id)} could not be reopened. A new one was started with the history.`,
+              );
             },
+            onOptionsRefused: (refused) => leaveOut(refused, 'did not take'),
             onRetry: ({ attempt, maxAttempts, delayMs, reason }) => {
               if (!isCurrentTurnActive()) return;
               const wait = delayMs !== undefined && delayMs >= 1_000 ? ` in ${Math.round(delayMs / 1_000)} s` : '';
@@ -2346,7 +2380,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const session = sink.getSession(ctx.session.id);
               // What the user picked meanwhile counts.
               if (!session || session.status === 'closed' || session.driverId !== driver.id || session.model !== ctx.session.model) return;
-              engine.updateSession(ctx.session.id, { model });
+              const { options, notice } = modelChoices.move(session, { ...modelChoices.programOf(session), model });
+              engine.updateSession(ctx.session.id, { model, options });
+              if (notice) sayNote(`options-moved-${ctx.turnId}`, notice);
             },
             onCompaction: (state, reason) => {
               if (!isCurrentTurnActive()) return;
@@ -2423,6 +2459,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onApproval: async (req, sig) => (await evaluateTurnApproval(req, sig)).approved,
             onApprovalDetailed: evaluateTurnApproval,
           };
+          if (lost.length > 0) leaveOut(lost, 'does not have');
           const runDriverTurn = () =>
             dSession.sendTurn(
               turnPrompt,

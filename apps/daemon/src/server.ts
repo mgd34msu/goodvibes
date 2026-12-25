@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  acpSelection,
   isSwitchOn,
   LOOK_FOR_UPDATES,
   unrefTimer,
@@ -126,6 +127,7 @@ import {
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
+import { ModelChoices } from './model-choices.ts';
 import { NextMessages } from './next-message.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
@@ -989,6 +991,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
     harnessProviderService.stopSessions = (driverId, profileId) => programActivities.closeAccount(driverId, profileId);
+    const modelChoices = new ModelChoices(sink, engine, harnessProviderService);
+    engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
+      modelChoices.forNewSession({ driverId, acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined) }, model));
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1234,6 +1239,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       programActivities,
       cutOffWork,
       nextMessages,
+      modelChoices,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
       cleanupSubscriptionFlow: subscriptionFlows.cleanupSubscriptionFlow,
       activeMcpToolCallStorage,

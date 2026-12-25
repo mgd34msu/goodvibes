@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { answerCodex } from './codex-stand-in.ts';
 import { CodexAgentDriver, normalizeCodexModelId, type CodexSubprocessLike } from './index.ts';
 
 function makeStubCodex(onReq: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): CodexSubprocessLike {
@@ -19,7 +20,7 @@ function makeStubCodex(onReq: (msg: Record<string, unknown>, send: (obj: Record<
         const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
         for (const line of text.split('\n')) {
           if (!line.trim()) continue;
-          onReq(JSON.parse(line) as Record<string, unknown>, send);
+          answerCodex(JSON.parse(line) as Record<string, unknown>, send, onReq);
         }
         return text.length;
       },
@@ -256,6 +257,8 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     let turnStartCount = 0;
     let sendCodex!: (o: Record<string, unknown>) => void;
     let resolveSecondTurnStart!: () => void;
+    let onSecondTurnStart!: () => void;
+    const secondTurnStart = new Promise<void>((resolve) => { onSecondTurnStart = resolve; });
     let staleApprovalDeclined = false;
     let turn2ApprovalCalled = 0;
     const staleCodexDriver = new CodexAgentDriver({
@@ -277,6 +280,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
             send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'trn_ended_1', status: 'interrupted' } } });
           } else {
             resolveSecondTurnStart = () => send({ jsonrpc: '2.0', id, result: { turn: { id: 'trn_live_2' } } });
+            onSecondTurnStart();
           }
         }
       }),
@@ -297,7 +301,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
       },
       new AbortController().signal,
     );
-    await Promise.resolve();
+    await secondTurnStart;
     sendCodex({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { turnId: 'trn_ended_1', delta: 'STALE' } });
     sendCodex({ jsonrpc: '2.0', id: 'stale_req_1', method: 'item/commandExecution/requestApproval', params: { turnId: 'trn_ended_1', itemId: 'i_stale', command: 'rm -rf /tmp/bad' } });
     sendCodex({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'trn_ended_1', status: 'interrupted' } } });

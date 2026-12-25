@@ -276,7 +276,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     if (!found) throw new Error('Claude Code is not installed.');
     const answer = await this.check(found, opts?.profileId);
     if (!answer.signedIn) throw new ProgramSignInNeededError('Claude Code is not signed in.');
-    return { models: answer.models, account: answer.account.email };
+    return { models: answer.models, options: answer.options, account: answer.account.email };
   }
 
   async probeUsage(opts?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits> {

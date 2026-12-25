@@ -14,7 +14,7 @@ import {
   resolveClaudeProfileDir,
   type ClaudeSubprocessLike,
 } from './index.ts';
-import { ProgramSignInNeededError } from '@goodvibes/driver-core';
+import { ProgramSignInNeededError, thinkingLevels } from '@goodvibes/driver-core';
 import { claudeStandIn } from './claude-stand-in.ts';
 import { normalizeClaudeResetsAt } from './capabilities.ts';
 
@@ -191,7 +191,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
   });
 
   test('Claude Code answers for its models, thinking levels, commands and limits without being sent a message', async () => {
-    const efforts = ['low', 'medium', 'high', 'max'];
+    const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
     const claude = claudeStandIn({
       answers: {
         initialize: {
@@ -202,9 +202,10 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
           agents: [],
           account: { email: 'u@example.com', subscriptionType: 'Claude Max Subscription', tokenSource: 'claude.ai', apiProvider: 'firstParty' },
           models: [
-            { value: 'default', displayName: 'Default (recommended)', description: 'Opus' },
-            { value: 'opus[1m]', resolvedModel: 'claude-opus-5-6[1m]', displayName: 'Opus (1M context)', description: '', supportsEffort: true, supportedEffortLevels: efforts },
+            { value: 'default', resolvedModel: 'claude-sonnet-5-6', displayName: 'Default (recommended)', description: 'Sonnet' },
+            { value: 'opus[1m]', resolvedModel: 'claude-opus-5-6[1m]', displayName: 'Opus (1M context)', description: '', supportsEffort: true, supportedEffortLevels: efforts, supportsFastMode: true },
             { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Sonnet', description: '', supportsEffort: true, supportedEffortLevels: efforts },
+            { value: 'sonnet[1m]', resolvedModel: 'claude-sonnet-5-6[1m]', displayName: 'Sonnet (1M context)', description: '', supportsEffort: true, supportedEffortLevels: efforts },
             { value: 'haiku', displayName: 'Haiku', description: '' },
           ],
         },
@@ -228,14 +229,15 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const driver = new ClaudeCodeAgentDriver({ binaryPath: 'claude', spawnImpl: () => claude });
     const [list, usage] = await Promise.all([driver.probeModels(), driver.probeUsage()]);
-    expect(list).toEqual({
-      account: 'u@example.com',
-      models: [
-        { id: 'opus[1m]', displayName: 'Opus (1M context)', effortLevels: efforts, effortCap: 'high' },
-        { id: 'sonnet', displayName: 'Sonnet', effortLevels: efforts, effortCap: 'medium' },
-        { id: 'haiku', displayName: 'Haiku' },
-      ],
-    });
+    expect(list.account).toBe('u@example.com');
+    // A window of a million tokens is an option of the model, unless the model only comes with it.
+    expect(list.models.map(({ id, options = [] }) => [id, ...options.map((option) => option.id)])).toEqual([
+      ['opus[1m]', 'thinking', 'speed', 'ultracode'],
+      ['sonnet', 'thinking', 'contextWindow', 'ultracode'],
+      ['haiku', 'thinks'],
+    ]);
+    expect(list.options?.map(({ id }) => id)).toEqual(['thinking', 'ultracode']);
+    expect(list.models.map(({ options }) => thinkingLevels(options)?.cap)).toEqual(['high', 'medium', undefined]);
     expect(usage.windows).toEqual([
       { label: 'session', usedPct: 1, durationMinutes: 300, resetsAt: '2026-12-12T00:00:00.000Z' },
       { label: 'weekly', usedPct: 18, durationMinutes: 10_080, resetsAt: '2026-12-18T00:00:00.000Z' },

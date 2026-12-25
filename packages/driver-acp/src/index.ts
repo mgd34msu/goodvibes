@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ApprovalQuestion, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import type { ApprovalQuestion, AttachmentRecord, DriverId, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
@@ -22,7 +22,7 @@ import {
   questionRequest,
   resolveEffectiveHarnessRiskClass,
   resolveHarnessBinary,
-  mergeSessionModels,
+  mergeSessionList,
   readTaskList,
   sanitizeMcpServers,
   showTaskList,
@@ -33,8 +33,8 @@ import {
   PROGRAM_STOP_GRACE_MS,
   type AgentDriver,
   type DriverApprovalRequest,
+  type DriverChoice,
   type DriverCommand,
-  type DriverModelInfo,
   type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
@@ -58,9 +58,6 @@ import {
   acpDiffPaths,
   acpLevelAllows,
   acpLevelNote,
-  acpModeChanges,
-  acpSessionModes,
-  type AcpSessionModes,
 } from './level-modes.ts';
 import { acpPromptBlocks } from './prompt-blocks.ts';
 import {
@@ -97,6 +94,7 @@ import {
   speaksVersion2,
 } from './protocol-v2.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
+import { AcpSessionSettings } from './session-settings.ts';
 import {
   acpFinalStatus,
   acpRequestToolCall,
@@ -243,8 +241,8 @@ export interface AcpDriverOptions {
   readonly beforeFirstPrompt?: ((stopped: AbortSignal) => Promise<void>) | undefined;
   /** What to say about a program that ended by itself; the code is unknown when it came too late. */
   readonly exitError?: ((code: number | undefined) => Error | undefined) | undefined;
-  /** Called with the models a session says it offers, and the one it is on. */
-  readonly onModels?: ((models: readonly DriverModelInfo[], current: string | undefined) => void) | undefined;
+  /** Called with the models a session says it offers and what can be set for them, and the one it is on. */
+  readonly onModels?: ((offer: DriverModelList, current: string | undefined) => void) | undefined;
   /** The model to begin on when none was chosen. Asked once the session's own list is known. */
   readonly defaultModel?: ((isReopened: boolean) => string | undefined) | undefined;
   /** The session is only opened to read its models: no sign-in is started, and it is deleted again. */
@@ -300,69 +298,6 @@ function antigravityQuestion(
       }),
     },
   };
-}
-
-/** The select option a session offers under one of these categories; agents name the option as they like. */
-function selectOption(setup: Record<string, unknown> | null, ...categories: readonly string[]): Record<string, unknown> | undefined {
-  const selects = (Array.isArray(setup?.['configOptions']) ? setup['configOptions'] : [])
-    .map((o) => asRecord(o))
-    .filter((o): o is Record<string, unknown> => typeof o?.['id'] === 'string' && Array.isArray(o['options']));
-  return selects.find((o) => categories.includes(String(o['category']))) ?? selects.find((o) => categories.includes(String(o['id'])));
-}
-
-/** The choices of a select option, with the name of the group each is in. */
-function selectChoices(option: Record<string, unknown> | undefined): { readonly value: string; readonly name: string; readonly group?: string }[] {
-  const listed = Array.isArray(option?.['options']) ? option['options'] : [];
-  return listed.flatMap((entry) => {
-    const rec = asRecord(entry);
-    const grouped = Array.isArray(rec?.['options']) ? rec['options'] : undefined;
-    const group = grouped && typeof rec?.['name'] === 'string' ? rec['name'] : undefined;
-    return (grouped ?? [entry]).flatMap((raw) => {
-      const choice = asRecord(raw);
-      const value = choice?.['value'];
-      if (typeof value !== 'string' || !value.trim()) return [];
-      const name = choice?.['name'];
-      return [{ value, name: typeof name === 'string' && name.trim() ? name : value, ...(group ? { group } : {}) }];
-    });
-  });
-}
-
-/**
- * The models a session offers: its model select option, or else `models.availableModels`. The
- * thinking levels it lists are those of the model it is on, and the one it is set to is that model's
- * default while nobody has chosen one.
- */
-function offeredModels(setup: Record<string, unknown> | null, isUntouched: boolean): {
-  readonly models: readonly DriverModelInfo[];
-  readonly current: string | undefined;
-} {
-  const select = selectOption(setup, 'model');
-  const listed = asRecord(setup?.['models']);
-  const current = select ? select['currentValue'] : listed?.['currentModelId'];
-  const offered = new Map<string, DriverModelInfo>();
-  if (select) {
-    const thinking = selectOption(setup, 'thought_level', 'thinking');
-    const levels = selectChoices(thinking).map((c) => c.value);
-    const level = isUntouched ? thinking?.['currentValue'] : undefined;
-    for (const { value, name, group } of selectChoices(select)) {
-      const isCurrent = value === current;
-      offered.set(value, {
-        id: value,
-        displayName: name,
-        ...(group ? { providerId: group, providerName: group } : {}),
-        ...(isCurrent ? { effortLevels: levels } : {}),
-        ...(isCurrent && typeof level === 'string' ? { defaultEffort: level } : {}),
-      });
-    }
-  } else {
-    const available = listed?.['availableModels'];
-    for (const raw of Array.isArray(available) ? available : []) {
-      const { modelId, name } = asRecord(raw) ?? {};
-      if (typeof modelId !== 'string' || !modelId.trim()) continue;
-      offered.set(modelId, { id: modelId, displayName: typeof name === 'string' && name.trim() ? name : modelId });
-    }
-  }
-  return { models: [...offered.values()], current: typeof current === 'string' ? current : undefined };
 }
 
 /** Reports that show the prompt has arrived. Others may come at any time. */
@@ -535,7 +470,7 @@ export class AcpAgentDriver implements AgentDriver {
 
   /** Asks the agent for its models by opening a session, in an empty folder, that nothing is sent to. */
   async probeModels(): Promise<DriverModelList> {
-    let models: readonly DriverModelInfo[] = [];
+    let list: DriverModelList = { models: [] };
     let gotModels: () => void = () => {};
     const listed = new Promise<void>((done) => { gotModels = done; });
     const asking = new AcpAgentDriver({
@@ -545,8 +480,8 @@ export class AcpAgentDriver implements AgentDriver {
       // Kilo keeps its sessions in a database; this one is not to appear there.
       extraEnv: { ...this.options.extraEnv, KILO_DB: ':memory:' },
       onModels: (offered) => {
-        models = mergeSessionModels(models, offered);
-        gotModels();
+        list = mergeSessionList(list, offered);
+        if (list.models.length > 0) gotModels();
       },
     });
     const cwd = await mkdtemp(join(tmpdir(), 'goodvibes-models-'));
@@ -556,14 +491,14 @@ export class AcpAgentDriver implements AgentDriver {
         cwd,
         startSignal: AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS),
       });
-      if (models.length === 0) {
+      if (list.models.length === 0) {
         // Some agents read their list only after the session has been set up.
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([listed, new Promise<void>((done) => { timer = setTimeout(done, ACP_LATE_MODELS_MS); })]);
         clearTimeout(timer);
       }
       await session.stop();
-      return { models };
+      return list;
     } catch (err) {
       const cause = err instanceof AcpHostError ? err.causeError : err;
       if (cause instanceof AcpRequestError && cause.code === ACP_AUTH_REQUIRED_CODE) {
@@ -728,7 +663,23 @@ export class AcpAgentDriver implements AgentDriver {
     const pending = new Map<number, PendingReq>();
     let activeCallbacks: DriverTurnCallbacks | null = null;
     const activeToolCalls = new Map<string, AcpToolCallState>();
-    let sessionModes: AcpSessionModes = acpSessionModes(null);
+    const settings = new AcpSessionSettings({
+      name: this.displayName,
+      level,
+      autoMode: this.options.autoMode,
+      isNonOwner: isNonOwnerSession,
+      earlierMode: sessionOpts.resumeSessionId ? sessionOpts.resumeMode : undefined,
+      decidesOnModels: traits?.decidesOnModels === true,
+      hasModelRequest: () => !version2 && !traits?.decidesOnModels,
+      request: async (method, params) => {
+        const answer = await request(method, { sessionId: acpSessionId, ...params }, handshakeTimeoutMs);
+        return version2 ? setupFromVersion2(answer) : answer;
+      },
+      isGone: () => closed || stopping || disconnected,
+      onOffer: (offer, current) => {
+        if (offer.models.length > 0 || offer.options?.length) this.options.onModels?.(offer, current);
+      },
+    });
     let activeTurnSignal: AbortSignal | null = null;
     // For late requests: who takes them between turns, and a signal only the user's stop aborts.
     let lastCallbacks: DriverTurnCallbacks | null = null;
@@ -1060,7 +1011,7 @@ export class AcpAgentDriver implements AgentDriver {
             const levelAllows = !isNonOwnerSession && acpLevelAllows({
               level,
               autoMode: this.options.autoMode,
-              modes: sessionModes,
+              modes: settings.modes,
               kind: acpKind,
               changesStayInside: () => writesOnlyInside(
                 joinWriteTargets(reported?.writes, writeTargets(toolCall)),
@@ -1196,41 +1147,6 @@ export class AcpAgentDriver implements AgentDriver {
         if (typeof name !== 'string' || !name) return [];
         return [{ name: name.replace(/^\//u, ''), ...(typeof description === 'string' && description ? { description } : {}) }];
       });
-    };
-    /** What the agent calls its model and thinking options. */
-    let modelOptionId = 'model';
-    let thinkingOptionId = 'thought_level';
-    const noteOptions = (setup: Record<string, unknown> | null, isNew = false): void => {
-      modelOptionId = String(selectOption(setup, 'model')?.['id'] ?? modelOptionId);
-      thinkingOptionId = String(selectOption(setup, 'thought_level', 'thinking')?.['id'] ?? thinkingOptionId);
-      const { models, current } = offeredModels(setup, isNew || this.options.onlyListsModels === true);
-      if (models.length > 0) this.options.onModels?.(models, current);
-    };
-
-    const applyModel = async (model: string): Promise<void> => {
-      try {
-        // The answer lists the options as they are with this model.
-        const changed = await request('session/set_config_option', {
-          sessionId: acpSessionId,
-          configId: modelOptionId,
-          value: model,
-        }, handshakeTimeoutMs);
-        noteOptions(asRecord(version2 ? setupFromVersion2(changed) : changed));
-      } catch (err) {
-        if (closed || stopping || disconnected || version2 || traits?.decidesOnModels) throw err;
-        await request('session/set_model', { sessionId: acpSessionId, modelId: model }, handshakeTimeoutMs);
-      }
-    };
-
-    /** Puts the agent in its plan mode at Off, and out of it at any other level. */
-    const applyLevel = async (): Promise<void> => {
-      // A channel's turn never gets more than the Low level's mode.
-      const modeLevel: AutonomyLevel = isNonOwnerSession && level !== 'off' ? 'low' : level;
-      for (const { configId, mode } of acpModeChanges(sessionModes, modeLevel, this.options.autoMode)) {
-        await (configId === undefined
-          ? request('session/set_mode', { sessionId: acpSessionId, modeId: mode }, handshakeTimeoutMs)
-          : request('session/set_config_option', { sessionId: acpSessionId, configId, value: mode }, handshakeTimeoutMs));
-      }
     };
 
     const isAsking = (): boolean => permissionWire.pendingCount > 0 || openForms > 0;
@@ -1422,7 +1338,11 @@ export class AcpAgentDriver implements AgentDriver {
       if (!sent) return;
       // The model list can change at any time, also between turns.
       if (sent['sessionUpdate'] === 'config_option_update') {
-        noteOptions(sent);
+        settings.report(sent);
+        return;
+      }
+      if (sent['sessionUpdate'] === 'current_mode_update') {
+        settings.reportMode(sent['currentModeId']);
         return;
       }
       if (sent['sessionUpdate'] === 'available_commands_update') {
@@ -1747,25 +1667,11 @@ export class AcpAgentDriver implements AgentDriver {
           : undefined;
       acpSessionId = createdSessionId ?? (resumedExisting ? sessionOpts.resumeSessionId! : sessionOpts.sessionId);
 
-      noteOptions(sessionCreated, !resumedExisting);
+      settings.open(sessionCreated, !resumedExisting);
       noteCommands(sessionCreated?.['availableCommands']);
-      sessionModes = acpSessionModes(sessionCreated);
-      if (!this.options.onlyListsModels) await applyLevel();
-      const model = sessionOpts.model || this.options.defaultModel?.(resumedExisting);
-      if (model) {
-        await applyModel(model).catch((err) => {
-          if (closed || stopping || disconnected || (sessionOpts.model && traits?.decidesOnModels)) throw err;
-        });
-      }
-
-      if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
-        await request('session/set_config_option', {
-          sessionId: acpSessionId,
-          configId: thinkingOptionId,
-          value: sessionOpts.reasoningEffort,
-        }, handshakeTimeoutMs).catch((err) => {
-          if (closed || stopping || disconnected) throw err;
-        });
+      if (!this.options.onlyListsModels) {
+        const model = sessionOpts.model || this.options.defaultModel?.(resumedExisting);
+        await settings.apply(model ? { id: model, isPicked: Boolean(sessionOpts.model) } : undefined, sessionOpts);
       }
 
       if (disconnected) {
@@ -1776,6 +1682,7 @@ export class AcpAgentDriver implements AgentDriver {
       throw new AcpHostError('session', err instanceof Error ? err.message : String(err), err);
     }
 
+    let chosen: DriverChoice = sessionOpts;
     let turnInFlight = false;
     let turnsCompleted = 0;
     let stopPromise: Promise<void> | null = null;
@@ -1835,7 +1742,9 @@ export class AcpAgentDriver implements AgentDriver {
       isAlive: () => !closed && !disconnected && !isReplaced,
       commands: () => commands,
       hasInstructions,
-      resumeState: () => (canReopen && acpSessionId ? { sessionId: acpSessionId } : undefined),
+      resumeState: () => (canReopen && acpSessionId
+        ? { sessionId: acpSessionId, ...(settings.earlierMode !== undefined ? { mode: settings.earlierMode } : {}) }
+        : undefined),
       hasLostConversation: () => isConversationLost,
       hasBackgroundWork: async () => {
         if (!longWork || closed || disconnected || isReplaced) return false;
@@ -1876,9 +1785,25 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
         turnInFlight = true;
+        if (settings.isDue) {
+          try {
+            await settings.apply(undefined, chosen);
+          } catch (err) {
+            turnInFlight = false;
+            throw err;
+          }
+          if (signal.aborted) {
+            turnInFlight = false;
+            return { content: '', cancelled: true };
+          }
+        }
         if (startedAnew) {
           startedAnew = false;
           try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
+        }
+        const refused = settings.takeRefused();
+        if (refused.length > 0) {
+          try { callbacks.onOptionsRefused?.(refused); } catch { /* isolate observer callback error */ }
         }
         const turnInterruptAbort = new AbortController();
         const effectiveTurnSignal = AbortSignal.any([signal, turnInterruptAbort.signal]);
@@ -2228,9 +2153,15 @@ export class AcpAgentDriver implements AgentDriver {
           handshakeTimeoutMs,
         );
       },
-      setModel: async (model: string) => {
+      setModel: async (model: string, next: DriverChoice = chosen) => {
         if (closed || stopping || disconnected) throw goneError('session');
-        await applyModel(model);
+        chosen = next;
+        await settings.apply({ id: model, isPicked: true }, next);
+      },
+      setOptions: async (next: DriverChoice) => {
+        if (closed || stopping || disconnected) throw goneError('session');
+        chosen = next;
+        await settings.apply(undefined, next);
       },
       interrupt: async (stopOptions) => {
         const isForced = stopOptions?.isForced === true;

@@ -9,6 +9,7 @@ import {
   MAX_SESSION_NOTE_CHARS,
   modelSettingKey,
   movePartsForCleaning,
+  OptionValueSchema,
   permissionModeToAutonomyLevel,
   type ApprovalAnswer,
   type ApprovalDetailKind,
@@ -21,6 +22,7 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type MessageRecord,
+  type OptionValue,
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessageRecord,
@@ -93,6 +95,17 @@ function withDeletedPaths(words: string, paths: readonly string[] | undefined): 
   return missing.length > 0 ? `${words} (deletes ${missing.join(', ')})` : words;
 }
 
+type NewSessionOptions = (session: {
+  readonly driverId: DriverId;
+  readonly model: string | undefined;
+  readonly acpAgentId: string | undefined;
+}) => readonly OptionValue[];
+
+/** A message that waits keeps the options it was written with. */
+function writtenWith({ driverId, model, options }: SessionRecord): Pick<QueuedMessageRecord, 'writtenWith'> {
+  return driverId === 'native' ? {} : { writtenWith: { driverId, ...(model ? { model } : {}), options: options ?? [] } };
+}
+
 export interface TurnExecutionContext {
   readonly session: SessionRecord;
   readonly turnId: string;
@@ -100,6 +113,8 @@ export interface TurnExecutionContext {
   readonly assistantMessageId: string;
   readonly prompt: string;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
+  /** What was set for the model when the message was written. */
+  readonly options?: readonly OptionValue[] | undefined;
   /** True ONLY when initiated directly by a fresh owner prompt on an idle session (not pre-queued or delegated). */
   readonly explicitOwnerTurn: boolean;
   /** Set when GoodVibes itself asks to go on with work that was cut off. */
@@ -337,6 +352,7 @@ export class SessionEngine {
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
+  private newSessionOptions?: NewSessionOptions | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private secretValuesProvider?: (() => readonly string[]) | undefined;
@@ -384,6 +400,11 @@ export class SessionEngine {
   /** Dynamically wire or clear the predicate indicating whether a session is paused (e.g. via `fleet.pause`). */
   setSessionPausedPredicate(fn: ((sessionId: string) => boolean) | undefined): void {
     this.isSessionPaused = fn;
+  }
+
+  /** What a new session starts with for the model of its program, unless the one who makes it says so. */
+  setNewSessionOptions(fn: NewSessionOptions): void {
+    this.newSessionOptions = fn;
   }
 
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
@@ -724,6 +745,7 @@ export class SessionEngine {
     readonly title?: string | undefined;
     readonly driverId?: DriverId | undefined;
     readonly model?: string | undefined;
+    readonly options?: readonly OptionValue[] | undefined;
     readonly worktreePath?: string | undefined;
     readonly branchName?: string | undefined;
     readonly acpAgentId?: string | undefined;
@@ -733,6 +755,7 @@ export class SessionEngine {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
     const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, input.acpAgentId);
+    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId: input.acpAgentId }) ?? [];
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
@@ -740,6 +763,7 @@ export class SessionEngine {
       title: input.title?.trim() || UNNAMED_SESSION,
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(options.length > 0 ? { options: [...options] } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branchName ? { branchName: input.branchName } : {}),
       status: 'idle',
@@ -777,6 +801,7 @@ export class SessionEngine {
       readonly title?: string | undefined;
       readonly driverId?: DriverId | undefined;
       readonly model?: string | null | undefined;
+      readonly options?: readonly OptionValue[] | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
@@ -788,6 +813,7 @@ export class SessionEngine {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.driverId !== undefined ? { driverId: patch.driverId } : {}),
+      ...(patch.options !== undefined ? { options: [...patch.options] } : {}),
       ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
       ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
       updatedAt: Date.now(),
@@ -868,6 +894,7 @@ export class SessionEngine {
         sessionId,
         content: trimmed,
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
+        ...writtenWith(session),
         position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
         createdAt: Date.now(),
       };
@@ -916,6 +943,7 @@ export class SessionEngine {
       sessionId,
       content: trimmed,
       ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),
+      ...writtenWith(session),
       position: 0,
       createdAt: Date.now(),
     };
@@ -1001,6 +1029,8 @@ export class SessionEngine {
     const userMessageId = dequeuedItemId ?? randomUUID();
     const assistantMessageId = randomUUID();
     const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
+    const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
+    const options = written && written.driverId === session.driverId && written.model === session.model ? written.options : session.options;
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
     const parentMessage = (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.listMessages(session.id).at(-1);
     const activeBranchId = parentMessage?.branchId;
@@ -1061,6 +1091,7 @@ export class SessionEngine {
           prompt: content,
           explicitOwnerTurn,
           ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+          ...(options && options.length > 0 ? { options } : {}),
           ...(continuation ? { continuation } : {}),
         },
       },
@@ -2331,6 +2362,7 @@ export class SessionEngine {
       title: options?.title?.trim() || `${src.title} (fork)`,
       driverId: src.driverId,
       ...(src.model !== undefined ? { model: src.model } : {}),
+      options: src.options ?? [],
       ...(resolvedWorktreePath ? { worktreePath: resolvedWorktreePath } : {}),
       ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
     });
@@ -2657,6 +2689,7 @@ export class SessionEngine {
     const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
     const rawAtts = row.payload['attachments'];
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;
+    const options = OptionValueSchema.array().safeParse(row.payload['options']).data;
     const continuation = readTurnContinuation(row.payload['continuation']);
     const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed' || session.status === 'suspended' || session.activeTurnId !== turnId) {
@@ -2724,6 +2757,7 @@ export class SessionEngine {
         assistantMessageId,
         prompt: effectivePrompt,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(options ? { options } : {}),
         explicitOwnerTurn,
         ...(continuation ? { continuation } : {}),
         signal: controller.signal,

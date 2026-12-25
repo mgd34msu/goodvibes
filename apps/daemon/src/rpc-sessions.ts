@@ -15,6 +15,9 @@ import {
   holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
+  sameValues,
+  THINKING_OPTION,
+  withValue,
   type AttachmentRecord,
   type DriverId,
   type MessageRecord,
@@ -108,6 +111,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     idleDriverSessions,
     programActivities,
     nextMessages,
+    modelChoices,
     getTurnInjectionHistory,
     sessionCwdCache,
     pausedFleetSessions,
@@ -265,10 +269,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           markTriggerOrigin(created.id, p.parentSessionId);
         }
       }
+      const isOutside = created.driverId !== 'native';
+      if (isOutside && p.reasoningEffort !== undefined) {
+        engine.updateSession(created.id, { options: withValue(created.options, THINKING_OPTION, p.reasoningEffort) });
+      }
       daemon.narrowSessionCeiling(created.id, p.parentSessionId, {
         ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
         ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
-        ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+        ...(p.reasoningEffort !== undefined && !isOutside ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
       daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(live.peerLinksStore, caller));
@@ -276,7 +284,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const curOv = engine.getSessionOverrides(created.id) ?? {};
         engine.setSessionOverrides(created.id, { ...curOv, acpAgentId: p.acpAgentId });
       }
-      return sanitizeSessionRecordForPrincipal(created, caller, buildExportRedactionContext());
+      return sanitizeSessionRecordForPrincipal(sink.getSession(created.id) ?? created, caller, buildExportRedactionContext());
     },
   });
 
@@ -456,12 +464,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.update',
     riskClass: 'write',
-    description: 'Update session title, driver, model, or worktree',
+    description: 'Update session title, driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       title: z.string().optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
+      /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
+      options: z.array(z.object({
+        id: z.string().min(1).max(300),
+        value: z.union([z.string().max(300), z.boolean(), z.null()]),
+      })).max(32).optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
@@ -504,11 +517,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       // Another program or ACP agent has models of its own: it starts with the one last picked for it.
       const nextDriverId = p.driverId ?? existing.driverId;
       const programChanges = nextDriverId !== existing.driverId || (nextDriverId === 'acp' && p.acpAgentId !== undefined);
+      const nextModel = programChanges && p.model === undefined
+        ? engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined) ?? null
+        : p.model;
+      const moved = programChanges || nextModel !== undefined
+        ? modelChoices.move(existing, {
+            driverId: nextDriverId,
+            model: (nextModel === undefined ? existing.model : nextModel) ?? undefined,
+            acpAgentId: p.acpAgentId ?? (programChanges ? undefined : modelChoices.programOf(existing).acpAgentId),
+          })
+        : undefined;
       const updated = engine.updateSession(p.sessionId, {
         ...p,
-        ...(programChanges && p.model === undefined
-          ? { model: engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined) ?? null }
-          : {}),
+        options: moved && !sameValues(moved.options, existing.options) ? moved.options : undefined,
+        ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeTitle !== undefined ? { title: safeTitle } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
@@ -530,7 +552,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       ) {
         await idleDriverSessions.closeOf(p.sessionId);
       }
-      return sanitizeSessionRecordForPrincipal(updated, caller, buildExportRedactionContext());
+      let result = updated;
+      if (p.options) {
+        result = engine.updateSession(p.sessionId, { options: modelChoices.choose(updated, p.options) });
+        const { reasoningEffort, ...restOv } = engine.getSessionOverrides(p.sessionId) ?? {};
+        if (reasoningEffort !== undefined && p.options.some(({ id }) => id === THINKING_OPTION)) {
+          engine.setSessionOverrides(p.sessionId, Object.keys(restOv).length > 0 ? restOv : undefined);
+        }
+      }
+      return {
+        ...sanitizeSessionRecordForPrincipal(result, caller, buildExportRedactionContext()),
+        ...(moved?.notice ? { notice: moved.notice } : {}),
+      };
     }),
   });
 
@@ -1187,7 +1220,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           await liveDsAfterHook.session.stop().catch(() => {});
         } else if (liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
           try {
-            await liveDsAfterHook.session.steer(withAttachmentPaths(hookedContent, files), files, true);
+            await liveDsAfterHook.session.steer(
+              withAttachmentPaths(hookedContent, files),
+              files,
+              true,
+              // What is set for another model waits for the message that runs on it.
+              liveSessAfterHook.model === liveDsAfterHook.model ? liveSessAfterHook.options : undefined,
+            );
             inPlaceSteerDelivered = true;
           } catch (err) {
             // Only a steer that cannot join the running turn becomes a message of its own.

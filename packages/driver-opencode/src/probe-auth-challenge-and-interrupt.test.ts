@@ -61,7 +61,7 @@ describe('OpenCodeAgentDriver probeModels 401 challenge, interrupt approval abor
     });
 
     const legitModels = await legitDriver.probeModels();
-    expect(legitModels).toEqual({ models: [{ id: 'openai/gpt-5.4', displayName: 'GPT-5.4', providerId: 'openai' }] });
+    expect(legitModels).toEqual({ models: [{ id: 'openai/gpt-5.4', displayName: 'GPT-5.4', providerId: 'openai', options: [] }], options: [] });
     expect(legitAuthHeaders[0]).toEqual({ path: '/global/health', auth: null });
     expect(legitAuthHeaders[1]?.path).toBe('/global/health');
     expect(legitAuthHeaders[1]?.auth).toMatch(/^Basic /);

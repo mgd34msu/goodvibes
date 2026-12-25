@@ -939,4 +939,13 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'permission_rules', 'covers', 'TEXT');
     },
   },
+  {
+    version: 12,
+    name: 'core_v4_model_options',
+    checksumSource: '-- additive:sessions(options_json),queued_messages(written_with_json)',
+    up(db) {
+      ensureColumn(db, 'sessions', 'options_json', 'TEXT');
+      ensureColumn(db, 'queued_messages', 'written_with_json', 'TEXT');
+    },
+  },
 ];

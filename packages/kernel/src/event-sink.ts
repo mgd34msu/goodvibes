@@ -1316,13 +1316,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
             driver_id = excluded.driver_id,
             model = excluded.model,
+            options_json = excluded.options_json,
             worktree_path = excluded.worktree_path,
             branch_name = excluded.branch_name,
             active_leaf_id = excluded.active_leaf_id,
@@ -1333,10 +1334,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             last_usage_json = COALESCE(excluded.last_usage_json, sessions.last_usage_json),
             updated_at = excluded.updated_at
         `).run(
-          s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null, s.worktreePath ?? null,
-          s.branchName ?? null, s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null,
-          s.status, s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null,
-          s.createdAt, s.updatedAt,
+          s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null,
+          s.options ? JSON.stringify(s.options) : null, s.worktreePath ?? null, s.branchName ?? null,
+          s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
+          s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
         );
         if (s.workspaceRoots !== undefined) {
           treeDurable.syncSessionWorkspacesInDb(this.db, s.id, s.workspaceRoots);
@@ -1391,8 +1392,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         }
         const attsJson = Array.isArray(q.attachments) && q.attachments.length > 0 ? JSON.stringify(q.attachments) : null;
         this.db.query(
-          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        ).run(q.id, q.sessionId, q.content, attsJson, q.position, q.createdAt);
+          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, written_with_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run(q.id, q.sessionId, q.content, attsJson, q.writtenWith ? JSON.stringify(q.writtenWith) : null, q.position, q.createdAt);
         break;
       }
       case 'queue.edited':
@@ -2282,6 +2283,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return undefined;
   }
 
+  /** What a queued message was written with; nothing for one from before that was kept. */
+  getQueuedChoice(itemId: string): QueuedMessageRecord['writtenWith'] {
+    const row = this.db.query<{ written_with_json: string | null }, [string]>(
+      'SELECT written_with_json FROM queued_messages WHERE id = ?',
+    ).get(itemId);
+    return row?.written_with_json ? JSON.parse(row.written_with_json) as QueuedMessageRecord['writtenWith'] : undefined;
+  }
+
   listQueued(sessionId: string): QueuedMessageWithAttachments[] {
     return this.db.query<
       { id: string; session_id: string; content: string; attachments_json: string | null; position: number; created_at: number },
@@ -2956,6 +2965,7 @@ interface RawSessionRow {
   title: string;
   driver_id: string;
   model: string | null;
+  options_json?: string | null;
   worktree_path: string | null;
   branch_name: string | null;
   active_leaf_id?: string | null;
@@ -2983,6 +2993,7 @@ function rowToSession(
     title: r.title,
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
+    ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),

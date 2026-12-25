@@ -694,7 +694,11 @@ describe('driver-acp', () => {
                   if (method === 'initialize') {
                     emit({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 1 } });
                   } else if (method === 'session/new') {
-                    emit({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'acp-r12' } });
+                    const options = [{ value: 'low' }, { value: 'high' }];
+                    emit({ jsonrpc: '2.0', id: msg['id'], result: {
+                      sessionId: 'acp-r12',
+                      configOptions: [{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'low', options }],
+                    } });
                   } else if (method === 'session/set_config_option' && params['configId'] === 'model') {
                     if (crashMethod === 'model_config') {
                       closeStdout();

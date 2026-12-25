@@ -64,4 +64,23 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       }
     },
   },
+  {
+    version: 4,
+    name: 'mod_channels_profiles_v4_heard',
+    checksumSource: '-- additive-v4:heard_json,from_last_message',
+    up(db: Database): void {
+      const profileCols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_profiles)').all().map((c) => c.name),
+      );
+      if (profileCols.has('heard_json')) return;
+      db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN heard_json TEXT');
+      // What was written on ntfy since the last message that is kept here is fetched at the first start already.
+      db.exec(`
+        UPDATE mod_channel_profiles SET heard_json = (
+          SELECT json_object('time', MAX(received_at) / 1000, 'ids', json('[]'))
+          FROM mod_channel_messages WHERE channel_id = mod_channel_profiles.id HAVING COUNT(*) > 0
+        ) WHERE kind = 'ntfy' AND listener_enabled = 1
+      `);
+    },
+  },
 ];

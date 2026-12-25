@@ -19,7 +19,7 @@ import { AccountCodeUsedError, AccountNotAddedError, accountCodeIn, accountId, i
 import { placeOf, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
-import { normalizeWhatsAppPhone, NtfySubscriber, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
+import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
 
 import { isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
 export * from './discord-gateway.ts';
@@ -97,11 +97,18 @@ interface ChannelInboundPort {
 
 type ReceivedMessage = Omit<ArrivedMessage, 'id'> & { readonly id?: string | undefined };
 
+/** The second in which the last message of a topic was written, by the clock of ntfy, and the messages of that second. */
+const HeardSchema = z.object({ time: z.number(), ids: z.array(z.string()) });
+type Heard = z.infer<typeof HeardSchema>;
+type NtfyIntake = Pick<ConstructorParameters<typeof NtfySubscriber>[0], 'since' | 'onOpen' | 'onMessage'>;
+
 const MAX_RETAINED_CHANNEL_MESSAGES = 5_000;
 const MAX_CHANNEL_SENDER_CHARS = 128;
 const MAX_CHANNEL_CONTENT_CHARS = 32_768;
 const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]+$/;
 const TELEGRAM_POLL_MAX_BACKOFF_MS = 300_000;
+const LISTENER_RETRY_MS = 3_000;
+const LISTENER_RETRY_MAX_MS = 60_000;
 const SLACK_ALLOWED_EVENT_TYPES = new Set(['message', 'app_mention']);
 const SLACK_ALLOWED_SUBTYPES = new Set(['file_share', 'thread_broadcast']);
 
@@ -345,6 +352,7 @@ export class ChannelManager implements MessageTaker {
   private readonly telegramPollGen = new Map<string, number>();
   private readonly telegramPollInFlight = new Set<string>();
   private readonly dlqReplayInFlight = new Set<string>();
+  private restoreTimer: ReturnType<typeof setTimeout> | undefined;
   /** The bot of the token that was read last. */
   private telegramBotId: string | undefined;
 
@@ -624,6 +632,7 @@ export class ChannelManager implements MessageTaker {
       this.stopSlackSocketMode(id, { persistStopped: false });
       this.stopDiscordGateway(id, { persistStopped: false });
       this.stopNtfySubscriber(id, { persistStopped: false });
+      this.keepHeard(id, undefined);
       this.stopTelegramPolling(id, { persistStopped: false });
     }
     const secretStore = this.options?.secretStore;
@@ -927,10 +936,12 @@ export class ChannelManager implements MessageTaker {
   /**
    * Restore enabled polling/socket/stream listeners cleanly at module startup without blocking boot.
    * Profiles explicitly stopped by the operator (`listener_enabled = 0`) remain stopped across restarts.
+   * A service that can't be reached, as when the computer has no network yet, is tried again until it can.
    */
-  async restoreEnabledListeners(): Promise<{ readonly started: readonly string[]; readonly skipped: readonly string[] }> {
+  async restoreEnabledListeners(attempt = 0): Promise<{ readonly started: readonly string[]; readonly skipped: readonly string[] }> {
     const started: string[] = [];
     const skipped: string[] = [];
+    let hasFailed = false;
     if (this.disposed) return { started, skipped };
     const rows = this.db.query<
       { id: string; kind: string; listener_enabled: number | null },
@@ -996,7 +1007,13 @@ export class ChannelManager implements MessageTaker {
         }
       } catch {
         skipped.push(raw.id);
+        hasFailed = true;
       }
+    }
+    if (hasFailed && !this.disposed) {
+      const delayMs = Math.min(LISTENER_RETRY_MAX_MS, LISTENER_RETRY_MS * 2 ** Math.min(attempt, 5));
+      this.restoreTimer = setTimeout(() => void this.restoreEnabledListeners(attempt + 1).catch(() => {}), delayMs);
+      unrefTimer(this.restoreTimer);
     }
     return { started, skipped };
   }
@@ -1876,6 +1893,52 @@ export class ChannelManager implements MessageTaker {
     return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl);
   }
 
+  /**
+   * Takes the messages of a topic in their order and each once, and keeps how far it has got, so that ntfy can send
+   * what was written while GoodVibes was off.
+   */
+  private ntfyIntake(channelId: string, isListening: () => boolean, take: (ev: NtfyInboundEvent) => Promise<unknown>): NtfyIntake {
+    const arrived = new Set<string>();
+    let inOrder: Promise<unknown> = Promise.resolve();
+    let isBehind = false;
+    return {
+      since: () => this.heardFrom(channelId)?.time,
+      onOpen: (time) => {
+        if (!this.heardFrom(channelId)) this.keepHeard(channelId, { time, ids: [] });
+      },
+      onMessage: (ev) => {
+        const time = Math.floor(ev.timeMs / 1000);
+        const before = this.heardFrom(channelId);
+        // ntfy sends the messages of the last second again.
+        if (arrived.has(ev.id) || (before?.time === time && before.ids.includes(ev.id))) return;
+        arrived.add(ev.id);
+        inOrder = inOrder.then(() => take(ev)).then(() => true, isDroppedInbound).then((isSettled) => {
+          arrived.delete(ev.id);
+          // What could not be taken before GoodVibes ended is fetched again at the next start, and what follows it too.
+          isBehind ||= !isSettled || this.disposed;
+          if (isBehind || !isListening()) return;
+          const heard = this.heardFrom(channelId);
+          if (!heard || heard.time < time) this.keepHeard(channelId, { time, ids: [ev.id] });
+          else if (heard.time === time) this.keepHeard(channelId, { time, ids: [...heard.ids, ev.id] });
+        });
+      },
+    };
+  }
+
+  private heardFrom(channelId: string): Heard | undefined {
+    const json = this.db.query<{ heard_json: string | null }, [string]>('SELECT heard_json FROM mod_channel_profiles WHERE id = ?').get(channelId)?.heard_json;
+    try {
+      return json ? HeardSchema.safeParse(JSON.parse(json)).data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** `undefined` when the channel is no longer listened to, or is another one: then it begins with what is new. */
+  private keepHeard(channelId: string, heard: Heard | undefined): void {
+    this.db.query('UPDATE mod_channel_profiles SET heard_json = ? WHERE id = ?').run(heard ? JSON.stringify(heard) : null, channelId);
+  }
+
   async startNtfySubscriber(channelId: string, sessionId?: string): Promise<void> {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
@@ -1892,15 +1955,13 @@ export class ChannelManager implements MessageTaker {
       ...(accessToken ? { accessToken } : {}),
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
-      onMessage: (ev) => {
-        this.pass({
-          place: `ntfy:${profile.target}`,
-          id: `ntfy_${ev.id}`,
-          sender: ev.title ?? ev.topic,
-          content: ev.message,
-          sessionId: sessionId || undefined,
-        }, channelId).catch(() => { /* duplicate skipped */ });
-      },
+      ...this.ntfyIntake(channelId, () => this.ntfySubscribers.get(channelId) === sub, (ev) => this.pass({
+        place: `ntfy:${profile.target}`,
+        id: `ntfy_${ev.id}`,
+        sender: ev.title ?? ev.topic,
+        content: ev.message,
+        sessionId: sessionId || undefined,
+      }, channelId)),
     });
     // Register BEFORE awaiting sub.start() so stopNtfySubscriber()/dispose() can immediately abort a stalled openStream().
     this.ntfySubscribers.set(channelId, sub);
@@ -1931,6 +1992,7 @@ export class ChannelManager implements MessageTaker {
   stopNtfySubscriber(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
+      this.keepHeard(channelId, undefined);
     }
     this.bumpStartGen(this.ntfyStartGen, channelId);
     const existing = this.ntfySubscribers.get(channelId);
@@ -2377,6 +2439,7 @@ export class ChannelManager implements MessageTaker {
     this.telegramPollControllers.clear();
     for (const timer of this.telegramPollTimers.values()) clearTimeout(timer);
     this.telegramPollTimers.clear();
+    clearTimeout(this.restoreTimer);
   }
 }
 

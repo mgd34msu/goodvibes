@@ -62,7 +62,7 @@ A message you send from a chat channel runs at your level, as if you typed it in
 
 - **Slack, Discord, and WhatsApp set to accept any number (`*`)**: Only accounts you have added can write to GoodVibes. Until you add yours, nobody can, and the channel says so. When you set up the channel you get a code. Press **Start** if the channel has that button, then send the code once in the channel from your own account. GoodVibes remembers that account as yours. The code works once, only for that channel, and the agent does not see it. You can also enter your account ID yourself (on WhatsApp, your phone number).
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
-- **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking.
+- **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking. What you write on ntfy while GoodVibes is off is answered when it starts again, as long as the ntfy server still has it (12 hours on ntfy.sh).
 
 A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time on the channel in the web app. When there is no project for a message, GoodVibes says so in the chat, and what to do.
 

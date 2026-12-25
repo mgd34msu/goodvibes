@@ -283,8 +283,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.readWorker = dbPath !== ':memory:' && this.journalMode === 'wal'
       ? new SqliteReadWorkerClient(dbPath, { timeoutMs: options?.readWorkerTimeoutMs })
       : null;
-    const { readWorker } = this;
-    this.stepwise = new StepwiseWrites(this.db, () => this.closed, readWorker ? () => readWorker.checkpoint() : undefined);
+    this.stepwise = new StepwiseWrites(this.db, () => this.closed, this.readWorker);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -2247,16 +2246,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /**
    * Writes the messages of a session that is not there yet, and what the tools gave back (compressed with
    * zstd). They can be very many, so other work goes on in between. Nobody is shown them before
-   * `importSession` adds the session; when that does not happen, `clearImport` takes them away.
+   * `importSession` adds the session; when that does not happen, `clearImport` takes them away. `claim`
+   * notes elsewhere that they are being stored, together with the first of them.
    */
   async storeAhead(
     sessionId: string,
     messages: readonly MessageRecord[],
     toolOutputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly body: Uint8Array }>,
+    claim: () => void,
   ): Promise<void> {
     const insertOutput = this.db.query('INSERT INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
     const storeMessage = (message: MessageRecord): void => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt);
     await this.stepwise.run((function* () {
+      claim();
       for (const message of messages) yield storeMessage(message);
       for (const { turnId, callId, body } of toolOutputs) yield void insertOutput.run(sessionId, turnId, callId, body);
     })());

@@ -303,11 +303,10 @@ export class ProgramConversations {
     const key = programKey(driverId, acpAgentId);
     if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
     for (const unfinished of conversations.claimedForNone(key, picked.id)) await this.clearImport(unfinished);
-    // From here on until the session is added, a claim for a session that is not there tells what has to be cleared.
-    conversations.claim(sessionId, key, picked.id);
     let isNewProject: boolean;
     try {
-      await sink.storeAhead(sessionId, messages, toolOutputs);
+      // From here on until the session is added, a claim for a session that is not there tells what has to be cleared.
+      await sink.storeAhead(sessionId, messages, toolOutputs, () => conversations.claim(sessionId, key, picked.id));
       if (live.daemonStopped) throw new Error('GoodVibes is stopping.');
       // Another import may have added the project in the meantime.
       const known = this.projectAt(folder);

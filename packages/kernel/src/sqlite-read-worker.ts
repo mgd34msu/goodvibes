@@ -76,7 +76,7 @@ export type ReadWorkerRequest =
       readonly part: SessionPart | undefined;
       readonly timeoutMs: number;
     }
-  | { readonly kind: 'checkpoint'; readonly id: number; readonly dbPath: string };
+  | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly dbPath: string };
 
 export type ReadWorkerResponse =
   | {
@@ -104,7 +104,7 @@ export type ReadWorkerResponse =
       readonly ok: true;
       readonly result: SessionDetailSnapshot | undefined;
     }
-  | { readonly kind: 'checkpoint'; readonly id: number; readonly ok: true }
+  | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly ok: true }
   | {
       readonly kind: 'closed';
     }
@@ -449,6 +449,11 @@ export class SqliteReadWorkerClient {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }
     return resp.result;
+  }
+
+  /** Has the disk write what is in the log. */
+  async syncLog(): Promise<void> {
+    await this.dispatch('syncLog', (id) => ({ kind: 'syncLog', id, dbPath: this.dbPath }));
   }
 
   /** Moves what is in the log to the database file. Only that waits for the disk, and here nobody waits with it. */

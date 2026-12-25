@@ -3,58 +3,73 @@ import { rest, STEP_MS } from '@goodvibes/sandbox';
 
 /** So many pages in its log SQLite moves to the database by itself, in the middle of a commit. */
 const SQLITE_CHECKPOINT_PAGES = 1000;
-/** About as many are written in so many steps. */
-const STEPS_TO_CHECKPOINT = 16;
-/** With no more than this many steps in the log, the next commit of anything else does not reach that number. */
+/** About as many are written in so many steps. While the disk takes more at once, other writes would wait for long. */
+const STEPS_TO_SYNC = 16;
+/** The first commit after the log was emptied waits for the disk itself, so that is done less often. */
+const STEPS_TO_CHECKPOINT = 64;
+/** With no more than this many steps in the log, the next commit of anything else does not reach SQLite's number. */
 const STEPS_LEFT_IN_LOG = 2;
+
+/** Waits for the disk in another thread. */
+interface LogKeeper {
+  /** Has the disk write what is in SQLite's log. */
+  syncLog(): Promise<void>;
+  /** Moves what is in the log to the database, and so empties it. */
+  checkpoint(): Promise<void>;
+}
 
 /**
  * Writes so many rows that one transaction would hold up all other conversations. Each step is a short
- * transaction of its own, and one job goes after the other.
+ * transaction of its own, and one job goes after the other. What is written as soon as a job is done, like
+ * the session its messages belong to, comes before the next job and before the log is emptied.
  */
 export class StepwiseWrites {
   private last: Promise<void> = Promise.resolve();
+  private jobs = 0;
   private stepsInLog = 0;
 
   constructor(
     private readonly db: Database,
     private readonly isClosed: () => boolean,
-    /**
-     * Moves what is in the log to the database, in another thread: that waits for the disk. Missing where
-     * there is no such log.
-     */
-    private readonly checkpoint: (() => Promise<void>) | undefined,
+    /** Missing where there is no such log. */
+    private readonly log: LogKeeper | null,
   ) {}
 
   /** `writes` does one small piece each time it is asked. When it throws, the earlier steps stay written. */
   run(writes: Iterator<void>): Promise<void> {
+    this.jobs += 1;
     const job = this.last.then(() => this.steps(writes));
-    this.last = job.catch(() => {});
+    this.last = job.catch(() => {}).then(() => this.end());
     return job;
   }
 
   private async steps(writes: Iterator<void>): Promise<void> {
-    if (this.checkpoint && !this.isClosed()) this.db.exec('PRAGMA wal_autocheckpoint = 0;');
-    try {
-      for (let isDone = false; !isDone;) {
-        await rest();
-        if (this.isClosed()) throw new Error('GoodVibes is stopping.');
-        const until = performance.now() + STEP_MS;
-        this.db.transaction(() => {
-          do isDone = writes.next().done === true; while (!isDone && performance.now() < until);
-        })();
-        this.stepsInLog += 1;
-        if (this.stepsInLog >= STEPS_TO_CHECKPOINT) await this.emptyLog();
-      }
-      if (this.stepsInLog > STEPS_LEFT_IN_LOG) await this.emptyLog();
-    } finally {
-      if (this.checkpoint && !this.isClosed()) this.db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_CHECKPOINT_PAGES};`);
+    if (this.log && !this.isClosed()) this.db.exec('PRAGMA wal_autocheckpoint = 0;');
+    for (let isDone = false; !isDone;) {
+      await rest();
+      if (this.stepsInLog >= STEPS_TO_CHECKPOINT) await this.emptyLog();
+      // When it fails, the disk writes all of it when the log is emptied.
+      else if (this.stepsInLog > 0 && this.stepsInLog % STEPS_TO_SYNC === 0) await this.log?.syncLog().catch(() => {});
+      if (this.isClosed()) throw new Error('GoodVibes is stopping.');
+      const until = performance.now() + STEP_MS;
+      this.db.transaction(() => {
+        do isDone = writes.next().done === true; while (!isDone && performance.now() < until);
+      })();
+      this.stepsInLog += 1;
     }
+  }
+
+  private async end(): Promise<void> {
+    this.jobs -= 1;
+    if (this.jobs > 0) return;
+    await rest();
+    if (this.stepsInLog > STEPS_LEFT_IN_LOG) await this.emptyLog();
+    if (this.log && !this.isClosed()) this.db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_CHECKPOINT_PAGES};`);
   }
 
   private async emptyLog(): Promise<void> {
     this.stepsInLog = 0;
     // When it fails, SQLite does it with one of the next commits.
-    await this.checkpoint?.().catch(() => {});
+    await this.log?.checkpoint().catch(() => {});
   }
 }

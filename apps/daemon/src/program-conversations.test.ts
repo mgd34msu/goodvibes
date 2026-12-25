@@ -79,8 +79,8 @@ test('a conversation of another program is imported whole and only once, and goe
       .query('INSERT INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
       .run('codex', nativeId, 'cut-off');
     expect(() => claim('lamp')).toThrow();
-    claim('lantern');
-    await sink.storeAhead('cut-off', [{ ...message!, id: 'm1', sessionId: 'cut-off', content: 'Mend the lantern' }], [{ turnId: 't1', callId: 'c1', body: new Uint8Array(1) }]);
+    const unfinished = { ...message!, id: 'm1', sessionId: 'cut-off', content: 'Mend the lantern' };
+    await sink.storeAhead('cut-off', [unfinished], [{ turnId: 't1', callId: 'c1', body: new Uint8Array(1) }], () => { claim('lantern'); });
     expect(await sink.searchSessionsAndMessagesAsync('lantern')).toEqual({ sessions: [], messages: [] });
     await daemon.stop();
     daemon = await start();

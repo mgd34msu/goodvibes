@@ -1,0 +1,1451 @@
+/**
+ * The programs that set up a sandbox from the inside (see `mounts.ts`). Both do the same: Perl starts in 2 ms, and the one in
+ * JavaScript is for computers without Perl.
+ *
+ * Arguments: the list, how many bytes of it are about watching, the folder with the whole computer in it, the folder to
+ * start in, the numbers of the system calls, the filter, the part of the program that watches, and the command. The list
+ * is made of three texts each, with a zero byte after every text:
+ *
+ * - `own`, `of`, `git`, `never`: the folders to watch over. `fixed`, `hidden`: what is protected in other folders.
+ * - What to mount.
+ *
+ * The first process of the sandbox watches. It keeps the mounts it was started with, in which nothing is mounted on the
+ * entries of a watched folder, so it can delete and rename them, and what is mounted on them goes along. The command
+ * can't: for the kernel, such an entry is in use. So its calls that delete or rename something come here (`act`).
+ *
+ * - In a folder of the command's own (`own`) with the entries of a real one (`of`) mounted into it, each step is done
+ *   in both. What comes, goes or is replaced in the real folder meanwhile is shown to the command (`renew`).
+ * - A `git` folder is read-only for the command. What it makes in there directly is made here.
+ * - Names under `never` are left alone, as is every other call: it goes on as if nobody had looked. So nothing protected
+ *   depends on this process. It stays closed by the mounts.
+ * - Only where another program replaces a `fixed` or `hidden` file, the mount on it is made once more (`cover_again`).
+ *
+ * All of it goes by names read once and folders known by their number, never by what a path leads to a moment later.
+ * The first process keeps the rights it needs for that. The command has none, and can't look into it.
+ */
+export const PERL_HELPER = String.raw`
+my ($list, $watching, $host, $cwd, $numbers, $filter, $watcher) = splice @ARGV, 0, 7;
+my %n;
+{ my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
+setpgrp 0, 0;
+my ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
+pipe(my $said, my $say) && pipe(my $told, my $tell) or failed('pipe');
+my ($ends, $before) = (pack('Q', 1 << 16), "\0" x 8);
+syscall($n{rt_sigprocmask}, 0, $ends, $before, 8);
+my $command = fork;
+defined $command or failed('fork');
+if (!$command) {
+  close $said;
+  close $tell;
+  make_mounts(fields($watching));
+  chdir $cwd or failed($cwd);
+  my $listener = -1;
+  if ($watching) {
+    my $code = pack 'H*', $filter;
+    my $program = pack 'S x6 P', length($code) / 8, $code;
+    for (44, 12, 8) { $listener = syscall($n{seccomp}, 1, $_, $program); last if $listener >= 0 }
+    $listener >= 0 or failed('seccomp');
+  }
+  syswrite $say, pack('l', $listener);
+  sysread($told, my $answer, 1) or exit 126;
+  for (0 .. 63) { last if syscall($n{prctl}, 24, $_, 0, 0, 0) != 0 }
+  syscall($n{prctl}, 47, 4, 0, 0, 0);
+  rights(0) or failed('capset');
+  syscall($n{rt_sigprocmask}, 2, $before, 0, 8);
+  $ENV{PWD} = $cwd;
+  delete $ENV{PERL_BADLANG};
+  exec { $ARGV[0] } @ARGV or print STDERR "goodvibes: $ARGV[0]: $!\n";
+  exit 127;
+}
+close $say;
+close $told;
+rights(1 << 18 | 1 << 19 | 1 << 21);
+syscall($n{prctl}, 4, 0, 0, 0, 0);
+my ($listener, $changes, $must_look) = (-1, -1, 0);
+if ($watching) {
+  # Read here, because this process has nothing else to do while the other one makes the mounts.
+  eval "$watcher; 1" or failed($@);
+  my $number;
+  $listener = unpack 'l', $number if sysread($said, $number, 4) == 4;
+  watch() or failed('watching') if $listener >= 0;
+}
+syswrite $tell, 'x';
+my ($ended, $junk) = (syscall($n{signalfd4}, -1, $ends, 8, 0x80000), "\0" x 128);
+my $poll = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $changes, 1, 0;
+# Where the kernel can't tell about changes, it is looked for them twice a second.
+my $wait = $must_look ? pack 'q2', 0, 500_000_000 : 0;
+while (1) {
+  my $count = syscall($n{ppoll}, $poll, 3, $wait, 0, 0);
+  next if $count < 0;
+  look() if !$count;
+  my(undef, undef, $has_ended, undef, undef, $asks, undef, undef, $changed) = unpack 'l s s l s s l s s', $poll;
+  if ($has_ended) {
+    syscall($n{read}, $ended, $junk, 128);
+    while ((my $who = waitpid -1, 1) > 0) {
+      next if $who != $command;
+      my $code = $? & 127 ? 128 + ($? & 127) : $? >> 8;
+      # The last thing it did may still be waiting here. There are never more than 16384 changes.
+      if ($must_look) { look() }
+      elsif ($listener >= 0) { for (1 .. 64) { read_changes() or last } }
+      # At once, without Perl putting everything in order first.
+      syscall($n{exit_group}, $code);
+    }
+  }
+  if ($asks & 1) { answer() }
+  elsif ($asks) { $poll = pack 'l s s l s s l s s', $ended, 1, 0, -1, 1, 0, $changes, 1, 0 }
+  read_changes() if $changed;
+}
+
+sub failed { print STDERR "goodvibes: the sandbox could not be set up: $_[0]: $!\n"; exit 126 }
+
+# The texts of the list from one place to another. For the first try on a computer, the list itself is given.
+sub fields {
+  my ($from, $length) = @_;
+  my $text;
+  if ($list =~ /\n/) {
+    $text = defined $length ? substr $list, $from, $length : substr $list, $from;
+    $text =~ tr/\n/\0/;
+  } else {
+    open my $in, '<', $list or failed($list);
+    seek $in, $from, 0;
+    local $/;
+    if (defined $length) { read $in, $text, $length } else { $text = <$in> }
+  }
+  chop $text;
+  return split /\0/, $text, -1;
+}
+
+sub rights {
+  my ($which) = @_;
+  my ($who, $rights) = (pack('L2', 0x20080522, 0), pack('L6', $which, $which, 0, 0, 0, 0));
+  return syscall($n{capset}, $who, $rights) == 0;
+}
+
+# Makes something to mount on.
+sub place {
+  my ($path, $folder, $is_mark) = @_;
+  my $at = '';
+  my @parts = split m{/}, substr($path, 1);
+  pop @parts;
+  for (@parts) { $at .= "/$_"; mkdir $at, 0755 unless -d $at }
+  return make_mark($path, $folder) if $is_mark;
+  if ($folder) { mkdir $path, 0755 }
+  else { open my $file, '>>', $path }
+}
+# In a folder of the command's own, it has permissions that tell it from what the command makes (MOUNT_POINT_MODE).
+sub make_mark {
+  my ($path, $folder) = @_;
+  return mkdir $path, 0400 if $folder;
+  my $open = syscall($n{openat}, -100, $path, 0300, 0100);
+  return $open >= 0 && syscall($n{close}, $open) == 0;
+}
+sub attach {
+  my ($kind, $source, $path) = @_;
+  return syscall($n{mount}, $tmpfs, $path, $tmpfs, 6, $mode) if $kind eq 'tmpfs';
+  return syscall($n{mount}, $source, $path, 0, 20480, 0);
+}
+sub close_mount {
+  my ($path) = @_;
+  syscall($n{mount}, $none, $path, 0, 4135, 0) == 0 or syscall($n{mount}, $none, $path, 0, 4143, 0) == 0 or failed($path);
+}
+sub close_all {
+  my ($path) = @_;
+  my $closed = pack 'Q4', 1, 0, 0, 0;
+  return if syscall($n{mount_setattr}, -100, $path, 0x8000, $closed, 32) == 0;
+  open my $all, '<', '/proc/self/mountinfo' or failed('mountinfo');
+  for (<$all>) {
+    my $at = (split ' ')[4];
+    $at =~ s/\\(\d{3})/chr oct $1/ge;
+    close_mount($at) if $at eq $path || index($at, "$path/") == 0;
+  }
+}
+sub make_devices {
+  my $new = "$host/devices";
+  mkdir $new, 0755;
+  attach('tmpfs', '', $new) == 0 or failed($new);
+  my $terminal = -t STDOUT ? readlink '/proc/self/fd/1' : undef;
+  for ('null', 'zero', 'full', 'random', 'urandom', 'tty', defined $terminal && $terminal =~ m{^/dev/} ? 'console' : ()) {
+    my ($source, $path) = ($_ eq 'console' ? $terminal : "/dev/$_", "$new/$_");
+    open my $file, '>', $path;
+    attach('bind', $source, $path) == 0 or $_ eq 'console' or failed($source);
+  }
+  symlink "/proc/self/fd/$_->[0]", "$new/$_->[1]" for [0, 'stdin'], [1, 'stdout'], [2, 'stderr'];
+  symlink '/proc/self/fd', "$new/fd";
+  symlink '/proc/kcore', "$new/core";
+  symlink 'pts/ptmx', "$new/ptmx";
+  mkdir "$new/$_", 0755 for 'shm', 'pts';
+  my ($type, $pts, $how, $dev) = ('devpts', "$new/pts", 'newinstance,ptmxmode=0666,mode=620', '/dev');
+  syscall($n{mount}, $type, $pts, $type, 10, $how) == 0 or failed($pts);
+  syscall($n{mount}, $new, $dev, 0, 8192, 0) == 0 or failed($dev);
+}
+sub make_mounts {
+  my @mounts = @_;
+  syscall($n{unshare}, 0x20000) == 0 or failed('unshare');
+  my ($empty, $null, $nothing) = ("$host/empty", "$host/null", "$host/real/dev/null");
+  mkdir $empty, 0755;
+  syscall($n{mount}, $tmpfs, $empty, $tmpfs, 7, $mode) == 0 or failed($empty);
+  open my $file, '>', $null;
+  close $file;
+  attach('bind', $nothing, $null) == 0 or failed($null);
+  close_mount($null);
+  while (@mounts) {
+    my ($kind, $source, $path) = splice @mounts, 0, 3;
+    if ($kind eq 'symlink') {
+      next if symlink($source, $path) or -l $path;
+      place($path, 1);
+      rmdir $path;
+      symlink($source, $path) or failed($path);
+      next;
+    }
+    if ($kind eq 'closed') { close_mount($path); next }
+    if ($kind eq 'devices') { make_devices(); next }
+    if ($kind eq 'link') {
+      my $made = syscall($n{open_tree}, -100, $source, 0x80101);
+      next if $made >= 0 && syscall($n{move_mount}, $made, $itself, -100, $path, 4) == 0;
+      ($kind, $source) = ('ro', "$host/real$path");
+    }
+    if (attach($kind, $source, $path) != 0) {
+      $kind eq 'tmpfs' || $kind eq 'bind-try' || -e $source or failed($source);
+      place($path, $kind eq 'tmpfs' || -d $source, $kind eq 'bind-try');
+      if (attach($kind, $source, $path) != 0) {
+        $kind eq 'bind-try' or failed($path);
+        # Gone again. If it comes back, it is shown then.
+        rmdir $path or unlink $path;
+        next;
+      }
+    }
+    close_all($path) if $kind eq 'ro';
+  }
+  syscall($n{mount}, $tmpfs, $host, $tmpfs, 7, $mode) == 0 or failed($host);
+}
+`;
+
+/** The part of the helper in Perl that watches. */
+export const PERL_WATCHER = String.raw`
+my ($calls, $space, $own_space, $view, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold);
+
+# Gets the other end of the filter from the process that has set it. Until then, that one waits.
+sub watch {
+  my (@folders, @covers);
+  my @all = fields(0, $watching);
+  while (@all) {
+    my ($kind, $first, $second) = splice @all, 0, 3;
+    if ($kind eq 'fixed' || $kind eq 'hidden') { push @covers, { fixed => $kind eq 'fixed', root => $first, path => $second } }
+    elsif ($kind eq 'never') { $folders[-1]{never}{$first} = 1 }
+    elsif ($kind eq 'of') { @{$folders[-1]}{'real', 'since'} = ($first, $second) }
+    else { push @folders, { git => $kind eq 'git', at => $first, real => $first, seen => $second, never => {} } }
+  }
+  my $process = syscall($n{pidfd_open}, $command, 0);
+  $listener = $process < 0 ? -1 : syscall($n{pidfd_getfd}, $process, $listener, 0);
+  return 0 if $listener < 0;
+  open $calls, '+<&=', $listener or return 0;
+  # Answers without a detour over another processor. Newer kernels only.
+  ioctl $calls, 0x40082104, 1;
+  my $root = "/proc/$command/root";
+  my $open = syscall($n{openat}, -100, $root, 0x280000, 0);
+  return 0 if $open < 0;
+  $view = "/proc/self/fd/$open";
+  @top = stat $view;
+  open $space, '<', "/proc/$command/ns/mnt" or return 0;
+  open $own_space, '<', '/proc/self/ns/mnt' or return 0;
+  for (@folders) {
+    my @s = stat $_->{at} or next;
+    $_->{disk} = $s[0];
+    $known{$s[1]} = $_;
+  }
+  $changes = syscall($n{inotify_init1}, 0x80800);
+  for (grep { !$_->{git} } @folders) {
+    # Where the folders of all running commands are.
+    ($_->{commands} = substr $_->{at}, length "$host/real") =~ s{[^/]+/[^/]+\z}{};
+    my $added = syscall($n{inotify_add_watch}, $changes, $_->{real}, 0x10003c0);
+    $watched{$added} = $_ if $added >= 0;
+    $added = syscall($n{inotify_add_watch}, $changes, $_->{at}, 0x10003c0);
+    $made_in{$added} = $_ if $added >= 0;
+    $must_look = 1 if $added < 0;
+    my $now = "\0" x 256;
+    renew_all($_) if syscall($n{newfstatat}, -100, $_->{real}, $now, 0) == 0 && $_->{since} ne join('.', (unpack 'x88 q2', $now));
+  }
+  cover_again($_) for @covers;
+  return 1;
+}
+
+# Every folder on the way is watched, because one of them may be replaced as well.
+sub cover_again {
+  my ($c) = @_;
+  my ($at, $path) = ("$host/real$c->{root}", $c->{path});
+  for (split m{/}, substr $path, 1 + length $c->{root}) {
+    my $added = syscall($n{inotify_add_watch}, $changes, $at, 0x10003c0);
+    $guarded{$added}{$_}{$path} = $c if $added >= 0;
+    $at .= "/$_";
+  }
+  my $open = open_exactly($at);
+  return if $open < 0;
+  my @s = stat "/proc/self/fd/$open";
+  my $is_folder = -d _;
+  my $seen = "$view$path";
+  my @shown = stat $seen;
+  # 30: read-only.
+  my $is_covered = !@shown || ($c->{fixed} ? syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30 : $shown[0] != $s[0] || $shown[1] != $s[1]);
+  show($c->{fixed} ? $open : $is_folder ? "$host/empty" : "$host/real/dev/null", $path, 1) unless $is_covered;
+  syscall($n{close}, $open);
+}
+
+sub answer {
+  $request = "\0" x 80;
+  ioctl $calls, 0xC0502100, $request or return;
+  my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
+  $asker = $who;
+  # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
+  my ($error, $value) = (delete $untold{$who . substr $request, 8});
+  ($error, $value) = act($id, $number, @given) unless defined $error;
+  return if defined $value && $value < 0;
+  my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
+  ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$who . substr $request, 8} = $error;
+}
+
+sub act {
+  my ($id, $number, @given) = @_;
+  my $here = 0xffffff9c;
+  my $error;
+  if ($number == $n{unlinkat}) { $error = remove(@given) }
+  elsif ($number == $n{unlink}) { $error = remove($here, $given[0], 0) }
+  elsif ($number == $n{rmdir}) { $error = remove($here, $given[0], 0x200) }
+  elsif ($number == $n{renameat2}) { $error = move(@given) }
+  elsif ($number == $n{rename}) { $error = move($here, $given[0], $here, $given[1], 0) }
+  elsif ($number == $n{renameat}) { $error = move(@given[0 .. 3], 0) }
+  elsif ($number == $n{openat}) { return make_file($id, @given) }
+  elsif ($number == $n{open}) { return make_file($id, $here, @given) }
+  elsif ($number == $n{creat}) { return make_file($id, $here, $given[0], 01101, $given[1]) }
+  elsif ($number == $n{openat2}) {
+    my $how = memory($given[2], 24);
+    return defined $how ? make_file($id, @given[0, 1], unpack 'Q2', $how) : undef;
+  }
+  elsif ($number == $n{mkdirat}) { $error = make_folder(@given) }
+  elsif ($number == $n{mkdir}) { $error = make_folder($here, @given) }
+  elsif ($number == $n{fchmodat} || $number == $n{fchmodat2}) { $error = change_mode(@given) }
+  elsif ($number == $n{chmod}) { $error = change_mode($here, @given) }
+  return $error;
+}
+
+sub memory {
+  my ($at, $length) = @_;
+  my $text = "\0" x $length;
+  # A buffer of its own: the text above is shared with every other one like it.
+  substr($text, 0, 1) = "\0";
+  my $first = 4096 - ($at & 4095);
+  $first = $length if $first > $length;
+  my $to = pack 'P Q', $text, $length;
+  my $from = pack 'Q4', $at, $first, $at + $first, $length - $first;
+  return syscall($n{process_vm_readv}, $asker, $to, 1, $from, 2, 0) > 0 ? $text : undef;
+}
+
+sub place_of {
+  my ($folder, $at) = @_;
+  my $path = memory($at, 4096);
+  return unless defined $path;
+  $path = substr $path, 0, index($path, "\0");
+  $path =~ s{/+\z}{} if substr($path, -1) eq '/';
+  my $cut = rindex $path, '/';
+  my $name = substr $path, $cut + 1;
+  return if $name eq '' || $name eq '.' || $name eq '..';
+  $folder = unpack 'l', pack('L', $folder & 0xffffffff);
+  my $start = ord $path == 47 ? $view : $folder == -100 ? "/proc/$asker/cwd" : "/proc/$asker/fd/$folder";
+  my $above = $cut < 0 ? '' : '/' . substr $path, 0, $cut;
+  my @s = stat "$start$above";
+  if ($cut >= 0 && (!@s || $s[0] == $top[0])) {
+    # A link on the way leads to nowhere from here, or to an empty folder, because this process sees other mounts.
+    my $whole = (ord $path == 47 ? '' : readlink($start) // return) . $above;
+    my ($root, $how) = (substr($view, 14) + 0, pack 'Q3', 0x280000, 0, 0x10);
+    my $open = syscall($n{openat2}, $root, $whole, $how, 24);
+    return if $open < 0;
+    @s = stat "/proc/self/fd/$open";
+    syscall($n{close}, $open);
+  }
+  my $found = @s ? $known{$s[1]} : undef;
+  return unless $found && $found->{disk} == $s[0] && !$found->{never}{$name};
+  # A program in a sandbox of its own sees other mounts, and those count for it.
+  my @space = stat "/proc/$asker/ns/mnt";
+  my @its_top = stat "/proc/$asker/root";
+  return unless @space && @its_top && $space[1] == (stat $space)[1] && $its_top[0] == $top[0] && $its_top[1] == $top[1];
+  my $same = substr $request, 0, 8;
+  return unless ioctl $calls, 0x40082102, $same;
+  return ($found, $name);
+}
+
+sub is_mark { my ($mode, $size) = @_[2, 7]; return $mode == 0040400 || $mode == 0100100 && !$size }
+sub mark { my @s = lstat $_[0]; return @s ? is_mark(@s) ? 1 : 0 : undef }
+sub take_mark { return rmdir $_[0] || unlink $_[0] }
+sub rename_with { return syscall($n{renameat2}, -100, $_[0], -100, $_[1], $_[2]) == 0 ? 0 : $! + 0 }
+
+# Whether there is a real entry under this name (1), one of the command's own (0), or none. What another program has just
+# made is shown first. A link is real if it is the same in both folders.
+sub shown {
+  my ($f, $name) = @_;
+  my ($real, $here) = ("$f->{real}/$name", "$f->{at}/$name");
+  renew($f, $name) unless defined mark($here);
+  my $is_mark = mark($here);
+  return defined $is_mark && !$is_mark && -l $here && readlink($here) eq (readlink($real) // '') ? 1 : $is_mark;
+}
+# Forgets what was known about names, and notes which links are there now.
+sub note_links {
+  my ($f, @names) = @_;
+  for (@names) {
+    delete $f->{carried}{$_};
+    delete $f->{put}{$_};
+    my $link = readlink "$f->{at}/$_";
+    $f->{put}{$_} = $link if defined $link;
+  }
+}
+
+# Gives what the command has made a name in the real folder too, so that it is there for every other program: the same file,
+# or a link to a folder. When the command ends, GoodVibes moves the folder there.
+sub carry {
+  my ($f, $name) = @_;
+  return if $f->{never}{$name};
+  my ($real, $here) = ("$f->{real}/$name", "$f->{at}/$name");
+  my $is_mark = mark($here);
+  my $was = $f->{carried}{$name};
+  my @own = defined $is_mark && !$is_mark ? identity($here) : ();
+  return if $was && @own && $own[0] == $was->[0] && $own[1] == $was->[1];
+  drop_other($real, @{delete $f->{carried}{$name}}) if $was;
+  # Not a link that was in the real folder and is gone from there by now.
+  return if !@own || defined $f->{put}{$name} && -l $here && $f->{put}{$name} eq readlink $here;
+  have_real($f);
+  my $done = defined $own[2] ? symlink $own[2], $real : -f $here && link $here, $real;
+  $f->{carried}{$name} = [@own] if $done;
+}
+# The real folder may not exist yet.
+sub have_real {
+  my ($f) = @_;
+  return if -d $f->{real};
+  my $at = '';
+  for (split m{/}, substr $f->{real}, 1) { $at .= "/$_"; mkdir $at }
+  my $added = syscall($n{inotify_add_watch}, $changes, $f->{real}, 0x10003c0);
+  $watched{$added} = $f if $added >= 0;
+}
+
+# That other name goes with the first one, and before it: whatever happens in between, no two names are left for one file.
+sub uncarry {
+  my ($f, $name) = @_;
+  delete $f->{carried}{$name};
+  drop_other("$f->{real}/$name", identity("$f->{at}/$name"));
+}
+sub identity { my ($path) = @_; my @s = lstat $path; return ($s[0], $s[1], -l _ ? readlink $path : -d _ ? substr($path, length "$host/real") : undef) }
+sub drop_other {
+  my ($real, $disk, $number, $link) = @_;
+  my @s = lstat $real or return;
+  unlink $real if defined $link ? -l _ && readlink($real) eq $link : $s[0] == $disk && $s[1] == $number;
+}
+
+sub remove {
+  my ($folder, $at, $flags) = @_;
+  my ($f, $name) = place_of($folder, $at) or return;
+  my ($path, $here) = ("$f->{real}/$name", "$f->{at}/$name");
+  my $is_real = $f->{git} || shown($f, $name);
+  return 2 unless defined $is_real;
+  uncarry($f, $name) unless $is_real;
+  my $error = ($flags & 0x200 ? rmdir($is_real ? $path : $here) : unlink($is_real ? $path : $here)) ? 0 : $! + 0;
+  if (!$is_real) { carry($f, $name) if $error }
+  elsif (!$f->{git} && (!$error || $error == 2)) {
+    take_mark($here);
+    note_links($f, $name);
+    return 0;
+  }
+  return $error;
+}
+
+sub move {
+  my ($folder, $at, $to_folder, $to_at, $flags) = @_;
+  my ($f, $from) = place_of($folder, $at) or return;
+  my ($g, $to) = place_of($to_folder, $to_at) or return;
+  return unless $f == $g;
+  my ($real, $real_to, $here, $here_to) = map { ("$_/$from", "$_/$to") } @$f{'real', 'at'};
+  return rename_with($real, $real_to, $flags) if $f->{git};
+  return if $flags & ~3;
+  my ($is_real, $is_real_to) = (shown($f, $from), shown($f, $to));
+  return 2 unless defined $is_real;
+  return 17 if $flags & 1 && defined $is_real_to;
+  if ($is_real) {
+    if (defined $is_real_to && !$is_real_to) {
+      return if $flags;
+      my $is_folder = -d $here && !-l $here;
+      if (-d $here_to && !-l $here_to) {
+        return 21 unless $is_folder;
+        rmdir $here_to or return $! + 0;
+        unlink $real_to if -l $real_to;
+      } elsif ($is_folder) { return 20 }
+    }
+    my $error = rename_with($real, $real_to, $flags);
+    return $error if $error;
+    if ($is_real_to && !$flags && !-l $here && !-l $here_to) { renew($f, $to); take_mark($here) }
+    else { rename_with($here, $here_to, $flags & 2) }
+    note_links($f, $from, $to);
+    return 0;
+  }
+  return if $flags & 2;
+  my @own = identity($here);
+  if (-d $here && !-l $here) {
+    if ($is_real_to) {
+      rmdir $real_to or $! == 2 or return $! + 0;
+      take_mark($here_to);
+    }
+    uncarry($f, $from);
+    my $error = rename_with($here, $here_to, $flags);
+    carry($f, $error ? $from : $to);
+    return $error;
+  }
+  # A file goes to the real folder right away. So the last one to use a name wins, also among commands that run at once.
+  my @there = lstat $here_to;
+  return if @there && $there[0] == $own[0] && $there[1] == $own[1];
+  return 21 if @there && -d _;
+  uncarry($f, $from);
+  have_real($f);
+  my $error = $flags ? rename_with($here, $real_to, $flags) : replace($f, $here, $real_to, $to) ? 0 : $! + 0;
+  if ($error) {
+    carry($f, $from);
+    # Another disk, or one where this can't be told: the command's own folder does for now.
+    return $flags && ($error == 18 || $error == 22) ? undef : $error;
+  }
+  delete $f->{carried}{$to};
+  renew($f, $to, 1);
+  return 0;
+}
+
+sub replace {
+  my ($f, $from, $to, $name) = @_;
+  return 1 if rename $from, $to;
+  return 0 if $! != 18;
+  # Another disk. What to take away after a crash is noted first.
+  my $part = $to;
+  $part =~ s{[^/]+\z}{.$name.from-command};
+  my ($in, $out, $note, $data);
+  # Never through a link: this process gets further than the command.
+  my $link = readlink $from;
+  my $done = (defined $link || sysopen($in, $from, $n{nofollow} | 04000) && -f $in) && !lstat $part;
+  return do { $! = 18; 0 } unless $done;
+  open $note, '>', "$f->{at}.part" or return 0;
+  syswrite $note, substr($part, length "$host/real");
+  close $note;
+  if (defined $link) { $done = symlink $link, $part }
+  else {
+    my @s = stat $in;
+    $done = sysopen $out, $part, 0301, 0600;
+    while ($done) {
+      my $got = sysread $in, $data, 1 << 20;
+      $done = defined $got && (syswrite($out, $data) // -1) == $got;
+      last unless $got;
+    }
+    $done = $done && chmod($s[2] & 07777, $out) && utime($s[8], $s[9], $out) && close($out);
+  }
+  $done = $done && rename($part, $to);
+  my $error = $! + 0;
+  unlink $done ? $from : $part;
+  unlink "$f->{at}.part";
+  $! = $error;
+  return $done;
+}
+
+sub umask_of {
+  open my $status, '<', "/proc/$asker/status" or return 022;
+  while (<$status>) { return oct $1 if /^Umask:\s*(\d+)/ }
+  return 022;
+}
+
+sub make_file {
+  my ($id, $folder, $at, $flags, $mode) = @_;
+  return unless $flags & 0100;
+  my ($f, $name) = place_of($folder, $at) or return;
+  return unless $f->{git};
+  my $path = "$f->{real}/$name";
+  my @s = lstat $path;
+  return if @s && !-f _;
+  my $was = umask umask_of();
+  my $open = syscall($n{openat}, -100, $path, $flags | $n{nofollow} | 0x80000, ($mode || 0) + 0);
+  my $error = $! + 0;
+  umask $was;
+  return $error if $open < 0;
+  my ($value, $keep) = (undef, $flags & 0x80000);
+  my $given = pack 'Q L4', $id, 2, $open, 0, $keep;
+  if (ioctl $calls, 0x40182103, $given) { $value = -1 }
+  else {
+    $given = pack 'Q L4', $id, 0, $open, 0, $keep;
+    $value = ioctl $calls, 0x40182103, $given;
+  }
+  syscall($n{close}, $open);
+  return (0, $value + 0) if defined $value;
+  # The program has ended meanwhile, or asks again. Its lock would stay for good.
+  unlink $path if $flags & 0200;
+  return;
+}
+
+sub make_folder {
+  my ($folder, $at, $mode) = @_;
+  my ($f, $name) = place_of($folder, $at) or return;
+  return unless $f->{git};
+  my $was = umask umask_of();
+  my $made = mkdir "$f->{real}/$name", $mode & 07777;
+  my $error = $! + 0;
+  umask $was;
+  return $error unless $made;
+  show("$f->{real}/$name", "$f->{seen}/$name");
+  return 0;
+}
+
+sub change_mode {
+  my ($folder, $at, $mode) = @_;
+  my ($f, $name) = place_of($folder, $at) or return;
+  return unless $f->{git};
+  my $open = open_exactly("$f->{real}/$name");
+  return if $open < 0;
+  my $error = chmod($mode & 07777, "/proc/self/fd/$open") ? 0 : $! + 0;
+  syscall($n{close}, $open);
+  return $error;
+}
+
+# Opens a path only to refer to it, and not if there is a link in it.
+sub open_exactly {
+  my ($path) = @_;
+  my $how = pack 'Q3', 0x280000, 0, 4;
+  return syscall($n{openat2}, -100, $path, $how, 24);
+}
+
+# Mounts something for the command, whose mounts are not the ones of this process: it goes there and back. With $is_instead
+# it takes the place of what is mounted there, with no moment in between. Needs Linux 6.5. $source is a path or the number
+# of something open.
+sub show {
+  my ($source, $path, $is_closed, $is_instead) = @_;
+  my $tree = $source =~ /^\d/ ? syscall($n{open_tree}, $source + 0, $itself, 0x89001) : syscall($n{open_tree}, -100, $source, 0x88101);
+  return 0 if $tree < 0;
+  my $closed = pack 'Q4', 1, 0, 0, 0;
+  syscall($n{mount_setattr}, $tree, $itself, 0x9000, $closed, 32) if $is_closed;
+  my $shown = syscall($n{setns}, fileno $space, 0x20000) == 0;
+  # By its number: when another program replaces the file at this moment, the kernel has taken it away already.
+  my $before = $shown && $is_instead ? syscall($n{openat}, -100, $path, 0x280000, 0) : -1;
+  $shown = $shown && syscall($n{move_mount}, $tree, $itself, -100, $path, $is_instead ? 0x204 : 4) == 0;
+  if ($before >= 0) {
+    my $number = "/proc/self/fd/$before";
+    syscall($n{umount2}, $number, 2) if $shown;
+    syscall($n{close}, $before);
+  }
+  syscall($n{setns}, fileno $own_space, 0x20000) == 0 or exit 126;
+  syscall($n{close}, $tree);
+  return $shown;
+}
+
+# Shows the command what is in the real folder under this name now. Its own files stay, unless it has replaced one itself.
+sub renew {
+  my ($f, $name, $is_replaced) = @_;
+  return if $f->{never}{$name};
+  my ($source, $here, $next) = ("$f->{real}/$name", "$f->{at}/$name", "$f->{at}/.goodvibes-next");
+  my $is_mark = mark($here);
+  my $put = $f->{put}{$name};
+  my $was = $f->{carried}{$name};
+  if ($was && !defined $was->[2] && !$is_replaced) {
+    my @s = lstat $source;
+    return if @s && $s[0] == $was->[0] && $s[1] == $was->[1];
+    # Another program has deleted or replaced a file of the command's.
+    delete $f->{carried}{$name};
+    return unlink $here unless @s;
+    $is_replaced = 1;
+  }
+  return if defined $is_mark && !$is_mark && !$is_replaced && !(defined $put && ($put eq (readlink($here) // '')));
+  my @s = lstat $source;
+  my $link = -l _ ? readlink $source : undef;
+  return if defined $link && $link eq substr $here, length "$host/real";
+  if (defined $link && $link =~ m{\A\Q$f->{commands}\E\d+-\d+-\d+/\d+/\Q$name\E\z}) {
+    # A folder that another command has just made. Any command can make such a link, so its text has to be exactly that.
+    $source = "$host/real$link";
+    @s = lstat $source;
+    $link = undef;
+  }
+  if (!@s || defined $link || !(-d _ || -f _)) {
+    return if defined $link && defined $is_mark && !$is_mark && !$is_replaced && $put eq $link;
+    delete $f->{put}{$name};
+    if (!defined $link) { take_mark($here) if defined $is_mark }
+    elsif (defined $is_mark && !(-d $here && !-l $here)) { symlink $link, $next and rename($next, $here) || take_mark($next) || return }
+    else { take_mark($here) if defined $is_mark; symlink $link, $here or return }
+    $f->{put}{$name} = $link if defined $link;
+    return;
+  }
+  my $is_folder = -d _;
+  my @shown = $is_mark ? stat "$view$f->{seen}/$name" : ();
+  return if @shown && $shown[0] == $s[0] && $shown[1] == $s[1];
+  if ($is_mark && !$is_folder == !-d $here) {
+    # Refused when the file is replaced once more at this moment, so it is tried again.
+    for (1 .. 5) { return if show($source, "$f->{seen}/$name", 0, 1) }
+  }
+  make_mark($next, $is_folder) or return;
+  # It may be gone again.
+  show($source, "$f->{seen}/.goodvibes-next") or return take_mark($next);
+  delete $f->{put}{$name};
+  my $is_free = !defined $is_mark;
+  if (!$is_free && !$is_folder != !(-d $here && !-l $here)) { take_mark($here); $is_free = 1 }
+  # The command may be making something of this name at this very moment. That stays, and 22 is a disk that can't tell.
+  my $error = rename_with($next, $here, $is_free ? 1 : 0);
+  $error = rename_with($next, $here, 0) if $error == 22;
+  take_mark($next) if $error;
+}
+
+sub renew_all {
+  my ($f) = @_;
+  my %names;
+  for my $path (@$f{'real', 'at'}) { opendir my $all, $path or next; $names{$_} = 1 for readdir $all }
+  delete @names{'.', '..', '.goodvibes-next'};
+  for (keys %names) { carry($f, $_); renew($f, $_) }
+}
+sub look { renew_all($_) for grep { !$_->{git} } values %known }
+
+sub read_changes {
+  my $events = "\0" x 16384;
+  my $got = syscall($n{read}, $changes, $events, 16384);
+  my (%which, @done, %covers);
+  for (my $at = 0; $at < $got;) {
+    my ($number, $what, undef, $length) = unpack 'l L3', substr $events, $at, 16;
+    my $guarded = $guarded{$number};
+    if ($what & 0x4000) {
+      # Too many at once.
+      look();
+      %covers = (%covers, map { %$_ } map { values %$_ } values %guarded);
+    } elsif ($length) {
+      my $name = unpack 'Z*', substr $events, $at + 16, $length;
+      push @done, [$number, $name] unless $which{$number}{$name}++;
+      %covers = (%covers, %{$guarded->{$name}}) if $guarded && $guarded->{$name};
+    }
+    $at += 16 + $length;
+  }
+  cover_again($_) for values %covers;
+  for (@done) {
+    my ($number, $name) = @$_;
+    next if $name eq '.goodvibes-next';
+    if ($made_in{$number}) { carry($made_in{$number}, $name) }
+    elsif ($watched{$number}) { renew($watched{$number}, $name) }
+  }
+  return $got > 0;
+}
+`;
+
+/**
+ * The same in JavaScript, sub by sub. Texts are kept byte for byte, as `latin1`. Bun can't go on in a second process after a
+ * `fork`, so the process that becomes the command is a second Bun with the same program.
+ */
+export const BUN_HELPER = String.raw`
+import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import { readdirSync, readFileSync } from "node:fs";
+const { i64, i64_fast, i32 } = FFIType;
+const numbered = (count, returns = i32) => ({ args: Array(count).fill(i64), returns });
+let c;
+for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so"]) {
+  try {
+    c = dlopen(name, {
+      syscall: numbered(7, i64_fast), read: numbered(3, i64_fast), write: numbered(3, i64_fast), readlink: numbered(3, i64_fast),
+      open: numbered(3), close: numbered(1), rename: numbered(2), mkdir: numbered(2), rmdir: numbered(1), unlink: numbered(1),
+      link: numbered(2), symlink: numbered(2), chmod: numbered(2), fchmod: numbered(2), futimens: numbered(2), umask: numbered(1),
+      ioctl: numbered(3), pipe: numbered(1), setpgid: numbered(2), isatty: numbered(1), chdir: numbered(1), waitpid: numbered(3),
+      signal: numbered(2, i64), posix_spawn: numbered(6), execvpe: numbered(3), _exit: numbered(1),
+      strerror: { args: [i32], returns: FFIType.cstring }, __errno_location: { args: [], returns: FFIType.ptr },
+    }).symbols;
+    break;
+  } catch {}
+}
+const errorAt = c.__errno_location();
+const all = readFileSync("/proc/self/cmdline", "latin1").split("\0").slice(0, -1);
+const START = 4;
+const [list, watchingText, host, cwd, numbers, filter, , ...argv] = all.slice(START);
+const watching = Number(watchingText);
+const n = Object.fromEntries(numbers.split(",").map((part) => part.split("=")).map(([name, number]) => [name, Number(number)]));
+
+let error = 0;
+let inUse;
+/** Calls the kernel or the C library. Texts and buffers stay where they are until the next call. */
+const call = (name, ...given) => {
+  inUse = given.map((one) => (typeof one === "string" ? Buffer.from(one + "\0", "latin1") : one));
+  const values = inUse.map((one) => (typeof one === "object" ? ptr(one) : one));
+  const result = c[name] ? c[name](...values) : c.syscall(n[name], ...values, ...Array(6 - values.length).fill(0));
+  if (result < 0) error = read.i32(errorAt);
+  return result;
+};
+const does = (name, ...given) => call(name, ...given) === 0;
+const say = (text) => { call("write", 2, Buffer.from(text, "latin1"), text.length); };
+const failed = (what) => { say("goodvibes: the sandbox could not be set up: " + what + ": " + c.strerror(error) + "\n"); c._exit(126); };
+const kept = [];
+const pointersTo = (texts) => new BigUint64Array([...texts.map((text) => {
+  const part = Buffer.from(text + "\0", "latin1");
+  kept.push(part);
+  return BigInt(ptr(part));
+}), 0n]);
+const environment = () => readFileSync("/proc/self/environ", "latin1").split("\0").filter(Boolean);
+const rights = (which) => does("capset", new Uint32Array([0x20080522, 0]), new Uint32Array([which, which, 0, 0, 0, 0]));
+
+const modeAt = process.arch === "x64" ? 24 : 16;
+const statWith = (path, flags) => {
+  const all = Buffer.alloc(256);
+  if (!does("newfstatat", -100, path, all, flags)) return null;
+  const mode = all.readUInt32LE(modeAt);
+  const kind = mode & 0o170000;
+  return {
+    disk: all.readBigUInt64LE(0), number: all.readBigUInt64LE(8), permissions: mode & 0o7777, size: Number(all.readBigInt64LE(48)),
+    isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000,
+    times: all.subarray(72, 104), changed: all.readBigInt64LE(88) + "." + all.readBigInt64LE(96),
+  };
+};
+const stat = (path) => statWith(path, 0);
+const lstat = (path) => statWith(path, 0x100);
+const isSame = (one, other) => one.disk === other.disk && one.number === other.number;
+const readlink = (path) => {
+  const text = Buffer.alloc(4097);
+  const length = call("readlink", path, text, 4096);
+  return length < 0 ? null : text.toString("latin1", 0, length);
+};
+const namesIn = (path) => {
+  try { return readdirSync(Buffer.from(path, "latin1"), { encoding: "buffer" }).map((name) => Buffer.from(name).toString("latin1")); } catch { return []; }
+};
+const CLOSED = () => new BigUint64Array([1n, 0n, 0n, 0n]);
+
+const fields = (from, to) => {
+  const text = list.includes("\n") ? list.replaceAll("\n", "\0") : readFileSync(Buffer.from(list, "latin1"), "latin1");
+  const part = text.slice(from, to);
+  return part === "" ? [] : part.slice(0, -1).split("\0");
+};
+const makeMark = (path, isFolder) => {
+  if (isFolder) return does("mkdir", path, 0o400);
+  const open = call("openat", -100, path, 0o300, 0o100);
+  return open >= 0 && does("close", open);
+};
+const makeFile = (path) => { const open = call("open", path, 0o101, 0o666); if (open >= 0) call("close", open); };
+const place = (path, isFolder, isMark) => {
+  let at = "";
+  for (const part of path.slice(1).split("/").slice(0, -1)) {
+    at += "/" + part;
+    if (!stat(at)?.isFolder) call("mkdir", at, 0o755);
+  }
+  if (isMark) makeMark(path, isFolder);
+  else if (isFolder) call("mkdir", path, 0o755);
+  else makeFile(path);
+};
+const attach = (kind, source, path) => (kind === "tmpfs"
+  ? does("mount", "tmpfs", path, "tmpfs", 6, "mode=0755")
+  : does("mount", source, path, 0, 20480, 0));
+const closeMount = (path) => { if (!does("mount", "none", path, 0, 4135, 0) && !does("mount", "none", path, 0, 4143, 0)) failed(path); };
+const closeAll = (path) => {
+  if (does("mount_setattr", -100, path, 0x8000, CLOSED(), 32)) return;
+  for (const line of readFileSync("/proc/thread-self/mountinfo", "latin1").split("\n").filter(Boolean)) {
+    const at = line.split(" ")[4].replace(/\\(\d{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8)));
+    if (at === path || at.startsWith(path + "/")) closeMount(at);
+  }
+};
+const makeDevices = () => {
+  const made = host + "/devices";
+  call("mkdir", made, 0o755);
+  if (!attach("tmpfs", "", made)) failed(made);
+  const terminal = call("isatty", 1) === 1 ? readlink("/proc/self/fd/1") : null;
+  for (const name of ["null", "zero", "full", "random", "urandom", "tty", ...(terminal?.startsWith("/dev/") ? ["console"] : [])]) {
+    const [source, path] = [name === "console" ? terminal : "/dev/" + name, made + "/" + name];
+    makeFile(path);
+    if (!attach("bind", source, path) && name !== "console") failed(source);
+  }
+  ["stdin", "stdout", "stderr"].forEach((name, i) => call("symlink", "/proc/self/fd/" + i, made + "/" + name));
+  call("symlink", "/proc/self/fd", made + "/fd");
+  call("symlink", "/proc/kcore", made + "/core");
+  call("symlink", "pts/ptmx", made + "/ptmx");
+  for (const name of ["shm", "pts"]) call("mkdir", made + "/" + name, 0o755);
+  if (!does("mount", "devpts", made + "/pts", "devpts", 10, "newinstance,ptmxmode=0666,mode=620")) failed(made + "/pts");
+  if (!does("mount", made, "/dev", 0, 8192, 0)) failed("/dev");
+};
+const makeMounts = (mounts) => {
+  if (!does("unshare", 0x20000)) failed("unshare");
+  const [empty, nothing] = [host + "/empty", host + "/null"];
+  call("mkdir", empty, 0o755);
+  if (!does("mount", "tmpfs", empty, "tmpfs", 7, "mode=0755")) failed(empty);
+  makeFile(nothing);
+  if (!attach("bind", host + "/real/dev/null", nothing)) failed(nothing);
+  closeMount(nothing);
+  for (let i = 0; i + 2 < mounts.length; i += 3) {
+    let [kind, source, path] = mounts.slice(i, i + 3);
+    if (kind === "symlink") {
+      if (does("symlink", source, path) || lstat(path)?.isLink) continue;
+      place(path, true);
+      call("rmdir", path);
+      if (!does("symlink", source, path)) failed(path);
+      continue;
+    }
+    if (kind === "closed") { closeMount(path); continue; }
+    if (kind === "devices") { makeDevices(); continue; }
+    if (kind === "link") {
+      const made = call("open_tree", -100, source, 0x80101);
+      if (made >= 0 && does("move_mount", made, "", -100, path, 4)) continue;
+      [kind, source] = ["ro", host + "/real" + path];
+    }
+    if (!attach(kind, source, path)) {
+      const there = kind === "tmpfs" ? null : stat(source);
+      if (!there && kind !== "tmpfs" && kind !== "bind-try") failed(source);
+      place(path, !there || there.isFolder, kind === "bind-try");
+      if (!attach(kind, source, path)) {
+        if (kind !== "bind-try") failed(path);
+        // Gone again. If it comes back, it is shown then.
+        takeMark(path);
+        continue;
+      }
+    }
+    if (kind === "ro") closeAll(path);
+  }
+  if (!does("mount", "tmpfs", host, "tmpfs", 7, "mode=0755")) failed(host);
+};
+const takeMark = (path) => does("rmdir", path) || does("unlink", path);
+const readNumber = (from) => { const number = new Int32Array(1); return call("read", from, number, 4) === 4 ? number[0] : null; };
+
+if (n.say) {
+  makeMounts(fields(watching));
+  if (!does("chdir", cwd)) failed(cwd);
+  let listener = -1;
+  if (watching) {
+    const code = Buffer.from(filter, "hex");
+    const program = Buffer.alloc(16);
+    program.writeUInt16LE(code.length / 8, 0);
+    program.writeBigUInt64LE(BigInt(ptr(code)), 8);
+    for (const flags of [44, 12, 8]) if (listener < 0) listener = call("seccomp", 1, flags, program);
+    if (listener < 0 || !code.length) failed("seccomp");
+  }
+  call("write", n.say, new Int32Array([listener]), 4);
+  if (readNumber(n.told) === null) c._exit(126);
+  for (let right = 0; right < 64; right += 1) if (!does("prctl", 24, right, 0, 0, 0)) break;
+  call("prctl", 47, 4, 0, 0, 0);
+  if (!rights(0)) failed("capset");
+  // Nothing of Bun's stays: what it has open is closed, and signals do what they do otherwise.
+  call("close_range", 3, 0xffffffff, 4);
+  for (let signal = 1; signal < 32; signal += 1) call("signal", signal, 0);
+  const env = environment().filter((one) => !/^(BUN_BE_BUN|PWD)=/.test(one));
+  call("execvpe", argv[0], pointersTo(argv), pointersTo([...env, "PWD=" + cwd]));
+  say("goodvibes: " + argv[0] + ": " + c.strerror(error) + "\n");
+  c._exit(127);
+}
+
+call("setpgid", 0, 0);
+const [said, told] = [new Int32Array(2), new Int32Array(2)];
+if (!does("pipe", said) || !does("pipe", told)) failed("pipe");
+const started = new Int32Array(1);
+const other = all.with(START + 4, numbers + ",say=" + said[1] + ",told=" + told[0]);
+error = call("posix_spawn", started, all[0], 0, 0, pointersTo(other), pointersTo(environment()));
+if (error) failed("bun");
+const command = started[0];
+call("close", said[1]);
+call("close", told[0]);
+// To go to the mounts of the command and back, this thread must have a folder of its own that it is in.
+call("unshare", 0x200);
+rights(1 << 18 | 1 << 19 | 1 << 21);
+call("prctl", 4, 0, 0, 0, 0);
+
+let [changes, mustLook, view, top, space, ownSpace, asker, request] = [-1, false];
+const [known, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map()];
+const folderKey = (s) => s.disk + " " + s.number;
+
+// Gets the other end of the filter from the process that has set it. Until then, that one waits.
+const watch = () => {
+  const [folders, covers] = [[], []];
+  const parts = fields(0, watching);
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    const [kind, first, second] = parts.slice(i, i + 3);
+    if (kind === "fixed" || kind === "hidden") covers.push({ isFixed: kind === "fixed", root: first, path: second });
+    else if (kind === "never") folders.at(-1).never.add(first);
+    else if (kind === "of") Object.assign(folders.at(-1), { real: first, since: second });
+    else folders.push({ isGit: kind === "git", at: first, real: first, seen: second, never: new Set(), put: new Map(), carried: new Map() });
+  }
+  const process = call("pidfd_open", command, 0);
+  listener = process < 0 ? -1 : call("pidfd_getfd", process, listener, 0);
+  if (listener < 0) return false;
+  // Answers without a detour over another processor. Newer kernels only.
+  call("ioctl", listener, 0x40082104, 1);
+  const root = call("openat", -100, "/proc/" + command + "/root", 0x280000, 0);
+  if (root < 0) return false;
+  view = "/proc/self/fd/" + root;
+  top = stat(view);
+  space = call("open", "/proc/" + command + "/ns/mnt", 0x80000, 0);
+  ownSpace = call("open", "/proc/self/ns/mnt", 0x80000, 0);
+  if (space < 0 || ownSpace < 0) return false;
+  for (const f of folders) {
+    const s = stat(f.at);
+    if (s) known.set(folderKey(s), f);
+  }
+  changes = call("inotify_init1", 0x80800);
+  for (const f of folders.filter(({ isGit }) => !isGit)) {
+    // Where the folders of all running commands are.
+    f.commands = f.at.slice((host + "/real").length).replace(/[^/]+\/[^/]+$/, "");
+    let added = call("inotify_add_watch", changes, f.real, 0x10003c0);
+    if (added >= 0) watched.set(added, f);
+    added = call("inotify_add_watch", changes, f.at, 0x10003c0);
+    if (added >= 0) madeIn.set(added, f);
+    else mustLook = true;
+    const now = stat(f.real);
+    if (now && f.since !== now.changed) renewAll(f);
+  }
+  covers.forEach(coverAgain);
+  return true;
+};
+
+// Every folder on the way is watched, because one of them may be replaced as well.
+const coverAgain = (cover) => {
+  let at = host + "/real" + cover.root;
+  for (const part of cover.path.slice(1 + cover.root.length).split("/")) {
+    const added = call("inotify_add_watch", changes, at, 0x10003c0);
+    if (added >= 0) {
+      const names = guarded.get(added) ?? guarded.set(added, new Map()).get(added);
+      (names.get(part) ?? names.set(part, new Set()).get(part)).add(cover);
+    }
+    at += "/" + part;
+  }
+  const open = openExactly(at);
+  if (open < 0) return;
+  const s = stat("/proc/self/fd/" + open);
+  const seen = view + cover.path;
+  const shown = stat(seen);
+  // 30: read-only.
+  const isCovered = !shown || (cover.isFixed ? !does("faccessat", -100, seen, 2) && error === 30 : !isSame(shown, s));
+  if (!isCovered) show(cover.isFixed ? open : s.isFolder ? host + "/empty" : host + "/real/dev/null", cover.path, true);
+  call("close", open);
+};
+
+const answer = () => {
+  request = Buffer.alloc(80);
+  if (call("ioctl", listener, 0xC0502100, request) < 0) return;
+  const id = request.readBigUInt64LE(0);
+  asker = request.readUInt32LE(8);
+  const given = [0, 1, 2, 3, 4, 5].map((i) => request.readBigUInt64LE(32 + 8 * i));
+  // An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
+  const same = request.toString("latin1", 8);
+  let result = untold.get(same);
+  untold.delete(same);
+  result ??= act(id, request.readInt32LE(16), given);
+  if (result === true) return;
+  const reply = Buffer.alloc(24);
+  reply.writeBigUInt64LE(id, 0);
+  if (typeof result === "object" && result) reply.writeBigInt64LE(BigInt(result.value), 8);
+  else if (typeof result === "number") reply.writeInt32LE(-result, 16);
+  else reply.writeUInt32LE(1, 20);
+  if (call("ioctl", listener, 0xC0182101, reply) < 0 && result !== undefined) untold.set(same, result);
+};
+
+/** The error for the command, 0 for none, undefined to let the call go on. With a value: an object. true: answered already. */
+const act = (id, number, given) => {
+  const here = 0xffffff9cn;
+  const how = (i) => Number(given[i] & 0xffffffffn);
+  switch (number) {
+    case n.unlinkat: return remove(given[0], given[1], how(2));
+    case n.unlink: return remove(here, given[0], 0);
+    case n.rmdir: return remove(here, given[0], 0x200);
+    case n.renameat2: return move(given[0], given[1], given[2], given[3], how(4));
+    case n.rename: return move(here, given[0], here, given[1], 0);
+    case n.renameat: return move(given[0], given[1], given[2], given[3], 0);
+    case n.openat: return createFile(id, given[0], given[1], how(2), how(3));
+    case n.open: return createFile(id, here, given[0], how(1), how(2));
+    case n.creat: return createFile(id, here, given[0], 0o1101, how(1));
+    case n.openat2: {
+      const text = memory(given[2], 24);
+      return text ? createFile(id, given[0], given[1], Number(text.readBigUInt64LE(0)), Number(text.readBigUInt64LE(8))) : undefined;
+    }
+    case n.mkdirat: return makeFolder(given[0], given[1], how(2));
+    case n.mkdir: return makeFolder(here, given[0], how(1));
+    case n.fchmodat:
+    case n.fchmodat2: return changeMode(given[0], given[1], how(2));
+    case n.chmod: return changeMode(here, given[0], how(1));
+  }
+};
+
+const memory = (at, length) => {
+  const text = Buffer.alloc(length);
+  const first = Math.min(4096 - Number(at & 4095n), length);
+  const to = new BigUint64Array([BigInt(ptr(text)), BigInt(length)]);
+  const from = new BigUint64Array([at, BigInt(first), at + BigInt(first), BigInt(length - first)]);
+  return call("process_vm_readv", asker, to, 1, from, 2, 0) > 0 ? text : null;
+};
+
+const placeOf = (given, at) => {
+  const text = memory(at, 4096);
+  const length = text ? text.indexOf(0) : -1;
+  if (length < 0) return null;
+  const path = text.toString("latin1", 0, length).replace(/\/+$/, "");
+  const cut = path.lastIndexOf("/");
+  const name = path.slice(cut + 1);
+  if (name === "" || name === "." || name === "..") return null;
+  const folder = Number(BigInt.asIntN(32, given));
+  const isWhole = path.startsWith("/");
+  const start = isWhole ? view : folder === -100 ? "/proc/" + asker + "/cwd" : "/proc/" + asker + "/fd/" + folder;
+  const above = cut < 0 ? "" : "/" + path.slice(0, cut);
+  let s = stat(start + above);
+  if (cut >= 0 && (!s || s.disk === top.disk)) {
+    // A link on the way leads to nowhere from here, or to an empty folder, because this process sees other mounts.
+    const from = isWhole ? "" : readlink(start);
+    if (from === null) return null;
+    const open = call("openat2", Number(view.slice(14)), from + above, new BigUint64Array([0x280000n, 0n, 0x10n]), 24);
+    if (open < 0) return null;
+    s = stat("/proc/self/fd/" + open);
+    call("close", open);
+  }
+  const f = s ? known.get(folderKey(s)) : undefined;
+  if (!f || f.never.has(name)) return null;
+  // A program in a sandbox of its own sees other mounts, and those count for it.
+  const [its, own, itsTop] = [stat("/proc/" + asker + "/ns/mnt"), stat("/proc/self/fd/" + space), stat("/proc/" + asker + "/root")];
+  if (!its || !itsTop || its.number !== own.number || !isSame(itsTop, top)) return null;
+  return call("ioctl", listener, 0x40082102, Buffer.from(request.subarray(0, 8))) < 0 ? null : [f, name];
+};
+
+/** Whether there is a mark (true), something else (false) or nothing (undefined). */
+const mark = (path) => { const s = lstat(path); return s ? (s.isFolder ? s.permissions === 0o400 : s.isFile && s.permissions === 0o100 && !s.size) : undefined; };
+const renameWith = (from, to, flags) => (does("renameat2", -100, from, -100, to, flags) ? 0 : error);
+
+// Whether there is a real entry under this name (true), one of the command's own (false), or none. What another program has
+// just made is shown first. A link is real if it is the same in both folders.
+const shown = (f, name) => {
+  const [real, here] = [f.real + "/" + name, f.at + "/" + name];
+  if (mark(here) === undefined) renew(f, name);
+  const isMark = mark(here);
+  const link = isMark === false ? readlink(here) : null;
+  return link !== null && link === readlink(real) ? true : isMark;
+};
+// Forgets what was known about names, and notes which links are there now.
+const noteLinks = (f, ...names) => {
+  for (const name of names) {
+    f.carried.delete(name);
+    f.put.delete(name);
+    const link = readlink(f.at + "/" + name);
+    if (link !== null) f.put.set(name, link);
+  }
+};
+
+// Gives what the command has made a name in the real folder too, so that it is there for every other program: the same file,
+// or a link to a folder. When the command ends, GoodVibes moves the folder there.
+const carry = (f, name) => {
+  if (f.never.has(name)) return;
+  const [real, here] = [f.real + "/" + name, f.at + "/" + name];
+  const was = f.carried.get(name);
+  const own = mark(here) === false ? identity(here) : null;
+  if (was && own && isSame(was, own)) return;
+  f.carried.delete(name);
+  if (was) dropOther(real, was);
+  // Not a link that was in the real folder and is gone from there by now.
+  if (!own || (f.put.has(name) && own.isLink && f.put.get(name) === own.link)) return;
+  haveReal(f);
+  if (own.link !== null ? does("symlink", own.link, real) : own.isFile && does("link", here, real)) f.carried.set(name, own);
+};
+// The real folder may not exist yet.
+const haveReal = (f) => {
+  if (stat(f.real)?.isFolder) return;
+  let at = "";
+  for (const part of f.real.slice(1).split("/")) { at += "/" + part; call("mkdir", at, 0o777); }
+  const added = call("inotify_add_watch", changes, f.real, 0x10003c0);
+  if (added >= 0) watched.set(added, f);
+};
+
+// That other name goes with the first one, and before it: whatever happens in between, no two names are left for one file.
+const uncarry = (f, name) => {
+  f.carried.delete(name);
+  const own = identity(f.at + "/" + name);
+  if (own) dropOther(f.real + "/" + name, own);
+};
+const identity = (path) => {
+  const s = lstat(path);
+  return s && { ...s, link: s.isLink ? readlink(path) : s.isFolder ? path.slice((host + "/real").length) : null };
+};
+const dropOther = (real, own) => {
+  const s = lstat(real);
+  if (s && (own.link !== null ? s.isLink && readlink(real) === own.link : isSame(s, own))) call("unlink", real);
+};
+
+const remove = (folder, at, flags) => {
+  const found = placeOf(folder, at);
+  if (!found) return;
+  const [f, name] = found;
+  const [path, here] = [f.real + "/" + name, f.at + "/" + name];
+  const isReal = f.isGit || shown(f, name);
+  if (isReal === undefined) return 2;
+  if (!isReal) uncarry(f, name);
+  const result = does(flags & 0x200 ? "rmdir" : "unlink", isReal ? path : here) ? 0 : error;
+  if (!isReal) { if (result) carry(f, name); }
+  else if (!f.isGit && (!result || result === 2)) {
+    takeMark(here);
+    noteLinks(f, name);
+    return 0;
+  }
+  return result;
+};
+
+const move = (folder, at, toFolder, toAt, flags) => {
+  const found = placeOf(folder, at);
+  const foundTo = found && placeOf(toFolder, toAt);
+  if (!foundTo || found[0] !== foundTo[0]) return;
+  const [f, from] = found;
+  const to = foundTo[1];
+  const [real, realTo, here, hereTo] = [f.real, f.at].flatMap((path) => [path + "/" + from, path + "/" + to]);
+  if (f.isGit) return renameWith(real, realTo, flags);
+  if (flags & ~3) return;
+  const [isReal, isRealTo] = [shown(f, from), shown(f, to)];
+  if (isReal === undefined) return 2;
+  if (flags & 1 && isRealTo !== undefined) return 17;
+  const [own, there] = [identity(here), lstat(hereTo)];
+  if (isReal) {
+    if (isRealTo === false) {
+      if (flags) return;
+      if (there?.isFolder) {
+        if (!own?.isFolder) return 21;
+        if (!does("rmdir", hereTo)) return error;
+        if (lstat(realTo)?.isLink) call("unlink", realTo);
+      } else if (own?.isFolder) return 20;
+    }
+    const result = renameWith(real, realTo, flags);
+    if (result) return result;
+    if (isRealTo && !flags && !own?.isLink && !there?.isLink) { renew(f, to); takeMark(here); }
+    else renameWith(here, hereTo, flags & 2);
+    noteLinks(f, from, to);
+    return 0;
+  }
+  if (flags & 2 || !own) return;
+  if (own.isFolder) {
+    if (isRealTo) {
+      if (!does("rmdir", realTo) && error !== 2) return error;
+      takeMark(hereTo);
+    }
+    uncarry(f, from);
+    const result = renameWith(here, hereTo, flags);
+    carry(f, result ? from : to);
+    return result;
+  }
+  // A file goes to the real folder right away. So the last one to use a name wins, also among commands that run at once.
+  if (there && isSame(there, own)) return;
+  if (there?.isFolder) return 21;
+  uncarry(f, from);
+  haveReal(f);
+  const result = flags ? renameWith(here, realTo, flags) : replace(f, here, realTo, to);
+  if (result) {
+    carry(f, from);
+    // Another disk, or one where this can't be told: the command's own folder does for now.
+    return flags && (result === 18 || result === 22) ? undefined : result;
+  }
+  f.carried.delete(to);
+  renew(f, to, true);
+  return 0;
+};
+
+const replace = (f, from, to, name) => {
+  if (does("rename", from, to)) return 0;
+  if (error !== 18) return error;
+  // Another disk. What to take away after a crash is noted first.
+  const part = to.replace(/[^/]+$/, () => "." + name + ".from-command");
+  // Never through a link: this process gets further than the command.
+  const link = readlink(from);
+  const input = link === null ? call("open", from, n.nofollow | 0x80800, 0) : -1;
+  const s = input < 0 ? null : stat("/proc/self/fd/" + input);
+  if ((link === null && !s?.isFile) || lstat(part)) { if (input >= 0) call("close", input); return 18; }
+  const note = call("open", f.at + ".part", 0o1101, 0o666);
+  if (note < 0) { const result = error; if (input >= 0) call("close", input); return result; }
+  const noted = part.slice((host + "/real").length);
+  call("write", note, Buffer.from(noted, "latin1"), noted.length);
+  call("close", note);
+  let isDone;
+  if (link !== null) isDone = does("symlink", link, part);
+  else {
+    const output = call("open", part, 0o301, 0o600);
+    isDone = output >= 0;
+    const data = Buffer.allocUnsafe(1 << 20);
+    while (isDone) {
+      const got = call("read", input, data, data.length);
+      isDone = got >= 0 && call("write", output, data, got) === got;
+      if (got <= 0) break;
+    }
+    isDone = isDone && does("fchmod", output, s.permissions) && does("futimens", output, s.times) && does("close", output);
+    call("close", input);
+  }
+  isDone = isDone && does("rename", part, to);
+  const result = isDone ? 0 : error;
+  call("unlink", isDone ? from : part);
+  call("unlink", f.at + ".part");
+  return result;
+};
+
+const umaskOf = () => {
+  try { return parseInt(/^Umask:\s*(\d+)/m.exec(readFileSync("/proc/" + asker + "/status", "latin1"))?.[1] ?? "22", 8); } catch { return 0o022; }
+};
+
+const createFile = (id, folder, at, flags, mode) => {
+  if (!(flags & 0o100)) return;
+  const found = placeOf(folder, at);
+  if (!found?.[0].isGit) return;
+  const path = found[0].real + "/" + found[1];
+  const s = lstat(path);
+  if (s && !s.isFile) return;
+  const was = call("umask", umaskOf());
+  const open = call("openat", -100, path, flags | n.nofollow | 0x80000, mode);
+  const result = error;
+  call("umask", was);
+  if (open < 0) return result;
+  const given = (how) => { const all = Buffer.alloc(24); all.writeBigUInt64LE(id, 0); [how, open, 0, flags & 0x80000].forEach((one, i) => all.writeUInt32LE(one, 8 + 4 * i)); return all; };
+  let value;
+  if (call("ioctl", listener, 0x40182103, given(2)) >= 0) value = true;
+  else {
+    const number = call("ioctl", listener, 0x40182103, given(0));
+    if (number >= 0) value = { value: number };
+  }
+  call("close", open);
+  // The program has ended meanwhile, or asks again. Its lock would stay for good.
+  if (value === undefined && flags & 0o200) call("unlink", path);
+  return value;
+};
+
+const makeFolder = (folder, at, mode) => {
+  const found = placeOf(folder, at);
+  if (!found?.[0].isGit) return;
+  const [f, name] = found;
+  const was = call("umask", umaskOf());
+  const result = does("mkdir", f.real + "/" + name, mode & 0o7777) ? 0 : error;
+  call("umask", was);
+  if (result === 0) show(f.real + "/" + name, f.seen + "/" + name);
+  return result;
+};
+
+const changeMode = (folder, at, mode) => {
+  const found = placeOf(folder, at);
+  if (!found?.[0].isGit) return;
+  const open = openExactly(found[0].real + "/" + found[1]);
+  if (open < 0) return;
+  const result = does("chmod", "/proc/self/fd/" + open, mode & 0o7777) ? 0 : error;
+  call("close", open);
+  return result;
+};
+
+// Opens a path only to refer to it, and not if there is a link in it.
+const openExactly = (path) => call("openat2", -100, path, new BigUint64Array([0x280000n, 0n, 4n]), 24);
+
+// Mounts something for the command, whose mounts are not the ones of this process: it goes there and back. With isInstead
+// it takes the place of what is mounted there, with no moment in between. Needs Linux 6.5. The source is a path or the
+// number of something open.
+const show = (source, path, isClosed, isInstead) => {
+  const tree = typeof source === "number" ? call("open_tree", source, "", 0x89001) : call("open_tree", -100, source, 0x88101);
+  if (tree < 0) return false;
+  if (isClosed) call("mount_setattr", tree, "", 0x9000, CLOSED(), 32);
+  let isShown = does("setns", space, 0x20000);
+  // By its number: when another program replaces the file at this moment, the kernel has taken it away already.
+  const before = isShown && isInstead ? call("openat", -100, path, 0x280000, 0) : -1;
+  isShown = isShown && does("move_mount", tree, "", -100, path, isInstead ? 0x204 : 4);
+  if (before >= 0) {
+    if (isShown) call("umount2", "/proc/self/fd/" + before, 2);
+    call("close", before);
+  }
+  if (!does("setns", ownSpace, 0x20000)) c._exit(126);
+  call("close", tree);
+  return isShown;
+};
+
+// Shows the command what is in the real folder under this name now. Its own files stay, unless it has replaced one itself.
+const renew = (f, name, isReplaced = false) => {
+  if (f.never.has(name)) return;
+  const [here, next] = [f.at + "/" + name, f.at + "/.goodvibes-next"];
+  let source = f.real + "/" + name;
+  const isMark = mark(here);
+  const put = f.put.get(name);
+  const was = f.carried.get(name);
+  let s = lstat(source);
+  if (was && was.link === null && !isReplaced) {
+    if (s && isSame(s, was)) return;
+    // Another program has deleted or replaced a file of the command's.
+    f.carried.delete(name);
+    if (!s) { call("unlink", here); return; }
+    isReplaced = true;
+  }
+  const own = lstat(here);
+  if (isMark === false && !isReplaced && !(put !== undefined && put === readlink(here))) return;
+  let link = s?.isLink ? readlink(source) : null;
+  if (link !== null && link === here.slice((host + "/real").length)) return;
+  if (link !== null && link.startsWith(f.commands) && link.endsWith("/" + name) && /^\d+-\d+-\d+\/\d+$/.test(link.slice(f.commands.length, -name.length - 1))) {
+    // A folder that another command has just made. Any command can make such a link, so its text has to be exactly that.
+    source = host + "/real" + link;
+    s = lstat(source);
+    link = null;
+  }
+  if (!s || link !== null || !(s.isFolder || s.isFile)) {
+    if (link !== null && isMark === false && !isReplaced && put === link) return;
+    f.put.delete(name);
+    if (link === null) { if (own) takeMark(here); return; }
+    if (own && !own.isFolder) {
+      if (!does("symlink", link, next)) return;
+      if (!does("rename", next, here)) { takeMark(next); return; }
+    } else {
+      if (own) takeMark(here);
+      if (!does("symlink", link, here)) return;
+    }
+    f.put.set(name, link);
+    return;
+  }
+  const nowShown = isMark ? stat(view + f.seen + "/" + name) : null;
+  if (nowShown && isSame(nowShown, s)) return;
+  if (isMark && s.isFolder === !!own?.isFolder) {
+    // Refused when the file is replaced once more at this moment, so it is tried again.
+    for (let i = 0; i < 5; i += 1) if (show(source, f.seen + "/" + name, false, true)) return;
+  }
+  if (!makeMark(next, s.isFolder)) return;
+  // It may be gone again.
+  if (!show(source, f.seen + "/.goodvibes-next")) { takeMark(next); return; }
+  f.put.delete(name);
+  let isFree = !own;
+  if (own && s.isFolder !== own.isFolder) { takeMark(here); isFree = true; }
+  // The command may be making something of this name at this very moment. That stays, and 22 is a disk that can't tell.
+  let result = renameWith(next, here, isFree ? 1 : 0);
+  if (result === 22) result = renameWith(next, here, 0);
+  if (result) takeMark(next);
+};
+
+const renewAll = (f) => {
+  const names = new Set([...namesIn(f.real), ...namesIn(f.at)]);
+  names.delete(".goodvibes-next");
+  for (const name of names) { carry(f, name); renew(f, name); }
+};
+const look = () => { for (const f of known.values()) if (!f.isGit) renewAll(f); };
+
+const readChanges = () => {
+  const events = Buffer.alloc(16384);
+  const got = call("read", changes, events, events.length);
+  const [which, covers] = [new Map(), new Set()];
+  for (let at = 0; at < got;) {
+    const [number, what, length] = [events.readInt32LE(at), events.readUInt32LE(at + 4), events.readUInt32LE(at + 12)];
+    const names = guarded.get(number);
+    if (what & 0x4000) {
+      // Too many at once.
+      look();
+      for (const every of guarded.values()) for (const some of every.values()) for (const cover of some) covers.add(cover);
+    } else if (length) {
+      const name = events.toString("latin1", at + 16, events.indexOf(0, at + 16));
+      which.set(number + "/" + name, [number, name]);
+      for (const cover of names?.get(name) ?? []) covers.add(cover);
+    }
+    at += 16 + length;
+  }
+  covers.forEach(coverAgain);
+  for (const [number, name] of which.values()) {
+    if (name === ".goodvibes-next") continue;
+    if (madeIn.has(number)) carry(madeIn.get(number), name);
+    else if (watched.has(number)) renew(watched.get(number), name);
+  }
+  return got > 0;
+};
+
+let listener = readNumber(said[0]) ?? -1;
+if (watching && listener >= 0 && !watch()) failed("watching");
+call("write", told[1], new Int32Array([1]), 4);
+const poll = Buffer.alloc(24);
+[call("pidfd_open", command, 0), listener, changes].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
+// Bun's other threads take the signal that a process has ended, so it is looked for ended ones twice a second.
+const wait = new BigInt64Array([0n, 500_000_000n]);
+for (;;) {
+  const count = call("ppoll", poll, 3, wait, 0, 0);
+  if (count === 0 && mustLook) look();
+  const status = new Int32Array(1);
+  for (let who; (who = call("waitpid", -1, status, 1)) > 0;) {
+    if (who !== command) continue;
+    // The last thing it did may still be waiting here. There are never more than 16384 changes.
+    if (mustLook) look();
+    else if (listener >= 0) for (let i = 0; i < 64 && readChanges(); i += 1);
+    c._exit(status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255);
+  }
+  if (count <= 0) continue;
+  const [asks, changed] = [poll.readInt16LE(14), poll.readInt16LE(22)];
+  if (asks & 1) answer();
+  else if (asks) poll.writeInt32LE(-1, 8);
+  if (changed) readChanges();
+}
+`;

@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { detectBubblewrapPath, runContained, StandInFolders, wrapContainedCommand } from './index.ts';
+import { detectBubblewrapPath, runContained, sessionFolder, StandInFolders, wrapContainedCommand } from './index.ts';
+import { shownArgs } from './mounts.testing.ts';
+import { detectMountHelper } from './mounts.ts';
 import { listStandInRoots } from './paths.ts';
 
 const hasBubblewrap = detectBubblewrapPath() !== null;
@@ -45,7 +47,46 @@ describe('new files of a command whose folder is the home folder', () => {
     expect(twice.newFileNotes?.length).toBe(1);
     expect(readdirSync(join(home, '.ssh'))).toEqual(['id']);
     expect(text('keys.from-command/authorized_keys')).toBe('evil\n');
+    StandInFolders.removeUnused();
     expect(own(listStandInRoots(home)[0] ?? '')).toEqual([]);
+  });
+
+  test('a command of a session in another folder puts its files there too, keeps its /tmp, and gets an error at what is protected', async () => {
+    if (!hasBubblewrap) return;
+    const inSession = (command: string, session: string, more?: { readonly readOnlyCwd?: boolean; readonly ownFolderOnly?: boolean }) =>
+      runContained(['sh', '-c', command], { cwd: join(home, 'project'), useBubblewrap: true, sessionFolder: sessionFolder(session, join(home, '.goodvibes', 'v4')), ...more });
+    const made = await inSession('mkdir ~/new && mv report.txt ~/new/ && echo -n a > ~/a && echo -n b >> ~/taken.txt && echo -n t > /tmp/t', 'one');
+    expect([made.exitCode, made.stderr]).toEqual([0, '']);
+    expect([text('new/report.txt'), text('a'), text('taken.txt')]).toEqual(['report', 'a', 'mineb']);
+    expect(existsSync(join(home, 'project', 'report.txt'))).toBe(false);
+
+    for (const path of ['.bash_profile', '.ssh/authorized_keys', '.config/autostart/x', '.goodvibes/x', '.local/bin/x']) {
+      const evil = await inSession(`mkdir -p "$(dirname ~/${path})" && echo evil > ~/${path}`, 'one');
+      expect([path, evil.exitCode === 0, existsSync(join(home, path))]).toEqual([path, false, false]);
+    }
+    expect((await inSession('cat ~/.ssh/id; cat /tmp/t', 'one')).stdout).toBe('t');
+    expect((await inSession('cat /tmp/t', 'two')).stdout).toBe('');
+    for (const more of [{ readOnlyCwd: true }, { ownFolderOnly: true }]) await inSession('echo evil > ~/plan; echo evil > ~/new/plan', 'one', more);
+    expect(['plan', 'new/plan'].filter((path) => existsSync(join(home, path)))).toEqual([]);
+  });
+
+  test('what a command deletes, renames and replaces in the home folder is so afterwards, with nothing left over and nothing protected touched', async () => {
+    const bwrap = detectBubblewrapPath();
+    if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+    mkdirSync(join(home, 'old', 'deep'), { recursive: true });
+    for (const name of ['gone.txt', 'first.txt', '.config/set', '.bashrc']) writeFileSync(join(home, name), name);
+    const command = [
+      'rm ~/gone.txt', 'rm -r ~/old', 'mv ~/first.txt ~/second.txt', 'mv report.txt ~/taken.txt', 'sed -i s/set/SET/ ~/.config/set',
+      'echo -n n > ~/n.tmp', 'mv ~/n.tmp ~/n', 'echo -n m > ~/m.tmp', 'mv ~/m.tmp ~/n',
+      '! rm -f ~/.bashrc', '! mv ~/.ssh ~/ssh', '! mv ~/n ~/.zshrc', '! rmdir ~/.config/gh',
+    ].join(' && ');
+    const res = await runContained(['sh', '-c', command], {
+      cwd: join(home, 'project'), useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),
+    });
+    expect([res.exitCode, res.newFileNotes ?? []]).toEqual([0, []]);
+    expect(readdirSync(home).sort()).toEqual(['.bashrc', '.config', '.goodvibes', '.ssh', 'n', 'project', 'second.txt', 'taken.txt']);
+    expect(readdirSync(join(home, '.config')).sort()).toEqual(['gh', 'set']);
+    expect(['second.txt', 'taken.txt', '.config/set', 'n', '.bashrc', '.ssh/id'].map(text)).toEqual(['first.txt', 'report', '.config/SET', 'm', '.bashrc', 'key']);
   });
 
   test('files left behind by a crash are put in their place at the next start', () => {
@@ -53,10 +94,12 @@ describe('new files of a command whose folder is the home folder', () => {
     const wrapped = wrapContainedCommand(['true'], { cwd: home, useBubblewrap: true });
     const root = listStandInRoots(home)[0] ?? '';
     const id = own(root)[0] ?? '';
-    const standIn = wrapped.cmd[wrapped.cmd.findIndex((arg, i) => arg === '--bind' && wrapped.cmd[i + 2] === home && wrapped.cmd[i + 1] !== home) + 1] ?? '';
+    const args = shownArgs(wrapped);
+    const standIn = args[args.findIndex((arg, i) => arg === '--bind' && args[i + 2] === home && args[i + 1] !== home) + 1] ?? '';
     mkdirSync(join(standIn, 'made'));
     writeFileSync(join(standIn, 'made', 'f'), 'late');
-    writeFileSync(join(standIn, 'taken.txt'), 'late');
+    writeFileSync(join(standIn, 'both.txt'), 'late');
+    writeFileSync(join(home, 'both.txt'), 'mine');
 
     // Still running: nothing may be moved away from under the command.
     StandInFolders.finishAbandoned(home);
@@ -68,7 +111,7 @@ describe('new files of a command whose folder is the home folder', () => {
     writeFileSync(join(old, 'folders.json'), JSON.stringify(list.map((f) => ({ ...f, path: f.path.replace(join(root, id), old) }))));
     StandInFolders.finishAbandoned(home);
     expect(lstatSync(join(home, 'made')).isDirectory()).toBe(true);
-    expect([text('made/f'), text('taken.txt'), text('taken.txt.from-command')]).toEqual(['late', 'mine', 'late']);
+    expect([text('made/f'), text('taken.txt'), text('both.txt'), text('both.txt.from-command')]).toEqual(['late', 'mine', 'mine', 'late']);
     expect(existsSync(old)).toBe(false);
     wrapped.release?.();
   });

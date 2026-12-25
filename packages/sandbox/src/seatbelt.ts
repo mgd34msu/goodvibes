@@ -40,6 +40,8 @@ export function buildSeatbeltProfile(
   extra?: {
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
+    /** Folders to write to that lie in one of `extraRoBinds`, with what stays fixed in them. */
+    readonly writableInRo?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
     /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
     readonly programFolders?: readonly string[] | undefined;
@@ -47,6 +49,10 @@ export function buildSeatbeltProfile(
     readonly around?: readonly string[] | undefined;
     /** The folder of `gitIdentityFolder`: it lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly gitIdentity?: string | undefined;
+    /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
+    readonly ownFolders?: readonly string[] | undefined;
+    /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
+    readonly isSessionTmp?: boolean | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
   },
@@ -236,6 +242,7 @@ export function buildSeatbeltProfile(
 
   // What is denied in them stays denied: those rules come later.
   const aroundVariants = (extra?.around ?? []).flatMap((p) => macPathVariants(p));
+  const ownFolderVariants = (extra?.ownFolders ?? []).flatMap((p) => macPathVariants(p));
   const readAllowSubpaths = [
     ...new Set([
       '/usr',
@@ -264,6 +271,7 @@ export function buildSeatbeltProfile(
       ...extraRwVariants,
       ...(extra?.programFolders ?? []).flatMap((p) => filterExtraBind(p, true)),
       ...aroundVariants,
+      ...ownFolderVariants,
     ]),
   ];
   if (homeRoots.length > 0) {
@@ -352,7 +360,7 @@ export function buildSeatbeltProfile(
   const writeAllowExpr = [
     ...(cwdIsReadOnly ? [] : cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`)),
     ...tmpVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
-    ...extraRwVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...[...extraRwVariants, ...ownFolderVariants].map((p) => `(subpath "${escapeSbplString(p)}")`),
     '(literal "/dev/null")',
     '(literal "/dev/zero")',
     '(literal "/dev/dtracehelper")',
@@ -370,6 +378,7 @@ export function buildSeatbeltProfile(
     ? [`(allow file-read* ${worktreeReadTargets.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
     : [];
   const worktreeWriteCarveOut = isGoodVibesWorktree && !cwdIsReadOnly ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
+  const sessionTmpVariants = (extra?.isSessionTmp ? tmpVariants : []).map(escapeSbplString);
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
@@ -386,6 +395,18 @@ export function buildSeatbeltProfile(
     const escaped = escapeSbplString(target);
     extraRoDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
   }
+  const fixedInWritable: string[] = [];
+  for (const { path, fixed } of cwdIsReadOnly ? [] : extra?.writableInRo ?? []) {
+    const variants = filterExtraBind(path, false);
+    if (variants.length === 0) continue;
+    const fixedVariants = fixed.flatMap((p) => macPathVariants(p));
+    fixedInWritable.push(...fixedVariants);
+    extraRoDenyWriteRules.push(
+      `(allow file-write* ${variants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`,
+      ...variants.map((p) => `(deny file-write-unlink (literal "${escapeSbplString(p)}"))`),
+      ...fixedVariants.map((p) => `(deny file-write* (subpath "${escapeSbplString(p)}") (literal "${escapeSbplString(p)}"))`),
+    );
+  }
 
   // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
   // macOS Sandbox.kext checks `file-write-unlink` only on the renamed directory itself, not on denied descendants.
@@ -396,6 +417,7 @@ export function buildSeatbeltProfile(
       ...(cwdIsReadOnly ? [] : cwdVariants),
       ...tmpVariants,
       ...extraRwVariants,
+      ...ownFolderVariants,
     ]),
   ];
   const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
@@ -407,6 +429,7 @@ export function buildSeatbeltProfile(
     ...emittedOtherTargets,
     ...emittedWriteOnlyTargets,
     ...roWriteDenyTargets,
+    ...fixedInWritable,
   ];
   for (const deniedTarget of allDeniedWriteTargets) {
     if (!isStrictlyInsideWritableAllowRoot(deniedTarget)) continue;
@@ -423,10 +446,10 @@ export function buildSeatbeltProfile(
     }
   }
 
-  const cwdIsAtOrAboveHome = homeVariants.length > 0 && cwdVariants.some((cv) =>
-    homeVariants.some((hv) => isPathAtOrInside(hv, cv, true)),
+  const homeIsShown = homeVariants.length > 0 && [...cwdVariants, ...ownFolderVariants].some((shown) =>
+    homeVariants.some((hv) => isPathAtOrInside(hv, shown, true)),
   );
-  const homeMaskReadDenyRules = !cwdIsAtOrAboveHome && homeVariants.length > 0
+  const homeMaskReadDenyRules = !homeIsShown && homeVariants.length > 0
     ? homeVariants
       .filter((hv) => !isProtectedCoverRoot(hv, true))
       .map((hv) => `(deny file-read* (subpath "${escapeSbplString(hv)}"))`)
@@ -484,6 +507,11 @@ export function buildSeatbeltProfile(
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
     ...worktreeReadCarveOut,
+    // Programs look at every folder above it to find its real path.
+    ...sessionTmpVariants.flatMap((p) => [
+      `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`,
+      `(allow file-read* (subpath "${p}"))`,
+    ]),
     ...(extra?.gitIdentity
       ? [`(allow file-read* ${macPathVariants(extra.gitIdentity).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
       : []),
@@ -491,6 +519,8 @@ export function buildSeatbeltProfile(
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,
     ...worktreeWriteCarveOut,
+    // The folder itself stays for the next command.
+    ...sessionTmpVariants.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...extraRoDenyWriteRules,
     ...otherDenyWriteRules,
     ...ancestorUnlinkDenyRules,

@@ -28,7 +28,6 @@ import { createSecretsModule, type EncryptedSecretsStore } from '@goodvibes/secr
 import {
   createVcsGitModule,
   createWorktree,
-  DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
   diffWorktree,
   execHardenedGit,
   folderInRepository,
@@ -62,6 +61,7 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
+import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
@@ -86,6 +86,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
+import { keepInSession } from './safety-checkpoints.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -504,6 +505,7 @@ export function populateOptInCatalog(deps: {
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
+    commandFolder: (sid) => commandFolder({ engine, sink, policy, dataDir }, sid),
     isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other',
     isKnownSession: (sid) => {
       const s = sink.getSession(sid);
@@ -1292,16 +1294,15 @@ export async function registerCoreAndBuiltinModules(deps: {
                         : undefined;
                     const takenBack = forceFsOnly
                       ? undefined
-                      : turnsToTakeBack(sink.listMessages(sessionId), {
-                          ...(explicitRollbackTurns === undefined && trackedCp.turnId ? { turnId: trackedCp.turnId } : {}),
-                          turns: explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
-                        });
-                    const effectiveRollbackTurns = Math.min(100, takenBack?.turns ?? explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS);
+                      : turnsToTakeBack(sink.listMessages(sessionId), explicitRollbackTurns === undefined ? trackedCp : { turns: explicitRollbackTurns });
+                    const foundTurns = takenBack?.turns ?? explicitRollbackTurns;
+                    // Undefined when only the files go back.
+                    const rollbackTurns = forceFsOnly || foundTurns === undefined ? undefined : Math.min(100, foundTurns);
                     const forwardedInput = rec
                       ? {
                           ...rec,
                           cwd: restoreDirs[0]!,
-                          ...(!forceFsOnly ? { rollbackTurns: effectiveRollbackTurns } : {}),
+                          ...(rollbackTurns === undefined ? { forceFilesystemOnly: true } : { rollbackTurns }),
                         }
                       : input;
                     // A checkpoint of 4.3.0 can cover several folders of the session: they are put back together or not at all.
@@ -1310,13 +1311,11 @@ export async function registerCoreAndBuiltinModules(deps: {
                         ...gitOptions,
                         groupId: trackedCp.groupId ?? trackedCp.id,
                         entries: restoreDirs.map((cwd) => ({ cwd, checkpoint: trackedCp })),
-                        ...(forceFsOnly
+                        ...(rollbackTurns === undefined
                           ? {}
-                          : { rollbackDriver: () => rollbackDriverForSession(sessionId, effectiveRollbackTurns) }),
+                          : { rollbackDriver: () => rollbackDriverForSession(sessionId, rollbackTurns) }),
+                        keepSafetyCheckpoints: keepInSession({ sink, live }, sessionId),
                       });
-                      for (const checkpoint of group.safetyCheckpoints) {
-                        ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, sessionId);
-                      }
                       const safetyCheckpoint = group.safetyCheckpoints[0];
                       return {
                         checkpointId,
@@ -1339,7 +1338,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
                       throw new Error(`Cannot commit checkpoint restore for session "${sessionId}": status changed to "${liveSess.status}"`);
                     }
-                    const shouldEvictDriverSession = !forceFsOnly && !res?.driverRolledBack;
+                    const shouldEvictDriverSession = rollbackTurns !== undefined && !res?.driverRolledBack;
                     const liveDs = activeDriverSessions.get(sessionId);
                     const closing = shouldEvictDriverSession
                       ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)

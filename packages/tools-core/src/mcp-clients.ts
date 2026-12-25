@@ -11,6 +11,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   resolveSafeServiceDestination,
+  signalCommand,
   wrapContainedCommand,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -859,6 +860,7 @@ export class McpStdioPluginClient extends McpClientBase {
   protected readonly riskClass = 'exec';
   private proc?: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
   private mcpTmpDir?: string | undefined;
+  private sandboxedWithBwrap = false;
   private teardownPromise?: Promise<void> | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
@@ -867,10 +869,7 @@ export class McpStdioPluginClient extends McpClientBase {
   private lastErrorOutput = '';
 
   private killProcessGroup(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, sig: NodeJS.Signals): void {
-    if (process.platform !== 'win32' && proc.pid > 0) {
-      try { process.kill(-proc.pid, sig); } catch { /* not a process group leader */ }
-    }
-    try { proc.kill(sig); } catch { /* exited */ }
+    signalCommand(proc, sig, this.sandboxedWithBwrap);
   }
 
   private beginProcTeardown(
@@ -949,6 +948,7 @@ export class McpStdioPluginClient extends McpClientBase {
         isolateNetwork: this.config.isolateNetwork,
         ownFolderOnly: true,
         privateTmpDir: mcpTmpDir,
+        isDetached: true,
       });
       release = wrapped.release;
       // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
@@ -958,22 +958,8 @@ export class McpStdioPluginClient extends McpClientBase {
         keepHostTmpDir = false;
         try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
-      let spawnCmd: string[] = [...wrapped.cmd];
-      if (!wrapped.sandboxedWithBwrap && process.platform !== 'win32') {
-        const setsidBin = process.platform === 'linux' ? Bun.which('setsid') : null;
-        if (setsidBin) {
-          spawnCmd = [setsidBin, '-w', '--', ...wrapped.cmd];
-        } else {
-          const pythonBin = Bun.which('python3');
-          const perlBin = !pythonBin ? Bun.which('perl') : null;
-          if (pythonBin) {
-            spawnCmd = [pythonBin, '-c', 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])', ...wrapped.cmd];
-          } else if (perlBin) {
-            spawnCmd = [perlBin, '-MPOSIX', '-e', 'POSIX::setsid(); exec(@ARGV) or die $!', '--', ...wrapped.cmd];
-          }
-        }
-      }
-      proc = Bun.spawn(spawnCmd, {
+      this.sandboxedWithBwrap = wrapped.sandboxedWithBwrap;
+      proc = Bun.spawn([...wrapped.cmd], {
         cwd: this.config.cwd,
         env: buildSanitizedEnv(process.env, {
           ...(this.config.env ?? {}),
@@ -984,6 +970,7 @@ export class McpStdioPluginClient extends McpClientBase {
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
+        detached: true,
       });
     } catch (err) {
       release?.();

@@ -545,6 +545,7 @@ export async function handleMcpServeCommand(input: {
           allowed: dec.action === 'allow',
           reason: dec.reason,
           ...(dec.action !== 'deny' && dec.isolateNetwork !== undefined ? { isolateNetwork: dec.isolateNetwork } : {}),
+          isReadOnlySession: mcpMode === 'plan',
         };
       },
       onToolResult: (info) => {

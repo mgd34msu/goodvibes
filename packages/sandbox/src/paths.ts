@@ -179,6 +179,16 @@ export function isPathStrictlyInside(candidate: string, ancestor: string, caseIn
   return rel !== '' && !escapesRelative(rel);
 }
 
+/** Whether a path is one of these folders or lies in one. Goes up from the path, so the number of folders costs nothing. */
+export function isInOneOf(path: string, folders: ReadonlySet<string>): boolean {
+  let at = isPlainPath(path) ? path : resolve(path);
+  for (;;) {
+    if (folders.has(at)) return true;
+    if (at === '/') return false;
+    at = at.slice(0, at.lastIndexOf('/')) || '/';
+  }
+}
+
 export function escapesRelative(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
 }

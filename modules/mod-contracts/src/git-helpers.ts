@@ -18,7 +18,8 @@ import {
   filesHiddenFromStatus,
   GitHardeningError,
   inspectSubmodules,
-  prepareGit,
+  type PreparedGit,
+  withPreparedGit,
 } from '@goodvibes/vcs-git';
 import {
   MAX_PROOF_FILE_BYTES,
@@ -181,22 +182,35 @@ function buildHardenedContractGitEnv(): Record<string, string> {
   return buildHardenedGitEnv(sanitizedEnv);
 }
 
-async function runHardenedGit(
-  safeWorktreePath: string,
-  args: readonly string[],
-  opts?: {
-    readonly timeoutMs?: number | undefined;
-    readonly maxOutputBytes?: number | undefined;
-    readonly requireOsContainment?: boolean | undefined;
-    readonly writableGitDirs?: boolean | undefined;
-    readonly extraEnv?: Readonly<Record<string, string>> | undefined;
-  },
-): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly exitCode: number; readonly truncated: boolean }> {
-  const requireContainment = Boolean(opts?.requireOsContainment);
+interface HardenedGitOptions {
+  readonly timeoutMs?: number | undefined;
+  readonly maxOutputBytes?: number | undefined;
+  readonly requireOsContainment?: boolean | undefined;
+  readonly writableGitDirs?: boolean | undefined;
+  readonly extraEnv?: Readonly<Record<string, string>> | undefined;
+}
+
+interface HardenedGitResult {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+  readonly truncated: boolean;
+}
+
+function runHardenedGit(safeWorktreePath: string, args: readonly string[], opts?: HardenedGitOptions): Promise<HardenedGitResult> {
   const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
-  const { hardenedArgs, filters } = await prepareGit(safeWorktreePath, args, gitEnv, { contained: requireContainment });
+  return withPreparedGit(safeWorktreePath, args, gitEnv, { contained: Boolean(opts?.requireOsContainment) }, (prepared) =>
+    runPreparedGit(safeWorktreePath, prepared, opts));
+}
+
+async function runPreparedGit(
+  safeWorktreePath: string,
+  { hardenedArgs, hardenedEnv, filters }: PreparedGit,
+  opts: HardenedGitOptions | undefined,
+): Promise<HardenedGitResult> {
+  const requireContainment = Boolean(opts?.requireOsContainment);
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
-  const hardenedEnv = { ...gitEnv, ...filters.env };
   const timeoutMs = opts?.timeoutMs ?? 10_000;
   const maxOutputBytes = opts?.maxOutputBytes ?? 256 * 1024;
 
@@ -258,7 +272,6 @@ async function runHardenedGit(
       throw err;
     } finally {
       clearTimeout(timer);
-      filters.finish();
     }
   }
 
@@ -271,7 +284,7 @@ async function runHardenedGit(
     replaceEnv: true,
     boundary: 'host-allowed',
     onStart: filters.begun,
-  }).finally(filters.finish);
+  });
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,

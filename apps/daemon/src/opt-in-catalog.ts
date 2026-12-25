@@ -1225,6 +1225,7 @@ export function createDefaultOptInCatalog(deps: {
         browserEngine: () => activeBrowser ?? undefined,
         resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
         purchaseHost: deps.purchaseHost,
+        getTimeZone: deps.getTimeZone,
         onReady: (handle) => {
           activePayments = handle;
           deps.onPaymentsReady?.(handle);

@@ -12,9 +12,11 @@ import {
   BookmarkRows,
   KnowledgeNodeOptions,
   KnowledgeNodeRows,
+  MemoryRows,
   NODE_PREVIEW_CHARS,
   type BookmarkItem,
   type KnowledgeNode,
+  type MemoryItem,
 } from './LibraryLists.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -25,7 +27,6 @@ const EcosystemOpsPanel = lazy(() =>
 
 type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 
-interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
 interface SkillItem {
   readonly id: string;
   /** The folder of the only project that has it. */
@@ -83,7 +84,8 @@ export function LibraryView(props: {
   const [readyTab, setReadyTab] = useState<LibraryTab | null>(null);
 
   const [memQuery, setMemQuery] = useState('');
-  const [memories, setMemories] = useState<MemoryItem[]>([]);
+  /** What a search found; without one the list of all memories is shown. */
+  const [foundMemories, setFoundMemories] = useState<readonly MemoryItem[] | null>(null);
   const [memTitle, setMemTitle] = useState('');
   const [memContent, setMemContent] = useState('');
 
@@ -151,6 +153,11 @@ export function LibraryView(props: {
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
+  const memoryList = usePagedList<MemoryItem>(client, async (c, { limit, offset }) => {
+    const res = await c.call<{ memories: MemoryItem[]; total?: number }>('memory.list', { limit, offset });
+    // A daemon up to 4.4.0 gives no total, and always the first 500
+    return { items: res.memories, total: res.total ?? res.memories.length };
+  }, notifyRpcErr);
   const nodeList = usePagedList<KnowledgeNode>(client, async (c, page) => {
     const res = await c.call<{ nodes: KnowledgeNode[]; total: number }>('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS });
     return { items: res.nodes, total: res.total };
@@ -204,7 +211,7 @@ export function LibraryView(props: {
       setConfirmAction(null);
       setDisabledMod(null);
       setReadyTab(null);
-      setMemories([]);
+      setFoundMemories(null);
       setNodeTitles([]);
       setSkills([]);
       setSkillPreview(null);
@@ -230,11 +237,11 @@ export function LibraryView(props: {
     setReadyTab(null);
     try {
       if (targetTab === 'memory') {
-        const res = memQuery.trim()
-          ? await reqClient.call<{ memories: MemoryItem[] }>('memory.search', { query: memQuery.trim() })
-          : await reqClient.call<{ memories: MemoryItem[] }>('memory.list', {});
+        const found = memQuery.trim()
+          ? (await reqClient.call<{ memories: MemoryItem[] }>('memory.search', { query: memQuery.trim() })).memories
+          : await memoryList.reload().then(() => null);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setMemories(res.memories ?? []);
+        setFoundMemories(found);
         setReadyTab('memory');
       } else if (targetTab === 'knowledge') {
         await nodeList.reload();
@@ -324,6 +331,16 @@ export function LibraryView(props: {
     }
   };
 
+  const confirmDeleteMemory = useStableCallback((m: MemoryItem) => setConfirmAction({
+    title: 'Delete Durable Memory?',
+    message: `Permanently delete memory "${m.title}" (${m.scope})?`,
+    confirmLabel: 'Delete Memory',
+    danger: true,
+    run: () => runGuardedMutation(
+      (c) => c.call('memory.delete', { id: m.id }),
+      () => loadActive(),
+    ),
+  }));
   const confirmDeleteNode = useStableCallback((n: KnowledgeNode) => setConfirmAction({
     title: 'Delete Knowledge Node?',
     message: `Permanently delete knowledge node "${n.title}" and all linked graph edges?`,
@@ -409,31 +426,10 @@ export function LibraryView(props: {
                   <input className="gv-input" style={{ flex: 1 }} placeholder="Search memories..." value={memQuery} onChange={(e) => setMemQuery(e.target.value)} />
                   <button type="button" className="gv-btn" onClick={() => void loadActive()}>Search</button>
                 </div>
-                {memories.map((m) => (
-                  <div key={m.id} className="gv-card">
-                    <div className="gv-row-between">
-                      <strong>{m.title}</strong>
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        aria-label={`Delete memory ${m.title}`}
-                        onClick={() => setConfirmAction({
-                          title: 'Delete Durable Memory?',
-                          message: `Permanently delete memory "${m.title}" (${m.scope})?`,
-                          confirmLabel: 'Delete Memory',
-                          danger: true,
-                          run: () => runGuardedMutation(
-                            (c) => c.call('memory.delete', { id: m.id }),
-                            () => loadActive(),
-                          ),
-                        })}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                    <div className="gv-muted" style={{ fontSize: 13 }}>{m.content}</div>
-                  </div>
-                ))}
+                <div className="gv-long-list">
+                  <MemoryRows memories={foundMemories ?? memoryList.items} onDelete={confirmDeleteMemory} />
+                  {!foundMemories && <ListEnd shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />}
+                </div>
               </div>
               {readyTab === 'memory' && (
                 <ConsolidationReceipts

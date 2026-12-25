@@ -695,12 +695,18 @@ export class MemoryStore {
     };
   }
 
-  list(scope?: 'global' | 'project' | 'session', scopeId?: string, limit = 500): MemoryRecord[] {
+  list(scope?: 'global' | 'project' | 'session', scopeId?: string, limit = 500, offset = 0): MemoryRecord[] {
     const safeLimit = clampMemoryInt(limit, 500, 1, 2_000);
-    const rows = this.db.query<RawMemoryRow, [string | null, string | null, string | null, string | null, number]>(
-      'SELECT * FROM mod_memories WHERE (? IS NULL OR scope = ?) AND (? IS NULL OR scope_id = ?) ORDER BY updated_at DESC, rowid DESC LIMIT ?',
-    ).all(scope ?? null, scope ?? null, scopeId ?? null, scopeId ?? null, safeLimit);
+    const rows = this.db.query<RawMemoryRow, [string | null, string | null, string | null, string | null, number, number]>(
+      'SELECT * FROM mod_memories WHERE (? IS NULL OR scope = ?) AND (? IS NULL OR scope_id = ?) ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?',
+    ).all(scope ?? null, scope ?? null, scopeId ?? null, scopeId ?? null, safeLimit, offset);
     return rows.map(rowToMemoryRecord);
+  }
+
+  count(scope?: 'global' | 'project' | 'session', scopeId?: string): number {
+    return this.db.query<{ c: number }, [string | null, string | null, string | null, string | null]>(
+      'SELECT COUNT(*) AS c FROM mod_memories WHERE (? IS NULL OR scope = ?) AND (? IS NULL OR scope_id = ?)',
+    ).get(scope ?? null, scope ?? null, scopeId ?? null, scopeId ?? null)?.c ?? 0;
   }
 
   private getManyByIds(ids: readonly string[]): Map<string, MemoryRecord> {
@@ -2145,9 +2151,17 @@ export function createMemoryModule(
       ctx.registerRpc({
         method: 'memory.list',
         riskClass: 'read',
-        description: 'List memories',
-        inputSchema: z.object({ scope: z.enum(['global', 'project', 'session']).optional(), scopeId: z.string().optional() }).optional(),
-        handler: async (p) => ({ memories: assertActive().list(p?.scope, p?.scopeId) }),
+        description: 'List memories page by page, with the total count',
+        inputSchema: z.object({
+          scope: z.enum(['global', 'project', 'session']).optional(),
+          scopeId: z.string().optional(),
+          limit: z.number().int().positive().max(1_000).optional(),
+          offset: z.number().int().nonnegative().optional(),
+        }).optional(),
+        handler: async (p) => ({
+          memories: assertActive().list(p?.scope, p?.scopeId, p?.limit, p?.offset),
+          total: assertActive().count(p?.scope, p?.scopeId),
+        }),
       });
       ctx.registerRpc({
         method: 'memory.get',

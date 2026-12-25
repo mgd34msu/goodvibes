@@ -1092,7 +1092,15 @@ export async function handleExtendedSubcommand(input: {
     if (act !== 'list') {
       return emitUsageError(`Unknown memory subcommand "${act}". Usage: goodvibes memory [list|save <title> <content>|delete <id>|search <query>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.list', {}, { autoEnable: false }));
+    printVal({
+      memories: await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ memories: Array<{ id: string }>; total?: number }>(
+          client, 'mod-memory', 'memory.list', { limit: 500, offset }, { autoEnable: false },
+        );
+        // A daemon up to 4.4.0 gives no total, and always the first 500
+        return { items: page.memories, total: page.total ?? 0 };
+      }),
+    });
     return 0;
   }
 

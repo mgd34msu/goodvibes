@@ -219,8 +219,13 @@ export async function loadResourceInspector(
 }> {
   switch (resourceKind) {
     case 'memory': {
-      const res = await callAutoEnableRpc<{ memories?: Array<{ id: string; title: string; content: string }> }>(tui, 'mod-memory', 'memory.list', {}).catch(() => ({ memories: [] }));
-      const list = Array.isArray(res?.memories) ? res.memories : [];
+      const list = await readWholeList(async (offset) => {
+        const res = await callAutoEnableRpc<{ memories: Array<{ id: string; title: string; content: string }>; total?: number }>(
+          tui, 'mod-memory', 'memory.list', { limit: 500, offset },
+        );
+        // A daemon up to 4.4.0 gives no total, and always the first 500
+        return { items: res.memories, total: res.total ?? 0 };
+      }).catch(() => []);
       return {
         title: 'Persistent Memory',
         emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',

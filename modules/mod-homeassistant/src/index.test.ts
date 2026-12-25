@@ -222,6 +222,7 @@ describe('mod-homeassistant', () => {
 
     const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = String(input);
+      if (url.endsWith('/api/template')) return Response.json([]);
       if (init?.method === 'POST') {
         postedBodies.push({ url, body: String(init.body ?? '') });
         return Response.json({ ok: true });
@@ -415,15 +416,16 @@ describe('mod-homeassistant', () => {
     let fetchCalls = 0;
     let factoryCalls = 0;
     let lastAuth = '';
-    let lastUrl = '';
+    const urls: string[] = [];
 
     const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       fetchCalls += 1;
-      lastUrl = String(input);
+      urls.push(String(input));
       lastAuth = new Headers(init?.headers).get('authorization') ?? '';
-      if (lastUrl.endsWith('/api/states')) {
+      if (String(input).endsWith('/api/states')) {
         return Response.json([{ entity_id: 'light.office', state: 'on' }]);
       }
+      if (String(input).endsWith('/api/template')) return Response.json([['Office', ['light.office']]]);
       return Response.json({ ok: true });
     };
 
@@ -493,8 +495,8 @@ describe('mod-homeassistant', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-owner' },
       );
       expect(okStates.isError).toBeUndefined();
-      expect(okStates.output).toContain('light.office');
-      expect(lastUrl).toBe('http://ha-r29.local:8123/api/states');
+      expect(okStates.output).toContain('light.office (Office): on');
+      expect(urls.sort()).toEqual(['http://ha-r29.local:8123/api/states', 'http://ha-r29.local:8123/api/template']);
       expect(lastAuth).toBe('Bearer ha-persisted-tok-r29');
 
       const okCall = await tools.get('ha_call_service')!(
@@ -502,7 +504,7 @@ describe('mod-homeassistant', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-owner' },
       );
       expect(okCall.isError).toBeUndefined();
-      expect(fetchCalls).toBe(2);
+      expect(fetchCalls).toBe(3);
 
       await mod.dispose?.();
     } finally {

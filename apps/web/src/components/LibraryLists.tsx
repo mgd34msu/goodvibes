@@ -5,10 +5,34 @@ import { openExternalUrl } from '../lib/desktop-bridge.ts';
 export interface KnowledgeNode { readonly id: string; readonly title: string; readonly body: string; readonly revision: number }
 export interface BookmarkItem { readonly id: string; readonly title: string; readonly url: string; readonly tags: readonly string[] }
 
+export interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
+
 /** How much of a note's text its row shows. */
 export const NODE_PREVIEW_CHARS = 220;
 
 // All of these are drawn again only when their rows change, not at every key pressed in a field beside them
+
+export const MemoryRows = memo(function MemoryRows(props: {
+  readonly memories: readonly MemoryItem[];
+  readonly onDelete: (memory: MemoryItem) => void;
+}) {
+  return props.memories.map((m) => (
+    <div key={m.id} className="gv-card">
+      <div className="gv-row-between">
+        <strong>{m.title}</strong>
+        <button
+          type="button"
+          className="gv-icon-btn"
+          aria-label={`Delete memory ${m.title}`}
+          onClick={() => props.onDelete(m)}
+        >
+          <Trash2 size={13} />
+        </button>
+      </div>
+      <div className="gv-muted" style={{ fontSize: 13 }}>{m.content}</div>
+    </div>
+  ));
+});
 
 export const KnowledgeNodeRows = memo(function KnowledgeNodeRows(props: {
   readonly nodes: readonly KnowledgeNode[];

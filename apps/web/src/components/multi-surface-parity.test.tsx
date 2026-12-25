@@ -339,8 +339,6 @@ describe('TerminalBackend (libghostty WASM + xterm fallback) & Tauri CSP', () =>
 
 describe('Sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
   test('parses DOCX, XLSX, and PPTX safely, rejects path traversal, and escapes XSS payloads in React output', async () => {
-    const xssPayload = '<script>alert("xss")</script><img src=x onerror=alert(1)>';
-
     // 1. DOCX parse + XSS-safe React rendering
     const docxZip = buildStoredZip({
       'word/document.xml': `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Architecture Spec</w:t></w:r></w:p><w:p><w:r><w:t>&lt;script&gt;alert("docx")&lt;/script&gt;</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Col A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Col B</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>`,

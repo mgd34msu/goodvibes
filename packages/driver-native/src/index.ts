@@ -801,6 +801,8 @@ export class NativeAgentDriver implements AgentDriver {
       tokens - this.toolTokens(sessionOpts.sessionId) - shortestAnswerRoom(tokens);
     /** For each model, how many tokens its provider counted in the last request for one that was estimated here. */
     const countedPerEstimated = new Map<string, number>();
+    /** For each model whose provider makes room for a longest answer when a request names none: how long that is. */
+    const answerOfProvider = new Map<string, number>();
     const fileTarget = (mdl: string, ep: NativeProviderEndpoint, fileSignal: AbortSignal): FileTarget =>
       this.fileTarget(mdl, ep, () => Math.max(1_000, besideTools(this.contextWindows.resolve(mdl).tokens) - systemTokens()), fileSignal);
     let currentAbort: AbortController | null = null;
@@ -1281,99 +1283,104 @@ export class NativeAgentDriver implements AgentDriver {
             : ep;
           const window = this.contextWindows.resolve(mdl);
           const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
-          const estimatedTokens = ep.kind === 'anthropic'
-            ? estimateConversationTokens(messages as readonly CompactableMessage[]) + tokensOfTools(toolList)
-            : 0;
           /**
-           * What is left of the model's window for its answer. The Anthropic format wants a longest answer named, and
-           * some providers refuse a request that together with it is longer than the window.
+           * Some providers refuse a request that is longer than the window together with its longest answer. The
+           * Anthropic format wants one named; in the others it is named only for a provider that does so.
            */
+          const usualAnswer = ep.kind === 'anthropic' ? Infinity : answerOfProvider.get(mdl);
+          const estimate = (): number => estimateConversationTokens(messages as readonly CompactableMessage[]) + tokensOfTools(toolList);
+          const estimatedTokens = usualAnswer === undefined ? 0 : estimate();
           // A provider counts a little differently from one message to the next.
           const roomLeft = Math.floor(window.tokens - estimatedTokens * (countedPerEstimated.get(mdl) ?? 1) * 1.02);
           const shortestRoom = shortestAnswerRoom(window.tokens);
-          const roomForAnswer = isWindowKnown ? Math.max(shortestRoom, roomLeft) : undefined;
-          /** The longest answer to ask for after a refusal that need not mean the conversation; `undefined` when it does. */
-          const roomAfterRefusal = (refusal: unknown): number | undefined => {
-            const stated = statedRoomForAnswer(refusal);
-            if (stated !== undefined) return stated >= shortestRoom ? stated : undefined;
-            return isTooLongWithoutNumbers(refusal) && roomLeft > shortestRoom ? shortestRoom : undefined;
-          };
+          const roomForAnswer = isWindowKnown && usualAnswer !== undefined && roomLeft < usualAnswer ? Math.max(shortestRoom, roomLeft) : undefined;
           const runWireCall = async (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
-            if (epWithSession.kind === 'anthropic') {
-              const askAnthropic = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => callAnthropic(
-                epWithSession,
-                mdl,
-                msgs,
-                wireTools,
-                cbs,
-                callSignal,
-                fetchImpl,
-                reasoningEffort,
-                effectiveRetryOpts,
-                {
-                  config: this.options.cacheConfig,
-                  recentCacheHitRate: sessionCacheHits.getMetrics().turnsRecorded > 0 ? sessionCacheHits.getHitRate() : undefined,
-                  noCacheWrite: extra?.noCacheWrite,
-                  providerId: provId,
+            const ask = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => {
+              if (epWithSession.kind === 'anthropic') {
+                return callAnthropic(
+                  epWithSession,
+                  mdl,
+                  msgs,
+                  wireTools,
+                  cbs,
+                  callSignal,
+                  fetchImpl,
+                  reasoningEffort,
+                  effectiveRetryOpts,
+                  {
+                    config: this.options.cacheConfig,
+                    recentCacheHitRate: sessionCacheHits.getMetrics().turnsRecorded > 0 ? sessionCacheHits.getHitRate() : undefined,
+                    noCacheWrite: extra?.noCacheWrite,
+                    providerId: provId,
+                    customProviderIds,
+                    maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
+                    maxTokensOverride: longestAnswer,
+                  },
+                  extraSecrets,
+                );
+              }
+              if (epWithSession.kind === 'google') {
+                return callGemini(
+                  epWithSession,
+                  mdl,
+                  msgs,
+                  wireTools,
+                  cbs,
+                  callSignal,
+                  fetchImpl,
+                  reasoningEffort,
+                  effectiveRetryOpts,
+                  extra?.noCacheWrite ? undefined : this.geminiCache,
+                  extraSecrets,
                   customProviderIds,
-                  maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
-                  maxTokensOverride: longestAnswer,
-                },
+                );
+              }
+              if (epWithSession.kind === 'openai-responses') {
+                return callOpenAiResponses(
+                  epWithSession,
+                  mdl,
+                  msgs,
+                  wireTools,
+                  cbs,
+                  callSignal,
+                  fetchImpl,
+                  reasoningEffort,
+                  effectiveRetryOpts,
+                  { noCacheWrite: extra?.noCacheWrite, customProviderIds, longestAnswer },
+                  extraSecrets,
+                );
+              }
+              return callOpenAiCompatible(
+                epWithSession,
+                mdl,
+                msgs,
+                wireTools,
+                cbs,
+                callSignal,
+                fetchImpl,
+                reasoningEffort,
+                effectiveRetryOpts,
+                { noCacheWrite: extra?.noCacheWrite, sessionId: sessionOpts.sessionId, providerId: provId, customProviderIds, longestAnswer },
                 extraSecrets,
               );
-              const response = await askAnthropic(roomForAnswer).catch((refusal: unknown) => {
-                const room = roomAfterRefusal(refusal);
-                if (room === undefined) throw refusal;
-                this.learnLimit(mdl, refusal);
-                return askAnthropic(room);
+            };
+            const response = await ask(roomForAnswer).catch(async (refusal: unknown) => {
+              const stated = ep.kind === 'google' ? undefined : statedRoomForAnswer(refusal);
+              // Without numbers the answer can be the reason only when the request names a long one.
+              const room = stated?.room ?? (ep.kind === 'anthropic' && isTooLongWithoutNumbers(refusal) && roomLeft > shortestRoom ? shortestRoom : 0);
+              if (room < shortestRoom || extra?.canRetry?.() === false) throw refusal;
+              this.learnLimit(mdl, refusal);
+              const shorter = await ask(room).catch((err: unknown) => {
+                // A provider that does not take this either means the conversation.
+                throw err instanceof ProviderHttpError && CONTEXT_REFUSAL_STATUSES.has(err.statusCode) ? refusal : err;
               });
-              if (response.usage && estimatedTokens > 0) countedPerEstimated.set(mdl, response.usage.inputTokens / estimatedTokens);
-              return response;
+              if (stated && ep.kind !== 'anthropic') answerOfProvider.set(mdl, stated.answer);
+              return shorter;
+            });
+            if (response.usage?.inputTokens && (ep.kind === 'anthropic' || answerOfProvider.has(mdl))) {
+              countedPerEstimated.set(mdl, response.usage.inputTokens / (estimatedTokens || estimate()));
             }
-            if (epWithSession.kind === 'google') {
-              return callGemini(
-                epWithSession,
-                mdl,
-                msgs,
-                wireTools,
-                cbs,
-                callSignal,
-                fetchImpl,
-                reasoningEffort,
-                effectiveRetryOpts,
-                extra?.noCacheWrite ? undefined : this.geminiCache,
-                extraSecrets,
-                customProviderIds,
-              );
-            }
-            if (epWithSession.kind === 'openai-responses') {
-              return callOpenAiResponses(
-                epWithSession,
-                mdl,
-                msgs,
-                wireTools,
-                cbs,
-                callSignal,
-                fetchImpl,
-                reasoningEffort,
-                effectiveRetryOpts,
-                { noCacheWrite: extra?.noCacheWrite, customProviderIds },
-                extraSecrets,
-              );
-            }
-            return callOpenAiCompatible(
-              epWithSession,
-              mdl,
-              msgs,
-              wireTools,
-              cbs,
-              callSignal,
-              fetchImpl,
-              reasoningEffort,
-              effectiveRetryOpts,
-              { noCacheWrite: extra?.noCacheWrite, sessionId: sessionOpts.sessionId, providerId: provId, customProviderIds },
-              extraSecrets,
-            );
+            return response;
           };
           let notesOnFiles: readonly string[] = [];
           return withResponseObserver({

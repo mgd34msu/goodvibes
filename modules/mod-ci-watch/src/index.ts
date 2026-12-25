@@ -46,6 +46,8 @@ export type CiForgeKind = 'github' | 'gitlab' | 'forgejo';
 
 export interface CiCheckRun extends GitHubCheckRun {
   readonly jobLogExcerpt?: string | undefined;
+  /** The merge request that a GitLab pipeline runs for. Without it, it is one of the branch. */
+  readonly mergeRequest?: number | undefined;
 }
 
 export interface CiWatchTarget {
@@ -68,7 +70,14 @@ export interface CiWatchTarget {
   readonly updatedAt: number;
 }
 
-export type ForgeCheckFetcher = (target: CiWatchTarget) => Promise<readonly CiCheckRun[]>;
+/**
+ * What checks the latest commit of a watched ref. With `newestOf` it is only the newest GitLab pipeline, of whatever
+ * commit: that of the watched ref, or of a merge request.
+ */
+export type ForgeCheckFetcher = (
+  target: CiWatchTarget,
+  newestOf?: { readonly mergeRequest?: number | undefined },
+) => Promise<readonly CiCheckRun[]>;
 
 export interface CiWebhookCheckEvent {
   readonly forge: CiForgeKind;
@@ -321,30 +330,19 @@ function validateWatchRef(value: string): string {
 const GITLAB_PIPELINE_CHECK_NAME_RE = /^gitlab-pipeline-(\d+)$/;
 
 /**
- * When a GitLab check fetcher returns historical branch pipelines (`gitlab-pipeline-<id>`),
- * reduce to only the latest pipeline (highest numeric ID) so older failed pipelines never
- * permanently poison an already-green branch into `'failing'`.
+ * When a GitLab check fetcher returns historical pipelines (`gitlab-pipeline-<id>`), reduce to only the latest one
+ * (highest numeric ID) of the branch and of each merge request, so older failed pipelines never permanently poison an
+ * already-green branch into `'failing'`.
  */
 export function selectLatestGitLabPipelineChecks(checks: readonly CiCheckRun[]): CiCheckRun[] {
-  if (checks.length <= 1) return [...checks];
-  let best: CiCheckRun | undefined;
-  let bestId = -1;
+  const newest = new Map<number | undefined, { readonly id: number; readonly check: CiCheckRun }>();
   for (const check of checks) {
-    const match = GITLAB_PIPELINE_CHECK_NAME_RE.exec(check.name);
-    if (!match) {
-      // Contains non-pipeline job checks; preserve the full snapshot untouched.
-      return [...checks];
-    }
-    const id = Number(match[1]);
-    if (!Number.isSafeInteger(id)) {
-      return [...checks];
-    }
-    if (!best || id > bestId) {
-      best = check;
-      bestId = id;
-    }
+    const id = pipelineNumber(check.name);
+    // Contains non-pipeline job checks; preserve the full snapshot untouched.
+    if (id === undefined) return [...checks];
+    if (id > (newest.get(check.mergeRequest)?.id ?? -1)) newest.set(check.mergeRequest, { id, check });
   }
-  return best ? [best] : [];
+  return [...newest.values()].map(({ check }) => check);
 }
 
 /** The number of the pipeline a check stands for, if it stands for a whole one. */
@@ -416,6 +414,7 @@ function sanitizeCheckRuns(rawChecks: readonly CiCheckRun[]): CiCheckRun[] {
         : null,
       ...(boundedUrl !== undefined ? { detailsUrl: stripUntrustedLogControls(boundedUrl).slice(0, MAX_CHECK_URL_CHARS) } : {}),
       ...(boundedLog !== undefined ? { jobLogExcerpt: stripUntrustedLogControls(boundedLog).slice(0, MAX_CHECK_LOG_INPUT_CHARS) } : {}),
+      ...(c.mergeRequest !== undefined ? { mergeRequest: c.mergeRequest } : {}),
     };
   });
 }
@@ -1116,9 +1115,11 @@ export class CiWatchService {
     if (latest.retiredAt !== undefined) {
       return { target: latest, prevStatus: latest.lastStatus, checks };
     }
-    const isHistory = latest.forge === 'gitlab'
-      ? this.takeNewerPipeline(id, options?.group ?? pipelinesOf(latest.ref), options?.pipeline ?? newestPipelineOf(checks))
-      : () => false;
+    const taken = options?.pipeline
+      ? [this.takeNewerPipeline(id, options.group ?? pipelinesOf(latest.ref), options.pipeline)]
+      : checks.filter((check) => latest.forge === 'gitlab' && pipelineNumber(check.name) !== undefined)
+        .map((check) => this.takeNewerPipeline(id, pipelinesOf('', check.mergeRequest), newestPipelineOf([check])));
+    const isHistory = (name: string): boolean => taken.some((replaces) => replaces(name));
     const stillFailing = latest.failingChecks.filter((name) => !isHistory(name));
     // The same check failing again in a newer pipeline is a new failure
     const prevStatus = latest.failingChecks.length > 0 && stillFailing.length === 0 ? 'pending' : latest.lastStatus;
@@ -1299,8 +1300,8 @@ export class CiWatchService {
     const fetcher = this.options?.forgeCheckFetcher;
     if (target && fetcher && !this.isOlderThanNewest(id, group, pipeline)) {
       const gen = this.stateGeneration;
-      const askedRef = group === BRANCH_PIPELINES ? target.ref : `refs/merge-requests/${group.slice(1)}/head`;
-      const newest = await fetcher({ ...target, ref: askedRef }).then(newestPipelineOf, () => undefined);
+      const asked = group === BRANCH_PIPELINES ? {} : { mergeRequest: Number(group.slice(1)) };
+      const newest = await fetcher(target, asked).then(newestPipelineOf, () => undefined);
       if (this.disposed || gen !== this.stateGeneration || !this.targets.has(id)) return false;
       if (newest && newest.id > pipeline.id && !this.isOlderThanNewest(id, group, newest)) {
         this.bumpTargetMutationRev(id);

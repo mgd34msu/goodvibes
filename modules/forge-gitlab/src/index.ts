@@ -30,6 +30,13 @@ export interface GitLabPipelineCheck {
   readonly status: string;
   readonly ref: string;
   readonly webUrl: string;
+  readonly sha?: string | undefined;
+  readonly createdAt?: string | undefined;
+}
+
+/** A pipeline of a branch, or with `mergeRequest` one of that merge request. */
+export interface GitLabWatchedPipeline extends GitLabPipelineCheck {
+  readonly mergeRequest?: number | undefined;
 }
 
 export interface GitLabIssue {
@@ -65,6 +72,39 @@ function assertResolvedToken(raw: string | undefined, envKey: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function rowsOf(list: unknown): Record<string, unknown>[] {
+  return Array.isArray(list) ? list.filter(isRecord) : [];
+}
+
+function pipelineOf(row: Record<string, unknown>): GitLabPipelineCheck {
+  return {
+    id: Number(row['id'] ?? 0),
+    status: String(row['status'] ?? ''),
+    ref: String(row['ref'] ?? ''),
+    webUrl: String(row['web_url'] ?? ''),
+    ...(typeof row['sha'] === 'string' ? { sha: row['sha'] } : {}),
+    ...(typeof row['created_at'] === 'string' ? { createdAt: row['created_at'] } : {}),
+  };
+}
+
+function newestOf<T extends { readonly id: number }>(pipelines: readonly T[]): T | undefined {
+  return pipelines.reduce<T | undefined>((newest, one) => (newest && newest.id >= one.id ? newest : one), undefined);
+}
+
+/** What the pipelines of a merge request run on: its branch, the result of merging it, and its place in a merge train. */
+const MERGE_REQUEST_REFS = ['head', 'merge', 'train'] as const;
+
+/** The number of the merge request that a ref like `refs/merge-requests/7/head` is of. */
+export function mergeRequestOfRef(ref: string): number | undefined {
+  const number = /^refs\/merge-requests\/(\d+)\//.exec(ref)?.[1];
+  return number === undefined ? undefined : Number(number);
+}
+
+/** The merge request comes from a branch of the same project, not from a fork. */
+function isOwnBranch(request: Record<string, unknown>): boolean {
+  return request['source_project_id'] === request['target_project_id'];
 }
 
 function validateProjectPath(raw: string): string {
@@ -287,20 +327,102 @@ export class GitLabForgeService {
     }
     const qs = params.toString() ? `?${params.toString()}` : '';
     const rows = await this.request<unknown>(`/projects/${encoded}/pipelines${qs}`);
-    const mapped = (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
-      id: Number(r['id'] ?? 0),
-      status: String(r['status'] ?? ''),
-      ref: String(r['ref'] ?? ''),
-      webUrl: String(r['web_url'] ?? ''),
-    }));
-    if (options?.latestOnly && mapped.length > 1) {
-      let latest = mapped[0]!;
-      for (let i = 1; i < mapped.length; i += 1) {
-        if (mapped[i]!.id > latest.id) latest = mapped[i]!;
-      }
-      return [latest];
+    const mapped = rowsOf(rows).map(pipelineOf);
+    const latest = options?.latestOnly ? newestOf(mapped) : undefined;
+    return latest ? [latest] : mapped;
+  }
+
+  /** The newest pipeline of a branch or tag, or of a merge request, whatever commit it ran for. */
+  async newestPipeline(projectPath: string, of: { readonly ref: string } | { readonly mergeRequest: number }): Promise<GitLabWatchedPipeline | undefined> {
+    if ('ref' in of) return newestOf(await this.listPipelineChecks(projectPath, of.ref, { latestOnly: true }));
+    const refs = MERGE_REQUEST_REFS.map((name) => `refs/merge-requests/${of.mergeRequest}/${name}`);
+    const found = await Promise.all(refs.map((ref) => this.listPipelineChecks(projectPath, ref, { latestOnly: true })));
+    const newest = newestOf(found.flat());
+    return newest && { ...newest, mergeRequest: of.mergeRequest };
+  }
+
+  /**
+   * The pipelines that decide on a branch: the newest of the branch itself and of each open merge request from it, as
+   * far as they ran for its latest commit. The same for a merge request. A branch without one has its newest pipeline.
+   */
+  async decidingPipelines(projectPath: string, of: { readonly ref: string; readonly mergeRequest?: number | undefined }): Promise<GitLabWatchedPipeline[]> {
+    const project = `/projects/${validateProjectPath(projectPath)}`;
+    if (of.mergeRequest !== undefined) {
+      const request = await this.unlessMissing(() => this.request<unknown>(`${project}/merge_requests/${of.mergeRequest}`));
+      if (isRecord(request)) return this.pipelinesOfRequest(projectPath, request);
+      // One from a fork is listed in the other project, while its pipelines are here
+      const newest = await this.newestPipeline(projectPath, { mergeRequest: of.mergeRequest });
+      return newest ? [newest] : [];
     }
-    return mapped;
+    const ref = encodeURIComponent(of.ref);
+    const [requests, ofBranch, commit] = await Promise.all([
+      this.unlessMissing(() => this.request<unknown>(`${project}/merge_requests?state=opened&source_branch=${ref}&per_page=100`)),
+      this.newestPipeline(projectPath, of),
+      this.unlessMissing(() => this.request<unknown>(`${project}/repository/commits/${ref}`)),
+    ]);
+    const own = rowsOf(requests).filter(isOwnBranch);
+    if (own.length > 0) {
+      const found = await Promise.all(own.map((request) => this.pipelinesOfRequest(projectPath, request, ofBranch)));
+      return [...new Map(found.flat().map((pipeline) => [pipeline.id, pipeline])).values()];
+    }
+    const head = isRecord(commit) ? commit['id'] : undefined;
+    const elsewhere = typeof head === 'string' ? await this.pipelinesOfRequestsElsewhere(project, head) : [];
+    if (elsewhere.length > 0) return [...(ofBranch?.sha === head ? [ofBranch] : []), ...elsewhere];
+    return ofBranch ? [ofBranch] : [];
+  }
+
+  private async pipelinesOfRequest(
+    projectPath: string,
+    request: Record<string, unknown>,
+    newestOfBranch?: GitLabWatchedPipeline,
+  ): Promise<GitLabWatchedPipeline[]> {
+    const mergeRequest = Number(request['iid']);
+    const url = `/projects/${validateProjectPath(projectPath)}/merge_requests/${mergeRequest}`;
+    const head = String(request['sha'] ?? '');
+    const branch = String(request['source_branch'] ?? '');
+    const rows = rowsOf(await this.request<unknown>(`${url}/pipelines?per_page=100`));
+    const pipelines = rows.map(pipelineOf);
+    const ofBranch = isOwnBranch(request)
+      ? newestOfBranch ?? await this.newestPipeline(projectPath, { ref: branch })
+      : newestOf(pipelines.filter((pipeline) => pipeline.ref === branch));
+    const ofRequest = newestOf(pipelines.filter((pipeline) => mergeRequestOfRef(pipeline.ref) === mergeRequest));
+    const isForHead = async (pipeline: GitLabPipelineCheck): Promise<boolean> => {
+      if (pipeline.sha === head) return true;
+      // It ran for the result of merging, a commit of its own. The merge request has a version for every push.
+      if (pipeline.ref.endsWith('/head')) return false;
+      const versions = rowsOf(await this.request<unknown>(`${url}/versions?per_page=100`))
+        .sort((a, b) => Number(b['id'] ?? 0) - Number(a['id'] ?? 0));
+      const pushed = versions.findIndex((version) => version['head_commit_sha'] !== head);
+      const first = versions[pushed === -1 ? versions.length - 1 : pushed - 1];
+      return first !== undefined && !(Date.parse(pipeline.createdAt ?? '') < Date.parse(String(first['created_at'] ?? '')));
+    };
+    return [
+      ...(ofBranch?.sha === head ? [ofBranch] : []),
+      ...(ofRequest && await isForHead(ofRequest) ? [{ ...ofRequest, mergeRequest }] : []),
+    ];
+  }
+
+  /** From a fork a merge request belongs to the other project, while its pipelines run in this one. */
+  private async pipelinesOfRequestsElsewhere(project: string, commit: string): Promise<GitLabWatchedPipeline[]> {
+    const rows = rowsOf(await this.request<unknown>(`${project}/pipelines?sha=${encodeURIComponent(commit)}&source=merge_request_event&order_by=id&sort=desc&per_page=100`));
+    const newest = new Map<number, GitLabPipelineCheck>();
+    for (const pipeline of rows.map(pipelineOf)) {
+      const mergeRequest = mergeRequestOfRef(pipeline.ref);
+      if (mergeRequest !== undefined && pipeline.id > (newest.get(mergeRequest)?.id ?? 0)) newest.set(mergeRequest, pipeline);
+    }
+    const found = await Promise.all([...newest].map(async ([mergeRequest, pipeline]) =>
+      (await this.unlessMissing(() => this.request<unknown>(`${project}/merge_requests/${mergeRequest}`))) ? [] : [{ ...pipeline, mergeRequest }]));
+    return found.flat();
+  }
+
+  /** Nothing where it is not there, or the token may not read it. */
+  private async unlessMissing<T>(read: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await read();
+    } catch (err) {
+      if (err instanceof Error && /HTTP 40[34]$/.test(err.message)) return undefined;
+      throw err;
+    }
   }
 
   async listIssues(projectPath: string, state: GitLabIssueState = 'opened'): Promise<GitLabIssue[]> {

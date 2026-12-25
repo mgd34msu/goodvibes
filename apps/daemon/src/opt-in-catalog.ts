@@ -15,7 +15,7 @@ import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
-import type { CiCheckRun, CiWatchService, CiWatchTarget, ReportedFailure } from '@goodvibes/mod-ci-watch';
+import type { CiCheckRun, CiWatchService, CiWatchTarget, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -966,15 +966,19 @@ export function createDefaultOptInCatalog(deps: {
         deps.optInRuntimes.ciWatch = { formatFailingCheckSummary };
       }
       const githubForge = deps.githubForge ?? new GitHubForgeService({ secretResolver: deps.secretResolver });
-      const multiForgeFetcher = async (target: CiWatchTarget): Promise<readonly CiCheckRun[]> => {
+      const multiForgeFetcher: ForgeCheckFetcher = async (target, newestOf) => {
         await warmExternalSecrets();
         if (target.forge === 'github') {
           return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true, verdict: true });
         }
         if (target.forge === 'gitlab') {
-          const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
+          const { GitLabForgeService, mergeRequestOfRef } = await import('@goodvibes/forge-gitlab');
           const gitlab = new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
-          const pipelines = await gitlab.listPipelineChecks(`${target.owner}/${target.repo}`, target.ref, { latestOnly: true });
+          const project = `${target.owner}/${target.repo}`;
+          const { ref } = target;
+          const mergeRequest = newestOf ? newestOf.mergeRequest : mergeRequestOfRef(ref) ?? target.prNumber;
+          const newest = newestOf && await gitlab.newestPipeline(project, mergeRequest === undefined ? { ref } : { mergeRequest });
+          const pipelines = newestOf ? (newest ? [newest] : []) : await gitlab.decidingPipelines(project, { ref, mergeRequest });
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
@@ -982,6 +986,7 @@ export function createDefaultOptInCatalog(deps: {
               status: mapped.status,
               conclusion: mapped.conclusion,
               ...(pl.webUrl ? { detailsUrl: pl.webUrl } : {}),
+              ...(pl.mergeRequest !== undefined ? { mergeRequest: pl.mergeRequest } : {}),
             };
           });
         }

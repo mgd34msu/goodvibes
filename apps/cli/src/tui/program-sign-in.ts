@@ -20,7 +20,6 @@ import {
   isSameServer,
   isSignInLink,
   isSignInOver,
-  programAccountLine,
   programServerActions,
   type DriverId,
   type ProgramAccountStatus,
@@ -281,7 +280,6 @@ export function showProgramAccounts(tui: TuiSessionState, actions: Actions, scre
         visit.begin(status.name, account, method.id);
         return;
       }
-      if (!status.signIn) visit.say(status.help ?? `${status.name}: ${programAccountLine(status)}`);
     }
     // One that was started here earlier goes on.
     if (status.signIn && !status.signIn.isElsewhere && !isSignInOver(status.signIn) && screen.mode === 'browse') {

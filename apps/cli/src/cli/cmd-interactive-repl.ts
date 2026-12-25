@@ -45,6 +45,7 @@ import {
   type ParsedPluginPromptEvent,
   type QuestionProgress,
 } from '../plugin-ui-events.ts';
+import { signInOnCommandLine } from '../program-login.ts';
 import {
   effortItems,
   loadPrograms,
@@ -612,7 +613,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!picked) return;
       if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
       if (picked.id === SIGN_IN_ITEM) {
-        writeInline(`Sign in with /login ${program.driverId}\n`);
+        writeInline(`Sign in with /login ${sanitizeDisplayText(program.acpAgentId ?? program.driverId)}\n`);
         return;
       }
       const choice = pickedProgramModel(picked);
@@ -737,6 +738,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else if (kind === 'help') {
         const helpCmd = slashMap.get('help');
         if (helpCmd) await helpCmd.run(['all'], buildCmdContext());
+      } else if (kind === 'providers' && opts?.signInTo) {
+        await signInOnCommandLine(activeClient, opts.signInTo, { sshActive: Boolean(parsed.sshTarget), write: writeInline });
       } else if (kind === 'setup') {
         writeInline('Onboarding & Setup: use /model, /driver, /autonomy, /theme, or /settings (or run without --inline for the full-screen wizard).\n');
       } else {

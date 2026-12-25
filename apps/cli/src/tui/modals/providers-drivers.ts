@@ -524,9 +524,9 @@ export function buildProvidersModal(input: {
             : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
         : [
             ['↑↓', 'move'],
-            ['⏎', focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'],
+            ...(focused?.program && !focused.program.method ? [] : [['⏎', focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
             ['ctrl+o', 'models'],
-            ['ctrl+x', 'sign out'],
+            ...(focused?.program && !focused.program.status.canSignOut ? [] : [['ctrl+x', 'sign out'] as const]),
             ...(focused?.program?.status.email ? [['ctrl+e', 'email'] as const] : []),
             ['esc', 'close'],
           ];

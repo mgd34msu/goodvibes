@@ -9,7 +9,6 @@ import {
   DRIVER_IDS,
   parseAutonomyLevel,
   PERMISSION_MODES,
-  PROGRAM_NAMES,
   REASONING_EFFORTS,
   type AutonomyLevel,
   type CheckpointRecord,
@@ -32,7 +31,7 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
-import { isReachedOverSsh, namedProgram, programLoginName, signInOnCommandLine } from './program-login.ts';
+import { namedProgram, programLoginName, signInOnCommandLine } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -2022,13 +2021,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
           return;
         }
-        const name = programLoginName(lower);
-        const account = await namedProgram(ctx.client, name);
+        const account = await namedProgram(ctx.client, programLoginName(lower));
         if (account) {
-          await signInOnCommandLine(ctx.client, account.acpAgentId ?? PROGRAM_NAMES[account.driverId], account, {
-            remote: ctx.sshActive === true || isReachedOverSsh(),
-            write: ctx.write,
-          });
+          await signInOnCommandLine(ctx.client, account, { sshActive: ctx.sshActive === true, write: ctx.write });
           return;
         }
         ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>]  OR  /login <ENV_KEY> <value>\n');

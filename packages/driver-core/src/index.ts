@@ -19,6 +19,7 @@ export {
   type UpdateWay,
 } from './program-setup.ts';
 export { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
+export { saveJsonFile } from './json-file.ts';
 export {
   isListedModel,
   mergeSessionModels,
@@ -520,6 +521,8 @@ export interface AgentDriver {
   answerAuthLogin?(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
   logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  /** The program was removed from GoodVibes: what is stored for its account goes too. */
+  forgetAccount?(account: ProgramAccount): void;
   rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;

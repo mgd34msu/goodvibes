@@ -63,6 +63,36 @@ export interface PtySessionInfo {
   readonly workspaceRoot?: string | undefined;
 }
 
+export interface PtyCreateInput {
+  readonly cwd: string;
+  readonly shell?: string | undefined;
+  readonly cols?: number | undefined;
+  readonly rows?: number | undefined;
+  readonly forcePipe?: boolean | undefined;
+  readonly requireOsContainment?: boolean | undefined;
+  readonly useBubblewrap?: boolean | undefined;
+  readonly isolateNetwork?: boolean | undefined;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+}
+
+export interface PtyProgram {
+  readonly argv: readonly string[];
+  /** All of its environment. */
+  readonly env: Readonly<Record<string, string>>;
+}
+
+export interface PtyProgramRun {
+  readonly ptyId: string;
+  /** The exit code, once everything the program printed has been read. */
+  readonly ended: Promise<number>;
+  printed(): string;
+  close(): Promise<void>;
+}
+
+const PROGRAM_COLS = 80;
+const PROGRAM_ROWS = 24;
+
 export interface PtyManagerOptions {
   /**
    * Enforce OS-level containment (`bwrap` / Seatbelt / Landlock) for every PTY spawned by this manager.
@@ -101,6 +131,8 @@ function isBunTerminalLike(value: unknown): value is BunTerminalLike {
 
 interface ActivePty {
   info: PtySessionInfo;
+  /** A program runs in it, which GoodVibes started for one purpose. */
+  isUnlisted?: boolean | undefined;
   proc: Bun.Subprocess;
   terminal?: BunTerminalLike | undefined;
   stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
@@ -503,21 +535,31 @@ export class PtyManager {
     }
   }
 
-  create(
-    input: {
-      readonly cwd: string;
-      readonly shell?: string | undefined;
-      readonly cols?: number | undefined;
-      readonly rows?: number | undefined;
-      readonly forcePipe?: boolean | undefined;
-      readonly requireOsContainment?: boolean | undefined;
-      readonly useBubblewrap?: boolean | undefined;
-      readonly isolateNetwork?: boolean | undefined;
-      readonly sessionId?: string | undefined;
-      readonly workspaceRoot?: string | undefined;
-    },
+  create(input: PtyCreateInput, accessContext?: PtyAccessContext): PtySessionInfo {
+    return this.open(input, accessContext).info;
+  }
+
+  /**
+   * Runs one program of GoodVibes' own choice in a terminal instead of a shell. The terminal is not
+   * among the listed ones: it belongs to whoever opened it, and ends with the program.
+   */
+  runProgram(program: PtyProgram & { readonly cwd: string }): PtyProgramRun {
+    const { cwd, ...run } = program;
+    const { info, ended } = this.open({ cwd, cols: PROGRAM_COLS, rows: PROGRAM_ROWS }, undefined, run);
+    const own: PtyAccessContext = { isAdmin: true };
+    return {
+      ptyId: info.ptyId,
+      ended,
+      printed: () => this.readBuffer(info.ptyId, own),
+      close: () => this.kill(info.ptyId, own),
+    };
+  }
+
+  private open(
+    input: PtyCreateInput,
     accessContext?: PtyAccessContext,
-  ): PtySessionInfo {
+    program?: PtyProgram,
+  ): { readonly info: PtySessionInfo; readonly ended: Promise<number> } {
     const activeTotal = this.sessions.size + this.killing.size;
     if (activeTotal >= MAX_ACTIVE_PTY_SESSIONS) {
       throw new Error(`Maximum active PTY sessions (${MAX_ACTIVE_PTY_SESSIONS}) reached; close an existing terminal first.`);
@@ -572,7 +614,8 @@ export class PtyManager {
 
     const ptyId = `pty_${randomUUID().slice(0, 10)}`;
     const cwd = validatePtyCwd(input.cwd);
-    const shell = validateShell(input.shell);
+    const command = program ? program.argv : [validateShell(input.shell)];
+    const shell = command[0] ?? '';
     const cols = normalizeDimension(input.cols, 120, 20, 400, 'cols');
     const rows = normalizeDimension(input.rows, 32, 5, 200, 'rows');
 
@@ -612,7 +655,7 @@ export class PtyManager {
 
     // Always route through wrapContainedCommand; fails closed with ContainmentUnavailableError
     // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock/windows-appcontainer/windows-job) is available.
-    const wrapped = wrapContainedCommand([shell], {
+    const wrapped = wrapContainedCommand(command, {
       cwd,
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
@@ -621,11 +664,10 @@ export class PtyManager {
     });
     const spawnArgv = wrapped.cmd;
 
-    const env = buildSafePtyEnv(
-      process.env,
-      { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) },
-      this.secretValuesProvider?.(),
-    );
+    const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
+    const env = program
+      ? { ...program.env, ...terminalEnv }
+      : buildSafePtyEnv(process.env, terminalEnv, this.secretValuesProvider?.());
 
     const emitDecoded = (
       entry: ActivePty,
@@ -862,6 +904,7 @@ export class PtyManager {
       }
     }
 
+    if (program) entry.isUnlisted = true;
     this.sessions.set(ptyId, entry);
     const onProcessExited = async (code: number): Promise<void> => {
       for (const note of wrapped.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
@@ -1004,8 +1047,11 @@ export class PtyManager {
         }
       }
     };
-    void entry.proc.exited.then(onProcessExited, () => onProcessExited(-1)).catch(() => {});
-    return entry.info;
+    const ended = entry.proc.exited.catch(() => -1).then(async (code) => {
+      await onProcessExited(code).catch(() => {});
+      return code;
+    });
+    return { info: entry.info, ended };
   }
 
   getSessionInfo(ptyId: string, accessContext?: PtyAccessContext): PtySessionInfo | undefined {
@@ -1099,7 +1145,7 @@ export class PtyManager {
   list(accessContext?: PtyAccessContext): PtySessionInfo[] {
     const caller = this.resolveCaller(accessContext);
     return [...this.sessions.values()]
-      .filter((s) => this.canAccessPty(s.info, caller))
+      .filter((s) => !s.isUnlisted && this.canAccessPty(s.info, caller))
       .map((s) => s.info);
   }
 

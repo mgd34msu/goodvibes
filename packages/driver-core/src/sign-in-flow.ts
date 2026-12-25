@@ -150,7 +150,11 @@ export class SignInFlows {
     }
     if (!flow.takeAnswer) throw new Error('This sign-in is not waiting for an answer right now.');
     noteSecretsOf(answer, flow.secrets);
-    await flow.takeAnswer(answer);
+    try {
+      await flow.takeAnswer(answer);
+    } catch (err) {
+      throw new Error(toldWithout(err, flow.secrets));
+    }
     return flow.snapshot;
   }
 

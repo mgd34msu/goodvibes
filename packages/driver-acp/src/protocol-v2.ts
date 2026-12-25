@@ -63,6 +63,7 @@ export function requestToVersion2(
   findProgram: (name: string) => string,
 ): { readonly method: string; readonly params: Json } {
   if (method === 'authenticate') return { method: 'auth/login', params };
+  if (method === 'logout') return { method: 'auth/logout', params };
   if (method === 'session/set_config_option') return { method, params: { ...params, type: 'id' } };
   if (!Array.isArray(params['mcpServers'])) return { method, params };
   return {

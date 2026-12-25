@@ -1,5 +1,6 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { DriverIdSchema, type DriverId, type ProgramModel } from '@goodvibes/contracts';
+import { saveJsonFile } from './json-file.ts';
 
 /** What a program answers when it is asked for its models. */
 export interface DriverModelList {
@@ -117,13 +118,6 @@ export class SavedModelLists {
   }
 
   private write(): void {
-    if (!this.file) return;
-    const next = `${this.file}.next`;
-    try {
-      writeFileSync(next, `${JSON.stringify(Object.fromEntries(this.lists))}\n`, { mode: 0o600 });
-      renameSync(next, this.file);
-    } catch (err) {
-      console.warn(`[goodvibes] Could not save the programs' model lists: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    if (this.file) saveJsonFile(this.file, Object.fromEntries(this.lists), "the programs' model lists");
   }
 }

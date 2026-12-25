@@ -101,7 +101,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
-import { letGoOfFormerAccounts, takeOverNamedAccounts } from './former-accounts.ts';
+import { letGoOfFormerAccounts, takeOverNamedAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { keepOneKeyEach } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
@@ -1032,9 +1032,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
+    takeOverNamedAccounts({ dataDir, sink });
     // The version before still needs all it had when a start that only checks fails.
-    if (!options.checkStartOnly) takeOverNamedAccounts({ dataDir, secrets, sink });
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
+      try {
+        takeOverSecretsOfNamedAccounts({ secrets, sink });
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] The stored values of a program are brought along at the next start: ${err instanceof Error ? err.message : String(err)}`);
+      }
       try {
         keepOneKeyEach({ dataDir, secrets, sink });
       } catch (err) {

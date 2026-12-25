@@ -686,6 +686,10 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       keepNamedAccounts(db);
       db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
+      // Their secrets are still stored under the former name.
+      db.exec(`INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json)
+        SELECT driver_id, acp_agent_id, CASE WHEN json_valid(account_json) THEN json_extract(account_json, '$.profile') END AS profile, account_json
+        FROM daemon_program_accounts WHERE profile IS NOT NULL`);
       changeServersOfAccounts(db, (server) => ('profileId' in server ? [] : [server]));
     },
   },

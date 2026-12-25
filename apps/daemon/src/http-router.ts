@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import { MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
+import { isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
@@ -460,7 +460,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         let allowHttpLoopback = false;
         try {
           const tokenUrl = new URL(matched.flow.asMetadata.token_endpoint);
-          if (tokenUrl.protocol === 'http:' && isLoopbackHostName(tokenUrl.hostname)) {
+          if (tokenUrl.protocol === 'http:' && isThisComputer(tokenUrl.hostname)) {
             allowHttpLoopback = true;
           }
         } catch {

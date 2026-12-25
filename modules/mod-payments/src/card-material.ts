@@ -9,8 +9,6 @@
  * - A card stored without a security code works; the code can be added to it later.
  */
 
-export const PAYMENT_CARD_SECRET_PREFIX = 'payments.card.';
-
 export interface CardSecretPort {
   get(key: string): string | undefined;
   set(key: string, value: string): void;
@@ -61,7 +59,7 @@ export class CardMaterialStore {
     if (!this.secretStore) {
       throw new Error('Encrypted secret vault is not configured for payment card material');
     }
-    this.secretStore.set(`${PAYMENT_CARD_SECRET_PREFIX}${safeId}`, JSON.stringify(card));
+    this.secretStore.set(`payments.card.${safeId}`, JSON.stringify(card));
     return this.summarize(safeId);
   }
 
@@ -125,7 +123,7 @@ export class CardMaterialStore {
   readForFill(profileId: string): CardMaterialRecord | null {
     if (!this.secretStore) return null;
     const safeId = this.validateProfileId(profileId);
-    const raw = this.secretStore.get(`${PAYMENT_CARD_SECRET_PREFIX}${safeId}`);
+    const raw = this.secretStore.get(`payments.card.${safeId}`);
     if (!raw) return null;
     let parsed: CardMaterialRecord;
     try {
@@ -206,6 +204,6 @@ export class CardMaterialStore {
   deleteCardMaterial(profileId: string): boolean {
     const safeId = this.validateProfileId(profileId);
     if (!this.secretStore) return false;
-    return this.secretStore.delete(`${PAYMENT_CARD_SECRET_PREFIX}${safeId}`);
+    return this.secretStore.delete(`payments.card.${safeId}`);
   }
 }

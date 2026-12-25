@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -52,6 +52,7 @@ import {
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
+import { useChatScroll } from '../lib/chat-scroll.ts';
 import {
   ClientStore,
   useBackgroundWorkLine,
@@ -76,14 +77,7 @@ import {
   type DesktopScreenshotResult,
 } from '../lib/desktop-bridge.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
-import {
-  firstInSight,
-  useChatHistory,
-  useKeptMatch,
-  useKeptPlace,
-  useMessageWindow,
-  useRowInSight,
-} from '../lib/older-messages.ts';
+import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import {
   BUILTIN_SLASH_SUGGESTIONS,
   mergeSlashSuggestions,
@@ -129,11 +123,6 @@ const ProgramModelPicker = lazy(() =>
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
-
-const VIRTUALIZE_THRESHOLD = 40;
-const VIRTUAL_WINDOW_SIZE = 44;
-const VIRTUAL_OVERSCAN = 10;
-const ESTIMATED_ROW_HEIGHT_PX = 112;
 
 export interface ComposerAttachment {
   readonly id: string;
@@ -378,6 +367,9 @@ export function ChatView(props: {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCursor, setSearchCursor] = useState(0);
+  /** Counts what a person asked the search for. Each leads to its match once, however long older messages take to load. */
+  const [searchCount, setSearchCount] = useState(0);
+  const shownSearchRef = useRef(0);
 
   const sendInFlightRef = useRef(false);
   const retryingTurnRef = useRef(false);
@@ -396,7 +388,6 @@ export function ChatView(props: {
   const editingQueueSessionIdRef = useRef<string | undefined>(undefined);
   const hostGenRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const msgRefs = useRef<Record<string, HTMLElement | null>>({});
 
   useEffect(() => {
@@ -506,15 +497,7 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [searchOpen]);
 
-  const scrollContainerRef = useRef<HTMLElement | null>(null);
-  const pinnedToBottomRef = useRef(true);
-  const lastScrollTopRef = useRef(0);
-  const autoScrollRafRef = useRef<number | null>(null);
-  const windowScrollRafRef = useRef<number | null>(null);
-  const rowHeightsRef = useRef<Map<string, number>>(new Map());
-  const [virtualWindow, setVirtualWindow] = useMessageWindow(messages, VIRTUAL_WINDOW_SIZE);
-  useKeptPlace(messages, scrollContainerRef, msgRefs);
-  const bringInSight = useRowInSight(scrollContainerRef, msgRefs);
+  const scroll = useChatScroll({ sessionId: activeSessionId, messages, thinking: thinkingByMessage, rowsRef: msgRefs });
   const isSearching = searchOpen && searchQuery.trim() !== '';
   const history = useChatHistory({
     client,
@@ -522,8 +505,8 @@ export function ChatView(props: {
     messages,
     olderCount,
     wantsAll: isSearching || compareOpen,
-    scrollRef: scrollContainerRef,
-    pinnedToBottomRef,
+    scrollRef: scroll.boxRef,
+    isAtEnd: scroll.isAtEnd,
     onError: (err) => {
       setCompareOpen(false);
       notifyRpcErr(err);
@@ -644,73 +627,23 @@ export function ChatView(props: {
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
   useKeptMatch(searchQuery, searchMatches, (by) => setSearchCursor((c) => c + by));
 
-  // Keep virtualized window anchored to bottom when messages grow and user is pinned to bottom.
-  // The newest rows have to be drawn before the chat scrolls to its end.
-  useLayoutEffect(() => {
-    if (messages.length <= VIRTUALIZE_THRESHOLD) {
-      setVirtualWindow({ start: 0, end: messages.length });
+  useEffect(() => {
+    if (shownSearchRef.current === searchCount) return;
+    const targetId = searchMatches[searchCursor % Math.max(1, searchMatches.length)];
+    if (targetId === undefined) {
+      // A match that only comes with a later message is not what was searched for.
+      if (olderCount === 0) shownSearchRef.current = searchCount;
       return;
     }
-    if (pinnedToBottomRef.current) {
-      const end = messages.length;
-      const start = Math.max(0, end - VIRTUAL_WINDOW_SIZE);
-      setVirtualWindow({ start, end });
-    }
-  }, [messages.length, activeSessionId]);
+    shownSearchRef.current = searchCount;
+    scroll.goTo(targetId, searchQuery.trim());
+  }, [searchCount, searchCursor, searchMatches, olderCount]);
 
-  useEffect(() => {
-    if (searchMatches.length === 0) {
-      setSearchCursor(0);
-      return;
-    }
-    const clamped = searchCursor % searchMatches.length;
-    const targetId = searchMatches[clamped];
-    if (!targetId) return;
-    if (messages.length > VIRTUALIZE_THRESHOLD) {
-      const targetIdx = messages.findIndex((m) => m.id === targetId);
-      if (targetIdx >= 0 && (targetIdx < virtualWindow.start || targetIdx >= virtualWindow.end)) {
-        const nextStart = Math.max(0, targetIdx - VIRTUAL_OVERSCAN);
-        const nextEnd = Math.min(messages.length, nextStart + VIRTUAL_WINDOW_SIZE);
-        setVirtualWindow({ start: nextStart, end: nextEnd });
-        // Not smoothly: the rows on the way are not drawn.
-        bringInSight(targetId);
-        return;
-      }
-    }
-    msgRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [searchCursor, searchMatches, messages, virtualWindow.start, virtualWindow.end]);
-
-  // Coalesce streaming auto-scroll behind requestAnimationFrame
-  const lastMsg = messages[messages.length - 1];
-  const streamTick = `${messages.length}:${typeof lastMsg?.content === 'string' ? lastMsg.content.length : 0}:${Array.isArray(lastMsg?.tools) ? lastMsg.tools.length : 0}:${typeof lastMsg?.thinking === 'string' ? lastMsg.thinking.length : 0}:${queued.length}:${backgroundWork !== undefined}`;
-  useEffect(() => {
-    if (searchOpen || !pinnedToBottomRef.current) return undefined;
-    if (typeof requestAnimationFrame !== 'function') {
-      scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-      return undefined;
-    }
-    if (autoScrollRafRef.current !== null) return undefined;
-    autoScrollRafRef.current = requestAnimationFrame(() => {
-      autoScrollRafRef.current = null;
-      if (!searchOpen && pinnedToBottomRef.current) {
-        scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-      }
-    });
-    return undefined;
-  }, [streamTick, searchOpen]);
-
-  useEffect(() => {
-    return () => {
-      if (autoScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(autoScrollRafRef.current);
-        autoScrollRafRef.current = null;
-      }
-      if (windowScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(windowScrollRafRef.current);
-        windowScrollRafRef.current = null;
-      }
-    };
-  }, []);
+  const findNext = (): void => {
+    if (searchMatches.length === 0) return;
+    setSearchCursor((c) => (c + 1) % searchMatches.length);
+    setSearchCount((n) => n + 1);
+  };
 
   const resolveApprovalWithStepUp = async (
     approvalId: string,
@@ -1440,12 +1373,6 @@ export function ChatView(props: {
   // Stable callbacks for memoized MessageRow so streaming tokens do not re-render earlier rows
   const handleRegisterMsgRef = useCallback((messageId: string, el: HTMLElement | null) => {
     msgRefs.current[messageId] = el;
-    if (el) {
-      const h = el.getBoundingClientRect?.().height;
-      if (typeof h === 'number' && h > 0) {
-        rowHeightsRef.current.set(messageId, h);
-      }
-    }
   }, []);
   const handleToggleThinking = useCallback((messageId: string) => {
     setExpandedThinking((prev) => ({ ...prev, [messageId]: !prev[messageId] }));
@@ -1490,53 +1417,6 @@ export function ChatView(props: {
     void handleExportRef.current('markdown');
   }, []);
 
-  const handleChatScroll = (el: HTMLElement): void => {
-    const isNearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    // The end also moves away when a reply grows or a line above the message box appears.
-    if (isNearEnd || el.scrollTop < lastScrollTopRef.current) pinnedToBottomRef.current = isNearEnd;
-    lastScrollTopRef.current = el.scrollTop;
-    history.loadNearTop();
-    if (messages.length <= VIRTUALIZE_THRESHOLD) return;
-    if (windowScrollRafRef.current !== null) return;
-    const updateWindow = (): void => {
-      windowScrollRafRef.current = null;
-      const container = scrollContainerRef.current;
-      // Older messages may have come in since the person scrolled.
-      const messages = activeMessagesRef.current;
-      if (!container || messages.length <= VIRTUALIZE_THRESHOLD) return;
-      const scrollTop = container.scrollTop;
-      const viewHeight = container.clientHeight || 600;
-      let acc = 0;
-      // The estimated heights only count when no row is in sight: with them the window would run away from the rows in sight.
-      const inSight = firstInSight(messages, container, msgRefs.current);
-      let firstVisible = Math.max(0, inSight);
-      for (let i = 0; inSight === -1 && i < messages.length; i += 1) {
-        const h = rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-        if (acc + h >= scrollTop) {
-          firstVisible = i;
-          break;
-        }
-        acc += h;
-      }
-      let lastVisible = firstVisible;
-      let span = 0;
-      for (let i = firstVisible; i < messages.length; i += 1) {
-        span += rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-        lastVisible = i;
-        if (span >= viewHeight) break;
-      }
-      const nextStart = Math.max(0, firstVisible - VIRTUAL_OVERSCAN);
-      const nextEnd = Math.min(messages.length, Math.max(lastVisible + VIRTUAL_OVERSCAN + 1, nextStart + VIRTUAL_WINDOW_SIZE));
-      setVirtualWindow({ start: nextStart, end: nextEnd });
-      if (inSight === -1) bringInSight(messages[firstVisible]!.id);
-    };
-    if (typeof requestAnimationFrame === 'function') {
-      windowScrollRafRef.current = requestAnimationFrame(updateWindow);
-    } else {
-      updateWindow();
-    }
-  };
-
   return (
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
@@ -1580,11 +1460,9 @@ export function ChatView(props: {
                 style={{ flex: 1, maxWidth: 280 }}
                 placeholder="Search in conversation..."
                 value={searchQuery}
-                onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); }}
+                onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && searchMatches.length > 0) {
-                    setSearchCursor((c) => (c + 1) % searchMatches.length);
-                  }
+                  if (e.key === 'Enter') findNext();
                 }}
               />
               <span className="gv-muted" style={{ fontSize: 12 }}>
@@ -1594,7 +1472,7 @@ export function ChatView(props: {
                 {isSearching && history.isLoading && ' Searching earlier messages…'}
               </span>
               {searchMatches.length > 1 && (
-                <button type="button" className="gv-btn" onClick={() => setSearchCursor((c) => (c + 1) % searchMatches.length)}>Next</button>
+                <button type="button" className="gv-btn" onClick={findNext}>Next</button>
               )}
               <button type="button" className="gv-icon-btn" aria-label="Close conversation search" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
                 <X size={13} />
@@ -1605,11 +1483,16 @@ export function ChatView(props: {
       )}
 
       <section
-        ref={scrollContainerRef}
+        ref={scroll.boxRef}
         className="gv-chat-scroll"
         aria-live="polite"
-        onScroll={(e) => handleChatScroll(e.currentTarget)}
+        onScroll={() => {
+          scroll.onScroll();
+          history.loadNearTop();
+        }}
+        onClickCapture={scroll.onClick}
       >
+      <div ref={scroll.contentRef} className="gv-chat-content">
         {(() => {
           const compactionBoundaryIdx = messages.findIndex(
             (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
@@ -1668,26 +1551,9 @@ export function ChatView(props: {
           const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
           const hasFailureRow = Boolean(!isTurnActive && failureText);
 
-          const isVirtualized = messages.length > VIRTUALIZE_THRESHOLD;
-          const winStart = isVirtualized
-            ? Math.max(0, Math.min(virtualWindow.start, messages.length - VIRTUAL_WINDOW_SIZE))
-            : 0;
-          const winEnd = isVirtualized
-            ? Math.min(messages.length, Math.max(virtualWindow.end, winStart + VIRTUAL_WINDOW_SIZE))
-            : messages.length;
-
-          let topSpacerPx = 0;
-          let bottomSpacerPx = 0;
-          if (isVirtualized) {
-            for (let i = 0; i < winStart; i += 1) {
-              topSpacerPx += rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-            }
-            for (let i = winEnd; i < messages.length; i += 1) {
-              bottomSpacerPx += rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-            }
-          }
-
-          const visibleSlice = isVirtualized ? messages.slice(winStart, winEnd) : messages;
+          const { start, end } = scroll.drawn;
+          const topSpacerPx = scroll.heightOf(0, start);
+          const bottomSpacerPx = scroll.heightOf(end, messages.length);
 
           return (
             <>
@@ -1701,7 +1567,7 @@ export function ChatView(props: {
                   {history.isLoading ? 'Loading earlier messages…' : 'Show earlier messages'}
                 </button>
               )}
-              {(compactionBoundaryIdx < 0 || (isVirtualized && compactionBoundaryIdx < winStart)) && compactionCard}
+              {compactionBoundaryIdx < start && compactionCard}
               {topSpacerPx > 0 && (
                 <div
                   className="gv-virtual-spacer"
@@ -1709,8 +1575,8 @@ export function ChatView(props: {
                   aria-hidden="true"
                 />
               )}
-              {visibleSlice.map((m, localIdx) => {
-                const idx = winStart + localIdx;
+              {messages.slice(start, end).map((m, localIdx) => {
+                const idx = start + localIdx;
                 // What a session started before its first reply shows in Fleet.
                 if (holdsOnlyStarted(m)) return null;
                 const isFailedTrailingAssistant = Boolean(
@@ -1807,7 +1673,7 @@ export function ChatView(props: {
             />
           );
         })()}
-        <div ref={scrollEndRef} />
+      </div>
       </section>
 
       {sentWhileEditingDraft && (

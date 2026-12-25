@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   DriverIdSchema,
+  MAX_RPC_BODY_BYTES,
   permissionModeToAutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -36,10 +37,10 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
 import { SharedMessages } from './cluster-messages.ts';
-import { JobsElsewhere, newAgentMessageId, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
+import { JobsElsewhere, newAgentMessageId, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
-import { keepReadTexts, startedFrom } from './cluster-started-from.ts';
+import { startedFrom, stepReadTexts, stepStartedFrom, textsWithin } from './cluster-started-from.ts';
 import { postToWorker } from './cluster-worker-http.ts';
 import type { CutOffWork, JobSessions } from './cut-off-work.ts';
 import type {
@@ -134,6 +135,8 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 /** A machine that is heard of all the time is told what it has missed only so often. */
 const TELL_AGAIN_MS = 3_000;
 const LEASE_RENEWAL_MS = 10_000;
+/** For the name of the method and whatever else a request says. */
+const ROOM_BESIDE_TEXTS = 4 * 1024;
 
 function isValidJobClaimFrame(value: unknown): value is JobClaimFrame {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -436,8 +439,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (isValidJobClaimFrame(claim) && claim.ownerNodeId === env.senderId) void here.begin(claim);
     }));
     detachFns.push(sessionReplication.attachToGroup(svc.group, (snap) => {
-      const sessionId = here.sessionOf(snap.ownerNodeId, snap.sessionId);
-      if (sessionId) keepReadTexts(daemon, sessionId, snap.taintLedger);
+      here.takeReadTexts(snap.ownerNodeId, snap.sessionId, snap.taintLedger);
+      sessionReplication?.forget(snap.sessionId);
     }));
 
     elsewhere.restore();
@@ -598,6 +601,27 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return at && placeAgent(at.nodeId, project, req, at.projectId);
   };
 
+  /** Sends the texts an agent or a step goes on from after it, so that it begins without waiting for them. `id` names it there. */
+  const sendReadTexts = (lease: JobLeaseRecord, id: string, mode: PermissionMode, taintLedger: ReturnType<typeof stepReadTexts>): void => {
+    if (!sessionReplication || !clusterService || (taintLedger.sources.length === 0 && !taintLedger.incomplete)) return;
+    const daemon = getDaemon();
+    sessionReplication.upsertOwnedSession({
+      sessionId: id,
+      fencingEpoch: lease.fencingEpoch,
+      workerMode: mode,
+      jobCeiling: mode,
+      originPolicy: toClusterManagedPolicy(daemon),
+      taintLedger,
+      lastEventSeq: daemon.sink.getCurrentSeq(),
+    });
+    try {
+      sessionReplication.publishDelta(clusterService.group, id, lease.workerNodeId);
+    } catch {
+      // It has begun there already.
+    }
+    sessionReplication.forget(id);
+  };
+
   /** Starts a session here whose agent works on another machine; `run` is what GoodVibes starts by itself there. */
   const placeAgent = (
     nodeId: string,
@@ -726,39 +750,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       throw err;
     }
 
-    if (sessionReplication) {
-      const childExposures = daemon.exposure.get(child.id);
-      const childTaintSources = daemon.policy.taintLedger.getSources(child.id);
-      sessionReplication.upsertOwnedSession({
-        sessionId: child.id,
-        fencingEpoch: lease.fencingEpoch,
-        workerMode: hostMode,
-        jobCeiling: effectiveMode,
-        originPolicy: toClusterManagedPolicy(daemon),
-        exposure: {
-          entries: childExposures.map((e) => ({ surface: e.surface, origin: e.origin, at: e.at })),
-          incomplete: false,
-        },
-        taintLedger: childTaintSources.length > 0 || daemon.policy.taintLedger.isIncomplete(child.id)
-          ? {
-              sources: childTaintSources.map((s) => ({
-                id: s.id,
-                surface: s.surface,
-                origin: s.origin,
-                text: s.text,
-                recordedAt: s.recordedAt,
-              })),
-              incomplete: daemon.policy.taintLedger.isIncomplete(child.id),
-            }
-          : clusterRt.emptyTaintState(),
-        lastEventSeq: daemon.sink.getCurrentSeq(),
-      });
-      try {
-        sessionReplication.publishDelta(clusterService.group, child.id, nodeId);
-      } catch {
-        // The agent has begun there already.
-      }
-    }
+    sendReadTexts(lease, child.id, effectiveMode, {
+      sources: daemon.policy.taintLedger.getSources(child.id),
+      incomplete: daemon.policy.taintLedger.isIncomplete(child.id),
+    });
 
     return {
       sessionId: child.id,
@@ -830,6 +825,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     readonly token: string;
     readonly params: Readonly<Record<string, unknown>>;
     readonly signal: AbortSignal | undefined;
+    readonly context: WorkflowStepRunContext;
     readonly unreached: (message: string) => Error;
   }): Promise<string> => {
     const { svc, leases, elsewhere, lease, token } = input;
@@ -852,7 +848,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         lost: () => (signal.aborted && input.signal ? new Error('Workflow cancelled') : elsewhere.stepLost(lease, false)),
       });
       endLease(leases, lease, { ok: true, result });
-      return stepText(result);
+      return elsewhere.stepText(result, input.context);
     } catch (err) {
       // What the end of GoodVibes cuts off is looked at when it runs again.
       if (mayStopSteps()) endLease(leases, lease, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -934,9 +930,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         workerNodeId: nodeId,
         minFencingEpoch: fencingToken,
       });
-      if (token) return runStepOverHttp({ svc, leases, elsewhere, lease, token, params, signal, unreached });
+      const from = stepStartedFrom(daemon, context);
+      if (token) {
+        const room = MAX_RPC_BODY_BYTES - ROOM_BESIDE_TEXTS - Buffer.byteLength(JSON.stringify([params, from]), 'utf8');
+        const startedFrom = { ...from, texts: textsWithin(stepReadTexts(daemon, context), room) };
+        return runStepOverHttp({ svc, leases, elsewhere, lease, token, params: { ...params, startedFrom }, signal, context, unreached });
+      }
 
-      const outcome = elsewhere.awaitStep(lease, signal, context?.onWaiting, mayStopSteps);
+      const outcome = elsewhere.awaitStep(lease, signal, context, mayStopSteps);
       try {
         clusterRt.sendMeshExecutionFrame(
           svc.group,
@@ -949,7 +950,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
             fencingEpoch: lease.fencingEpoch,
             leaseTtlMs: lease.leaseTtlMs,
             method: 'workflows.executeStep',
-            params,
+            params: { ...params, startedFrom: from },
             issuedAt: daemon.clockNow(),
           },
           nodeId,
@@ -960,6 +961,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         await outcome.catch(() => {});
         throw unreached(message);
       }
+      sendReadTexts(lease, lease.jobId, from.level?.permissionMode ?? 'plan', stepReadTexts(daemon, context));
       return outcome;
     },
     resumeRemoteStep: ({ runId, stepId, nodeId, fencingToken, signal, context }) => {
@@ -972,13 +974,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       }
       const lease = jobLeaseManager.getLease(stepJobId(runId, stepId, fencingToken));
       if (!lease) return undefined;
-      if (lease.status === 'completed') return Promise.resolve(stepText(lease.result));
+      if (lease.status === 'completed') return Promise.resolve(jobsElsewhere.stepText(lease.result, context));
       if (lease.status === 'failed') return Promise.reject(new Error(lease.error ?? 'The step failed there.'));
       const hasToken = workerTokenOf(clusterRt, nodeId) !== null;
       if (hasToken || (lease.status !== 'active' && lease.status !== 'paused')) {
         return Promise.reject(jobsElsewhere.stepLost(lease, !hasToken));
       }
-      return jobsElsewhere.awaitStep(lease, signal, context.onWaiting, mayStopSteps);
+      return jobsElsewhere.awaitStep(lease, signal, context, mayStopSteps);
     },
   });
 

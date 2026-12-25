@@ -26,7 +26,7 @@ import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
 import { BETWEEN_REPLIES, type ClusterLink } from './cluster-jobs-elsewhere.ts';
-import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
+import { holdToStartedFrom, keepReadTexts, StartedFromSchema, type ReadTexts } from './cluster-started-from.ts';
 import { goesOnAfterRestart } from './cut-off-work.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
@@ -47,6 +47,8 @@ interface JobHere {
   agentSessionId?: string | undefined;
   /** The session a restart interrupted a workflow step in. */
   continueIn?: string | undefined;
+  /** The texts it goes on from, while it has no session yet. */
+  readTexts?: ReadTexts | undefined;
   /** What the agent has written, by message. */
   readonly written: Map<string, string>;
   sentText: string;
@@ -331,10 +333,13 @@ export class JobsHere {
     return Boolean(job.agentSessionId && this.daemon.sink.getSession(job.agentSessionId)?.activeTurnId);
   }
 
-  /** The session here of the agent that stands in this session of the machine that sent it. */
-  sessionOf(ownerNodeId: string, ownerSessionId: string): string | undefined {
-    return [...this.jobs.values()]
-      .find(({ frame }) => frame.ownerNodeId === ownerNodeId && frame.sessionId === ownerSessionId)?.agentSessionId;
+  /** The texts a job goes on from. `id` is the session an agent stands in on the machine that sent it, or the job of a step. */
+  takeReadTexts(ownerNodeId: string, id: string, texts: ReadTexts): void {
+    const job = [...this.jobs.values()].find(({ frame }) => frame.ownerNodeId === ownerNodeId && (frame.sessionId === id || frame.jobId === id));
+    if (!job) return;
+    const [sessionId] = job.sessionIds;
+    if (sessionId === undefined) job.readTexts = texts;
+    else keepReadTexts(this.daemon, sessionId, texts);
   }
 
   private async beginAgent(job: JobHere): Promise<void> {
@@ -461,6 +466,7 @@ export class JobsHere {
     const { runId, stepId, stepName, kind, prompt, toolName, timeoutMs } = params;
     const toolInput = record(params['toolInput']);
     const priorOutputs = record(params['priorOutputs']);
+    const from = record(params['startedFrom']);
     const invoked = await stepCallStorage.run(
       { onSession: (sessionId) => this.follow(job, sessionId), signal: job.abort.signal },
       () => daemon.registry.invoke('workflows.executeStep', {
@@ -476,6 +482,7 @@ export class JobsHere {
         ...(typeof timeoutMs === 'number' && Number.isInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
         fencingEpoch: frame.fencingEpoch,
         ...(job.continueIn ? { continueIn: job.continueIn } : {}),
+        ...(from ? { startedFrom: from } : {}),
       }),
     );
     if (invoked.ok) this.finish(job, true, invoked.result);
@@ -489,6 +496,8 @@ export class JobsHere {
     if (this.isForAnother(job.frame)) this.leases.setWorkerSession(job.frame.jobId, sessionId);
     job.sessionIds.add(sessionId);
     if (job.sessionIds.size > 1) return;
+    if (job.readTexts) keepReadTexts(this.daemon, sessionId, job.readTexts);
+    job.readTexts = undefined;
     job.detach.push(sink.subscribe(({ event }) => {
       const asked = event.type === 'approval.requested' ? event.approval
         : event.type === 'secret_prompt.requested' ? event.prompt : undefined;
@@ -571,11 +580,12 @@ export class JobsHere {
     });
   }
 
-  /** How far an agent got that did not finish; the other machine may have been away while it wrote. */
+  /** How far work got that did not finish; the other machine may have been away while an agent wrote. */
   private gotSoFar(job: JobHere): Record<string, unknown> {
     const output = writtenText(job);
-    if (!job.agentSessionId || !output) return {};
-    return { output, ...replyStarts(job), ...restartsOf(job), exposed: this.daemon.exposure.isExposed(job.agentSessionId) };
+    const exposed = [...job.sessionIds].some((id) => this.daemon.exposure.isExposed(id));
+    if (!output && !exposed) return {};
+    return { output, ...replyStarts(job), ...restartsOf(job), exposed };
   }
 
   private cutOff(job: JobHere, sessionId: string): void {

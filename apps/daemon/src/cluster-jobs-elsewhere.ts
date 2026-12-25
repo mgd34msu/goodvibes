@@ -13,8 +13,10 @@ import type {
   JobLeaseRecord,
   JobResultFrame,
 } from '@goodvibes/mod-cluster';
-import type { WorkflowEngine } from '@goodvibes/mod-workflows';
+import type { WorkflowEngine, WorkflowStepRunContext } from '@goodvibes/mod-workflows';
+import { z } from 'zod';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
+import { noteReadOutside } from './workflow-sources.ts';
 
 /** So long the other machines have to be heard of again after this one was off, asleep or frozen. */
 const AFTER_AWAY_MS = 60_000;
@@ -73,7 +75,7 @@ export interface AgentElsewhere {
 /** A workflow step here that waits for what another machine makes of it. */
 interface StepElsewhere {
   readonly lease: JobLeaseRecord;
-  readonly onWaiting: ((waitsOn: string | undefined) => void) | undefined;
+  readonly context: WorkflowStepRunContext;
   readonly resolve: (text: string) => void;
   readonly reject: (reason: Error) => void;
   /** When its machine last said that it works on the step, or was still away. */
@@ -136,8 +138,8 @@ export class JobsElsewhere {
       return;
     }
     for (const agent of [...this.agents.values()]) this.letGo(agent);
-    for (const { lease, onWaiting } of this.steps.values()) {
-      onWaiting?.(`The link to the other machines is off. ${this.labelOf(lease.workerNodeId)} goes on with this step.`);
+    for (const { lease, context } of this.steps.values()) {
+      context.onWaiting?.(`The link to the other machines is off. ${this.labelOf(lease.workerNodeId)} goes on with this step.`);
     }
   }
 
@@ -164,7 +166,7 @@ export class JobsElsewhere {
   restore(): void {
     const { daemon, leases } = this;
     leases.extendLeases(AFTER_AWAY_MS);
-    for (const { onWaiting } of this.steps.values()) onWaiting?.(undefined);
+    for (const { context } of this.steps.values()) context.onWaiting?.(undefined);
     for (const lease of [...leases.listLeases({ status: 'active', limit: 500 }), ...leases.listLeases({ status: 'paused', limit: 500 })]) {
       if (lease.ownerNodeId !== this.me || lease.sessionId.startsWith('workflow:') || this.agents.has(lease.jobId)) continue;
       const session = daemon.sink.getSession(lease.sessionId);
@@ -319,11 +321,11 @@ export class JobsElsewhere {
   async awaitStep(
     lease: JobLeaseRecord,
     signal: AbortSignal | undefined,
-    onWaiting: ((waitsOn: string | undefined) => void) | undefined,
+    context: WorkflowStepRunContext,
     mayStop: () => boolean,
   ): Promise<string> {
     const { promise, resolve, reject } = Promise.withResolvers<string>();
-    this.steps.set(lease.jobId, { lease, onWaiting, resolve, reject, heardAt: this.daemon.clockNow() });
+    this.steps.set(lease.jobId, { lease, context, resolve, reject, heardAt: this.daemon.clockNow() });
     const onAbort = (): void => {
       if (!this.takeStep(lease)) return;
       reject(new Error('Workflow cancelled'));
@@ -343,14 +345,23 @@ export class JobsElsewhere {
     const step = this.steps.get(job.jobId);
     if (step?.lease.fencingEpoch !== job.fencingEpoch) return undefined;
     this.steps.delete(job.jobId);
-    step.onWaiting?.(undefined);
+    step.context.onWaiting?.(undefined);
     return step;
   }
 
   private applyStepResult(frame: JobResultFrame): void {
     const step = this.takeStep(frame);
-    if (frame.ok) step?.resolve(stepText(frame.result));
-    else step?.reject(new Error(frame.error ?? 'The step failed there.'));
+    if (!step) return;
+    const text = this.stepText(frame.result, step.context);
+    if (frame.ok) step.resolve(text);
+    else step.reject(new Error(frame.error ?? 'The step failed there.'));
+  }
+
+  /** What a step has written. The steps after it go on from what it has read there. */
+  stepText(result: unknown, context: WorkflowStepRunContext): string {
+    const { output, exposed } = StepResultSchema.parse(result);
+    if (exposed) noteReadOutside(this.daemon.sink, context.runId, context);
+    return output;
   }
 
   /** The step may be done there in part or in full; its machine is to leave it when it can be reached again. */
@@ -440,7 +451,7 @@ export class JobsElsewhere {
     const { jobId, workerNodeId } = step.lease;
     if (!this.svc.isPeerReachableOnMesh(workerNodeId) && !this.svc.group.isMemberRevoked(workerNodeId)) {
       step.heardAt = now;
-      step.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
+      step.context.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
     }
     if (now - step.heardAt < AFTER_AWAY_MS) this.leases.extendLeases(2 * SWEEP_MS, jobId);
   }
@@ -580,7 +591,7 @@ export class JobsElsewhere {
     const step = this.steps.get(beat.jobId);
     if (step) {
       step.heardAt = this.daemon.clockNow();
-      step.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
+      step.context.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
     }
     const agent = this.current(beat);
     if (!agent) return;
@@ -744,6 +755,8 @@ export class JobsElsewhere {
   }
 }
 
-export function stepText(result: unknown): string {
-  return typeof result === 'string' ? result : JSON.stringify(result ?? '');
-}
+/** A machine with an earlier version of GoodVibes sends the output alone. */
+const StepResultSchema = z.union([
+  z.object({ output: z.string(), exposed: z.boolean() }),
+  z.unknown().transform((result) => ({ output: typeof result === 'string' ? result : JSON.stringify(result ?? ''), exposed: false })),
+]);

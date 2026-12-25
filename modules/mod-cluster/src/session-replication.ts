@@ -518,6 +518,11 @@ export class SessionReplicationManager {
     return this.snapshots.get(sessionId) ?? null;
   }
 
+  /** Whoever needed the snapshot has taken it over; it can hold megabytes of text. */
+  forget(sessionId: string): void {
+    this.snapshots.delete(sessionId);
+  }
+
   listSnapshots(): SessionReplicaSnapshot[] {
     return [...this.snapshots.values()].sort((a, b) => a.sessionId.localeCompare(b.sessionId));
   }

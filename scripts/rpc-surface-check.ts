@@ -511,6 +511,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'plugins.invokePanelAction': 'ui',
   'plugins.list': 'ui',
   'plugins.listPanels': 'ui',
+  'plugins.logs': 'ui',
   'plugins.reload': 'ui',
   'plugins.renderPanel': 'ui',
   'plugins.respondPrompt': 'ui',

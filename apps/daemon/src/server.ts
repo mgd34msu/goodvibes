@@ -7,6 +7,7 @@ import {
   DriverIdSchema,
   isSwitchOn,
   LOOK_FOR_UPDATES,
+  PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
   type ProjectRecord,
@@ -807,6 +808,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           pluginIds: [...changedPluginIds],
           timestamp: clockNow(),
         });
+      },
+      onNewLogLine: (pluginId) => {
+        auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
       onUiNotify: (notification) => {
         auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });

@@ -18,6 +18,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
+import { drawLogEnd, type PluginLogView } from './plugin-log.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Plugins Manager Modal (`/plugins`)
@@ -110,6 +111,8 @@ export function buildPluginsManagerModal(input: {
   readonly statusNotice?: string | undefined;
   /** What the notice is about did not work out. */
   readonly statusFailed?: boolean | undefined;
+  /** Of the selected row. */
+  readonly log?: PluginLogView | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -129,6 +132,7 @@ export function buildPluginsManagerModal(input: {
     ? [['y/⏎', 'confirm'], ['n/esc', 'cancel']]
     : [
         ['↑↓', 'move'],
+        ['⏎', 'log'],
         ['r', 'reload'],
         ['u', 'unload'],
         ['t', 'trust'],
@@ -269,7 +273,7 @@ export function buildPluginsManagerModal(input: {
         });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: r reload · u unload · t cycle trust · Ctrl+R refresh · p panels', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Actions: Enter log · r reload · u unload · t cycle trust · Ctrl+R refresh · p panels', style: { fg: tokens.textFaint } });
     } else if (focused?.entryKind === 'bundle') {
       const b = focused.bundle;
       const safeId = sanitizeDisplayText(b.id);
@@ -285,12 +289,13 @@ export function buildPluginsManagerModal(input: {
         lines.push({ text: sanitizeDisplayText(b.description), style: { fg: tokens.textMuted } });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: r reload · t cycle trust · Ctrl+R refresh', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Actions: Enter log · r reload · t cycle trust · Ctrl+R refresh', style: { fg: tokens.textFaint } });
     } else {
       lines.push({ text: 'Sandboxed QuickJS-WASM plugins & capability bundles.', style: { fg: tokens.textMuted } });
       lines.push({ text: 'Press r to reload, Ctrl+R to refresh, or p to open Plugin Panels.', style: { fg: tokens.textFaint } });
     }
-    insetLines(frame.canvas, p, p.l, p.top, lines);
+    const next = insetLines(frame.canvas, p, p.l, p.top, lines);
+    if (input.log) drawLogEnd(frame.canvas, p, next + 1, input.log);
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);

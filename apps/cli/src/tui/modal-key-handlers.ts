@@ -45,6 +45,7 @@ import {
   toggleModuleEntry,
 } from './modal-keys/settings-modules.ts';
 import { handleConnectionKey, leaveConnection } from './connections.ts';
+import { closeLog, followSelectedLog } from './plugin-log.ts';
 import { handleProgramAccountsKey, leaveProgramAccounts } from './program-accounts.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -157,6 +158,10 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'plugins' && wm.log?.isOpen && !(ev.ctrl && ev.name === 'c')) {
+      closeLog(tui, actions, wm);
+      return;
+    }
     if (wm.kind === 'plugins' && wm.confirmAction && !(ev.ctrl && ev.name === 'c')) {
       wm.confirmAction = undefined;
       wm.statusNotice = 'Cancelled';
@@ -166,6 +171,7 @@ export function handleWorkspaceModalKey(
     if (wm.kind === 'plugins' && wm.query.length > 0 && !(ev.ctrl && ev.name === 'c')) {
       wm.query = '';
       wm.selectedIndex = 0;
+      followSelectedLog(tui, actions, wm);
       actions.renderNow();
       return;
     }

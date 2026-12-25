@@ -1168,15 +1168,22 @@ export function registerProviderRpcs(
     method: 'plugins.status',
     riskClass: 'admin',
     description: 'Inspect sandboxed third-party plugin runtime statuses, trust tiers, active VM count, and all 10 bridged surfaces',
-    inputSchema: z.object({ includeLogs: z.boolean().optional() }).optional(),
-    handler: async (p) => ({
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
       allowThirdPartyPlugins,
       activeVmCount: pluginHost.activeVmCount,
       plugins: pluginHost.getStatus(),
       commands: pluginHost.listCommands(),
       surfaces: pluginHost.getSurfaces(),
-      ...(p?.includeLogs ? { logs: pluginHost.getLogs(50) } : {}),
     }),
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.logs',
+    riskClass: 'admin',
+    description: 'Read what one plugin wrote to its log since the service was started, with what the service noted about it',
+    inputSchema: z.object({ id: z.string().trim().min(1) }),
+    handler: async ({ id }) => pluginHost.logOf(id),
   });
 
   ctx.registerRpc({

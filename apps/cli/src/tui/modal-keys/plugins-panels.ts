@@ -22,6 +22,7 @@ import {
   type PluginModalEntry,
   type PluginPanelModalEntry,
 } from '../modals/plugins-panels.ts';
+import { followSelectedLog, handleLogKey, openLog } from '../plugin-log.ts';
 import {
   appendTextToTranscript,
   showNote,
@@ -291,13 +292,15 @@ export async function openPluginsWorkspaceModal(
 ): Promise<void> {
   const data = await loadPluginsAndBundles(tui);
   if (isStaleOpen()) return;
-  tui.activeWorkspaceModal = {
+  const wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }> = {
     kind: 'plugins',
     plugins: [...data.plugins],
     bundles: [...data.bundles],
     query: '',
     selectedIndex: 0,
   };
+  tui.activeWorkspaceModal = wm;
+  followSelectedLog(tui, actions, wm);
   actions.renderNow();
 }
 
@@ -341,6 +344,7 @@ export async function refreshActivePluginModal(
     const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
     if (items.length === 0) wm.selectedIndex = 0;
     else if (wm.selectedIndex >= items.length) wm.selectedIndex = items.length - 1;
+    followSelectedLog(tui, actions, wm);
     actions.renderNow();
     return;
   }
@@ -369,6 +373,21 @@ function nextSafeTrustTier(currentTier: string): PluginTrustTier {
 }
 
 export function handlePluginsModalKey(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
+  ev: ModalKeyEvent,
+  nav: ModalNav,
+): void {
+  if (wm.log?.isOpen) {
+    handleLogKey(tui, actions, wm.log, ev, nav);
+    return;
+  }
+  handlePluginListKey(tui, actions, wm, ev, nav);
+  followSelectedLog(tui, actions, wm);
+}
+
+function handlePluginListKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
@@ -457,6 +476,10 @@ export function handlePluginsModalKey(
   if (nav === 'move-down' || ev.name === 'down') {
     if (items.length > 0) wm.selectedIndex = (clamped + 1) % items.length;
     actions.renderNow();
+    return;
+  }
+  if (nav === 'choose' || ev.name === 'return' || ev.name === 'enter') {
+    if (wm.log) openLog(actions, wm.log);
     return;
   }
   if (ev.ctrl && ev.name === 'r') {
@@ -741,6 +764,7 @@ export function handlePluginsPanelsMouseHit(
     const idx = Number.parseInt(hitId.slice('plugin:'.length), 10);
     if (Number.isFinite(idx) && idx >= 0) {
       tui.activeWorkspaceModal.selectedIndex = idx;
+      followSelectedLog(tui, actions, tui.activeWorkspaceModal);
       actions.renderNow();
     }
     return true;

@@ -86,6 +86,7 @@ import type {
 } from './modals.ts';
 import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
+import type { PluginLogView } from './modals/plugin-log.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
@@ -308,6 +309,8 @@ export type ActiveWorkspaceModal =
       confirmAction?: PluginConfirmAction | undefined;
       statusNotice?: string | undefined;
       statusFailed?: boolean | undefined;
+      /** Of the selected row, or of the one whose log is open. */
+      log?: PluginLogView | undefined;
     }
   | {
       readonly kind: 'panels';

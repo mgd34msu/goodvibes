@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { RiskClass } from '@goodvibes/contracts';
+import type { PluginLog, RiskClass } from '@goodvibes/contracts';
 import { inferProviderFamily } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -62,6 +62,7 @@ import {
   type ToolRegistry,
 } from '@goodvibes/tools-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { PluginLogs } from './plugin-logs.ts';
 
 export interface DaemonPluginCommand {
   readonly pluginId: string;
@@ -180,13 +181,6 @@ function normalizePromptTargetPluginId(pluginId: string | undefined): string | u
     }
   }
   return pluginId;
-}
-
-export interface DaemonPluginLogEntry {
-  readonly pluginId: string;
-  readonly level: string;
-  readonly message: string;
-  readonly timestamp: number;
 }
 
 export interface DaemonPluginSurfacesSnapshot {
@@ -309,7 +303,8 @@ export interface DaemonPluginHostOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
-  readonly onLog?: ((entry: DaemonPluginLogEntry) => void) | undefined;
+  /** A plugin wrote to its log for the first time since the log was read. */
+  readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
   readonly onUiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
   readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
   readonly uiPromptTimeoutMs?: number | undefined;
@@ -335,7 +330,6 @@ const PACK_RULE_ACTIONS: ReadonlyMap<string, PolicyPackRule['action']> = new Map
   ['allow', 'allow'],
 ]);
 
-const MAX_RETAINED_LOGS = 200;
 const MAX_RETAINED_UI_NOTIFICATIONS = 100;
 const MAX_PENDING_UI_PROMPTS_PER_PLUGIN = 4;
 const MAX_PENDING_UI_PROMPTS_GLOBAL = 32;
@@ -425,7 +419,6 @@ export class DaemonPluginHost {
   private readonly getPolicyGate?: (() => PolicyGate | null) | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
-  private readonly onLog?: ((entry: DaemonPluginLogEntry) => void) | undefined;
   private readonly onUiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
   private readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
   private readonly uiPromptTimeoutMs: number;
@@ -456,7 +449,7 @@ export class DaemonPluginHost {
   private readonly skillBundleStatePath: string;
   private readonly activatedHookPackBundles = new Map<string, ActivatedHookPackBundle>();
   private readonly activatedPolicyPackBundles = new Map<string, ActivatedPolicyPackBundle>();
-  private readonly logs: DaemonPluginLogEntry[] = [];
+  private readonly logs: PluginLogs;
   private pendingOp: Promise<void> = Promise.resolve();
   private disposed = false;
 
@@ -476,7 +469,7 @@ export class DaemonPluginHost {
     this.getPolicyGate = options.getPolicyGate;
     this.secretResolver = options.secretResolver;
     this.secretValuesProvider = options.secretValuesProvider;
-    this.onLog = options.onLog;
+    this.logs = new PluginLogs(options.onNewLogLine);
     this.onUiNotify = options.onUiNotify;
     this.onUiPrompt = options.onUiPrompt;
     this.uiPromptTimeoutMs = Math.max(100, Math.min(300_000, Math.floor(options.uiPromptTimeoutMs ?? DEFAULT_UI_PROMPT_TIMEOUT_MS)));
@@ -1351,22 +1344,7 @@ export class DaemonPluginHost {
   }
 
   private recordLog(pluginId: string, level: string, message: string): void {
-    const safeMsg = redactLocalText(message, this.secretValuesProvider?.());
-    const entry: DaemonPluginLogEntry = {
-      pluginId,
-      level,
-      message: safeMsg,
-      timestamp: Date.now(),
-    };
-    this.logs.push(entry);
-    while (this.logs.length > MAX_RETAINED_LOGS) {
-      this.logs.shift();
-    }
-    try {
-      this.onLog?.(entry);
-    } catch {
-      // Never let log observer break plugin execution
-    }
+    this.logs.add(pluginId, level, redactLocalText(message, this.secretValuesProvider?.()));
   }
 
   private handleRegisterTool(tool: PluginRuntimeToolRegistration): void {
@@ -2517,9 +2495,8 @@ export class DaemonPluginHost {
     return this.commands.get(normalizedName.toLowerCase());
   }
 
-  getLogs(limit = 50): readonly DaemonPluginLogEntry[] {
-    const cap = Math.max(1, Math.min(MAX_RETAINED_LOGS, Math.floor(limit)));
-    return this.logs.slice(-cap);
+  logOf(pluginId: string): PluginLog {
+    return this.logs.of(pluginId);
   }
 
   /**

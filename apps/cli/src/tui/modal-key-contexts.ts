@@ -168,6 +168,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     id: 'modal.plugins',
     title: 'Plugins Manager',
     actions: [
+      { id: 'plugins.log', label: 'Open the log of the selected plugin', defaultBindings: ['enter'] },
       { id: 'plugins.reload', label: 'Reload all plugins', defaultBindings: ['r'] },
       { id: 'plugins.unload', label: 'Unload selected plugin', defaultBindings: ['u'] },
       { id: 'plugins.trust', label: 'Cycle plugin trust tier', defaultBindings: ['t'] },

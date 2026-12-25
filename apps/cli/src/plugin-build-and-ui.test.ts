@@ -890,6 +890,9 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
         };
         return { ok: true, message: 'Action completed' };
       }
+      if (method === 'plugins.logs') {
+        return { lines: [{ level: 'info', message: `${String(params['id'])} is awake`, timestamp: Date.now() }], dropped: 0 };
+      }
       if (method === 'plugins.reload') {
         reloadCount += 1;
         return { ok: true, plugins: activePlugins };
@@ -970,6 +973,7 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     await flushMicrotasks();
     expect(frameText()).toContain('Acme Plugin');
     expect(frameText()).toContain('limited');
+    expect(frameText()).toContain('acme is awake');
 
     ctrl.feedInput('r');
     await flushMicrotasks();

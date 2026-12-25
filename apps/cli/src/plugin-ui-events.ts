@@ -119,7 +119,7 @@ export function parsePluginPromptAnswer(
   rawLine: string,
 ): { readonly cancelled: boolean; readonly value?: string | boolean | undefined; readonly invalidReason?: string | undefined } {
   const trimmed = rawLine.trim();
-  if (!trimmed || trimmed === '/cancel') {
+  if (!trimmed) {
     return { cancelled: true };
   }
   if (ev.kind === 'confirm') {
@@ -194,11 +194,6 @@ function parseQuestionAnswer(
 export function isOwnText(question: ApprovalQuestion, line: string): boolean {
   const parsed = parseQuestionAnswer(question, line);
   return 'answer' in parsed && parsed.answer.text !== undefined;
-}
-
-/** A typed line that is a slash command rather than an answer; a path such as `/tmp/x` is an answer. */
-export function isCommandWhileAsked(line: string): boolean {
-  return /^\/[a-z][\w-]*(?:\s|$)/i.test(line.trim()) || /^:(?:q|wq|qa|q!)$/.test(line.trim());
 }
 
 export type QuestionStep =

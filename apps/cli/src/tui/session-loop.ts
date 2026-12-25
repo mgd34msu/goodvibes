@@ -35,7 +35,6 @@ import {
 import {
   formatPluginPromptLines,
   formatQuestionLines,
-  isCommandWhileAsked,
   parsePluginPromptAnswer,
   takeQuestionLine,
 } from '../plugin-ui-events.ts';
@@ -134,9 +133,11 @@ import {
   getTuiTheme,
   hydrateSessionFolds,
   hydrateSessionTranscript,
+  isAnswering,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
+  openQuestionCard,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
   redrawStreamedReply,
@@ -2412,18 +2413,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
-  /** The card on screen, when an external program asks a question with it. */
-  const openQuestionCard = (): ApprovalRecord | undefined => {
-    const shown = tui.client.getState().approvals.find(
-      (a) => a.sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(a.id),
-    );
-    return shown?.questions?.length ? shown : undefined;
-  };
-
-  /** A typed line answers the open question; a slash command still runs. */
+  /** A typed line answers the open question. */
   const answerOpenQuestion = (rawText: string): boolean => {
-    const card = openQuestionCard();
-    if (!card || isCommandWhileAsked(rawText)) return false;
+    const card = openQuestionCard(tui);
+    if (!card) return false;
     const step = takeQuestionLine(card, tui.questionProgress, rawText);
     if (step.kind === 'invalid') {
       // The line stays where it was written, to be corrected.
@@ -2542,7 +2535,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const submitComposer = (): void => {
     const expanded = tui.composer.getExpandedText();
     const images = tui.composer.getImages();
-    if (images.length > 0 && (tui.pendingPluginPrompts.length > 0 || openQuestionCard() || /^\s*[/!]/.test(expanded))) {
+    if (images.length > 0 && (isAnswering(tui) || /^\s*[/!]/.test(expanded))) {
       setTransientStatus('Images go with a message, not a command or an answer — remove the image or send it as a message');
       renderNow();
       return;

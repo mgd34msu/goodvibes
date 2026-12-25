@@ -1656,8 +1656,8 @@ export function buildScreenFrame(
   const asked = state.pendingApproval?.questions?.[state.questionIndex ?? 0];
   const visibleComposerLines = wrappedComposer.lines
     .slice(visibleStart, visibleStart + maxComposerLines)
-    // A secret answer is typed hidden; a slash command stays readable.
-    .map((line) => (asked?.secret && !state.composer.getDisplayText().startsWith('/') ? '•'.repeat(stripAllAnsi(line).length) : line));
+    // A secret answer is typed hidden.
+    .map((line) => (asked?.secret ? '•'.repeat(stripAllAnsi(line).length) : line));
   const modeBarHex = autonomyBarColor(state.header.autonomyLevel, tokens, spinnerTick);
   const barFg = fg(modeBarHex);
   const fillBg = bg(tokens.backgroundElement);

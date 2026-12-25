@@ -94,6 +94,7 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Shift+Arrows` | Keyboard text selection (`y` copy, `Esc` clear) |
 | `?` (empty composer) | Open Keyboard Shortcuts modal |
 | `y` / `a` / `w` / `A` / `n` (pending approval, empty composer) | Approve once / session / workspace / always / deny |
+| A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
 | `Ctrl+D` (empty composer) | Exit TUI |
 

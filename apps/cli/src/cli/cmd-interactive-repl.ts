@@ -51,7 +51,6 @@ import {
   formatPluginPromptLines,
   formatQuestionLines,
   HIDDEN_QUESTION_HINT,
-  isCommandWhileAsked,
   isOwnText,
   parsePluginNotifyEvent,
   parsePluginPromptAnswer,
@@ -338,7 +337,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   // With `--accessible` the terminal itself shows what is typed into the line, so a secret has a hidden field of its own.
   const isLineShown = inlineAccessible && !options.stdin && process.stdin.isTTY;
   const questionHint = (question: ApprovalQuestion | undefined): string =>
-    question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT;
+    `${question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT} Ctrl+C stops the turn.`;
   /** The secrets this window says the agent wants, by the id of the request. */
   const requestsShown = new Map<string, string>();
   /** Requests answered here of which the client's state doesn't know yet that they are over. */
@@ -605,17 +604,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     repaintPromptFn = safePrompt;
 
     const secretAsked = (): boolean => nextQuestion(openQuestionCard())?.secret === true;
-    /** Whether the line can still become a command; a secret may begin with a slash too. */
-    const isCommandBegun = (line: string): boolean => {
-      const [, name, rest] = /^\/([\w-]*)(\s)?/.exec(line) ?? [];
-      return name !== undefined && (rest ? slashMap.has(name) : [...slashMap.keys()].some((known) => known.startsWith(name)));
-    };
     let pastes: PastesInLine | undefined;
     if (isLineEditor(rl)) {
       // A secret answer is typed hidden; readline writes everything it shows through this one method.
       const writeEcho = rl._writeToOutput.bind(rl);
       rl._writeToOutput = (text: string): void => {
-        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked() && !isCommandBegun(rl.line);
+        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked();
         const prompt = text.startsWith(rl.getPrompt()) ? rl.getPrompt() : '';
         writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
@@ -1699,7 +1693,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     // Redact sensitive slash command args immediately in readline history and persist
     rl.on('history', (history) => {
-      if (history[0] && (lineAsked || (secretAsked() && !isCommandWhileAsked(history[0])))) {
+      if (history[0] && (lineAsked || secretAsked())) {
         history.shift();
         return;
       }
@@ -1775,7 +1769,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       const card = openQuestionCard();
-      if (card && !isCommandWhileAsked(line)) {
+      if (card) {
         const step = await answerQuestion(card, line);
         if (!step) {
           safePrompt();

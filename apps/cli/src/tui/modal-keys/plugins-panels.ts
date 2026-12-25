@@ -833,7 +833,7 @@ export function handlePluginDaemonEvent(
       tui.pendingPluginPrompts.push(pluginPrompt);
       if (tui.pendingPluginPrompts.length === 1) {
         appendTextToTranscript(tui, formatPluginPromptLines(pluginPrompt));
-        actions.setTransientStatus(`Plugin "${pluginPrompt.pluginId}" awaiting input (type answer or /cancel)`);
+        actions.setTransientStatus(`Plugin "${pluginPrompt.pluginId}" is waiting for an answer (Enter on an empty line cancels)`);
         actions.renderNow();
       }
     }

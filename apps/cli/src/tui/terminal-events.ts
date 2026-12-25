@@ -57,6 +57,7 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   hydrateSessionTranscript,
+  isAnswering,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   lastVisibleTreeRow,
@@ -1400,8 +1401,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
   }
 
-  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst)
-  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !ev.ctrl && !ev.alt) {
+  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst); an answer may begin with it.
+  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !isAnswering(tui) && !ev.ctrl && !ev.alt) {
     actions.openShortcutsModal();
     return;
   }

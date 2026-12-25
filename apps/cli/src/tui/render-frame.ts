@@ -47,6 +47,7 @@ import {
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
+  isAnswering,
   isTurnRunning,
   describeRunning,
   layoutTranscript,
@@ -63,7 +64,7 @@ import {
 export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOverlayState | undefined {
   if (s.modal || s.activeWorkspaceModal || s.search.active) return undefined;
   const raw = s.composer.getDisplayText();
-  if (raw.includes('\n')) return undefined;
+  if (!raw || raw.includes('\n') || isAnswering(s)) return undefined;
   // 1. Slash command autocomplete when composer starts with `/` (no space)
   if (raw.startsWith('/') && !raw.includes(' ')) {
     const partial = raw.slice(1).toLowerCase();

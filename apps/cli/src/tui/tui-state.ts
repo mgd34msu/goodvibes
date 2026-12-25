@@ -982,6 +982,19 @@ export function isTurnRunning(s: TuiSessionState): boolean {
   return cur.status === 'running' || cur.status === 'waiting_approval' || Boolean(cur.activeTurnId);
 }
 
+/** The card on screen, when an external program asks a question with it. */
+export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined {
+  const shown = s.client.getState().approvals.find(
+    (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
+  );
+  return shown?.questions?.length ? shown : undefined;
+}
+
+/** Whether what is typed now is an answer. It goes out as it is, also when it begins like a command. */
+export function isAnswering(s: TuiSessionState): boolean {
+  return s.pendingPluginPrompts.length > 0 || openQuestionCard(s) !== undefined;
+}
+
 /** What the session's program goes on with after its reply, as one line. */
 export function shownBackgroundWork(s: TuiSessionState): string | undefined {
   return isTurnRunning(s) ? undefined : backgroundWorkLine(s.client.getState(), s.activeSessionId);

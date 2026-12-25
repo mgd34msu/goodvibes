@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import { joinCommandLine, splitCommandLine, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { buildUstarTar, createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
@@ -32,7 +32,7 @@ import { followEvent } from './test-live-state.ts';
 import { CURSOR_MARKER, extractCursorMarkerPosition, sanitizeTerminalPlainText } from './tui/accessible.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { DiffEngine, stringToLine, TerminalBuffer } from './tui/cell-grid.ts';
-import { ComposerBuffer, parseEditorCommand } from './tui/composer.ts';
+import { ComposerBuffer } from './tui/composer.ts';
 import { buildScreenFrame, TerminalInputDecoder } from './tui/compositor.ts';
 import { encodeITerm2Image, encodeKittyGraphics, renderInlineImage, sanitizeImageAlt } from './tui/inline-images.ts';
 import { KeybindingsManager, wordBoundaryBack, wordBoundaryForward } from './tui/keybindings.ts';
@@ -897,11 +897,11 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     expect(lightSplash).toContain('\x1b[1;38;2;208;0;255m');
     expect(lightSplash).toContain('\x1b[38;5;238m');
 
-    // P3-2: parseEditorCommand preserves quoted paths containing spaces
-    expect(parseEditorCommand('"/Applications/Visual Studio Code.app/bin/code" --wait')).toEqual([
-      '/Applications/Visual Studio Code.app/bin/code',
-      '--wait',
-    ]);
+    // P3-2: a quoted path keeps its spaces, also after it was written out and read again
+    const editor = ['/Applications/Visual Studio Code.app/bin/code', '--wait'];
+    expect(splitCommandLine('"/Applications/Visual Studio Code.app/bin/code" --wait')).toEqual(editor);
+    const words = [...editor, '', `it's "x"`, 'C:\\a b'];
+    expect(splitCommandLine(joinCommandLine(words))).toEqual(words);
   });
 
   test('1, , , end-to-end in runFullScreenTuiSession: dedup, no out-of-band image APC, subagent Work Tree merge, and Ctrl+G unbound chord', async () => {

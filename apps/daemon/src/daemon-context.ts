@@ -307,6 +307,20 @@ export interface McpConnectConfig {
   readonly persist?: boolean | undefined;
   readonly isPersistedServer?: boolean | undefined;
   readonly replace?: boolean | undefined;
+  /** What isn't named here stays as it is saved. */
+  readonly keepsTheRest?: boolean | undefined;
+  /** The saved server that a new one takes everything from that isn't named here. */
+  readonly copyOf?: string | undefined;
+}
+
+export type McpNotKept = 'headers' | 'variables' | 'sign-in';
+
+export interface McpConnectResult {
+  readonly id: string;
+  readonly toolNames: string[];
+  readonly digest: string | undefined;
+  /** What was saved for the address or the program the server had before, and not taken along. */
+  readonly notKept?: readonly McpNotKept[] | undefined;
 }
 
 export interface DecisionTargetInfo {
@@ -554,9 +568,7 @@ export interface DaemonContext {
     readonly content: string;
     readonly sessionId?: string | undefined;
   }) => Promise<void>;
-  connectAndPersistMcpServer: (
-    cfg: McpConnectConfig,
-  ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
+  connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
   reconnectMcpServer: (
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;

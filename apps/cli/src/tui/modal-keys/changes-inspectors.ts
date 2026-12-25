@@ -1,7 +1,7 @@
+import { splitCommandLine } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { formatLeftAlone, type RollbackAnswer } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
-import { parseEditorCommand } from '../composer.ts';
 import {
   buildSteerMessageFromReviewComments,
   filterBookmarks,
@@ -395,7 +395,7 @@ export function handleChangesModalKey(
       try {
         const fullPath = assertWithinWorkspace(tui.cwd, cur.path);
         const rawEditor = (process.env['VISUAL'] || process.env['EDITOR'] || 'vi').trim();
-        const argv = parseEditorCommand(rawEditor);
+        const argv = splitCommandLine(rawEditor);
         if (argv.length > 0 && argv[0]) {
           actions.runWithSuspendedTty(() => {
             runInteractiveTtyCommand([...argv, fullPath], { cwd: tui.cwd, env: process.env });

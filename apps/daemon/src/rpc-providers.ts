@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { DriverIdSchema, effortSettingKey, type DriverId, type ModuleContext, type ProgramModels, unrefTimer } from '@goodvibes/contracts';
+import { DriverIdSchema, effortSettingKey, joinCommandLine, type DriverId, type ModuleContext, type ProgramModels, unrefTimer } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -459,18 +459,8 @@ export function registerProviderRpcs(
         url: string | null | undefined,
         command: readonly string[] | null | undefined,
       ): string => {
-        if (url) {
-          try {
-            const u = new URL(url);
-            return redactLocalText(`${u.origin}${u.pathname}`, secretValues);
-          } catch {
-            return redactLocalText(url, secretValues);
-          }
-        }
-        if (command && command.length > 0) {
-          return redactLocalText(command.join(' '), secretValues);
-        }
-        return '';
+        if (url) return redactLocalText(url, secretValues);
+        return redactLocalText(joinCommandLine(command ?? []), secretValues);
       };
 
       const servers: Array<{
@@ -586,9 +576,10 @@ export function registerProviderRpcs(
       boundary: z.enum(['host-allowed', 'required']).optional(),
       isolateNetwork: z.boolean().optional(),
       expectedToolsDigest: z.string().optional(),
-      replace: z.boolean().optional(),
+      replace: z.boolean().optional().describe('Change the saved server; what is not named stays as it is'),
+      copyOf: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional().describe('Take everything that is not named from this saved server'),
     }),
-    handler: async (p) => daemon.connectAndPersistMcpServer(p),
+    handler: async (p) => daemon.connectAndPersistMcpServer({ ...p, keepsTheRest: true }),
   });
 
   ctx.registerRpc({

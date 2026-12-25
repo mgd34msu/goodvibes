@@ -1,7 +1,6 @@
-import type { DriverId } from '@goodvibes/contracts';
+import { splitCommandLine, type DriverId } from '@goodvibes/contracts';
 import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
 import { setSessionModel } from '../../program-models.ts';
-import { parseEditorCommand } from '../composer.ts';
 import {
   driverSetupKeys,
   filterMcpServers,
@@ -20,7 +19,6 @@ import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, 
 import {
   type ModalKeyEvent,
   type ModalNav,
-  mapRpcMcpServerEntry,
   readMcpServers,
   mcpFormGenMap,
   mcpConfirmRemoveExpiresMap,
@@ -151,7 +149,17 @@ export function handleMcpModalKey(
       const transport = wm.form.transport;
       const editingId = wm.editingId;
       if (id && target) {
-        if (MCP_REDACTED_MARKER_RE.test(target)) {
+        const before = editingId ? wm.servers.find((srv) => srv.id === editingId) : undefined;
+        const isProgram = transport === 'stdio';
+        const targetChanged = !before || before.target !== target || (before.transport === 'stdio') !== isProgram;
+        if (before && id === before.id && scope === before.scope && transport === before.transport && !targetChanged) {
+          wm.mode = 'browse';
+          wm.editingId = undefined;
+          wm.statusNotice = `Nothing changed for "${id}"`;
+          actions.renderNow();
+          return;
+        }
+        if (targetChanged && MCP_REDACTED_MARKER_RE.test(target)) {
           const msg = 'Target contains redacted display text — enter the full command/URL before saving';
           wm.statusNotice = msg;
           actions.setTransientStatus(msg);
@@ -162,20 +170,21 @@ export function handleMcpModalKey(
         const submitGen = mcpFormGenMap.get(wm) ?? 0;
         setModalInFlight(wm, 'mcp:save', true);
         wm.statusNotice = editingId ? `Saving MCP server "${id}"…` : `Connecting MCP server "${id}"…`;
-        const rpcPayload = transport === 'stdio'
-          ? {
-              id,
-              transport: 'stdio' as const,
-              command: parseEditorCommand(target),
-              ...(scope === 'project' ? { cwd: tui.cwd } : {}),
-            }
-          : { id, transport, url: target };
+        // Only what is new or changed: the daemon leaves the rest of a saved server as it is.
+        const rpcPayload = {
+          id,
+          ...(before?.transport === transport ? {} : { transport }),
+          ...(!targetChanged ? {} : isProgram ? { command: splitCommandLine(target) } : { url: target }),
+          ...(!before && isProgram && scope === 'project' ? { cwd: tui.cwd } : {}),
+        };
+        let notKept: readonly string[] = [];
         const saveFlow = async (): Promise<void> => {
           if (editingId === id) {
-            // Atomic in-place upsert: preserves existing secrets and never disconnects before replacement connects
-            await tui.client.call('mcp.servers.add', { ...rpcPayload, replace: true });
+            // The old connection is kept until the new one works.
+            const saved = await tui.client.call<{ notKept?: readonly string[] }>('mcp.servers.add', { ...rpcPayload, replace: true });
+            notKept = saved?.notKept ?? [];
           } else if (editingId && editingId !== id) {
-            // Fail closed if vault secret inspection fails so we never orphan/delete stored credentials on rename.
+            // Its headers and variables are copied. A sign-in is not: fail closed if vault secret inspection fails so it is never lost.
             const secretsRes = await tui.client
               .call<{ secrets?: Array<{ key: string }> }>('secrets.list', {});
             if (!Array.isArray(secretsRes?.secrets)) {
@@ -185,20 +194,11 @@ export function handleMcpModalKey(
             }
             const expectedOAuthKey = mcpOAuthSecretKey(editingId);
             const legacyOAuthKey = `GOODVIBES_MCP_OAUTH_${editingId.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-            const hasOldSecrets = secretsRes.secrets.some(
-              (s) =>
-                s.key === `mcp.${editingId}.headers`
-                || s.key === `mcp.${editingId}.env`
-                || s.key === expectedOAuthKey
-                || s.key === legacyOAuthKey,
-            );
-            if (hasOldSecrets) {
-              throw new Error(
-                `Cannot rename "${editingId}" in place while vault credentials are stored; add "${id}" separately and migrate credentials first`,
-              );
+            if (secretsRes.secrets.some((s) => s.key === expectedOAuthKey || s.key === legacyOAuthKey)) {
+              throw new Error(`Cannot rename "${editingId}" while it is signed in; add "${id}" as a new server and sign in there`);
             }
             // Rename: add new entry FIRST and only remove old entry after replacement succeeds
-            await tui.client.call('mcp.servers.add', rpcPayload);
+            await tui.client.call('mcp.servers.add', { ...rpcPayload, copyOf: editingId });
             await tui.client.call('mcp.servers.remove', { id: editingId }).catch(() => {});
           } else {
             await tui.client.call('mcp.servers.add', rpcPayload);
@@ -208,29 +208,14 @@ export function handleMcpModalKey(
         void saveFlow()
           .then(async () => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const [listedRes, savedScopes] = await Promise.all([
-              tui.client.call<{
-                servers?: Array<{
-                  id: string;
-                  scope?: string;
-                  transport?: string;
-                  toolCount?: number;
-                  status?: string;
-                  target?: string;
-                  oauthConnected?: boolean;
-                  lastError?: string;
-                  lastAttemptAt?: number;
-                  nextRetryAt?: number;
-                  attemptCount?: number;
-                }>;
-              }>('mcp.servers.list', {}).catch(() => null),
-              readSavedMcpScopes(),
-            ]);
+            const listed = await readMcpServers(tui).catch(() => null);
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const msg = `${editingId ? 'Updated' : 'Connected & saved'} MCP server "${id}" (${scope})`;
+            const msg = `${editingId ? 'Updated' : 'Connected & saved'} MCP server "${id}" (${scope})${
+              notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old target and were removed` : ''
+            }`;
             if (tui.activeWorkspaceModal === wm) {
-              if (Array.isArray(listedRes?.servers)) {
-                wm.servers = listedRes.servers.map((srv) => mapRpcMcpServerEntry(srv, savedScopes));
+              if (listed) {
+                wm.servers = listed;
               } else {
                 wm.servers = [
                   ...wm.servers.filter((s) => s.id !== id && s.id !== editingId),
@@ -328,29 +313,12 @@ export function handleMcpModalKey(
     void tui.client.call<{ id: string; toolNames?: readonly string[] }>('mcp.servers.reconnect', { id: cur.id })
       .then(async (res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const [mcpRes, savedScopes] = await Promise.all([
-          tui.client.call<{
-            servers: Array<{
-              id: string;
-              scope?: string;
-              transport?: string;
-              toolCount?: number;
-              status?: string;
-              target?: string;
-              oauthConnected?: boolean;
-              lastError?: string;
-              lastAttemptAt?: number;
-              nextRetryAt?: number;
-              attemptCount?: number;
-            }>;
-          }>('mcp.servers.list', {}).catch(() => ({ servers: [] })),
-          readSavedMcpScopes(),
-        ]);
+        const servers = await readMcpServers(tui).catch(() => []);
         if (tui.closed || tui.hostGen !== hostGen) return;
         const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
         const msg = `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
         if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-          wm.servers = (mcpRes.servers ?? []).map((s) => mapRpcMcpServerEntry(s, savedScopes));
+          wm.servers = servers;
           const nextFiltered = filterMcpServers(wm.servers, wm.query);
           wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
           wm.statusNotice = msg;
@@ -360,30 +328,11 @@ export function handleMcpModalKey(
       })
       .catch(async (err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const [mcpRes, savedScopes] = await Promise.all([
-          tui.client.call<{
-            servers: Array<{
-              id: string;
-              scope?: string;
-              transport?: string;
-              toolCount?: number;
-              status?: string;
-              target?: string;
-              oauthConnected?: boolean;
-              lastError?: string;
-              lastAttemptAt?: number;
-              nextRetryAt?: number;
-              attemptCount?: number;
-            }>;
-          }>('mcp.servers.list', {}).catch(() => null),
-          readSavedMcpScopes(),
-        ]);
+        const servers = await readMcpServers(tui).catch(() => null);
         if (tui.closed || tui.hostGen !== hostGen) return;
         const msg = `MCP reconnect failed: ${err instanceof Error ? err.message : String(err)}`;
         if (tui.activeWorkspaceModal === wm) {
-          if (Array.isArray(mcpRes?.servers) && tui.mcpLoadSeq === ticket) {
-            wm.servers = mcpRes.servers.map((s) => mapRpcMcpServerEntry(s, savedScopes));
-          }
+          if (servers && tui.mcpLoadSeq === ticket) wm.servers = servers;
           wm.statusNotice = msg;
         }
         actions.setTransientStatus(msg);
@@ -448,7 +397,7 @@ export function handleMcpModalKey(
       wm.form = { name: cur.id, scope: cur.scope, transport: cur.transport, target: cur.target };
       wm.formField = 0;
       if (MCP_REDACTED_MARKER_RE.test(cur.target)) {
-        wm.statusNotice = 'Target is redacted for display — re-enter full command/URL before saving';
+        wm.statusNotice = 'Part of the target is redacted here. Type it in full if you change it';
       }
       actions.renderNow();
     }
@@ -487,24 +436,7 @@ export function handleMcpModalKey(
     void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: tui.cwd })
       .then(async (imp) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const [mcpRes, savedScopes] = await Promise.all([
-          tui.client.call<{
-            servers: Array<{
-              id: string;
-              scope?: string;
-              transport?: string;
-              toolCount?: number;
-              status?: string;
-              target?: string;
-              oauthConnected?: boolean;
-              lastError?: string;
-              lastAttemptAt?: number;
-              nextRetryAt?: number;
-              attemptCount?: number;
-            }>;
-          }>('mcp.servers.list', {}).catch(() => ({ servers: [] })),
-          readSavedMcpScopes(),
-        ]);
+        const servers = await readMcpServers(tui).catch(() => []);
         if (tui.closed || tui.hostGen !== hostGen) return;
         const count = imp?.imported?.length ?? 0;
         const warn = imp?.warnings?.[0];
@@ -512,7 +444,7 @@ export function handleMcpModalKey(
           ? `Imported ${count} MCP server${count === 1 ? '' : 's'} from .mcp.json`
           : (warn ?? 'No servers imported from .mcp.json');
         if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-          wm.servers = (mcpRes.servers ?? []).map((s) => mapRpcMcpServerEntry(s, savedScopes));
+          wm.servers = servers;
           const nextFiltered = filterMcpServers(wm.servers, wm.query);
           wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
           wm.statusNotice = msg;
@@ -534,29 +466,12 @@ export function handleMcpModalKey(
     clearModalConfirm(wm);
     const hostGen = tui.hostGen;
     const ticket = ++tui.mcpLoadSeq;
-    void Promise.all([
-      tui.client.call<{
-        servers: Array<{
-          id: string;
-          scope?: string;
-          transport?: string;
-          toolCount?: number;
-          status?: string;
-          target?: string;
-          oauthConnected?: boolean;
-          lastError?: string;
-          lastAttemptAt?: number;
-          nextRetryAt?: number;
-          attemptCount?: number;
-        }>;
-      }>('mcp.servers.list', {}),
-      readSavedMcpScopes(),
-    ])
-      .then(([mcpRes, savedScopes]) => {
+    void readMcpServers(tui)
+      .then((servers) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const msg = `Reloaded MCP runtime (${(mcpRes.servers ?? []).length} servers)`;
+        const msg = `Reloaded MCP runtime (${servers.length} servers)`;
         if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-          wm.servers = (mcpRes.servers ?? []).map((s) => mapRpcMcpServerEntry(s, savedScopes));
+          wm.servers = servers;
           const nextFiltered = filterMcpServers(wm.servers, wm.query);
           wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
           wm.statusNotice = msg;

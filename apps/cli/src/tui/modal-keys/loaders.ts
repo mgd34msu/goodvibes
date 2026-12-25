@@ -210,7 +210,7 @@ export function keepMcpModalUpToDate(
   unrefTimer(timer);
 }
 
-export function mapRpcMcpServerEntry(
+function mapRpcMcpServerEntry(
   srv: RpcMcpServer,
   savedScopes: Readonly<Record<string, unknown>>,
 ): McpWorkspaceServerEntry {

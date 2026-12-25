@@ -31,6 +31,8 @@ import type {
   ActiveMcpToolCallContext,
   DaemonContext,
   McpConnectConfig,
+  McpConnectResult,
+  McpNotKept,
   McpServerConnectionState,
 } from './daemon-context.ts';
 import { ensureMcpServersSchema } from './daemon-migrations.ts';
@@ -165,14 +167,18 @@ export function normalizeMcpUrlForComparison(rawUrl: string | undefined): string
   }
 }
 
-function sameCommandArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
-  const arrA = a ?? [];
-  const arrB = b ?? [];
-  if (arrA.length !== arrB.length) return false;
-  for (let i = 0; i < arrA.length; i += 1) {
-    if (arrA[i] !== arrB[i]) return false;
+function isSameMcpHost(a: string | undefined, b: string | undefined): boolean {
+  try {
+    return new URL(a ?? '').origin === new URL(b ?? '').origin;
+  } catch {
+    return false;
   }
-  return true;
+}
+
+/** Another query is still the same server. */
+function isSameMcpResource(a: string | undefined, b: string | undefined): boolean {
+  const withoutQuery = (url: string | undefined): string => normalizeMcpUrlForComparison(url).replace(/\?.*$/, '');
+  return isSameMcpHost(a, b) && withoutQuery(a) === withoutQuery(b);
 }
 
 /**
@@ -201,9 +207,7 @@ export async function resolveMcpRecordSecretRefs(
 
 export interface DaemonMcpManager {
   readonly evictExternalDriverSessionsForMcpChange: () => Promise<void>;
-  readonly connectAndPersistMcpServer: (
-    cfg: McpConnectConfig,
-  ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
+  readonly connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
   readonly reconnectMcpServer: (
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
@@ -595,19 +599,45 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     });
   };
 
-  const connectAndPersistMcpServer = async (
-    cfg: McpConnectConfig,
-  ): Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }> =>
-    runWithMcpServerLock(mcpServerLocks, cfg.id, async () => {
+  /** The saved server, or the one this is a copy of, with only what is named changed. */
+  const withSavedSettings = (change: McpConnectConfig): McpConnectConfig => {
+    const row = change.copyOf || change.replace ? loadSavedMcpServerRow(change.copyOf ?? change.id) : null;
+    if (!row) {
+      if (change.copyOf) throw new Error(`Persisted MCP server not found: ${change.copyOf}`);
+      return change;
+    }
+    const saved = buildConnectConfigFromSavedRow(row);
+    const transport = change.transport ?? (change.url ? 'http' : change.command ? 'stdio' : saved.transport);
+    const isProgram = transport === 'stdio';
+    const url = isProgram ? undefined : change.url ?? saved.url;
+    // A server that is changed in place still has its own; see `keepsEnv` and `keepsHeaders`.
+    const copied = !change.copyOf ? {} : {
+      env: change.env ?? (isProgram && saved.transport === 'stdio' ? saved.env : undefined),
+      headers: change.headers ?? (isSameMcpHost(saved.url, url) ? saved.headers : undefined),
+    };
+    return {
+      ...change,
+      ...copied,
+      transport,
+      command: isProgram ? change.command ?? saved.command : undefined,
+      url,
+      cwd: change.cwd ?? saved.cwd,
+      useBubblewrap: change.useBubblewrap ?? saved.useBubblewrap,
+      boundary: change.boundary ?? saved.boundary,
+      isolateNetwork: change.isolateNetwork ?? saved.isolateNetwork,
+      expectedToolsDigest: change.expectedToolsDigest ?? (saved.hasExplicitToolsPin ? saved.expectedToolsDigest : undefined),
+    };
+  };
+
+  const connectAndPersistMcpServer = async (given: McpConnectConfig): Promise<McpConnectResult> =>
+    runWithMcpServerLock(mcpServerLocks, given.id, async () => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
+      const cfg = given.keepsTheRest ? withSavedSettings(given) : given;
       const prevEntry = mcpClients.get(cfg.id);
       if (prevEntry && !cfg.replace) throw new Error(`MCP server already connected: ${cfg.id}`);
-      const existingRow = sink.db.query<
-        { id: string; transport: string; command_json: string | null; url: string | null; cwd: string },
-        [string]
-      >('SELECT id, transport, command_json, url, cwd FROM mcp_servers WHERE id = ?').get(cfg.id);
+      const existingRow = loadSavedMcpServerRow(cfg.id);
       if (cfg.persist !== false && !cfg.replace && existingRow) {
         throw new Error(`MCP server already configured: ${cfg.id}`);
       }
@@ -616,57 +646,24 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         cfg.transport === 'sse' ? 'sse' : cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
       const hasExistingConfig = Boolean(prevEntry) || Boolean(cfg.replace && existingRow);
 
-      // Detect whether `replace: true` changed the transport, HTTP/SSE endpoint (including query),
-      // or stdio command/args/cwd. Never inherit prior saved headers, env vars, or OAuth tokens
-      // across a different endpoint/command/cwd/transport!
-      let prevTransport: string | undefined;
-      let prevUrl: string | undefined;
-      let prevCommand: readonly string[] | undefined;
-      let prevCwd: string | undefined;
-      if (prevEntry) {
-        prevTransport = prevEntry.client.config.transport;
-        prevUrl = prevEntry.client.config.url;
-        prevCommand = prevEntry.client.config.command;
-        prevCwd = prevEntry.client.config.cwd;
-      } else if (existingRow) {
-        prevTransport = existingRow.transport;
-        prevUrl = existingRow.url ?? undefined;
-        prevCwd = savedMcpFolder(existingRow.cwd) ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
-        if (existingRow.command_json) {
-          try { prevCommand = JSON.parse(existingRow.command_json) as string[]; } catch { /* ignore */ }
-        }
-      }
-      let prevCwdNormalized: string | undefined;
-      if (prevCwd) {
-        try {
-          prevCwdNormalized = validateWorkspacePath(prevCwd);
-        } catch {
-          prevCwdNormalized = prevCwd;
-        }
-      }
-      const stdioCwdChanged =
-        transport === 'stdio' && prevCwdNormalized !== undefined && prevCwdNormalized !== safeCwd;
-      const targetChangedOnReplace = Boolean(
-        cfg.replace
-        && hasExistingConfig
-        && (
-          (prevTransport !== undefined && prevTransport !== transport)
-          || ((transport === 'http' || transport === 'sse')
-            && normalizeMcpUrlForComparison(prevUrl) !== normalizeMcpUrlForComparison(cfg.url))
-          || (transport === 'stdio' && (!sameCommandArray(prevCommand, cfg.command) || stdioCwdChanged))
-        ),
-      );
-      const canInheritCredentials = hasExistingConfig && !targetChangedOnReplace;
+      // The variables of a program and the headers of an address stay when they aren't named. Headers and
+      // a sign-in are only ever sent to the host they were made for.
+      const prevUrl = prevEntry ? prevEntry.client.config.url : existingRow?.url ?? undefined;
+      const wasProgram = !prevUrl;
+      const isProgram = transport === 'stdio';
+      const keepsEnv = hasExistingConfig && wasProgram === isProgram;
+      const keepsHeaders = hasExistingConfig && !wasProgram && !isProgram && isSameMcpHost(prevUrl, cfg.url);
+      const signInIsForAnother = hasExistingConfig && !(wasProgram && isProgram) && !isSameMcpResource(prevUrl, cfg.url);
 
       let effectiveHeaders = cfg.headers;
-      if (effectiveHeaders === undefined && canInheritCredentials) {
+      if (effectiveHeaders === undefined && keepsHeaders) {
         const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
         if (savedHeaders) {
           try { effectiveHeaders = JSON.parse(savedHeaders) as Record<string, string>; } catch { /* ignore */ }
         }
       }
       let effectiveEnv = cfg.env;
-      if (effectiveEnv === undefined && canInheritCredentials) {
+      if (effectiveEnv === undefined && keepsEnv) {
         const savedEnv = secrets.get(`mcp.${cfg.id}.env`);
         if (savedEnv) {
           try { effectiveEnv = JSON.parse(savedEnv) as Record<string, string>; } catch { /* ignore */ }
@@ -676,12 +673,12 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveEnv, 'env');
       const prevOrigin = prevEntry ? clientCredentialOrigin.get(prevEntry.client) : undefined;
       const headersInheritedFromPrev = Boolean(
-        canInheritCredentials
+        keepsHeaders
         && prevEntry
         && (cfg.headers === undefined || sameStringRecord(cfg.headers, prevEntry.client.config.headers)),
       );
       const envInheritedFromPrev = Boolean(
-        canInheritCredentials
+        keepsEnv
         && prevEntry
         && (cfg.env === undefined || sameStringRecord(cfg.env, prevEntry.client.config.env)),
       );
@@ -694,7 +691,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const inheritedUnattributedSecretRef = Boolean(
         !prevOrigin
         && prevEntry?.hasSecretRefCredentials
-        && canInheritCredentials
         && (
           (headersInheritedFromPrev && prevEntry.client.config.headers !== undefined)
           || (envInheritedFromPrev && prevEntry.client.config.env !== undefined)
@@ -706,7 +702,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         || inheritedUnattributedSecretRef;
       const allowOAuthTokenPersistence = cfg.persist !== false || cfg.isPersistedServer === true;
       const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
-      const savedOAuthRaw = targetChangedOnReplace ? undefined : secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+      const savedOAuthRaw = signInIsForAnother ? undefined : secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
       let savedOAuthToken: McpOAuthTokenRecord | undefined;
       if (savedOAuthRaw) {
         try {
@@ -765,7 +761,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
                 const currentEntry = mcpClients.get(cfg.id);
                 if (clientCommitted) {
                   if (currentEntry?.client !== client) return undefined;
-                } else if (targetChangedOnReplace) {
+                } else if (signInIsForAnother) {
                   return pendingRefreshedOAuthToken;
                 } else if (currentEntry && currentEntry !== prevEntry && currentEntry.client !== client) {
                   return undefined;
@@ -797,13 +793,15 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onEnded: (why) => serverEnded(cfg.id, client, why),
           });
       let stoppedLivePrevEarly = false;
+      const notKept: McpNotKept[] = [];
       try {
         await client.start();
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
           throw new Error('Daemon shutting down');
         }
         // A saved server comes back with the tools it had; those that are new or changed wait for the user.
-        const isKnown = cfg.persist === false && cfg.isPersistedServer === true && expectedToolsDigest === undefined;
+        const isKnown = expectedToolsDigest === undefined
+          && (cfg.persist === false ? cfg.isPersistedServer === true : Boolean(cfg.keepsTheRest && existingRow));
         const { tools: discovered, changed: changedTools } = isKnown
           ? await client.listPinnedTools()
           : { tools: await client.listTools(), changed: [] };
@@ -821,11 +819,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             throw new Error(`MCP server already configured: ${cfg.id}`);
           }
         }
-        // On `replace: true` with `targetChangedOnReplace: true`, dispose, unregister, and stop `livePrevEntry`
+        // When the sign-in belongs to another address, dispose, unregister, and stop `livePrevEntry`
         // BEFORE deleting `GOODVIBES_MCP_OAUTH_<suffix>` so an in-flight OAuth refresh on the old
         // endpoint can never write its token back into the new endpoint's OAuth secret slot AND a
         // subsequent persistence failure can never leave a stopped/disposed client registered in `mcpClients`/`tools`.
-        if (livePrevEntry && targetChangedOnReplace) {
+        if (livePrevEntry && signInIsForAnother) {
           disposedMcpClients.add(livePrevEntry.client);
           if (mcpClients.get(cfg.id) === livePrevEntry) {
             mcpClients.delete(cfg.id);
@@ -842,7 +840,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           // so persistence failures or shutdown races leave any prior live server and registered tools intact.
           const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
           const prevSavedEnv = secrets.get(`mcp.${cfg.id}.env`);
-          const prevSavedOAuth = targetChangedOnReplace ? secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`) : undefined;
+          const prevSavedOAuth = signInIsForAnother ? secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`) : undefined;
           let headersTouched = false;
           let envTouched = false;
           let oauthTouched = false;
@@ -850,17 +848,20 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             if (effectiveHeaders && Object.keys(effectiveHeaders).length > 0) {
               secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(effectiveHeaders), 'daemon-needed');
               headersTouched = true;
-            } else if (cfg.headers !== undefined || !hasExistingConfig || targetChangedOnReplace) {
+            } else if (cfg.headers !== undefined || !keepsHeaders) {
               headersTouched = secrets.delete(`mcp.${cfg.id}.headers`);
+              if (cfg.headers === undefined && prevSavedHeaders !== undefined) notKept.push('headers');
             }
             if (effectiveEnv && Object.keys(effectiveEnv).length > 0) {
               secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(effectiveEnv), 'daemon-needed');
               envTouched = true;
-            } else if (cfg.env !== undefined || !hasExistingConfig || targetChangedOnReplace) {
+            } else if (cfg.env !== undefined || !keepsEnv) {
               envTouched = secrets.delete(`mcp.${cfg.id}.env`);
+              if (cfg.env === undefined && prevSavedEnv !== undefined) notKept.push('variables');
             }
-            if (targetChangedOnReplace) {
+            if (signInIsForAnother) {
               oauthTouched = secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+              if (oauthTouched) notKept.push('sign-in');
             }
             sink.db.query(`
               INSERT OR REPLACE INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin, updated_at)
@@ -911,13 +912,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           headersHadSecretRef: headersHadSecretRef || inheritedUnattributedSecretRef,
           envHadSecretRef: envHadSecretRef || inheritedUnattributedSecretRef,
         });
-        if (targetChangedOnReplace) {
+        if (signInIsForAnother) {
           for (const [st, flow] of [...daemon.pendingMcpOAuthFlows.entries()]) {
             if (flow.serverId === cfg.id) daemon.pendingMcpOAuthFlows.delete(st);
           }
         }
         const referencedSecretKeys = extractReferencedVaultSecretKeys(effectiveHeaders, effectiveEnv);
-        if (prevEntry?.referencedSecretKeys && canInheritCredentials) {
+        if (prevEntry?.referencedSecretKeys && (headersInheritedFromPrev || envInheritedFromPrev)) {
           for (const k of prevEntry.referencedSecretKeys) referencedSecretKeys.add(k);
         }
         mcpClients.set(cfg.id, {
@@ -949,7 +950,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         if (livePrevEntry && !stoppedLivePrevEarly) {
           await livePrevEntry.client.stop().catch(() => {});
         }
-        return { id: cfg.id, toolNames, digest: client.getToolsDigest() };
+        return { id: cfg.id, toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
       } catch (err) {
         disposedMcpClients.add(client);
         pendingRefreshedOAuthToken = undefined;

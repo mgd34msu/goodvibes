@@ -936,18 +936,18 @@ describe('All 12 Findings', () => {
     const editFormText = ctrl!.getLastFrame()!.grid.cells.map((row) => row.map((c) => c.char).join('')).join('\n');
     expect(editFormText).toContain('https://mcp.example.com/v1');
 
-    // Submit in-place edit: must call mcp.servers.add({ ..., replace: true }) and NEVER mcp.servers.remove
+    // Enter without a change saves nothing; with one, only that goes to mcp.servers.add({ ..., replace: true }), and NEVER mcp.servers.remove
+    ctrl!.feedInput('\r');
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    expect(rpcLog.filter((c) => c.method.startsWith('mcp.servers.') && c.method !== 'mcp.servers.list')).toEqual([]);
+    ctrl!.feedInput('\x05');
+    ctrl!.feedInput('\t\t\t'); // to the target
+    ctrl!.feedInput('b');
     ctrl!.feedInput('\r');
     for (let i = 0; i < 6; i += 1) await flushMicrotasks();
     const inPlaceAdds = rpcLog.filter((c) => c.method === 'mcp.servers.add');
     const inPlaceRemoves = rpcLog.filter((c) => c.method === 'mcp.servers.remove');
-    expect(inPlaceAdds.length).toBe(1);
-    expect(inPlaceAdds[0]!.params).toMatchObject({
-      id: 'srv-one',
-      transport: 'http',
-      url: 'https://mcp.example.com/v1',
-      replace: true,
-    });
+    expect(inPlaceAdds.map((c) => c.params)).toEqual([{ id: 'srv-one', url: 'https://mcp.example.com/v1b', replace: true }]);
     expect(inPlaceRemoves.length).toBe(0);
 
     // Now edit again and rename 'srv-one' -> 'srv-one2': must check secrets.list and call add BEFORE remove

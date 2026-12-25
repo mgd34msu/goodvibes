@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
+import { splitCommandLine } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
@@ -936,7 +937,7 @@ export function PlacesView(props: {
                         id: mcpId.trim(),
                         ...(mcpUrl.trim()
                           ? { transport: 'http', url: mcpUrl.trim() }
-                          : { transport: 'stdio', command: mcpCmd.trim().split(/\s+/) }),
+                          : { transport: 'stdio', command: splitCommandLine(mcpCmd) }),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setMcpId('');

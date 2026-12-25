@@ -1104,6 +1104,8 @@ export function createDefaultOptInCatalog(deps: {
         onReady: (b) => {
           activeBrowser = b;
           deps.onBrowserReady?.(b);
+          // Tried again when a browser is needed, and a failure is told there.
+          b?.endLeftBrowsers().catch(() => {});
         },
       }));
     }),

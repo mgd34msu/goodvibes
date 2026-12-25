@@ -81,6 +81,8 @@ export interface McpOAuthTokenRecord {
   readonly clientSecretExpiresAt?: number | undefined;
   readonly tokenEndpoint: string;
   readonly tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
+  /** The host of the token endpoint, when the user allowed signing in at the server's own private address. */
+  readonly privateHost?: string | undefined;
 }
 
 export interface OAuthFetchOptions {
@@ -847,6 +849,7 @@ export async function exchangeMcpOAuthCode(
     throw new Error(`OAuth token exchange failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
   }
   const validated = parseValidatedOAuthTokenFields(json, 'Bearer');
+  const tokenHost = hostOf(params.asMetadata.token_endpoint);
   return {
     accessToken: validated.accessToken,
     tokenType: validated.tokenType,
@@ -860,7 +863,22 @@ export async function exchangeMcpOAuthCode(
     ...(params.registration.clientSecretExpiresAt !== undefined ? { clientSecretExpiresAt: params.registration.clientSecretExpiresAt } : {}),
     tokenEndpoint: params.asMetadata.token_endpoint,
     tokenEndpointAuthMethod: params.registration.tokenEndpointAuthMethod,
+    ...(opts?.approvedPrivateHosts?.has(tokenHost) ? { privateHost: tokenHost } : {}),
   };
+}
+
+function hostOf(url: string): string {
+  return new URL(url).hostname.toLowerCase();
+}
+
+/**
+ * The private host a sign-in may be renewed at. GoodVibes 4.4.0 and older did not store that the user allowed
+ * it, but signed in at the server's own private address only when they had.
+ */
+function allowedPrivateHost({ privateHost, tokenEndpoint, resource }: McpOAuthTokenRecord): string | undefined {
+  if (privateHost) return privateHost;
+  const host = hostOf(tokenEndpoint);
+  return host === hostOf(resource) && isRestrictedHost(host) ? host : undefined;
 }
 
 async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
@@ -1018,8 +1036,10 @@ export async function refreshMcpOAuthTokens(
         resource: active.resource,
       });
       applyClientAuth(headers, form, active.tokenEndpointAuthMethod, active.clientId, active.clientSecret);
+      const privateHost = allowedPrivateHost(active);
       const { status, json } = await fetchSafeOAuthJson(active.tokenEndpoint, {
         ...opts,
+        ...(privateHost ? { approvedPrivateHosts: new Set([privateHost]) } : {}),
         method: 'POST',
         headers,
         body: form.toString(),

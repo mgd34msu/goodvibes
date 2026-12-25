@@ -142,9 +142,10 @@ function partsInOrder(files: Files, listed: readonly (string | undefined)[], num
 
 // --- Word ------------------------------------------------------------------------------------------
 
+/** The text of a paragraph. Japanese ones can hold, in `w:rt`, how a word is read, which Word shows only as a small aid. */
 function docxText(xml: string): string {
   let text = '';
-  for (const m of xml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(tab|br|cr|noBreakHyphen)\b[^>]*\/>|<w:(footnote|endnote|comment)Reference\b[^>]*>/gi)) {
+  for (const m of xml.matchAll(/<w:rt\b[^>]*?(?:\/>|>[\s\S]*?<\/w:rt>)|<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(tab|br|cr|noBreakHyphen)\b[^>]*\/>|<w:(footnote|endnote|comment)Reference\b[^>]*>/gi)) {
     if (m[1] !== undefined) text += decodeXmlEntities(m[1]);
     else if (m[2]) text += m[2].toLowerCase() === 'tab' ? '\t' : m[2].toLowerCase() === 'nobreakhyphen' ? '-' : '\n';
     else if (m[3]) text += noteMark(m[3].toLowerCase(), attribute(m[0], 'w:id') ?? '');

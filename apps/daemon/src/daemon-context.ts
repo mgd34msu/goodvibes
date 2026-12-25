@@ -308,8 +308,8 @@ export interface McpConnectConfig {
   readonly replace?: boolean | undefined;
   /** What isn't named here stays as it is saved. */
   readonly keepsTheRest?: boolean | undefined;
-  /** The saved server that a new one takes everything from that isn't named here. */
-  readonly copyOf?: string | undefined;
+  /** The saved server that gets this name, with its sign-in and everything else that isn't named here. */
+  readonly renames?: string | undefined;
 }
 
 export type McpNotKept = 'headers' | 'variables' | 'sign-in';

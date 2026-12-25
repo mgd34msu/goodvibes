@@ -562,11 +562,10 @@ describe('TUI Approval Safety, Modals, Composer, Palette & Cell-Grid Hardening (
     expect(pending.length).toBeLessThan(262_144);
   });
 
-  test('H2, H10, M9, M16, L4: TUI session enforces modal clear before async RPC, MCP rename fail-closed + redaction, MCP delete guard, and 2-step restore confirmation', async () => {
+  test('H2, H10, M9, L4: TUI session enforces modal clear before async RPC, MCP delete guard, and 2-step restore confirmation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-tui-safety-'));
     const sess = makeSession('s-safety');
     const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
-    let secretsFail = true;
     let deferModelCatalog = false;
     let resolveModelCatalog!: (val: unknown) => void;
     const modelCatalogPromise = new Promise<unknown>((r) => { resolveModelCatalog = r; });
@@ -587,10 +586,6 @@ describe('TUI Approval Safety, Modals, Composer, Palette & Cell-Grid Hardening (
             { id: 'srv-a', transport: 'http', status: 'connected', toolCount: 1, target: 'https://mcp.example.com/v1' },
           ],
         };
-      }
-      if (method === 'secrets.list') {
-        if (secretsFail) throw new Error('vault locked');
-        return { secrets: [] };
       }
       if (method === 'compaction.snapshots') {
         return {
@@ -667,16 +662,9 @@ describe('TUI Approval Safety, Modals, Composer, Palette & Cell-Grid Hardening (
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 
-      // M16 & L4: MCP modal rename fails closed when secrets.list rejects, and delete rejects undocumented 'd' + Delete-with-query
+      // L4: MCP modal delete rejects undocumented 'd' + Delete-with-query
       await ctrl!.openWorkspaceModal('mcp');
       calls.length = 0;
-      ctrl!.feedInput('\x05'); // Ctrl+E edit
-      ctrl!.feedInput('2'); // rename srv-a -> srv-a2
-      ctrl!.feedInput('\r');
-      await flushMicrotasks();
-      expect(calls.some((c) => c.method === 'mcp.servers.remove')).toBe(false);
-      ctrl!.feedInput('\x1b'); // exit form back to browse
-      await flushMicrotasks();
 
       // L4: Typing search query then pressing Delete does NOT arm removal
       ctrl!.feedInput('srv');

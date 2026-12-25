@@ -1,5 +1,4 @@
 import { splitCommandLine, type DriverId } from '@goodvibes/contracts';
-import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -166,35 +165,13 @@ export function handleMcpModalKey(
           ...(projectChanged ? { project: scope === 'global' ? '' : projectFolder(tui) } : {}),
           ...(!before && isProgram && scope === 'project' ? { cwd: projectFolder(tui) } : {}),
         };
-        let notKept: readonly string[] = [];
-        const saveFlow = async (): Promise<void> => {
-          if (editingId === id) {
-            // The old connection is kept until the new one works.
-            const saved = await tui.client.call<{ notKept?: readonly string[] }>('mcp.servers.add', { ...rpcPayload, replace: true });
-            notKept = saved?.notKept ?? [];
-          } else if (editingId && editingId !== id) {
-            // Its headers and variables are copied. A sign-in is not: fail closed if vault secret inspection fails so it is never lost.
-            const secretsRes = await tui.client
-              .call<{ secrets?: Array<{ key: string }> }>('secrets.list', {});
-            if (!Array.isArray(secretsRes?.secrets)) {
-              throw new Error(
-                `Cannot verify vault credentials for "${editingId}" before renaming; refusing destructive rename`,
-              );
-            }
-            const expectedOAuthKey = mcpOAuthSecretKey(editingId);
-            const legacyOAuthKey = `GOODVIBES_MCP_OAUTH_${editingId.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-            if (secretsRes.secrets.some((s) => s.key === expectedOAuthKey || s.key === legacyOAuthKey)) {
-              throw new Error(`Cannot rename "${editingId}" while it is signed in; add "${id}" as a new server and sign in there`);
-            }
-            // Rename: add new entry FIRST and only remove old entry after replacement succeeds
-            await tui.client.call('mcp.servers.add', { ...rpcPayload, copyOf: editingId });
-            await tui.client.call('mcp.servers.remove', { id: editingId }).catch(() => {});
-          } else {
-            await tui.client.call('mcp.servers.add', rpcPayload);
-          }
-        };
-        void saveFlow()
-          .then(async () => {
+        // The old connection is kept until the new one works.
+        void tui.client.call<{ notKept?: readonly string[] }>('mcp.servers.add', {
+          ...rpcPayload,
+          ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
+        })
+          .then(async (saved) => {
+            const notKept = saved?.notKept ?? [];
             if (tui.closed || tui.hostGen !== hostGen) return;
             const listed = await readMcpServers(tui).catch(() => null);
             if (tui.closed || tui.hostGen !== hostGen) return;

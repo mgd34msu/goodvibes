@@ -605,11 +605,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     });
   };
 
-  /** The saved server, or the one this is a copy of, with only what is named changed. */
+  /** The saved server, also under its new name, with only what is named changed. */
   const withSavedSettings = (change: McpConnectConfig): McpConnectConfig => {
-    const row = change.copyOf || change.replace ? loadSavedMcpServerRow(change.copyOf ?? change.id) : null;
+    const row = change.renames || change.replace ? loadSavedMcpServerRow(change.renames ?? change.id) : null;
     if (!row) {
-      if (change.copyOf) throw new Error(`Persisted MCP server not found: ${change.copyOf}`);
+      if (change.renames) throw new Error(`Persisted MCP server not found: ${change.renames}`);
       return change;
     }
     const saved = buildConnectConfigFromSavedRow(row);
@@ -617,7 +617,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const isProgram = transport === 'stdio';
     const url = isProgram ? undefined : change.url ?? saved.url;
     // A server that is changed in place still has its own; see `keepsEnv` and `keepsHeaders`.
-    const copied = !change.copyOf ? {} : {
+    const copied = !change.renames ? {} : {
       env: change.env ?? (isProgram && saved.transport === 'stdio' ? saved.env : undefined),
       headers: change.headers ?? (isSameMcpHost(saved.url, url) ? saved.headers : undefined),
     };
@@ -726,7 +726,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         || inheritedUnattributedSecretRef;
       const allowOAuthTokenPersistence = cfg.persist !== false || cfg.isPersistedServer === true;
       const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
-      const savedOAuthRaw = signInIsForAnother ? undefined : secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+      /** Where the sign-in of a server that is renamed lies until it has its new name. */
+      const oldSignInKey = cfg.renames && !isProgram && isSameMcpResource(loadSavedMcpServerRow(cfg.renames)?.url ?? undefined, cfg.url)
+        ? mcpOAuthSecretKey(cfg.renames)
+        : undefined;
+      const savedOAuthRaw = signInIsForAnother ? undefined : secrets.get(oldSignInKey ?? `GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
       let savedOAuthToken: McpOAuthTokenRecord | undefined;
       if (savedOAuthRaw) {
         try {
@@ -774,6 +778,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
               if (!allowOAuthTokenPersistence) return;
               if (mcpClients.get(cfg.id)?.client === client) {
                 secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
+              } else if (!clientCommitted && oldSignInKey) {
+                // It is the same sign-in: the server keeps it too if it cannot be renamed.
+                secrets.set(oldSignInKey, JSON.stringify(refreshed), 'daemon-needed');
               } else if (!clientCommitted) {
                 pendingRefreshedOAuthToken = refreshed;
               }
@@ -791,7 +798,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
                   return undefined;
                 }
                 if (pendingRefreshedOAuthToken) return pendingRefreshedOAuthToken;
-                const raw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+                const raw = secrets.get(!clientCommitted && oldSignInKey ? oldSignInKey : `GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
                 if (!raw) return undefined;
                 try {
                   return JSON.parse(raw) as McpOAuthTokenRecord;
@@ -887,6 +894,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
               oauthTouched = secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
               if (oauthTouched) notKept.push('sign-in');
             }
+            if (cfg.renames) {
+              const signIn = secrets.get(mcpOAuthSecretKey(cfg.renames));
+              if (signIn && oldSignInKey) secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, signIn, 'daemon-needed');
+              if (!effectiveHeaders && secrets.get(`mcp.${cfg.renames}.headers`)) notKept.push('headers');
+              if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
+              if (signIn && !oldSignInKey) notKept.push('sign-in');
+            }
             sink.db.query(`
               INSERT OR REPLACE INTO mcp_servers (${SAVED_COLUMNS}, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -920,6 +934,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             if (oauthTouched && prevSavedOAuth !== undefined) {
               try {
                 secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, prevSavedOAuth, 'daemon-needed');
+              } catch { /* ignore rollback error */ }
+            }
+            if (oldSignInKey) {
+              try {
+                secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
               } catch { /* ignore rollback error */ }
             }
             throw persistErr;

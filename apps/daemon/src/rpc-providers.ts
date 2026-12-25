@@ -469,6 +469,31 @@ export function registerProviderRpcs(
     },
   });
 
+  const removeMcpServer = (id: string): Promise<{ readonly removed: boolean }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+      throw new Error('Daemon shutting down');
+    }
+    daemon.cancelMcpReconnect?.(id);
+    daemon.mcpServerStates?.delete(id);
+    for (const [st, flow] of [...pendingMcpOAuthFlows.entries()]) {
+      if (flow.serverId === id) pendingMcpOAuthFlows.delete(st);
+    }
+    const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
+    const headersDeleted = secrets.delete(`mcp.${id}.headers`);
+    const envDeleted = secrets.delete(`mcp.${id}.env`);
+    const oauthDeleted = secrets.delete(mcpOAuthSecretKey(id));
+    const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
+    const entry = mcpClients.get(id);
+    if (!entry) return { removed: dbDeleted || secretsDeleted };
+    mcpClients.delete(id);
+    for (const name of entry.toolNames) tools.unregister(name);
+    // A removed server goes at once, also from a program whose turn is left running.
+    daemon.execution?.mcpGateway.revokeByServer(id);
+    await daemon.evictExternalDriverSessionsForMcpChange();
+    await entry.client.stop().catch(() => {});
+    return { removed: true };
+  });
+
   ctx.registerRpc({
     method: 'mcp.servers.add',
     riskClass: 'admin',
@@ -487,13 +512,18 @@ export function registerProviderRpcs(
       expectedToolsDigest: z.string().optional(),
       project: z.string().optional().describe('Folder of the only project that gets its tools; empty for every project'),
       replace: z.boolean().optional().describe('Change the saved server; what is not named stays as it is'),
-      copyOf: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional().describe('Take everything that is not named from this saved server'),
+      renames: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional()
+        .describe('The saved server that gets this name, with its sign-in and everything else that is not named'),
     }),
-    handler: async (p) => daemon.connectAndPersistMcpServer({
-      ...p,
-      ...(p.project ? { project: projectFolderFor(sink, validateWorkspacePath(p.project)) } : {}),
-      keepsTheRest: true,
-    }),
+    handler: async (p) => {
+      const saved = await daemon.connectAndPersistMcpServer({
+        ...p,
+        ...(p.project ? { project: projectFolderFor(sink, validateWorkspacePath(p.project)) } : {}),
+        keepsTheRest: true,
+      });
+      if (p.renames) await removeMcpServer(p.renames);
+      return saved;
+    },
   });
 
   /** The name for a server of this project's .mcp.json; nothing when it is there and connected. */
@@ -620,30 +650,7 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Disconnect an MCP server, remove persisted config & secrets, and unregister its tools',
     inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
-    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async () => {
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      daemon.cancelMcpReconnect?.(p.id);
-      daemon.mcpServerStates?.delete(p.id);
-      for (const [st, flow] of [...pendingMcpOAuthFlows.entries()]) {
-        if (flow.serverId === p.id) pendingMcpOAuthFlows.delete(st);
-      }
-      const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(p.id).changes > 0;
-      const headersDeleted = secrets.delete(`mcp.${p.id}.headers`);
-      const envDeleted = secrets.delete(`mcp.${p.id}.env`);
-      const oauthDeleted = secrets.delete(mcpOAuthSecretKey(p.id));
-      const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
-      const entry = mcpClients.get(p.id);
-      if (!entry) return { removed: dbDeleted || secretsDeleted };
-      mcpClients.delete(p.id);
-      for (const name of entry.toolNames) tools.unregister(name);
-      // A removed server goes at once, also from a program whose turn is left running.
-      daemon.execution?.mcpGateway.revokeByServer(p.id);
-      await daemon.evictExternalDriverSessionsForMcpChange();
-      await entry.client.stop().catch(() => {});
-      return { removed: true };
-    }),
+    handler: async (p) => removeMcpServer(p.id),
   });
 
   ctx.registerRpc({

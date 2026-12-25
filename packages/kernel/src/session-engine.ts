@@ -3,12 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  acpModel,
+  APPROVAL_SCOPES,
   boundToolOutput,
   describeToolOutput,
   endRunsInCopy,
   MAX_SESSION_NOTE_CHARS,
+  modelSettingKey,
   movePartsForCleaning,
   permissionModeToAutonomyLevel,
+  type ApprovalAnswer,
+  type ApprovalDetailKind,
+  type ApprovalQuestion,
   type ApprovalRecord,
   type ApprovalScope,
   type AttachmentRecord,
@@ -27,6 +33,7 @@ import {
   type ToolOutput,
   type TurnUsage,
   unrefTimer,
+  answerProblem,
 } from '@goodvibes/contracts';
 import {
   checkOwnerApproval,
@@ -50,7 +57,7 @@ import {
   FORBIDDEN_SYSTEM_ROOTS,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
-import type { EventSink, OutboxReplayClass, OutboxRow } from './event-sink.ts';
+import { readTurnContinuation, type EventSink, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { cleanMessageParts } from './transcript-projection.ts';
 
 /**
@@ -68,6 +75,60 @@ function escapesRelativePath(rel: string): boolean {
 
 function normalizeDirPath(p: string): string {
   return p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+}
+
+const MAX_CARD_DETAIL_CHARS = 100_000;
+
+/** A card keeps the start of a very long detail and says that the rest was cut. */
+function cutCardDetail(detail: string): string {
+  if (detail.length <= MAX_CARD_DETAIL_CHARS) return detail;
+  return `${detail.slice(0, MAX_CARD_DETAIL_CHARS)}\n[cut: ${detail.length - MAX_CARD_DETAIL_CHARS} more characters]`;
+}
+
+/**
+ * The answers as the program gets them: only choices the question offers, one unless it takes
+ * several, and typed text where it is allowed. A required question without either fails.
+ */
+function answeredQuestions(
+  questions: readonly ApprovalQuestion[],
+  answers: readonly ApprovalAnswer[],
+): ApprovalAnswer[] {
+  return questions.map((question, index) => {
+    const answer = answers[index];
+    const chosen = [...new Set(answer?.options ?? [])].filter((option) => option < question.options.length);
+    const options = question.multiSelect ? chosen : chosen.slice(0, 1);
+    const typed = question.allowText || question.options.length === 0 ? answer?.text?.trim() : undefined;
+    const taken = { options, ...(typed ? { text: typed } : {}) };
+    const problem = answerProblem(question, taken);
+    if (problem) throw new Error(problem);
+    return taken;
+  });
+}
+
+/**
+ * The answers that take effect for a card GoodVibes judges. A lasting answer needs a rule that
+ * stays inside what was asked: actions that reach GoodVibes itself or carry text read outside are
+ * never remembered, nor are network and admin tools; a command needs one safe command prefix, and
+ * a write one path inside the workspace.
+ */
+function allowedApprovalScopes(pending: PendingApprovalFields): ApprovalScope[] {
+  const risk: string = pending.riskClass;
+  if (pending.reachesProduct || pending.hasTaintFindings || risk === 'network' || risk === 'admin') {
+    return ['once'];
+  }
+  if (
+    (risk === 'exec' || pending.hasCommands)
+    && (pending.hasRawCommandUnverifiable || !pending.commandPrefix || !isSafeRememberedCommandPrefix(pending.commandPrefix))
+  ) {
+    return ['once'];
+  }
+  if (
+    (risk === 'write' || risk === 'delete')
+    && !normalizeRememberedPathPrefix(pending.pathPrefix, pending.workspaceRoot)
+  ) {
+    return ['once'];
+  }
+  return [...APPROVAL_SCOPES];
 }
 
 /**
@@ -183,6 +244,8 @@ export interface TurnExecutionContext {
   readonly attachments?: readonly AttachmentRecord[] | undefined;
   /** True ONLY when initiated directly by a fresh owner prompt on an idle session (not pre-queued or delegated). */
   readonly explicitOwnerTurn: boolean;
+  /** Set when GoodVibes itself asks to go on with work that was cut off. */
+  readonly continuation?: TurnContinuation | undefined;
   readonly signal: AbortSignal;
 }
 
@@ -323,10 +386,76 @@ interface StreamScrubbers {
   readonly thinking: StreamingSecretScrubber;
 }
 
+/** A request an external program makes of the user. */
+export interface AskOwnerInput {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly callId: string;
+  readonly toolName: string;
+  readonly riskClass: RiskClass;
+  readonly summary: string;
+  readonly detail?: string | undefined;
+  readonly detailKind?: ApprovalDetailKind | undefined;
+  readonly folder?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly askedBy: string;
+  readonly scopes: readonly ApprovalScope[];
+  readonly questions?: readonly ApprovalQuestion[] | undefined;
+  readonly outlivesTurn?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface AskOwnerResult {
+  readonly allowed: boolean;
+  readonly scope: ApprovalScope;
+  readonly reason?: string | undefined;
+  readonly answers?: readonly ApprovalAnswer[] | undefined;
+}
+
+/** What the answer to a card hands back to whoever waits for it. */
+interface OwnerOutcome {
+  readonly approved: boolean;
+  readonly scope: ApprovalScope;
+  readonly ownerApproval?: OwnerApproval | undefined;
+  readonly allowNetworkOnce?: boolean | undefined;
+  readonly answers?: readonly ApprovalAnswer[] | undefined;
+}
+
+/** What answering an open card needs to know about it. */
+interface PendingApprovalFields {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly toolName: string;
+  readonly riskClass: RiskClass;
+  readonly workspaceRoot: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+  readonly hasCommands: boolean;
+  readonly hasRawCommandUnverifiable: boolean;
+  readonly reachesProduct: boolean;
+  readonly decisionId?: string | undefined;
+  readonly hasTaintFindings?: boolean | undefined;
+  readonly outgoingFields?: Readonly<Record<string, string>> | undefined;
+  /** An external program's request: the answer goes back as given and no rule is made of it. */
+  readonly external?: boolean | undefined;
+  readonly scopes?: readonly ApprovalScope[] | undefined;
+  /** The program still waits after its reply: the card stays when the turn completes. */
+  readonly outlivesTurn?: boolean | undefined;
+}
+
+interface PendingApproval extends PendingApprovalFields {
+  readonly resolve: (outcome: OwnerOutcome) => void;
+  readonly detachAbort: () => void;
+}
+
+/** The title of a session nobody has named. */
+export const UNNAMED_SESSION = 'New chat';
+
 export class SessionEngine {
   readonly sink: EventSink;
   readonly policy: PolicyGate;
   private readonly activeAbortControllers = new Map<string, { readonly turnId: string; readonly controller: AbortController }>();
+  private readonly stops = new Map<string, number>();
   private readonly activeStreamScrubbers = new Map<string, StreamScrubbers>();
   private readonly outboxHandlers = new Map<
     string,
@@ -347,31 +476,7 @@ export class SessionEngine {
     }
   >();
   private readonly turnsWithExecutedTools = new Set<string>();
-  private readonly pendingApprovals = new Map<
-    string,
-    {
-      resolve: (res: {
-        readonly approved: boolean;
-        readonly scope: ApprovalScope;
-        readonly ownerApproval?: OwnerApproval | undefined;
-        readonly allowNetworkOnce?: boolean | undefined;
-      }) => void;
-      detachAbort: () => void;
-      sessionId: string;
-      turnId: string;
-      toolName: string;
-      riskClass: RiskClass;
-      workspaceRoot: string;
-      commandPrefix?: string | undefined;
-      pathPrefix?: string | undefined;
-      hasCommands: boolean;
-      hasRawCommandUnverifiable: boolean;
-      reachesProduct: boolean;
-      decisionId?: string | undefined;
-      hasTaintFindings?: boolean | undefined;
-      outgoingFields?: Readonly<Record<string, string>> | undefined;
-    }
-  >();
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
@@ -661,6 +766,15 @@ export class SessionEngine {
     return this.sink.getAutonomyLevel();
   }
 
+  /** The level one session runs at: its own, else the global one, within the managed policy. */
+  effectiveAutonomyLevel(sessionId: string): AutonomyLevel {
+    const overrides = this.getSessionOverrides(sessionId);
+    return this.policy.clampAutonomyLevel(
+      overrides?.autonomyLevel
+        ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel()),
+    );
+  }
+
   private emitSettingsUpdated(): void {
     this.sink.commit([{
       event: {
@@ -686,16 +800,26 @@ export class SessionEngine {
     return driverId;
   }
 
-  setDefaultModel(model: string | null): string | null {
+  /** Keeps the model for `model.default`, or for a program under its own key; `null` and `auto` keep none. */
+  setDefaultModel(model: string | null, key = 'model.default'): string | null {
     const cleaned = typeof model === 'string' ? model.trim() : '';
     if (!cleaned || cleaned.toLowerCase() === 'auto') {
-      this.sink.deleteSetting('model.default');
+      this.sink.deleteSetting(key);
       this.emitSettingsUpdated();
       return null;
     }
-    this.sink.setSetting('model.default', cleaned);
+    this.sink.setSetting(key, cleaned);
     this.emitSettingsUpdated();
     return cleaned;
+  }
+
+  /** The model last picked for a program, or the default model of GoodVibes' own agent. */
+  rememberedModel(driverId: DriverId, acpAgentId?: string): string | undefined {
+    const raw = this.sink.getSetting<unknown>(modelSettingKey(driverId, acpAgentId), null);
+    const model = typeof raw === 'string' && raw.trim().length > 0 && raw.trim().toLowerCase() !== 'auto'
+      ? raw.trim()
+      : undefined;
+    return driverId === 'acp' && acpAgentId ? acpModel(acpAgentId, model) : model;
   }
 
   setProviderDriver(provider: string, driverId: DriverId): Record<string, DriverId> {
@@ -736,21 +860,18 @@ export class SessionEngine {
     readonly model?: string | undefined;
     readonly worktreePath?: string | undefined;
     readonly branchName?: string | undefined;
+    readonly acpAgentId?: string | undefined;
     /** A reply of the parent session starts it, as an agent. */
     readonly agent?: boolean | undefined;
   }): SessionRecord {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
-    const rawDefaultModel = this.sink.getSetting<unknown>('model.default', null);
-    const defaultModel = typeof rawDefaultModel === 'string' && rawDefaultModel.trim().length > 0 && rawDefaultModel.trim().toLowerCase() !== 'auto'
-      ? rawDefaultModel.trim()
-      : undefined;
-    const resolvedModel = input.model?.trim() || defaultModel;
+    const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, input.acpAgentId);
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
-      title: input.title?.trim() || 'New chat',
+      title: input.title?.trim() || UNNAMED_SESSION,
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
@@ -802,6 +923,7 @@ export class SessionEngine {
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.controller.abort();
     this.activeAbortControllers.delete(sessionId);
+    this.stops.delete(sessionId);
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
       if (pending.sessionId === sessionId) {
         this.pendingApprovals.delete(approvalId);
@@ -876,6 +998,14 @@ export class SessionEngine {
     return { queued: false, messageId: userMessageId, turnId };
   }
 
+  /** Starts a turn that goes on with work that was cut off; false when the session cannot take one now. */
+  continueWork(sessionId: string, content: string, explicitOwnerTurn: boolean, continuation: TurnContinuation): boolean {
+    const session = this.sink.getSession(sessionId);
+    if (session?.status !== 'idle' || session.activeTurnId || this.isSessionPaused?.(sessionId)) return false;
+    this.startTurnInternal(session, content, undefined, explicitOwnerTurn, undefined, continuation);
+    return true;
+  }
+
   steerMessage(
     sessionId: string,
     content: string,
@@ -904,7 +1034,7 @@ export class SessionEngine {
     };
     // Event-sourced steer: queue.enqueued at position 0 shifts existing queued items atomically in EventSink
     this.sink.enqueueQueuedMessage(item, attachments);
-    this.cancelTurn(sessionId);
+    this.interruptTurn(sessionId);
     return { messageId: item.id, steered: true };
   }
 
@@ -927,7 +1057,19 @@ export class SessionEngine {
     return true;
   }
 
+  /** Stop the running turn. */
   cancelTurn(sessionId: string): boolean {
+    const stopped = this.interruptTurn(sessionId);
+    if (stopped) this.stops.set(sessionId, this.stopCount(sessionId) + 1);
+    return stopped;
+  }
+
+  /** How often a turn of this session was stopped: a steer given before a Stop never starts work after it. */
+  stopCount(sessionId: string): number {
+    return this.stops.get(sessionId) ?? 0;
+  }
+
+  private interruptTurn(sessionId: string): boolean {
     const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed') return false;
     if (session.status === 'suspended') {
@@ -965,6 +1107,7 @@ export class SessionEngine {
   private startTurnInternal(
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
+    continuation?: TurnContinuation,
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
@@ -1031,6 +1174,7 @@ export class SessionEngine {
           prompt: content,
           explicitOwnerTurn,
           ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+          ...(continuation ? { continuation } : {}),
         },
       },
     ]);
@@ -1310,7 +1454,8 @@ export class SessionEngine {
         ...(kept ? { toolOutput: kept.text } : {}),
       },
     ]);
-    if (!this.lifecycleHooks?.onPostTool) return undefined;
+    // Without the call's record its hooks have already run: a later result only updates what is kept.
+    if (!meta || !this.lifecycleHooks?.onPostTool) return undefined;
     try {
       const outcome = await this.lifecycleHooks.onPostTool({
         sessionId,
@@ -1338,6 +1483,22 @@ export class SessionEngine {
    * Keep a call made without a model, such as a workflow's tool step, as a reply that holds only
    * that call. Returns how to say how it went.
    */
+  /** A reply of its own for text a program hands over after the turn `turnId` has ended. */
+  addLateReply(sessionId: string, turnId: string, text: string): void {
+    if (this.disposed || this.sink.isClosed() || this.getSessionUnavailableReason(sessionId)) return;
+    const at = Date.now();
+    this.sink.commit([{
+      event: {
+        type: 'message.upserted',
+        message: {
+          id: randomUUID(), sessionId, turnId, role: 'assistant', content: redactLocalText(text, this.secretValuesProvider?.()),
+          deliveryState: 'sent', createdAt: at, updatedAt: at,
+        },
+      },
+      sessionId,
+    }]);
+  }
+
   startLoneToolCall(
     sessionId: string,
     turnId: string,
@@ -1471,10 +1632,16 @@ export class SessionEngine {
     }
   }
 
-  private denyPendingApprovalsForTurn(sessionId: string, turnId: string | undefined, reason: string): void {
+  private denyPendingApprovalsForTurn(
+    sessionId: string,
+    turnId: string | undefined,
+    reason: string,
+    turnCompleted = false,
+  ): void {
     const now = Date.now();
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
       if (pending.sessionId !== sessionId || (turnId !== undefined && pending.turnId !== turnId)) continue;
+      if (turnCompleted && pending.outlivesTurn) continue;
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
       if (!this.disposed && !this.sink.isClosed()) {
@@ -1508,6 +1675,7 @@ export class SessionEngine {
       try {
         for (const existing of this.sink.listApprovals(true)) {
           if (existing.sessionId !== sessionId || (turnId !== undefined && existing.turnId !== turnId)) continue;
+          if (turnCompleted && this.pendingApprovals.get(existing.id)?.outlivesTurn) continue;
           this.sink.commit([{
             event: {
               type: 'approval.resolved',
@@ -1571,7 +1739,7 @@ export class SessionEngine {
 
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
-    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval');
+    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval', true);
     this.clearToolMetaForTurn(sessionId, turnId);
     if (this.isSupersededTurn(sessionId, turnId)) { this.clearStreamScrubbersForTurn(sessionId, turnId); return; }
     const streamRedacted = this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
@@ -1804,14 +1972,13 @@ export class SessionEngine {
       overrides?.turnInputParty?.party === 'other'
         ? overrides.turnInputParty
         : input.turnInputParty ?? overrides?.turnInputParty;
-    const rawAutonomy = overrides?.autonomyLevel
-      ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel());
-    const effectiveAutonomy = this.policy.clampAutonomyLevel(rawAutonomy);
+    const effectiveAutonomy = this.effectiveAutonomyLevel(input.sessionId);
     const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
-    const ownerPresent = effectiveParty?.party !== 'other' && (!input.autonomous || input.interactiveOwnerPresent === true);
-    const selfDriving = ownerPresent && (mode === 'just-vibes' || useAutonomousHigh);
+    // Runs nobody watches (schedules, workflows, incoming events) follow the chosen level like any session.
+    const forOwner = (effectiveParty?.party ?? 'owner') === 'owner';
+    const selfDriving = forOwner && (mode === 'just-vibes' || useAutonomousHigh);
     // `high`, `max` and `yolo` approve network use, so having read outside content never takes it away.
-    const keepsNetwork = selfDriving || (ownerPresent && mode === 'yolo');
+    const keepsNetwork = selfDriving || (forOwner && mode === 'yolo');
     const networkFor = (isolateNetwork: boolean | undefined) =>
       keepsNetwork
         ? { isolateNetwork: false, allowNetworkOnce: true }
@@ -1969,21 +2136,6 @@ export class SessionEngine {
     const redactedDestinations = decision.detectedDestinations && decision.detectedDestinations.length > 0
       ? decision.detectedDestinations.map((d) => redactLocalText(d, extraSecrets))
       : undefined;
-    const approval: ApprovalRecord = {
-      id: randomUUID(),
-      sessionId: input.sessionId,
-      turnId: input.turnId,
-      callId: input.callId,
-      toolName: input.toolName,
-      riskClass: input.riskClass,
-      summary: redactLocalText(effectiveSummary, extraSecrets),
-      ...(effectiveCommand ? { detail: redactLocalText(effectiveCommand, extraSecrets) } : {}),
-      ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
-      ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
-      ...(redactedDestinations ? { detectedDestinations: redactedDestinations } : {}),
-      status: 'pending',
-      createdAt: Date.now(),
-    };
     const reachesProduct = Boolean(decision.reachesProduct);
     const hasTaintFindings = Boolean(decision.taintFindings && decision.taintFindings.length > 0);
     const concreteOutgoingFields = (() => {
@@ -1998,132 +2150,79 @@ export class SessionEngine {
       }
       return count > 0 ? out : undefined;
     })();
-    let parkedEffectId: number | undefined;
-    let outcome: {
-      readonly approved: boolean;
-      readonly scope: ApprovalScope;
-      readonly ownerApproval?: OwnerApproval | undefined;
-      readonly allowNetworkOnce?: boolean | undefined;
-    };
-    try {
-      outcome = await new Promise<{
-      readonly approved: boolean;
-      readonly scope: ApprovalScope;
-      readonly ownerApproval?: OwnerApproval | undefined;
-      readonly allowNetworkOnce?: boolean | undefined;
-    }>((resolve) => {
-      const onAbort = (): void => {
-        if (!this.pendingApprovals.has(approval.id)) return;
-        this.pendingApprovals.delete(approval.id);
-        try {
-          if (!this.disposed && !this.sink.isClosed() && this.sink.getApproval(approval.id)?.status === 'pending') {
-            this.sink.commit([{
-              event: {
-                type: 'approval.resolved',
-                approval: {
-                  ...approval,
-                  status: 'denied',
-                  decisionReason: 'Turn cancelled before approval',
-                  resolvedAt: Date.now(),
-                },
-              },
-              sessionId: input.sessionId,
-            }]);
-          }
-        } catch {
-          // Ignore teardown/closed-sink commit errors so gateToolAction always settles cleanly.
-        } finally {
-          resolve({ approved: false, scope: 'once' });
+    // Never synthesize broad 2-token prefixes for shell interpreters, wrappers, flags, or destructive commands (`bash -c`, `rm -rf`, `nice -n`, `git -C`, `git push`, etc.)
+    const rawExtractedCmds = extractCommandCandidatesFromRawInput(effectiveRawInput, effectiveCommand);
+    const uniqueCmds = [...new Set([
+      ...(effectiveCommand?.trim() ? [effectiveCommand.trim()] : []),
+      ...rawExtractedCmds.map((c) => c.trim()).filter(Boolean),
+    ])];
+    const hasRawCommandUnverifiable =
+      Boolean(input.rawCommandUnverifiable) || hasMalformedRawInputCommands(effectiveRawInput);
+    const singleCmd = !hasRawCommandUnverifiable && uniqueCmds.length === 1 ? uniqueCmds[0] : undefined;
+    const hasShellMetachars = singleCmd !== undefined && SHELL_METACHAR_RE.test(singleCmd);
+    const cmdParts = singleCmd ? singleCmd.split(/\s+/) : [];
+    const hasLeadingEnvAssignment =
+      cmdParts[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(cmdParts[0]);
+    const candidatePrefix = cmdParts.slice(0, 2).join(' ');
+    const commandPrefix = singleCmd
+      ? (!hasShellMetachars && !hasLeadingEnvAssignment && cmdParts.length >= 2 && !cmdParts[1]?.startsWith('-') && isSafeRememberedCommandPrefix(candidatePrefix)
+        ? candidatePrefix
+        : singleCmd)
+      : undefined;
+    const rawExtractedPaths = extractRawInputPaths(effectiveRawInput);
+    const rawPaths = [...new Set([
+      ...(effectiveTargetPaths ?? []),
+      ...rawExtractedPaths.paths,
+      ...rawExtractedPaths.directoryGrantPaths,
+    ].map((p) => p.trim()).filter(Boolean))];
+    let pathPrefix: string | undefined;
+    if (rawPaths.length > 0) {
+      const canonicalPaths = new Set<string>();
+      let allSafe = true;
+      for (const candidate of rawPaths) {
+        const normalized = normalizeRememberedPathPrefix(candidate, input.workspaceRoot);
+        if (!normalized) {
+          allSafe = false;
+          break;
         }
-      };
-      // Register pending approval BEFORE emitting `approval.requested` so synchronous EventSink subscribers
-      // can resolve immediately without racing the promise listener.
-      // Never synthesize broad 2-token prefixes for shell interpreters, wrappers, flags, or destructive commands (`bash -c`, `rm -rf`, `nice -n`, `git -C`, `git push`, etc.)
-      const rawExtractedCmds = extractCommandCandidatesFromRawInput(effectiveRawInput, effectiveCommand);
-      const uniqueCmds = [...new Set([
-        ...(effectiveCommand?.trim() ? [effectiveCommand.trim()] : []),
-        ...rawExtractedCmds.map((c) => c.trim()).filter(Boolean),
-      ])];
-      const hasRawCommandUnverifiable =
-        Boolean(input.rawCommandUnverifiable) || hasMalformedRawInputCommands(effectiveRawInput);
-      const singleCmd = !hasRawCommandUnverifiable && uniqueCmds.length === 1 ? uniqueCmds[0] : undefined;
-      const hasShellMetachars = singleCmd !== undefined && SHELL_METACHAR_RE.test(singleCmd);
-      const cmdParts = singleCmd ? singleCmd.split(/\s+/) : [];
-      const hasLeadingEnvAssignment =
-        cmdParts[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(cmdParts[0]);
-      const candidatePrefix = cmdParts.slice(0, 2).join(' ');
-      const commandPrefix = singleCmd
-        ? (!hasShellMetachars && !hasLeadingEnvAssignment && cmdParts.length >= 2 && !cmdParts[1]?.startsWith('-') && isSafeRememberedCommandPrefix(candidatePrefix)
-          ? candidatePrefix
-          : singleCmd)
-        : undefined;
-      const rawExtractedPaths = extractRawInputPaths(effectiveRawInput);
-      const rawPaths = [...new Set([
-        ...(effectiveTargetPaths ?? []),
-        ...rawExtractedPaths.paths,
-        ...rawExtractedPaths.directoryGrantPaths,
-      ].map((p) => p.trim()).filter(Boolean))];
-      let pathPrefix: string | undefined;
-      if (rawPaths.length > 0) {
-        const canonicalPaths = new Set<string>();
-        let allSafe = true;
-        for (const candidate of rawPaths) {
-          const normalized = normalizeRememberedPathPrefix(candidate, input.workspaceRoot);
-          if (!normalized) {
-            allSafe = false;
-            break;
-          }
-          canonicalPaths.add(normalized);
-        }
-        if (allSafe && canonicalPaths.size === 1) {
-          pathPrefix = [...canonicalPaths][0];
-        }
+        canonicalPaths.add(normalized);
       }
-      this.pendingApprovals.set(approval.id, {
-        resolve: (val) => {
-          input.signal?.removeEventListener('abort', onAbort);
-          resolve(val);
-        },
-        detachAbort: () => {
-          input.signal?.removeEventListener('abort', onAbort);
-        },
-        sessionId: input.sessionId,
-        turnId: input.turnId,
-        toolName: input.toolName,
-        riskClass: input.riskClass,
-        workspaceRoot: input.workspaceRoot,
-        ...(commandPrefix ? { commandPrefix } : {}),
-        ...(pathPrefix ? { pathPrefix } : {}),
-        hasCommands: uniqueCmds.length > 0 || hasRawCommandUnverifiable,
-        hasRawCommandUnverifiable,
-        reachesProduct,
-        decisionId: effectiveDecisionId,
-        ...(hasTaintFindings ? { hasTaintFindings: true } : {}),
-        ...(concreteOutgoingFields ? { outgoingFields: concreteOutgoingFields } : {}),
-      });
-      try {
-        this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: input.sessionId }]);
-      } catch {
-        this.pendingApprovals.delete(approval.id);
-        input.signal?.removeEventListener('abort', onAbort);
-        resolve({ approved: false, scope: 'once' });
-        return;
+      if (allSafe && canonicalPaths.size === 1) {
+        pathPrefix = [...canonicalPaths][0];
       }
-      if (!this.pendingApprovals.has(approval.id)) {
-        return;
-      }
-      if (input.signal?.aborted) {
-        onAbort();
-        return;
-      }
-      input.signal?.addEventListener('abort', onAbort, { once: true });
-      // Release this turn's outbox concurrency slot while suspended waiting for human approval
-      // so other sessions are never stalled behind turns awaiting owner input.
-      parkedEffectId = this.releaseConcurrencySlotForApprovalWait(input.sessionId, input.turnId);
-    });
-    } finally {
-      this.restoreConcurrencySlotAfterApprovalWait(parkedEffectId);
     }
+    const fields: PendingApprovalFields = {
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      toolName: input.toolName,
+      riskClass: input.riskClass,
+      workspaceRoot: input.workspaceRoot,
+      ...(commandPrefix ? { commandPrefix } : {}),
+      ...(pathPrefix ? { pathPrefix } : {}),
+      hasCommands: uniqueCmds.length > 0 || hasRawCommandUnverifiable,
+      hasRawCommandUnverifiable,
+      reachesProduct,
+      decisionId: effectiveDecisionId,
+      ...(hasTaintFindings ? { hasTaintFindings: true } : {}),
+      ...(concreteOutgoingFields ? { outgoingFields: concreteOutgoingFields } : {}),
+    };
+    const approval: ApprovalRecord = {
+      id: randomUUID(),
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      callId: input.callId,
+      toolName: input.toolName,
+      riskClass: input.riskClass,
+      summary: redactLocalText(effectiveSummary, extraSecrets),
+      ...(effectiveCommand ? { detail: redactLocalText(effectiveCommand, extraSecrets) } : {}),
+      ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
+      ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
+      ...(redactedDestinations ? { detectedDestinations: redactedDestinations } : {}),
+      scopes: allowedApprovalScopes(fields),
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+    const outcome = await this.waitForOwner(approval, fields, input.signal);
 
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
@@ -2154,6 +2253,172 @@ export class SessionEngine {
     };
   }
 
+  /**
+   * Put a request of an external program in front of the user and wait for the answer. The program
+   * decides what needs asking, so no hook, rule or decision model answers here.
+   */
+  async askOwner(input: AskOwnerInput): Promise<AskOwnerResult> {
+    if (this.disposed || this.sink.isClosed()) {
+      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+    const unavailable = this.getSessionUnavailableReason(input.sessionId);
+    if (unavailable) {
+      return { allowed: false, scope: 'once', reason: unavailable };
+    }
+    if (input.signal?.aborted) {
+      return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
+    }
+    const extraSecrets = this.secretValuesProvider?.();
+    const redact = (text: string): string => redactLocalText(text, extraSecrets);
+    // Result hooks read what the call was, so it is kept the same way as for a gated call.
+    const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
+    const prev = this.activeToolMeta.get(metaKey);
+    const rawCommand = input.detailKind === 'command' ? input.detail : prev?.rawCommand;
+    const toolCwd = input.folder ?? prev?.toolCwd;
+    this.activeToolMeta.set(metaKey, {
+      toolName: prev?.toolName ?? input.toolName,
+      riskClass: input.riskClass,
+      ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
+      ...(rawCommand !== undefined ? { rawCommand } : {}),
+      ...(toolCwd !== undefined ? { toolCwd } : {}),
+      startedAt: prev?.startedAt ?? Date.now(),
+    });
+    if (this.activeToolMeta.size > 1_000) {
+      const oldest = this.activeToolMeta.keys().next().value;
+      if (oldest !== undefined) this.activeToolMeta.delete(oldest);
+    }
+    const questions = input.questions?.map((q): ApprovalQuestion => ({
+      ...q,
+      ...(q.header !== undefined ? { header: redact(q.header) } : {}),
+      question: redact(q.question),
+      options: q.options.map((o) => ({
+        label: redact(o.label),
+        ...(o.description !== undefined ? { description: redact(o.description) } : {}),
+      })),
+    }));
+    const approval: ApprovalRecord = {
+      id: randomUUID(),
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      callId: input.callId,
+      toolName: input.toolName,
+      riskClass: input.riskClass,
+      summary: redact(input.summary),
+      ...(input.detail ? { detail: cutCardDetail(redact(input.detail)) } : {}),
+      ...(input.detailKind ? { detailKind: input.detailKind } : {}),
+      ...(input.folder ? { folder: redact(input.folder) } : {}),
+      ...(input.reason ? { reason: redact(input.reason) } : {}),
+      askedBy: redact(input.askedBy),
+      scopes: [...input.scopes],
+      ...(questions ? { questions } : {}),
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+    const outcome = await this.waitForOwner(
+      approval,
+      {
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        toolName: input.toolName,
+        riskClass: input.riskClass,
+        workspaceRoot: input.folder ?? '',
+        hasCommands: false,
+        hasRawCommandUnverifiable: false,
+        reachesProduct: false,
+        external: true,
+        scopes: input.scopes,
+        outlivesTurn: input.outlivesTurn,
+      },
+      input.signal,
+    );
+    if (this.disposed || this.sink.isClosed()) {
+      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+    const unavailableAfter = this.getSessionUnavailableReason(input.sessionId);
+    if (unavailableAfter) {
+      return { allowed: false, scope: 'once', reason: unavailableAfter };
+    }
+    if (outcome.approved) {
+      this.markTurnExecutedTool(input.sessionId, input.turnId);
+    }
+    return {
+      allowed: outcome.approved,
+      scope: outcome.scope,
+      reason: outcome.approved ? 'Approved by owner.' : 'Denied by owner.',
+      ...(outcome.answers !== undefined ? { answers: outcome.answers } : {}),
+    };
+  }
+
+  /** Show an open card and wait for its answer, or for the turn that made it to end. */
+  private async waitForOwner(
+    approval: ApprovalRecord,
+    fields: PendingApprovalFields,
+    signal: AbortSignal | undefined,
+  ): Promise<OwnerOutcome> {
+    let parkedEffectId: number | undefined;
+    try {
+      return await new Promise<OwnerOutcome>((resolve) => {
+        const onAbort = (): void => {
+          if (!this.pendingApprovals.has(approval.id)) return;
+          this.pendingApprovals.delete(approval.id);
+          try {
+            if (!this.disposed && !this.sink.isClosed() && this.sink.getApproval(approval.id)?.status === 'pending') {
+              this.sink.commit([{
+                event: {
+                  type: 'approval.resolved',
+                  approval: {
+                    ...approval,
+                    status: 'denied',
+                    decisionReason: 'Turn cancelled before approval',
+                    resolvedAt: Date.now(),
+                  },
+                },
+                sessionId: approval.sessionId,
+              }]);
+            }
+          } catch {
+            // Ignore teardown/closed-sink commit errors so the waiting call always settles.
+          } finally {
+            resolve({ approved: false, scope: 'once' });
+          }
+        };
+        // Register pending approval BEFORE emitting `approval.requested` so synchronous EventSink subscribers
+        // can resolve immediately without racing the promise listener.
+        this.pendingApprovals.set(approval.id, {
+          ...fields,
+          resolve: (val) => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          detachAbort: () => {
+            signal?.removeEventListener('abort', onAbort);
+          },
+        });
+        try {
+          this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: approval.sessionId }]);
+        } catch {
+          this.pendingApprovals.delete(approval.id);
+          signal?.removeEventListener('abort', onAbort);
+          resolve({ approved: false, scope: 'once' });
+          return;
+        }
+        if (!this.pendingApprovals.has(approval.id)) {
+          return;
+        }
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        // Release this turn's outbox concurrency slot while suspended waiting for human approval
+        // so other sessions are never stalled behind turns awaiting owner input.
+        parkedEffectId = this.releaseConcurrencySlotForApprovalWait(approval.sessionId, approval.turnId);
+      });
+    } finally {
+      this.restoreConcurrencySlotAfterApprovalWait(parkedEffectId);
+    }
+  }
+
   resolveApproval(
     approvalId: string,
     approved: boolean,
@@ -2161,11 +2426,32 @@ export class SessionEngine {
       readonly scope?: ApprovalScope | undefined;
       readonly reason?: string | undefined;
       readonly allowNetworkOnce?: boolean | undefined;
+      /** One per question of the card, in order. Handed to the program that asked and never stored. */
+      readonly answers?: readonly ApprovalAnswer[] | undefined;
     },
   ): ApprovalRecord | undefined {
     const existing = this.sink.getApproval(approvalId);
     if (!existing || existing.status !== 'pending') return undefined;
     const pending = this.pendingApprovals.get(approvalId);
+    const sessionUnavailableReason = this.getSessionUnavailableReason(existing.sessionId);
+    const sessionClosed = sessionUnavailableReason !== undefined;
+    const effectiveApproved = approved && !sessionClosed;
+    const external = pending?.external === true;
+    const allowNetworkOnce = effectiveApproved && !external && options?.allowNetworkOnce === true;
+    const requestedScope: ApprovalScope = sessionClosed || allowNetworkOnce ? 'once' : (options?.scope ?? 'once');
+    // An external program keeps its own memory of an answer: it gets the scope its card offers.
+    const offered: readonly ApprovalScope[] = !pending
+      ? []
+      : external
+        ? (pending.scopes ?? ['once'])
+        : allowedApprovalScopes(pending);
+    // A yes is never turned into a wider one than was asked for; the card stays open.
+    if (effectiveApproved && external && !offered.includes(requestedScope) && !offered.includes('once')) {
+      throw new Error('This agent offers only a lasting approval.');
+    }
+    const answers = effectiveApproved && existing.questions
+      ? answeredQuestions(existing.questions, options?.answers ?? [])
+      : undefined;
     // Detach abort listener and remove from pendingApprovals BEFORE persisting policy rules or
     // committing `approval.resolved` so a synchronous subscriber cancelling/deleting the session
     // cannot re-entrantly fire `onAbort` and overwrite the resolved approval record.
@@ -2173,41 +2459,17 @@ export class SessionEngine {
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
     }
-    const sessionUnavailableReason = this.getSessionUnavailableReason(existing.sessionId);
-    const sessionClosed = sessionUnavailableReason !== undefined;
-    const effectiveApproved = approved && !sessionClosed;
-    const allowNetworkOnce = effectiveApproved && options?.allowNetworkOnce === true;
-    const requestedScope: ApprovalScope = sessionClosed || allowNetworkOnce ? 'once' : (options?.scope ?? 'once');
-    // Actions reaching GoodVibes product state / CLI / secrets, flagged by content taint, or granted
-    // one-shot network access are strictly one-shot and NEVER cached across turns/sessions.
-    // Never store wildcard `allow` rules for `exec`/command-bearing tools without a single safe commandPrefix,
-    // or for `write`/`delete` tools without a concrete pathPrefix.
+    // A no to a tool GoodVibes runs is remembered as asked, except where nothing is ever remembered.
+    const narrowed = external || effectiveApproved
+      ? !offered.includes(requestedScope)
+      : Boolean(pending?.reachesProduct || pending?.hasTaintFindings);
+    const effectiveScope: ApprovalScope = !pending || sessionClosed || allowNetworkOnce || narrowed
+      ? 'once'
+      : requestedScope;
     const safePathPrefix = pending
       ? normalizeRememberedPathPrefix(pending.pathPrefix, pending.workspaceRoot)
       : undefined;
-    let effectiveScope: ApprovalScope =
-      pending?.reachesProduct || pending?.hasTaintFindings || allowNetworkOnce || sessionClosed
-        ? 'once'
-        : requestedScope;
-    if (pending && effectiveApproved && effectiveScope !== 'once') {
-      const requiresCommandPrefix = pending.riskClass === 'exec' || pending.hasCommands;
-      if (
-        requiresCommandPrefix
-        && (pending.hasRawCommandUnverifiable || !pending.commandPrefix || !isSafeRememberedCommandPrefix(pending.commandPrefix))
-      ) {
-        effectiveScope = 'once';
-      }
-      const pendingRiskLabel: string = pending.riskClass;
-      const requiresPathPrefix = pendingRiskLabel === 'write' || pendingRiskLabel === 'delete';
-      if (requiresPathPrefix && !safePathPrefix) {
-        effectiveScope = 'once';
-      }
-      // Network and admin tools must not be remembered unconstrained across arbitrary hosts/recipients/privileged actions.
-      if (pendingRiskLabel === 'network' || pendingRiskLabel === 'admin') {
-        effectiveScope = 'once';
-      }
-    }
-    if (pending && !sessionClosed && effectiveScope !== 'once' && !pending.reachesProduct && !pending.hasTaintFindings) {
+    if (pending && !external && !sessionClosed && effectiveScope !== 'once' && !pending.reachesProduct && !pending.hasTaintFindings) {
       this.policy.remember({
         scope: effectiveScope,
         sessionId: pending.sessionId,
@@ -2236,11 +2498,12 @@ export class SessionEngine {
     const resolved: ApprovalRecord = {
       ...existing,
       status: effectiveApproved ? 'approved' : 'denied',
+      scope: effectiveScope,
       ...(decisionReason ? { decisionReason } : {}),
       resolvedAt: Date.now(),
     };
     this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
-    if (pending) {
+    if (pending && !external) {
       try {
         this.approvalTruthCallback?.({
           decisionId: pending.decisionId,
@@ -2255,6 +2518,7 @@ export class SessionEngine {
       scope: effectiveScope,
       ...(ownerApproval !== undefined ? { ownerApproval } : {}),
       ...(allowNetworkOnce ? { allowNetworkOnce: true } : {}),
+      ...(answers ? { answers } : {}),
     });
     return resolved;
   }
@@ -2612,6 +2876,7 @@ export class SessionEngine {
     const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
     const rawAtts = row.payload['attachments'];
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;
+    const continuation = readTurnContinuation(row.payload['continuation']);
     const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed' || session.status === 'suspended' || session.activeTurnId !== turnId) {
       this.sink.markOutboxDone(row.id);
@@ -2679,6 +2944,7 @@ export class SessionEngine {
         prompt: effectivePrompt,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         explicitOwnerTurn,
+        ...(continuation ? { continuation } : {}),
         signal: controller.signal,
       });
       if (this.disposed || this.sink.isClosed()) return;

@@ -124,20 +124,15 @@ describe('One-shot network approval on exposed sessions', () => {
     }
   });
 
-  test('external drivers and unconfined native host set networkIsolationUnavailable instead of networkIsolated and preserve detectedDestinations', async () => {
+  test('an unconfined native host sets networkIsolationUnavailable instead of networkIsolated and preserves detectedDestinations', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-net-honest-'));
     const sink = new EventSink(':memory:');
     const policy = new PolicyGate();
     const engine = new SessionEngine(sink, policy);
     try {
       const proj = engine.upsertProject({ name: 'honest', path: dir });
-      const claudeSess = engine.createSession({ projectId: proj.id, title: 'Claude Code', driverId: 'claude-code' });
-      const codexSess = engine.createSession({ projectId: proj.id, title: 'Codex', driverId: 'codex' });
       const nativeSess = engine.createSession({ projectId: proj.id, title: 'Native Unconfined', driverId: 'native' });
-
-      for (const s of [claudeSess, codexSess, nativeSess]) {
-        policy.exposure.record(s.id, 'web', 'https://untrusted.example/article');
-      }
+      policy.exposure.record(nativeSess.id, 'web', 'https://untrusted.example/article');
 
       let waitResolve: ((a: ApprovalRecord) => void) | undefined;
       const nextApproval = (): Promise<ApprovalRecord> =>
@@ -152,48 +147,7 @@ describe('One-shot network approval on exposed sessions', () => {
         }
       });
 
-      // 1. External driver (claude-code) even when host has OS containment (`sandboxed: true`)
-      const claudeApprovalProm = nextApproval();
-      const claudeGate = engine.gateToolAction({
-        sessionId: claudeSess.id,
-        turnId: 'turn-claude',
-        callId: 'call-claude',
-        toolName: 'Bash',
-        riskClass: 'exec',
-        summary: 'Run curl https://api.github.com/repos/foo/bar',
-        workspaceRoot: dir,
-        command: 'curl https://api.github.com/repos/foo/bar',
-        sandboxed: true,
-      });
-      const claudeApproval = await claudeApprovalProm;
-      expect(claudeApproval.networkIsolated).toBeUndefined();
-      expect(claudeApproval.networkIsolationUnavailable).toBe(true);
-      expect(claudeApproval.detectedDestinations?.some((d) => d.includes('api.github.com'))).toBe(true);
-      engine.resolveApproval(claudeApproval.id, true, { scope: 'once' });
-      await claudeGate;
-
-      // 2. External driver (codex) with explicit `canIsolateNetwork: false`
-      const codexApprovalProm = nextApproval();
-      const codexGate = engine.gateToolAction({
-        sessionId: codexSess.id,
-        turnId: 'turn-codex',
-        callId: 'call-codex',
-        toolName: 'shell',
-        riskClass: 'exec',
-        summary: 'Run curl https://registry.npmjs.org/goodvibes',
-        workspaceRoot: dir,
-        command: 'curl https://registry.npmjs.org/goodvibes',
-        sandboxed: true,
-        canIsolateNetwork: false,
-      });
-      const codexApproval = await codexApprovalProm;
-      expect(codexApproval.networkIsolated).toBeUndefined();
-      expect(codexApproval.networkIsolationUnavailable).toBe(true);
-      expect(codexApproval.detectedDestinations?.some((d) => d.includes('registry.npmjs.org'))).toBe(true);
-      engine.resolveApproval(codexApproval.id, true, { scope: 'once' });
-      await codexGate;
-
-      // 3. Native driver with unconfined host (`sandboxed: false`)
+      // 1. Native driver with unconfined host (`sandboxed: false`)
       const nativeUnconfinedProm = nextApproval();
       const nativeUnconfinedGate = engine.gateToolAction({
         sessionId: nativeSess.id,
@@ -213,7 +167,7 @@ describe('One-shot network approval on exposed sessions', () => {
       engine.resolveApproval(nativeUnconfinedApproval.id, true, { scope: 'once' });
       await nativeUnconfinedGate;
 
-      // 4. Native driver with `sandboxed: true` DOES report `networkIsolated: true`
+      // 2. Native driver with `sandboxed: true` DOES report `networkIsolated: true`
       const nativeSandboxedProm = nextApproval();
       const nativeSandboxedGate = engine.gateToolAction({
         sessionId: nativeSess.id,

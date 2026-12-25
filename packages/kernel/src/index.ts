@@ -14,7 +14,9 @@ export {
   type ExternalProtocolRunStatus,
   type OutboxEffectInput,
   type OutboxReplayClass,
+  type CutOffTurn,
   type OutboxRow,
+  type TurnContinuation,
   type PluginKvStore,
   type QueuedMessageWithAttachments,
   type ReadEventsSinceResult,
@@ -31,6 +33,7 @@ export {
   type SuspendTurnInput,
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
+export { costsFromRunningTotals } from './claude-cost-migration.ts';
 export {
   computeMigrationChecksum,
   CORE_MIGRATIONS,
@@ -92,6 +95,9 @@ export {
 } from './home-lock.ts';
 export {
   SessionEngine,
+  UNNAMED_SESSION,
+  type AskOwnerInput,
+  type AskOwnerResult,
   type EnqueueOutboxEffectOptions,
   type OutboxEffectHandler,
   type OutboxHandlerOptions,

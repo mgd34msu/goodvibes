@@ -10,6 +10,14 @@
     "./message-parts": {
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
+    },
+    "./programs": {
+      "types": "./src/programs.ts",
+      "default": "./src/programs.ts"
+    },
+    "./version": {
+      "types": "./src/version.ts",
+      "default": "./src/version.ts"
     }
   },
   "dependencies": {

@@ -911,4 +911,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: `${CORE_V8_TRANSCRIPT_DDL}\n-- additive-v8:messages(parts_json,usage_json,model,error)`,
     up: applyCoreV8Transcript,
   },
+  {
+    version: 10,
+    name: 'core_v4_approval_fields',
+    checksumSource: '-- additive-v10:approvals(extra_json)',
+    up(db) {
+      ensureColumn(db, 'approvals', 'extra_json', 'TEXT');
+    },
+  },
 ];

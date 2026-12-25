@@ -38,6 +38,11 @@ export type ClientTransportMode = 'ws' | 'sse' | 'auto';
 export type ActiveClientTransport = 'ws' | 'sse' | 'relay';
 export type ClientStateFlushMode = 'sync' | 'microtask' | 'raf';
 
+export interface ClientAccess {
+  readonly wsUrl: string;
+  readonly token: string;
+}
+
 export interface GoodVibesClientOptions {
   readonly wsUrl?: string | undefined;
   readonly httpBaseUrl?: string | undefined;
@@ -56,6 +61,8 @@ export interface GoodVibesClientOptions {
     info: { readonly daemonProtocolVersion: number; readonly clientProtocolVersion: number },
   ) => void) | undefined;
   readonly token?: string | undefined;
+  /** Where the daemon is now and its key: both can be others after it restarted. Asked before every new try to connect. */
+  readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
   readonly transport?: ClientTransportMode | undefined;
   readonly compact?: boolean | undefined;
   readonly sessionId?: string | undefined;
@@ -281,6 +288,7 @@ export interface ClientTransportContext {
   setState(next: ClientRuntimeState): void;
   isRouteAllowedForCredentials(route: ClientRoute | null): boolean;
   getTokenForRoute(route: ClientRoute | null): string | undefined;
+  applyAccess(access: ClientAccess): void;
   resolveCurrentWsUrl(): string;
   resolveCurrentHttpBaseUrl(): string;
   hasMultiRouteOrRelay(): boolean;

@@ -105,6 +105,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     initialWsUrl: wsUrl,
     dataDir,
     token,
+    renewAccess: lifecycle.renewAccess,
     onClientSwapped: (nextClient) => {
       switchableClient.swap(nextClient);
     },

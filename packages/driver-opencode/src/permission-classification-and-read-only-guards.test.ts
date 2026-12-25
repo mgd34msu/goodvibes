@@ -11,7 +11,7 @@ function makeOpenCodePermissionDriver(events: readonly Record<string, unknown>[]
     fetchImpl: async (input, init) => {
       const url = String(input);
       if (url.endsWith('/session')) return Response.json({ id: 'oc_perm_sess' });
-      if (url.includes('/permissions/')) {
+      if (url.includes('/permission/')) {
         postedResponses.push({ url, body: JSON.parse(String(init?.body ?? '{}')) });
         return Response.json({ ok: true });
       }
@@ -94,7 +94,7 @@ describe('driver-opencode permission classification, external_directory product-
       expect(grepExt!.kind).toBe('permissions');
       expect(grepExt!.targetPaths).toContain(`${gvHome}/**`);
       const grepPost = posted.find((p) => p.url.includes('p_ext_grep'));
-      expect(grepPost?.body).toEqual({ response: 'reject' });
+      expect(grepPost?.body).toEqual({ reply: 'reject' });
 
       const bashExt = seenReqs.find((r) => r.callId === 'p_ext_bash');
       expect(bashExt).toBeDefined();
@@ -111,9 +111,8 @@ describe('driver-opencode permission classification, external_directory product-
     }
   });
 
-  test('hardDenyReadOnly rejects unverifiable requests in both plan mode and non-owner sessions before onApproval', async () => {
+  test('hardDenyReadOnly rejects unverifiable requests in non-owner sessions before onApproval', async () => {
     for (const scenario of [
-      { label: 'plan', opts: { permissionMode: 'plan' as const } },
       { label: 'non-owner', opts: { turnInputParty: { party: 'other' as const, who: 'guest' } } },
     ]) {
       const posted: Array<{ url: string; body: unknown }> = [];
@@ -177,7 +176,7 @@ describe('driver-opencode permission classification, external_directory product-
       expect(approvalCalls, `${scenario.label}: onApproval must not be called`).toBe(0);
       expect(posted.length).toBe(3);
       for (const p of posted) {
-        expect(p.body).toEqual({ response: 'reject' });
+        expect(p.body).toEqual({ reply: 'reject' });
       }
     }
   });

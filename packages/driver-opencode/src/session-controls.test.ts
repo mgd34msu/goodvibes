@@ -1,11 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { OpenCodeAgentDriver } from './index.ts';
 
-describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
-  test('capability-negotiated steer, rollback, and usageProbe succeed when server supports endpoints', async () => {
+describe('OpenCodeAgentDriver steer and rewind', () => {
+  test('steers through prompt_async and rewinds by forking at the message', async () => {
     const calls: Array<{ readonly method: string; readonly path: string; readonly body?: string | undefined }> = [];
     let releaseMessage!: () => void;
     const messageHeld = new Promise<void>((r) => {
@@ -35,7 +32,7 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
           resolveMessageStarted();
           await messageHeld;
           return new Response(
-            JSON.stringify({ text: 'steered opencode answer' }),
+            JSON.stringify({ text: 'steered opencode answer', info: { parentID: 'msg_2' } }),
             {
               status: 200,
               headers: {
@@ -46,19 +43,21 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
             },
           );
         }
-        if (method === 'POST' && url.pathname === '/session/oc_sess_1/steer') {
+        if (method === 'POST' && url.pathname === '/session/oc_sess_1/prompt_async') {
           releaseMessage();
-          return Response.json({ ok: true });
+          return new Response(null, { status: 204 });
         }
-        if (method === 'POST' && url.pathname === '/session/oc_sess_1/rollback') {
-          return Response.json({ ok: true });
+        if (method === 'GET' && url.pathname === '/session/oc_sess_1/message') {
+          return Response.json([{ info: { id: 'msg_1' } }, { info: { id: 'msg_2' } }]);
         }
-        if (method === 'GET' && url.pathname === '/session/oc_sess_1/usage') {
-          return Response.json({
-            available: true,
-            tier: 'team',
-            windows: [{ label: 'Daily', usedPct: 42 }],
-          });
+        if (method === 'POST' && url.pathname === '/session/oc_sess_1/fork') {
+          return Response.json({ id: 'oc_copy' });
+        }
+        if (method === 'GET' && url.pathname === '/session/oc_copy/message') {
+          return Response.json([{ info: { id: 'msg_1_copy' } }]);
+        }
+        if (method === 'PATCH' && url.pathname === '/session/oc_copy') {
+          return Response.json({ id: 'oc_copy' });
         }
         return new Response(null, { status: 404 });
       },
@@ -78,24 +77,25 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
       new AbortController().signal,
     );
     await messageStarted;
-    await expect(session.rollback!(1)).rejects.toThrow(/turn is in flight/i);
     await session.steer!('change direction');
     const res = await turnPromise;
     expect(res.content).toBe('steered opencode answer');
 
-    expect(await session.rollback!(1)).toBe(true);
     const usage = await driver.probeUsage();
-    expect(usage.available).toBe(true);
-    expect(usage.tier).toBe('team');
-    expect(usage.windows).toEqual([{ label: 'Daily', usedPct: 42 }]);
+    expect(usage.windows).toEqual([{ label: 'Requests', usedPct: 40 }]);
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/session/oc_sess_1/prompt_async')).toBe(true);
 
-    expect(calls.some((c) => c.method === 'POST' && c.path === '/session/oc_sess_1/steer')).toBe(true);
-    expect(calls.some((c) => c.method === 'POST' && c.path === '/session/oc_sess_1/rollback')).toBe(true);
-    expect(calls.some((c) => c.method === 'GET' && c.path === '/session/oc_sess_1/usage')).toBe(true);
+    const callbacks = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => false };
+    await session.sendTurn('second prompt', { ...callbacks, userMessageId: 'u2' }, new AbortController().signal);
+    await session.sendTurn('third prompt', { ...callbacks, userMessageId: 'u3' }, new AbortController().signal);
+    expect(await session.rollback!(1, 'unknown')).toBe(false);
+    expect(await session.rollback!(1, 'u3')).toBe(true);
+    expect(calls.find((c) => c.path === '/session/oc_sess_1/fork')?.body).toBe(JSON.stringify({ messageID: 'msg_2' }));
+    expect(calls.some((c) => c.method === 'PATCH' && c.path === '/session/oc_copy')).toBe(true);
     await session.stop();
   });
 
-  test('falls back cleanly when server lacks steer/rollback/usage endpoints (404/501)', async () => {
+  test('reports a server that cannot take a steer', async () => {
     let releaseMessage!: () => void;
     const messageHeld = new Promise<void>((r) => {
       releaseMessage = r;
@@ -135,11 +135,10 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
       new AbortController().signal,
     );
     await messageStarted;
-    await expect(session.steer!('steer attempt')).rejects.toThrow(/does not support in-place steer/i);
+    await expect(session.steer!('steer attempt')).rejects.toThrow(/takes no message while it replies/i);
     releaseMessage();
     await turnPromise;
 
-    expect(await session.rollback!(1)).toBe(false);
     const usage = await driver.probeUsage();
     expect(usage.available).toBe(false);
     expect(usage.windows).toEqual([]);
@@ -154,6 +153,7 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
     }> = [];
     const driver = new OpenCodeAgentDriver({
       binaryPath: 'opencode',
+      requireOsContainment: true,
       spawnContainedImpl: (argv, opts) => {
         capturedOpts.push({
           extraRoBinds: opts.extraRoBinds,
@@ -208,100 +208,6 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
       expect(capturedOpts.length).toBe(prevLen + 1);
       expect(capturedOpts[prevLen]!.readOnlyCwd).toBe(true);
       await s.stop();
-    }
-  });
-
-  test('hard-denies OpenCode HTTP permission requests targeting readOnlyWorkspaceRoots (including symlinked nonexistent targets) before onApproval', async () => {
-    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-oc-ro-perm-')));
-    const rwDir = join(base, 'rw');
-    const roDir = join(base, 'ro');
-    mkdirSync(rwDir, { recursive: true });
-    mkdirSync(roDir, { recursive: true });
-    const symToRo = join(rwDir, 'sym-ro');
-    symlinkSync(roDir, symToRo, 'dir');
-
-    try {
-      const postedDecisions = new Map<string, string>();
-      const approvedIds: string[] = [];
-      let resolveAllPosted!: () => void;
-      const allPosted = new Promise<void>((r) => { resolveAllPosted = r; });
-
-      const driver = new OpenCodeAgentDriver({
-        baseUrl: 'http://127.0.0.1:41999',
-        password: 'test-opencode-password-1234',
-        fetchImpl: async (url, init) => {
-          const u = String(url);
-          if (u.endsWith('/session')) return Response.json({ id: 'oc_ro_perm_1' });
-          if (u.includes('/permissions/')) {
-            const permId = u.slice(u.lastIndexOf('/permissions/') + '/permissions/'.length);
-            const body = JSON.parse(String(init?.body ?? '{}')) as { response?: string };
-            postedDecisions.set(permId, body.response ?? '');
-            if (postedDecisions.size === 4) resolveAllPosted();
-            return Response.json({ ok: true });
-          }
-          if (u.endsWith('/event')) {
-            const enc = new TextEncoder();
-            const stream = new ReadableStream<Uint8Array>({
-              start(ctrl) {
-                const events = [
-                  {
-                    type: 'permission.asked',
-                    properties: { id: 'p_ro_edit', sessionID: 'oc_ro_perm_1', permission: 'edit', pattern: join(symToRo, 'future', 'blocked.ts') },
-                  },
-                  {
-                    type: 'permission.asked',
-                    properties: { id: 'p_ro_ext', sessionID: 'oc_ro_perm_1', permission: 'external_directory', patterns: [`${roDir}/*`] },
-                  },
-                  {
-                    type: 'permission.asked',
-                    properties: { id: 'p_ro_read', sessionID: 'oc_ro_perm_1', permission: 'read', pattern: join(roDir, 'ok.ts') },
-                  },
-                  {
-                    type: 'permission.asked',
-                    properties: { id: 'p_rw_edit', sessionID: 'oc_ro_perm_1', permission: 'edit', pattern: join(rwDir, 'ok.ts') },
-                  },
-                ];
-                for (const ev of events) {
-                  ctrl.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
-                }
-              },
-            });
-            return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
-          }
-          if (u.endsWith('/message')) {
-            await allPosted;
-            return Response.json({ parts: [{ type: 'text', text: 'done' }] });
-          }
-          return Response.json({});
-        },
-      });
-      const session = await driver.startSession({
-        sessionId: 'gv_oc_ro_perm',
-        cwd: rwDir,
-        additionalWorkspaceRoots: [roDir],
-        readOnlyWorkspaceRoots: [roDir],
-      });
-      await session.sendTurn(
-        'test ro perm',
-        {
-          onDelta: () => {},
-          onToolCall: () => {},
-          onToolResult: () => {},
-          onApproval: async (req) => {
-            approvedIds.push(req.callId);
-            return true;
-          },
-        },
-        new AbortController().signal,
-      );
-      expect(approvedIds).toEqual(['p_ro_read', 'p_rw_edit']);
-      expect(postedDecisions.get('p_ro_edit')).toBe('reject');
-      expect(postedDecisions.get('p_ro_ext')).toBe('reject');
-      expect(postedDecisions.get('p_ro_read')).toBe('once');
-      expect(postedDecisions.get('p_rw_edit')).toBe('once');
-      await session.stop();
-    } finally {
-      rmSync(base, { recursive: true, force: true });
     }
   });
 });

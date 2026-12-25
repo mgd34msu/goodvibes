@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { encodeOpenCodeDirectoryHeader, OpenCodeAgentDriver, updateOpenCodePartTextState, type OpenCodeFetchLike } from './index.ts';
 
 describe('driver-opencode', () => {
@@ -48,7 +51,7 @@ describe('driver-opencode', () => {
       fetchImpl: async (input) => {
         const url = String(input);
         if (url.endsWith('/session')) return Response.json({ id: 'oc-msg-1' });
-        if (url.endsWith('/event')) return new Response('', { status: 404 });
+        if (!url.endsWith('/message')) return new Response('', { status: 404 });
         messageAttempt += 1;
         if (messageAttempt === 1) return new Response('null', { status: 200, headers: { 'content-type': 'application/json' } });
         if (messageAttempt === 2) return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
@@ -93,78 +96,32 @@ describe('driver-opencode', () => {
     await partsSess.stop();
 
     // 3. probeModels ignores non-object JSON and non-array `providers` string ("abc") without iterating chars
-    let probeCall = 0;
     const probeDriver = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:41234',
       password: 'opencode-test-password-16',
-      fetchImpl: async () => {
-        probeCall += 1;
-        if (probeCall === 1) return Response.json({ providers: 'abc' });
-        return new Response('null', { status: 200, headers: { 'content-type': 'application/json' } });
-      },
+      fetchImpl: async () => Response.json({ providers: 'abc' }),
     });
-    expect(await probeDriver.probeModels()).toEqual([]);
+    expect(await probeDriver.probeModels()).toEqual({ models: [] });
 
     const mixedProbeDriver = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:41234',
       password: 'opencode-test-password-16',
       fetchImpl: async () => Response.json({
-        providers: [null, 'bad', { id: 'p1', models: 'not-arr-or-obj' }, { id: 'p2', models: [null, { id: 'm1', name: 'Model 1' }] }],
+        providers: [null, 'bad', { id: 'p1', models: 'not-arr-or-obj' }, { id: 'p2', name: 'Provider 2', models: [null, { id: 'm1', name: 'Model 1' }] }],
       }),
     });
-    expect(await mixedProbeDriver.probeModels()).toEqual([
-      { id: 'p2/m1', displayName: 'Model 1', providerId: 'p2' },
-    ]);
+    expect(await mixedProbeDriver.probeModels()).toEqual({
+      models: [{ id: 'p2/m1', displayName: 'Model 1', providerId: 'p2', providerName: 'Provider 2' }],
+    });
   });
 
-  test('honors explicit transport: http without ACP fallback, falls back to ACP when transport is unset, and guards non-string SSE fields', async () => {
-    // 1. Explicit transport: 'http' NEVER silently falls back to ACP even if local opencode spawn fails
-    let acpCalledForExplicitHttp = false;
-    const explicitHttpDriver = new OpenCodeAgentDriver({
-      transport: 'http',
-      binaryPath: '/nonexistent/opencode-r8-missing',
-      acpSpawnImpl: () => {
-        acpCalledForExplicitHttp = true;
-        throw new Error('should not be invoked');
-      },
-    });
-    await expect(explicitHttpDriver.startSession({ sessionId: 's-http-only', cwd: '/tmp' })).rejects.toThrow();
-    expect(acpCalledForExplicitHttp).toBe(false);
+  test('reports why the server failed, and guards non-string SSE fields', async () => {
+    // 1. A server that cannot start is an error
+    const missingDriver = new OpenCodeAgentDriver({ binaryPath: '/nonexistent/opencode-r8-missing' });
+    await expect(missingDriver.startSession({ sessionId: 's-no-server', cwd: mkdtempSync(join(tmpdir(), 'gv-opencode-')) }))
+      .rejects.toThrow(/opencode-r8-missing/);
 
-    // 2. Unset transport DOES fall back cleanly to ACP when local opencode spawn fails inside try
-    let acpCalledForAuto = false;
-    const autoFallbackDriver = new OpenCodeAgentDriver({
-      binaryPath: '/nonexistent/opencode-r8-missing',
-      acpSpawnImpl: () => {
-        acpCalledForAuto = true;
-        let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
-        const enc = new TextEncoder();
-        const stdout = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
-        const emit = (o: Record<string, unknown>): void => { ctrl?.enqueue(enc.encode(`${JSON.stringify(o)}\n`)); };
-        return {
-          stdin: {
-            write(data: string | Uint8Array): number {
-              const txt = typeof data === 'string' ? data : new TextDecoder().decode(data);
-              for (const line of txt.split('\n')) {
-                if (!line.trim()) continue;
-                const m = JSON.parse(line) as Record<string, unknown>;
-                if (m['method'] === 'initialize') emit({ jsonrpc: '2.0', id: m['id'], result: { protocolVersion: 1 } });
-                else if (m['method'] === 'session/new') emit({ jsonrpc: '2.0', id: m['id'], result: { sessionId: 'acp-fb-1' } });
-              }
-              return txt.length;
-            },
-          },
-          stdout,
-          exited: Promise.resolve(0),
-          kill() { try { ctrl?.close(); } catch { /* closed */ } },
-        };
-      },
-    });
-    const fbSession = await autoFallbackDriver.startSession({ sessionId: 's-auto-fb', cwd: '/tmp' });
-    expect(acpCalledForAuto).toBe(true);
-    await fbSession.stop();
-
-    // 3. parseOpenCodeSseStream guards non-string delta/tool/permission fields without throwing TypeError
+    // 2. parseOpenCodeSseStream guards non-string delta/tool/permission fields without throwing TypeError
     const encoder = new TextEncoder();
     const sseBody = [
       `data: ${JSON.stringify({ sessionID: 'oc-sse-r8', delta: 12345, text: { bad: true }, properties: { delta: ['x'] } })}\n\n`,
@@ -185,7 +142,7 @@ describe('driver-opencode', () => {
         const url = String(input);
         if (url.endsWith('/session')) return Response.json({ id: 'oc-sse-r8' });
         if (url.endsWith('/event')) return new Response('', { status: 404 });
-        if (url.includes('/permissions/')) return new Response('{}', { status: 200 });
+        if (url.includes('/permission/')) return new Response('{}', { status: 200 });
         return new Response(new ReadableStream<Uint8Array>({
           start(c) { c.enqueue(encoder.encode(sseBody)); c.close(); },
         }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -216,15 +173,15 @@ describe('driver-opencode', () => {
       { callId: 'tc-2', status: 'error', detail: '{"code":500}', err: '{"code":500}' },
       { callId: 'tc-3', status: 'error', detail: '{"k":"v"}', err: '["boom"]' },
     ]);
-    expect(approvals).toEqual([{ callId: 'perm-r8', toolName: 'opencode_action', summary: 'OpenCode opencode_action' }]);
+    expect(approvals).toEqual([{ callId: 'perm-r8', toolName: 'opencode_action', summary: 'opencode_action' }]);
     await sseSession.stop();
   });
 
-  test('probeModels returns [] cleanly when binary spawn throws, while invalid explicit baseUrl still throws', async () => {
+  test('probeModels says why there is no list when the program does not start or the explicit baseUrl is invalid', async () => {
     const missingBinDriver = new OpenCodeAgentDriver({
       binaryPath: '/nonexistent/opencode-r9-missing-bin',
     });
-    expect(await missingBinDriver.probeModels()).toEqual([]);
+    await expect(missingBinDriver.probeModels()).rejects.toThrow();
 
     const invalidBaseDriver = new OpenCodeAgentDriver({
       baseUrl: 'https://evil.example.com:8443',

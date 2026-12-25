@@ -114,6 +114,11 @@ export function formatPluginPromptLines(ev: ParsedPluginPromptEvent): string {
   return `${header}\n(Enter response, or empty to cancel)`;
 }
 
+/** An answer as it was typed. Only the line breaks go that a paste brings at its ends. */
+function typedAnswer(rawLine: string): string {
+  return rawLine.replace(/^[\r\n]+|[\r\n]+$/g, '');
+}
+
 export function parsePluginPromptAnswer(
   ev: ParsedPluginPromptEvent,
   rawLine: string,
@@ -140,7 +145,7 @@ export function parsePluginPromptAnswer(
     }
     return { cancelled: false, invalidReason: `Choose 1-${choices.length} or a listed option (or empty to cancel).` };
   }
-  return { cancelled: false, value: rawLine };
+  return { cancelled: false, value: typedAnswer(rawLine) };
 }
 
 /** Said under a question of an external program. */
@@ -186,7 +191,7 @@ function parseQuestionAnswer(
   }
   const named = question.options.findIndex((option) => option.label.toLowerCase() === trimmed.toLowerCase());
   if (named >= 0) return fitting({ options: [named] });
-  if (question.allowText || count === 0) return fitting({ options: [], text: trimmed });
+  if (question.allowText || count === 0) return fitting({ options: [], text: typedAnswer(rawLine) });
   return { invalidReason: `Choose 1-${count}, or n to decline.` };
 }
 

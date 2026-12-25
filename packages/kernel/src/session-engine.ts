@@ -76,7 +76,7 @@ function cutCardDetail(detail: string): string {
 
 /**
  * The answers as the program gets them: only choices the question offers, one unless it takes
- * several, and typed text where it is allowed. A required question without either fails.
+ * several, and typed text, as it was typed, where it is allowed. A required question without either fails.
  */
 function answeredQuestions(
   questions: readonly ApprovalQuestion[],
@@ -86,8 +86,8 @@ function answeredQuestions(
     const answer = answers[index];
     const chosen = [...new Set(answer?.options ?? [])].filter((option) => option < question.options.length);
     const options = question.multiSelect ? chosen : chosen.slice(0, 1);
-    const typed = question.allowText || question.options.length === 0 ? answer?.text?.trim() : undefined;
-    const taken = { options, ...(typed ? { text: typed } : {}) };
+    const text = question.allowText || question.options.length === 0 ? answer?.text : undefined;
+    const taken = { options, ...(text?.trim() ? { text } : {}) };
     const problem = answerProblem(question, taken);
     if (problem) throw new Error(problem);
     return taken;

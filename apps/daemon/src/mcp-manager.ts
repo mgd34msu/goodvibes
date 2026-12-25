@@ -786,6 +786,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
               }
             },
             oauthOptions: {
+              // Only to this computer; everywhere else a sign-in is renewed over HTTPS.
+              allowHttp: true,
               ...(dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : {}),
               loadLatestToken: () => {
                 if (disposedMcpClients.has(client) || live.daemonStopped || sink.isClosed()) return undefined;

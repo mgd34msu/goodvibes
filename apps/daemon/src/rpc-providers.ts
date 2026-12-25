@@ -821,6 +821,7 @@ export function registerProviderRpcs(
                   secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
                 },
                 oauthOptions: {
+                  allowHttp: true,
                   ...(daemon.dbPath !== ':memory:' ? { lockDir: join(daemon.dataDir, 'locks') } : {}),
                   loadLatestToken: () => (probeActive ? loadLatestOAuthToken() : undefined),
                 },

@@ -390,6 +390,7 @@ export class HarnessProviderService {
       driverId,
       ...account,
       name: driverId === 'acp' ? found.displayName : PROGRAM_NAMES[driverId],
+      ...(found.version ? { version: found.version } : {}),
     };
     if (!found.installed) return { ...shared, state: 'not-installed', methods: [], canSignOut: false };
     if (this.isUpdating?.(driverId)) {

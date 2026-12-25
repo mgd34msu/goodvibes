@@ -235,6 +235,9 @@ export interface ActiveDriverSessionEntry {
   /** Which agent the generic ACP driver was started with. */
   acpAgentId?: string | undefined;
   profileId?: string | undefined;
+  /** The settings of the account it was started with, and where that keeps its conversations. */
+  accountSettings?: string | undefined;
+  place?: string | undefined;
   cwd: string;
   reasoningEffort?: string | undefined;
   /** What else is set for the model. */

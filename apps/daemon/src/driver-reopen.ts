@@ -12,6 +12,8 @@ import type { EventSink } from '@goodvibes/kernel';
 /** What a driver session was started with that decides whether its conversation may be reopened. */
 export interface DriverConversationScope {
   readonly profileId: string | undefined;
+  /** Where the program keeps the conversation. Missing in those from before accounts could share one. */
+  readonly place?: string | undefined;
   readonly cwd: string;
   readonly isNonOwner: boolean;
 }
@@ -50,14 +52,19 @@ export function sharedPart(
   return undefined;
 }
 
-/** Mode, model, reasoning and MCP servers may differ; everything listed here must be the same. */
+/**
+ * Mode, model, reasoning and MCP servers may differ, and the account where both keep their conversations
+ * in the same place; everything else listed here must be the same.
+ */
 export function resumeFor(
   earlier: ReopenableConversation | undefined,
   next: DriverConversationScope,
 ): DriverResumeState | undefined {
-  return earlier && earlier.profileId === next.profileId && earlier.cwd === next.cwd && earlier.isNonOwner === next.isNonOwner
-    ? earlier.resume
-    : undefined;
+  if (!earlier || earlier.cwd !== next.cwd || earlier.isNonOwner !== next.isNonOwner) return undefined;
+  const isThere = earlier.place !== undefined && next.place !== undefined
+    ? earlier.place === next.place
+    : earlier.profileId === next.profileId;
+  return isThere ? earlier.resume : undefined;
 }
 
 export function instructionsHash(systemPrompt: string | undefined): string {
@@ -70,7 +77,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     if (!value || typeof value !== 'object') return undefined;
     const row = value as Record<string, unknown>;
     const resume = row['resume'] as Record<string, unknown> | null | undefined;
-    const { profileId, cwd, isNonOwner, instructionsHash: hash } = row;
+    const { profileId, place, cwd, isNonOwner, instructionsHash: hash } = row;
     const sessionId = resume?.['sessionId'];
     const totalCostUsd = resume?.['totalCostUsd'];
     const headId = resume?.['headId'];
@@ -82,6 +89,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
       profileId: typeof profileId === 'string' ? profileId : undefined,
+      ...(typeof place === 'string' ? { place } : {}),
       cwd,
       isNonOwner: isNonOwner === true,
       instructionsHash: hash,

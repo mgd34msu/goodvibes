@@ -318,8 +318,10 @@ export const ProgramAccountSettingsSchema = z.object({
   })).readonly(),
   models: AccountModelsSchema,
   problem: z.string().optional(),
+  canReadAgain: z.boolean().optional(),
   warning: z.string().optional(),
   folder: z.string().optional(),
+  conversations: z.string().optional(),
   running: z.number().int().nonnegative(),
 }) satisfies z.ZodType<ProgramAccountSettings>;
 

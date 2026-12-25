@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
+  accountSettingKey,
   acpModel,
   APPROVAL_SCOPES,
   boundToolOutput,
@@ -96,6 +97,7 @@ type NewSessionOptions = (session: {
   readonly driverId: DriverId;
   readonly model: string | undefined;
   readonly acpAgentId: string | undefined;
+  readonly accountId: string | undefined;
 }) => readonly OptionValue[];
 
 /** A message that waits keeps the options it was written with. */
@@ -617,9 +619,9 @@ export class SessionEngine {
     return cleaned;
   }
 
-  /** The model last picked for a program, or the default model of GoodVibes' own agent. */
-  rememberedModel(driverId: DriverId, acpAgentId?: string): string | undefined {
-    const raw = this.sink.getSetting<unknown>(modelSettingKey(driverId, acpAgentId), null);
+  /** The model last picked for an account of a program, or the default model of GoodVibes' own agent. */
+  rememberedModel(driverId: DriverId, acpAgentId?: string, accountId?: string): string | undefined {
+    const raw = this.sink.getSetting<unknown>(modelSettingKey(driverId, acpAgentId, accountId), null);
     const model = typeof raw === 'string' && raw.trim().length > 0 && raw.trim().toLowerCase() !== 'auto'
       ? raw.trim()
       : undefined;
@@ -656,6 +658,12 @@ export class SessionEngine {
   // Sessions
   // -------------------------------------------------------------------------
 
+  /** The account last picked for a program. */
+  accountInUse(driverId: DriverId, acpAgentId?: string): string | undefined {
+    const picked = driverId === 'native' ? undefined : this.sink.getSetting<unknown>(accountSettingKey(driverId, acpAgentId), undefined);
+    return typeof picked === 'string' && picked.trim() ? picked.trim() : undefined;
+  }
+
   createSession(input: {
     readonly projectId: string;
     readonly parentSessionId?: string | undefined;
@@ -666,13 +674,20 @@ export class SessionEngine {
     readonly worktreePath?: string | undefined;
     readonly branchName?: string | undefined;
     readonly acpAgentId?: string | undefined;
+    /** Without it, the account last picked for the program; `null` for the one a program has by itself. */
+    readonly accountId?: string | null | undefined;
     /** A reply of the parent session starts it, as an agent. */
     readonly agent?: boolean | undefined;
   }): SessionRecord {
     const now = Date.now();
+    const { acpAgentId } = input;
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
-    const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, input.acpAgentId);
-    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId: input.acpAgentId }) ?? [];
+    // An agent works on the account of the conversation that started it.
+    const starter = input.agent && input.parentSessionId ? this.sink.getSession(input.parentSessionId) : undefined;
+    const picked = starter?.driverId === driverId && driverId !== 'acp' ? starter.accountId : this.accountInUse(driverId, acpAgentId);
+    const accountId = input.accountId === undefined ? picked : input.accountId ?? undefined;
+    const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, acpAgentId, accountId);
+    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId, accountId }) ?? [];
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
@@ -681,6 +696,7 @@ export class SessionEngine {
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(options.length > 0 ? { options: [...options] } : {}),
+      ...(accountId ? { accountId } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branchName ? { branchName: input.branchName } : {}),
       status: 'idle',
@@ -719,6 +735,7 @@ export class SessionEngine {
       readonly driverId?: DriverId | undefined;
       readonly model?: string | null | undefined;
       readonly options?: readonly OptionValue[] | undefined;
+      readonly accountId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
@@ -731,6 +748,7 @@ export class SessionEngine {
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.driverId !== undefined ? { driverId: patch.driverId } : {}),
       ...(patch.options !== undefined ? { options: [...patch.options] } : {}),
+      ...(patch.accountId !== undefined ? { accountId: patch.accountId ?? undefined } : {}),
       ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
       ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
       updatedAt: Date.now(),
@@ -2043,6 +2061,7 @@ export class SessionEngine {
       driverId: src.driverId,
       ...(src.model !== undefined ? { model: src.model } : {}),
       options: src.options ?? [],
+      accountId: src.accountId ?? null,
       ...(resolvedWorktreePath ? { worktreePath: resolvedWorktreePath } : {}),
       ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
     });

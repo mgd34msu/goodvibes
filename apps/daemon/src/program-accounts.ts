@@ -11,6 +11,7 @@ import {
   accountSettingKey,
   ADDRESS_FIELD,
   ARGUMENTS_FIELD,
+  COMPACT_FIELD,
   DRIVER_IDS,
   fieldProblem,
   FIRST_ACCOUNT,
@@ -35,11 +36,11 @@ import {
   type ProgramAccountSettings,
   type VariableChange,
 } from '@goodvibes/contracts';
+import { claudeCompaction } from '@goodvibes/driver-claude-code';
 import { accountEnv, AccountUnavailableError, expandHome, type AccountStart, type ProgramAccount } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { accountFolders, conversationPlace, type AccountFolders, type AccountPlace } from './account-folders.ts';
-import { accountNamedInSettings } from './turn-driver.ts';
 
 const PATH_FIELD = 'path';
 
@@ -81,8 +82,10 @@ export interface ProgramAccountsDeps {
 
 export class ProgramAccounts {
   private readonly rows = new Map<string, { readonly ref: AccountRef; readonly stored: Stored }>();
-  /** What references into a password manager led to when they were last read. */
+  /** What references into a password manager led to when they were last read. What runs goes on with it. */
   private readonly resolved = new Map<string, string>();
+  /** Those that could not be read the last time. */
+  private readonly unread = new Set<string>();
   /** What stood in the way when a program was last started for an account. */
   private readonly startWarnings = new Map<string, string>();
 
@@ -103,6 +106,25 @@ export class ProgramAccounts {
         console.warn(`[goodvibes-daemon] The settings of an account of ${driverId} cannot be read and are left out.`);
       }
     }
+    this.takeOverNamedAccounts();
+  }
+
+  /** Before there was a list of accounts, a setting could name the one of all conversations of a program. */
+  private takeOverNamedAccounts(): void {
+    const { sink } = this.deps;
+    for (const driverId of ['claude-code', 'antigravity'] as const) {
+      const own = sink.getSetting<unknown>(`drivers.${driverId}.profileId`, undefined);
+      const all = sink.getSetting<unknown>('drivers.profiles', undefined);
+      const named = own ?? (all && typeof all === 'object' ? (all as Readonly<Record<string, unknown>>)[driverId] : undefined);
+      const id = typeof named === 'string' ? named.trim() : '';
+      if (own !== undefined) sink.deleteSetting(`drivers.${driverId}.profileId`);
+      if (!id || id === FIRST_ACCOUNT || sink.getSetting<unknown>(accountSettingKey(driverId), undefined) !== undefined) continue;
+      const ref = { driverId, id };
+      if (!this.rows.has(keyOf(ref))) this.save(ref, {}, []);
+      sink.setSetting(accountSettingKey(driverId), id);
+      sink.db.query('UPDATE sessions SET account_id = ? WHERE driver_id = ? AND account_id IS NULL').run(id, driverId);
+    }
+    sink.deleteSetting('drivers.profiles');
   }
 
   // --- What there is ---------------------------------------------------------------------------------
@@ -126,9 +148,7 @@ export class ProgramAccounts {
       const key = programKey(program.driverId, program.acpAgentId);
       const others = [...this.rows.values()].map(({ ref }) => ref)
         .filter((ref) => programKey(ref.driverId, ref.acpAgentId) === key && ref.id !== FIRST_ACCOUNT);
-      const named = accountNamedInSettings(this.deps.sink, program.driverId);
-      const isListed = named === undefined || named === FIRST_ACCOUNT || others.some(({ id }) => id === named);
-      return [{ ...program, id: FIRST_ACCOUNT }, ...others, ...(isListed ? [] : [{ ...program, id: named }])];
+      return [{ ...program, id: FIRST_ACCOUNT }, ...others];
     });
   }
 
@@ -141,15 +161,22 @@ export class ProgramAccounts {
     return this.deps.agents().find(({ id }) => id === acpAgentId)?.displayName ?? acpAgentId;
   }
 
-  nameOf(ref: AccountRef): string {
+  private nameOf(ref: AccountRef): string {
     return this.stored(ref).name ?? (ref.id === FIRST_ACCOUNT ? this.programName(ref) : ref.id);
+  }
+
+  accountName(driverId: DriverId, account: ProgramAccount): string | undefined {
+    const ref = refOf(driverId, account);
+    return this.refs().some((known) => sameAccount(known, ref)) ? this.nameOf(ref) : undefined;
   }
 
   private view(ref: AccountRef): ProgramAccountSettings {
     const { color, isOff, projects, fields, variables, storedFields, models } = this.stored(ref);
     const { problem } = this.readNow(ref);
     const warning = this.warningFor(ref);
-    const { own } = this.folders(ref);
+    const folders = this.folders(ref);
+    const { own } = folders;
+    const conversations = conversationPlace(ref.driverId, folders);
     return {
       ...ref,
       name: this.nameOf(ref),
@@ -166,8 +193,10 @@ export class ProgramAccounts {
       })),
       models: models ?? {},
       ...(problem ? { problem } : {}),
+      ...(this.references(ref).some((reference) => this.unread.has(reference)) ? { canReadAgain: true } : {}),
       ...(warning ? { warning } : {}),
       ...(own ? { folder: own } : {}),
+      ...(conversations ? { conversations } : {}),
       running: this.deps.running(ref),
     };
   }
@@ -211,10 +240,9 @@ export class ProgramAccounts {
   async start(account: ProgramAccount, driverId: DriverId): Promise<AccountStart | undefined> {
     const ref = refOf(driverId, account);
     if (!this.rows.has(keyOf(ref))) return undefined;
-    await this.readReferencesOf(ref);
-    const { start, problem } = this.readNow(ref);
-    if (problem) throw new AccountUnavailableError(`${this.nameOf(ref)} cannot be used. ${problem}`);
-    return start;
+    const problem = await this.problem(driverId, account);
+    if (problem) throw new AccountUnavailableError(problem);
+    return this.readNow(ref).start;
   }
 
   /** The same from what is known now, for a look that starts nothing. */
@@ -237,8 +265,12 @@ export class ProgramAccounts {
   private async readReferencesOf(ref: AccountRef, bypassCache = false): Promise<void> {
     await Promise.all(this.references(ref).map(async (reference) => {
       const value = await this.deps.secrets.resolveRefAsync(reference, {}, { bypassCache }).catch(() => undefined);
-      if (value) this.resolved.set(reference, value);
-      else this.resolved.delete(reference);
+      if (value) {
+        this.resolved.set(reference, value);
+        this.unread.delete(reference);
+      } else {
+        this.unread.add(reference);
+      }
     }));
   }
 
@@ -259,7 +291,7 @@ export class ProgramAccounts {
         if (!text && storedFields[field.id] === undefined) continue;
         const value = text ? this.resolved.get(text) : this.deps.secrets.get(secretKey(ref, 'field', field.id));
         if (value) values[field.id] = value;
-        else problem ??= unreadable(field.label, text);
+        if (text ? this.unread.has(text) : !value) problem ??= unreadable(field.label, text);
       } else if (text?.trim()) {
         const wrong = fieldProblem(driverId, field, text);
         if (wrong) problem ??= `${field.label}: ${wrong}`;
@@ -268,11 +300,10 @@ export class ProgramAccounts {
     }
     const env: Record<string, string | undefined> = {};
     for (const { name, value, isStored } of variables) {
-      const read = isStored
-        ? this.deps.secrets.get(secretKey(ref, 'variable', name))
-        : value !== undefined && this.isReference(value) ? this.resolved.get(value) : value;
+      const isReference = value !== undefined && this.isReference(value);
+      const read = isStored ? this.deps.secrets.get(secretKey(ref, 'variable', name)) : isReference ? this.resolved.get(value) : value;
       env[name] = read || undefined;
-      if (!read) problem ??= unreadable(name, value);
+      if (isReference ? this.unread.has(value) : !read) problem ??= unreadable(name, value);
     }
     const { [PATH_FIELD]: typedPath, [ARGUMENTS_FIELD]: typedArguments, ...own } = values;
     const path = typedPath === undefined ? undefined : expandHome(typedPath.trim());
@@ -303,12 +334,21 @@ export class ProgramAccounts {
     return accountFolders(this.place(ref, variables), this.place({ ...ref, id: FIRST_ACCOUNT }), this.deps.dataDir);
   }
 
-  /** Where the conversations of an account lie, for a program whose accounts can share that place. */
-  conversationPlace(driverId: DriverId, account: ProgramAccount): string | undefined {
-    return conversationPlace(driverId, this.folders(refOf(driverId, account)));
+  /** Where the conversations of an account lie: an account with the same place can go on with them. */
+  conversationPlace(driverId: DriverId, account: ProgramAccount): string {
+    const ref = refOf(driverId, account);
+    return conversationPlace(driverId, this.folders(ref)) ?? `${ref.id} ${serverOf(this.stored(ref).fields?.[ADDRESS_FIELD])}`;
   }
 
-  /** Why no message can go to an account. Nothing for one that can be tried. */
+  /** What keeps an account from working, with references into a password manager read again. */
+  async problem(driverId: DriverId, account: ProgramAccount): Promise<string | undefined> {
+    const ref = refOf(driverId, account);
+    await this.readReferencesOf(ref);
+    const { problem } = this.readNow(ref);
+    return problem && `${this.nameOf(ref)} cannot be used. ${problem}`;
+  }
+
+  /** Why no message can go to an account, by what the user has set. */
   refusal(driverId: DriverId, account: ProgramAccount, projectId: string | undefined): string | undefined {
     const ref = refOf(driverId, account);
     if (!this.refs().some((known) => sameAccount(known, ref))) {
@@ -319,6 +359,19 @@ export class ProgramAccounts {
     if (isOff) return `${this.nameOf(ref)} is off.`;
     if (!isAccountOn({ isOn: true, projects }, projectId)) return `${this.nameOf(ref)} is off in this project.`;
     return undefined;
+  }
+
+  /** At how many tokens each Claude Code account shortens a conversation as everything is set now. */
+  shortening(): Readonly<Record<string, number | 'off'>> {
+    return Object.fromEntries(this.refs().filter(({ driverId }) => driverId === 'claude-code').flatMap((ref) => {
+      const start = this.readNow(ref).start;
+      const { own } = this.folders(ref);
+      const env = { ...accountEnv(process.env, start?.variables ?? {}), ...(own ? { CLAUDE_CONFIG_DIR: own } : {}) };
+      const model = this.deps.sink.getSetting<unknown>(modelSettingKey('claude-code', undefined, ref.id), undefined);
+      const typed = start?.fields[COMPACT_FIELD];
+      const at = claudeCompaction(env, typed === undefined ? undefined : Number(typed), typeof model === 'string' ? model : undefined);
+      return at === undefined ? [] : [[ref.id, at]];
+    }));
   }
 
   models(driverId: DriverId, account: ProgramAccount): AccountModels {
@@ -346,7 +399,10 @@ export class ProgramAccounts {
     this.write(ref, change);
     if (this.readNow(ref).start?.fingerprint !== before) this.deps.setAnew(ref);
     this.deps.changed();
-    if (change.isOn === false) await this.deps.stop(ref);
+    if (change.isOn === false) {
+      this.letGo(ref);
+      await this.deps.stop(ref);
+    }
     return this.view(ref);
   }
 
@@ -376,13 +432,16 @@ export class ProgramAccounts {
       ...Object.keys(storedFields).map((field) => ({ key: secretKey(ref, 'field', field), value: undefined })),
     ]);
     if (id === FIRST_ACCOUNT) return;
-    sink.setSetting(optionsSettingKey(driverId, acpAgentId, id), null);
+    sink.deleteSetting(optionsSettingKey(driverId, acpAgentId, id));
+    sink.deleteSetting(modelSettingKey(driverId, acpAgentId, id));
+    this.letGo(ref);
+  }
+
+  /** New conversations no longer begin with it. */
+  private letGo({ driverId, acpAgentId, id }: AccountRef): void {
+    const { sink } = this.deps;
     const inUse = accountSettingKey(driverId, acpAgentId);
-    if (sink.getSetting<unknown>(inUse, null) === id) {
-      sink.setSetting(inUse, null);
-      sink.setSetting(modelSettingKey(driverId, acpAgentId), null);
-    }
-    if (accountNamedInSettings(sink, driverId) === id) sink.setSetting(`drivers.${driverId}.profileId`, FIRST_ACCOUNT);
+    if (sink.getSetting<unknown>(inUse, null) === id) sink.deleteSetting(inUse);
   }
 
   private write(ref: AccountRef, change: AccountChange): void {

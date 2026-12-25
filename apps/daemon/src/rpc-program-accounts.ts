@@ -1,4 +1,5 @@
 /** The accounts of the outside programs: listing, adding, changing, turning off and removing them. */
+import { hostname } from 'node:os';
 import { z } from 'zod';
 import {
   AccountModelsSchema,
@@ -8,6 +9,7 @@ import {
   MAX_ACCOUNT_VALUE_CHARS,
   MAX_ACCOUNT_VARIABLES,
   type ModuleContext,
+  type ProgramAccountList,
   type ProgramAccountSettings,
 } from '@goodvibes/contracts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -45,9 +47,9 @@ export function registerProgramAccountRpcs(
       /** Try references into a password manager once more. */
       readAgain: z.boolean().optional(),
     }).optional(),
-    handler: async (p): Promise<{ readonly accounts: readonly ProgramAccountSettings[] }> => {
+    handler: async (p): Promise<ProgramAccountList> => {
       await programAccounts.readReferences(p?.readAgain === true);
-      return { accounts: programAccounts.list() };
+      return { accounts: programAccounts.list(), machine: hostname(), shortening: programAccounts.shortening() };
     },
   });
 

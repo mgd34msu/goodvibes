@@ -94,7 +94,8 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
-import { programProfileId, resolveTurnDriver } from './turn-driver.ts';
+import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
+import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -978,7 +979,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       agents: () => (isDriverAllowedByManagedPolicy('acp', managedPolicy) ? acpAgentsOf(drivers) : []),
       running: ({ driverId, acpAgentId, id }) => programActivities.runningOn(driverId, { acpAgentId, profileId: id }),
       changed: () => {
-        if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...programAccounts.list()] });
+        if (sink.isClosed()) return;
+        const all = programAccounts.list();
+        codexSignIns.follow(codexFolders(all));
+        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...all] });
       },
       setAnew: ({ driverId, acpAgentId, id }) => {
         harnessProviderService.accountSetAnew(driverId, { acpAgentId, profileId: id });
@@ -1011,9 +1015,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
     harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
-    const modelChoices = new ModelChoices(sink, engine, harnessProviderService);
-    engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
-      modelChoices.forNewSession({ driverId, acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined) }, model));
+    const codexSignIns = new CodexSignIns({
+      who: async (id) => {
+        const account = codexAccount(id);
+        if (harnessProviderService.isSigningIn('codex', account)) return undefined;
+        const status = await drivers.get('codex')?.authStatus?.(account);
+        return status && !status.isUnknown ? JSON.stringify([status.loggedIn, status.email, status.planLabel, status.detail]) : undefined;
+      },
+      changed: (id) => {
+        const account = codexAccount(id);
+        harnessProviderService.accountChanged('codex', account);
+        void idleDriverSessions.signInChanged('codex', account);
+      },
+    });
+    codexSignIns.follow(codexFolders(programAccounts.list()));
+    daemonShutdownAbort.signal.addEventListener('abort', () => codexSignIns.dispose(), { once: true });
+    const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
+    engine.setNewSessionOptions(({ driverId, model, acpAgentId, accountId }) =>
+      modelChoices.forNewSession({
+        driverId,
+        acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined),
+        profileId: sessionProfileId(sink, { driverId, accountId }, driverId),
+      }, model));
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1054,6 +1077,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
+      let answering: DriverId | undefined;
       try {
         const { driver } = await resolveTurnDriver({ sink, drivers, pluginHost }, {
           sessionDriverId: session.driverId,
@@ -1063,12 +1087,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           cwd: resolveSessionCwd(session.id) ?? dataDir,
         });
         assertDriverAllowedByManagedPolicy(driver.id);
+        answering = driver.id;
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('Managed policy (')) {
           throw err;
         }
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
       }
+      if (answering === undefined || answering === 'native') return;
+      const { acpAgentId } = modelChoices.programOf(session);
+      const account = { acpAgentId, profileId: sessionProfileId(sink, session, answering, acpAgentId) };
+      // What runs already goes on with the settings it began with.
+      const running = activeDriverSessions.get(session.id);
+      const isRunning = running?.session.driverId === answering && running.profileId === account.profileId;
+      const refusal = programAccounts.refusal(answering, account, session.projectId)
+        ?? (isRunning ? undefined : await programAccounts.problem(answering, account));
+      if (refusal) throw new Error(refusal);
     };
 
     const optInMap = new Map<string, OptInModuleEntry>();

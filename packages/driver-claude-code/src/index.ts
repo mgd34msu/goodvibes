@@ -62,6 +62,7 @@ export {
 } from './capabilities.ts';
 export { type ClaudeSpawnFn, type ClaudeSubprocessLike } from './claude-query.ts';
 export { buildClaudeCodeEnv, claudeConfigDir } from './claude-settings.ts';
+export { claudeCompaction } from './compaction.ts';
 export { normalizeClaudeModelId } from './conversation.ts';
 export { claudeInstaller, claudeUpdateWay } from './updates.ts';
 

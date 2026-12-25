@@ -52,7 +52,7 @@ function askingDevice(): string {
 }
 
 export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
-  const { sink, harnessProviderService, programServers, assertDriverAllowedByManagedPolicy } = daemon;
+  const { sink, harnessProviderService, programServers, programAccounts, assertDriverAllowedByManagedPolicy } = daemon;
 
   const accountOf = (asked: { readonly driverId: DriverId } & ProgramAccount): ProgramAccount => {
     assertDriverAllowedByManagedPolicy(asked.driverId);
@@ -68,7 +68,8 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
       const account = accountOf(p);
       const status = await harnessProviderService.accountStatus(p.driverId, account, askingDevice());
       const leftOutServers = programServers.leftOut(p.driverId, account.profileId);
-      return { ...status, ...(leftOutServers.length > 0 ? { leftOutServers } : {}) };
+      const name = programAccounts.accountName(p.driverId, account) ?? status.name;
+      return { ...status, name, ...(leftOutServers.length > 0 ? { leftOutServers } : {}) };
     },
   });
 

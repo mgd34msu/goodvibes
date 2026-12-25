@@ -64,12 +64,24 @@ export interface ProgramAccountSettings extends AccountRef {
   readonly models: AccountModels;
   /** Why it cannot be used, although it is on. */
   readonly problem?: string | undefined;
+  /** A password manager did not give a value: it may once it is unlocked. */
+  readonly canReadAgain?: boolean | undefined;
   /** Something that works, but not as the user may expect. */
   readonly warning?: string | undefined;
-  /** Where the program keeps the sign-in and the conversations of the account. */
+  /** Where the program keeps the sign-in of the account. */
   readonly folder?: string | undefined;
+  /** Where its conversations lie, for a program whose accounts can share them. */
+  readonly conversations?: string | undefined;
   /** Conversations in which its program runs now. */
   readonly running: number;
+}
+
+export interface ProgramAccountList {
+  readonly accounts: readonly ProgramAccountSettings[];
+  /** The name of the computer the programs run on. */
+  readonly machine: string;
+  /** At how many tokens each Claude Code account shortens a conversation now; an account that leaves it to Claude Code is missing. */
+  readonly shortening: Readonly<Record<string, number | 'off'>>;
 }
 
 /** What a client changes. Everything left out stays as it is. */
@@ -450,6 +462,25 @@ export function runningLine(running: number): string {
   return running === 1
     ? 'One conversation runs on it now. It is stopped.'
     : `${running} conversations run on it now. They are stopped.`;
+}
+
+/** The order that moves a model one place up or down in a list as `arrangeModels` gives it; nothing at the end of its part. */
+export function movedOrder(arranged: readonly ProgramModel[], wanted: AccountModels, id: string, by: -1 | 1): readonly string[] | undefined {
+  const ids = arranged.map((model) => model.id);
+  const from = ids.indexOf(id);
+  const to = from + by;
+  const other = ids[to];
+  const isFavourite = (model: string): boolean => wanted.favourites?.includes(model) === true;
+  if (from < 0 || other === undefined || isFavourite(other) !== isFavourite(id)) return undefined;
+  ids[from] = other;
+  ids[to] = id;
+  const last = Math.max(from, to, ...(wanted.order ?? []).map((ordered) => ids.indexOf(ordered)));
+  return ids.slice(0, last + 1);
+}
+
+/** Thinking levels as they are typed: separated by commas or blanks. */
+export function typedLevels(text: string): readonly string[] {
+  return [...new Set(text.split(/[\s,]+/).filter(Boolean))];
 }
 
 /** A program's own list with the user's models, without the hidden ones, favourites first. */

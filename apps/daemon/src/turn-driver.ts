@@ -2,7 +2,14 @@
  * Which program answers a turn. The turn itself, the managed-policy check before a message is accepted
  * and the OpenAI-style address all ask here, so they cannot disagree.
  */
-import { accountSettingKey, FIRST_ACCOUNT, PROGRAM_NAMES, type DriverId, type MessageRecord } from '@goodvibes/contracts';
+import {
+  accountSettingKey,
+  FIRST_ACCOUNT,
+  PROGRAM_NAMES,
+  type DriverId,
+  type MessageRecord,
+  type SessionRecord,
+} from '@goodvibes/contracts';
 import { isListedModel, type AgentDriver, type ProgramAccount } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { UNNAMED_SESSION } from '@goodvibes/kernel';
@@ -67,8 +74,22 @@ export function conversationTitle(title: string, transcript: readonly MessageRec
 /** The account of a program that new conversations use; nothing for its first one. */
 export function programProfileId(sink: DaemonContext['sink'], driverId: DriverId, acpAgentId?: string): string | undefined {
   const picked = sink.getSetting<unknown>(accountSettingKey(driverId, acpAgentId), undefined);
-  const id = typeof picked === 'string' ? picked.trim() : accountNamedInSettings(sink, driverId);
+  const id = typeof picked === 'string' ? picked.trim() : undefined;
   return id && id !== FIRST_ACCOUNT ? id : undefined;
+}
+
+/**
+ * The account a conversation is with; nothing for the program's first one. It never follows a choice made
+ * for another conversation, except where a model of GoodVibes' own agent is left to a program.
+ */
+export function sessionProfileId(
+  sink: DaemonContext['sink'],
+  session: Pick<SessionRecord, 'driverId' | 'accountId'>,
+  driverId: DriverId,
+  acpAgentId?: string,
+): string | undefined {
+  if (session.driverId !== driverId) return programProfileId(sink, driverId, acpAgentId);
+  return session.accountId === FIRST_ACCOUNT ? undefined : session.accountId;
 }
 
 /** The account a client asks about: the one it names, or else the one new conversations use. */
@@ -78,19 +99,6 @@ export function askedAccount(
 ): ProgramAccount {
   if (profileId === undefined) return { acpAgentId, profileId: programProfileId(sink, driverId, acpAgentId) };
   return { acpAgentId, profileId: profileId === FIRST_ACCOUNT ? undefined : profileId };
-}
-
-/** The setting that gave Claude Code and Antigravity another account before there was a list of them. */
-export function accountNamedInSettings(sink: DaemonContext['sink'], driverId: DriverId): string | undefined {
-  if (driverId !== 'claude-code' && driverId !== 'antigravity') return undefined;
-  const own = sink.getSetting<unknown>(`drivers.${driverId}.profileId`, undefined);
-  const all = sink.getSetting<unknown>('drivers.profiles', undefined);
-  const chosen = typeof own === 'string'
-    ? own
-    : all && typeof all === 'object' && !Array.isArray(all)
-      ? (all as Record<string, unknown>)[driverId]
-      : undefined;
-  return typeof chosen === 'string' ? chosen.trim() || undefined : undefined;
 }
 
 export async function resolveTurnDriver(

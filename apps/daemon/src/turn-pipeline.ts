@@ -82,7 +82,7 @@ import { asDriverChoice } from './model-choices.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
-import { conversationTitle, programAsking, programProfileId, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
 import { attachmentFilesDir, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withEarlierFiles } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 
@@ -302,6 +302,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     harnessProviderService,
     programSetups,
     programServers,
+    programAccounts,
     fleet,
     pluginHost,
     exposure,
@@ -1561,9 +1562,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           );
           const autonomyLevel = engine.effectiveAutonomyLevel(ctx.session.id);
           const nonOwner = ov?.turnInputParty?.party === 'other';
-          const profileId = programProfileId(sink, driver.id);
           const named = driver.id === 'acp' ? acpSelection(effectiveModel) : { model: effectiveModel };
           const acpAgentId = driver.id === 'acp' ? ov?.acpAgentId?.trim() || named.acpAgentId : undefined;
+          const profileId = sessionProfileId(sink, ctx.session, driver.id, acpAgentId);
+          const refusal = programAccounts.refusal(driver.id, { acpAgentId, profileId }, ctx.session.projectId);
+          if (refusal) throw new Error(refusal);
+          const accountSettings = programAccounts.startNow({ acpAgentId, profileId }, driver.id)?.fingerprint;
           const reasoning = ov?.reasoningEffort
             ?? chosen.reasoningEffort
             ?? sink.getSetting<string | undefined>(effortSettingKey(driver.id, acpAgentId), undefined)
@@ -1572,7 +1576,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n\n') || undefined;
-          return { ov, effPermMode, autonomyLevel, nonOwner, reasoning, profileId, systemPrompt, acpAgentId, driverModel: named.model };
+          return { ov, effPermMode, autonomyLevel, nonOwner, reasoning, profileId, accountSettings, systemPrompt, acpAgentId, driverModel: named.model };
         };
         let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
@@ -1595,6 +1599,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ? entry.permissionMode === sec.effPermMode
             : sameProgramMode(entry.autonomyLevel, sec.autonomyLevel);
           if (!hasSameMode) return 'autonomy level';
+          if (entry.accountSettings !== sec.accountSettings) return 'setting of the account';
           if (driver.id !== 'native' && entry.mcpGeneration !== live.mcpConfigGeneration) return 'list of MCP servers';
           if (entry.cwd !== cwd) return 'folder';
           if (entry.model !== effectiveModel && (!sec.driverModel || !entry.session.setModel)) return 'model';
@@ -1772,6 +1777,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
+          let startedPlace: string | undefined;
           let reopened: ReopenableConversation | undefined;
           let startedMcpGeneration = live.mcpConfigGeneration;
           for (let attempt = 0; attempt <= MAX_STARTUP_SECURITY_RETRIES; attempt += 1) {
@@ -1788,6 +1794,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               throw new Error(`Session paused via fleet.pause before driver start: ${ctx.session.id}`);
             }
             const attemptMcpGen = live.mcpConfigGeneration;
+            const problem = await programAccounts.problem(driver.id, liveSec);
+            if (problem) throw new Error(problem);
             liveSec = await readLiveSessionSecurity();
             const {
               ov: attemptOv,
@@ -1796,10 +1804,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               nonOwner: attemptNonOwner,
               reasoning: attemptReasoning,
               profileId: attemptProfileId,
+              accountSettings: attemptAccountSettings,
               systemPrompt: attemptSystemPrompt,
               acpAgentId: attemptAcpAgentId,
               driverModel: attemptDriverModel,
             } = liveSec;
+            const place = programAccounts.conversationPlace(driver.id, liveSec);
             if (driver.id === 'acp' && attemptAcpAgentId) {
               daemon.execution?.syncAcpRegistryFromSink();
             }
@@ -1818,7 +1828,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               : idleDriverSessions.earlierConversation(ctx.session.id, driver.id, attemptAcpAgentId);
             const shared = earlier && sharedPart(earlier, storedMessages);
             const resume = shared
-              ? resumeFor(earlier, { profileId: attemptProfileId, cwd, isNonOwner: attemptNonOwner })
+              ? resumeFor(earlier, { profileId: attemptProfileId, place, cwd, isNonOwner: attemptNonOwner })
               : undefined;
             reopened = resume && shared ? { ...earlier!, lastMessageId: shared.lastMessageId } : undefined;
             const startSessionPromise = driver.startSession({
@@ -1923,6 +1933,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 (driver.id === 'native' ? latest.effPermMode !== attemptPermMode : !sameProgramMode(latest.autonomyLevel, attemptLevel))
                 || (!attemptNonOwner && latest.nonOwner)
                 || latest.profileId !== attemptProfileId
+                || latest.accountSettings !== attemptAccountSettings
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
                 || latest.acpAgentId !== attemptAcpAgentId
@@ -1945,6 +1956,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               }
               keepStarted = true;
               startedSession = started;
+              startedPlace = place;
               startedMcpGeneration = attemptMcpGen;
               liveSec = {
                 ov: attemptOv,
@@ -1953,6 +1965,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 nonOwner: attemptNonOwner,
                 reasoning: attemptReasoning,
                 profileId: attemptProfileId,
+                accountSettings: attemptAccountSettings,
                 systemPrompt: attemptSystemPrompt,
                 acpAgentId: attemptAcpAgentId,
                 driverModel: attemptDriverModel,
@@ -1970,6 +1983,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             session: startedSession,
             model: effectiveModel,
             profileId: liveSec.profileId,
+            accountSettings: liveSec.accountSettings,
+            place: startedPlace,
             cwd,
             reasoningEffort: liveSec.reasoning,
             options: chosen.options,

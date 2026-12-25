@@ -287,6 +287,7 @@ export async function provisionOperation(
   let tunnelOutcome: Awaited<ReturnType<typeof ensureTunnel>> | undefined;
   let tunnelTokenRef: string | undefined;
   let tunnelRetiredHostnameConfirmed = false;
+  let tunnelKeepsRetiredHostname = false;
   let abortedNewTunnel = false;
   let accessOutcome: Awaited<ReturnType<typeof ensureAccess>> | undefined;
   let connectorStarted = false;
@@ -418,6 +419,7 @@ export async function provisionOperation(
       });
       tunnelTokenRef = tunnelOutcome.tokenRef;
       tunnelRetiredHostnameConfirmed = tunnelOutcome.retiredHostnameConfirmed;
+      tunnelKeepsRetiredHostname = tunnelOutcome.keepsRetiredHostname === true;
       addDynamicSecret(tunnelOutcome.connectorToken);
       addDynamicSecret(tunnelOutcome.token);
     }
@@ -482,6 +484,7 @@ export async function provisionOperation(
         rollback: rollbackTracker,
       });
       tunnelRetiredHostnameConfirmed = ingressOutcome.retiredHostnameConfirmed;
+      tunnelKeepsRetiredHostname = ingressOutcome.keepsRetiredHostname === true;
       if (ingressOutcome.ingressBlocked) {
         tunnelIngressBlocked = true;
       }
@@ -1311,6 +1314,15 @@ export async function provisionOperation(
               name: 'dns-previous-daemon-cname-retired',
               status: 'warning',
               message: `Skipped deleting previous daemon DNS CNAME ${prevRec.name} because it was pre-existing (not created by GoodVibes).`,
+              resourceId: prevRecId,
+            });
+            continue;
+          }
+          if (tunnelKeepsRetiredHostname) {
+            steps.push({
+              name: 'dns-previous-daemon-cname-retired',
+              status: 'warning',
+              message: `Left DNS record ${prevRec.name} in place because your tunnel has rules of your own for it.`,
               resourceId: prevRecId,
             });
             continue;

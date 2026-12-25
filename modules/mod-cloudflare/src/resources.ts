@@ -53,15 +53,6 @@ export interface UpdatedDnsRollbackEntry {
   readonly previousComment?: string | undefined;
 }
 
-export interface DeletedDnsRollbackEntry {
-  readonly zoneId: string;
-  readonly name: string;
-  readonly content: string;
-  readonly proxied: boolean;
-  readonly ttl?: number | undefined;
-  readonly comment?: string | undefined;
-}
-
 export interface UpdatedTunnelConfigRollbackEntry {
   readonly accountId: string;
   readonly tunnelId: string;
@@ -97,7 +88,6 @@ export interface ProvisionRollbackTracker {
   createdTunnel?: { readonly accountId: string; readonly tunnelId: string } | undefined;
   readonly createdDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
   readonly updatedDnsRecords: UpdatedDnsRollbackEntry[];
-  readonly deletedDnsRecords: DeletedDnsRollbackEntry[];
   readonly adoptedDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
   readonly updatedTunnelConfigs: UpdatedTunnelConfigRollbackEntry[];
   createdAccessApp?: { readonly accountId: string; readonly appId: string; readonly hostname?: string | undefined } | undefined;
@@ -114,7 +104,6 @@ export function createRollbackTracker(): ProvisionRollbackTracker {
   return {
     createdDnsRecords: [],
     updatedDnsRecords: [],
-    deletedDnsRecords: [],
     adoptedDnsRecords: [],
     updatedTunnelConfigs: [],
     updatedAccessApps: [],
@@ -130,13 +119,11 @@ export async function rollbackProvisionedResources(
   client: CloudflareApiClient,
   tracker: ProvisionRollbackTracker,
   secretStore?: CloudflareSecretStorePort,
-  options?: {
-    readonly onRetiredDnsRecreated?: ((entry: DeletedDnsRollbackEntry, recreatedId: string) => void) | undefined;
-  },
 ): Promise<CloudflareProvisionStep[]> {
   const steps: CloudflareProvisionStep[] = [];
 
-  // Strict reverse creation order:
+  // Strict reverse creation order. No DNS record has to be made anew: the one of a previous hostname is deleted only
+  // after everything is saved, and nothing is rolled back from then on.
   // 1a. Delete newly created public DNS CNAME records FIRST (before stripping Zero Trust Access)
   let dnsOrIngressRollbackFailed = false;
   for (const dns of [...tracker.createdDnsRecords].reverse()) {
@@ -201,36 +188,6 @@ export async function rollbackProvisionedResources(
         name: 'rollback-tunnel-config',
         status: 'warning',
         message: `Failed to restore Tunnel ingress configuration for tunnel ${cfg.tunnelId}: ${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-  }
-
-  // 1d. Recreate any retired previous DNS CNAME records deleted during hostname rotation
-  for (const dns of [...tracker.deletedDnsRecords].reverse()) {
-    try {
-      const recreated = await client.createDnsRecord({
-        zoneId: dns.zoneId,
-        type: 'CNAME',
-        name: dns.name,
-        content: dns.content,
-        proxied: dns.proxied,
-        ...(dns.ttl !== undefined ? { ttl: dns.ttl } : { ttl: 1 }),
-        ...(dns.comment !== undefined ? { comment: dns.comment } : {}),
-      });
-      if (recreated.id) {
-        options?.onRetiredDnsRecreated?.(dns, recreated.id);
-      }
-      steps.push({
-        name: 'rollback-retired-dns-record',
-        status: 'ok',
-        message: `Recreated retired DNS record ${dns.name} -> ${dns.content}.`,
-        resourceId: recreated.id,
-      });
-    } catch (err) {
-      steps.push({
-        name: 'rollback-retired-dns-record',
-        status: 'warning',
-        message: `Failed to recreate retired DNS record ${dns.name}: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -447,6 +404,8 @@ export async function rollbackProvisionedResources(
 export interface ConfigureTunnelIngressOutcome {
   readonly updated: boolean;
   readonly retiredHostnameConfirmed: boolean;
+  /** The tunnel has rules of the user's own for the previous hostname. */
+  readonly keepsRetiredHostname?: boolean | undefined;
   readonly ingressBlocked?: boolean | undefined;
 }
 
@@ -510,7 +469,7 @@ export async function configureTunnelIngress(
       ...(previousCfg?.otherSettings ? { previousOtherSettings: previousCfg.otherSettings } : {}),
     });
   }
-  // With rules of the user's own on it the previous hostname stays reachable, and so does the Access app that guards it.
+  // With rules of the user's own on it the previous hostname stays reachable, with its DNS record and the Access app that guards it.
   const keepsRetiredHost = others.some((r) => retiredHosts.has(normalizeHostname(r.hostname)));
   const retiredHostnameConfirmed = retiredHosts.size > 0 && !keepsRetiredHost;
   input.steps.push({
@@ -522,7 +481,7 @@ export async function configureTunnelIngress(
         ? `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and removed its rule for ${retireHost}. Your own rules for ${retireHost} stay.`
         : `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and retired previous hostname ${retireHost}.`,
   });
-  return { updated: true, retiredHostnameConfirmed };
+  return { updated: true, retiredHostnameConfirmed, keepsRetiredHostname: keepsRetiredHost };
 }
 
 export interface PersistVaultTokenResult {
@@ -588,6 +547,7 @@ export interface EnsureTunnelOutcome {
   readonly ingressUpdated: boolean;
   readonly ingressBlocked?: boolean | undefined;
   readonly retiredHostnameConfirmed: boolean;
+  readonly keepsRetiredHostname?: boolean | undefined;
   readonly serviceUrl?: string | undefined;
   readonly tokenRef?: string | undefined;
   /** Publicly returned token ONLY when `returnGeneratedSecrets` is true. */
@@ -728,6 +688,7 @@ export async function ensureTunnel(
     ingressUpdated: ingressOutcome.updated,
     ...(ingressOutcome.ingressBlocked ? { ingressBlocked: true } : {}),
     retiredHostnameConfirmed: ingressOutcome.retiredHostnameConfirmed,
+    keepsRetiredHostname: ingressOutcome.keepsRetiredHostname,
     ...(serviceUrl ? { serviceUrl } : {}),
     ...(tokenRef ? { tokenRef } : {}),
     ...(input.returnGeneratedSecrets ? { token } : {}),

@@ -93,14 +93,49 @@ export async function disableOperation(
 
   let nextProvisioned = sameAccountProvisioned ? { ...sameAccountProvisioned } : provisioned;
 
+  const targetTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
+  const tunnelAdopted = Boolean(
+    sameAccountProvisioned?.tunnel?.adopted || !sameAccountProvisioned?.tunnel?.id,
+  );
+  /** Hostnames of GoodVibes on which the tunnel also has rules of the user's own. Those stay, and what they need stays too. */
+  const hostsWithUsersRules = new Set<string>();
+  let usersRulesUnknown: string | undefined;
+  if (input.deleteDns && sameAccountProvisioned?.dns?.length && accountId && targetTunnelId && (tunnelAdopted || !input.deleteTunnel)) {
+    const hosts = new Set(sameAccountProvisioned.dns.map((entry) => normalizeHostname(entry.name)));
+    try {
+      const { ingress } = await (await ensureClient()).readTunnelConfiguration(accountId, targetTunnelId);
+      for (const rule of ingress) {
+        const host = normalizeHostname(rule.hostname);
+        if (hosts.has(host) && !isOwnIngressRule(rule, hosts)) hostsWithUsersRules.add(host);
+      }
+    } catch (err) {
+      if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) usersRulesUnknown = await formatDisableErr(err);
+    }
+  }
+
   // Strict reverse creation order after stopping the connector:
   // 1. Delete public DNS CNAME records FIRST in reverse creation order (before stripping Zero Trust Access)
   let dnsStillPresent = Boolean(sameAccountProvisioned?.dns && sameAccountProvisioned.dns.length > 0);
+  let dnsLeftForUsersRules = 0;
   if (input.deleteDns && sameAccountProvisioned?.dns && sameAccountProvisioned.dns.length > 0) {
     const remainingDns: NonNullable<typeof sameAccountProvisioned.dns>[number][] = [];
     for (const entry of [...sameAccountProvisioned.dns].reverse()) {
       if (!entry.id) {
         remainingDns.unshift(entry);
+        continue;
+      }
+      const hasUsersRules = hostsWithUsersRules.has(normalizeHostname(entry.name));
+      if (!entry.adopted && (hasUsersRules || usersRulesUnknown !== undefined)) {
+        remainingDns.unshift(entry);
+        if (hasUsersRules) dnsLeftForUsersRules += 1;
+        steps.push({
+          name: 'delete-dns-record',
+          status: 'warning',
+          message: hasUsersRules
+            ? `Left DNS record ${entry.name} in place because your tunnel has rules of your own for it.`
+            : `Left DNS record ${entry.name} in place because it could not be checked whether your tunnel has rules of your own for it: ${usersRulesUnknown}`,
+          resourceId: entry.id,
+        });
         continue;
       }
       if (entry.adopted) {
@@ -135,7 +170,7 @@ export async function disableOperation(
         });
       }
     }
-    dnsStillPresent = remainingDns.length > 0;
+    dnsStillPresent = remainingDns.length > dnsLeftForUsersRules;
     if (nextProvisioned) {
       if (remainingDns.length === 0) {
         const { dns: _removed, ...rest } = nextProvisioned;
@@ -166,15 +201,11 @@ export async function disableOperation(
 
   let tunnelDeleted = false;
   let deletedTunnelId: string | undefined;
-  const targetTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
   const retiredTunnelIds = (sameAccountProvisioned?.tunnel?.retiredTunnelIds ?? []).filter(
     (id) => Boolean(id) && id !== targetTunnelId,
   );
   const remainingRetiredTunnelIds: string[] = [];
   const deletedRetiredTunnelIds: string[] = [];
-  const tunnelAdopted = Boolean(
-    sameAccountProvisioned?.tunnel?.adopted || !sameAccountProvisioned?.tunnel?.id,
-  );
   let targetTunnelIngressStillLive = Boolean(targetTunnelId);
   let retiredTunnelsIngressStillLive = retiredTunnelIds.length > 0;
   const retiredAppsBlockedByTunnel = new Set<string>();
@@ -190,8 +221,6 @@ export async function disableOperation(
     const normalizedDnsHost = normalizeHostname(dnsEntry.name);
     if (normalizedDnsHost) hostsToStrip.add(normalizedDnsHost);
   }
-  /** Hostnames of GoodVibes on which the tunnel also has rules of the user's own. Those stay, and what guards them stays too. */
-  const hostsWithUsersRules = new Set<string>();
   /** Takes GoodVibes' rules out of a tunnel. All others go back as they came, and are returned. */
   const removeOwnRules = async (
     api: CloudflareApiClient,

@@ -64,7 +64,7 @@ export function antigravityKeyName(method: AntigravityAuthMethod): AntigravityKe
 export async function resolveAntigravityAuth(
   method: AntigravityAuthMethod,
   readKey: AntigravityKeyReader | undefined,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: Readonly<Record<string, string | undefined>>,
 ): Promise<AntigravityAuthConfig> {
   if (method === 'oauth-personal') return { method };
   const project = env['GOOGLE_CLOUD_PROJECT']?.trim();
@@ -72,16 +72,16 @@ export async function resolveAntigravityAuth(
   const place = project && location ? { project, location } : undefined;
   if (method === 'oauth-business') {
     if (place) return { method, ...place };
-    throw new AntigravityError('A business account needs a Google Cloud project. Set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION in the environment GoodVibes starts in, then start it again.');
+    throw new AntigravityError('A Google account for work needs a Google Cloud project and its location. In the settings of this account choose that sign-in method and enter both.');
   }
   const name = antigravityKeyName(method);
   const apiKey = name && (await readKey?.(name))?.trim();
   if (method === 'gemini-api-key') {
     if (apiKey) return { method, apiKey };
-    throw new AntigravityError('No Gemini API key is stored. Add GEMINI_API_KEY under Providers, or sign in another way.');
+    throw new AntigravityError('No Gemini API key is stored. Enter one in the settings of this account, or sign in another way.');
   }
   if (apiKey || place) return { method, ...(apiKey ? { apiKey } : {}), ...place };
-  throw new AntigravityError('Google\'s agent platform needs a key or a project. Add GOOGLE_API_KEY under Providers, or set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION in the environment GoodVibes starts in.');
+  throw new AntigravityError('Google\'s agent platform needs a key, or a Google Cloud project and its location. In the settings of this account choose that sign-in method and enter them.');
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

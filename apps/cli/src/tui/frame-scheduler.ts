@@ -191,6 +191,7 @@ export function isStreamingOnlyStateDelta(
     || prev.pendingSecretPrompts !== next.pendingSecretPrompts
     || prev.suspendedBySession !== next.suspendedBySession
     || prev.programServers !== next.programServers
+    || prev.programAccounts !== next.programAccounts
     || prev.lastSignalBySession !== next.lastSignalBySession
     || prev.lastError !== next.lastError
     || prev.needsResync !== next.needsResync

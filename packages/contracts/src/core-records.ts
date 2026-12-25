@@ -1,6 +1,15 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
-import { DRIVER_IDS, REASONING_EFFORTS, type ModelOption, type ProgramServer, type ProgramServerRef } from './programs.ts';
+import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './own-turn.ts';
+import {
+  DRIVER_IDS,
+  REASONING_EFFORTS,
+  type AccountModels,
+  type ModelOption,
+  type ProgramAccountSettings,
+  type ProgramServer,
+  type ProgramServerRef,
+} from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
 
@@ -252,6 +261,8 @@ export const SessionRecordSchema = z.object({
   model: z.string().optional(),
   /** What the user has set for the model of an outside program, such as its thinking level. */
   options: z.array(OptionValueSchema).optional(),
+  /** The account of the outside program. Without it: the program's first one. */
+  accountId: z.string().optional(),
   worktreePath: z.string().optional(),
   branchName: z.string().optional(),
   workspaceRoots: z.array(SessionWorkspaceRootSchema).optional(),
@@ -278,6 +289,44 @@ export const ProgramServerSchema = ProgramServerRefSchema.extend({
   quiet: z.boolean().optional(),
 }) satisfies z.ZodType<ProgramServer>;
 
+export const AccountModelsSchema = z.object({
+  own: z.array(z.object({
+    id: z.string().trim().min(1).max(200),
+    name: z.string().trim().max(200).optional(),
+    thinking: z.array(z.string().trim().min(1).max(40)).max(20).readonly().optional(),
+  })).readonly().optional(),
+  hidden: z.array(z.string().max(300)).max(2_000).readonly().optional(),
+  favourites: z.array(z.string().max(300)).max(2_000).readonly().optional(),
+  order: z.array(z.string().max(300)).max(2_000).readonly().optional(),
+}) satisfies z.ZodType<AccountModels>;
+
+/** An account of an outside program with what the user set for it, without any secret. */
+export const ProgramAccountSettingsSchema = z.object({
+  driverId: DriverIdSchema,
+  acpAgentId: z.string().optional(),
+  id: z.string().min(1),
+  name: z.string(),
+  color: z.string().optional(),
+  isOn: z.boolean(),
+  isInUse: z.boolean().optional(),
+  projects: z.record(z.string(), z.boolean()).optional(),
+  fields: z.record(z.string(), z.string()),
+  storedFields: z.array(z.string()).readonly(),
+  variables: z.array(z.object({
+    name: z.string(),
+    isSecret: z.boolean(),
+    value: z.string().optional(),
+    isStored: z.boolean().optional(),
+  })).readonly(),
+  models: AccountModelsSchema,
+  problem: z.string().optional(),
+  canReadAgain: z.boolean().optional(),
+  warning: z.string().optional(),
+  folder: z.string().optional(),
+  conversations: z.string().optional(),
+  running: z.number().int().nonnegative(),
+}) satisfies z.ZodType<ProgramAccountSettings>;
+
 export const ToolActivitySummarySchema = z.object({
   callId: z.string().min(1),
   toolName: z.string().min(1),
@@ -293,6 +342,18 @@ export const ToolActivitySummarySchema = z.object({
   server: ProgramServerRefSchema.optional(),
 });
 export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
+
+export const OwnTurnReasonSchema = z.object({
+  isHeld: z.boolean(),
+  causes: z.array(z.object({
+    kind: z.enum(OWN_TURN_KINDS),
+    result: z.enum(OWN_TURN_RESULTS),
+    name: z.string().optional(),
+    fullName: z.string().optional(),
+    exitCode: z.number().int().optional(),
+    callId: z.string().optional(),
+  })).min(1),
+});
 
 export const MessageRecordSchema = z.object({
   id: z.string().min(1),
@@ -314,6 +375,10 @@ export const MessageRecordSchema = z.object({
   model: z.string().optional(),
   /** Why the turn failed. */
   error: z.string().optional(),
+  /** The user did not write this: the outside program went on by itself, for this reason. */
+  ownTurn: OwnTurnReasonSchema.optional(),
+  /** The reply was stopped for the instruction that follows it. */
+  isSteered: z.boolean().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -347,6 +412,8 @@ export const QueuedMessageRecordSchema = z.object({
     model: z.string().optional(),
     options: z.array(OptionValueSchema),
   }).optional(),
+  /** No message of the user but a turn the outside program began by itself; it waits like one. */
+  ownTurn: OwnTurnReasonSchema.optional(),
   position: z.number().int().nonnegative(),
   createdAt: z.number().int(),
 });

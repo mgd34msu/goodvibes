@@ -15,7 +15,7 @@ import type { ProgramAccount } from '@goodvibes/driver-core';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { toPrincipalKey } from './principal-isolation.ts';
-import { programProfileId } from './turn-driver.ts';
+import { askedAccount } from './turn-driver.ts';
 
 const AccountSchema = z.object({
   driverId: DriverIdSchema,
@@ -52,11 +52,11 @@ function askingDevice(): string {
 }
 
 export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
-  const { sink, harnessProviderService, programServers, assertDriverAllowedByManagedPolicy } = daemon;
+  const { sink, harnessProviderService, programServers, programAccounts, assertDriverAllowedByManagedPolicy } = daemon;
 
   const accountOf = (asked: { readonly driverId: DriverId } & ProgramAccount): ProgramAccount => {
     assertDriverAllowedByManagedPolicy(asked.driverId);
-    return { acpAgentId: asked.acpAgentId, profileId: asked.profileId ?? programProfileId(sink, asked.driverId) };
+    return askedAccount(sink, asked);
   };
 
   ctx.registerRpc({
@@ -68,7 +68,8 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
       const account = accountOf(p);
       const status = await harnessProviderService.accountStatus(p.driverId, account, askingDevice());
       const leftOutServers = programServers.leftOut(p.driverId, account.profileId);
-      return { ...status, ...(leftOutServers.length > 0 ? { leftOutServers } : {}) };
+      const name = programAccounts.accountName(p.driverId, account) ?? status.name;
+      return { ...status, name, ...(leftOutServers.length > 0 ? { leftOutServers } : {}) };
     },
   });
 

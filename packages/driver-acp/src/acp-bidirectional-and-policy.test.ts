@@ -327,7 +327,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
 
     expect(thoughts).toEqual(['Planning edit...']);
     expect(toolEvents).toEqual(['start:tc_1', 'end:tc_1:done']);
-    // A yes for the session reaches the agent as `allow_always`
+    // Approving for the session reaches the agent as `allow_always`
     expect(hostPermissionDecisions).toEqual([{ approved: true, scope: 'session', optionId: 'allow-always' }]);
     expect(res.content).toBe('Processed: Fix bug (approved=true, scope=session)');
 

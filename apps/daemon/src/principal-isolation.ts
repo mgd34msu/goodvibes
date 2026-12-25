@@ -843,6 +843,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'preview.updated':
     case 'settings.updated':
     case 'settings.program_servers':
+    case 'settings.program_accounts':
       return null;
     case 'fleet.upserted': {
       const node = sanitizedEvent.node;

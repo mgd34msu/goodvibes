@@ -10,10 +10,12 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  shownMessage,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
+  type MessageRecord,
   type PermissionMode,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -124,6 +126,7 @@ export type WorkspaceModalKind =
   | 'model'
   | 'providers'
   | 'drivers'
+  | 'program-accounts'
   | 'permissions'
   | 'effort'
   | 'setup'
@@ -131,6 +134,7 @@ export type WorkspaceModalKind =
   | 'autonomy'
   | 'theme'
   | 'sessions'
+  | 'import'
   | 'modules'
   | 'plugins'
   | 'panels'
@@ -203,6 +207,25 @@ function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | '
 function backToBefore(messages: readonly { readonly id: string }[], index: number): { upToMessageId: string } | { clearAll: true } {
   const before = messages[index - 1];
   return before ? { upToMessageId: before.id } : { clearAll: true };
+}
+
+/**
+ * The last turn: where it begins, and what the user said in it, with what was sent into it while it ran.
+ * An instruction a reply was stopped for (`withSteered`) belongs to the turn of that reply, though it is answered in one of its own.
+ * `isTyped` passes over what a program went on with by itself, in which the user has said nothing.
+ */
+function lastTurn(
+  messages: readonly MessageRecord[],
+  options: { readonly withSteered: boolean; readonly isTyped: boolean },
+): { readonly start: number; readonly prompt: string } | undefined {
+  let start = messages.findLastIndex((m) => m.role === 'user' && !(options.isTyped && m.ownTurn));
+  if (start < 0) return undefined;
+  for (; start > 0; start -= 1) {
+    const before = messages[start - 1]!;
+    const isSameTurn = before.turnId !== undefined && before.turnId === messages[start]!.turnId;
+    if (!isSameTurn && !(options.withSteered && before.isSteered)) break;
+  }
+  return { start, prompt: messages.slice(start).filter((m) => m.role === 'user' && !m.ownTurn).map((m) => m.content).join('\n\n') };
 }
 
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
@@ -504,15 +527,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        let lastUserIdx = -1;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
-        if (lastUserIdx < 0) {
+        const turn = lastTurn(msgs, { withSteered: true, isTyped: false });
+        if (!turn) {
           ctx.write('Nothing to undo.\n');
           return;
         }
-        const undonePrompt = msgs[lastUserIdx]!.content;
+        const undonePrompt = turn.prompt;
         const res = await ctx.client.call<{
           removedMessages: number;
           workspaceRestored?: boolean;
@@ -521,15 +541,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           leftAlone?: readonly string[];
         }>('session.rewind', {
           sessionId: ctx.sessionId,
-          ...backToBefore(msgs, lastUserIdx),
+          ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
         });
-        ctx.pushUndoPrompt?.(undonePrompt);
+        // Nobody typed what a program went on with by itself, so there is nothing to send again.
+        if (undonePrompt) ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
+        const redoHint = undonePrompt ? ' Use /redo to resend.' : '';
         if (!ctx.sshActive && !res.workspaceRestored) {
-          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn). Use /redo to resend.\n`);
+          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn).${redoHint}\n`);
         } else {
-          ctx.write(formatUndoSummary(res, Boolean(ctx.sshActive)));
+          ctx.write(`${formatUndoSummary(res, Boolean(ctx.sshActive))}${redoHint}\n${formatLeftAlone(res)}`);
         }
       },
     }),
@@ -553,16 +575,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        let lastUserIdx = -1;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
-        if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
+        const turn = lastTurn(msgs, { withSteered: false, isTyped: true });
+        if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
-        const prompt = replacement || msgs[lastUserIdx]!.content;
+        const prompt = replacement || turn.prompt;
         const rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
-          ...backToBefore(msgs, lastUserIdx),
+          ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
         });
         await ctx.client.loadSessionDetail(ctx.sessionId);
@@ -602,7 +621,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No queued follow-ups.\n'); return; }
         for (const [idx, item] of items.entries()) {
-          ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(item.content)}\n`);
+          ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(shownMessage(item))}\n`);
         }
       },
     }),
@@ -1419,10 +1438,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
-          await ctx.client.call('mcp.servers.add', isHttp
-            ? { id: args[1], transport: 'http', url: args[2] }
-            : { id: args[1], transport: 'stdio', command: args.slice(2), cwd: ctx.cwd });
-          ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}".\n`);
+          const project = projectFolder(ctx);
+          await ctx.client.call('mcp.servers.add', {
+            id: args[1],
+            project,
+            ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
+          });
+          ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}" for this project.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1437,6 +1459,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           servers: Array<{
             id: string;
             transport: string;
+            project?: string;
             toolCount: number;
             status?: string;
             lastError?: string;
@@ -1448,7 +1471,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const detail = status === 'connected'
             ? `${s.toolCount} tools`
             : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
-          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) — ${detail}\n`);
+          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}, ${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
         }
       },
     }),
@@ -1583,14 +1606,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'discover', 'read', 'approve', 'reject', 'enable', 'disable'] : []),
       async run(args, ctx) {
+        const project = projectFolder(ctx);
         if (args[0] === 'discover') {
-          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: ctx.cwd });
+          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: project });
           ctx.write(`Discovered ${res.skills.length} skill(s).\n`);
           return;
         }
         if (args[0] === 'read') {
           if (!args[1]) { ctx.write('Usage: /skills read <id>\n'); return; }
-          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1], allowUnapproved: true });
+          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1], project, allowUnapproved: true });
           ctx.write(`${stripAllAnsi(res.content)}\n`);
           return;
         }
@@ -1610,7 +1634,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx,
             'mod-skills',
             'skills.governance',
-            patch,
+            { ...patch, project },
           );
           const rev = sanitizeDisplayText(updated.reviewState ?? (act === 'approve' ? 'approved' : act === 'reject' ? 'rejected' : 'approved'));
           const en = updated.enabled === false ? 'disabled' : 'enabled';
@@ -1626,13 +1650,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{
-          skills: Array<{ id: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
-        }>(ctx, 'mod-skills', 'skills.list', {});
+          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+        }>(ctx, 'mod-skills', 'skills.list', { project });
         if (res.skills.length === 0) { ctx.write('No skills discovered (run /skills discover).\n'); return; }
         for (const s of res.skills) {
           const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
           const en = s.enabled === false ? 'disabled' : 'enabled';
-          ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)}\n`);
+          const where = s.project ? 'this project' : 'all projects';
+          ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
         }
       },
     }),

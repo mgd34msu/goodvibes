@@ -1,12 +1,16 @@
 /** Models of the program that answers a session, and what can be set for them, as the terminal's pickers offer them. */
 import {
+  accountChoices,
   chooseModelOption,
   chooseProgramModel,
   groupProgramModels,
+  hasAccountChoice,
   lastProgramModels,
+  loadProgramAccounts,
   loadProgramModels,
   modelOptionsView,
   unlistedProgramModel,
+  type AccountChoice,
   type GoodVibesClient,
   type ModelOptionsView,
   type ProgramChoice,
@@ -14,6 +18,8 @@ import {
 import {
   acpSelection,
   findProgramModel,
+  FIRST_ACCOUNT,
+  holdsOnlyStarted,
   LEFT_TO_PROGRAM,
   PROGRAM_NAMES,
   REASONING_EFFORTS,
@@ -26,9 +32,10 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import type { PickerItem } from './tui/palette.ts';
 
 type Client = Pick<GoodVibesClient, 'call'>;
-type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'>;
+type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options' | 'accountId'>;
 
 const MODEL_ITEM = 'model:';
+const ACCOUNT_ITEM = 'account:';
 const OPTION_ITEM = 'option:';
 const NOTE_ITEM = '__options-note';
 const DEFAULT_ITEM = '__program-default';
@@ -37,16 +44,31 @@ export const SIGN_IN_ITEM = '__program-sign-in';
 export const REFRESH_ITEM = '__program-refresh';
 
 /** The outside program that answers a session; undefined for GoodVibes' own agent. */
-export function programOf(session: Pick<SessionRecord, 'driverId' | 'model'>): ProgramChoice | undefined {
+export function programOf(session: Pick<SessionRecord, 'driverId' | 'model' | 'accountId'>): ProgramChoice | undefined {
   if (session.driverId === 'native') return undefined;
   return {
     driverId: session.driverId,
     ...(session.driverId === 'acp' ? { acpAgentId: acpSelection(session.model).acpAgentId } : {}),
+    accountId: session.accountId ?? FIRST_ACCOUNT,
   };
 }
 
-export function programTitle(program: ProgramChoice): string {
-  return sanitizeDisplayText(program.acpAgentId ?? PROGRAM_NAMES[program.driverId]);
+/** The name of the program, or of the account where it has more than one. */
+export function programTitle(program: ProgramChoice, accounts: readonly AccountChoice[] = []): string {
+  const account = accounts.length > 1 ? accounts.find(({ account: { id } }) => id === program.accountId)?.account : undefined;
+  return sanitizeDisplayText(account?.name ?? program.acpAgentId ?? PROGRAM_NAMES[program.driverId]);
+}
+
+/** The accounts a conversation can be with, as the service sent them or, before that, as it says now. */
+export async function sessionAccounts(client: GoodVibesClient, session: SessionRecord): Promise<readonly AccountChoice[]> {
+  const program = programOf(session);
+  if (!program) return [];
+  const state = client.getState();
+  const accounts = state.programAccounts
+    ?? await loadProgramAccounts((method, params, options) => client.call(method, params, options)).then((list) => list.accounts, () => undefined);
+  const hasBegun = (state.olderMessagesBySession?.[session.id] ?? 0) > 0
+    || (state.messagesBySession[session.id] ?? []).some((message) => !holdsOnlyStarted(message));
+  return accountChoices(accounts, { ...program, projectId: session.projectId, hasBegun });
 }
 
 export function loadPrograms(
@@ -64,15 +86,26 @@ export function programModelItems(
   list: ProgramModels | undefined,
   isAsking: boolean,
   loadError?: string,
+  accounts: readonly AccountChoice[] = [],
 ): PickerItem[] {
-  const { model } = session;
-  const name = programTitle(program);
-  const options = modelOptionsView({ list, conversation: session, programName: name });
+  const name = programTitle(program, accounts);
+  // What is set belongs to the account the conversation is with.
+  const isCurrent = program.accountId === (session.accountId ?? FIRST_ACCOUNT);
+  const model = isCurrent ? session.model : undefined;
+  const options = isCurrent ? modelOptionsView({ list, conversation: session, programName: name }) : undefined;
   const current = list ? findProgramModel(list.models, model) : undefined;
   const unlisted = unlistedProgramModel(list, model);
   const problem = loadError ?? list?.problem?.message;
   const inUse = (isInUse: boolean): string => (isInUse ? ' ✓' : '');
+  const accountItems = !hasAccountChoice(accounts) ? [] : accounts.map(({ account, mark, blocked, note }): PickerItem => ({
+    id: `${ACCOUNT_ITEM}${account.id}`,
+    label: `${sanitizeDisplayText(`${mark ? `${mark}  ` : ''}${account.name}`)}${inUse(account.id === program.accountId)}`,
+    category: 'Account',
+    ...(blocked ?? note ? { detail: sanitizeDisplayText(blocked ?? note ?? '') } : {}),
+  }));
+  if (accounts.some(({ account, blocked }) => blocked && account.id === program.accountId)) return accountItems;
   return [
+    ...accountItems,
     ...(list?.problem?.canSignIn ? [{ id: SIGN_IN_ITEM, label: `Sign in to ${name}`, category: name, detail: sanitizeDisplayText(problem ?? '') }] : []),
     ...(options
       ? [{
@@ -90,7 +123,7 @@ export function programModelItems(
           detail: 'in use, but not among the models it lists for your account',
         }]
       : []),
-    { id: DEFAULT_ITEM, label: `${name}'s own default${inUse(!acpSelection(model).model)}`, category: name },
+    { id: DEFAULT_ITEM, label: `${name}'s own default${inUse(isCurrent && !acpSelection(model).model)}`, category: name },
     ...groupProgramModels(list?.models ?? []).flatMap((group) => group.models.map((listed) => ({
       id: `${MODEL_ITEM}${listed.id}`,
       label: `${sanitizeDisplayText(listed.displayName)}${inUse(listed.id === current?.id)}`,
@@ -112,12 +145,22 @@ export function pickedProgramModel(item: PickerItem): { readonly modelId: string
   return item.id.startsWith(MODEL_ITEM) ? { modelId: item.id.slice(MODEL_ITEM.length) } : undefined;
 }
 
+/** The account a picker item stands for. */
+export function pickedAccount(item: PickerItem): string | undefined {
+  return item.id.startsWith(ACCOUNT_ITEM) ? item.id.slice(ACCOUNT_ITEM.length) : undefined;
+}
+
 /**
  * Sets a session's model and keeps it for new sessions with the same program. GoodVibes' own agent keeps
  * its model apart from those of the programs. Without a model, the default of whoever answers runs. Gives a
  * line on what was set for the earlier model and the new one does not have.
  */
-export async function setSessionModel(client: Client, session: AnsweredSession, model: string | undefined): Promise<string | undefined> {
+export async function setSessionModel(
+  client: Client,
+  session: AnsweredSession,
+  model: string | undefined,
+  accountId = session.accountId ?? FIRST_ACCOUNT,
+): Promise<string | undefined> {
   const program = programOf(session);
   if (!program) {
     await client.call('session.update', { sessionId: session.id, model: model ?? null });
@@ -133,8 +176,9 @@ export async function setSessionModel(client: Client, session: AnsweredSession, 
   const notice = await chooseProgramModel(
     (method, params) => client.call(method, params),
     session.id,
-    named.acpAgentId ? { ...program, acpAgentId: named.acpAgentId } : program,
+    { ...program, accountId, ...(named.acpAgentId ? { acpAgentId: named.acpAgentId } : {}) },
     named.model,
+    program.accountId,
   );
   return notice && sanitizeDisplayText(notice);
 }

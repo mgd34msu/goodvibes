@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { RISK_CLASSES, type RiskClass } from '@goodvibes/contracts';
+import type { RuleWarning } from '@goodvibes/policy';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import type { BundleActivationCallbacks, PluginHookStage } from './bundle-activation.ts';
 import type { BundleCapabilityGuard, BundleKind } from './bundles.ts';
@@ -208,6 +209,8 @@ export interface PluginHookRunResult {
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly invoked: number;
   readonly results: readonly PluginHookRunEntry[];
+  /** What the `warn` rules of hook packs say about what goes on. */
+  readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
 export interface PluginHookCommandRequest {
@@ -356,6 +359,8 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
   readonly checkNeverRun?: ((command: string, cwd?: string) => { readonly blocked: boolean; readonly reason?: string | undefined } | string | undefined) | undefined;
   readonly log?: ((pluginId: string, level: string, message: string) => void) | undefined;
+  /** The folders attached to a session besides its own. */
+  readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;
   readonly onPluginUnloaded?: ((pluginId: string, reason?: string) => void) | undefined;
   readonly hostFsRead?: ((pluginId: string, relPath: string) => Promise<string> | string) | undefined;

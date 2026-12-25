@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_SKILLS_DDL } from '@goodvibes/contracts';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { rebuildTableSafely, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { projectOfSkillsFolder } from './skill-project.ts';
 
 const MOD_SKILLS_V1_DDL = `
   ${MOD_SKILLS_DDL}
@@ -63,6 +64,32 @@ const SKILL_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['requires_cmds_json', "TEXT NOT NULL DEFAULT '[]'"],
 ];
 
+const V4_COLS = `id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state,
+  triggers_json, tags_json, requires_env_json, requires_cmds_json`;
+
+const MOD_SKILLS_V4_TABLE_SQL = `
+  CREATE TABLE mod_skills_by_project (
+    project TEXT NOT NULL DEFAULT '',
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    body TEXT NOT NULL,
+    source_path TEXT,
+    root_dir TEXT,
+    source_tier TEXT,
+    updated_at INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    review_state TEXT NOT NULL DEFAULT 'draft',
+    triggers_json TEXT NOT NULL DEFAULT '[]',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    requires_env_json TEXT NOT NULL DEFAULT '[]',
+    requires_cmds_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (project, id)
+  );
+`;
+
+const MOD_SKILLS_V4_COPY_SQL = `INSERT INTO mod_skills_by_project (${V4_COLS}) SELECT ${V4_COLS} FROM mod_skills;`;
+
 export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -90,6 +117,30 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL,
     up(db: Database): void {
       db.exec(MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_skills_v4_by_project',
+    checksumSource: `${MOD_SKILLS_V4_TABLE_SQL}\n${MOD_SKILLS_V4_COPY_SQL}`,
+    up(db: Database): void {
+      const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_skills)').all().map((c) => c.name);
+      if (cols.includes('project')) return;
+      rebuildTableSafely(db, {
+        tableName: 'mod_skills',
+        tempTableName: 'mod_skills_by_project',
+        createTempSql: MOD_SKILLS_V4_TABLE_SQL,
+        copySql: MOD_SKILLS_V4_COPY_SQL,
+      });
+      const rows = db.query<{ id: string; root_dir: string }, []>(
+        "SELECT id, root_dir FROM mod_skills WHERE root_dir IS NOT NULL AND COALESCE(source_tier, 'workspace') = 'workspace'",
+      ).all();
+      const hasProjects = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects'").get() !== null;
+      const projects = hasProjects
+        ? db.query<{ path: string }, []>('SELECT path FROM projects').all().map((p) => p.path)
+        : [];
+      const give = db.query<unknown, [string, string]>('UPDATE mod_skills SET project = ? WHERE id = ?');
+      for (const row of rows) give.run(projectOfSkillsFolder(row.root_dir, projects) ?? '', row.id);
     },
   },
 ];

@@ -1,4 +1,4 @@
-import type { EventEnvelope } from '@goodvibes/contracts';
+import type { EventEnvelope, QueuedMessageRecord } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramActivities } from './program-activity.ts';
 
@@ -16,6 +16,15 @@ export interface OwnReplyListeners {
 
 export type OwnReplyStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
 
+/** The instruction a reply was stopped for, first in the queue unless the user has taken it out. What a program goes on with by itself is none. */
+export function instructionAfter(
+  sink: EventSink,
+  { sessionId, isSteered }: { readonly sessionId: string; readonly isSteered?: boolean | undefined },
+): QueuedMessageRecord | undefined {
+  const next = isSteered ? sink.listQueued(sessionId)[0] : undefined;
+  return next?.ownTurn ? undefined : next;
+}
+
 /**
  * One message in a session and the reply to it. The session may work for others too: a reply to what its user or
  * another caller sent is never taken for this one, and stopping this one leaves the others alone.
@@ -32,7 +41,8 @@ export class OwnReply {
   private constructor(
     private readonly deps: OwnReplyDeps,
     readonly sessionId: string,
-    readonly messageId: string,
+    /** The message it replies to: the one sent, or an instruction it was stopped for since. */
+    public messageId: string,
     turnId: string | undefined,
     private readonly listeners: OwnReplyListeners,
     earlier: readonly EventEnvelope[],
@@ -130,8 +140,19 @@ export class OwnReply {
       case 'turn.failed':
         if (event.turnId === this.turnId) this.settle('failed', undefined, event.error);
         return;
-      case 'turn.cancelled':
-        if (event.turnId === this.turnId) this.settle('canceled', event.partialContent, 'The reply was stopped.');
+      case 'turn.cancelled': {
+        if (event.turnId !== this.turnId) return;
+        // Stopped for an instruction, it goes on with that in the next turn.
+        const instruction = instructionAfter(this.deps.sink, event);
+        if (!instruction) {
+          this.settle('canceled', event.partialContent, 'The reply was stopped.');
+          return;
+        }
+        this.messageId = instruction.id;
+        this.turnId = undefined;
+        this.status = 'queued';
+        this.listeners.onChange?.(this);
+      }
     }
   }
 }

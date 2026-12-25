@@ -3,15 +3,16 @@ import {
   answerProgramSignIn,
   cancelProgramSignIn,
   followProgramSignIn,
-  listProgramAccounts,
   loadProgramAccount,
+  loadProgramAccounts,
+  signInRef,
   startProgramSignIn,
   type GoodVibesClient,
   type ProgramAccountRef,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
-  DRIVER_IDS,
+  FIRST_ACCOUNT,
   isSignInOver,
   type ProgramSignIn,
   type SignInAnswer,
@@ -63,6 +64,12 @@ export function programLoginName(typed: string): string {
   return OTHER_NAMES[typed] ?? typed;
 }
 
+/** What to type for one account; the name of a further one can hold blanks, which end a word there. */
+export function accountLoginName({ driverId, acpAgentId, profileId = FIRST_ACCOUNT }: ProgramAccountRef): string {
+  const program = acpAgentId ?? driverId;
+  return profileId === FIRST_ACCOUNT ? program : `${program}:${profileId}`;
+}
+
 /** This terminal is used from another machine, and that one has the browser. */
 export function isReachedOverSsh(): boolean {
   return Boolean(process.env['SSH_CONNECTION'] || process.env['SSH_TTY']);
@@ -70,8 +77,10 @@ export function isReachedOverSsh(): boolean {
 
 export async function namedProgram(client: Client, name: string): Promise<ProgramAccountRef | undefined> {
   const call: ProgramRpcCall = (method, params, options) => client.call(method, params, options);
-  const accounts = await listProgramAccounts(call, DRIVER_IDS.map((id) => ({ id })));
-  return accounts.find((account) => (account.acpAgentId ?? account.driverId) === name);
+  const { accounts } = await loadProgramAccounts(call);
+  const named = accounts.find((account) => accountLoginName(signInRef(account)) === name)
+    ?? accounts.find((account) => account.name.toLowerCase() === name);
+  return named?.isOn ? signInRef(named) : undefined;
 }
 
 function oneLine(text: string): string {

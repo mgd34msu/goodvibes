@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import type { DriverAuthFlowSnapshot, SignInTerminal } from '@goodvibes/driver-core';
+import type { DriverAuthFlowSnapshot, ProgramAccount, SignInTerminal } from '@goodvibes/driver-core';
 import { AcpAccounts, AcpAgentDriver, type AcpSubprocessLike } from './index.ts';
 
 type Message = Readonly<Record<string, unknown>>;
@@ -32,7 +32,7 @@ function signedOutAgent() {
   const sent: Message[] = [];
   const vault = new Map<string, string>();
   const state = { isSignedIn: false, isPageOpened: undefined as unknown };
-  const driverFor = (acpAgentId: string | undefined, extraEnv: Record<string, string>): AcpAgentDriver => new AcpAgentDriver({
+  const driverFor = ({ acpAgentId }: ProgramAccount, extraEnv: Record<string, string>): AcpAgentDriver => new AcpAgentDriver({
     displayName: 'Agent',
     command: [`${acpAgentId}-program`, '--acp'],
     extraEnv,
@@ -79,7 +79,7 @@ function signedOutAgent() {
 describe('signing in to ACP agents', () => {
   test('a conversation that meets a missing sign-in ends and begins none itself', async () => {
     const { driverFor, sent } = signedOutAgent();
-    await expect(driverFor('one', {}).startSession({ sessionId: 's', cwd: '/tmp' })).rejects.toThrow(/^Agent needs a sign-in\. /);
+    await expect(driverFor({ acpAgentId: 'one' }, {}).startSession({ sessionId: 's', cwd: '/tmp' })).rejects.toThrow(/^Agent needs a sign-in\. /);
     expect(sent.map(({ method }) => method)).toEqual(['initialize', 'session/new']);
   });
 

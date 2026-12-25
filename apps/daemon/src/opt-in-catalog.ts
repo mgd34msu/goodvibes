@@ -513,6 +513,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
   /** The project of a workflow, schedule, trigger, watcher or CI watch, by where it is made or started. */
   readonly resolveProject?: ProjectResolver | undefined;
+  /** The folder of the project a session belongs to. */
+  readonly projectFolderOf?: ((sessionId: string) => string | undefined) | undefined;
+  /** The project folder meant with a folder the user works in, such as a worktree. */
+  readonly projectFolderFor?: ((folder: string) => string) | undefined;
   readonly listProjects?: (() => readonly ProjectRecord[]) | undefined;
   readonly isAdminCaller?: (() => boolean) | undefined;
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
@@ -1091,6 +1095,8 @@ export function createDefaultOptInCatalog(deps: {
           return Boolean(caller && caller.kind !== 'owner');
         },
         getProjectRoots: getSortedProjectRoots,
+        projectOf: deps.projectFolderOf,
+        projectFor: deps.projectFolderFor,
         ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
       };
       const skillsReg = new SkillRegistry(deps.db, skillOpts);

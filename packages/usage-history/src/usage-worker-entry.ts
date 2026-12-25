@@ -3,7 +3,7 @@ import { UsageEngine } from './engine.ts';
 
 /** What can be asked of the thread. */
 export type UsageCalls = Pick<UsageEngine,
-  'usePrices' | 'prices' | 'notedUpTo' | 'addNoted' | 'startReading' | 'readingEnded' | 'history' | 'conversation'>;
+  'usePrices' | 'prices' | 'notedUpTo' | 'addNoted' | 'startReading' | 'readingEnded' | 'readNow' | 'history' | 'conversation'>;
 
 export type UsageMessage =
   | { readonly open: string }

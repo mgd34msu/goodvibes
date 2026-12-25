@@ -46,6 +46,7 @@ import {
   type AntigravityAuthConfig,
   type AntigravityAuthMethod,
   type AntigravityKeyReader,
+  type AntigravityState,
 } from './auth.ts';
 import { antigravityEnvironment, antigravitySetupEnvironment, temporaryFolder } from './environment.ts';
 import { AntigravityError, innerError } from './error.ts';
@@ -66,6 +67,8 @@ import { antigravitySignInLine, checkAntigravityBrowserHelper } from './sign-in-
 import { antigravityDiskFull, watchAntigravityPrompt } from './turn-outcome.ts';
 import { AntigravityUsage } from './usage.ts';
 import { isAntigravityAtLeast, MIN_ANTIGRAVITY_ACP_VERSION, parseAntigravityVersion, type AntigravityVersion } from './version.ts';
+
+export { isAntigravityAuthMethod } from './auth.ts';
 
 export const ANTIGRAVITY_TESTING_NOTE =
   'Antigravity (agy) runtime is enabled; automated unit tests remain isolated behind local spawnImpl stubs.';
@@ -129,9 +132,19 @@ export interface AntigravityDriverOptions {
   readonly spawnContainedImpl?: AcpDriverOptions['spawnContainedImpl'];
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly readKey?: AntigravityKeyReader | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** What the user entered for the account. It counts before the machine's variables and the stored keys. */
+  readonly account?: Partial<AntigravityAuthConfig> | undefined;
   /** The profile was signed in or out, or it turned out that it is not signed in. */
   readonly onAuthChanged?: ((profileId: string) => void) | undefined;
   readonly onModels?: ((list: DriverModelList, profileId: string) => void) | undefined;
+}
+
+/** The folder of an account, outside `~/.goodvibes`, which a contained program may not see. */
+export function antigravityProfileFolder(baseHome: string, profileId: string): string {
+  return resolveIsolatedHarnessProfileDir('antigravity', baseHome, profileId === 'default'
+    ? 'default'
+    : `p-${createHash('sha256').update(profileId).digest('hex').slice(0, 16)}`);
 }
 
 export class AntigravityAgentDriver implements AgentDriver {
@@ -163,9 +176,10 @@ export class AntigravityAgentDriver implements AgentDriver {
     this.flows = new AntigravityAuthFlowManager({
       prepare: (profileId, auth) => this.prepare(profileId, auth),
       paths: (profileId) => this.paths(profileId),
-      readKey: options.readKey,
+      readKey: this.readKey,
+      authFor: (method) => resolveAntigravityAuth(method, this.readKey, this.place({})),
       spawn: (paths, auth, cwd, isLogin) => {
-        const env = { ...antigravityEnvironment(process.env, paths, auth), ...temporaryFolder(cwd) };
+        const env = { ...antigravityEnvironment(this.env, paths, auth), ...temporaryFolder(cwd) };
         // With a display it opens a browser instead of asking for the code.
         if (isLogin) {
           delete env['DISPLAY'];
@@ -178,35 +192,43 @@ export class AntigravityAgentDriver implements AgentDriver {
     });
   }
 
+  private get env(): Readonly<Record<string, string | undefined>> {
+    return this.options.env ?? process.env;
+  }
+
+  private readonly readKey: AntigravityKeyReader = async (name) => this.options.account?.apiKey ?? this.options.readKey?.(name);
+
+  /** Where Google Cloud work is billed: `last` where neither the account nor the machine says it. */
+  private place(last: { readonly project?: string | undefined; readonly location?: string | undefined }): Record<string, string | undefined> {
+    const { project, location } = this.options.account ?? {};
+    return {
+      GOOGLE_CLOUD_PROJECT: project || this.env['GOOGLE_CLOUD_PROJECT'] || last.project,
+      GOOGLE_CLOUD_LOCATION: location || this.env['GOOGLE_CLOUD_LOCATION'] || last.location,
+    };
+  }
+
   private profileId(given: string | undefined): string {
     return given?.trim() || this.options.profileId?.trim() || 'default';
   }
 
-  private profileFolder(name: string): string {
-    // Outside `~/.goodvibes`, which a contained program may not see.
-    return resolveIsolatedHarnessProfileDir('antigravity', this.baseHome, name);
-  }
-
   private copyDir(): string {
-    return this.profileFolder('program');
+    return resolveIsolatedHarnessProfileDir('antigravity', this.baseHome, 'program');
   }
 
   private paths(profileId: string): AntigravityProfilePaths {
-    const profileDir = this.profileFolder(profileId === 'default'
-      ? 'default'
-      : `p-${createHash('sha256').update(profileId).digest('hex').slice(0, 16)}`);
+    const profileDir = antigravityProfileFolder(this.baseHome, profileId);
     const geminiDir = join(profileDir, 'gemini');
     return { profileDir, geminiDir, appDataDir: join(geminiDir, ANTIGRAVITY_APP_DATA_NAME) };
   }
 
   recordFolders(opts?: { readonly profileId?: string | undefined }): ProgramRecordFolders {
     const home = homedir();
-    const chosen = (process.env['ANTIGRAVITY_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
+    const chosen = (this.env['ANTIGRAVITY_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
     const usual = ['antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-backup'].map((name) => join(home, '.gemini', name));
     return {
       account: this.paths(this.profileId(opts?.profileId)).appDataDir,
       others: [
-        ...foldersIn(dirname(this.profileFolder('default'))).map((profile) => join(profile, 'gemini', ANTIGRAVITY_APP_DATA_NAME)),
+        ...foldersIn(dirname(antigravityProfileFolder(this.baseHome, 'default'))).map((profile) => join(profile, 'gemini', ANTIGRAVITY_APP_DATA_NAME)),
         ...(chosen.length > 0 ? chosen : [...usual, join(home, '.config', 'antigravity')]),
       ],
     };
@@ -260,17 +282,14 @@ export class AntigravityAgentDriver implements AgentDriver {
     bringProfileUpToDate(paths, join(homedir(), '.gemini'));
     writeAntigravitySettings(paths, auth);
     removeLeftRuns(paths);
-    if (!this.options.spawnImpl) await checkAntigravityBrowserHelper(antigravitySetupEnvironment(process.env), paths.profileDir);
+    if (!this.options.spawnImpl) await checkAntigravityBrowserHelper(antigravitySetupEnvironment(this.env), paths.profileDir);
     return paths;
   }
 
   /** The method the profile is set to, with the key or project it needs now. */
   private authOf(paths: AntigravityProfilePaths): Promise<AntigravityAuthConfig> {
-    const { method = 'oauth-personal', project, location } = readAntigravitySettings(paths) ?? {};
-    return resolveAntigravityAuth(method, this.options.readKey, {
-      GOOGLE_CLOUD_PROJECT: process.env['GOOGLE_CLOUD_PROJECT'] || project,
-      GOOGLE_CLOUD_LOCATION: process.env['GOOGLE_CLOUD_LOCATION'] || location,
-    });
+    const { method = 'oauth-personal', ...place } = readAntigravitySettings(paths) ?? {};
+    return resolveAntigravityAuth(this.options.account?.method ?? method, this.readKey, this.place(place));
   }
 
   private traits(paths: AntigravityProfilePaths): AcpAgentTraits {
@@ -337,6 +356,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       displayName: this.displayName,
       e2eTestingPaused: false,
       testingNote: ANTIGRAVITY_TESTING_NOTE,
+      env: this.options.env,
       command: [this.program.path, ...this.acpArgs(paths), '--log-file', logFile],
       buildEnv: (env, sessionEnv) => ({
         ...antigravityEnvironment(env, paths, auth, sessionEnv),
@@ -433,15 +453,22 @@ export class AntigravityAgentDriver implements AgentDriver {
   private usage(profileId: string): AntigravityUsage {
     let usage = this.usages.get(profileId);
     if (!usage) {
-      usage = new AntigravityUsage(this.paths(profileId), (args, { cwd, env }) => this.run([this.program.path, ...args], cwd, env));
+      usage = new AntigravityUsage(this.paths(profileId), (args, { cwd, env }) => this.run([this.program.path, ...args], cwd, env), this.env);
       this.usages.set(profileId, usage);
     }
     return usage;
   }
 
+  /** A sign-in that has worked, unless the user wants the account signed in by another method now. */
+  private stateOf(paths: AntigravityProfilePaths): AntigravityState | undefined {
+    const wanted = this.options.account?.method;
+    const state = readAntigravityState(paths);
+    return wanted === undefined || state?.method === wanted ? state : undefined;
+  }
+
   private methodOf(profileId: string): AntigravityAuthMethod {
     const paths = this.paths(profileId);
-    return readAntigravitySettings(paths)?.method ?? readAntigravityState(paths)?.method ?? 'oauth-personal';
+    return this.options.account?.method ?? readAntigravitySettings(paths)?.method ?? readAntigravityState(paths)?.method ?? 'oauth-personal';
   }
 
   private emailOf(profileId: string): string | undefined {
@@ -450,7 +477,7 @@ export class AntigravityAgentDriver implements AgentDriver {
 
   async authStatus(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus> {
     const profileId = this.profileId(options?.profileId);
-    const loggedIn = readAntigravityState(this.paths(profileId)) !== undefined;
+    const loggedIn = this.stateOf(this.paths(profileId)) !== undefined;
     const email = loggedIn ? this.emailOf(profileId) : undefined;
     return { driverId: this.id, supported: true, loggedIn, ...(email ? { email } : {}) };
   }
@@ -468,7 +495,9 @@ export class AntigravityAgentDriver implements AgentDriver {
   }
 
   async signInMethods(): Promise<readonly SignInMethod[]> {
-    const hasKey = Boolean(await this.options.readKey?.('GEMINI_API_KEY'));
+    const wanted = this.options.account?.method;
+    if (wanted) return ANTIGRAVITY_SIGN_IN_METHODS.filter(({ id }) => id === wanted);
+    const hasKey = Boolean(await this.readKey('GEMINI_API_KEY'));
     return ANTIGRAVITY_SIGN_IN_METHODS.filter(({ id }) => id !== 'gemini-api-key' || hasKey);
   }
 
@@ -495,7 +524,7 @@ export class AntigravityAgentDriver implements AgentDriver {
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const found = await this.findProgram();
-    const state = readAntigravityState(this.paths(this.profileId(undefined)));
+    const state = this.stateOf(this.paths(this.profileId(undefined)));
     return {
       id: this.id,
       displayName: this.displayName,
@@ -537,7 +566,7 @@ export class AntigravityAgentDriver implements AgentDriver {
         throw this.explain(err, profileId);
       }
     }
-    const state = readAntigravityState(paths);
+    const state = this.stateOf(paths);
     if (!state) {
       if (!await this.findProgram()) throw new AntigravityError('Antigravity is not installed.');
       throw new ProgramSignInNeededError(ANTIGRAVITY_SIGN_IN_FIRST);
@@ -583,7 +612,7 @@ export class AntigravityAgentDriver implements AgentDriver {
         await started.stop();
         throw signal.reason;
       }
-      if (!readAntigravityState(paths)) {
+      if (!this.stateOf(paths)) {
         writeAntigravityState(paths, { signedIn: true, method: auth.method, models });
         this.options.onAuthChanged?.(profileId);
       }

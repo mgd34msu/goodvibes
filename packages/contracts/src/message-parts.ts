@@ -1,3 +1,4 @@
+import type { AttachmentRecord } from './core-records.ts';
 import type { MessagePart } from './transcript.ts';
 
 /**
@@ -46,6 +47,22 @@ export function putPart(parts: Parts, part: MessagePart, now: number): Parts {
   });
   return parts.with(at, { kind: 'workflow', run: { ...part.run, steps } });
 }
+
+/** The attachments of a reply with those a call brought, each once: a call can report its result again. */
+export function withToolAttachments(
+  earlier: readonly AttachmentRecord[] | undefined,
+  brought: readonly AttachmentRecord[],
+): AttachmentRecord[] {
+  const again = new Set(brought.map((file) => file.id));
+  return [...(earlier ?? []).filter((file) => !again.has(file.id)), ...brought];
+}
+
+const RULE_NOTE = 'rule_';
+
+/** The id of the note that says what a rule of a pack has to say about the calls of a turn: one for each rule and turn. */
+export const ruleNoteId = (turnId: string, ruleId: string): string => `${RULE_NOTE}${turnId}_${ruleId}`.slice(0, 128);
+
+export const isRuleNote = (note: { readonly id: string }): boolean => note.id.startsWith(RULE_NOTE);
 
 /** The text of each text part, given the content they point into. */
 export function partTexts(parts: Parts, content: string): ReadonlyMap<MessagePart, string> {

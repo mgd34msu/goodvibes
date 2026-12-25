@@ -188,6 +188,7 @@ export async function probeMuseModels(options?: {
   readonly binaryPath?: string | undefined;
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly apiKey?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly stateDir?: string | undefined;
@@ -196,7 +197,7 @@ export async function probeMuseModels(options?: {
 }): Promise<DriverModelInfo[]> {
   const bin = options?.binaryPath ?? resolveHarnessBinary('muse', { env: options?.env }) ?? 'muse';
   const cwd = resolveSafeProbeCwd(options?.cwd);
-  const env = buildMuseHarnessEnv(options?.env ?? process.env);
+  const env = buildMuseHarnessEnv(options?.env ?? process.env, undefined, options?.apiKey);
   const timeoutMs = Math.max(500, options?.timeoutMs ?? 20_000);
   const args = ['serve', '--disable-shell', '--disable-write', '--no-session-log'];
   const proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'> = options?.spawnImpl

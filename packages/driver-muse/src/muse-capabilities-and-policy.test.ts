@@ -178,7 +178,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     );
     expect(turn.content).toBe('muse done');
     expect(sawTokens).toBe(165);
-    // No choice for the session that Muse names as such: the yes is for once
+    // No choice for the session that Muse names as such: it is approved once
     expect(sawApprovalResult).toMatchObject({ approvalId: 'ap_1', choiceId: 'ch_once', requirementId: 'req_7' });
     await sess.stop();
 

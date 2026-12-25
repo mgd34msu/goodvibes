@@ -47,6 +47,7 @@ import {
   normalizeGitHubDomain,
   normalizeHealthProviderKey,
   normalizePromptCacheWarmingSettings,
+  NothingToCompactError,
   OpenAiCodexAuthManager,
   parseProviderModel,
   parseRetryAfterMs,
@@ -1640,19 +1641,16 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
   });
 
   test('Round-2 proofs: reactive 1-turn & atomic tool-group compaction, inferProviderFamily, pricing/catalog & Gemini eviction race', async () => {
-    // 1. P1-4: Reactive emergency recovery for 1 oversized turn (previously threw NothingToCompactError)
+    // 1. P1-4: The message the model has yet to read is never shortened, also when it alone is too long
     const reactiveMgr = new CompactionManager({ sessionId: 's-reactive-1turn', contextWindow: 8_000 });
-    const oneTurnOutcome = await reactiveMgr.run({
+    await expect(reactiveMgr.run({
       messages: [
         { role: 'system', content: 'System prompt' },
         { role: 'user', content: 'A'.repeat(40_000) },
       ],
       strategy: 'reactive',
       trigger: 'prompt_too_long',
-    });
-    expect(oneTurnOutcome.tokensAfter).toBeLessThan(oneTurnOutcome.tokensBefore);
-    expect(oneTurnOutcome.messages.length).toBe(2);
-    expect(oneTurnOutcome.messages[1]?.content).toContain('[clipped]');
+    })).rejects.toThrow(NothingToCompactError);
 
     // Reactive emergency recovery with assistant + multiple tool_results preserves atomic group (ZERO orphan tool results!)
     const atomicOutcome = await reactiveMgr.run({
@@ -2163,7 +2161,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(midStreamFetchCalls).toBe(1);
     expect(midStreamDeltas).toEqual(['Partial ']);
 
-    // 7. P2-8: User-turn rollback on failure + ConsecutiveErrorBreaker 10-failure trip
+    // 7. P2-8: Messages of failed turns stay in the conversation + ConsecutiveErrorBreaker 10-failure trip
     const seenHistoryCounts: number[] = [];
     let breakerFetches = 0;
     const breakerDriver = new NativeAgentDriver({
@@ -2189,8 +2187,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       breakerSess.sendTurn('attempt 10', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
     ).rejects.toThrow(CIRCUIT_BREAKER_TRIPPED);
     expect(breakerFetches).toBe(10);
-    // Every single failed user turn was rolled back so history never grew past 1 message!
-    expect(seenHistoryCounts).toEqual(Array(10).fill(1));
+    expect(seenHistoryCounts).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     // 11th call is blocked immediately without hitting fetch!
     await expect(
       breakerSess.sendTurn('attempt 11', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
@@ -2551,7 +2548,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect((err as ProviderHttpError).statusCode).toBe(expectedStatus);
     }
 
-    // 3. P1: Compaction restores userTurnBookmark on turnBookmarks (both failure rollbackPendingUserTurn & session.rollback(1))
+    // 3. P1: A message whose turn failed right after a summary was made is still there for the next turn
     const bmCapturedMessages: Array<Array<{ role: string; content: string }>> = [];
     let bmCall = 0;
     const bmDriver = new NativeAgentDriver({
@@ -2581,56 +2578,13 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       systemPrompt: 'sys',
       history: bmPriorHistory,
     });
-    // Turn 1 triggers proactive compaction, then fails with 503 -> MUST roll back 'failed prompt'!
+    // Turn 1 triggers proactive compaction, then fails with 503
     await expect(
       bmSess.sendTurn('failed prompt after compaction', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
     ).rejects.toThrow(/HTTP 503/);
-    // Turn 2 succeeds -> history sent MUST NOT contain stuck 'failed prompt after compaction'!
-    const bmOk = await bmSess.sendTurn('clean retry prompt', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
+    const bmOk = await bmSess.sendTurn('retry prompt', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
     expect(bmOk.content).toBe('reply-2');
-    expect(bmCapturedMessages[1]?.some((m) => m.content === 'failed prompt after compaction')).toBe(false);
-    // Now test session.rollback(1) right after proactive compaction succeeded!
-    expect(bmSess.rollback).toBeDefined();
-    await bmSess.rollback!(1);
-    const bmAfterRb = await bmSess.sendTurn('after rollback prompt', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
-    expect(bmAfterRb.content).toBe('reply-3');
-    expect(bmCapturedMessages[2]?.some((m) => m.content === 'clean retry prompt')).toBe(false);
-    expect(bmCapturedMessages[2]?.some((m) => m.content === 'reply-2')).toBe(false);
-
-    // Also test session.rollback(1) right after reactive compaction!
-    const reactiveRbSeen: Array<Array<{ role: string; content: string }>> = [];
-    let reactiveRbCall = 0;
-    const reactiveRbDriver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      maxRetries: 0,
-      dnsLookupFn: publicDns,
-      resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-rrb' }),
-      fetchImpl: async (_url, init) => {
-        reactiveRbCall += 1;
-        const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: string }> };
-        reactiveRbSeen.push(body.messages);
-        if (reactiveRbCall === 1) {
-          return new Response(JSON.stringify({ error: { code: 'context_length_exceeded', message: 'Prompt is too long' } }), { status: 400 });
-        }
-        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: `rrb-${reactiveRbCall}` } }] });
-      },
-    });
-    const rrbSess = await reactiveRbDriver.startSession({
-      sessionId: 's-rrb',
-      cwd: '/tmp',
-      model: 'openai/gpt-4.1',
-      history: [
-        { role: 'user', content: `old ${'Q'.repeat(6000)}` },
-        { role: 'assistant', content: `old-ans ${'R'.repeat(6000)}` },
-      ],
-    });
-    const rrb1 = await rrbSess.sendTurn('reactive turn to roll back', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
-    expect(rrb1.content).toBe('rrb-2');
-    expect(rrbSess.rollback).toBeDefined();
-    await rrbSess.rollback!(1);
-    await rrbSess.sendTurn('fresh turn after reactive rollback', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
-    expect(reactiveRbSeen[2]?.some((m) => m.content === 'reactive turn to roll back')).toBe(false);
-    expect(reactiveRbSeen[2]?.some((m) => m.content === 'rrb-2')).toBe(false);
+    expect(bmCapturedMessages[1]?.slice(-2).map((m) => m.content)).toEqual(['failed prompt after compaction', 'retry prompt']);
 
     // 4. P2: Subscription models (openai-codex/*, github-copilot/*) return usage.costUsd === undefined (never 0)
     const subUsageCallbacks: Array<number | undefined> = [];
@@ -2731,6 +2685,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const threeMsgUser: CompactableMessage[] = [
       { role: 'system', content: 'Be helpful.' },
       { role: 'user', content: `Huge initial prompt: ${'A'.repeat(16_000)}` },
+      { role: 'assistant', content: 'Read it.' },
       { role: 'user', content: 'Short follow-up question' },
     ];
     const threeUserRes = await mgr3.run({ messages: threeMsgUser, strategy: 'autocompact', trigger: 'auto' });
@@ -2816,7 +2771,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const mediaMgr = new CompactionManager({ sessionId: 's-media-emerg', contextWindow: 4_000 });
     const mediaOnlyMsgs: CompactableMessage[] = [
       { role: 'system', content: 'sys' },
-      { role: 'user', content: '', attachments: [{ name: 'big1.png', mimeType: 'image/png', dataBase64: 'AAAA' }, { name: 'big2.png', mimeType: 'image/png', dataBase64: 'BBBB' }] },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'tc_img', name: 'read', arguments: '{"path":"big.png"}' }] },
+      { role: 'tool', toolCallId: 'tc_img', toolName: 'read', content: '', images: [{ mimeType: 'image/png', dataBase64: 'AAAA' }, { mimeType: 'image/png', dataBase64: 'BBBB' }] },
     ];
     const mediaOut = await mediaMgr.run({ messages: mediaOnlyMsgs, strategy: 'reactive', trigger: 'prompt_too_long' });
     expect(mediaOut.tokensAfter).toBeLessThan(mediaOut.tokensBefore);
@@ -2884,13 +2840,16 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const reactiveTargetWindow = 2_048; // Math.max(2048, Math.floor(4000 * 0.5))
     const textPlusMediaMsgs: CompactableMessage[] = [
       { role: 'system', content: 'sys' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'tc_r4_img', name: 'read', arguments: '{"path":"big.png"}' }] },
       {
-        role: 'user',
-        content: `Detailed user text ${'T'.repeat(600)}`,
-        attachments: [
-          { name: 'img1.png', mimeType: 'image/png', dataBase64: 'AAAA' },
-          { name: 'img2.png', mimeType: 'image/png', dataBase64: 'BBBB' },
-          { name: 'img3.png', mimeType: 'image/png', dataBase64: 'CCCC' },
+        role: 'tool',
+        toolCallId: 'tc_r4_img',
+        toolName: 'read',
+        content: `Detailed text ${'T'.repeat(600)}`,
+        images: [
+          { mimeType: 'image/png', dataBase64: 'AAAA' },
+          { mimeType: 'image/png', dataBase64: 'BBBB' },
+          { mimeType: 'image/png', dataBase64: 'CCCC' },
         ],
       },
     ];
@@ -2999,95 +2958,33 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(wireSeen[3]?.url).toBe('https://bedrock-runtime.us-west-2.amazonaws.com/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/invoke-with-response-stream');
     expect(wireSeen[3]?.body['anthropic_version']).toBe('bedrock-2023-05-31');
 
-    // 3. P1: Post-compaction resolvePostCompactionTurnBookmark() handles clipped (<80 chars), media-only -> '[media omitted]',
-    //    and folded prompts without EVER bookmarking or deleting the compaction summary on rollback
-    // 3a. Clipped prompt (<80 chars) via reactive truncation then rewind/rollback
-    const clipPayloads: Array<Array<{ role: string; content: unknown }>> = [];
+    // 3. P1: What becomes of a message the provider refuses as too long, and of the summary of an older conversation
+    // 3a. A message that is too long is never shortened: it is refused with its size and what fits, and the session goes on
     let clipCall = 0;
     const clipDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       maxRetries: 0,
       dnsLookupFn: publicDns,
       resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-clip' }),
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async () => {
         clipCall += 1;
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: unknown }> };
-        clipPayloads.push(parsed.messages);
         if (clipCall === 1) {
           return new Response(
             JSON.stringify({ error: { message: 'maximum context length is 4096 tokens', code: 'context_length_exceeded' } }),
             { status: 400, headers: { 'content-type': 'application/json' } },
           );
         }
-        return Response.json({ choices: [{ message: { content: 'clipped-ok' }, finish_reason: 'stop' }] });
+        return Response.json({ choices: [{ message: { content: 'goes-on' }, finish_reason: 'stop' }] });
       },
     });
     const clipSess = await clipDriver.startSession({ sessionId: 's-r4-clip', cwd: '/tmp', model: 'openai/gpt-4.1' });
     const hugePrompt = `CLIP_HEAD_TOKEN_1234567890_${'X'.repeat(18_000)}`;
-    const clipRes = await clipSess.sendTurn(
-      hugePrompt,
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      new AbortController().signal,
-    );
-    expect(clipRes.content).toBe('clipped-ok');
-    // Rollback 1 turn must cleanly remove the clipped (<80-char) user turn and its assistant reply!
-    expect(await clipSess.rollback?.(1)).toBe(true);
-    await clipSess.sendTurn(
-      'after-clip-rollback',
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      new AbortController().signal,
-    );
-    const afterClipRollbackMsgs = clipPayloads[clipPayloads.length - 1] ?? [];
-    expect(afterClipRollbackMsgs.map((m) => m.content)).toEqual(['after-clip-rollback']);
+    const clipCallbacks = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
+    await expect(clipSess.sendTurn(hugePrompt, clipCallbacks, new AbortController().signal))
+      .rejects.toThrow(/too large for openai\/gpt-4\.1: it is about 4,5\d\d tokens long, and there is room for about 3,\d\d\d/);
+    expect((await clipSess.sendTurn('shorter then', clipCallbacks, new AbortController().signal)).content).toBe('goes-on');
 
-    // 3b. Empty/media-only prompt stripped to '[media omitted]' during reactive truncation
-    const mediaPayloads: Array<Array<{ role: string; content: unknown }>> = [];
-    let mediaCall = 0;
-    const mediaBookmarkDriver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      maxRetries: 0,
-      dnsLookupFn: publicDns,
-      resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-media' }),
-      fetchImpl: async (_url, init) => {
-        mediaCall += 1;
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: unknown }> };
-        mediaPayloads.push(parsed.messages);
-        if (mediaCall === 1) {
-          return new Response(
-            JSON.stringify({ error: { message: 'maximum context length is 4096 tokens', code: 'context_length_exceeded' } }),
-            { status: 400, headers: { 'content-type': 'application/json' } },
-          );
-        }
-        return Response.json({ choices: [{ message: { content: 'media-omitted-ok' }, finish_reason: 'stop' }] });
-      },
-    });
-    const mediaSess = await mediaBookmarkDriver.startSession({ sessionId: 's-r4-media-bm', cwd: '/tmp', model: 'openai/gpt-4.1' });
-    const mediaRes = await mediaSess.sendTurn(
-      '',
-      {
-        attachments: [
-          { id: 'm1', name: 'a.png', mimeType: 'image/png', sizeBytes: 4, dataBase64: 'AAAA' },
-          { id: 'm2', name: 'b.png', mimeType: 'image/png', sizeBytes: 4, dataBase64: 'BBBB' },
-          { id: 'm3', name: 'c.png', mimeType: 'image/png', sizeBytes: 4, dataBase64: 'CCCC' },
-        ],
-        onDelta: () => {},
-        onToolCall: () => {},
-        onToolResult: () => {},
-        onApproval: async () => true,
-      },
-      new AbortController().signal,
-    );
-    expect(mediaRes.content).toBe('media-omitted-ok');
-    expect(await mediaSess.rollback?.(1)).toBe(true);
-    await mediaSess.sendTurn(
-      'after-media-rollback',
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      new AbortController().signal,
-    );
-    const afterMediaRollbackMsgs = mediaPayloads[mediaPayloads.length - 1] ?? [];
-    expect(afterMediaRollbackMsgs.map((m) => m.content)).toEqual(['after-media-rollback']);
-
-    // 3c. Folded prompt + subsequent HTTP 500 rollback MUST NEVER delete the compaction summary!
+    // 3b. A failed turn right after a summary was made MUST NEVER delete the compaction summary!
     const foldedHistorySeen: Array<Array<{ role: string; content: string }>> = [];
     let foldCall = 0;
     const foldDriver = new NativeAgentDriver({
@@ -3106,9 +3003,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         return Response.json({ choices: [{ message: { content: 'recovered-with-summary' }, finish_reason: 'stop' }] });
       },
     });
-    // Set context window at SMALL_WINDOW_THRESHOLD (12_000) so proactive autocompact runs structured compaction,
-    // and send a huge current prompt (>12_000 tokens) so trimKeptTailToBudget drops it from the kept tail,
-    // leaving ONLY the compaction handoff summary!
+    // Set context window at SMALL_WINDOW_THRESHOLD (12_000) so proactive autocompact runs structured compaction
     foldDriver.contextWindows.setOverride('openai/gpt-4.1', 12_000);
     const foldSess = await foldDriver.startSession({
       sessionId: 's-r4-fold',
@@ -3123,18 +3018,19 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         { role: 'assistant', content: `old reply 3 ${'C'.repeat(2_000)}` },
       ],
     });
+    const unreadPrompt = `UNREAD_USER_TURN ${'F'.repeat(20_000)}`;
     await expect(
       foldSess.sendTurn(
-        `FOLDED_USER_TURN ${'F'.repeat(56_000)}`,
+        unreadPrompt,
         { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
         new AbortController().signal,
       ),
     ).rejects.toThrow();
-    // Confirm call 1 actually compacted and folded/dropped the oversized current prompt
+    // Confirm call 1 actually compacted, and has the current prompt whole
     const firstCallMsgs = foldedHistorySeen[0] ?? [];
     expect(firstCallMsgs.some((m) => m.content.startsWith('IMPORTANT: This session is not new!'))).toBe(true);
-    expect(firstCallMsgs.some((m) => m.content.startsWith('FOLDED_USER_TURN'))).toBe(false);
-    // On the next turn, verify the compaction handoff summary is STILL in history (rollback did NOT wipe it!)
+    expect(firstCallMsgs.at(-1)?.content).toBe(unreadPrompt);
+    // On the next turn, verify the compaction handoff summary is STILL in history
     const afterFold = await foldSess.sendTurn(
       'short follow-up',
       { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
@@ -3530,58 +3426,43 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       customDriver.dispose();
 
       // ---------------------------------------------------------------------
-      // 2. [P1 #3] Oversized active user turn folded into older BEFORE summarizing
+      // 2. [P1 #3] What the model has yet to read stays whole, however long it is; what the user wrote before is in the summary
       // ---------------------------------------------------------------------
       const oversizedHistory: CompactableMessage[] = [
         { role: 'system', content: 'You are a careful coding assistant.' },
-        { role: 'user', content: `Earlier turn 1 ${'A'.repeat(2_000)}` },
+        { role: 'user', content: `Never touch config/prod.yml ${'A'.repeat(2_000)}` },
         { role: 'assistant', content: `Earlier reply 1 ${'B'.repeat(2_000)}` },
         { role: 'user', content: `Earlier turn 2 ${'C'.repeat(2_000)}` },
         { role: 'assistant', content: `Earlier reply 2 ${'D'.repeat(2_000)}` },
-        { role: 'user', content: `CRITICAL_ACTIVE_INTENT_XYZ fix packages/driver-native/src/compaction.ts ${'E'.repeat(50_000)}` },
+        { role: 'user', content: `Read this ${'E'.repeat(30_000)}` },
       ];
       const splitCheck = splitOversizedTail(oversizedHistory.slice(1), 12_000);
-      expect(splitCheck.tail).toEqual([]);
-      expect(splitCheck.older).toEqual(oversizedHistory.slice(1));
+      expect(splitCheck.tail).toEqual(oversizedHistory.slice(5));
+      expect(splitCheck.older).toEqual(oversizedHistory.slice(1, 5));
 
-      const structuredFold = await compactStructured(oversizedHistory, { contextWindow: 12_000 });
-      expect(structuredFold.summary).toContain('CRITICAL_ACTIVE_INTENT_XYZ');
-      expect(structuredFold.messages.some((m) => m.content.includes('CRITICAL_ACTIVE_INTENT_XYZ'))).toBe(true);
-
-      // Huge system prompt reduces bodyBudget - minSummaryReserve below final unit even if splitOversizedTail kept it
-      const hugeSystemHistory: CompactableMessage[] = [
-        { role: 'system', content: `Massive system prompt ${'S'.repeat(36_000)}` },
-        { role: 'user', content: `Old question ${'Q'.repeat(4_000)}` },
-        { role: 'assistant', content: `Old answer ${'R'.repeat(4_000)}` },
-        { role: 'user', content: `BODY_BUDGET_FOLD_MARKER_777 ${'M'.repeat(4_400)}` },
-      ];
-      const hugeSysFold = await compactStructured(hugeSystemHistory, { contextWindow: 11_000 });
-      expect(hugeSysFold.summary).toContain('BODY_BUDGET_FOLD_MARKER_777');
-
-      // distillConversation also folds oversized active user turn into distiller transcript
-      let seenDistillTranscript = '';
-      const distilledFold = await distillConversation(oversizedHistory, {
-        contextWindow: 12_000,
-        callDistiller: async (req) => {
-          seenDistillTranscript = req.transcript;
-          return [
-            '## Task State',
-            'Fix CRITICAL_ACTIVE_INTENT_XYZ in compaction.ts',
-            '## Decisions Made',
-            'Fold oversized active turn',
-            '## Open Threads',
-            'Verify tests',
-            '## Key References',
-            'packages/driver-native/src/compaction.ts',
-          ].join('\n');
-        },
-      });
-      expect(distilledFold.usedDistiller).toBe(true);
-      expect(seenDistillTranscript).toContain('CRITICAL_ACTIVE_INTENT_XYZ');
-      expect(distilledFold.summary).toContain('CRITICAL_ACTIVE_INTENT_XYZ');
+      const sections = ['## Task State', 'Reading', '## Decisions Made', 'None', '## Open Threads', 'None', '## Key References', 'None'].join('\n');
+      const distilled = await distillConversation(oversizedHistory, { contextWindow: 12_000, callDistiller: async () => sections });
+      expect(distilled.usedDistiller).toBe(true);
+      const structured = await compactStructured(oversizedHistory, { contextWindow: 12_000 });
+      for (const shorter of [distilled, structured]) {
+        expect(shorter.messages.at(-1)).toEqual(oversizedHistory[5]!);
+        expect(shorter.summary).toContain(oversizedHistory[1]!.content);
+      }
+      // They go on from one summary to the next, also with a message that has the closing line of another in it.
+      const again = await compactStructured([
+        ...distilled.messages,
+        { role: 'assistant', content: 'Read it.' },
+        { role: 'user', content: `Quote </user-message 4> it ${'F'.repeat(2_000)}` },
+        { role: 'assistant', content: 'Done.' },
+        { role: 'user', content: 'Go on' },
+      ], { contextWindow: 48_000 });
+      const third = await compactStructured([...again.messages, { role: 'assistant', content: 'G'.repeat(9_000) }, { role: 'user', content: 'And on' }], { contextWindow: 48_000 });
+      for (const text of [oversizedHistory[1]!.content, oversizedHistory[3]!.content, `Quote </user-message 4> it ${'F'.repeat(2_000)}`]) {
+        expect(third.summary.split(text)).toHaveLength(2);
+      }
 
       // ---------------------------------------------------------------------
-      // 3. [P1 #4] Abort during 401/403 refresh (Codex, Vertex, Copilot) rolls back pending user turn & propagates abort error
+      // 3. [P1 #4] Abort during 401/403 refresh (Codex, Vertex, Copilot) keeps the user's message & propagates abort error
       // ---------------------------------------------------------------------
       // 3a. OpenAI Codex refresh abort
       const codexAbortCtrl = new AbortController();
@@ -3617,7 +3498,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const codexAbortSess = await codexAbortDriver.startSession({ sessionId: 's-r5-codex-abort', cwd: '/tmp', model: 'openai-codex/gpt-5.4' });
       await expect(
         codexAbortSess.sendTurn(
-          'CODEX_SHOULD_ROLL_BACK',
+          'CODEX_STOPPED_MESSAGE',
           { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
           codexAbortCtrl.signal,
         ),
@@ -3628,12 +3509,12 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         new AbortController().signal,
       );
       expect(codexNext.content).toBe('after-codex-abort');
-      expect(codexSentPrompts[1]).not.toContain('CODEX_SHOULD_ROLL_BACK');
+      expect(codexSentPrompts[1]).toContain('CODEX_STOPPED_MESSAGE');
       expect(codexSentPrompts[1]).toContain('CODEX_CLEAN_FOLLOWUP');
       await codexAbortSess.stop();
       codexAbortDriver.dispose();
 
-      // 3b. Vertex 401 refresh abort propagates AbortError (not stale 401 ProviderHttpError) and rolls back pending turn
+      // 3b. Vertex 401 refresh abort propagates AbortError (not stale 401 ProviderHttpError) and keeps the message
       const vertexAdcPath = join(r5Dir, 'adc.json');
       writeFileSync(
         vertexAdcPath,
@@ -3683,7 +3564,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       let vertexThrown: unknown;
       try {
         await vertexAbortSess.sendTurn(
-          'VERTEX_SHOULD_ROLL_BACK',
+          'VERTEX_STOPPED_MESSAGE',
           { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
           vertexAbortCtrl.signal,
         );
@@ -3699,11 +3580,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         new AbortController().signal,
       );
       expect(vertexNext.content).toBe('vtx-recovered');
-      expect(JSON.stringify(vertexSentMsgs[1])).not.toContain('VERTEX_SHOULD_ROLL_BACK');
+      expect(JSON.stringify(vertexSentMsgs[1])).toContain('VERTEX_STOPPED_MESSAGE');
       await vertexAbortSess.stop();
       vertexAbortDriver.dispose();
 
-      // 3c. GitHub Copilot 401 refresh abort propagates AbortError (not stale 401 ProviderHttpError) and rolls back pending turn
+      // 3c. GitHub Copilot 401 refresh abort propagates AbortError (not stale 401 ProviderHttpError) and keeps the message
       const copilotAbortCtrl = new AbortController();
       let copilotTokenCalls = 0;
       let copilotInferCalls = 0;
@@ -3739,7 +3620,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       let copilotThrown: unknown;
       try {
         await copilotAbortSess.sendTurn(
-          'COPILOT_SHOULD_ROLL_BACK',
+          'COPILOT_STOPPED_MESSAGE',
           { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
           copilotAbortCtrl.signal,
         );
@@ -3755,7 +3636,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         new AbortController().signal,
       );
       expect(copilotNext.content).toBe('cop-recovered');
-      expect(JSON.stringify(copilotSentMsgs[1])).not.toContain('COPILOT_SHOULD_ROLL_BACK');
+      expect(JSON.stringify(copilotSentMsgs[1])).toContain('COPILOT_STOPPED_MESSAGE');
       await copilotAbortSess.stop();
       copilotAbortDriver.dispose();
 
@@ -4776,13 +4657,13 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     }
 
     // ---------------------------------------------------------------------
-    // 4. [P2-1] Proactive compaction abort does NOT mutate history or wipe turnBookmarks; distiller usage/cost accounted
+    // 4. [P2-1] Proactive compaction abort does NOT mutate history; distiller usage/cost accounted
     // ---------------------------------------------------------------------
     {
       // 4a. Abort during proactive compaction (charBudgetExceeded + preferDistillerCompaction)
       const abortCtrl = new AbortController();
       let distillerSawSignal = false;
-      const seenHistoryLengths: number[] = [];
+      let lastRequest = '';
       let callPhase = 0;
       const abortCompDriver = new NativeAgentDriver({
         tools: new ToolRegistry(),
@@ -4802,9 +4683,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
             abortErr.name = 'AbortError';
             throw abortErr;
           }
-          // Subsequent turn after rollback check
-          seenHistoryLengths.push((body.messages ?? []).length);
-          return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'after-rollback-ok' } }] });
+          lastRequest = JSON.stringify(body.messages ?? []);
+          return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] });
         },
       });
       const priorMsgs = Array.from({ length: 12 }, (_, i) => ({
@@ -4824,8 +4704,14 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       );
       expect(cancelledRes.cancelled).toBe(true);
       expect(distillerSawSignal).toBe(true);
-      // Verify turnBookmarks were NOT wiped (rollback(1) succeeds on pre-existing history bookmarks!)
-      expect(await abortSess.rollback?.(1)).toBe(true);
+      // The conversation is as it was, and the stopped message stays in it
+      await abortSess.sendTurn(
+        'after the stop',
+        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+        new AbortController().signal,
+      );
+      expect(lastRequest).toContain('trigger proactive compaction then abort');
+      expect(lastRequest).toContain('after the stop');
       await abortSess.stop();
       abortCompDriver.dispose();
 
@@ -5679,8 +5565,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(distilled.summary).toContain(`## Session Lineage\n${lineage.slice(-8).join(' -> ')}`);
       expect(distilled.summary).not.toContain('cmp_step_0');
       expect(distilled.summary).not.toContain('cmp_step_1');
-      // Reinjected instructions and tracked files are bounded by bodyBudgetCharsCap (far below raw 12k + 8k)
-      expect(distilled.summary.length).toBeLessThan(6_500);
+      // Reinjected instructions and tracked files are bounded by bodyBudgetCharsCap (far below raw 12k + 8k),
+      // what the user wrote by a tenth of the window
+      expect(distilled.summary.length).toBeLessThan(6_500 + 1_600);
     }
 
     // ------------------------------------------------------------------
@@ -7102,7 +6989,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           new AbortController().signal,
         ),
       ).rejects.toThrow();
-      expect(failReactiveCalls).toBe(2); // initial 400 + compacted retry 400
+      expect(failReactiveCalls).toBe(3); // initial 400 + a shorter one + one shorter still
       expect(reactiveFailDriver.compactionSnapshots.list('s-r9-p3-1-fail').length).toBe(0);
       await reactiveFailSess.stop();
       reactiveFailDriver.dispose();

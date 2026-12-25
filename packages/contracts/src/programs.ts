@@ -16,6 +16,9 @@ import {
 
 export * from './model-options.ts';
 export * from './program-sign-ins.ts';
+export * from './program-accounts.ts';
+export * from './account-fields.ts';
+export * from './program-work.ts';
 
 export const DRIVER_IDS = [
   'native',
@@ -48,9 +51,11 @@ export function programKey(driverId: DriverId, acpAgentId?: string): string {
   return driverId === 'acp' && acpAgentId ? `acp:${acpAgentId}` : driverId;
 }
 
-/** The setting that keeps the model last picked for a program, or for GoodVibes' own agent. */
-export function modelSettingKey(driverId: DriverId, acpAgentId?: string): string {
-  return driverId === 'native' ? 'model.default' : `drivers.${programKey(driverId, acpAgentId)}.model`;
+/** The setting that keeps the model last picked for an account of a program, or for GoodVibes' own agent. */
+export function modelSettingKey(driverId: DriverId, acpAgentId?: string, accountId?: string): string {
+  if (driverId === 'native') return 'model.default';
+  const key = `drivers.${programKey(driverId, acpAgentId)}.model`;
+  return accountId === undefined || accountId === 'default' ? key : `${key}.${accountId}`;
 }
 
 /** The setting that keeps the thinking level last picked for a program, or for GoodVibes' own agent. */
@@ -63,9 +68,14 @@ export function optionsSettingKey(driverId: DriverId, acpAgentId: string | undef
   return `drivers.${programKey(driverId, acpAgentId)}.options.${profileId ?? 'default'}`;
 }
 
-/** Whether a setting keeps the model or the thinking level of an outside program. */
+/** The setting that keeps the account of a program that new conversations use. */
+export function accountSettingKey(driverId: DriverId, acpAgentId?: string): string {
+  return `drivers.${programKey(driverId, acpAgentId)}.account`;
+}
+
+/** Whether a setting keeps the model, the thinking level or the account last picked for an outside program. */
 export function isProgramChoiceKey(key: string): boolean {
-  const program = /^drivers\.([a-z0-9][a-z0-9:._-]{0,79})\.(?:model|reasoningEffort)$/.exec(key)?.[1];
+  const program = /^drivers\.([a-z0-9][a-z0-9:._-]{0,79}?)\.(?:reasoningEffort|account|model(?:\.[\w-]{1,64})?)$/.exec(key)?.[1];
   if (program === undefined) return false;
   const driverId = program.startsWith('acp:') ? 'acp' : program;
   return driverId !== 'native' && DRIVER_IDS.some((id) => id === driverId);
@@ -103,12 +113,26 @@ export const LOOK_FOR_UPDATES: ProgramSwitch = {
 /** What the settings let the user turn on and off for the outside programs. */
 export const PROGRAM_SWITCHES: readonly ProgramSwitch[] = [CONTINUE_AFTER_RESTART, SUGGEST_NEXT_MESSAGE, LOOK_FOR_UPDATES];
 
-const MAX_NAMED_WORK = 3;
+/** How much of a conversation a program gets that did not hold it itself. */
+export const HISTORY_AS_TEXT = {
+  key: 'drivers.historyTokens',
+  label: 'Conversation handed to another program',
+  description: 'When a conversation goes on with a program or account that did not hold it, its newest messages go along as text, up to this many tokens.',
+  initial: 16_000,
+  least: 1_024,
+  most: 64_000,
+} as const;
+const ASSUMED_WINDOW = 128_000;
+const LEAST_RESERVE = 16_000;
 
-/** The first names of a program's background work and how many more there are; empty when it gave none. */
-export function nameProgramWork(work: readonly string[]): string {
-  const more = work.length - MAX_NAMED_WORK;
-  return work.slice(0, MAX_NAMED_WORK).join(', ') + (more > 0 ? ` and ${more} more` : '');
+export function isHistoryTokens(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= HISTORY_AS_TEXT.least && value <= HISTORY_AS_TEXT.most;
+}
+
+/** The tokens of `HISTORY_AS_TEXT` that fit a model beside the work it still has to do. */
+export function historyBudget(stored: unknown, contextWindow = ASSUMED_WINDOW): number {
+  const reserve = Math.max(LEAST_RESERVE, Math.ceil(contextWindow / 4));
+  return Math.max(0, Math.min(isHistoryTokens(stored) ? stored : HISTORY_AS_TEXT.initial, contextWindow - reserve));
 }
 
 /** An installation or update of a program, and how it ended. */
@@ -184,9 +208,13 @@ export interface ProgramModel {
   /** The program's own id, sent back to it unchanged. */
   readonly id: string;
   readonly displayName: string;
+  /** The name its replies carry, when that is another one. */
+  readonly answersAs?: string | undefined;
   /** Whose model it is, for a program that offers models of several providers. */
   readonly providerId?: string | undefined;
   readonly providerName?: string | undefined;
+  /** How many tokens it takes, where the program says so. */
+  readonly contextWindow?: number | undefined;
   /** What can be set for it; missing while the program has not told, because no conversation used the model yet. */
   readonly options?: readonly ModelOption[] | undefined;
 }
@@ -214,6 +242,15 @@ export interface ProgramModels {
 
 /** What Claude Code adds to a model's name for its larger context window. */
 export const LARGE_CONTEXT = /\[1m\]$/i;
+
+/** The model of a program's list that wrote a reply, by the name the reply has for it. */
+export function findAnsweringModel(models: readonly ProgramModel[], writer: string | undefined): ProgramModel | undefined {
+  if (!writer) return undefined;
+  const plain = (name: string): string => name.toLowerCase().replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '');
+  return findProgramModel(models, writer)
+    ?? models.find((m) => m.answersAs === writer)
+    ?? models.find((m) => plain(m.answersAs ?? m.id) === plain(writer));
+}
 
 /**
  * The model of a program's list that a conversation's model names. Models picked before the lists

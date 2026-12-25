@@ -272,9 +272,16 @@ function modelsOfProvider(provider: Record<string, unknown> | null): readonly Dr
       displayName: text(model['name']) ?? id,
       providerId,
       ...(providerName ? { providerName } : {}),
+      ...contextWindowOf(model),
       options: variantOption(Object.keys(asRecord(model['variants']) ?? {})),
     }];
   });
+}
+
+/** OpenCode writes 0 for a model whose size it does not know. */
+export function contextWindowOf(model: Readonly<Record<string, unknown>>): { readonly contextWindow?: number } {
+  const tokens = asRecord(model['limit'])?.['context'];
+  return typeof tokens === 'number' && tokens > 0 ? { contextWindow: tokens } : {};
 }
 
 /** The choice that leaves the variant to OpenCode, which does not say which one it takes. */

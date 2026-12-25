@@ -1,9 +1,18 @@
-/** What one running `claude` works on by itself: tasks it left in the background and wake-ups it has set. */
+/**
+ * What one running `claude` works on by itself: tasks it left in the background and wake-ups it has set.
+ * Their end makes it write a reply nobody asked for, and is the reason that reply is shown with.
+ */
 import type { SessionCronSummary } from '@anthropic-ai/claude-agent-sdk';
+import { ownTurnName, type OwnTurnCause, type OwnTurnKind } from '@goodvibes/contracts';
 import { backgroundWorkLabel, type DriverBackgroundWork } from '@goodvibes/driver-core';
-import { plainRecords } from './approval-guard.ts';
+import { asPlainRecord, plainRecords } from './approval-guard.ts';
 
 type Frame = Readonly<Record<string, unknown>>;
+
+const MAX_KNOWN_TASKS = 64;
+/** Claude Code does not keep to the second of a wake-up. */
+const WAKE_UP_SPREAD_MS = 120_000;
+const WAKE_UP_LABEL = 'a time at which it goes on by itself';
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
 
@@ -13,11 +22,34 @@ interface Task {
   readonly name: string;
 }
 
+/** A task as it is needed once it has ended; the list of what runs can be without it by then. */
+interface KnownTask {
+  readonly kind: DriverBackgroundWork['kind'];
+  readonly description: string | undefined;
+  readonly callId: string | undefined;
+  /** Started by a helper, which hears of its end instead of Claude. */
+  readonly isHelpers: boolean;
+  readonly hasEnded: boolean;
+}
+
+const CAUSE_KINDS: Record<DriverBackgroundWork['kind'], OwnTurnKind> = {
+  shell: 'command',
+  monitor: 'monitor',
+  subagent: 'helper',
+  task: 'task',
+};
+
 export class ClaudeBackgroundWork {
   private readonly tasks = new Map<string, Task>();
-  private wakeUps: readonly DriverBackgroundWork[] = [];
-  /** Only the call tells a Monitor from a command. */
+  private readonly known = new Map<string, KnownTask>();
+  private crons: readonly DriverBackgroundWork[] = [];
+  /** Claude keeps one of these for a conversation. */
+  private wakeUp: { readonly at: number; readonly why: string | undefined } | undefined;
+  /** Only the call tells a Monitor from a command, and why there will be a wake-up. */
   private readonly monitorCalls = new Set<string>();
+  private wakeUpReason: string | undefined;
+  /** What has ended without Claude having read of it, as far as can be seen from here. */
+  private ended: OwnTurnCause[] = [];
 
   constructor(private readonly onChange: () => void) {}
 
@@ -30,21 +62,71 @@ export class ClaudeBackgroundWork {
     return [...[...this.tasks.values()].map(({ work, name }) => ({ ...work, label: name })), ...this.wakeUps];
   }
 
-  noteCall(callId: string, name: string): void {
-    if (name === 'Monitor') this.monitorCalls.add(callId);
+  private get wakeUps(): readonly DriverBackgroundWork[] {
+    const isAhead = this.wakeUp !== undefined && Date.now() < this.wakeUp.at + WAKE_UP_SPREAD_MS;
+    return isAhead && !this.crons.some(({ kind }) => kind === 'task')
+      ? [...this.crons, { id: 'wake-up', kind: 'task', label: WAKE_UP_LABEL }]
+      : this.crons;
   }
 
-  noteWakeUps(crons: readonly SessionCronSummary[]): void {
-    if (crons.length === 0 && this.wakeUps.length === 0) return;
-    this.wakeUps = crons.map(({ id, schedule, recurring }) => ({
+  noteCrons(crons: readonly SessionCronSummary[]): void {
+    if (crons.length === 0 && this.crons.length === 0) return;
+    this.crons = crons.map(({ id, schedule, recurring }) => ({
       id: `cron:${id}`,
       kind: recurring ? 'shell' : 'task',
-      label: recurring ? `a repeating task (${schedule})` : 'a time at which it goes on by itself',
+      label: recurring ? `a repeating task (${schedule})` : WAKE_UP_LABEL,
     }));
     this.onChange();
   }
 
-  note(frame: Frame): void {
+  /** Takes note of what Claude sends. True when it now goes on because of a helper. */
+  note(frame: Frame): boolean {
+    if (frame['type'] === 'system') return this.noteTask(frame);
+    const content = asPlainRecord(frame['message'])?.['content'];
+    if (frame['type'] === 'assistant') {
+      for (const block of plainRecords(content)) if (block['type'] === 'tool_use') this.noteCall(block);
+    } else if (frame['type'] === 'user') {
+      this.noteResult(asPlainRecord(frame['tool_use_result']));
+      // Together with the result of a call Claude reads of everything that has ended.
+      if (!frame['parent_tool_use_id'] && plainRecords(content).some((block) => block['type'] === 'tool_result')) this.ended = [];
+    }
+    return false;
+  }
+
+  /** What has ended since Claude last heard of such things. */
+  takeEnded(): readonly OwnTurnCause[] {
+    return this.ended.splice(0);
+  }
+
+  putBack(causes: readonly OwnTurnCause[]): void {
+    this.ended.unshift(...causes);
+  }
+
+  /** Why Claude has begun a reply although nothing has ended. */
+  otherCause(): OwnTurnCause {
+    const { wakeUp } = this;
+    if (wakeUp && Date.now() >= wakeUp.at - WAKE_UP_SPREAD_MS) {
+      this.wakeUp = undefined;
+      return { kind: 'program', result: 'unknown', ...ownTurnName(wakeUp.why) };
+    }
+    const monitors = [...this.tasks.values()].filter(({ work }) => work.kind === 'monitor');
+    if (monitors.length === 0) return { kind: 'program', result: 'unknown' };
+    return { kind: 'monitor', result: 'update', ...(monitors.length === 1 ? ownTurnName(monitors[0]!.name) : {}) };
+  }
+
+  private noteCall({ id, name, input }: Frame): void {
+    if (name === 'Monitor' && typeof id === 'string') this.monitorCalls.add(id);
+    if (name === 'ScheduleWakeup') this.wakeUpReason = text(asPlainRecord(input)?.['reason']);
+  }
+
+  private noteResult(result: Frame | null): void {
+    const at = result?.['scheduledFor'];
+    if (typeof at !== 'number' || typeof result?.['clampedDelaySeconds'] !== 'number') return;
+    this.wakeUp = at > 0 && result['stopped'] !== true ? { at, why: this.wakeUpReason } : undefined;
+    this.onChange();
+  }
+
+  private noteTask(frame: Frame): boolean {
     const { subtype } = frame;
     const id = text(frame['task_id']);
     if (subtype === 'background_tasks_changed') {
@@ -54,27 +136,63 @@ export class ClaudeBackgroundWork {
       for (const known of this.tasks.keys()) if (!ids.has(known)) this.tasks.delete(known);
       for (const task of listed) this.add(text(task['task_id']), task, false);
       this.onChange();
-    } else if (id === undefined) {
-      return;
-    } else if (subtype === 'task_started') {
-      // The reply waits for one in the foreground. If it is moved later, it comes with the list.
-      if (frame['is_backgrounded'] === false) return;
-      this.add(id, frame, this.monitorCalls.delete(text(frame['tool_use_id']) ?? ''));
-      this.onChange();
-    } else if (subtype === 'task_notification' && this.tasks.delete(id)) {
-      this.onChange();
+      return false;
     }
+    if (id === undefined || frame['ambient'] === true) return false;
+    if (subtype === 'task_started') {
+      const callId = text(frame['tool_use_id']);
+      const isResumed = [...this.known].some(([knownId, { kind, callId: call, isHelpers, hasEnded }]) =>
+        kind === 'subagent' && hasEnded && !isHelpers && (knownId === id || (callId !== undefined && call === callId)));
+      // The reply waits for one in the foreground. If it is moved later, it comes with the list.
+      if (frame['is_backgrounded'] === false) return isResumed;
+      this.add(id, frame, this.monitorCalls.delete(callId ?? ''));
+      this.onChange();
+      return isResumed;
+    }
+    if (subtype !== 'task_notification') return false;
+    const goesOn = this.noteEnd(id, frame);
+    if (this.tasks.delete(id)) this.onChange();
+    return goesOn;
+  }
+
+  private noteEnd(id: string, frame: Frame): boolean {
+    const task = this.known.get(id);
+    if (frame['owned_by_subagent'] === true || task?.isHelpers) return false;
+    if (task) this.known.set(id, { ...task, hasEnded: true });
+    const kind = CAUSE_KINDS[task?.kind ?? 'task'];
+    const { status } = frame;
+    const exitCode = kind === 'command' ? /\bexit code (-?\d+)/iu.exec(text(frame['summary']) ?? '')?.[1] : undefined;
+    const callId = kind === 'helper' ? task?.callId ?? text(frame['tool_use_id']) : undefined;
+    this.ended.push({
+      kind,
+      result: status === 'completed' ? 'finished' : status === 'failed' ? 'failed' : status === 'stopped' ? 'cancelled' : 'unknown',
+      ...ownTurnName(task?.description),
+      ...(exitCode !== undefined ? { exitCode: Number(exitCode) } : {}),
+      ...(callId !== undefined ? { callId } : {}),
+    });
+    return kind === 'helper';
   }
 
   private add(id: string | undefined, task: Frame, isMonitor: boolean): void {
     if (id === undefined) return;
-    const known = this.tasks.get(id)?.work.kind;
+    const running = this.tasks.get(id)?.work.kind;
     const type = text(task['task_type']);
     const kind = isMonitor
       ? 'monitor'
-      : known ?? (type === 'local_agent' ? 'subagent' : type === 'local_bash' ? 'shell' : 'task');
+      : running ?? (type === 'local_agent' ? 'subagent' : type === 'local_bash' ? 'shell' : 'task');
     const description = text(task['description']);
-    if (known === kind && description === undefined) return;
+    const before = this.known.get(id);
+    this.known.delete(id);
+    this.known.set(id, {
+      kind,
+      description: description ?? before?.description,
+      callId: text(task['tool_use_id']) ?? before?.callId,
+      isHelpers: text(task['parent_task_id']) !== undefined || before?.isHelpers === true,
+      hasEnded: false,
+    });
+    const [oldest] = this.known.keys();
+    if (this.known.size > MAX_KNOWN_TASKS && oldest !== undefined) this.known.delete(oldest);
+    if (running === kind && description === undefined) return;
     const fallback = kind === 'subagent' ? 'subagent' : 'background task';
     const forClaude = kind === 'subagent' ? ` (id ${id}; to go on with it, call SendMessage with '${id}')` : ` (id ${id})`;
     this.tasks.set(id, {

@@ -315,6 +315,8 @@ export function resolveAnthropicReasoningParams(
   options?: {
     readonly maxTokensOverride?: number | undefined;
     readonly customProviderIds?: ReadonlySet<string> | undefined;
+    /** How much the model can answer, as the downloaded model list has it. */
+    readonly maxOutputTokens?: number | undefined;
   },
 ): {
   readonly mode: 'effort' | 'budget' | 'none';
@@ -323,7 +325,7 @@ export function resolveAnthropicReasoningParams(
   readonly outputEffort?: Exclude<ReasoningEffort, 'none'> | undefined;
 } {
   const modelName = stripProviderPrefix(model, options?.customProviderIds);
-  const modelOutputCap = documentedMaxOutput(model);
+  const modelOutputCap = options?.maxOutputTokens ?? documentedMaxOutput(model);
   const mode = classifyAnthropicReasoningMode(normalizedAnthropicCapKey(modelName));
   const requestedMaxTokens = options?.maxTokensOverride !== undefined
     ? Math.max(1, Math.floor(options.maxTokensOverride))
@@ -359,6 +361,7 @@ export async function callAnthropic(
     readonly providerId?: string | undefined;
     readonly maxTokensOverride?: number | undefined;
     readonly customProviderIds?: ReadonlySet<string> | undefined;
+    readonly maxOutputTokens?: number | undefined;
   },
   secretValues?: readonly string[] | undefined,
 ): Promise<ParsedLlmResponse> {
@@ -501,6 +504,7 @@ export async function callAnthropic(
   const { maxTokens, thinkingBudget, outputEffort } = resolveAnthropicReasoningParams(model, reasoningEffort, {
     maxTokensOverride: cacheOpts?.maxTokensOverride,
     customProviderIds: cacheOpts?.customProviderIds,
+    maxOutputTokens: cacheOpts?.maxOutputTokens,
   });
 
   const headers: Record<string, string> = {

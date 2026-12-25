@@ -1354,6 +1354,9 @@ export async function executeHeadlessRun(
           }
         }
         settleParentCompletion(finalContent);
+      } else if (env.event.type === 'turn.cancelled' && env.event.isSteered) {
+        // Stopped for an instruction sent from elsewhere, it goes on with that in the next turn.
+        targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {
         const partialContent = env.event.partialContent;
         finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => {
@@ -1462,6 +1465,7 @@ export async function executeHeadlessRun(
         runningChildSessions.delete(env.sessionId);
         maybeFinishAfterChildSettled();
       } else if (env.event.type === 'turn.cancelled') {
+        if (env.event.isSteered) return;
         runningChildSessions.delete(env.sessionId);
         childFailures.push(`${env.sessionId}: cancelled`);
         maybeFinishAfterChildSettled();

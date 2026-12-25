@@ -1238,6 +1238,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       allowThirdPartyPlugins: false,
     });
     const { drivers } = createDaemonDrivers({
+      programAccounts: { start: async () => undefined, startNow: () => undefined, noteWarnings: () => {} },
       options: {},
       dataDir: dir,
       dbPath: join(dir, 'acp.db'),

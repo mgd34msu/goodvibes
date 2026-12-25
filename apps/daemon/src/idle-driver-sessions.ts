@@ -1,5 +1,12 @@
 import { programKey, unrefTimer, type DriverId } from '@goodvibes/contracts';
-import { hasServerRunning, type DriverBackgroundWork, type DriverCommand, type DriverSession } from '@goodvibes/driver-core';
+import {
+  bringsResult,
+  hasServerRunning,
+  type DriverBackgroundWork,
+  type DriverCommand,
+  type DriverSession,
+  type ProgramAccount,
+} from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 import { DriverConversations, instructionsHash, type ReopenableConversation } from './driver-reopen.ts';
@@ -15,12 +22,21 @@ const LAST_MOMENT_MS = 5_000;
 /** Programs that stay longer while their conversation is open. */
 const STAYS_WHILE_OPEN: ReadonlySet<DriverId> = new Set(['claude-code', 'codex']);
 
+/** What a program goes on with after its reply. */
+export interface ProgramWork {
+  /** As far as the program gives names. */
+  readonly names: readonly string[];
+  /** The program writes a reply once some of it has ended. */
+  readonly bringsReply: boolean;
+  readonly hasMonitor: boolean;
+}
+
 function sessionKey(sessionId: string, driverId: DriverId, acpAgentId: string | undefined): string {
   return JSON.stringify([sessionId, programKey(driverId, acpAgentId)]);
 }
 
-function folderKey(cwd: string, driverId: DriverId, acpAgentId: string | undefined): string {
-  return JSON.stringify([cwd, programKey(driverId, acpAgentId)]);
+function folderKey(cwd: string, driverId: DriverId, { acpAgentId, profileId }: ProgramAccount): string {
+  return JSON.stringify([cwd, programKey(driverId, acpAgentId), profileId ?? '']);
 }
 
 /** The name of some work as the user reads it: without the part that tells the program how to find it. */
@@ -55,7 +71,7 @@ export class IdleDriverSessions {
     this.cancelRelease(entry);
     this.remember(sessionId, entry);
     const commands = entry.session.commands?.();
-    if (commands) this.commands.set(folderKey(entry.cwd, entry.session.driverId, entry.acpAgentId), commands);
+    if (commands) this.commands.set(folderKey(entry.cwd, entry.session.driverId, entry), commands);
     entry.idleSince = Date.now();
     // The reply may have ended a server found earlier.
     if (entry.hasServer) void this.lookForServer(sessionId, entry);
@@ -75,6 +91,7 @@ export class IdleDriverSessions {
     }
     this.conversations.set(sessionId, program, {
       profileId: entry.profileId,
+      place: entry.place,
       cwd: entry.cwd,
       isNonOwner: entry.isNonOwner,
       instructionsHash: instructionsHash(entry.systemPrompt),
@@ -96,11 +113,12 @@ export class IdleDriverSessions {
    * The commands the session's program has, or those it had when it last ran in the same folder.
    * `undefined` when it has not run there since the daemon started.
    */
-  commandsOf(sessionId: string, cwd: string, driverId: DriverId, acpAgentId: string | undefined): readonly DriverCommand[] | undefined {
+  commandsOf(sessionId: string, cwd: string, driverId: DriverId, account: ProgramAccount): readonly DriverCommand[] | undefined {
     const running = this.sessions.get(sessionId);
+    const { acpAgentId } = account;
     const isOwn = running?.session.driverId === driverId && (acpAgentId === undefined || running.acpAgentId === acpAgentId);
     const own = isOwn ? running.session.commands?.() : undefined;
-    return own ?? this.commands.get(folderKey(cwd, driverId, acpAgentId));
+    return own ?? this.commands.get(folderKey(cwd, driverId, account));
   }
 
   /** The program could not go back to where the transcript is: its conversation is not opened again. */
@@ -161,9 +179,16 @@ export class IdleDriverSessions {
   }
 
   /** `unfinishedWork` and a server, which is never done. */
-  async workOf(entry: ActiveDriverSessionEntry): Promise<readonly string[] | undefined> {
-    const work = await this.unfinishedWork(entry);
-    return entry.hasServer ? [...work ?? [], 'a server it started'] : work;
+  async workOf(entry: ActiveDriverSessionEntry): Promise<ProgramWork | undefined> {
+    const unfinished = await this.unfinishedWork(entry);
+    if (!unfinished && !entry.hasServer) return undefined;
+    const listed = unfinished ? entry.session.backgroundWork?.() ?? [] : [];
+    return {
+      names: [...unfinished ?? [], ...(entry.hasServer ? ['a server it started'] : [])],
+      // Not every program says what it is at work on.
+      bringsReply: unfinished !== undefined && (listed.length === 0 || listed.some(bringsResult)),
+      hasMonitor: listed.some(({ kind }) => kind === 'monitor'),
+    };
   }
 
   /**
@@ -184,6 +209,16 @@ export class IdleDriverSessions {
       if (count === 0 || Date.now() >= giveUpAt) return count;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
+  }
+
+  /** Somebody else is signed in to an account: its programs start again, one at work with its next message. */
+  async signInChanged(driverId: DriverId, { acpAgentId, profileId }: ProgramAccount): Promise<void> {
+    await Promise.all([...this.sessions].map(async ([sessionId, entry]) => {
+      if (entry.session.driverId !== driverId || entry.acpAgentId !== acpAgentId || entry.profileId !== profileId) return;
+      entry.accountSettings = 'an earlier sign-in';
+      if (await this.hasSomethingToLose(sessionId, entry)) return;
+      if (this.sessions.get(sessionId) === entry) await this.close(sessionId, entry);
+    }));
   }
 
   /** Whether a server the agent started still runs, which would end with the program. */

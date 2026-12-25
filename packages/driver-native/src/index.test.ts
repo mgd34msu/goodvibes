@@ -24,7 +24,7 @@ import { resolveModelPricing } from './catalog.ts';
 import { getCacheCapability } from './prompt-cache.ts';
 
 describe('driver-native', () => {
-  test('streams SSE deltas, executes gated tool calls, and supports rollback', async () => {
+  test('streams SSE deltas and executes gated tool calls', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-native-'));
     try {
       writeFileSync(join(root, 'hello.txt'), 'world-from-file\n', 'utf8');
@@ -88,7 +88,6 @@ describe('driver-native', () => {
       expect(res.content).toBe('Read world-from-file!');
       expect(toolLabels).toEqual(['Reading hello.txt']);
       expect(approvalTools).toEqual(['read']);
-      expect(await session.rollback?.(1)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -261,41 +260,25 @@ describe('driver-native', () => {
       await expect(
         sess.sendTurn('overlapping prompt', callbacks, new AbortController().signal),
       ).rejects.toThrow(/already has a turn in flight/i);
-      // Mid-turn rollback MUST reject without mutating history
-      await expect(sess.rollback!(1)).rejects.toThrow(/cannot roll back while a turn is in flight/i);
       expect(fetchCalls).toBe(1);
 
       releaseFirstFetch();
       const res1 = await turn1Promise;
       expect(res1.content).toBe('first-ok');
 
-      // Non-finite rollback turn counts MUST throw; fractional < 1 and negative turn counts MUST be no-ops preserving system + prior history
-      await expect(sess.rollback!(Number.NaN)).rejects.toThrow(/Invalid rollback turn count/);
-      await expect(sess.rollback!(Number.POSITIVE_INFINITY)).rejects.toThrow(/Invalid rollback turn count/);
-      expect(await sess.rollback!(0.5)).toBe(true);
-      expect(await sess.rollback!(-1)).toBe(true);
-
       // After turn1 completes, turnInFlight is reset and history contains ONLY 'first prompt' + 'second prompt' (plus intact system prompt)
       const res2 = await sess.sendTurn('second prompt', callbacks, new AbortController().signal);
       expect(res2.content).toBe('second-ok');
       expect(fetchCalls).toBe(2);
       expect(capturedUserMessages[1]).toEqual(['first prompt', 'second prompt']);
-
-      // Fractional > 1 rolls back floor(turns) turns without wiping system prompt or earlier turns
-      expect(await sess.rollback!(1.9)).toBe(true);
-      const res3 = await sess.sendTurn('third prompt', callbacks, new AbortController().signal);
-      expect(res3.content).toBe('second-ok');
-      expect(capturedUserMessages[2]).toEqual(['first prompt', 'third prompt']);
-      expect(capturedFirstRoles).toEqual(['system', 'system', 'system']);
+      expect(capturedFirstRoles).toEqual(['system', 'system']);
 
       // After stop(), all mutating/turn methods throw immediately without fetching
       await sess.stop();
       await expect(sess.sendTurn('after stop', callbacks, new AbortController().signal)).rejects.toThrow(/closed/i);
       await expect(sess.setModel!('openai/gpt-4.1-mini')).rejects.toThrow(/closed/i);
-      await expect(sess.rollback!(1)).rejects.toThrow(/closed/i);
-      await expect(sess.steer!('late steer')).rejects.toThrow(/closed/i);
       expect(() => sess.setReasoningEffort('high')).toThrow(/closed/i);
-      expect(fetchCalls).toBe(3);
+      expect(fetchCalls).toBe(2);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

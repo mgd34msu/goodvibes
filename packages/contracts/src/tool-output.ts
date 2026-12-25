@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { AttachmentRecord } from './core-records.ts';
 
 /**
  * What a tool call gave back, whole up to a size limit. Messages and events only carry
@@ -23,6 +24,8 @@ export interface ToolOutput {
   readonly text: string;
   readonly path?: string | undefined;
   readonly firstLine?: number | undefined;
+  /** Pictures and files that came with it. They are attached to the reply the call belongs to. */
+  readonly files?: readonly AttachmentRecord[] | undefined;
 }
 
 export const MAX_TOOL_OUTPUT_KEPT_CHARS = 256 * 1024;

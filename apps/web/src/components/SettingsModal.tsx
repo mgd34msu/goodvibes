@@ -3,6 +3,7 @@ import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, Refresh
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
+  KEEPS_CONVERSATIONS,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   type DriverId,
@@ -31,11 +32,12 @@ import {
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
+import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
-import { ProgramAccounts } from './ProgramSignIn.tsx';
-import { ProgramSwitches } from './ProgramSwitches.tsx';
+import { ProgramAccounts } from './ProgramAccounts.tsx';
+import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
@@ -431,8 +433,16 @@ export function SettingsModal(props: {
   }, [open, client, state.connection, activeSessionId]);
 
   if (!open) return null;
+  const activeProjectId = state.sessions.find(({ id }) => id === activeSessionId)?.projectId;
+  const activeProject = state.projects.find(({ id }) => id === activeProjectId);
+  const storedSettings = {
+    client,
+    isConnected: state.connection === 'connected',
+    onSet: (key: string, value: boolean | number) => callWithStepUp('settings.set', { key, value }),
+    onError: notifyRpcErr,
+  };
 
-  const q = search.trim().toLowerCase();
+  const q =search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const filteredProviders = providers.filter(
     (p) => !q
@@ -657,17 +667,10 @@ export function SettingsModal(props: {
                   )}
                 </div>
 
-                {([['Conversations with Outside Programs', PROGRAM_SWITCHES], ['Usage History', USAGE_SWITCHES]] as const).map(([title, switches]) => (
-                  <ProgramSwitches
-                    key={title}
-                    title={title}
-                    switches={switches}
-                    client={client}
-                    isConnected={state.connection === 'connected'}
-                    onSet={(key, value) => callWithStepUp('settings.set', { key, value })}
-                    onError={notifyRpcErr}
-                  />
-                ))}
+                <ProgramSwitches title="Conversations with Outside Programs" switches={PROGRAM_SWITCHES} {...storedSettings}>
+                  <HistorySize {...storedSettings} />
+                </ProgramSwitches>
+                <ProgramSwitches title="Usage History" switches={USAGE_SWITCHES} {...storedSettings} />
 
                 <div className="gv-card">
                   <strong>Max Tool Rounds</strong>
@@ -745,6 +748,9 @@ export function SettingsModal(props: {
                           </div>
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
+                        {d.installed && KEEPS_CONVERSATIONS.includes(d.id) && (
+                          <span className="gv-row"><ImportButton className="gv-btn" program={d.id} /></span>
+                        )}
                         {d.installed && usage?.windows.length === 0 && usage.summary && (
                           <span className="gv-muted" style={{ fontSize: 11 }}>{usage.summary}</span>
                         )}
@@ -868,7 +874,7 @@ export function SettingsModal(props: {
                     <span className="gv-muted" style={{ fontSize: 12 }}>
                       Programs sign in by themselves and keep the sign-in. GoodVibes does not read it.
                     </span>
-                    <ProgramAccounts client={client} drivers={state.drivers} onNotify={onNotify} />
+                    <ProgramAccounts client={client} live={state.programAccounts} project={activeProject} onNotify={onNotify} />
                   </>
                 )}
                 <div className="gv-card">

@@ -79,7 +79,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
 
     expect(res.content).toBe('tests passed');
     expect(approvalCalls).toBe(1);
-    // A yes for the workspace is OpenCode's own `always`, which it keeps for the project.
+    // Approving for the workspace is OpenCode's own `always`, which it keeps for the project.
     expect(permissionPosts).toEqual([
       { url: 'http://127.0.0.1:4096/permission/p_1/reply', body: JSON.stringify({ reply: 'always' }) },
     ]);

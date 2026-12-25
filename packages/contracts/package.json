@@ -2,6 +2,7 @@
   "name": "@goodvibes/contracts",
   "version": "4.3.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./src/index.ts",
@@ -10,6 +11,14 @@
     "./message-parts": {
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
+    },
+    "./own-turn": {
+      "types": "./src/own-turn.ts",
+      "default": "./src/own-turn.ts"
+    },
+    "./program-conversations": {
+      "types": "./src/program-conversations.ts",
+      "default": "./src/program-conversations.ts"
     },
     "./programs": {
       "types": "./src/programs.ts",

@@ -11,6 +11,7 @@ import type {
   SessionRecord,
   AutonomyLevel,
 } from '@goodvibes/contracts';
+import { foldedSearchTerms, foldSearchText, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { unrefTimer } from '@goodvibes/sandbox';
 import type { SessionPart } from './session-tree-and-durable.ts';
 
@@ -75,7 +76,8 @@ export type ReadWorkerRequest =
       readonly sessionId: string;
       readonly part: SessionPart | undefined;
       readonly timeoutMs: number;
-    };
+    }
+  | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly dbPath: string };
 
 export type ReadWorkerResponse =
   | {
@@ -103,6 +105,7 @@ export type ReadWorkerResponse =
       readonly ok: true;
       readonly result: SessionDetailSnapshot | undefined;
     }
+  | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly ok: true }
   | {
       readonly kind: 'closed';
     }
@@ -209,6 +212,17 @@ export function buildFts5MatchQuery(rawQuery: string): string | null {
     deduped.push(tok);
   }
   return deduped.map((tok) => `"${tok.replaceAll('"', '""')}"*`).join(' AND ');
+}
+
+/** The first `limit` sessions whose title holds every word of the search, whatever its capitals and accents. */
+export function sessionsWithTitle(
+  sessions: readonly { readonly id: string; readonly title: string }[],
+  query: string,
+  limit: number,
+): string[] {
+  const terms = foldedSearchTerms(query);
+  if (terms.length === 0) return [];
+  return sessions.filter((s) => holdsEveryTerm(foldSearchText(s.title), terms)).slice(0, limit).map((s) => s.id);
 }
 
 interface PendingJob {
@@ -447,6 +461,16 @@ export class SqliteReadWorkerClient {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }
     return resp.result;
+  }
+
+  /** Has the disk write what is in the log. */
+  async syncLog(): Promise<void> {
+    await this.dispatch('syncLog', (id) => ({ kind: 'syncLog', id, dbPath: this.dbPath }));
+  }
+
+  /** Moves what is in the log to the database file. Only that waits for the disk, and here nobody waits with it. */
+  async checkpoint(): Promise<void> {
+    await this.dispatch('checkpoint', (id) => ({ kind: 'checkpoint', id, dbPath: this.dbPath }));
   }
 
   close(): void {

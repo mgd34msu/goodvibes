@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, CheckpointRecord, SessionRecord } from '@goodvibes/contracts';
-import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
 import { runCli } from '../cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from '../commands.ts';
 import { TerminalInputDecoder } from './compositor.ts';
@@ -206,67 +205,6 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         expect(tui.workTreeFocus.isFocused()).toBe(ch === 'n');
         expect(rpcCalls).toEqual([]);
         expect(calls).not.toContain('openApprovalDetailModal');
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test('H3: MCP server rename detects canonical mcpOAuthSecretKey (SHA-256 suffix) and refuses destructive rename', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-mcp-rename-'));
-    try {
-      const sess: SessionRecord = {
-        id: 'sess-mcp',
-        projectId: 'proj-1',
-        title: 'MCP Rename',
-        driverId: 'native',
-        status: 'idle',
-        activeTurnId: null,
-        createdAt: 1,
-        updatedAt: 1,
-      };
-      const state: ClientRuntimeState = {
-        ...createInitialClientState(),
-        sessions: [sess],
-      };
-      const canonicalKey = mcpOAuthSecretKey('my-server');
-      expect(canonicalKey).toMatch(/^GOODVIBES_MCP_OAUTH_MY_SERVER_[0-9A-F]{12}$/);
-
-      const rpcCalls: string[] = [];
-      const tui = makeTestTuiState(state, sess, async (method) => {
-        rpcCalls.push(method);
-        if (method === 'secrets.list') {
-          return { secrets: [{ key: canonicalKey, scope: 'daemon-needed' }] };
-        }
-        return {};
-      }, dir);
-
-      tui.activeWorkspaceModal = {
-        kind: 'mcp',
-        mode: 'form',
-        servers: [{ id: 'my-server', transport: 'http', target: 'https://mcp.example.com', scope: 'global', status: 'connected', toolCount: 2 }],
-        selectedIndex: 0,
-        query: '',
-        editingId: 'my-server',
-        formField: 3,
-        form: {
-          name: 'my-server-2',
-          scope: 'global',
-          transport: 'http',
-          target: 'https://mcp.example.com',
-        },
-      };
-
-      const { actions } = makeStubActions();
-      handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
-      await flushMicrotasks();
-
-      expect(rpcCalls).toContain('secrets.list');
-      expect(rpcCalls).not.toContain('mcp.servers.add');
-      expect(rpcCalls).not.toContain('mcp.servers.remove');
-      expect(tui.activeWorkspaceModal?.kind).toBe('mcp');
-      if (tui.activeWorkspaceModal?.kind === 'mcp') {
-        expect(tui.activeWorkspaceModal.statusNotice).toContain('Cannot rename "my-server"');
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

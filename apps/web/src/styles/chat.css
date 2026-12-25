@@ -164,6 +164,43 @@
   color: var(--text-2);
 }
 
+/* What stands for a message when the program went on by itself: the text column of the replies, no bubble */
+.gv-own-turn {
+  padding-left: 38px;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+.gv-own-turn-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.gv-own-turn-head {
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.gv-own-turn-head { cursor: pointer; }
+button.gv-own-turn-head:hover { color: var(--text); }
+.gv-own-turn-head > :not(.gv-own-turn-text) { flex-shrink: 0; }
+.gv-own-turn-text { min-width: 0; overflow-wrap: anywhere; }
+
+/* Goes on in the reply above */
+.gv-message-wrap.gv-folded { margin-top: -12px; }
+.gv-message-wrap > .gv-message-wrap { margin-top: 12px; }
+
 .gv-message.search-match {
   background: var(--accent-soft);
   border-radius: var(--radius-md);
@@ -198,6 +235,14 @@
   justify-content: flex-end;
   margin-top: 2px;
   min-height: 22px;
+}
+
+/* Below the text of a reply, beside its gutter. */
+.gv-rule-note {
+  margin: 4px 0 0 38px;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
 }
 
 .gv-msg-actions {

@@ -1,14 +1,17 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import { HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
 import type { DriverChoice } from './model-choice.ts';
+import type { DriverOwnTurn } from './own-turns.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
 import type { SignInRun } from './sign-in-flow.ts';
+import type { StoredConversations } from './stored-conversations.ts';
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
   ProgramSetups,
@@ -18,6 +21,14 @@ export {
   type ProgramSetupHost,
   type UpdateWay,
 } from './program-setup.ts';
+export {
+  accountEnv,
+  AccountUnavailableError,
+  expandHome,
+  withAccounts,
+  type AccountDriverOptions,
+  type AccountStart,
+} from './program-accounts.ts';
 export { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
 export { saveJsonFile } from './json-file.ts';
 export {
@@ -34,8 +45,21 @@ export { displayPath } from './tool-display.ts';
 export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
-export { readTaskList, showTaskList } from './task-list.ts';
-export { attachedImages, attachedText, withAttachmentPaths, type AttachedImage } from './attachments.ts';
+export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
+export { isLongJson, parseLongJson } from './long-json.ts';
+export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
+export {
+  CannotListConversationsError,
+  ProgramNotInstalledError,
+  readDataUrl,
+  storedAttachment,
+  StoredMessages,
+  type StoredConversation,
+  type StoredConversationPage,
+  type StoredConversations,
+  type StoredMessage,
+} from './stored-conversations.ts';
+export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
   bringsResult,
@@ -43,6 +67,7 @@ export {
   STOPPED_ON_FAILURE_NOTE,
   type DriverBackgroundWork,
 } from './background-work.ts';
+export { type DriverOwnTurn, type DriverOwnTurnContent } from './own-turns.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
 export {
   canShowMcpPrompt,
@@ -267,12 +292,6 @@ export interface DriverTurnResult {
   readonly toolRoundsExecuted?: number | undefined;
 }
 
-export interface DriverHistoryMessage {
-  readonly id?: string | undefined;
-  readonly role: 'user' | 'assistant' | 'system' | 'tool';
-  readonly content: string;
-}
-
 export interface DriverSessionOptions extends DriverChoice {
   readonly sessionId: string;
   readonly cwd: string;
@@ -286,7 +305,9 @@ export interface DriverSessionOptions extends DriverChoice {
   /** The level an external program gets as its own mode; absent means Low. */
   readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly systemPrompt?: string | undefined;
-  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
+  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system' | 'tool'; readonly content: string }> | undefined;
+  /** How much of the history goes along as text. */
+  readonly historyTokens?: number | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
   /** MCP servers of the program's own settings that the user does not want in GoodVibes, by name. */
   readonly leftOutServers?: readonly string[] | undefined;
@@ -311,6 +332,10 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onBackgroundWork?: (() => void) | undefined;
   /** Told when the program has ended by itself while no turn ran. */
   readonly onProgramGone?: (() => void) | undefined;
+  /** Asks for a turn nobody typed a message for. The program has asked for no other that still waits. */
+  readonly onOwnTurn?: ((turn: DriverOwnTurn) => void) | undefined;
+  /** What the program has used for work that is not shown in any turn. */
+  readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
   /** For a program that is told once, when it starts, whether it may suggest what to say next. */
   readonly promptSuggestions?: boolean | undefined;
   readonly profileId?: string | undefined;
@@ -329,7 +354,7 @@ export function sessionAutonomyLevel(
   return opts.autonomyLevel ?? (opts.permissionMode === 'plan' ? 'off' : 'low');
 }
 
-/** Max and YOLO: the user's level already says yes. */
+/** Max and YOLO: the user's level allows it without a question. */
 export function isFullAccessLevel(level: AutonomyLevel): boolean {
   return level === 'max' || level === 'yolo';
 }
@@ -365,6 +390,11 @@ export interface DriverSession {
     signal: AbortSignal,
   ): Promise<DriverTurnResult>;
   /**
+   * Shows the turn the program began by itself: what has been kept of it, then the rest as it comes.
+   * The program is sent nothing.
+   */
+  showOwnTurn?(callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult>;
+  /**
    * `attachments` go only to an outside program; the prompt already names the file of each. `isTyped`:
    * the user wrote it just now, so it does not wait for a command that is running.
    */
@@ -393,7 +423,6 @@ export interface DriverSession {
    * that message. False: the driver has to be started again from the transcript.
    */
   rollback?(turns: number, firstRemovedUserMessageId?: string): Promise<boolean>;
-  replaceHistory?(messages: readonly DriverHistoryMessage[]): void | Promise<void>;
   /** False once the program behind the session is gone and the session cannot take another turn. */
   isAlive?(): boolean;
   /** The program was started with `systemPrompt` as its instructions, also when it reopened a conversation. */
@@ -547,11 +576,11 @@ export interface AgentDriver {
   readonly capabilities: DriverStatusRecord['capabilities'];
   /** For a program that GoodVibes can install and update. */
   readonly installer?: ProgramInstaller | undefined;
-  probeStatus(options?: { readonly acpAgentId?: string | undefined }): Promise<DriverStatusRecord>;
+  probeStatus(options?: ProgramAccount): Promise<DriverStatusRecord>;
   /** All ACP agents together, for the list of programs. */
   probeAllAgents?(): Promise<DriverStatusRecord>;
   /** Asks the program for what `probeStatus` tells from its last answer. */
-  refreshStatus?(): Promise<void>;
+  refreshStatus?(account?: ProgramAccount): Promise<void>;
   probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   /**
    * Asks the program for the models of its signed-in account. Throws when it does not answer. With
@@ -567,15 +596,19 @@ export interface AgentDriver {
   getAuthFlow?(flowId: string): DriverAuthFlowSnapshot | undefined;
   answerAuthLogin?(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
+  /**
+   * The conversations the program keeps itself, those begun outside GoodVibes among them. `cwd` is
+   * where a program is started that has to be. Throws `ProgramNotInstalledError`,
+   * `ProgramSignInNeededError` or `CannotListConversationsError` when that is why there are none.
+   */
+  openConversations?(options: ProgramAccount & { readonly cwd?: string | undefined }): Promise<StoredConversations>;
   logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
   /** Where to sign in to a program that cannot be signed in to from GoodVibes. */
   readonly signInHelp?: string | undefined;
   /** The program was removed from GoodVibes: what is stored for its account goes too. */
   forgetAccount?(account: ProgramAccount): void;
   /** The same as `DriverSession.signInToServer`, with a program started for it alone. */
-  signInToServer?(name: string, options: { readonly remote: boolean; readonly cwd: string }): SignInRun;
-  rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
-  resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
+  signInToServer?(name: string, options: ProgramAccount & { readonly remote: boolean; readonly cwd: string }): SignInRun;
   dispose?(): void;
   startSession(options: DriverSessionOptions): Promise<DriverSession>;
 }
@@ -880,30 +913,25 @@ export class NdjsonLineBuffer {
   }
 
   push(chunk: string): string[] {
-    this.buf += chunk;
     const lines: string[] = [];
     let start = 0;
-    while (true) {
-      const idx = this.buf.indexOf('\n', start);
-      if (idx === -1) {
-        if (this.buf.length - start > this.maxLineBytes) {
-          this.buf = '';
-          throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-        }
-        break;
-      }
-      if (idx - start > this.maxLineBytes) {
-        this.buf = '';
-        throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-      }
-      const end = idx > start && this.buf.charCodeAt(idx - 1) === 13 ? idx - 1 : idx;
-      if (end > start) {
-        lines.push(this.buf.slice(start, end));
-      }
-      start = idx + 1;
+    // A line can come in many pieces, so only the new one is searched for its end.
+    for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
+      this.add(chunk.slice(start, end));
+      const line = this.buf.endsWith('\r') ? this.buf.slice(0, -1) : this.buf;
+      this.buf = '';
+      if (line) lines.push(line);
+      start = end + 1;
     }
-    this.buf = start === 0 ? this.buf : this.buf.slice(start);
+    this.add(start === 0 ? chunk : chunk.slice(start));
     return lines;
+  }
+
+  private add(piece: string): void {
+    this.buf += piece;
+    if (this.buf.length <= this.maxLineBytes) return;
+    this.buf = '';
+    throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
   }
 
   flush(): string[] {
@@ -944,19 +972,40 @@ export function createStderrRingBuffer(maxBytes = 2048): StderrRingBuffer {
  * that do not accept structured message arrays on session creation.
  */
 export function formatHandoffPrefix(
-  sessionOpts: Pick<DriverSessionOptions, 'systemPrompt' | 'history'>,
-  maxChars = 16_000,
+  sessionOpts: Pick<DriverSessionOptions, 'systemPrompt' | 'history' | 'historyTokens'>,
 ): string {
   const sections: string[] = [];
   if (sessionOpts.systemPrompt?.trim()) {
     sections.push(`<system_context>\n${sessionOpts.systemPrompt.trim().slice(0, 6000)}\n</system_context>`);
   }
-  const hist = sessionOpts.history ?? [];
-  if (hist.length > 0) {
-    const recent = hist.slice(-16).map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 1200)}`).join('\n\n');
-    sections.push(`<prior_conversation_handoff>\n${recent.slice(-Math.max(2000, maxChars - 6000))}\n</prior_conversation_handoff>`);
+  const { recent } = newestWithin(sessionOpts.history ?? [], sessionOpts.historyTokens ?? HISTORY_AS_TEXT.initial);
+  if (recent.length > 0) {
+    const text = recent.map(({ role, content }) => `${role.toUpperCase()}: ${content}`).join('\n\n');
+    sections.push(`<prior_conversation_handoff>\n${text}\n</prior_conversation_handoff>`);
   }
   return sections.length > 0 ? `${sections.join('\n\n')}\n\n` : '';
+}
+
+const CHARS_PER_TOKEN = 4;
+/** Less of a message than this tells nothing. */
+const LEAST_CHARS = 200;
+
+/** The newest messages with text that fit, the oldest of them cut at its end. `from`: where in the list they begin. */
+export function newestWithin<M extends { readonly content: string }>(
+  messages: readonly M[],
+  tokens: number,
+): { readonly recent: readonly M[]; readonly from: number } {
+  const recent: M[] = [];
+  let left = tokens * CHARS_PER_TOKEN;
+  let from = messages.length;
+  while (from > 0 && left >= LEAST_CHARS) {
+    from -= 1;
+    const message = messages[from]!;
+    if (!message.content.trim()) continue;
+    recent.unshift(message.content.length > left ? { ...message, content: `${message.content.slice(0, left)}…` } : message);
+    left -= message.content.length;
+  }
+  return { recent, from };
 }
 
 export const MAX_DRIVER_ERROR_CHARS = 512;

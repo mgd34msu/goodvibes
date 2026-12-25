@@ -14,7 +14,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `low` | `ask` | Prompts the owner before writes, shell execution, network egress, and admin actions |
 | `medium` | `jev-decides` | The decision model runs what it is sure about and asks you about the rest. The fixed rules (deletions, key files, GoodVibes' own files and the like) ask you too |
 | `high` | `jev-decides` | The decision model decides alone. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch |
-| `max` | `just-vibes` | Runs everything without a card, except purchases, and without a decision model. Only the `never-run` list and your own deny rules refuse something |
+| `max` | `just-vibes` | Runs everything without a card, except purchases, and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
 At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).

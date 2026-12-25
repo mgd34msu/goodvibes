@@ -684,49 +684,6 @@ export function createDaemonExecutionRuntime(
     await pythonPtc.teardownSession(sessionId).catch(() => {});
   };
 
-  const reconnectPersistedMcpServer = async (serverId: string): Promise<void> => {
-    if (daemon.live.daemonStopped || daemon.sink.isClosed()) return;
-    const row = daemon.sink.db.query<
-      {
-        id: string;
-        transport: string;
-        command_json: string | null;
-        url: string | null;
-        cwd: string;
-        use_bubblewrap: number;
-        boundary: string | null;
-        isolate_network: number;
-        expected_digest: string | null;
-        explicit_tools_pin: number;
-      },
-      [string]
-    >(
-      'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin FROM mcp_servers WHERE id = ?',
-    ).get(serverId);
-    if (!row) return;
-    const encHeaders = daemon.secrets.get(`mcp.${row.id}.headers`);
-    const encEnv = daemon.secrets.get(`mcp.${row.id}.env`);
-    const boundary: 'host-allowed' | 'required' | undefined =
-      row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
-    await daemon.connectAndPersistMcpServer({
-      id: row.id,
-      transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
-      command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
-      url: row.url ?? undefined,
-      headers: encHeaders ? (JSON.parse(encHeaders) as Record<string, string>) : undefined,
-      env: encEnv ? (JSON.parse(encEnv) as Record<string, string>) : undefined,
-      cwd: row.cwd,
-      useBubblewrap: row.use_bubblewrap !== 0,
-      boundary,
-      isolateNetwork: row.isolate_network === 1,
-      expectedToolsDigest: row.expected_digest ?? undefined,
-      hasExplicitToolsPin: row.explicit_tools_pin === 1,
-      persist: false,
-      isPersistedServer: true,
-      replace: true,
-    });
-  };
-
   const onSecretChanged: DaemonExecutionRuntime['onSecretChanged'] = (rawKey) => {
     const key = rawKey.trim();
     if (!key) return;
@@ -777,7 +734,7 @@ export function createDaemonExecutionRuntime(
     // Evict affected external driver sessions and reconnect affected persisted MCP clients
     void daemon.evictExternalDriverSessionsForMcpChange().catch(() => {});
     for (const serverId of affectedServers) {
-      void reconnectPersistedMcpServer(serverId).catch(() => {});
+      void daemon.reconnectMcpServer(serverId).catch(() => {});
     }
   };
 

@@ -12,6 +12,8 @@ import type { EventSink } from '@goodvibes/kernel';
 /** What a driver session was started with that decides whether its conversation may be reopened. */
 export interface DriverConversationScope {
   readonly profileId: string | undefined;
+  /** Where the program keeps the conversation. Missing in those from before accounts could share one. */
+  readonly place?: string | undefined;
   readonly cwd: string;
   readonly isNonOwner: boolean;
 }
@@ -28,6 +30,9 @@ export interface ReopenableConversation extends DriverConversationScope {
   readonly turnEnds: Readonly<Record<string, string>>;
 }
 
+/** In place of the newest message the program has, when all it has was said before the first one here. */
+const NOT_TOLD = '';
+
 /**
  * How far a stored conversation and the transcript agree. After a rewind, or on another branch, the
  * program has to go back to before the turn `rewindTo` began. `undefined`: they share nothing.
@@ -37,7 +42,7 @@ export function sharedPart(
   messages: readonly MessageRecord[],
 ): { readonly lastMessageId: string; readonly rewindTo?: string | undefined } | undefined {
   const inTranscript = new Set(messages.map((m) => m.id));
-  if (inTranscript.has(earlier.lastMessageId)) return { lastMessageId: earlier.lastMessageId };
+  if (earlier.lastMessageId === NOT_TOLD || inTranscript.has(earlier.lastMessageId)) return { lastMessageId: earlier.lastMessageId };
   const turns = earlier.resume.turns ?? [];
   let lastMessageId: string | undefined;
   for (const { messageId } of turns) {
@@ -50,14 +55,26 @@ export function sharedPart(
   return undefined;
 }
 
-/** Mode, model, reasoning and MCP servers may differ; everything listed here must be the same. */
+/** Whether the account has the conversation: its own, or that of one that keeps them in the same place. */
+export function hasConversation(
+  account: Partial<Pick<DriverConversationScope, 'profileId' | 'place'>>,
+  earlier: ReopenableConversation,
+): boolean {
+  return earlier.place !== undefined && account.place !== undefined
+    ? earlier.place === account.place
+    : earlier.profileId === account.profileId;
+}
+
+/**
+ * Mode, model, reasoning and MCP servers may differ, and the account where the other one has the
+ * conversation too; everything else listed here must be the same.
+ */
 export function resumeFor(
   earlier: ReopenableConversation | undefined,
   next: DriverConversationScope,
 ): DriverResumeState | undefined {
-  return earlier && earlier.profileId === next.profileId && earlier.cwd === next.cwd && earlier.isNonOwner === next.isNonOwner
-    ? earlier.resume
-    : undefined;
+  if (!earlier || earlier.cwd !== next.cwd || earlier.isNonOwner !== next.isNonOwner) return undefined;
+  return hasConversation(next, earlier) ? earlier.resume : undefined;
 }
 
 export function instructionsHash(systemPrompt: string | undefined): string {
@@ -70,7 +87,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     if (!value || typeof value !== 'object') return undefined;
     const row = value as Record<string, unknown>;
     const resume = row['resume'] as Record<string, unknown> | null | undefined;
-    const { profileId, cwd, isNonOwner, instructionsHash: hash } = row;
+    const { profileId, place, cwd, isNonOwner, instructionsHash: hash } = row;
     const sessionId = resume?.['sessionId'];
     const totalCostUsd = resume?.['totalCostUsd'];
     const headId = resume?.['headId'];
@@ -82,6 +99,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
       profileId: typeof profileId === 'string' ? profileId : undefined,
+      ...(typeof place === 'string' ? { place } : {}),
       cwd,
       isNonOwner: isNonOwner === true,
       instructionsHash: hash,
@@ -136,8 +154,66 @@ export class DriverConversations {
     sink.subscribe(({ event }) => {
       if (event.type === 'session.deleted' && !sink.isClosed()) {
         sink.db.query('DELETE FROM daemon_driver_conversations WHERE session_id = ?').run(event.sessionId);
+        this.unclaim(event.sessionId);
       }
     });
+  }
+
+  /** The session that goes on, or once went on, in one of a program's conversations. */
+  sessionOf(program: string, nativeId: string): string | undefined {
+    return this.sink.db
+      .query<{ session_id: string }, [string, string]>(
+        `SELECT session_id FROM daemon_program_conversations
+         WHERE program = ? AND native_id = ? AND session_id IN (SELECT id FROM sessions)`,
+      )
+      .get(program, nativeId)?.session_id;
+  }
+
+  /**
+   * Keeps a conversation the program had already for a session that is only now being stored. It fails
+   * when the conversation belongs to another one.
+   */
+  claim(sessionId: string, program: string, nativeId: string): void {
+    this.sink.db
+      .query('INSERT INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
+      .run(program, nativeId, sessionId);
+  }
+
+  /** Conversations claimed for sessions that are not there: all of them, or this one of a program. */
+  claimedForNone(program?: string, nativeId?: string): readonly string[] {
+    return this.sink.db
+      .query<{ session_id: string }, [string | null, string | null]>(
+        `SELECT DISTINCT session_id FROM daemon_program_conversations
+         WHERE (?1 IS NULL OR (program = ?1 AND native_id = ?2)) AND session_id NOT IN (SELECT id FROM sessions)`,
+      )
+      .all(program ?? null, nativeId ?? null)
+      .map((row) => row.session_id);
+  }
+
+  unclaim(sessionId: string): void {
+    this.sink.db.query('DELETE FROM daemon_program_conversations WHERE session_id = ?').run(sessionId);
+  }
+
+  /** The session goes on in the conversation claimed for it. Call in the transaction that adds the session. */
+  takeOver(
+    sessionId: string,
+    program: string,
+    taken: Pick<DriverConversationScope, 'profileId' | 'place' | 'cwd'> & {
+      readonly nativeId: string;
+      readonly title: string;
+      /** None when the program does not tell what was said in it. */
+      readonly lastMessageId: string | undefined;
+    },
+  ): void {
+    const { nativeId, title, lastMessageId, ...where } = taken;
+    this.set(sessionId, program, {
+      ...where,
+      isNonOwner: false,
+      // It has none of GoodVibes' instructions yet; they go to it with the first message.
+      instructionsHash: '',
+      resume: { sessionId: nativeId, title },
+      lastMessageId: lastMessageId ?? NOT_TOLD,
+    }, undefined);
   }
 
   get(sessionId: string, program: string): ReopenableConversation | undefined {
@@ -206,6 +282,9 @@ export class DriverConversations {
            updated_at = excluded.updated_at`,
       )
       .run(sessionId, program, JSON.stringify(rest), lastMessageId, Date.now());
+    this.sink.db
+      .query('INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
+      .run(program, resume.sessionId, sessionId);
   }
 
   delete(sessionId: string, program: string): void {
@@ -213,8 +292,34 @@ export class DriverConversations {
   }
 }
 
+/** The prompt each turn began with. Another message of the user in the same turn was sent while it ran. */
+function turnPrompts(messages: readonly MessageRecord[]): MessageRecord[] {
+  const turns = new Set<string>();
+  return messages.filter((m) => {
+    if (m.role !== 'user') return false;
+    if (m.turnId === undefined) return true;
+    if (turns.has(m.turnId)) return false;
+    turns.add(m.turnId);
+    return true;
+  });
+}
+
 /** The prompt the last `turns` turns begin with, which is what an external program rewinds to. */
 export function firstPromptOfLastTurns(messages: readonly MessageRecord[], turns: number): string | undefined {
-  const prompts = messages.filter((m) => m.role === 'user');
+  const prompts = turnPrompts(messages);
   return prompts[Math.max(0, prompts.length - turns)]?.id;
+}
+
+/** What going back to a checkpoint takes out: everything from its turn on, or the last `turns` turns when its turn is not known. */
+export function turnsToTakeBack(
+  messages: readonly MessageRecord[],
+  checkpoint: { readonly turnId?: string | undefined; readonly turns: number },
+): { readonly keepUpTo: string | null; readonly turns: number } | undefined {
+  let first = checkpoint.turnId === undefined ? -1 : messages.findIndex((m) => m.turnId === checkpoint.turnId);
+  if (first < 0) {
+    const prompt = firstPromptOfLastTurns(messages, checkpoint.turns);
+    first = messages.findIndex((m) => m.id === prompt);
+  }
+  if (first < 0) return undefined;
+  return { keepUpTo: messages[first - 1]?.id ?? null, turns: Math.max(1, turnPrompts(messages.slice(first)).length) };
 }

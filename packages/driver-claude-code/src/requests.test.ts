@@ -60,7 +60,7 @@ describe('what Claude Code asks', () => {
     expect(guarded.cards).toHaveLength(1);
   });
 
-  test('an answer says which call it is for and how long it holds, and a no carries what the user wrote', async () => {
+  test('an answer says which call it is for and how long it holds, and a refusal carries what the user wrote', async () => {
     expect(await asking({}).run('make')).toEqual({
       behavior: 'allow', updatedInput: { command: 'make' }, toolUseID: 'tu', decisionClassification: 'user_temporary',
     });
@@ -77,7 +77,7 @@ describe('what Claude Code asks', () => {
     expect(await asking({ approved: false, reason: 'Use the test database' }).run('make')).toEqual({
       behavior: 'deny', message: 'Use the test database', toolUseID: 'tu', decisionClassification: 'user_reject',
     });
-    // A yes that comes after the reply was stopped allows nothing.
+    // Approving after the reply was stopped allows nothing.
     const stopped = new AbortController();
     const late = asking({}, {
       open: async () => ({
@@ -88,7 +88,7 @@ describe('what Claude Code asks', () => {
     expect(await late.run('make')).toMatchObject({ behavior: 'deny', interrupt: true, decisionClassification: 'user_reject' });
   });
 
-  test("a server's question with a yes for the session is not asked again, but another one is", async () => {
+  test("a server's question that is approved for the session is not asked again, but another one is", async () => {
     const { cards, handlers } = asking({ scope: 'session' });
     const form = (choices: readonly string[]) => ({
       type: 'object', properties: { answer: { type: 'string', enum: choices } }, required: ['answer'],
@@ -101,7 +101,7 @@ describe('what Claude Code asks', () => {
     expect(cards).toHaveLength(1);
     await ask({ message: 'May I index another folder?' });
     await ask({ serverName: 'other' });
-    // The same question without such a yes is a new one.
+    // The same question without that choice is a new one.
     expect(await ask({ requestedSchema: form(['once', 'no']) })).toEqual({ action: 'accept', content: { answer: 'once' } });
     expect(cards).toHaveLength(4);
   });

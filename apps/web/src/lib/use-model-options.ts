@@ -39,8 +39,8 @@ export function useModelOptions(input: {
   readonly onError: (err: unknown) => void;
 }): ModelOptionsControl {
   const { client, session, programName, autonomyLevel, message, moment } = input;
-  const { driverId, acpAgentId } = input.program;
-  const program = `${driverId}:${acpAgentId ?? ''}`;
+  const { driverId, acpAgentId, accountId } = input.program;
+  const program = `${driverId}:${acpAgentId ?? ''}:${accountId ?? ''}`;
   const [known, setKnown] = useState<{ readonly program: string; readonly list: ProgramModels }>();
   const list = known?.program === program ? known.list : undefined;
   const isShown = session !== undefined && driverId !== 'native';
@@ -48,22 +48,22 @@ export function useModelOptions(input: {
   useEffect(() => {
     if (!client || !isShown) return;
     let isCurrent = true;
-    lastProgramModels((method, params, options) => client.call(method, params, options), { driverId, acpAgentId }).then(
+    lastProgramModels((method, params, options) => client.call(method, params, options), { driverId, acpAgentId, accountId }).then(
       (next) => { if (isCurrent) setKnown({ program, list: next }); },
       // The model picker says why a program gives no list.
       () => {},
     );
     return () => { isCurrent = false; };
-  }, [client, isShown, driverId, acpAgentId, program, moment]);
+  }, [client, isShown, driverId, acpAgentId, accountId, program, moment]);
 
   const refresh = useCallback((): void => {
     if (!client) return;
     void loadProgramModels(
       (method, params, options) => client.call(method, params, options),
-      { driverId, acpAgentId },
+      { driverId, acpAgentId, accountId },
       (next) => setKnown({ program, list: next }),
     ).catch(() => {});
-  }, [client, driverId, acpAgentId, program]);
+  }, [client, driverId, acpAgentId, accountId, program]);
 
   // What was picked shows at once; the service confirms it with the conversation it sends to every window.
   const [picked, setPicked] = useState<{ readonly sessionId: string; readonly options: readonly OptionValue[] }>();

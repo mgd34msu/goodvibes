@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
+  accountSettingKey,
   acpModel,
+  acpSelection,
   APPROVAL_SCOPES,
   boundToolOutput,
   describeToolOutput,
@@ -22,6 +24,7 @@ import {
   type FleetNodeRecord,
   type MessageRecord,
   type OptionValue,
+  type OwnTurnReason,
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessageRecord,
@@ -33,6 +36,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  ruleNoteId,
 } from '@goodvibes/contracts';
 import {
   checkOwnerApproval,
@@ -44,9 +48,12 @@ import {
   type KeptAnswer,
   type OwnerApproval,
   type RequestContext,
+  type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
 import { readTurnContinuation, type EventSink, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
+import { copyModelConversation } from './model-conversation.ts';
+import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -96,6 +103,7 @@ type NewSessionOptions = (session: {
   readonly driverId: DriverId;
   readonly model: string | undefined;
   readonly acpAgentId: string | undefined;
+  readonly accountId: string | undefined;
 }) => readonly OptionValue[];
 
 /** A message that waits keeps the options it was written with. */
@@ -116,6 +124,8 @@ export interface TurnExecutionContext {
   readonly explicitOwnerTurn: boolean;
   /** Set when GoodVibes itself asks to go on with work that was cut off. */
   readonly continuation?: TurnContinuation | undefined;
+  /** Set when the outside program went on by itself. */
+  readonly ownTurn?: OwnTurnReason | undefined;
   readonly signal: AbortSignal;
 }
 
@@ -125,6 +135,8 @@ export interface PreHookOutcome {
   readonly reason?: string | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
+  /** What the rules of hook packs say about a call that goes on. */
+  readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
 export interface PostHookOutcome {
@@ -253,6 +265,8 @@ export class SessionEngine {
   readonly policy: PolicyGate;
   private readonly activeAbortControllers = new Map<string, { readonly turnId: string; readonly controller: AbortController }>();
   private readonly stops = new Map<string, number>();
+  /** Turns being stopped for a message that was steered into them. */
+  private readonly steeredTurns = new Set<string>();
   private readonly outboxHandlers = new Map<
     string,
     {
@@ -279,6 +293,7 @@ export class SessionEngine {
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private newSessionOptions?: NewSessionOptions | undefined;
+  private ownTurns?: OwnTurnOwner | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private approvalTruthCallback?: ((info: {
@@ -331,6 +346,10 @@ export class SessionEngine {
   /** What a new session starts with for the model of its program, unless the one who makes it says so. */
   setNewSessionOptions(fn: NewSessionOptions): void {
     this.newSessionOptions = fn;
+  }
+
+  setOwnTurnOwner(owner: OwnTurnOwner): void {
+    this.ownTurns = owner;
   }
 
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
@@ -635,9 +654,9 @@ export class SessionEngine {
     return cleaned;
   }
 
-  /** The model last picked for a program, or the default model of GoodVibes' own agent. */
-  rememberedModel(driverId: DriverId, acpAgentId?: string): string | undefined {
-    const raw = this.sink.getSetting<unknown>(modelSettingKey(driverId, acpAgentId), null);
+  /** The model last picked for an account of a program, or the default model of GoodVibes' own agent. */
+  rememberedModel(driverId: DriverId, acpAgentId?: string, accountId?: string): string | undefined {
+    const raw = this.sink.getSetting<unknown>(modelSettingKey(driverId, acpAgentId, accountId), null);
     const model = typeof raw === 'string' && raw.trim().length > 0 && raw.trim().toLowerCase() !== 'auto'
       ? raw.trim()
       : undefined;
@@ -674,6 +693,12 @@ export class SessionEngine {
   // Sessions
   // -------------------------------------------------------------------------
 
+  /** The account last picked for a program. */
+  accountInUse(driverId: DriverId, acpAgentId?: string): string | undefined {
+    const picked = driverId === 'native' ? undefined : this.sink.getSetting<unknown>(accountSettingKey(driverId, acpAgentId), undefined);
+    return typeof picked === 'string' && picked.trim() ? picked.trim() : undefined;
+  }
+
   createSession(input: {
     readonly projectId: string;
     readonly parentSessionId?: string | undefined;
@@ -684,13 +709,20 @@ export class SessionEngine {
     readonly worktreePath?: string | undefined;
     readonly branchName?: string | undefined;
     readonly acpAgentId?: string | undefined;
+    /** Without it, the account last picked for the program; `null` for the one a program has by itself. */
+    readonly accountId?: string | null | undefined;
     /** A reply of the parent session starts it, as an agent. */
     readonly agent?: boolean | undefined;
   }): SessionRecord {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
-    const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, input.acpAgentId);
-    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId: input.acpAgentId }) ?? [];
+    const acpAgentId = input.acpAgentId ?? (driverId === 'acp' ? acpSelection(input.model).acpAgentId : undefined);
+    // An agent works on the account of the conversation that started it.
+    const starter = input.agent && input.parentSessionId ? this.sink.getSession(input.parentSessionId) : undefined;
+    const picked = starter?.driverId === driverId && driverId !== 'acp' ? starter.accountId : this.accountInUse(driverId, acpAgentId);
+    const accountId = input.accountId === undefined ? picked : input.accountId ?? undefined;
+    const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, acpAgentId, accountId);
+    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId, accountId }) ?? [];
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
@@ -699,6 +731,7 @@ export class SessionEngine {
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(options.length > 0 ? { options: [...options] } : {}),
+      ...(accountId ? { accountId } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branchName ? { branchName: input.branchName } : {}),
       status: 'idle',
@@ -737,6 +770,7 @@ export class SessionEngine {
       readonly driverId?: DriverId | undefined;
       readonly model?: string | null | undefined;
       readonly options?: readonly OptionValue[] | undefined;
+      readonly accountId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
@@ -749,6 +783,7 @@ export class SessionEngine {
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.driverId !== undefined ? { driverId: patch.driverId } : {}),
       ...(patch.options !== undefined ? { options: [...patch.options] } : {}),
+      ...(patch.accountId !== undefined ? { accountId: patch.accountId ?? undefined } : {}),
       ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
       ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
       updatedAt: Date.now(),
@@ -850,6 +885,34 @@ export class SessionEngine {
     return true;
   }
 
+  /**
+   * Shows a turn the outside program began by itself, or lets it wait behind the one that runs. Without
+   * `turnId` it waits; `undefined` when the session takes no turn any more.
+   */
+  startOwnTurn(sessionId: string, request: OwnTurnRequest): { readonly turnId?: string | undefined } | undefined {
+    const session = this.sink.getSession(sessionId);
+    if (!session || session.status === 'closed' || this.isSessionTerminated?.(sessionId)) return undefined;
+    const { messageId, driverId, reason, content } = request;
+    const known = this.sink.getMessage(messageId);
+    if (known) return { turnId: known.turnId };
+    const queued = this.sink.listQueued(sessionId);
+    if (queued.some((item) => item.id === messageId)) return {};
+    if (session.status === 'idle' && !session.activeTurnId && !this.isSessionPaused?.(sessionId)) {
+      return this.startTurnInternal(session, content, undefined, false, undefined, undefined, request);
+    }
+    const last = queued.at(-1);
+    this.sink.enqueueQueuedMessage({
+      id: messageId,
+      sessionId,
+      content,
+      writtenWith: { driverId, options: [] },
+      ownTurn: storedOwnTurn(reason),
+      position: last ? last.position + 1 : 0,
+      createdAt: Date.now(),
+    });
+    return {};
+  }
+
   steerMessage(
     sessionId: string,
     content: string,
@@ -879,6 +942,7 @@ export class SessionEngine {
     };
     // Event-sourced steer: queue.enqueued at position 0 shifts existing queued items atomically in EventSink
     this.sink.enqueueQueuedMessage(item, attachments);
+    if (session.activeTurnId) this.steeredTurns.add(session.activeTurnId);
     this.interruptTurn(sessionId);
     return { messageId: item.id, steered: true };
   }
@@ -889,21 +953,27 @@ export class SessionEngine {
     if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Queued message content cannot be empty');
-    const exists = this.sink.listQueued(sessionId).some((q) => q.id === itemId);
-    if (!exists) return false;
+    const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
+    if (!item) return false;
+    if (item.ownTurn) throw new Error('The program goes on with this by itself. It is not a message that can be edited.');
     this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: trimmed }, sessionId }]);
     return true;
   }
 
   deleteQueuedMessage(sessionId: string, itemId: string): boolean {
     if (this.sink.getSession(sessionId)?.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
-    if (!this.sink.listQueued(sessionId).some((q) => q.id === itemId)) return false;
+    const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
+    if (!item) return false;
     this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId }, sessionId }]);
+    if (item.ownTurn) this.ownTurns?.dropped(itemId);
     return true;
   }
 
-  /** Stop the running turn. */
+  /** Stop the running turn. What the program began by itself and still waits to be shown goes with it. */
   cancelTurn(sessionId: string): boolean {
+    if (this.sink.getSession(sessionId)?.status !== 'closed') {
+      for (const item of this.sink.listQueued(sessionId)) if (item.ownTurn?.isHeld) this.deleteQueuedMessage(sessionId, item.id);
+    }
     const stopped = this.interruptTurn(sessionId);
     if (stopped) this.stops.set(sessionId, this.stopCount(sessionId) + 1);
     return stopped;
@@ -921,6 +991,7 @@ export class SessionEngine {
       const activeSusp = this.sink.getActiveSuspension(sessionId);
       const active = this.activeAbortControllers.get(sessionId);
       const targetTurnId = active?.turnId ?? session.activeTurnId ?? activeSusp?.turnId;
+      if (session.activeTurnId) this.steeredTurns.delete(session.activeTurnId);
       if (active) active.controller.abort();
       this.denyPendingApprovalsForTurn(sessionId, undefined, 'Turn cancelled before approval');
       this.sink.cancelActiveSuspensions(sessionId);
@@ -946,11 +1017,12 @@ export class SessionEngine {
   private startTurnInternal(
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
-    continuation?: TurnContinuation,
+    continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>,
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
-    const userMessageId = dequeuedItemId ?? randomUUID();
+    const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? randomUUID();
+    const driverId = ownTurn?.driverId ?? session.driverId;
     const assistantMessageId = randomUUID();
     const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
     const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
@@ -962,8 +1034,9 @@ export class SessionEngine {
       id: userMessageId, sessionId: session.id, turnId,
       ...(parentMessage ? { parentId: parentMessage.id } : {}),
       ...(activeBranchId ? { branchId: activeBranchId } : {}),
-      role: 'user', content, driverId: session.driverId, deliveryState: 'sent',
+      role: 'user', content, driverId, deliveryState: 'sent',
       ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: [...resolvedAttachments] } : {}),
+      ...(ownTurn ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       createdAt: now, updatedAt: now,
     };
     const events: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> = [];
@@ -979,7 +1052,7 @@ export class SessionEngine {
           turnId,
           userMessageId,
           assistantMessageId,
-          driverId: session.driverId,
+          driverId,
           ...(activeBranchId ? { branchId: activeBranchId } : {}),
         },
         sessionId: session.id,
@@ -991,7 +1064,7 @@ export class SessionEngine {
             id: `session:${session.id}`,
             sessionId: session.id,
             kind: 'session',
-            driverId: session.driverId,
+            driverId,
             label: session.title,
             status: 'running',
             isBackgroundService: false,
@@ -1017,6 +1090,7 @@ export class SessionEngine {
           ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
           ...(options && options.length > 0 ? { options } : {}),
           ...(continuation ? { continuation } : {}),
+          ...(ownTurn ? { ownTurn: ownTurn.reason } : {}),
         },
       },
     ]);
@@ -1150,6 +1224,7 @@ export class SessionEngine {
           ...(error !== undefined ? { error } : {}),
           finishedAt: Date.now(),
           ...(kept ? { output: describeToolOutput(kept) } : {}),
+          ...(output?.files?.length ? { attachments: [...output.files] } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),
@@ -1184,16 +1259,10 @@ export class SessionEngine {
   addLateReply(sessionId: string, turnId: string, text: string): void {
     if (this.disposed || this.sink.isClosed() || this.getSessionUnavailableReason(sessionId)) return;
     const at = Date.now();
-    this.sink.commit([{
-      event: {
-        type: 'message.upserted',
-        message: {
-          id: randomUUID(), sessionId, turnId, role: 'assistant', content: text,
-          deliveryState: 'sent', createdAt: at, updatedAt: at,
-        },
-      },
-      sessionId,
-    }]);
+    this.sink.commit(this.sink.asNewestMessage({
+      id: randomUUID(), sessionId, turnId, role: 'assistant', content: text,
+      deliveryState: 'sent', createdAt: at, updatedAt: at,
+    }));
   }
 
   /**
@@ -1208,15 +1277,9 @@ export class SessionEngine {
     const id = randomUUID();
     const startedAt = Date.now();
     this.sink.commit([
-      {
-        event: {
-          type: 'message.upserted',
-          message: {
-            id, sessionId, turnId, role: 'assistant', content: '', deliveryState: 'streaming', tools: [], parts: [], createdAt: startedAt, updatedAt: startedAt,
-          },
-        },
-        sessionId,
-      },
+      ...this.sink.asNewestMessage({
+        id, sessionId, turnId, role: 'assistant', content: '', deliveryState: 'streaming', tools: [], parts: [], createdAt: startedAt, updatedAt: startedAt,
+      }),
       {
         event: {
           type: 'turn.tool_call',
@@ -1249,6 +1312,7 @@ export class SessionEngine {
           ...(result.error !== undefined ? { error: result.error } : {}),
           finishedAt,
           ...(kept ? { output: describeToolOutput(kept) } : {}),
+          ...(result.output?.files?.length ? { attachments: [...result.output.files] } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),
@@ -1394,9 +1458,13 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn cancelled before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
+    const isSteered = this.steeredTurns.delete(turnId) && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
-    this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent }, sessionId }, fleetUpdate.entry]);
+    this.sink.commit([
+      { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent, ...(isSteered ? { isSteered } : {}) }, sessionId },
+      fleetUpdate.entry,
+    ]);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
@@ -1419,10 +1487,21 @@ export class SessionEngine {
     if (this.isSessionTerminated?.(sessionId)) return false;
     const session = this.sink.getSession(sessionId);
     if (!session || session.status !== 'idle') return false;
-    const next = this.sink.listQueued(sessionId)[0];
-    if (!next) return false;
-    this.startTurnInternal(session, next.content, next.id, false, next.attachments);
-    return true;
+    for (const next of this.sink.listQueued(sessionId)) {
+      const { id: messageId, ownTurn: reason } = next;
+      if (!reason) {
+        this.startTurnInternal(session, next.content, messageId, false, next.attachments);
+        return true;
+      }
+      const driverId = this.sink.getQueuedChoice(messageId)?.driverId ?? session.driverId;
+      const ownTurn = this.ownTurns?.ready(sessionId, { messageId, driverId, reason, content: next.content });
+      if (ownTurn) {
+        this.startTurnInternal(session, ownTurn.content, messageId, false, undefined, undefined, ownTurn);
+        return true;
+      }
+      this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId: messageId }, sessionId }]);
+    }
+    return false;
   }
 
   private drainNextQueuedTurn(sessionId: string): void {
@@ -1499,6 +1578,7 @@ export class SessionEngine {
     let effectiveExactMatchFields = input.exactMatchFields;
     let effectiveStripQuotedFields = input.stripQuotedFields;
     let hookAdditionalContext: string | undefined;
+    let hookWarnings: readonly RuleWarning[] = [];
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const recordToolExecMeta = (): void => {
       const rawCmd = effectiveCommand ?? (typeof effectiveRawInput?.['command'] === 'string' ? effectiveRawInput['command'] : undefined);
@@ -1586,6 +1666,7 @@ export class SessionEngine {
         if (hookRes.additionalContext) {
           hookAdditionalContext = hookRes.additionalContext;
         }
+        hookWarnings = hookRes.warnings ?? [];
         if (hookRes.decision === 'ask') {
           hookRequestedAsk = true;
           hookAskReason = hookRes.reason ?? 'Pre-tool hook requested owner confirmation';
@@ -1671,6 +1752,10 @@ export class SessionEngine {
       });
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
+    // Once for a turn, however many calls a rule is about.
+    for (const { id, text } of [...hookWarnings, ...(decision.warnings ?? [])]) {
+      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: ruleNoteId(input.turnId, id), text, tone: 'plain' });
+    }
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
@@ -1965,7 +2050,7 @@ export class SessionEngine {
     const allowNetworkOnce = effectiveApproved && pending?.keep !== undefined && options?.allowNetworkOnce === true;
     const requestedScope: ApprovalScope = sessionClosed || allowNetworkOnce ? 'once' : (options?.scope ?? 'once');
     const offered = pending?.scopes ?? ['once'];
-    // A yes is never turned into a wider one than was asked for; the card stays open.
+    // An approval is never turned into a wider one than was asked for; the card stays open.
     if (effectiveApproved && !offered.includes(requestedScope) && !offered.includes('once')) {
       throw new Error('This agent offers only a lasting approval.');
     }
@@ -2064,6 +2149,7 @@ export class SessionEngine {
       driverId: src.driverId,
       ...(src.model !== undefined ? { model: src.model } : {}),
       options: src.options ?? [],
+      accountId: src.accountId ?? null,
       ...(resolvedWorktreePath ? { worktreePath: resolvedWorktreePath } : {}),
       ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
     });
@@ -2093,7 +2179,11 @@ export class SessionEngine {
       if (forkedResult.activeLeafId) forkEvents.push({ event: { type: 'session.updated', session: forkedResult }, sessionId: forked.id });
       this.sink.commit(forkEvents);
       this.sink.copyToolOutputs(sourceSessionId, forked.id);
+      copyModelConversation(this.sink.db, sourceSessionId, forked.id, idMap);
       this.sink.copyNotes(sourceSessionId, forked.id, idMap);
+    }
+    for (const root of this.sink.listSessionWorkspaces(sourceSessionId)) {
+      if (root.role === 'attached') this.sink.attachSessionWorkspace(forked.id, root);
     }
     // Propagate untrusted-content exposure, retained taint ledger, AND security sessionOverrides (including monotonic turnInputParty pin & permissionMode)
     const srcOverrides = this.getSessionOverrides(sourceSessionId);
@@ -2382,6 +2472,7 @@ export class SessionEngine {
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;
     const options = OptionValueSchema.array().safeParse(row.payload['options']).data;
     const continuation = readTurnContinuation(row.payload['continuation']);
+    const ownTurn = readOwnTurn(row.payload['ownTurn']);
     const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed' || session.status === 'suspended' || session.activeTurnId !== turnId) {
       this.sink.markOutboxDone(row.id);
@@ -2394,7 +2485,8 @@ export class SessionEngine {
     this.activeTurnEffectIds.set(turnKey, row.id);
     try {
       let effectivePrompt = prompt;
-      if (this.lifecycleHooks?.onPreTurn) {
+      // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.
+      if (this.lifecycleHooks?.onPreTurn && !ownTurn?.isHeld) {
         try {
           const project = this.sink.listProjects().find((p) => p.id === session.projectId);
           const hookRes = await this.lifecycleHooks.onPreTurn({
@@ -2451,6 +2543,7 @@ export class SessionEngine {
         ...(options ? { options } : {}),
         explicitOwnerTurn,
         ...(continuation ? { continuation } : {}),
+        ...(ownTurn ? { ownTurn } : {}),
         signal: controller.signal,
       });
       if (this.disposed || this.sink.isClosed()) return;
@@ -2491,7 +2584,7 @@ export class SessionEngine {
       const hasExecutedTools =
         this.turnsWithExecutedTools.has(SessionEngine.turnKey(sessionId, turnId))
         || ((this.sink.getMessage(assistantMessageId)?.tools?.length ?? 0) > 0);
-      const isRetryable = isTransientEffectError(error) && !hasExecutedTools;
+      const isRetryable = isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld;
       if (isRetryable) {
         const outcome = this.sink.retryOrDeadLetterOutbox(
           row.id,

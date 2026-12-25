@@ -382,6 +382,8 @@ export async function handlePluginSubcommand(input: {
   readonly managedPolicyPath?: string | undefined;
   readonly callDaemonRpc?: (<T>(method: string, params: Record<string, unknown>) => Promise<T>) | undefined;
   readonly withDaemonRpc?: (<T>(fn: (callRpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>) => Promise<T>) | undefined;
+  /** Has the service read the plugins again, when one is running. */
+  readonly reloadRunningService?: (() => Promise<void>) | undefined;
 }): Promise<number> {
   const { subArgs, cwd, dataDir, output, out, errOut } = input;
   const jsonFlag = readBooleanFlag(subArgs, ['--json']);
@@ -458,6 +460,17 @@ export async function handlePluginSubcommand(input: {
     if (input.withDaemonRpc) return input.withDaemonRpc(fn);
     if (input.callDaemonRpc) return fn(input.callDaemonRpc);
     throw new Error('Daemon RPC connection is unavailable.');
+  };
+
+  /** Tell that trust was changed, once a running service goes by it. */
+  const emitTrustChange = async (value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
+    let warning = '';
+    try {
+      await input.reloadRunningService?.();
+    } catch (err) {
+      warning = `The running service does not go by it yet (${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}). Run "goodvibes plugin reload".`;
+    }
+    emit({ ...value, ...(warning ? { warning } : {}) }, `${text}\n${warning ? `${warning}\n` : ''}`);
   };
 
   const action = (subArgs[0] ?? 'help').toLowerCase();
@@ -1423,7 +1436,7 @@ export async function handlePluginSubcommand(input: {
         if (!removed) {
           return emitError(`No trust record for "${sanitizeDisplayText(pos[1])}".`, 1, 'not_found');
         }
-        emit({ ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".\n`);
+        await emitTrustChange({ ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
         return 0;
       } catch (err) {
         return emitError(`Failed to revoke trust: ${err instanceof Error ? err.message : String(err)}`, 1, 'trust_revoke_failed');
@@ -1626,9 +1639,9 @@ export async function handlePluginSubcommand(input: {
         ...(codeVerified !== undefined ? { codeVerified } : {}),
         ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
-      emit(
+      await emitTrustChange(
         { ok: true, record },
-        `Set trust for "${sanitizeDisplayText(id)}" to "${tier}"${record.contentDigest ? ` (bound ${sanitizeDisplayText(record.contentDigest.slice(0, 19))})` : ''}.\n`,
+        `Set trust for "${sanitizeDisplayText(id)}" to "${tier}"${record.contentDigest ? ` (bound ${sanitizeDisplayText(record.contentDigest.slice(0, 19))})` : ''}.`,
       );
       return 0;
     } catch (err) {

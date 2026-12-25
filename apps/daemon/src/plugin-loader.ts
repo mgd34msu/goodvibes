@@ -298,6 +298,8 @@ export interface DaemonPluginHostOptions {
   readonly getWorkspaceRoot?: (() => string | undefined) | undefined;
   readonly resolveSessionWorkspaceRoot?: ((sessionId: string) => string | undefined) | undefined;
   readonly resolveProjectWorkspaceRoot?: ((projectId: string) => string | undefined) | undefined;
+  /** The folders attached to a session besides its own; the paths in the rules of packs count from each. */
+  readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
   readonly allowUnverifiedTrusted?: boolean | undefined;
   readonly timeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
@@ -323,6 +325,15 @@ export interface DaemonPluginHostOptions {
   /** Active GoodVibes daemon semver used to enforce manifest `minRuntimeVersion`. */
   readonly runtimeVersion?: string | undefined;
 }
+
+/** What the `action` of a policy pack's rule means; a rule without one stops the call. */
+const PACK_RULE_ACTIONS: ReadonlyMap<string, PolicyPackRule['action']> = new Map([
+  ['deny', 'deny'],
+  ['block', 'deny'],
+  ['ask', 'ask'],
+  ['warn', 'warn'],
+  ['allow', 'allow'],
+]);
 
 const MAX_RETAINED_LOGS = 200;
 const MAX_RETAINED_UI_NOTIFICATIONS = 100;
@@ -938,6 +949,7 @@ export class DaemonPluginHost {
         onActivatePolicyPackBundle: (bundle) => this.handleActivatePolicyPackBundle(bundle),
         onDeactivatePolicyPackBundle: (bundleId) => this.handleDeactivatePolicyPackBundle(bundleId),
         log: (pluginId, level, message) => this.recordLog(pluginId, level, message),
+        attachedFoldersOf: options.attachedFoldersOf,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
         checkNeverRun: (command, cwd) => {
           const policyGate = this.getPolicyGate?.();
@@ -1258,40 +1270,37 @@ export class DaemonPluginHost {
           pushNeverRun(pattern, label);
           continue;
         }
-        const toolName = typeof rule['toolName'] === 'string' && rule['toolName'].trim()
-          ? rule['toolName'].trim()
-          : typeof rule['tool'] === 'string' && rule['tool'].trim()
-            ? rule['tool'].trim()
-            : undefined;
-        if (toolName && (action === 'allow' || action === 'deny' || action === 'block' || action === 'ask')) {
-          if (action === 'allow' && trustTier !== 'trusted') {
-            this.recordLog(
-              bundle.id,
-              'warn',
-              `Refused "allow" rule for tool "${toolName}" in limited policy-pack "${bundle.id}"; only restrictive rules are allowed.`,
-            );
-            continue;
-          }
-          const ruleId = `ppack_${bundle.id}_${ruleSeq}`;
-          const commandPrefix = typeof rule['commandPrefix'] === 'string' && rule['commandPrefix'].trim()
-            ? rule['commandPrefix'].trim()
-            : undefined;
-          const pathPrefix = typeof rule['pathPrefix'] === 'string' && rule['pathPrefix'].trim()
-            ? rule['pathPrefix'].trim()
-            : undefined;
-          const reason = typeof rule['reason'] === 'string' && rule['reason'].trim()
-            ? rule['reason'].trim()
-            : undefined;
-          packRules.push({
-            id: ruleId,
-            scope: 'always',
-            toolName,
-            ...(commandPrefix ? { commandPrefix } : {}),
-            ...(pathPrefix ? { pathPrefix } : {}),
-            action: action === 'allow' ? 'allow' : action === 'ask' ? 'ask' : 'deny',
-            ...(reason ? { reason } : {}),
-          });
+        const text = (key: string): string | undefined => {
+          const value = rule[key];
+          return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+        };
+        const commandPrefix = text('commandPrefix');
+        const pathPrefix = text('pathPrefix');
+        const reason = text('reason') ?? text('message');
+        const namedTool = text('toolName') ?? text('tool');
+        const toolName = namedTool ?? text('toolPattern') ?? (commandPrefix || pathPrefix ? '*' : undefined);
+        const meant = PACK_RULE_ACTIONS.get(action);
+        if (!toolName || !meant) {
+          this.recordLog(bundle.id, 'warn', `Rule ${ruleSeq} of policy-pack "${bundle.id}" names no tool, command or path, or an unknown action, and has no effect.`);
+          continue;
         }
+        if (meant === 'allow' && (trustTier !== 'trusted' || !namedTool)) {
+          this.recordLog(
+            bundle.id,
+            'warn',
+            `Refused "allow" rule for tool "${toolName}" in ${trustTier} policy-pack "${bundle.id}"; only restrictive rules are allowed.`,
+          );
+          continue;
+        }
+        packRules.push({
+          id: `ppack_${bundle.id}_${ruleSeq}`,
+          scope: 'always',
+          toolName,
+          ...(commandPrefix ? { commandPrefix } : {}),
+          ...(pathPrefix ? { pathPrefix } : {}),
+          action: meant,
+          ...(reason ? { reason } : {}),
+        });
       }
 
       // Apply strictly into PolicyGate's volatile ephemeral policy-pack overlay (NEVER SQLite `permission_rules` or user `permissions.neverRun`!)
@@ -1312,7 +1321,10 @@ export class DaemonPluginHost {
         }
       }
       try {
-        policyGate.setPolicyPackRules(bundle.id, packRules, validNeverRun, { trustTier });
+        policyGate.setPolicyPackRules(bundle.id, packRules, validNeverRun, {
+          trustTier,
+          attachedFoldersOf: this.hostOptions.attachedFoldersOf,
+        });
       } catch (err) {
         this.activatedPolicyPackBundles.delete(bundle.id);
         this.recordLog(

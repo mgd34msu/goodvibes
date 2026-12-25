@@ -1,7 +1,9 @@
 /** Signing in to the outside programs from a client: how an account stands, and how a sign-in goes on. */
 import {
+  FIRST_ACCOUNT,
   isSignInOver,
   programKey,
+  type AccountRef,
   type DriverId,
   type ProgramAccountStatus,
   type ProgramServerChoice,
@@ -26,15 +28,12 @@ function accountParams({ driverId, acpAgentId, profileId }: ProgramAccountRef): 
   return { driverId, ...(acpAgentId ? { acpAgentId } : {}), ...(profileId ? { profileId } : {}) };
 }
 
-/** The outside programs whose account a client shows; whether one is installed shows with its account. */
-export async function listProgramAccounts(call: ProgramRpcCall, drivers: readonly { readonly id: DriverId }[]): Promise<readonly ProgramAccountRef[]> {
-  const programs = drivers.filter(({ id }) => id !== 'native' && id !== 'acp').map(({ id }): ProgramAccountRef => ({ driverId: id }));
-  const { agents } = await call('acp.agents.list', {}) as { agents: readonly { readonly id: string }[] };
-  return [...programs, ...agents.map(({ id }): ProgramAccountRef => ({ driverId: 'acp', acpAgentId: id }))];
+export function signInRef({ driverId, acpAgentId, id }: AccountRef): ProgramAccountRef {
+  return { driverId, ...(acpAgentId ? { acpAgentId } : {}), profileId: id };
 }
 
-export function programAccountKey({ driverId, acpAgentId }: ProgramAccountRef): string {
-  return programKey(driverId, acpAgentId);
+export function programAccountKey({ driverId, acpAgentId, profileId }: ProgramAccountRef): string {
+  return `${programKey(driverId, acpAgentId)} ${profileId ?? FIRST_ACCOUNT}`;
 }
 
 export async function loadProgramAccount(call: ProgramRpcCall, account: ProgramAccountRef): Promise<ProgramAccountStatus> {

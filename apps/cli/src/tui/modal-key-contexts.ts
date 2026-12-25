@@ -134,8 +134,25 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     actions: [
       { id: 'sessions.switch', label: 'Switch to session', defaultBindings: ['enter'] },
       { id: 'sessions.new', label: 'Create new session', defaultBindings: ['ctrl+n'] },
+      { id: 'sessions.import', label: 'Import conversations', defaultBindings: ['ctrl+o'] },
       { id: 'sessions.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
       { id: 'sessions.close', label: 'Close Sessions', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.import',
+    title: 'Import conversations',
+    actions: [
+      { id: 'import.import', label: 'Import, or open one that is here', defaultBindings: ['enter'] },
+      { id: 'import.select', label: 'Select several', defaultBindings: ['tab'] },
+      { id: 'import.select-all', label: 'Select all shown', defaultBindings: ['ctrl+a'] },
+      { id: 'import.previous-program', label: 'Previous program', defaultBindings: ['left'] },
+      { id: 'import.next-program', label: 'Next program', defaultBindings: ['right'] },
+      { id: 'import.folders', label: 'This folder or all folders', defaultBindings: ['ctrl+f'] },
+      { id: 'import.delete', label: 'Delete in the program', defaultBindings: ['ctrl+d'] },
+      { id: 'import.again', label: 'Ask the program again', defaultBindings: ['ctrl+r'] },
+      { id: 'import.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
+      { id: 'import.close', label: 'Close Import conversations', defaultBindings: ['escape'] },
     ],
   },
   {
@@ -206,7 +223,19 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Agent Drivers & Harnesses',
     actions: [
       { id: 'drivers.select', label: 'Switch active driver', defaultBindings: ['enter'] },
+      { id: 'drivers.accounts', label: 'Open the accounts and settings of the program', defaultBindings: ['a'] },
+      { id: 'drivers.import', label: 'Import conversations', defaultBindings: ['o'] },
       { id: 'drivers.close', label: 'Close Drivers', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.program-accounts',
+    title: 'Accounts of Other Programs',
+    actions: [
+      { id: 'program-accounts.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
+      { id: 'program-accounts.turn', label: 'Turn the selected account on or off', defaultBindings: ['space'] },
+      { id: 'program-accounts.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'program-accounts.back', label: 'Back / close', defaultBindings: ['escape'] },
     ],
   },
   {

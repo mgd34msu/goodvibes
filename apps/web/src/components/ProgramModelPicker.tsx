@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Cpu, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import {
   groupProgramModels,
+  hasAccountChoice,
   loadProgramModels,
   unlistedProgramModel,
+  type AccountChoice,
   type GoodVibesClient,
   type ModelOptionsView,
   type ProgramChoice,
@@ -11,24 +13,36 @@ import {
 import { acpSelection, findProgramModel, THINKING_OPTION, type ProgramModels } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { AccountMark } from './AccountParts.tsx';
 
 /** The model picker of a conversation an outside program answers: only what that program lists for its account. */
 export function ProgramModelPicker(props: {
   readonly client: GoodVibesClient | null;
   readonly program: ProgramChoice;
+  /** The accounts of the program; one alone is not shown. */
+  readonly accounts?: readonly AccountChoice[] | undefined;
   readonly programName: string;
   readonly currentModel: string | undefined;
   readonly onClose: () => void;
   /** Without a model, the program's own default runs. */
-  readonly onSelectModel: (modelId: string | undefined) => void;
+  readonly onSelectModel: (modelId: string | undefined, accountId: string | undefined) => void;
   /** What can be set for the model of the conversation. */
   readonly options: ModelOptionsView | undefined;
   readonly onChooseOption: (id: string, value: string | null) => void;
   readonly onOpenOptions: () => void;
-  readonly onSignIn: () => void;
+  readonly onSignIn: (accountId: string | undefined) => void;
 }) {
-  const { client, programName, currentModel, onClose, onSelectModel, options, onChooseOption, onOpenOptions, onSignIn } = props;
+  const { client, onClose, onSelectModel, onChooseOption, onOpenOptions, onSignIn } = props;
   const { driverId, acpAgentId } = props.program;
+  const [lookedAt, setLookedAt] = useState<string>();
+  const accountId = lookedAt ?? props.program.accountId;
+  const accounts = props.accounts && hasAccountChoice(props.accounts) ? props.accounts : [];
+  const chosen = accounts.find(({ account }) => account.id === accountId);
+  const programName = chosen?.account.name ?? props.programName;
+  // What is set belongs to the account the conversation is with.
+  const isCurrentAccount = accountId === props.program.accountId;
+  const currentModel = isCurrentAccount ? props.currentModel : undefined;
+  const options = isCurrentAccount ? props.options : undefined;
   const [list, setList] = useState<ProgramModels | undefined>(undefined);
   const [isAsking, setIsAsking] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -43,7 +57,7 @@ export function ProgramModelPicker(props: {
     setLoadError('');
     void loadProgramModels(
       (method, params, options) => client.call(method, params, options),
-      { driverId, acpAgentId },
+      { driverId, acpAgentId, accountId },
       (next, stillAsking) => {
         if (loadRef.current !== turn) return;
         setList(next);
@@ -55,15 +69,20 @@ export function ProgramModelPicker(props: {
       setLoadError(errMsg(err));
       setIsAsking(false);
     });
-  }, [client, driverId, acpAgentId]);
+  }, [client, driverId, acpAgentId, accountId]);
 
+  const isBlocked = chosen?.blocked !== undefined;
   useEffect(() => {
     setList(undefined);
+    if (isBlocked) {
+      setIsAsking(false);
+      return undefined;
+    }
     load(false);
     return () => {
       loadRef.current += 1;
     };
-  }, [load]);
+  }, [load, isBlocked]);
 
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -77,7 +96,7 @@ export function ProgramModelPicker(props: {
   const thinking = options?.groups.find(({ id }) => id === THINKING_OPTION);
 
   const select = (modelId: string | undefined): void => {
-    onSelectModel(modelId);
+    onSelectModel(modelId, accountId);
     onClose();
   };
 
@@ -120,6 +139,29 @@ export function ProgramModelPicker(props: {
           </div>
         </div>
 
+        {accounts.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 16px 0' }}>
+            <div className="gv-row-wrap" role="group" aria-label="Account">
+              {accounts.map(({ account, mark, note, blocked }) => (
+                <button
+                  key={account.id}
+                  type="button"
+                  aria-pressed={account.id === accountId}
+                  className={`gv-btn ${account.id === accountId ? 'gv-btn-accent' : ''}`}
+                  title={blocked ?? note}
+                  onClick={() => setLookedAt(account.id)}
+                >
+                  <AccountMark mark={mark} color={account.id === accountId ? undefined : account.color} /> {account.name}
+                </button>
+              ))}
+            </div>
+            {(chosen?.blocked ?? chosen?.note) && (
+              <span role="status" style={{ fontSize: 12, color: chosen?.blocked ? 'var(--warn)' : 'var(--text-3)' }}>{chosen?.blocked ?? chosen?.note}</span>
+            )}
+          </div>
+        )}
+
+        {isBlocked ? <div style={{ height: 12 }} /> : (<>
         <div className="gv-palette-input-row" style={{ padding: '10px 16px' }}>
           <Search size={15} />
           <input
@@ -136,7 +178,7 @@ export function ProgramModelPicker(props: {
               <span>{problem}{list?.models.length ? ' This is the last list it gave.' : ''}</span>
               <span className="gv-row">
                 {list?.problem?.canSignIn && (
-                  <button type="button" className="gv-btn gv-btn-accent" onClick={() => { onClose(); onSignIn(); }}>Sign in</button>
+                  <button type="button" className="gv-btn gv-btn-accent" onClick={() => { onClose(); onSignIn(accountId); }}>Sign in</button>
                 )}
                 <button type="button" className="gv-btn" disabled={isAsking} onClick={() => load(true)}>Retry</button>
               </span>
@@ -185,6 +227,7 @@ export function ProgramModelPicker(props: {
             <button type="submit" className="gv-btn gv-btn-accent">Use</button>
           </form>
         </div>
+        </>)}
 
         {options && (
           <div className="gv-model-picker-footer">

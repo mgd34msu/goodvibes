@@ -78,6 +78,8 @@ export interface ProgramAccountStatus {
   readonly acpAgentId?: string | undefined;
   readonly profileId?: string | undefined;
   readonly name: string;
+  /** Of the program. */
+  readonly version?: string | undefined;
   /** `unknown`: the program cannot say it, and no sign-in was seen yet. `not-needed`: it works without one. */
   readonly state: 'signed-in' | 'signed-out' | 'not-needed' | 'unknown' | 'not-installed';
   readonly email?: string | undefined;

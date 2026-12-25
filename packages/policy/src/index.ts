@@ -175,6 +175,7 @@ export {
   type RequestContext,
   type PolicyRuleStore,
   type RememberedRule,
+  type RuleWarning,
 } from './policy-types.ts';
 
 export {

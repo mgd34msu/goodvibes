@@ -1,8 +1,18 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { z } from 'zod';
-import { DriverIdSchema, effortSettingKey, type DriverId, type ModuleContext, type ProgramModels, unrefTimer } from '@goodvibes/contracts';
+import {
+  arrangeModels,
+  DriverIdSchema,
+  effortSettingKey,
+  FIRST_ACCOUNT,
+  joinCommandLine,
+  type DriverId,
+  type ModuleContext,
+  type ProgramModels,
+  unrefTimer,
+} from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -52,6 +62,7 @@ import {
   validateWorkspacePath,
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
+import { savedMcpFolder } from './daemon-migrations.ts';
 import {
   findUntrustedMcpSecretRef,
   normalizeMcpUrlForComparison,
@@ -64,7 +75,8 @@ import {
   registerPluginAdminRpcs,
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
-import { programProfileId } from './turn-driver.ts';
+import { askedAccount, programProfileId } from './turn-driver.ts';
+import { projectFolderFor } from './work-project.ts';
 
 const mcpOAuthFlowMeta = new WeakMap<
   PendingMcpOAuthFlow,
@@ -122,6 +134,7 @@ export function registerProviderRpcs(
     drivers,
     nativeDriver,
     harnessProviderService,
+    programAccounts,
     programSetups,
     pluginHost,
     live,
@@ -212,7 +225,10 @@ export function registerProviderRpcs(
         ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
         : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused && isDriverAllowedByManagedPolicy(d.id));
       const results = await Promise.all(
-        targets.map((d) => harnessProviderService.getUsage(d.id, { profileId: p?.profileId, forceRefresh: p?.forceRefresh })),
+        targets.map((d) => harnessProviderService.getUsage(d.id, {
+          profileId: p?.profileId === FIRST_ACCOUNT ? undefined : p?.profileId,
+          forceRefresh: p?.forceRefresh,
+        })),
       );
       return { usage: results };
     },
@@ -282,13 +298,21 @@ export function registerProviderRpcs(
       /** The last list, at once and without asking the program. */
       saved: z.boolean().optional(),
       forceRefresh: z.boolean().optional(),
+      /** Also the models the user hid. */
+      hidden: z.boolean().optional(),
     }),
     handler: async (p): Promise<ProgramModels> => {
       assertDriverAllowedByManagedPolicy(p.driverId);
-      const account = { acpAgentId: p.acpAgentId, profileId: p.profileId ?? programProfileId(sink, p.driverId) };
-      const list = p.saved
+      const account = askedAccount(sink, p);
+      const found = p.saved
         ? harnessProviderService.savedModels(p.driverId, account)
         : await harnessProviderService.getModels(p.driverId, { ...account, forceRefresh: p.forceRefresh });
+      const name = account.profileId && programAccounts.accountName(p.driverId, account);
+      const list = {
+        ...found,
+        models: [...arrangeModels(found.models, programAccounts.models(p.driverId, account), p.hidden)],
+        ...(name && found.problem?.reason === 'not-signed-in' ? { problem: { ...found.problem, message: `${name} is not signed in.` } } : {}),
+      };
       const effort = sink.getSetting<string | null>(effortSettingKey(p.driverId, p.acpAgentId), null)
         ?? sink.getSetting<string | null>('model.reasoningEffort', null);
       return effort ? { ...list, effort } : list;
@@ -360,29 +384,22 @@ export function registerProviderRpcs(
         url: string | null | undefined,
         command: readonly string[] | null | undefined,
       ): string => {
-        if (url) {
-          try {
-            const u = new URL(url);
-            return redactLocalText(`${u.origin}${u.pathname}`, secretValues);
-          } catch {
-            return redactLocalText(url, secretValues);
-          }
-        }
-        if (command && command.length > 0) {
-          return redactLocalText(command.join(' '), secretValues);
-        }
-        return '';
+        if (url) return redactLocalText(url, secretValues);
+        return redactLocalText(joinCommandLine(command ?? []), secretValues);
       };
 
       const servers: Array<{
         readonly id: string;
         readonly transport: 'stdio' | 'http' | 'sse';
         readonly target: string;
+        /** The folder of the only project it is for; absent when it is for every project. */
+        readonly project?: string | undefined;
         readonly status: 'connected' | 'reconnecting' | 'offline';
         readonly lastError?: string | undefined;
         readonly lastAttemptAt?: number | undefined;
         readonly nextRetryAt?: number | undefined;
         readonly attemptCount: number;
+        readonly changedTools?: readonly string[] | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
         readonly digest: string;
@@ -390,13 +407,18 @@ export function registerProviderRpcs(
 
       for (const [id, entry] of mcpClients.entries()) {
         const connState = daemon.mcpServerStates?.get(id);
+        entry.client.checkIsAlive(30_000);
         servers.push({
           id,
           transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
           target: formatRedactedTarget(entry.client.config.url, entry.client.config.command),
-          status: 'connected',
+          ...(entry.project ? { project: entry.project } : {}),
+          status: connState?.status ?? 'connected',
+          ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
           ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
-          attemptCount: 0,
+          ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
+          ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
+          attemptCount: connState?.attemptCount ?? 0,
           toolCount: entry.toolNames.length,
           tools: entry.toolNames,
           digest: entry.client.getToolsDigest() ?? '',
@@ -410,6 +432,7 @@ export function registerProviderRpcs(
           readonly command_json: string | null;
           readonly url: string | null;
           readonly expected_digest: string | null;
+          readonly project: string;
         }> = [];
         try {
           persistedRows = sink.db
@@ -420,9 +443,10 @@ export function registerProviderRpcs(
                 command_json: string | null;
                 url: string | null;
                 expected_digest: string | null;
+                project: string;
               },
               []
-            >('SELECT id, transport, command_json, url, expected_digest FROM mcp_servers')
+            >('SELECT id, transport, command_json, url, expected_digest, project FROM mcp_servers')
             .all();
         } catch {
           persistedRows = [];
@@ -449,10 +473,12 @@ export function registerProviderRpcs(
             id: row.id,
             transport,
             target: formatRedactedTarget(row.url, cmd),
+            ...(row.project ? { project: row.project } : {}),
             status,
             ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
             ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
             ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
+            ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
             attemptCount: connState?.attemptCount ?? 0,
             toolCount: 0,
             tools: [],
@@ -463,6 +489,31 @@ export function registerProviderRpcs(
 
       return { servers };
     },
+  });
+
+  const removeMcpServer = (id: string): Promise<{ readonly removed: boolean }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+      throw new Error('Daemon shutting down');
+    }
+    daemon.cancelMcpReconnect?.(id);
+    daemon.mcpServerStates?.delete(id);
+    for (const [st, flow] of [...pendingMcpOAuthFlows.entries()]) {
+      if (flow.serverId === id) pendingMcpOAuthFlows.delete(st);
+    }
+    const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
+    const headersDeleted = secrets.delete(`mcp.${id}.headers`);
+    const envDeleted = secrets.delete(`mcp.${id}.env`);
+    const oauthDeleted = secrets.delete(mcpOAuthSecretKey(id));
+    const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
+    const entry = mcpClients.get(id);
+    if (!entry) return { removed: dbDeleted || secretsDeleted };
+    mcpClients.delete(id);
+    for (const name of entry.toolNames) tools.unregister(name);
+    // A removed server goes at once, also from a program whose turn is left running.
+    daemon.execution?.mcpGateway.revokeByServer(id);
+    await daemon.evictExternalDriverSessionsForMcpChange();
+    await entry.client.stop().catch(() => {});
+    return { removed: true };
   });
 
   ctx.registerRpc({
@@ -481,10 +532,37 @@ export function registerProviderRpcs(
       boundary: z.enum(['host-allowed', 'required']).optional(),
       isolateNetwork: z.boolean().optional(),
       expectedToolsDigest: z.string().optional(),
-      replace: z.boolean().optional(),
+      project: z.string().optional().describe('Folder of the only project that gets its tools; empty for every project'),
+      replace: z.boolean().optional().describe('Change the saved server; what is not named stays as it is'),
+      renames: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional()
+        .describe('The saved server that gets this name, with its sign-in and everything else that is not named'),
     }),
-    handler: async (p) => daemon.connectAndPersistMcpServer(p),
+    handler: async (p) => {
+      const oldId = p.renames === p.id ? undefined : p.renames;
+      const saved = await daemon.connectAndPersistMcpServer({
+        ...p,
+        renames: oldId,
+        ...(p.project ? { project: projectFolderFor(sink, validateWorkspacePath(p.project)) } : {}),
+        keepsTheRest: true,
+      });
+      if (oldId) await removeMcpServer(oldId);
+      return saved;
+    },
   });
+
+  /** The name for a server of this project's .mcp.json; nothing when it is there and connected. */
+  const nameForProjectServer = (id: string, project: string): string | undefined => {
+    const folder = basename(project).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 24) || 'project';
+    for (let count = 0; ; count += 1) {
+      const ending = count === 0 ? '' : `-${folder}${count === 1 ? '' : `-${count}`}`;
+      const name = `${id.slice(0, 64 - ending.length)}${ending}`;
+      const saved = sink.db.query<{ project: string }, [string]>('SELECT project FROM mcp_servers WHERE id = ?').get(name);
+      const connected = mcpClients.get(name);
+      if (!saved && !connected) return name;
+      const owner = connected ? connected.project : saved?.project;
+      if (!owner || owner === project) return connected ? undefined : name;
+    }
+  };
 
   ctx.registerRpc({
     method: 'mcp.servers.importProjectConfig',
@@ -525,6 +603,7 @@ export function registerProviderRpcs(
       const parsedCfg = ProjectMcpConfigSchema.parse(JSON.parse(rawCfgText));
       const imported: string[] = [];
       const warnings: string[] = [];
+      const project = projectFolderFor(sink, safeRoot);
       for (const [id, spec] of Object.entries(parsedCfg.mcpServers ?? {})) {
         if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
           warnings.push(`Skipped invalid MCP server ID "${id}"`);
@@ -557,20 +636,23 @@ export function registerProviderRpcs(
           );
           continue;
         }
-        if (mcpClients.has(id)) continue;
+        const name = nameForProjectServer(id, project);
+        if (name === undefined) continue;
         try {
           const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
           await daemon.connectAndPersistMcpServer({
-            id,
+            id: name,
             transport: spec.url ? 'http' : 'stdio',
             command,
             url: spec.url,
             headers: spec.headers,
             env: spec.env,
             cwd: safeRoot,
+            project,
             useBubblewrap: true,
           });
-          imported.push(id);
+          imported.push(name);
+          if (name !== id) warnings.push(`${id}: saved as ${name}, because another project has a server called ${id}`);
         } catch (err) {
           warnings.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -592,30 +674,7 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Disconnect an MCP server, remove persisted config & secrets, and unregister its tools',
     inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
-    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async () => {
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      daemon.cancelMcpReconnect?.(p.id);
-      daemon.mcpServerStates?.delete(p.id);
-      for (const [st, flow] of [...pendingMcpOAuthFlows.entries()]) {
-        if (flow.serverId === p.id) pendingMcpOAuthFlows.delete(st);
-      }
-      const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(p.id).changes > 0;
-      const headersDeleted = secrets.delete(`mcp.${p.id}.headers`);
-      const envDeleted = secrets.delete(`mcp.${p.id}.env`);
-      const oauthDeleted = secrets.delete(mcpOAuthSecretKey(p.id));
-      const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
-      const entry = mcpClients.get(p.id);
-      if (!entry) return { removed: dbDeleted || secretsDeleted };
-      mcpClients.delete(p.id);
-      for (const name of entry.toolNames) tools.unregister(name);
-      // A removed server goes at once, also from a program whose turn is left running.
-      daemon.execution?.mcpGateway.revokeByServer(p.id);
-      await daemon.evictExternalDriverSessionsForMcpChange();
-      await entry.client.stop().catch(() => {});
-      return { removed: true };
-    }),
+    handler: async (p) => removeMcpServer(p.id),
   });
 
   ctx.registerRpc({
@@ -660,6 +719,7 @@ export function registerProviderRpcs(
         const transport: 'stdio' | 'http' | 'sse' =
           liveClient?.client.config.transport
           ?? (persisted?.transport === 'sse' ? 'sse' : persisted?.transport === 'http' ? 'http' : 'stdio');
+        const savedFolder = savedMcpFolder(liveClient?.client.config.cwd ?? persisted?.cwd);
         const url = liveClient?.client.config.url ?? persisted?.url ?? undefined;
         const command = liveClient?.client.config.command
           ?? (persisted?.command_json ? (JSON.parse(persisted.command_json) as string[]) : undefined);
@@ -752,7 +812,7 @@ export function registerProviderRpcs(
           };
           const savedOAuthToken = loadLatestOAuthToken() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();
-          const effectiveCwd = liveClient?.client.config.cwd ?? persisted?.cwd ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
+          const effectiveCwd = savedFolder ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
           const effectiveBoundary: 'host-allowed' | 'required' | undefined =
             requireOsContainment ? 'required' : (liveClient?.client.config.boundary ?? persistedBoundary);
           const effectiveUseBubblewrap = requireOsContainment
@@ -832,7 +892,7 @@ export function registerProviderRpcs(
               ...(command !== undefined ? { command } : {}),
               ...(!persisted && liveHeaders !== undefined ? { headers: liveHeaders } : {}),
               ...(!persisted && liveEnv !== undefined ? { env: liveEnv } : {}),
-              cwd: liveClient?.client.config.cwd ?? persisted?.cwd ?? ensurePrivateSafeTmpCwd('goodvibes-mcp'),
+              cwd: savedFolder,
               expectedToolsDigest: repinnedDigest,
               hasExplicitToolsPin: liveClient?.hasExplicitToolsPin ?? (persisted?.explicit_tools_pin === 1),
               useBubblewrap: liveClient?.client.config.useBubblewrap ?? (persisted ? persisted.use_bubblewrap !== 0 : true),

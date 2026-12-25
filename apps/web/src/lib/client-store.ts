@@ -1,7 +1,8 @@
-import { createContext, useContext, useRef, useSyncExternalStore } from 'react';
+import { createContext, useContext, useMemo, useRef, useSyncExternalStore } from 'react';
 import {
   backgroundWorkLine,
   createInitialClientState,
+  elsewhereLine,
   isStopping,
   suggestedNextMessage,
   type ClientRuntimeState,
@@ -21,12 +22,15 @@ import type {
   PreviewTargetRecord,
   ProjectRecord,
   QueuedMessageRecord,
+  SessionNote,
   SessionRecord,
   TurnUsage,
 } from '@goodvibes/contracts';
+import { isRuleNote } from '@goodvibes/contracts/message-parts';
 
 const EMPTY_MESSAGES: readonly MessageRecord[] = Object.freeze([]);
 const EMPTY_QUEUED: readonly QueuedMessageRecord[] = Object.freeze([]);
+const EMPTY_NOTES: readonly SessionNote[] = Object.freeze([]);
 
 type StoreListener = () => void;
 
@@ -286,11 +290,30 @@ export function useOlderMessageCount(store: ClientStore, sessionId: string | und
   return useClientStore(store, (s) => (sessionId ? (s.olderMessagesBySession?.[sessionId] ?? 0) : 0));
 }
 
+export function useSessionNotes(store: ClientStore, sessionId: string | undefined): readonly SessionNote[] {
+  return useClientStore(store, (s) => (sessionId ? (s.notesBySession?.[sessionId] ?? EMPTY_NOTES) : EMPTY_NOTES));
+}
+
 export function useSessionQueued(
   store: ClientStore,
   sessionId: string | undefined,
 ): readonly QueuedMessageRecord[] {
   return useClientStore(store, (s) => (sessionId ? (s.queuedBySession[sessionId] ?? EMPTY_QUEUED) : EMPTY_QUEUED));
+}
+
+/** What rules of packs had to say in a session, by the message it is shown after. */
+export function useRuleNotes(store: ClientStore, sessionId: string | undefined): ReadonlyMap<string, readonly string[]> {
+  const notes = useClientStore(store, (s) => (sessionId ? s.notesBySession?.[sessionId] : undefined));
+  return useMemo(() => {
+    const byMessage = new Map<string, string[]>();
+    for (const note of notes ?? []) {
+      if (!note.afterMessageId || !isRuleNote(note)) continue;
+      const known = byMessage.get(note.afterMessageId);
+      if (!known) byMessage.set(note.afterMessageId, [note.text]);
+      else if (!known.includes(note.text)) known.push(note.text);
+    }
+    return byMessage;
+  }, [notes]);
 }
 
 export function useSessionLastUsage(
@@ -310,6 +333,10 @@ export function useIsStopping(store: ClientStore, sessionId: string | undefined)
 
 export function useBackgroundWorkLine(store: ClientStore, sessionId: string | undefined): string | undefined {
   return useClientStore(store, (s) => (sessionId ? backgroundWorkLine(s, sessionId) : undefined));
+}
+
+export function useElsewhereLine(store: ClientStore, sessionId: string | undefined): string | undefined {
+  return useClientStore(store, (s) => (sessionId ? elsewhereLine(s, sessionId) : undefined));
 }
 
 export function useThinkingByMessage(store: ClientStore): Readonly<Record<string, string>> {

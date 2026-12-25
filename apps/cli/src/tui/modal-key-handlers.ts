@@ -1,4 +1,5 @@
 import type { TerminalEvent } from './compositor.ts';
+import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import {
   handleBookmarksModalKey,
@@ -16,7 +17,6 @@ import {
   clearModalConfirm,
   getSettingsTopics,
   loadResourceInspector,
-  mapRpcMcpServerEntry,
 } from './modal-keys/loaders.ts';
 import {
   handleDriversModalKey,
@@ -44,6 +44,7 @@ import {
   handleThemeModalKey,
   toggleModuleEntry,
 } from './modal-keys/settings-modules.ts';
+import { handleProgramAccountsKey, leaveProgramAccounts } from './program-accounts.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { handleUsageKey, leaveUsagePart } from './usage-screen.ts';
@@ -54,7 +55,6 @@ export {
   getSettingsTopics,
   handleHostsModalHit,
   loadResourceInspector,
-  mapRpcMcpServerEntry,
   openChangesModal,
   openHostsWorkspaceModal,
   showSelectedChange,
@@ -142,6 +142,10 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'program-accounts' && !(ev.ctrl && ev.name === 'c')) {
+      leaveProgramAccounts(tui, actions, wm);
+      return;
+    }
     if (wm.kind === 'permissions' && wm.addingNeverRun && !(ev.ctrl && ev.name === 'c')) {
       wm.addingNeverRun = false;
       wm.neverRunDraft = '';
@@ -183,6 +187,7 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'import' && !(ev.ctrl && ev.name === 'c') && backInImport(actions, wm)) return;
     if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
@@ -203,6 +208,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'sessions':
       handleSessionsModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'import':
+      handleImportKey(tui, actions, wm, ev, nav);
       return;
     case 'modules':
       handleModulesModalKey(tui, actions, wm, ev, nav);
@@ -239,6 +247,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'drivers':
       handleDriversModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'program-accounts':
+      handleProgramAccountsKey(tui, actions, wm, ev, nav);
       return;
     case 'program-server':
       handleProgramServerKey(tui, actions, wm, ev, nav);

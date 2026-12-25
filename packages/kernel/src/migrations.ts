@@ -867,6 +867,51 @@ const CORE_V9_SOURCE_LIMIT_MARK_SQL = `
   DELETE FROM session_exposure WHERE surface = '__overflow__' AND origin = 'truncated';
 `;
 
+/** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
+const CORE_V13_MODEL_CONVERSATION_DDL = `
+  CREATE TABLE IF NOT EXISTS conversation_parts (
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    summary_id TEXT,
+    body BLOB NOT NULL,
+    PRIMARY KEY (session_id, turn_id, seq)
+  );
+  CREATE TABLE IF NOT EXISTS context_edits (
+    session_id TEXT NOT NULL,
+    edit_id TEXT NOT NULL,
+    target_message_id TEXT,
+    body TEXT NOT NULL,
+    PRIMARY KEY (session_id, edit_id)
+  );
+`;
+
+/**
+ * A message sent into a running reply was stored without its place in the conversation, so a session
+ * with branches did not show it. It goes after the message of its turn that was there before it.
+ */
+function placeMessagesOnTheirBranch(db: Database): void {
+  const later = '(created_at > ?3 OR (created_at = ?3 AND rowid > ?4))';
+  const before = db.query<{ id: string; branch_id: string | null }, [string, string, number, number]>(
+    `SELECT id, branch_id FROM messages WHERE session_id = ?1 AND turn_id = ?2 AND rowid <> ?4 AND NOT ${later} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+  );
+  const moveNext = db.query<unknown, [string, string, number, number, string]>(
+    `UPDATE messages SET parent_id = ?5 WHERE session_id = ?1 AND parent_id = ?2 AND ${later}`,
+  );
+  const lost = db.query<{ id: string; session_id: string; turn_id: string; created_at: number; rid: number }, []>(`
+    SELECT m.id, m.session_id, m.turn_id, m.created_at, m.rowid AS rid FROM messages m JOIN sessions s ON s.id = m.session_id
+    WHERE s.active_leaf_id IS NOT NULL AND m.parent_id IS NULL AND m.turn_id IS NOT NULL
+    ORDER BY m.session_id, m.created_at, m.rowid
+  `).all();
+  for (const { id, session_id: sessionId, turn_id: turnId, created_at: at, rid } of lost) {
+    const after = before.get(sessionId, turnId, at, rid);
+    if (!after) continue;
+    moveNext.run(sessionId, after.id, at, rid, id);
+    db.query('UPDATE messages SET parent_id = ?, branch_id = ? WHERE id = ?').run(after.id, after.branch_id, id);
+    db.query('UPDATE sessions SET active_leaf_id = ? WHERE id = ? AND active_leaf_id = ?').run(id, sessionId, after.id);
+  }
+}
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -946,6 +991,33 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       ensureColumn(db, 'sessions', 'options_json', 'TEXT');
       ensureColumn(db, 'queued_messages', 'written_with_json', 'TEXT');
+    },
+  },
+  {
+    version: 13,
+    name: 'core_v4_model_conversation',
+    checksumSource: `${CORE_V13_MODEL_CONVERSATION_DDL}\n-- additive:messages(is_steered)\n-- data:messages(parent_id,branch_id),sessions(active_leaf_id)`,
+    up(db) {
+      db.exec(CORE_V13_MODEL_CONVERSATION_DDL);
+      ensureColumn(db, 'messages', 'is_steered', 'INTEGER');
+      placeMessagesOnTheirBranch(db);
+    },
+  },
+  {
+    version: 14,
+    name: 'core_v4_own_turns',
+    checksumSource: '-- additive:messages(own_turn_json),queued_messages(own_turn_json)',
+    up(db) {
+      ensureColumn(db, 'messages', 'own_turn_json', 'TEXT');
+      ensureColumn(db, 'queued_messages', 'own_turn_json', 'TEXT');
+    },
+  },
+  {
+    version: 15,
+    name: 'core_v4_session_account',
+    checksumSource: '-- additive:sessions(account_id)',
+    up(db) {
+      ensureColumn(db, 'sessions', 'account_id', 'TEXT');
     },
   },
 ];

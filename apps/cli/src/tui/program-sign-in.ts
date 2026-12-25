@@ -7,9 +7,10 @@ import {
   cancelProgramSignIn,
   chooseForProgramServer,
   followProgramSignIn,
-  listProgramAccounts,
   loadProgramAccount,
+  loadProgramAccounts,
   programAccountKey,
+  signInRef,
   signInToProgramServer,
   signOutOfProgram,
   startProgramSignIn,
@@ -17,6 +18,7 @@ import {
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
+  FIRST_ACCOUNT,
   isSameServer,
   isSignInLink,
   isSignInOver,
@@ -45,7 +47,8 @@ const GIVE_BACK_KEY = '\x1c';
 
 function accountEntries(account: ProgramAccountRef, status: ProgramAccountStatus, models: readonly string[]): readonly ProviderModalEntry[] {
   if (status.state === 'not-installed') return [];
-  const id = account.acpAgentId ?? account.driverId;
+  const isFirst = (account.profileId ?? FIRST_ACCOUNT) === FIRST_ACCOUNT;
+  const id = `${account.acpAgentId ?? account.driverId}${isFirst ? '' : `-${account.profileId}`}`;
   const name = sanitizeDisplayText(status.name);
   const shared = { configured: status.state === 'signed-in', defaultModels: models, modelCount: models.length };
   if (status.methods.length === 0) return [{ ...shared, id, displayName: name, program: { account, status } }];
@@ -210,8 +213,11 @@ class LoginVisit extends SignInVisit {
     const { drivers } = await this.client.call<{
       drivers: ReadonlyArray<{ id: DriverId; models?: readonly string[] }>;
     }>('drivers.status', {});
-    const accounts = await listProgramAccounts(this.call, drivers);
-    await Promise.all(accounts.map(async (account) => {
+    const { accounts } = await loadProgramAccounts(this.call);
+    const refs = accounts.filter(({ isOn }) => isOn).map(signInRef);
+    const keys = new Set(refs.map(programAccountKey));
+    for (const key of this.tui.programAccounts.keys()) if (!keys.has(key)) this.tui.programAccounts.delete(key);
+    await Promise.all(refs.map(async (account) => {
       const models = account.driverId === 'acp' ? [] : drivers.find(({ id }) => id === account.driverId)?.models ?? [];
       // A program that does not answer is no reason to leave the others out.
       const status = await this.read(account, models).catch(() => undefined);
@@ -232,6 +238,10 @@ class LoginVisit extends SignInVisit {
     reconcileProviderSelection(login, focused);
     this.actions.renderNow();
     return status;
+  }
+
+  select(account: ProgramAccountRef): void {
+    reconcileProviderSelection(this.login, this.tui.programAccounts.get(programAccountKey(account))?.[0]?.id);
   }
 
   private modelsOf(account: ProgramAccountRef): readonly string[] {
@@ -275,6 +285,7 @@ export function showProgramAccounts(tui: TuiSessionState, actions: Actions, scre
   const visit = new LoginVisit(tui, actions, screen);
   void visit.readAll((status, account) => {
     if (wanted && screen.mode === 'browse' && programAccountKey(account) === programAccountKey(wanted)) {
+      visit.select(account);
       const [method] = status.methods;
       if (method) {
         visit.begin(status.name, account, method.id);

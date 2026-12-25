@@ -139,6 +139,7 @@ export class AntigravityUsage {
   constructor(
     private readonly paths: AntigravityProfilePaths,
     private readonly start: (args: readonly string[], options: { readonly cwd: string; readonly env: Record<string, string> }) => AcpSubprocessLike,
+    private readonly env: Readonly<Record<string, string | undefined>> = process.env,
   ) {}
 
   private readFile(name: string): Buffer | undefined {
@@ -151,7 +152,7 @@ export class AntigravityUsage {
   }
 
   private signInFile(): SignInFile | undefined {
-    const isUnifiedOn = ['', '1', 'true', 'on'].includes(process.env['AGY_UNIFIED_LOGIN'] ?? '');
+    const isUnifiedOn = ['', '1', 'true', 'on'].includes(this.env['AGY_UNIFIED_LOGIN'] ?? '');
     const mark = isUnifiedOn ? this.readFile(UNIFIED_MARK) : undefined;
     const name = mark ? UNIFIED_SIGN_IN : PERSONAL_SIGN_IN;
     const content = this.readFile(name);
@@ -205,7 +206,7 @@ export class AntigravityUsage {
       mkdirSync(data, { recursive: true, mode: 0o700 });
       writeFileSync(join(data, signIn.name), signIn.content, { mode: 0o600 });
       if (signIn.mark) writeFileSync(join(data, UNIFIED_MARK), signIn.mark, { mode: 0o600 });
-      program = this.start(['--log-file', log, 'usage', '--json'], { cwd: home, env: environmentForLimits(process.env, home) });
+      program = this.start(['--log-file', log, 'usage', '--json'], { cwd: home, env: environmentForLimits(this.env, home) });
       program.stdin.end?.();
       const [exitCode, answer, errors] = await Promise.all([
         program.exited,

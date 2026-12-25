@@ -3,6 +3,7 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  HISTORY_AS_TEXT,
   parseAutonomyLevel,
   REASONING_EFFORTS,
   type AutonomyLevel,
@@ -205,7 +206,7 @@ export function activateSettingsEntry(
         });
     } else if (entry.settingKey) {
       const parsedVal =
-        entry.settingKey === 'context.autoCompactThreshold' || entry.settingKey === 'agent.maxToolRounds'
+        entry.settingKey === 'context.autoCompactThreshold' || entry.settingKey === 'agent.maxToolRounds' || entry.settingKey === HISTORY_AS_TEXT.key
           ? Number(nextChoice)
           : nextChoice;
       void tui.client.call('settings.set', { key: entry.settingKey, value: parsedVal })
@@ -497,6 +498,10 @@ export function handleSessionsModalKey(
     const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
     wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
     actions.renderNow();
+    return;
+  }
+  if (ev.ctrl && ev.name === 'o') {
+    void actions.openWorkspaceModal('import');
     return;
   }
   if (ev.ctrl && ev.name === 'n') {

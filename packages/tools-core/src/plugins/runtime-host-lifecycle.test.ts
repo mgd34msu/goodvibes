@@ -265,6 +265,17 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
           'write_file',
         ),
       ).toBe(false);
+      const isProd = (path: string): boolean => matchesHookPackPredicate(
+        { tool: 'write', path: 'config/prod.yml' },
+        { cwd: root, input: { path } },
+        'pre-tool',
+        'write',
+        () => ['/srv/attached'],
+      );
+      for (const path of ['config/prod.yml', './config/prod.yml', 'src/../config/prod.yml', join(root, 'config/prod.yml'), '/srv/attached/config/prod.yml']) {
+        expect(isProd(path), path).toBe(true);
+      }
+      for (const path of ['config/dev.yml', 'src/config/prod.yml', '/srv/other/config/prod.yml']) expect(isProd(path), path).toBe(false);
 
       installBundle(
         ecosystemDir,

@@ -1,6 +1,6 @@
 import { relative, resolve } from 'node:path';
 import { readWholeList } from '@goodvibes/client-runtime';
-import { parseDiffLines } from '@goodvibes/contracts';
+import { parseDiffLines, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
@@ -8,6 +8,7 @@ import { isOnThisComputer } from '../../session-folder.ts';
 import type { TerminalEvent } from '../compositor.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import {
+  filterMcpServers,
   filterProviderModalEntries,
   SETTINGS_TOPICS,
   type ChangedFileEntry,
@@ -34,31 +35,73 @@ function projectName(tui: TuiSessionState, projectId: string | undefined): strin
   return tui.client.getState().projects.find((p) => p.id === projectId)?.name;
 }
 
-export function mapRpcMcpServerEntry(
-  srv: {
-    readonly id: string;
-    readonly scope?: string | undefined;
-    readonly transport?: string | undefined;
-    readonly toolCount?: number | undefined;
-    readonly status?: string | undefined;
-    readonly target?: string | undefined;
-    readonly oauthConnected?: boolean | undefined;
-    readonly lastError?: string | undefined;
-    readonly lastAttemptAt?: number | undefined;
-    readonly nextRetryAt?: number | undefined;
-    readonly attemptCount?: number | undefined;
-  },
-  savedScopes: Readonly<Record<string, unknown>>,
+/** The folder of the project the open session belongs to. */
+export function projectFolder(tui: TuiSessionState): string {
+  const { sessions, projects } = tui.client.getState();
+  const projectId = sessions.find((session) => session.id === tui.activeSessionId)?.projectId;
+  return projects.find((project) => project.id === projectId)?.path ?? tui.cwd;
+}
+
+interface RpcMcpServer {
+  readonly id: string;
+  readonly project?: string | undefined;
+  readonly transport?: string | undefined;
+  readonly toolCount?: number | undefined;
+  readonly status?: string | undefined;
+  readonly target?: string | undefined;
+  readonly oauthConnected?: boolean | undefined;
+  readonly lastError?: string | undefined;
+  readonly lastAttemptAt?: number | undefined;
+  readonly nextRetryAt?: number | undefined;
+  readonly attemptCount?: number | undefined;
+  readonly changedTools?: readonly string[] | undefined;
+}
+
+/** The servers for the MCP window. */
+export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspaceServerEntry[]> {
+  const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
+  const here = projectFolder(tui);
+  return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here));
+}
+
+const MCP_REFRESH_MS = 3_000;
+
+/** A server can end or come back at any time: the open window shows it. */
+export function keepMcpModalUpToDate(
+  tui: TuiSessionState,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>,
+  renderNow: () => void,
+): void {
+  let isReading = false;
+  const timer = setInterval(() => {
+    if (tui.closed || tui.activeWorkspaceModal !== wm) {
+      clearInterval(timer);
+      return;
+    }
+    if (isReading || wm.mode !== 'browse') return;
+    isReading = true;
+    const { hostGen, mcpLoadSeq } = tui;
+    void readMcpServers(tui)
+      .then((servers) => {
+        if (tui.closed || tui.hostGen !== hostGen || tui.mcpLoadSeq !== mcpLoadSeq || tui.activeWorkspaceModal !== wm) return;
+        const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
+        wm.servers = servers;
+        const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
+        if (at !== -1) wm.selectedIndex = at;
+        renderNow();
+      })
+      .catch(() => {})
+      .finally(() => {
+        isReading = false;
+      });
+  }, MCP_REFRESH_MS);
+  unrefTimer(timer);
+}
+
+function mapRpcMcpServerEntry(
+  srv: RpcMcpServer,
+  here: string,
 ): McpWorkspaceServerEntry {
-  const savedScope = savedScopes[srv.id];
-  const scope: 'project' | 'global' =
-    savedScope === 'global'
-      ? 'global'
-      : savedScope === 'project'
-        ? 'project'
-        : srv.scope === 'global'
-          ? 'global'
-          : 'project';
   const transport: 'stdio' | 'http' | 'sse' =
     srv.transport === 'http'
       ? 'http'
@@ -77,7 +120,8 @@ export function mapRpcMcpServerEntry(
             : 'connected';
   return {
     id: srv.id,
-    scope,
+    scope: srv.project ? 'project' : 'global',
+    ...(srv.project && srv.project !== here ? { otherProject: srv.project } : {}),
     transport,
     status,
     toolCount: srv.toolCount ?? 0,
@@ -89,6 +133,7 @@ export function mapRpcMcpServerEntry(
     ...(typeof srv.lastAttemptAt === 'number' ? { lastAttemptAt: srv.lastAttemptAt } : {}),
     ...(typeof srv.nextRetryAt === 'number' ? { nextRetryAt: srv.nextRetryAt } : {}),
     ...(typeof srv.attemptCount === 'number' ? { attemptCount: srv.attemptCount } : {}),
+    ...(srv.changedTools ? { changedTools: srv.changedTools } : {}),
   };
 }
 
@@ -215,13 +260,14 @@ export async function loadResourceInspector(
       const res = await callAutoEnableRpc<{
         skills?: Array<{
           id: string;
+          project?: string;
           name: string;
           description: string;
           enabled?: boolean;
           reviewState?: 'draft' | 'approved' | 'rejected';
           sourceTier?: string;
         }>;
-      }>(tui, 'mod-skills', 'skills.list', {}).catch(() => ({ skills: [] }));
+      }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(() => ({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       return {
         title: 'Workspace Skills',
@@ -235,10 +281,12 @@ export async function loadResourceInspector(
             : reviewState === 'approved'
               ? 'ok'
               : 'warn';
+          const where = s.project ? 'this project' : 'all projects';
           return {
             id: s.id,
+            project: s.project ?? '',
             label: s.name,
-            desc: `${s.id} [${reviewState}, ${enabled ? 'enabled' : 'disabled'}]`,
+            desc: `${s.id}, ${where}`,
             right: enabled ? reviewState : `${reviewState}, off`,
             status: itemStatus,
             detailLines: [

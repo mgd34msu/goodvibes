@@ -4,6 +4,7 @@ import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
+  FIRST_ACCOUNT,
   isSwitchOn,
   LOOK_FOR_UPDATES,
   unrefTimer,
@@ -12,7 +13,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import type { ContextEditEntry, DecisionRouterTier } from '@goodvibes/driver-native';
+import type { DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
@@ -75,6 +76,7 @@ import {
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
+  acpAgentsOf,
   attachDistributedAndExecutionServices,
   canonicalizeWorktreePath,
   createDaemonAutoUpdater,
@@ -92,7 +94,8 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
-import { programProfileId, resolveTurnDriver } from './turn-driver.ts';
+import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
+import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -124,12 +127,17 @@ import {
   createDaemonStopper,
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
+import { FinishedTurns } from './finished-turns.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
+import { hasConversation } from './driver-reopen.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
+import { storedContextEdits } from './model-conversation.ts';
 import { NextMessages } from './next-message.ts';
+import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
+import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
@@ -141,7 +149,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
-import { projectOfFolder } from './work-project.ts';
+import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
 export {
   DAEMON_MIGRATIONS,
@@ -483,7 +491,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
     });
 
-    const tools = new ToolRegistry();
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {
@@ -567,7 +575,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const activeRemotePowerIds = new Map<string, string>();
     const activeSchedulePowerIds = new Map<string, string>();
     const activeClusterPowerIds = new Map<string, string>();
-    const pendingContextEdits = new Map<string, ContextEditEntry[]>();
+    const pendingContextEdits = storedContextEdits(sink);
     const activeMcpToolCallStorage = new AsyncLocalStorage<ActiveMcpToolCallContext>();
     const turnVirtualModelOverridesStorage = new AsyncLocalStorage<{
       readonly fallbackModels?: readonly string[] | undefined;
@@ -590,10 +598,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       (sessionId) => live.hub?.isSessionOpen(sessionId) === true,
       (sessionId) => { void programActivities.refresh(sessionId); },
     );
-    const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, (event) => {
+    const finishedTurns = new FinishedTurns(sink, (turn) => channelBridge.announceFinished(turn));
+    const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, finishedTurns, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
-    const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations);
+    const ownTurns = new OwnTurns(
+      engine,
+      sink,
+      activeDriverSessions,
+      (driverId) => isDriverAllowedByManagedPolicy(driverId, managedPolicy),
+      async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
+    );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live });
     const codeIndexStores = new Map<string, CodeIndexStore>();
@@ -764,6 +779,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           return undefined;
         }
       },
+      attachedFoldersOf: (sessionId) => (live.daemonStopped || sink.isClosed()
+        ? []
+        : sink.listSessionWorkspaces(sessionId).map((folder) => folder.worktreePath ?? folder.path)),
       getSkillsRegistry: () => live.skillsRegistry,
       getPolicyGate: () => policy,
       requireOsContainment: () => policy.requiresOsContainment(),
@@ -969,7 +987,29 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
+    const programAccounts = new ProgramAccounts({
+      sink,
+      secrets,
+      dataDir,
+      programs: () => drivers.list().map(({ id }) => id)
+        .filter((id) => id !== 'native' && id !== 'acp' && isDriverAllowedByManagedPolicy(id, managedPolicy)),
+      agents: () => (isDriverAllowedByManagedPolicy('acp', managedPolicy) ? acpAgentsOf(drivers) : []),
+      running: ({ driverId, acpAgentId, id }) => programActivities.runningOn(driverId, { acpAgentId, profileId: id }),
+      changed: () => {
+        if (sink.isClosed()) return;
+        const all = programAccounts.list();
+        codexSignIns.follow(codexFolders(all));
+        usageHistory.accountsChanged();
+        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...all] });
+      },
+      setAnew: ({ driverId, acpAgentId, id }) => {
+        harnessProviderService.accountSetAnew(driverId, { acpAgentId, profileId: id });
+        if (id === FIRST_ACCOUNT) readDriverStatuses();
+      },
+      stop: async ({ driverId, acpAgentId, id }) => programActivities.closeAccount(driverId, { acpAgentId, profileId: id }),
+    });
     const driversBundle = createDaemonDrivers({
+      programAccounts,
       options,
       dataDir,
       dbPath,
@@ -993,9 +1033,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
     harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
-    const modelChoices = new ModelChoices(sink, engine, harnessProviderService);
-    engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
-      modelChoices.forNewSession({ driverId, acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined) }, model));
+    const codexSignIns = new CodexSignIns({
+      who: async (id) => {
+        const account = codexAccount(id);
+        if (harnessProviderService.isSigningIn('codex', account)) return undefined;
+        const status = await drivers.get('codex')?.authStatus?.(account);
+        return status && !status.isUnknown ? JSON.stringify([status.loggedIn, status.email, status.planLabel, status.detail]) : undefined;
+      },
+      changed: (id) => {
+        const account = codexAccount(id);
+        harnessProviderService.accountChanged('codex', account);
+        void idleDriverSessions.signInChanged('codex', account);
+      },
+    });
+    codexSignIns.follow(codexFolders(programAccounts.list()));
+    daemonShutdownAbort.signal.addEventListener('abort', () => codexSignIns.dispose(), { once: true });
+    const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
+    engine.setNewSessionOptions(({ driverId, model, acpAgentId, accountId }) =>
+      modelChoices.forNewSession({
+        driverId,
+        acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined),
+        profileId: sessionProfileId(sink, { driverId, accountId }, driverId),
+      }, model));
+    const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
+      const { driverId, ...account } = modelChoices.programOf(session);
+      return programAccounts.refusal(driverId, account, session.projectId) === undefined
+        && hasConversation({ ...account, place: programAccounts.conversationPlace(driverId, account) }, conversation);
+    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1036,6 +1100,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
+      let answering: DriverId | undefined;
       try {
         const { driver } = await resolveTurnDriver({ sink, drivers, pluginHost }, {
           sessionDriverId: session.driverId,
@@ -1045,12 +1110,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           cwd: resolveSessionCwd(session.id) ?? dataDir,
         });
         assertDriverAllowedByManagedPolicy(driver.id);
+        answering = driver.id;
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('Managed policy (')) {
           throw err;
         }
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
       }
+      if (answering === undefined || answering === 'native') return;
+      const { acpAgentId } = modelChoices.programOf(session);
+      const account = { acpAgentId, profileId: sessionProfileId(sink, session, answering, acpAgentId) };
+      // A running reply, and a program whose settings were not changed since, go on as they began.
+      const running = activeDriverSessions.get(session.id);
+      const isRunning = running?.session.driverId === answering && running.profileId === account.profileId
+        && (Boolean(sink.getSession(session.id)?.activeTurnId)
+          || running.accountSettings === programAccounts.startNow(account, answering)?.fingerprint);
+      const refusal = programAccounts.refusal(answering, account, session.projectId)
+        ?? (isRunning ? undefined : await programAccounts.problem(answering, account));
+      if (refusal) throw new Error(refusal);
     };
 
     const optInMap = new Map<string, OptInModuleEntry>();
@@ -1068,7 +1145,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const createContainedOptInModule = createContainedOptInModuleFactory(containment);
 
     const { fleet, syncObservedFleetProcesses } = createDaemonFleetCoordinator({
-      sink, engine, policy, live,
+      sink, engine, live,
       pausedFleetSessions,
       activeDriverSessions,
       idleDriverSessions,
@@ -1188,7 +1265,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sessionMutationLocks,
       sessionCwdCache,
       pausedFleetSessions,
-      pendingContextEdits,
       skillsDeltaTrackers,
       skillsTurnOneRendered,
       skillsTurnOneIndex,
@@ -1201,6 +1277,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
       isSurfaceLeader,
+      startOnLeader: async (run) => await daemonCtxRef?.clusterBridges?.startOnLeader(run) ?? null,
       resolveTargetProject,
       resolveSessionCwd,
       runPreSessionHooks,
@@ -1216,7 +1293,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
 
     const usageHistory = new DaemonUsageHistory({
-      dataDir, dbPath, drivers, engine, harnessProviderService, idleDriverSessions, live, managedPolicy, nativeDriver, resolveSessionCwd, sink,
+      dataDir, dbPath, drivers, engine, harnessProviderService, idleDriverSessions, live, managedPolicy, nativeDriver, programAccounts,
+      resolveSessionCwd, sink,
       acpAgentName: (agentId) => daemonCtx.execution?.acpRegistry.getAgent(agentId)?.displayName,
     });
     daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
@@ -1246,6 +1324,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       harnessProviderService,
       programSetups,
       programServers,
+      programAccounts,
       usageHistory,
       fleet,
       pluginHost,
@@ -1259,6 +1338,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       idleDriverSessions,
       programActivities,
       cutOffWork,
+      ownTurns,
       nextMessages,
       modelChoices,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
@@ -1341,7 +1421,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       cancelMcpReconnect: () => {},
-      whenToolsReady: async (toolNames) => { await started.promise; await mcpManager.whenToolsReady(toolNames); },
+      whenToolsReady: async (toolNames, limit) => { await started.promise; await mcpManager.whenToolsReady(toolNames, limit); },
       disposeMcpReconnectTimers: () => {},
       evictExternalDriverSessionsForMcpChange: async () => {},
       collectDriverMcpSpecs: () => [],
@@ -1407,7 +1487,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       activeDriverSessions,
       sessionMutationLocks,
       pausedFleetSessions,
-      pendingContextEdits,
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
@@ -1453,7 +1532,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       fleet,
       activeDriverSessions,
       sessionMutationLocks,
-      pendingContextEdits,
       sessionScopeLookup,
       getLatestCalibrationEndpoint: () => latestCalibrationEndpoint,
       buildJevEvaluator,
@@ -1541,9 +1619,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       // (protecting both non-closed sessions AND unmerged Work Contract attempt worktrees!)
       const activeWorktrees = new Set<string>(getProtectedContractWorktreePaths());
       for (const s of sink.listSessions()) {
-        if (s.status !== 'closed' && s.worktreePath) {
-          activeWorktrees.add(resolve(s.worktreePath));
-          activeWorktrees.add(canonicalizeWorktreePath(s.worktreePath));
+        if (s.status === 'closed') continue;
+        for (const { worktreePath } of [s, ...sink.listSessionWorkspaces(s.id)]) {
+          if (!worktreePath) continue;
+          activeWorktrees.add(resolve(worktreePath));
+          activeWorktrees.add(canonicalizeWorktreePath(worktreePath));
         }
       }
       for (const proj of sink.listProjects()) {

@@ -1,6 +1,5 @@
-import { join } from 'node:path';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
-import { listInstalledBundles, PluginTrustStore, type PluginTrustTier } from '@goodvibes/tools-core';
+import type { PluginTrustTier } from '@goodvibes/tools-core';
 import {
   extractPluginPanelsFromList,
   formatPluginPanelActionResult,
@@ -86,6 +85,7 @@ function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefin
       : undefined;
     out.push({
       id,
+      ...(typeof rec['kind'] === 'string' ? { kind: rec['kind'] } : {}),
       name,
       ...(version ? { version } : {}),
       state,
@@ -103,19 +103,27 @@ function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefin
   return out;
 }
 
-function loadLocalBundleSummaries(tui: TuiSessionState): PluginBundleSummaryEntry[] {
+/** The installed bundles with the trust they have now; what is noted at the install says "untrusted" for ever. */
+async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSummaryEntry[]> {
   if (tui.deps.sshActive) return [];
-  try {
-    return listInstalledBundles(join(tui.dataDir, 'ecosystem')).map((b) => ({
-      id: b.id,
-      version: b.version,
-      kind: b.kind,
-      trustTier: b.trustTier,
-      quarantined: b.quarantined,
-    }));
-  } catch {
-    return [];
-  }
+  const res = await tui.client
+    .call<{
+      readonly bundles?: ReadonlyArray<{
+        readonly id: string;
+        readonly version: string;
+        readonly kind: string;
+        readonly effectiveTrustTier: string;
+        readonly runtimeState?: string;
+      }>;
+    }>('plugins.bundles.list', {})
+    .catch(() => null);
+  return (Array.isArray(res?.bundles) ? res.bundles : []).map((b) => ({
+    id: b.id,
+    version: b.version,
+    kind: b.kind,
+    trustTier: b.effectiveTrustTier,
+    quarantined: b.runtimeState !== undefined ? b.runtimeState === 'quarantined' : b.effectiveTrustTier === 'untrusted',
+  }));
 }
 
 /** The commands `/` offers besides GoodVibes' own: those of plugins and of the session's outside program. */
@@ -162,13 +170,13 @@ export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
   readonly plugins: PluginModalEntry[];
   readonly bundles: PluginBundleSummaryEntry[];
 }> {
-  const statusRes = await tui.client
-    .call<Record<string, unknown>>('plugins.status', {})
-    .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}).catch(() => null));
-  return {
-    plugins: parsePluginsStatusPayload(statusRes),
-    bundles: loadLocalBundleSummaries(tui),
-  };
+  const [statusRes, bundles] = await Promise.all([
+    tui.client
+      .call<Record<string, unknown>>('plugins.status', {})
+      .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}).catch(() => null)),
+    loadBundleSummaries(tui),
+  ]);
+  return { plugins: parsePluginsStatusPayload(statusRes), bundles };
 }
 
 export async function loadPanelsList(tui: TuiSessionState): Promise<PluginPanelModalEntry[]> {
@@ -370,6 +378,11 @@ export function handlePluginsModalKey(
   const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
   const clamped = items.length > 0 ? Math.max(0, Math.min(items.length - 1, wm.selectedIndex)) : 0;
   const focused = items[clamped];
+  // What failed is told until the next key.
+  if (wm.statusFailed) {
+    wm.statusFailed = false;
+    wm.statusNotice = undefined;
+  }
 
   if (wm.confirmAction) {
     const pending = wm.confirmAction;
@@ -391,35 +404,40 @@ export function handlePluginsModalKey(
           })
           .catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-            wm.statusNotice = `Unload failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+            wm.statusFailed = true;
+            wm.statusNotice = `Unload failed:${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
             actions.renderNow();
           });
       } else {
-        const nextTier: PluginTrustTier = pending.targetTier ?? 'limited';
-        try {
-          const trustStore = new PluginTrustStore(join(tui.dataDir, 'plugin-trust.json'));
-          trustStore.setTrust(pending.pluginId, nextTier, { grantedBy: 'operator' });
-          wm.statusNotice = `Set trust "${sanitizeDisplayText(pending.pluginId)}" -> ${nextTier}; reloading…`;
-          actions.renderNow();
-          void tui.client
-            .call<Record<string, unknown>>('plugins.reload', {})
-            .then(async () => {
-              if (tui.closed || tui.hostGen !== hostGen) return;
-              await actions.refreshPluginCommands?.();
-              if (tui.activeWorkspaceModal === wm) {
-                wm.statusNotice = `Trust "${sanitizeDisplayText(pending.pluginId)}" -> ${nextTier} (reloaded)`;
-                await refreshActivePluginModal(tui, actions);
-              }
-            })
-            .catch((err) => {
-              if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-              wm.statusNotice = `Reload after trust failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
-              actions.renderNow();
-            });
-        } catch (err) {
-          wm.statusNotice = `Trust update failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
-          actions.renderNow();
-        }
+        const tier: PluginTrustTier = pending.targetTier ?? 'limited';
+        const kind = pending.pluginKind ?? 'plugin';
+        const name = `"${sanitizeDisplayText(pending.pluginId)}"`;
+        const done = tier === 'untrusted' ? `${name} is not trusted any more` : `${name} is trusted as ${tier}`;
+        wm.statusNotice = `Setting the trust of ${name}…`;
+        actions.renderNow();
+        // The service ties the trust to the installed files and starts or stops the plugin.
+        void tui.client
+          .call<{
+            readonly plugins?: ReadonlyArray<{ readonly id: string; readonly kind?: string; readonly state: string; readonly reason?: string }>;
+          }>('plugins.trust.set', { id: pending.pluginId, kind, tier })
+          .then(async (res) => {
+            if (tui.closed || tui.hostGen !== hostGen) return;
+            await actions.refreshPluginCommands?.();
+            if (tui.activeWorkspaceModal !== wm) return;
+            const now = (Array.isArray(res?.plugins) ? res.plugins : [])
+              .find((p) => p.id === pending.pluginId && (p.kind ?? 'plugin') === kind);
+            wm.statusFailed = tier !== 'untrusted' && now !== undefined && now.state !== 'active';
+            wm.statusNotice = wm.statusFailed
+              ? `${done}, but it does not run: ${sanitizeDisplayText(now?.reason ?? now?.state ?? '')}`
+              : done;
+            await refreshActivePluginModal(tui, actions);
+          })
+          .catch((err) => {
+            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+            wm.statusFailed = true;
+            wm.statusNotice = `The trust of ${name} was not changed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+            actions.renderNow();
+          });
       }
       return;
     }
@@ -477,7 +495,8 @@ export function handlePluginsModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-          wm.statusNotice = `Reload failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+          wm.statusFailed = true;
+          wm.statusNotice = `Reload failed:${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
           actions.renderNow();
         });
       return;
@@ -493,9 +512,13 @@ export function handlePluginsModalKey(
     }
     if (ch === 't') {
       if (focused) {
-        const targetId = focused.entryKind === 'plugin' ? focused.plugin.id : focused.bundle.id;
-        const curTier = focused.entryKind === 'plugin' ? focused.plugin.trustTier : focused.bundle.trustTier;
-        wm.confirmAction = { kind: 'trust', pluginId: targetId, targetTier: nextSafeTrustTier(curTier) };
+        const target = focused.entryKind === 'plugin' ? focused.plugin : focused.bundle;
+        wm.confirmAction = {
+          kind: 'trust',
+          pluginId: target.id,
+          ...(target.kind ? { pluginKind: target.kind } : {}),
+          targetTier: nextSafeTrustTier(target.trustTier),
+        };
       } else {
         wm.statusNotice = 'Select a plugin or bundle to update trust tier';
       }

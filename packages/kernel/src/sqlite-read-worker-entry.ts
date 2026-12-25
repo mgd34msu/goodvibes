@@ -1,6 +1,10 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
+import { closeSync, fsyncSync, openSync } from 'node:fs';
 import {
   AUTONOMY_LEVELS,
+  foldedSearchTerms,
+  foldSearchText,
+  holdsEveryTerm,
   permissionModeToAutonomyLevel,
   type ApprovalRecord,
   type AttachmentRecord,
@@ -36,6 +40,7 @@ import {
 } from './event-retention.ts';
 import {
   buildFts5MatchQuery,
+  sessionsWithTitle,
   isFts5StructuralCorruptionError,
   type ReadEventsSinceResult,
   type ReadWorkerRequest,
@@ -43,6 +48,8 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
+
+const MAX_CHECKPOINT_TIMES = 5;
 
 class WorkerDeadlineError extends Error {
   constructor(operation: string, timeoutMs: number) {
@@ -104,6 +111,7 @@ interface RawSessionRow {
   driver_id: string;
   model: string | null;
   options_json?: string | null;
+  account_id?: string | null;
   worktree_path: string | null;
   branch_name: string | null;
   active_leaf_id?: string | null;
@@ -140,6 +148,7 @@ function rowToSession(
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
+    ...(r.account_id ? { accountId: r.account_id } : {}),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),
@@ -187,11 +196,9 @@ function executeSearch(
       return { result: { sessions: listSessions(db).slice(0, clamped), messages: [] }, ftsCorrupt: false };
     }
 
-    const sessionRows = queryAllFinalize<RawSessionRow>(
-      db,
-      'SELECT * FROM sessions WHERE INSTR(LOWER(title), ?) > 0 ORDER BY updated_at DESC LIMIT ?',
-      [needle, clamped],
-    );
+    const titles = queryAllFinalize<{ id: string; title: string }>(db, 'SELECT id, title FROM sessions ORDER BY updated_at DESC');
+    const sessionRows = sessionsWithTitle(titles, trimmed, clamped)
+      .flatMap((id) => queryAllFinalize<RawSessionRow>(db, 'SELECT * FROM sessions WHERE id = ?', [id]));
     const sessions = sessionRows.map((r) => {
       const roots = listSessionWorkspacesInDb(db, r.id);
       return rowToSession(r, roots.length > 0 ? roots : undefined);
@@ -238,13 +245,12 @@ function executeSearch(
              ORDER BY m.created_at DESC`,
           );
           if (streamingRows.length > 0) {
-            const tokens = needle.split(/\s+/).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+            const tokens = foldedSearchTerms(trimmed).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
             const seenIds = new Set(msgRows.map((r) => r.id));
             for (const row of streamingRows) {
               if (msgRows.length >= clamped) break;
               if (seenIds.has(row.id)) continue;
-              const lower = row.content.toLowerCase();
-              if (tokens.every((tok) => lower.includes(tok))) {
+              if (holdsEveryTerm(foldSearchText(row.content), tokens)) {
                 msgRows.push(row);
                 seenIds.add(row.id);
               }
@@ -469,11 +475,12 @@ function executeSessionDetail(
       session_id: string;
       content: string;
       attachments_json: string | null;
+      own_turn_json: string | null;
       position: number;
       created_at: number;
     }>(
       db,
-      'SELECT id, session_id, content, attachments_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC',
+      'SELECT id, session_id, content, attachments_json, own_turn_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC',
       [sessionId],
     ).map((r) => {
       let attachments: AttachmentRecord[] | undefined;
@@ -492,6 +499,7 @@ function executeSessionDetail(
         sessionId: r.session_id,
         content: r.content,
         ...(attachments ? { attachments } : {}),
+        ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as QueuedMessageRecord['ownTurn'] } : {}),
         position: r.position,
         createdAt: r.created_at,
       };
@@ -568,6 +576,35 @@ if (isWorkerRuntime) {
     }
 
     try {
+      if (req.kind === 'syncLog') {
+        // SQLite has its locks on the two other files, so closing this one drops none (see `isGoodVibesDatabaseFile`).
+        const log = openSync(`${req.dbPath}-wal`, 'r+');
+        try {
+          fsyncSync(log);
+        } finally {
+          closeSync(log);
+        }
+        workerPostMessage({ kind: 'syncLog', id: req.id, ok: true });
+        return;
+      }
+      if (req.kind === 'checkpoint') {
+        const writable = new Database(req.dbPath, { readwrite: true });
+        try {
+          writable.exec('PRAGMA checkpoint_fullfsync = ON;');
+          // SQLite begins its log anew only when nothing was added to it meanwhile. The next time there is little left to move.
+          const move = writable.query<{ checkpointed: number }, []>('PRAGMA wal_checkpoint(PASSIVE)');
+          let moved: number | undefined;
+          for (let times = 0; times < MAX_CHECKPOINT_TIMES; times += 1) {
+            const inAll = move.get()?.checkpointed;
+            if (inAll === moved) break;
+            moved = inAll;
+          }
+        } finally {
+          writable.close();
+        }
+        workerPostMessage({ kind: 'checkpoint', id: req.id, ok: true });
+        return;
+      }
       const db = ensureDb(req.dbPath);
       switch (req.kind) {
         case 'search': {

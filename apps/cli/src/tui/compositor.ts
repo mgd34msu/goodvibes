@@ -1,4 +1,4 @@
-import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
+import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
@@ -1029,6 +1029,8 @@ export interface CompositorRenderState {
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: readonly FleetNodeRecord[];
   readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
+  /** Why no message can be sent now, and what to do. */
+  readonly trouble?: string | undefined;
   readonly modal?: CompositorModalState | null | undefined;
   readonly search?: CompositorSearchState | undefined;
   readonly slashCompletions?: SlashCompletionOverlayState | undefined;
@@ -1509,7 +1511,7 @@ export function buildScreenFrame(
   }
 
   const pluginWidgetRowsCount = state.pluginWidgets ? Math.min(2, state.pluginWidgets.length) : 0;
-  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + pluginWidgetRowsCount;
+  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.trouble ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
@@ -1571,7 +1573,7 @@ export function buildScreenFrame(
   if (state.queued.length > 0) {
     const preview = state.queued
       .slice(0, 2)
-      .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(q.content), 36)}`)
+      .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(shownMessage(q)), 36)}`)
       .join(' · ');
     footerPreRows.push(
       fitDisplayWidth(`   ${fg(tokens.accent)}▸ Queued (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
@@ -1584,6 +1586,10 @@ export function buildScreenFrame(
       const safeContent = truncateDisplay(sanitizeDisplayText(w.content), Math.max(12, cols - 10 - safeId.length));
       footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.info)}◈ ${safeId}:${rst} ${fg(tokens.textMuted)}${safeContent}${rst}`, cols));
     }
+  }
+
+  if (state.trouble) {
+    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(singleLine(sanitizeDisplayText(state.trouble)), Math.max(12, cols - 6))}${rst}`, cols));
   }
 
   // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`), or work goes on after it

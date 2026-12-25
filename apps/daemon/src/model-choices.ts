@@ -4,11 +4,14 @@
  */
 import {
   acpSelection,
+  arrangeModels,
   carryOptions,
   chosenValue,
   droppedLine,
   findOption,
   findProgramModel,
+  HISTORY_AS_TEXT,
+  historyBudget,
   LARGE_CONTEXT,
   LEFT_TO_PROGRAM,
   namedOption,
@@ -29,13 +32,16 @@ import {
 } from '@goodvibes/contracts';
 import { usableChoice, type DriverChoice, type HarnessProviderService } from '@goodvibes/driver-core';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import { programProfileId } from './turn-driver.ts';
+import type { ProgramAccounts } from './program-accounts.ts';
+import { sessionProfileId } from './turn-driver.ts';
 
 const MAX_REMEMBERED_MODELS = 100;
 
 interface Program {
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
+  /** Nothing for its first account. */
+  readonly profileId?: string | undefined;
 }
 
 /** What was last set for one model, or for the program's own default. */
@@ -68,6 +74,7 @@ export class ModelChoices {
     private readonly sink: EventSink,
     private readonly engine: SessionEngine,
     private readonly lists: Pick<HarnessProviderService, 'savedModels'>,
+    private readonly accounts: Pick<ProgramAccounts, 'models'>,
   ) {}
 
   /** What a new conversation starts with: what was last set for the model, or else for the program. */
@@ -92,17 +99,18 @@ export class ModelChoices {
     if (next.driverId !== program.driverId || next.acpAgentId !== program.acpAgentId) {
       return { options: this.forNewSession(next, next.model) };
     }
-    if (next.driverId === 'native' || next.model === session.model) return { options: session.options ?? [] };
+    const isSame = next.model === session.model && next.profileId === program.profileId;
+    if (next.driverId === 'native' || isSame) return { options: session.options ?? [] };
     const from = this.optionsFor(program, session.model);
     const { values, dropped } = carryOptions({
       values: valuesOf(session, from),
       from,
-      to: this.optionsFor(program, next.model),
-      remembered: this.remembered(program).find((entry) => entry.model === bareModel(next.model))?.options,
+      to: this.optionsFor(next, next.model),
+      remembered: this.remembered(next).find((entry) => entry.model === bareModel(next.model))?.options,
     });
     return {
       options: values,
-      ...(dropped.length > 0 ? { notice: droppedLine(this.nameOf(program, next.model), dropped) } : {}),
+      ...(dropped.length > 0 ? { notice: droppedLine(this.nameOf(next, next.model), dropped) } : {}),
     };
   }
 
@@ -157,13 +165,23 @@ export class ModelChoices {
     return droppedLine(this.nameOf(program, model), gone.map((value) => valueInWords(namedOption(list, model, value.id), value)), why);
   }
 
-  programOf({ id, driverId, model }: SessionRecord): Program {
-    if (driverId !== 'acp') return { driverId };
-    return { driverId, acpAgentId: this.engine.getSessionOverrides(id)?.acpAgentId?.trim() || acpSelection(model).acpAgentId };
+  /** How much of the conversation goes along as text when a program did not hold it. */
+  historyTokens(session: SessionRecord): number {
+    const program = this.programOf(session);
+    const model = program.driverId === 'native' ? undefined : findProgramModel(this.listOf(program).models, session.model);
+    return historyBudget(this.sink.getSetting<unknown>(HISTORY_AS_TEXT.key, null), model?.contextWindow);
   }
 
-  private listOf({ driverId, acpAgentId }: Program): ProgramModels {
-    return this.lists.savedModels(driverId, { acpAgentId, profileId: programProfileId(this.sink, driverId) });
+  programOf(session: SessionRecord): Program {
+    const { id, driverId, model } = session;
+    const profileId = sessionProfileId(this.sink, session, driverId);
+    if (driverId !== 'acp') return { driverId, profileId };
+    return { driverId, profileId, acpAgentId: this.engine.getSessionOverrides(id)?.acpAgentId?.trim() || acpSelection(model).acpAgentId };
+  }
+
+  private listOf({ driverId, acpAgentId, profileId }: Program): ProgramModels {
+    const list = this.lists.savedModels(driverId, { acpAgentId, profileId });
+    return { ...list, models: arrangeModels(list.models, this.accounts.models(driverId, { acpAgentId, profileId }), true) };
   }
 
   private optionsFor(program: Program, model: string | undefined): readonly ModelOption[] | undefined {
@@ -179,8 +197,8 @@ export class ModelChoices {
   }
 
   /** Newest first. */
-  private remembered({ driverId, acpAgentId }: Program): readonly Remembered[] {
-    const stored = this.sink.getSetting<unknown>(optionsSettingKey(driverId, acpAgentId, programProfileId(this.sink, driverId)), []);
+  private remembered({ driverId, acpAgentId, profileId }: Program): readonly Remembered[] {
+    const stored = this.sink.getSetting<unknown>(optionsSettingKey(driverId, acpAgentId, profileId), []);
     return (Array.isArray(stored) ? stored : []).flatMap((entry: unknown): Remembered[] => {
       if (!entry || typeof entry !== 'object') return [];
       const { model, options } = entry as Record<string, unknown>;
@@ -197,7 +215,7 @@ export class ModelChoices {
     ].slice(0, MAX_REMEMBERED_MODELS));
   }
 
-  private store({ driverId, acpAgentId }: Program, remembered: readonly Remembered[]): void {
-    this.sink.setSetting(optionsSettingKey(driverId, acpAgentId, programProfileId(this.sink, driverId)), remembered);
+  private store({ driverId, acpAgentId, profileId }: Program, remembered: readonly Remembered[]): void {
+    this.sink.setSetting(optionsSettingKey(driverId, acpAgentId, profileId), remembered);
   }
 }

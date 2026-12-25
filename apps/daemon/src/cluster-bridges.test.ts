@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -160,7 +160,9 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         markDelegatedChild: () => {},
         isTriggerOrigin: () => false,
         markTriggerOrigin: () => {},
+        runPreSessionHooks: async () => {},
         delegationDepth: new Map<string, number>(),
+        programActivities: { showElsewhere: () => {} },
         live: {
           daemonStopped: false,
           ownerProfileStore: null,
@@ -218,6 +220,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         expect(delegateResult.ok).toBe(true);
         expect(delegateResult.fencingEpoch).toBe(1);
         expect((delegateResult.result as { output?: string })?.output).toContain('worker-executed:analyze-cluster-task');
+        // The same job once more, as after a break of the link, is not done a second time.
+        sendMeshExecutionFrame(ownerCluster.group, delegateClaim, 'worker-node-1');
 
         // 2. Dispatch encrypted `job.claim` for `workflows.executeStep` from owner -> worker
         const wfClaim: JobClaimFrame = {
@@ -245,6 +249,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         expect(wfResult.ok).toBe(true);
         expect(wfResult.fencingEpoch).toBe(2);
         expect(String(wfResult.result)).toContain('worker-executed:');
+        expect(daemon.sink.listSessions().filter((s) => s.title === 'Remote Analysis')).toHaveLength(1);
       } finally {
         unsubOwner();
         bridges.dispose();
@@ -258,7 +263,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
     }
   });
 
-  test('fails fast outside a mesh group, refreshes liveness on heartbeats/mesh traffic, and cleans up delegated sessions on peer disconnect or heartbeat timeout', async () => {
+  test('fails fast outside a mesh group, refreshes liveness on heartbeats/mesh traffic, and cleans up delegated sessions whose worker is not heard of in time', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-lifecycle-'));
     const projDir = join(dir, 'repo');
     mkdirSync(projDir, { recursive: true });
@@ -331,7 +336,9 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       markDelegatedChild: (sid) => { markedChildren.push(sid); },
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
+      runPreSessionHooks: async () => {},
       delegationDepth: new Map<string, number>(),
+      programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
         ownerProfileStore: null,
@@ -422,7 +429,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       expect(refreshed?.online).toBe(true);
       expect(refreshed?.lastHeartbeatAt).toBe(clock.now());
 
-      // 4. Spawn remote delegated child session -> mesh peer disconnect cleans up session & frees subagent slot!
+      // 4. A lost connection alone ends nothing; a worker that is not heard of in time frees the session & subagent slot
       const spawned1 = await bridges.trySpawnRemoteDelegatedSession({
         projectId: proj.id,
         title: 'Remote Task 1',
@@ -435,7 +442,12 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       expect(markedChildren).toContain(child1Id);
 
       triggerPeerDisconnect('worker-node-life');
+      expect(bridges.reconcileStaleWorkers()).toEqual([]);
+      expect(daemon.sink.getSession(child1Id)?.status).toBe('running');
+      expect(releasedChildren).not.toContain(child1Id);
 
+      clock.advance(31_000);
+      expect(bridges.reconcileStaleWorkers()).toEqual(['worker-node-life']);
       expect(daemon.sink.getSession(child1Id)?.status).toBe('idle');
       expect(daemon.sink.getSession(child1Id)?.activeTurnId).toBeNull();
       expect(releasedChildren).toContain(child1Id);
@@ -471,6 +483,50 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test('a machine that joins a group keeps its never-run rules and gets those of the group', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-rules-'));
+  const start = (name: string): ReturnType<typeof startDaemon> => startDaemon({
+    host: '127.0.0.1', port: 0, dataDir: join(dir, name), writeDiscoveryFile: false, customDrivers: [createStubDriver()], managedPolicy: null,
+  });
+  const first = await start('first');
+  const second = await start('second');
+  const call = async (daemon: typeof first, method: string, params: Readonly<Record<string, unknown>> = {}): Promise<Record<string, unknown>> => {
+    const res = await fetch(`${daemon.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${daemon.token}` },
+      body: JSON.stringify({ method, params }),
+    });
+    const body = await res.json() as { readonly result: Record<string, unknown> };
+    expect(res.ok).toBe(true);
+    return body.result;
+  };
+  try {
+    for (const daemon of [first, second]) await call(daemon, 'modules.setEnabled', { moduleId: 'mod-cluster', enabled: true });
+    await call(first, 'permissions.neverRun.add', { pattern: 'terraform destroy' });
+    await call(second, 'permissions.neverRun.add', { pattern: 'dropdb' });
+    const { joinKey } = await call(first, 'cluster.group.create', { name: 'mine' });
+    const { nodeId } = (await call(second, 'cluster.status'))['group'] as { readonly nodeId: string };
+    const nodeKeys = generateNodeKeyBundle();
+    const { bundle } = await call(first, 'cluster.group.admit', {
+      candidateNodeId: nodeId,
+      candidateLabel: 'Second',
+      candidateVersion: '4.3.0',
+      candidatePublicKeys: { identityPublicPem: nodeKeys.identityPublicPem, agreementPublicPem: nodeKeys.agreementPublicPem },
+      joinKey,
+    });
+    await call(second, 'cluster.group.join', { nodeKeys, bundle });
+    const rules = second.engine.policy.listNeverRunPatterns().map(({ pattern }) => pattern).sort();
+    expect(rules).toEqual(['dropdb', 'terraform destroy']);
+    // What it tells the group next
+    const { entries } = await call(second, 'cluster.config.get') as { readonly entries: Readonly<Record<string, { readonly value: readonly { readonly pattern: string }[] }>> };
+    expect(entries['automation.neverRunPatterns']?.value.map(({ pattern }) => pattern).sort()).toEqual(rules);
+  } finally {
+    await second.stop();
+    await first.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent caps, and approval-pausable workflow timeouts', () => {
@@ -539,7 +595,9 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       markDelegatedChild: () => {},
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
+      runPreSessionHooks: async () => {},
       delegationDepth: new Map<string, number>(),
+      programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
         ownerProfileStore: null,
@@ -730,6 +788,16 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         const omittedRes = receivedResults.find((r) => r.jobId === 'cjob_omitted_multi')!;
         expect(omittedRes.ok).toBe(false);
         expect(omittedRes.error).toContain('omitted project identity');
+
+        // 6. A schedule does not run in a project of the leading machine that only has the same name and path
+        const answers: unknown[] = [];
+        const unsubAnswers = ownerCluster.group.onEnvelope((env) => { if (env.kind === 'project.answer') answers.push(env.payload); });
+        const leads = spyOn(ownerCluster.group.roles, 'holder').mockReturnValue('worker-proj-node');
+        expect(await ownerBridges.startOnLeader({ project: ownerProj, title: 'Schedule: Nightly', prompt: 'nightly', signal: undefined })).toBeNull();
+        expect(answers).toEqual([{ askId: expect.any(String) }]);
+        expect(workerDaemon.sink.listSessions().some((s) => s.title === 'Schedule: Nightly')).toBe(false);
+        leads.mockRestore();
+        unsubAnswers();
       } finally {
         unsubClaimSpy();
         unsubResultSpy();

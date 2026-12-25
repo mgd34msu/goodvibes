@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
+import { extractChatGptAccountId } from './cloud-auth.ts';
 
 /**
  * Per-Provider Multi-Credential Rotation Pool:
@@ -933,11 +934,24 @@ export async function attemptCredentialPoolRotation<TResponse>(input: {
   return { finalSlotId: currentSlotId, finalError: effectiveErr };
 }
 
+interface AccountEndpoint {
+  readonly apiKey?: string | undefined;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+}
+
+/** The endpoint with the key of another account. ChatGPT is also told the ID of the account, which its key holds. */
+function withAccount<TEndpoint extends AccountEndpoint>(ep: TEndpoint, providerId: string, secret: string): TEndpoint {
+  if (providerId !== 'openai-codex') return { ...ep, apiKey: secret };
+  const { 'chatgpt-account-id': _last, ...headers } = ep.headers ?? {};
+  const accountId = extractChatGptAccountId(secret);
+  return { ...ep, apiKey: secret, headers: { ...headers, ...(accountId ? { 'chatgpt-account-id': accountId } : {}) } };
+}
+
 /**
  * Bind a session's sticky credential pool slot onto a resolved endpoint when the provider
  * has active pool slots and the endpoint is not AWS SigV4.
  */
-export function bindEndpointPoolCredential<TEndpoint extends { readonly apiKey?: string | undefined; readonly awsSigV4?: unknown }>(
+export function bindEndpointPoolCredential<TEndpoint extends AccountEndpoint & { readonly awsSigV4?: unknown }>(
   pool: CredentialPoolManager | undefined,
   sessionId: string,
   providerKey: string,
@@ -945,7 +959,7 @@ export function bindEndpointPoolCredential<TEndpoint extends { readonly apiKey?:
 ): { readonly ep: TEndpoint; readonly slotId?: string | undefined } {
   if (!pool || rawEp.awsSigV4 || !pool.hasSlots(providerKey)) return { ep: rawEp };
   const slot = pool.resolveSlotForSession(sessionId, providerKey);
-  return slot ? { ep: { ...rawEp, apiKey: slot.secretValue }, slotId: slot.slotId } : { ep: rawEp };
+  return slot ? { ep: withAccount(rawEp, providerKey, slot.secretValue), slotId: slot.slotId } : { ep: rawEp };
 }
 
 export interface RotateEndpointPoolSlotResult<TEndpoint, TResponse> {
@@ -960,7 +974,7 @@ export interface RotateEndpointPoolSlotResult<TEndpoint, TResponse> {
  * `apiKey` on each rotated slot until one succeeds or all healthy slots are exhausted.
  */
 export async function rotateEndpointPoolSlot<
-  TEndpoint extends { readonly apiKey?: string | undefined },
+  TEndpoint extends AccountEndpoint,
   TResponse,
 >(input: {
   readonly pool: CredentialPoolManager | undefined;
@@ -992,7 +1006,7 @@ export async function rotateEndpointPoolSlot<
     isOutputDelivered: input.isOutputDelivered,
     extractHttpFailure: input.extractHttpFailure,
     invokeSlot: async (nextSlot) => {
-      curEp = { ...curEp, apiKey: nextSlot.secretValue };
+      curEp = withAccount(curEp, input.providerId, nextSlot.secretValue);
       return input.invokeEndpoint(curEp, nextSlot.slotId);
     },
   });

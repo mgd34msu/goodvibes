@@ -7,9 +7,12 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  FIRST_ACCOUNT,
+  MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   REASONING_EFFORTS,
+  shownMessage,
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
@@ -45,18 +48,20 @@ import {
   type ParsedPluginPromptEvent,
   type QuestionProgress,
 } from '../plugin-ui-events.ts';
-import { isReachedOverSsh, type LineTerminal } from '../program-login.ts';
+import { accountLoginName, isReachedOverSsh, type LineTerminal } from '../program-login.ts';
 import { readHiddenSecretFromTty } from '../subcommands.ts';
 import {
   effortItems,
   loadPrograms,
   OPTIONS_ITEM,
+  pickedAccount,
   pickedProgramModel,
   pickModelOptions,
   programModelItems,
   programOf,
   programTitle,
   REFRESH_ITEM,
+  sessionAccounts,
   setSessionEffort,
   setSessionModel,
   SIGN_IN_ITEM,
@@ -81,6 +86,7 @@ import {
 import { BookmarkStore } from '../tui/selection-clipboard.ts';
 import { renderSplashAnsi } from '../tui/splash.ts';
 import {
+  ansiWrap,
   getAllTuiThemes,
   isLightTuiTheme,
   type TuiThemePalette,
@@ -354,6 +360,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = true;
       pendingInlineUsage = null;
       mdStream.reset();
+      const { userMessageId } = env.event;
+      const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
+      if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
+    } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
+      writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {
       inlineTurnActive = true;
       if (parsed.verbose) writeInline(stripAllAnsi(env.event.delta));
@@ -444,7 +455,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = false;
       mdStream.reset();
       flushPendingInlineUsage();
-      writeInline('\n[Turn cancelled]\n');
+      writeInline(env.event.isSteered ? '\n' : '\n[Turn cancelled]\n');
       repaintPromptFn?.();
     } else if (env.event.type === 'turn.failed') {
       activeTools.clear();
@@ -675,6 +686,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     /** Offers the models an outside program lists: the last list when there is one, or else the one it gives now. */
     const pickProgramModel = async (program: ProgramChoice, forceRefresh = false): Promise<void> => {
       const answered = activeSession();
+      const accounts = await sessionAccounts(activeClient, answered);
       let list: ProgramModels | undefined;
       let loadError: string | undefined;
       await new Promise<void>((resolve) => {
@@ -687,8 +699,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         });
       });
       const picked = await invokePicker({
-        title: `${programTitle(program)}: models of your account`,
-        items: programModelItems(program, answered, list, false, loadError),
+        title: `${programTitle(program, accounts)}: models of your account`,
+        items: programModelItems(program, answered, list, false, loadError, accounts),
         placeholder: 'Filter models...',
         theme: getEffectiveTheme(),
         out: writeInline,
@@ -696,8 +708,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       });
       if (!picked) return;
       if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
+      const accountId = pickedAccount(picked);
+      if (accountId) return pickProgramModel({ ...program, accountId });
       if (picked.id === SIGN_IN_ITEM) {
-        writeInline(`Sign in with /login ${sanitizeDisplayText(program.acpAgentId ?? program.driverId)}\n`);
+        const { driverId, acpAgentId } = program;
+        writeInline(`Sign in with /login ${sanitizeDisplayText(accountLoginName({ driverId, acpAgentId, profileId: program.accountId }))}\n`);
         return;
       }
       if (picked.id === OPTIONS_ITEM) {
@@ -719,11 +734,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const choice = pickedProgramModel(picked);
       if (!choice) return;
-      const notice = await setSessionModel(activeClient, answered, choice.modelId);
+      const notice = await setSessionModel(activeClient, answered, choice.modelId, program.accountId);
+      const title = programTitle(program, accounts);
+      const isOther = program.accountId !== (answered.accountId ?? FIRST_ACCOUNT);
       printStatus();
       writeInline(choice.modelId
-        ? `Session model set to "${sanitizeDisplayText(choice.modelId)}".\n`
-        : `${programTitle(program)} uses its own default model.\n`);
+        ? `Session model set to "${sanitizeDisplayText(choice.modelId)}"${isOther ? ` with ${title}` : ''}.\n`
+        : `${title} uses its own default model.\n`);
       if (notice) writeInline(`${notice}\n`);
     };
 

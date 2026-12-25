@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
@@ -7,6 +8,7 @@ import {
   foldersIn,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
+  ProgramNotInstalledError,
   ProgramSignInNeededError,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
@@ -24,6 +26,7 @@ import {
   type ProgramAccount,
   type ProgramInstaller,
   type ProgramRecordFolders,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import type { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
@@ -43,7 +46,10 @@ import {
 import { claudeSubprocess, loadClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
 import { buildClaudeCodeEnv, claudeConfigDir } from './claude-settings.ts';
 import { ClaudeConversation, normalizeClaudeModelId } from './conversation.ts';
+import { claudeStoredConversations } from './history.ts';
 import { SlowMcpServers } from './launch.ts';
+import { claudeLaunch, type ClaudeLaunch } from './launch-arguments.ts';
+import { claudeProjectsDir } from './memory-notes.ts';
 import { claudeInstaller } from './updates.ts';
 
 export {
@@ -64,7 +70,8 @@ export {
   type ClaudeCapabilitiesSnapshot,
 } from './capabilities.ts';
 export { type ClaudeSpawnFn, type ClaudeSubprocessLike } from './claude-query.ts';
-export { buildClaudeCodeEnv } from './claude-settings.ts';
+export { buildClaudeCodeEnv, claudeConfigDir } from './claude-settings.ts';
+export { claudeCompaction } from './compaction.ts';
 export { normalizeClaudeModelId } from './conversation.ts';
 export { claudeInstaller, claudeUpdateWay } from './updates.ts';
 
@@ -79,6 +86,11 @@ export interface ClaudeCodeDriverOptions {
   readonly authRunImpl?: ClaudeCommandRunner | undefined;
   readonly onAuthChanged?: ((profileId?: string) => void) | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** Launch arguments of an account, and at how many tokens it shortens a conversation. */
+  readonly arguments?: readonly string[] | undefined;
+  readonly compactAt?: number | undefined;
+  /** `false` where a managed policy sets a highest level, which no launch argument may pass. */
+  readonly mayLeaveLevel?: (() => boolean) | undefined;
 }
 
 const SIGNED_IN_KEPT_MS = 5 * 60_000;
@@ -298,6 +310,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return { models: answer.models, options: answer.options, account: answer.account.email };
   }
 
+  /** Read from Claude Code's own files, so Claude Code is not started for them. */
+  async openConversations(opts: ProgramAccount): Promise<StoredConversations> {
+    const configDir = this.configDirForProfile(opts.profileId, { create: false });
+    const env = buildClaudeCodeEnv(this.options.env ?? process.env, configDir);
+    if (!this.installedBinary() && !existsSync(claudeProjectsDir(env, process.cwd()))) {
+      throw new ProgramNotInstalledError('Claude Code is not installed.');
+    }
+    return claudeStoredConversations(env);
+  }
+
   async probeUsage(opts?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits> {
     const profileKey = opts?.profileId?.trim() || 'default';
     const found = this.installedBinary();
@@ -330,6 +352,13 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       : [...known, entry];
     this.lastRateLimitWindowsByProfile.set(profileKey, windows);
     return claudeUsageLimits(windows, { partial: true });
+  }
+
+  private launch(): ClaudeLaunch | undefined {
+    const { arguments: words = [], compactAt, mayLeaveLevel } = this.options;
+    if (words.length === 0 && compactAt === undefined) return undefined;
+    const launch = claudeLaunch(words, compactAt);
+    return mayLeaveLevel?.() === false ? { ...launch, level: undefined } : launch;
   }
 
   async startSession(session: DriverSessionOptions): Promise<DriverSession> {
@@ -367,6 +396,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       session,
       resumeSessionId,
       isNonOwnerSession,
+      launch: isNonOwnerSession ? undefined : this.launch(),
       extraRoots: partitionWorkspaceBinds(session.cwd, session.additionalWorkspaceRoots, session.readOnlyWorkspaceRoots).allAdditionalRoots,
       slowServers: this.slowServers,
       toldAboutServers: this.toldAboutServers,

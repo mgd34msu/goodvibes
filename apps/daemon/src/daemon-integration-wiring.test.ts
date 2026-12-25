@@ -270,7 +270,8 @@ describe('Daemon integration wiring regressions', () => {
       {
         'policy.json': JSON.stringify({
           neverRunPatterns: [{ pattern: 'forbidden-pack-cmd', label: 'Blocked by policy pack' }],
-          rules: [],
+          // The form `goodvibes plugin init --kind policy-pack` writes.
+          rules: [{ id: 'keep', action: 'deny', toolPattern: 'wri*', pathPrefix: 'secret', message: 'secret/ is protected' }],
         }),
       },
     );
@@ -332,6 +333,12 @@ describe('Daemon integration wiring regressions', () => {
       // 4. Policy-pack top-level neverRunPatterns enforced via volatile policy-pack overlay (never leaking into owner permissions.neverRun.list)
       expect(daemon.engine.policy.listPolicyPackNeverRunPatterns().some((p) => p.pattern === 'forbidden-pack-cmd')).toBe(true);
       expect(daemon.engine.policy.checkNeverRun('forbidden-pack-cmd --run')).toMatch(/Blocked by policy pack/i);
+      const writing = (path: string) => daemon.engine.policy.evaluate({
+        sessionId: 'sess-1', workspaceRoot: workspaceDir, toolName: 'write', riskClass: 'write', summary: `Writing ${path}`,
+        targetPaths: [path], rawInput: { path }, mode: 'just-vibes',
+      });
+      expect(await writing('./secret/key.txt')).toMatchObject({ action: 'deny', reason: expect.stringContaining('secret/ is protected') });
+      expect((await writing('notes.txt')).action).toBe('allow');
       const neverRunList = await rpc<{ readonly patterns: readonly { pattern: string }[] }>(
         daemon.url,
         daemon.token,
@@ -583,7 +590,7 @@ describe('Daemon integration wiring regressions', () => {
     }
   });
 
-  test('fleet.pause preserves queued messages on cancel and fleet.resume drains them cleanly; manual session.compact preserves tool activity without corrupting to user role and clears pendingContextEdits', async () => {
+  test('fleet.pause preserves queued messages on cancel and fleet.resume drains them cleanly; manual session.compact preserves tool activity without corrupting to user role and keeps the edits of kept messages', async () => {
     const dataDir = makeTempDir('gv-pause-compact-');
     const workspaceDir = makeTempDir('gv-pause-ws-');
 
@@ -787,13 +794,14 @@ describe('Daemon integration wiring regressions', () => {
       expect(assistantWithTools?.tools?.[0]?.toolName).toBe('read');
       expect(assistantWithTools?.tools?.[0]?.detail).toBe('contents of file_5.ts');
 
-      // pendingContextEdits must have been cleared on compaction
-      const editsAfter = await rpc<{ readonly edits: readonly unknown[] }>(daemon.url, daemon.token, 'session.contextEdit', {
+      // The changed message is still there, and so is the change of what the model gets of it
+      const editsAfter = await rpc<{ readonly edits: ReadonlyArray<{ readonly targetMessageId?: string }> }>(daemon.url, daemon.token, 'session.contextEdit', {
         sessionId: s2,
         action: 'list',
       });
       expect(editsAfter.ok).toBe(true);
-      expect(editsAfter.result?.edits.length).toBe(0);
+      expect(editsAfter.result?.edits.map((e) => e.targetMessageId)).toEqual(['m_u_5']);
+      expect(afterCompact.some((m) => m.id === 'm_u_5')).toBe(true);
 
       // Cold hydration passes persisted message IDs into driver.startSession({ history })
       receivedHistoryIds.length = 0;

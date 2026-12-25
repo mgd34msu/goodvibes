@@ -10,6 +10,8 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   getAutonomyLevelSpec,
+  HISTORY_AS_TEXT,
+  isHistoryTokens,
   isProgramChoiceKey,
   isPurchaseWait,
   parseAutonomyLevel,
@@ -55,6 +57,7 @@ import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from '.
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
+import { discoverProjectSkills, projectFolderFor } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -264,19 +267,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(p.id !== undefined ? { id: p.id } : {}),
         ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
       });
-      if (live.skillsRegistry) {
-        try {
-          const sortedRoots = [...new Set(sink.listProjects().map((pr) => resolve(pr.path)))].sort((a, b) =>
-            a.localeCompare(b),
-          );
-          live.skillsRegistry.autoDiscover({
-            projectRoots: sortedRoots,
-            dataDir,
-          });
-        } catch {
-          // Auto-discovery is fail-safe and must not block project registration
-        }
-      }
+      discoverProjectSkills(daemon);
       return upserted;
     },
   });
@@ -361,7 +352,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             const sortedRoots = [
               ...new Set([
                 ...sink.listProjects().map((pr) => resolve(pr.path)),
-                record.path,
+                projectFolderFor(sink, record.path),
               ]),
             ].sort((a, b) => a.localeCompare(b));
             live.skillsRegistry.autoDiscover({
@@ -1295,11 +1286,16 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
-        syncClusterSetting(p.key, nextDefault);
+        // The accounts are those of this computer, and another one of the group has its own.
+        if (p.key.endsWith('.account')) daemon.programAccounts.announce();
+        else syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
       if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
+      }
+      if (p.key === HISTORY_AS_TEXT.key && p.value !== null && !isHistoryTokens(p.value)) {
+        throw new Error(`${p.key} must be a whole number from ${HISTORY_AS_TEXT.least} to ${HISTORY_AS_TEXT.most}`);
       }
       if (p.key === 'model.reasoningEffort') {
         const parsed = ReasoningEffortSchema.safeParse(p.value);

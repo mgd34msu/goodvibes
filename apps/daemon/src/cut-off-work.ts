@@ -23,6 +23,10 @@ export class CutOffWork {
     private readonly engine: SessionEngine,
     private readonly sink: EventSink,
     private readonly conversations: DriverConversations,
+    /** Whether the account of the session takes messages and has this conversation. */
+    private readonly canGoOnIn: (session: SessionRecord, conversation: ReopenableConversation) => boolean,
+    /** Whether a session here worked on something for another of the user's machines. */
+    private readonly isJobOfAnother: (sessionId: string) => boolean = () => false,
   ) {}
 
   /** Call once, when the daemon has started and before queued messages go out. */
@@ -57,6 +61,8 @@ export class CutOffWork {
     const session = turn.isAsking ? undefined : this.sessionToContinue(turn.sessionId);
     // The program has to have had the prompt, and still be the one the session uses.
     if (!session || !this.conversationOf(session, turn.assistantMessageId)) return;
+    // The other machine hears that this one was restarted, and decides what becomes of it.
+    if (!turn.explicitOwnerTurn && this.isJobOfAnother(session.id)) return;
     const messages = this.sink.listMessages(session.id);
     const reply = messages.findIndex((message) => message.id === turn.assistantMessageId);
     const prompt = messages.slice(0, Math.max(reply, 0)).findLast((message) => message.role === 'user');
@@ -75,7 +81,7 @@ export class CutOffWork {
     return isFromChannel || this.sink.isAgentSession(sessionId) ? undefined : session;
   }
 
-  /** The conversation that ends with this message, if its program is still the session's. */
+  /** The conversation that ends with this message, if the session can still go on in it. */
   private conversationOf(session: SessionRecord, lastMessageId: string): ReopenableConversation | undefined {
     const found = this.conversations.endingWith(session.id, lastMessageId);
     if (!found) return undefined;
@@ -83,6 +89,6 @@ export class CutOffWork {
     const isSame = session.driverId === 'acp' && !agent
       ? found.program.startsWith('acp')
       : found.program === programKey(session.driverId, agent);
-    return isSame ? found.conversation : undefined;
+    return isSame && this.canGoOnIn(session, found.conversation) ? found.conversation : undefined;
   }
 }

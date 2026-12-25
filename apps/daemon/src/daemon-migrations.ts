@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import { basename } from 'node:path';
 import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
 import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
@@ -144,6 +145,37 @@ CREATE TABLE IF NOT EXISTS daemon_driver_conversations (
 );
 `;
 
+/** What the user set for the accounts of the outside programs, without the secrets. `acp_agent_id` is empty for all but ACP agents. */
+export const DAEMON_PROGRAM_ACCOUNTS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_program_accounts (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id, account_id)
+);
+`;
+
+/** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
+const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_program_conversations (
+  program TEXT NOT NULL,
+  native_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  PRIMARY KEY (program, native_id)
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_program_conversations_session ON daemon_program_conversations (session_id);
+`;
+
+const KNOWN_PROGRAM_CONVERSATIONS_SQL = `
+INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id)
+SELECT program, json_extract(conversation_json, '$.resume.sessionId'), session_id
+FROM daemon_driver_conversations
+WHERE json_type(conversation_json, '$.resume.sessionId') = 'text'
+ORDER BY updated_at DESC;
+`;
+
 export function ensureMcpServersSchema(db: Database): void {
   db.exec(MCP_SERVERS_DDL);
   const mcpCols = new Set(
@@ -152,6 +184,38 @@ export function ensureMcpServersSchema(db: Database): void {
   if (!mcpCols.has('boundary')) db.exec('ALTER TABLE mcp_servers ADD COLUMN boundary TEXT');
   if (!mcpCols.has('isolate_network')) db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('explicit_tools_pin')) db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
+  if (!mcpCols.has('project')) db.transaction(() => giveMcpServersTheirProject(db))();
+}
+
+/** The folder a server was saved with; GoodVibes 4.3.0 and older saved a temporary one when the user had named none. */
+export function savedMcpFolder(cwd: string | undefined): string | undefined {
+  return cwd && !/^goodvibes-mcp-\d+(-\w{6})?$/.test(basename(cwd)) ? cwd : undefined;
+}
+
+/**
+ * Servers were offered in every project, also those the terminal showed as a project's: it kept that word
+ * in a setting of its own. One that runs in the folder of a project belongs to it, unless it was meant for all.
+ */
+function giveMcpServersTheirProject(db: Database): void {
+  db.exec("ALTER TABLE mcp_servers ADD COLUMN project TEXT NOT NULL DEFAULT ''");
+  const servers = db.query<{ id: string; cwd: string }, []>('SELECT id, cwd FROM mcp_servers').all();
+  if (servers.length === 0) return;
+  const saved = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'mcp.serverScopes'").get();
+  let scopes: Readonly<Record<string, unknown>> = {};
+  try {
+    const value: unknown = saved ? JSON.parse(saved.value_json) : undefined;
+    if (value && typeof value === 'object') scopes = value as Record<string, unknown>;
+  } catch {
+    // Not readable: the folders decide.
+  }
+  const projects = new Set(db.query<{ path: string }, []>('SELECT path FROM projects').all().map((project) => project.path));
+  for (const server of servers) {
+    const folder = savedMcpFolder(server.cwd);
+    if (folder && projects.has(folder) && scopes[server.id] !== 'global') {
+      db.query('UPDATE mcp_servers SET project = ? WHERE id = ?').run(folder, server.id);
+    }
+  }
+  db.query("DELETE FROM settings WHERE key = 'mcp.serverScopes'").run();
 }
 
 export function ensurePhoneCommandsSchema(db: Database): void {
@@ -476,6 +540,23 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       db.exec(DAEMON_DRIVER_CONVERSATIONS_DDL);
       giveProgramsTheirModel(db);
+    },
+  },
+  {
+    version: 7,
+    name: 'daemon_program_conversations_v7',
+    checksumSource: `${DAEMON_PROGRAM_CONVERSATIONS_DDL}\n${KNOWN_PROGRAM_CONVERSATIONS_SQL}`,
+    up(db) {
+      db.exec(DAEMON_PROGRAM_CONVERSATIONS_DDL);
+      db.exec(KNOWN_PROGRAM_CONVERSATIONS_SQL);
+    },
+  },
+  {
+    version: 8,
+    name: 'daemon_program_accounts_v8',
+    checksumSource: DAEMON_PROGRAM_ACCOUNTS_DDL,
+    up(db) {
+      db.exec(DAEMON_PROGRAM_ACCOUNTS_DDL);
     },
   },
 ];

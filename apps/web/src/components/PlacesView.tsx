@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
+import { splitCommandLine } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
@@ -18,6 +19,7 @@ import {
 } from '../lib/cluster-routes.ts';
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
+import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
@@ -98,6 +100,7 @@ interface ClusterStatusSnapshot {
   readonly mesh: {
     readonly listening: { readonly host: string; readonly port: number; readonly url: string } | null;
     readonly connectedPeers: readonly string[];
+    readonly waitingPeers?: readonly string[] | undefined;
   };
   readonly workerCount: number;
 }
@@ -270,11 +273,13 @@ export function PlacesView(props: {
     readonly id: string;
     readonly transport: string;
     readonly target?: string | undefined;
+    readonly project?: string | undefined;
     readonly status?: 'connected' | 'reconnecting' | 'offline' | undefined;
     readonly lastError?: string | undefined;
     readonly lastAttemptAt?: number | undefined;
     readonly nextRetryAt?: number | undefined;
     readonly attemptCount?: number | undefined;
+    readonly changedTools?: readonly string[] | undefined;
     readonly toolCount: number;
     readonly digest?: string | undefined;
   }>>([]);
@@ -282,6 +287,7 @@ export function PlacesView(props: {
   const [mcpId, setMcpId] = useState('');
   const [mcpCmd, setMcpCmd] = useState('');
   const [mcpUrl, setMcpUrl] = useState('');
+  const [mcpProject, setMcpProject] = useState('');
 
   const [secretKeys, setSecretKeys] = useState<Array<{ key: string; scope: string; updatedAt: number }>>([]);
   const [secKey, setSecKey] = useState('');
@@ -810,6 +816,50 @@ export function PlacesView(props: {
     return () => clearInterval(timer);
   }, [waitsForAccountCode, client]);
 
+  const giveMcpServerToProject = async (id: string, project: string): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      await callWithStepUp('mcp.servers.add', { id, replace: true, project });
+      if (isCurrentHost(reqClient, reqHostGen)) await loadTab('mcp');
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    }
+  };
+
+  // A server can end or come back at any time.
+  const showsMcpServers = tab === 'mcp' && state.connection === 'connected';
+  useEffect(() => {
+    if (!showsMcpServers || !client) return undefined;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const timer = setInterval(() => {
+      const reqGen = loadGenRef.current;
+      void reqClient.call<{ servers?: typeof mcpServers }>('mcp.servers.list', {}).then((res) => {
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'mcp') return;
+        setMcpServers(res.servers ?? []);
+      }).catch(() => {});
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [showsMcpServers, client]);
+
+  // The links to the other machines come and go by themselves.
+  const showsMeshLinks = tab === 'infra' && state.connection === 'connected' && clusterStatus?.group.inGroup === true;
+  useEffect(() => {
+    if (!showsMeshLinks || !client) return undefined;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const timer = setInterval(() => {
+      const reqGen = loadGenRef.current;
+      void reqClient.call<ClusterStatusSnapshot>('cluster.status', {}).then((st) => {
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'infra') return;
+        setClusterStatus(st);
+      }).catch(() => {});
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [showsMeshLinks, client]);
+
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
@@ -906,6 +956,7 @@ export function PlacesView(props: {
                 <input className="gv-input" placeholder="Server ID (e.g. filesystem)" value={mcpId} onChange={(e) => setMcpId(e.target.value)} />
                 <input className="gv-input" placeholder="Stdio command (e.g. npx -y @modelcontextprotocol/server-memory)" value={mcpCmd} onChange={(e) => setMcpCmd(e.target.value)} />
                 <input className="gv-input" placeholder="OR HTTP URL (https://...)" value={mcpUrl} onChange={(e) => setMcpUrl(e.target.value)} />
+                <McpProjectSelect label="Projects that get its tools" projects={state.projects} value={mcpProject} onChange={setMcpProject} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -917,9 +968,10 @@ export function PlacesView(props: {
                     try {
                       await callWithStepUp('mcp.servers.add', {
                         id: mcpId.trim(),
+                        project: mcpProject,
                         ...(mcpUrl.trim()
                           ? { transport: 'http', url: mcpUrl.trim() }
-                          : { transport: 'stdio', command: mcpCmd.trim().split(/\s+/) }),
+                          : { transport: 'stdio', command: splitCommandLine(mcpCmd) }),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setMcpId('');
@@ -937,6 +989,7 @@ export function PlacesView(props: {
                 <button
                   type="button"
                   className="gv-btn"
+                  disabled={!activeCwd || activeCwd === '.'}
                   onClick={() => {
                     const workspacePath = activeCwd || '.';
                     setConfirmAction({
@@ -954,7 +1007,9 @@ export function PlacesView(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           await loadTab();
-                          if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Imported ${res.imported.length} server(s) from .mcp.json`, 'success');
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            onNotify([`Imported ${res.imported.length} server(s) from .mcp.json`, ...res.warnings].join('. '), 'success');
+                          }
                         } catch (err) {
                           if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                         }
@@ -987,8 +1042,42 @@ export function PlacesView(props: {
                             {s.lastError}
                           </div>
                         )}
+                        {s.changedTools && (
+                          <div className="gv-muted" style={{ fontSize: 11 }}>
+                            {s.changedTools.length > 0
+                              ? `New or changed tools, not used yet: ${s.changedTools.join(', ')}`
+                              : 'Its tools changed.'}
+                          </div>
+                        )}
                       </div>
-                      <div className="gv-row-wrap" style={{ flexShrink: 0 }}>
+                      <div className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+                        <McpProjectSelect
+                          label={`Projects that get the tools of ${s.id}`}
+                          projects={state.projects}
+                          value={s.project ?? ''}
+                          onChange={(project) => void giveMcpServerToProject(s.id, project)}
+                        />
+                        {s.changedTools && (
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            onClick={async () => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              try {
+                                await callWithStepUp('mcp.repin', { id: s.id });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                await loadTab('mcp');
+                                if (isCurrentHost(reqClient, reqHostGen)) onNotify(`All tools of "${s.id}" are used now`, 'success');
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              }
+                            }}
+                          >
+                            Use these tools
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="gv-btn"
@@ -2776,11 +2865,15 @@ export function PlacesView(props: {
                             Connect Peer
                           </button>
                         </div>
-                        {clusterStatus && clusterStatus.mesh.connectedPeers.length > 0 && (
+                        {clusterStatus && clusterStatus.mesh.connectedPeers.length + (clusterStatus.mesh.waitingPeers?.length ?? 0) > 0 && (
                           <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
-                            {clusterStatus.mesh.connectedPeers.map((pid) => (
-                              <span key={pid} className="gv-row" style={{ gap: 4 }}>
-                                <code className="gv-pill gv-pill-ok">{pid}</code>
+                            {[...clusterStatus.mesh.connectedPeers, ...(clusterStatus.mesh.waitingPeers ?? [])].map((pid) => (
+                              <span key={pid} className="gv-row-wrap" style={{ gap: 4 }}>
+                                {clusterStatus.mesh.connectedPeers.includes(pid) ? (
+                                  <code className="gv-pill gv-pill-ok">{pid}</code>
+                                ) : (
+                                  <span className="gv-pill gv-pill-warn"><code>{pid}</code> can&apos;t be reached right now. Trying again.</span>
+                                )}
                                 <button
                                   type="button"
                                   className="gv-btn"

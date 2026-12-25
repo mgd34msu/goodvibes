@@ -102,7 +102,7 @@ export class ProgramServers {
         const entry = this.sessions.get(sessionId);
         const running = entry && this.isOnAccount(entry, ref) ? entry : undefined;
         const run = running?.session.signInToServer?.(name, remote)
-          ?? this.drivers.get(driverId)?.signInToServer?.(name, { remote, cwd: this.folderOf(sessionId) ?? process.cwd() });
+          ?? this.drivers.get(driverId)?.signInToServer?.(name, { profileId, remote, cwd: this.folderOf(sessionId) ?? process.cwd() });
         if (!run) throw new Error(`${program} is not running in this conversation. Send it a message, then sign in.`);
         return this.flows.start('mcp-server', `Asking ${program}…`, async (stage) => {
           if (running) running.serverSignIns = (running.serverSignIns ?? 0) + 1;

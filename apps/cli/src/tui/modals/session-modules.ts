@@ -174,7 +174,7 @@ export function buildSessionPickerModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Sessions',
-    hints: [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'new session'], ['esc', 'close']],
+    hints: [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'new session'], ['ctrl+o', 'import conversations'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,

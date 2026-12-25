@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS mod_schedules (
 
 export const MOD_SKILLS_DDL = `
 CREATE TABLE IF NOT EXISTS mod_skills (
-  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL DEFAULT '',
+  id TEXT NOT NULL,
   name TEXT NOT NULL,
   description TEXT NOT NULL,
   body TEXT NOT NULL,
@@ -98,7 +99,8 @@ CREATE TABLE IF NOT EXISTS mod_skills (
   triggers_json TEXT NOT NULL DEFAULT '[]',
   tags_json TEXT NOT NULL DEFAULT '[]',
   requires_env_json TEXT NOT NULL DEFAULT '[]',
-  requires_cmds_json TEXT NOT NULL DEFAULT '[]'
+  requires_cmds_json TEXT NOT NULL DEFAULT '[]',
+  PRIMARY KEY (project, id)
 );
 `;
 

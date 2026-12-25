@@ -13,6 +13,7 @@ import type {
   OneUseSecretPromptRecord,
   PermissionMode,
   PreviewTargetRecord,
+  ProgramAccountSettings,
   ProgramActivity,
   ProgramServer,
   ProjectRecord,
@@ -24,7 +25,7 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { addTextPart, addThinkingPart, putPart, settleParts } from '@goodvibes/contracts/message-parts';
+import { addTextPart, addThinkingPart, putPart, settleParts, withToolAttachments } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -84,6 +85,8 @@ export interface ClientRuntimeState {
   readonly activityBySession?: Readonly<Record<string, ProgramActivity>> | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
+  /** The accounts of the outside programs; missing until a session or the list of them was opened. */
+  readonly programAccounts?: readonly ProgramAccountSettings[] | undefined;
   readonly suspendedBySession?: Readonly<Record<string, SessionSuspensionSummary>> | undefined;
   readonly lastSignalBySession?: Readonly<Record<string, SessionSignalSummary>> | undefined;
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
@@ -578,6 +581,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...(detail.activity ? { activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, sid, detail.activity) }
       : state.activityBySession ? { activityBySession: deleteOwnRecordEntry(state.activityBySession, sid) } : {}),
     ...(detail.programServers ? { programServers: detail.programServers } : {}),
+    ...(detail.programAccounts ? { programAccounts: detail.programAccounts } : {}),
     thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
     lastUsageBySession,
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
@@ -635,6 +639,11 @@ export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string)
   if (!background || state.sessions.find((session) => session.id === sessionId)?.activeTurnId) return undefined;
   const names = nameProgramWork(background.work);
   return `${background.program} still works in the background${names && `: ${names}`}`;
+}
+
+/** What a Stop or Pause of the session's agent has come to on the machine it works on. */
+export function elsewhereLine(state: ClientRuntimeState, sessionId: string): string | undefined {
+  return getOwn(state.activityBySession, sessionId)?.elsewhere;
 }
 
 /** What is known of agents comes with a session's detail alone, so an older one is still newer than the one before it. */
@@ -1201,7 +1210,12 @@ export function applySessionEvent(
               }
             : t,
         );
-        return { ...m, tools, updatedAt: Math.max(m.updatedAt, ev.finishedAt, effectiveTs) };
+        return {
+          ...m,
+          tools,
+          ...(ev.attachments ? { attachments: withToolAttachments(m.attachments, ev.attachments) } : {}),
+          updatedAt: Math.max(m.updatedAt, ev.finishedAt, effectiveTs),
+        };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
       return {
@@ -1252,7 +1266,7 @@ export function applySessionEvent(
             ev.sessionId,
             prev.map((m) =>
               m.id === ev.assistantMessageId
-                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
+                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, ...(ev.isSteered ? { isSteered: true } : {}), updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
             ),
           )
@@ -1494,6 +1508,8 @@ export function applySessionEvent(
       };
     case 'settings.program_servers':
       return { ...state, programServers: ev.programServers };
+    case 'settings.program_accounts':
+      return { ...state, programAccounts: ev.programAccounts };
     default:
       // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
       // or unknown future event variants leave core ClientRuntimeState intact.

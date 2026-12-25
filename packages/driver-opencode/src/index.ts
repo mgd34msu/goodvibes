@@ -26,6 +26,7 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   resolveSafeProbeCwd,
+  ProgramNotInstalledError,
   readTaskList,
   sanitizeMcpServers,
   showTaskList,
@@ -46,6 +47,7 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type ProgramRecordFolders,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import {
   ContainmentUnavailableError,
@@ -56,9 +58,12 @@ import {
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
+import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
+import { OpenCodeOwnReplies } from './own-replies.ts';
+import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { OpenCodeTurnClock } from './turn-clock.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
@@ -112,6 +117,9 @@ export interface OpenCodeDriverOptions {
   /** Optional already-running loopback HTTP server URL (for managed or test servers). */
   readonly baseUrl?: string | undefined;
   readonly password?: string | undefined;
+  /** The user's own running server, which GoodVibes then uses in place of one it starts. */
+  readonly server?: GivenOpenCodeServer | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   /** A managed policy that requires OS containment: the program is contained, or it does not start. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
@@ -125,6 +133,8 @@ export interface OpenCodeDriverOptions {
 const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
 const MAX_SSE_STREAM_BYTES = 64 * 1024 * 1024;
 const DEFAULT_OPENCODE_TURN_TIMEOUT_MS = 15 * 60_000;
+/** Every program of this computer can reach a server GoodVibes starts. */
+const MIN_PASSWORD_CHARS = 16;
 /** A slow disk, or the first start after an update, can take this long. */
 const OPENCODE_START_TIMEOUT_MS = 30_000;
 /** A model probe has to be over, listing included, before the app that asked gives up after 30 seconds. */
@@ -223,16 +233,31 @@ export class OpenCodeAgentDriver implements AgentDriver {
     };
   }
 
+  private get env(): Readonly<Record<string, string | undefined>> {
+    return this.options.env ?? process.env;
+  }
+
+  /** For a server GoodVibes starts. One the user runs is never told the password of the machine's variable. */
+  private ownPassword(): string {
+    const { password } = this.options;
+    if (password && password.length < MIN_PASSWORD_CHARS) {
+      throw new Error(`OpenCode server password must be at least ${MIN_PASSWORD_CHARS} characters`);
+    }
+    const ofMachine = this.env['OPENCODE_SERVER_PASSWORD'];
+    return password || (ofMachine && ofMachine.length >= MIN_PASSWORD_CHARS ? ofMachine : randomBytes(24).toString('base64url'));
+  }
+
   recordFolders(): ProgramRecordFolders {
-    const chosen = (process.env['OPENCODE_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
-    const [account = openCodeDirs(process.env).data, ...others] = chosen;
+    const chosen = (this.env['OPENCODE_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
+    const [account = openCodeDirs(this.env).data, ...others] = chosen;
     return { account, others };
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'opencode';
-    const found = this.options.baseUrl ? bin : resolveHarnessBinary(bin);
-    const hasLocalAuth = Boolean(this.options.baseUrl) || existsSync(join(openCodeDirs(process.env).data, 'auth.json'));
+    const isElsewhere = Boolean(this.options.server ?? this.options.baseUrl);
+    const found = isElsewhere ? bin : resolveHarnessBinary(bin, { env: this.options.env });
+    const hasLocalAuth = isElsewhere || existsSync(join(openCodeDirs(this.env).data, 'auth.json'));
     return {
       id: 'opencode',
       displayName: this.displayName,
@@ -245,21 +270,51 @@ export class OpenCodeAgentDriver implements AgentDriver {
   }
 
   async probeModels(): Promise<DriverModelList> {
+    const { server, generation, close } = await this.openServer();
+    try {
+      return generation === 'v2'
+        ? { models: await listOpenCodeV2Models(server, resolveSafeProbeCwd()), options: [] }
+        : await readOpenCodeOffer(server);
+    } finally {
+      await close();
+    }
+  }
+
+  async openConversations(): Promise<StoredConversations> {
+    const { binaryPath, baseUrl, env, server } = this.options;
+    if (!baseUrl && !server && !resolveHarnessBinary(binaryPath ?? 'opencode', { env })) {
+      throw new ProgramNotInstalledError('OpenCode is not installed.');
+    }
+    return openCodeConversations(await this.openServer());
+  }
+
+  /** A server for requests that belong to no conversation: the user's own where there is one. */
+  private async openServer(): Promise<RunningOpenCode> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     let baseClean: string;
     let password = this.options.password;
     let ephemeralProc: ContainedProcessHandle | null = null;
     let generation: OpenCodeGeneration | undefined;
+    let childExited = false;
     const probeStreamAbort = new AbortController();
+    const close = async (): Promise<void> => {
+      probeStreamAbort.abort();
+      if (ephemeralProc) {
+        await stopChildGracefully(ephemeralProc, { graceMs: 250, forcedExitMs: 2_000 }).catch(() => {});
+      }
+    };
     try {
-      if (this.options.baseUrl) {
+      if (this.options.server) {
+        baseClean = givenServerBase(this.options.server.address);
+        password = this.options.server.password;
+      } else if (this.options.baseUrl) {
         baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
       } else {
-        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode';
+        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
         const port = await allocateLoopbackPort();
         baseClean = `http://127.0.0.1:${port}`;
-        password = password && password.length >= 16 ? password : randomBytes(24).toString('base64url');
-        const env = buildOpenCodeHarnessEnv(process.env, password);
+        password = this.ownPassword();
+        const env = buildOpenCodeHarnessEnv(this.env, password);
         ephemeralProc = spawnExternalProgram([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
           cwd: resolveSafeProbeCwd(),
           env,
@@ -270,10 +325,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
         });
         void drainStream(ephemeralProc.stdout, undefined, probeStreamAbort.signal);
         void drainStream(ephemeralProc.stderr, undefined, probeStreamAbort.signal);
-        let childExited = false;
         void ephemeralProc.exited.then(() => { childExited = true; }).catch(() => { childExited = true; });
         const deadline = Date.now() + OPENCODE_PROBE_START_TIMEOUT_MS;
-        const probeAuth = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+        const probeAuth = openCodeAuthorization(password);
         while (Date.now() < deadline && !childExited) {
           try {
             generation = await probeOpenCodeGeneration({
@@ -301,27 +355,24 @@ export class OpenCodeAgentDriver implements AgentDriver {
         'x-goodvibes-client': 'goodvibes',
       };
       if (password) {
-        headers['authorization'] = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+        headers['authorization'] = openCodeAuthorization(password);
       }
       const server = { baseClean, headers, fetchImpl };
-      return generation === 'v2'
-        ? { models: await listOpenCodeV2Models(server, resolveSafeProbeCwd()), options: [] }
-        : await readOpenCodeOffer(server);
-    } finally {
-      probeStreamAbort.abort();
-      if (ephemeralProc) {
-        await stopChildGracefully(ephemeralProc, { graceMs: 250, forcedExitMs: 2_000 }).catch(() => {});
-      }
+      if (this.options.server) generation = await checkGivenServer(server);
+      return { server, generation: generation ?? 'v1', hasEnded: () => childExited, close };
+    } catch (err) {
+      await close();
+      throw err;
     }
   }
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
-    const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, process.env);
+    const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, this.env);
     const effectiveSessionOpts: DriverSessionOptions =
       effectiveParty !== sessionOpts.turnInputParty
         ? { ...sessionOpts, turnInputParty: effectiveParty }
         : sessionOpts;
-    const permPolicy = buildOpenCodePermissionRules(effectiveSessionOpts, process.env);
+    const permPolicy = buildOpenCodePermissionRules(effectiveSessionOpts, this.env);
     const workspaceBinds = partitionWorkspaceBinds(
       sessionOpts.cwd,
       sessionOpts.additionalWorkspaceRoots,
@@ -329,11 +380,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       permPolicy.isReadOnly,
     );
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const password = this.options.password ?? randomBytes(24).toString('base64url');
-    if (password.length < 16) {
-      throw new Error('OpenCode server password must be at least 16 characters');
-    }
-    const authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+    const { server: given } = this.options;
+    const password = this.ownPassword();
+    const authHeader = given ? given.password && openCodeAuthorization(given.password) : openCodeAuthorization(password);
     let proc: ContainedProcessHandle | null = null;
     /** GoodVibes has ended the server, or is about to. */
     let closed = false;
@@ -341,12 +390,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const childExitAbort = new AbortController();
     const procStreamAbort = new AbortController();
     const stderrRing = createStderrRingBuffer();
-    let baseUrl = this.options.baseUrl ? assertLoopbackBaseUrl(this.options.baseUrl) : undefined;
+    let baseUrl = given ? givenServerBase(given.address)
+      : this.options.baseUrl ? assertLoopbackBaseUrl(this.options.baseUrl) : undefined;
     let baseClean = '';
     const encodedDirectoryHeader = encodeOpenCodeDirectoryHeader(sessionOpts.cwd);
     const headers: Record<string, string> = {
       'content-type': 'application/json',
-      authorization: authHeader,
+      ...(authHeader ? { authorization: authHeader } : {}),
       'x-opencode-directory': encodedDirectoryHeader,
       'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       'x-goodvibes-client': 'goodvibes',
@@ -375,12 +425,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let generation: OpenCodeGeneration = 'v1';
     try {
       if (!baseUrl) {
-        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode';
+        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
         const port = await allocateLoopbackPort();
         baseUrl = `http://127.0.0.1:${port}`;
         const partyEnv = buildNonOwnerPartyEnv(effectiveParty, {});
         // The user's own OpenCode configuration stays; the session's rules go with the session.
-        const env = buildOpenCodeHarnessEnv(process.env, password, partyEnv);
+        const env = buildOpenCodeHarnessEnv(this.env, password, partyEnv);
         proc = spawnExternalProgram([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
           cwd: sessionOpts.cwd,
           env,
@@ -406,13 +456,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
         void drainStream(proc.stderr, stderrRing, procStreamAbort.signal);
       }
 
-      baseClean = assertLoopbackBaseUrl(baseUrl);
+      baseClean = given ? baseUrl : assertLoopbackBaseUrl(baseUrl);
       // Stop ends a server that is still starting: every request made for the start gives up with it.
       const { startSignal } = sessionOpts;
       const startFetch: OpenCodeFetchLike = startSignal
         ? (url, init) => fetchImpl(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, startSignal]) : startSignal })
         : fetchImpl;
 
+      if (given) generation = await checkGivenServer({ baseClean, headers, fetchImpl }, startSignal);
       // When we spawned `opencode serve`, wait until it names itself (with early child-exit detection)
       if (proc) {
         let ready: OpenCodeGeneration | undefined;
@@ -425,7 +476,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             ready = await probeOpenCodeGeneration({
               baseClean,
               fetchImpl: startFetch,
-              authorization: authHeader,
+              authorization: openCodeAuthorization(password),
               headers: { 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` },
               timeoutMs: 1_500,
             });
@@ -561,6 +612,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const turnClock = new OpenCodeTurnClock();
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
+    const ownReplies = new OpenCodeOwnReplies({
+      server: { baseClean, headers, fetchImpl },
+      sessionId: () => remoteSessionId,
+      isShown: (id) => userMessageIds.has(id),
+      stopReply: () => { void stopReply(); },
+      session: sessionOpts,
+    });
     /** Its replies that only sum up the conversation to shorten it, and whether each is finished. */
     const summaries = new Map<string, boolean>();
     let commands: readonly DriverCommand[] | undefined;
@@ -573,6 +631,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       ? (sessionOpts.resumeTurns ?? []).map((turn) => ({ ...turn, completedBefore: 0 }))
       : [];
     let turnState: OpenCodeTurnState | null = null;
+    let lastPromptedWith: OpenCodeTurnState['promptedWith'];
+    /** What the next turn starts with: it has shown a reply OpenCode began by itself already. */
+    let usedByOwnReply: DriverTurnUsage | undefined;
     /** Fails the running turn; set by each turn. */
     let abandonTurn: (error: Error) => void = () => {};
 
@@ -883,6 +944,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const callId = firstNonEmptyString(partRec['callID'], partRec['id']);
           const toolName = firstNonEmptyString(partRec['tool']) ?? 'opencode_tool';
           const st = firstNonEmptyString(stateRec?.['status']) ?? 'running';
+          const helperSession = toolName === 'task' ? firstNonEmptyString(asRec(stateRec?.['metadata'])?.['sessionId']) : undefined;
+          if (helperSession) {
+            ownReplies.noteHelper(helperSession, { name: firstNonEmptyString(asRec(stateRec?.['input'])?.['description']), callId });
+          }
           if (toolName === 'todowrite') {
             const steps = readTaskList(asRecord(stateRec?.['input'])?.['todos']);
             if (steps && st === 'completed') safeInvokeCallback(() => { showTaskList(callbacks, 'tasks', steps); });
@@ -1150,7 +1215,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const hardDenyReadOnly =
               permPolicy.isNonOwner && (riskClass !== 'read' || Boolean(unverifiableReason));
             if (!permPolicy.isNonOwner && isFullAccessLevel(permPolicy.level)) {
-              // The level already says yes to whatever OpenCode still asks.
+              // The level allows whatever OpenCode still asks about.
               decision = 'once';
             } else if (!hardDenyReadOnly && !permAbortSignal.aborted && !closed) {
               const card = { ...approvalReq, ...(reason ? { reason } : {}) };
@@ -1355,13 +1420,32 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return found;
     };
     /** Keeps `work` as it is in OpenCode, for as long as something goes on. */
-    const followWork = async (): Promise<void> => {
+    const followWork = async (wasAtWork = false): Promise<void> => {
       clearTimeout(workTimer);
-      if (closed || turnInFlight || childExitAbort.signal.aborted) return;
-      const found = await readWork().catch(() => []);
-      if (found.length === 0 || turnInFlight || closed) return;
+      const isOver = (): boolean => closed || turnInFlight || childExitAbort.signal.aborted;
+      if (isOver()) return;
+      const before = work;
+      let found = await readWork().catch(() => []);
+      if (isOver()) return;
+      // A helper that has just ended can still have to report.
+      if (found.length === 0 && !wasAtWork) {
+        ownReplies.close();
+        return;
+      }
+      const known = [...before, ...found].filter(({ kind }) => kind === 'subagent');
+      for (const { id, label } of known) ownReplies.noteHelper(id, { name: label });
+      if (sessionOpts.onOwnTurn && !ownReplies.isFollowing) {
+        await ownReplies.follow();
+        found = await readWork().catch(() => []);
+        if (isOver()) return;
+      }
+      const isReplying = found.some(({ id }) => id === remoteSessionId);
+      if (isReplying || known.some((helper) => !found.some(({ id }) => id === helper.id))) {
+        await ownReplies.catchUp(isReplying).catch(() => {});
+        if (isOver()) return;
+      }
       clearTimeout(workTimer);
-      workTimer = setTimeout(() => { void followWork(); }, WORK_CHECK_MS);
+      workTimer = setTimeout(() => { void followWork(found.length > 0); }, WORK_CHECK_MS);
       unrefTimer(workTimer);
     };
 
@@ -1394,15 +1478,89 @@ export class OpenCodeAgentDriver implements AgentDriver {
       });
     }
 
-    return {
+    const showOwnReply = async (
+      callbacks: DriverTurnCallbacks,
+      signal: AbortSignal,
+    ): Promise<DriverTurnResult & { readonly failure?: Error }> => {
+      if (turnInFlight) throw new Error(`OpenCode session "${sessionOpts.sessionId}" already has a turn in flight`);
+      const done = new AbortController();
+      const interrupted = new AbortController();
+      const failed = new AbortController();
+      // Not the end of the server: what it wrote before is shown all the same.
+      const stopped = AbortSignal.any([signal, interrupted.signal, sessionAbort.signal, failed.signal]);
+      const own = signal.aborted ? undefined : ownReplies.take(stopped);
+      if (!own) return { content: '', cancelled: signal.aborted };
+      turnInFlight = true;
+      clearTimeout(workTimer);
+      messageSent = Promise.withResolvers<boolean>();
+      messageSent.resolve(true);
+      const state: OpenCodeTurnState = {
+        steered: false,
+        partTypes: new Map(),
+        stepIds: new Set(),
+        aborted: false,
+        ...(lastPromptedWith ? { promptedWith: lastPromptedWith } : {}),
+      };
+      turnState = state;
+      const completedBefore = completedTurns;
+      const limitMs = Math.max(5_000, this.options.turnTimeoutMs ?? DEFAULT_OPENCODE_TURN_TIMEOUT_MS);
+      turnClock.start(limitMs, () => failed.abort(openCodeTimeLimitError(limitMs)));
+      abandonTurn = (error) => failed.abort(error);
+      const interrupt = (): void => interrupted.abort();
+      activeTurnInterruptFn = interrupt;
+      const onStopped = (): void => {
+        if (!childExitAbort.signal.aborted) void stopReply();
+      };
+      stopped.addEventListener('abort', onStopped, { once: true });
+      try {
+        const asking = AbortSignal.any([stopped, childExitAbort.signal, done.signal]);
+        const { text: content } = await parseOpenCodeSseStream(own.events, callbacks, stopped, remoteSessionId, undefined, asking, undefined, false);
+        const usage = state.usage ? { usage: state.usage } : {};
+        if (failed.signal.reason instanceof Error) return { content, cancelled: false, failure: failed.signal.reason, ...usage };
+        if (stopped.aborted || state.aborted) return { content, cancelled: true, ...usage };
+        if (state.error) return { content, cancelled: false, failure: openCodeTurnFailure(state.error), ...usage };
+        if (!own.isOver()) {
+          assertChildAlive();
+          const failure = new Error('OpenCode closed the connection its reply came through. The rest of it is missing here.');
+          return { content, cancelled: false, failure, ...usage };
+        }
+        completedTurns += 1;
+        return { content, cancelled: false, ...usage };
+      } finally {
+        turnClock.stop();
+        if (activeTurnInterruptFn === interrupt) activeTurnInterruptFn = null;
+        stopped.removeEventListener('abort', onStopped);
+        done.abort();
+        if (pendingStop) await pendingStop;
+        if (callbacks.userMessageId && state.userMessageId) {
+          rewindPoints.push({ messageId: callbacks.userMessageId, nativeId: state.userMessageId, completedBefore });
+        }
+        turnState = null;
+        turnInFlight = false;
+        helpers.clear();
+      }
+    };
+
+    const session: DriverSession = {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !childExitAbort.signal.aborted,
       commands: () => commands,
       resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints }),
       // A helper can go on after the reply that started it. OpenCode names the sessions at work.
-      hasBackgroundWork: async () => !closed && !childExitAbort.signal.aborted && (await readWork()).length > 0,
+      hasBackgroundWork: async () => !closed
+        && (ownReplies.hasReply || (!childExitAbort.signal.aborted && (await readWork()).length > 0)),
       backgroundWork: () => (childExitAbort.signal.aborted ? [] : work),
+      showOwnTurn: async (callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        try { callbacks.onPromptSent?.(); } catch { /* isolate observer callback error */ }
+        try {
+          const { failure, ...reply } = await showOwnReply(callbacks, signal);
+          if (failure) throw failure;
+          return reply;
+        } finally {
+          void followWork(true);
+        }
+      },
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
         if (closed) {
           throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
@@ -1427,7 +1585,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
             return { content: '', cancelled: true };
           }
         }
-        const state: OpenCodeTurnState = { steered: false, partTypes: new Map(), stepIds: new Set(), aborted: false };
+        ownReplies.close();
+        const state: OpenCodeTurnState = {
+          steered: false,
+          partTypes: new Map(),
+          stepIds: new Set(),
+          aborted: false,
+          ...(usedByOwnReply ? { usage: usedByOwnReply } : {}),
+        };
+        usedByOwnReply = undefined;
         turnState = state;
         const completedBefore = completedTurns;
         const turnDoneAbort = new AbortController();
@@ -1536,7 +1702,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                   timeout: false,
                   redirect: 'error',
                   headers: {
-                    authorization: authHeader,
+                    ...(authHeader ? { authorization: authHeader } : {}),
                     accept: 'text/event-stream',
                     'x-opencode-directory': encodedDirectoryHeader,
                     'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
@@ -1640,6 +1806,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             ...(variant ? { variant } : {}),
           };
           state.promptedWith = promptedWith;
+          lastPromptedWith = promptedWith;
           let resp: Response;
           // The reply comes when the turn is over, and Bun would give up after five quiet minutes.
           // The turn's own limit, which waits while the user is asked, is the one that counts.
@@ -1821,8 +1988,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (part?.['type'] === 'step-finish' && typeof part['id'] === 'string') addStep(part['id'], part, callbacks);
           }
           // A reply without step parts still names what its last request used.
-          if (!state.usage && (asRecord(infoRec?.['tokens']) || typeof infoRec?.['cost'] === 'number')) {
-            state.usage = addOpenCodeStepUsage(undefined, infoRec?.['tokens'], infoRec?.['cost']);
+          if (state.stepIds.size === 0 && (asRecord(infoRec?.['tokens']) || typeof infoRec?.['cost'] === 'number')) {
+            state.usage = addOpenCodeStepUsage(state.usage, infoRec?.['tokens'], infoRec?.['cost']);
             try { callbacks.onUsage?.(state.usage); } catch { /* isolate observer callback error */ }
           }
           const usage = state.usage;
@@ -1960,11 +2127,30 @@ export class OpenCodeAgentDriver implements AgentDriver {
           closed = true;
           clearTimeout(workTimer);
           sessionAbort.abort();
+          ownReplies.close();
           // A server that GoodVibes did not start goes on, so its reply has to be stopped.
           if (!proc) await pendingStop;
           await endServer();
         })();
         return stopPromise;
+      },
+    };
+    return {
+      ...session,
+      sendTurn: async (prompt, callbacks, signal) => {
+        await ownReplies.ready(AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal]));
+        if (!ownReplies.hasReply || turnInFlight) return session.sendTurn(prompt, callbacks, signal);
+        // The message waits until OpenCode has done what it began by itself, and shows that first.
+        const own = await showOwnReply(callbacks, signal);
+        if (own.cancelled) return own;
+        usedByOwnReply = own.usage;
+        const failure = own.failure ? `${own.content ? '\n\n' : ''}(${own.failure.message})` : '';
+        const between = own.content || failure ? `${failure}\n\n` : '';
+        if (between) {
+          try { callbacks.onDelta(between); } catch { /* isolate observer callback error */ }
+        }
+        const reply = await session.sendTurn(prompt, callbacks, signal);
+        return { ...reply, content: `${own.content}${between}${reply.content}` };
       },
     };
   }

@@ -340,7 +340,7 @@ describe('driver-muse', () => {
       new AbortController().signal,
     );
 
-    // A yes keeps for as long as was asked, or once; never longer than asked.
+    // An approval holds for as long as was asked, or once; never longer than asked.
     expect(Object.fromEntries(chosen)).toEqual({
       'ap-sess-once': 'c-once',
       'ap-sess-only-lp': 'c-deny-only',

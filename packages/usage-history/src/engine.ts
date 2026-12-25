@@ -38,7 +38,7 @@ export class UsageEngine {
   private readonly store: UsageStore;
   private readonly pricing: UsagePricing;
   private reading: RecordReading | undefined;
-  /** By program, the readings for the total of a conversation: the one that runs and the one behind it. */
+  /** Of some folders of a program, the reading that runs and the one behind it. */
   private readonly short = new Map<string, Promise<void>>();
   private readonly next = new Map<string, Promise<void>>();
   private readonly launch = randomUUID();
@@ -106,23 +106,23 @@ export class UsageEngine {
     return readConversationUsage(this.store, program, ids);
   }
 
-  /** Everybody who asks while such a reading runs shares the one after it. */
-  private readNow(folders: ProgramFolders): Promise<void> {
-    const { program } = folders;
-    const running = this.short.get(program);
+  /** Reads what is new in some folders of a program. Everybody who asks while that runs shares the reading after it. */
+  readNow(folders: ProgramFolders): Promise<void> {
+    const key = JSON.stringify([folders.program, ...folders.folders.map(({ path }) => path)]);
+    const running = this.short.get(key);
     if (!running) {
-      const reading = new RecordReading(this.store, this.pricing, this.now, [folders], this.now()).ended
-        .finally(() => this.short.delete(program));
-      this.short.set(program, reading);
+      const reading = new RecordReading(this.store, this.pricing, this.now, [folders], this.now(), true).ended
+        .finally(() => this.short.delete(key));
+      this.short.set(key, reading);
       return reading;
     }
-    const known = this.next.get(program);
+    const known = this.next.get(key);
     if (known) return known;
     const next = running.catch(() => {}).then(() => {
-      this.next.delete(program);
+      this.next.delete(key);
       return this.readNow(folders);
     });
-    this.next.set(program, next);
+    this.next.set(key, next);
     return next;
   }
 

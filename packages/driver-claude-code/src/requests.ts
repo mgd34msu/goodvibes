@@ -30,10 +30,10 @@ export interface ClaudeRequestContext {
   readonly isNonOwnerSession: boolean;
   /** Claude Code runs without asking, so that what it still asks has a reason of its own. */
   readonly isFullAccess: () => boolean;
-  /** The questions of MCP servers the user has said yes to for the whole conversation. */
+  /** The questions of MCP servers the user has approved for the whole conversation. */
   readonly sessionAnswers: Set<string>;
-  /** Waits until everything Claude wrote before the request is shown. */
-  readonly open: (withdrawn: AbortSignal) => Promise<ClaudeAsker>;
+  /** Waits until everything Claude wrote before the request is shown. `isHelpers`: not Claude itself asks. */
+  readonly open: (withdrawn: AbortSignal, isHelpers: boolean) => Promise<ClaudeAsker>;
   /** Puts a finished plan into the conversation; false when that is not possible. */
   readonly showPlan: (id: string, plan: string, asker: ClaudeAsker) => boolean;
 }
@@ -46,7 +46,7 @@ export interface ClaudeRequestHandlers {
 
 type PermissionOptions = Parameters<CanUseTool>[2];
 
-/** What Claude reads when it gets a no. */
+/** What Claude reads when something is not allowed. */
 const REFUSED = {
   byUser: 'The user did not allow this.',
   unasked: 'This needs the user\'s permission, and nobody could be asked for it.',
@@ -97,7 +97,7 @@ async function ask({ callbacks, signal }: ClaudeAsker, request: DriverApprovalRe
   } catch {
     return undefined;
   }
-  // A yes to something that was stopped or withdrawn in the meantime allows nothing.
+  // Approving something that was stopped or withdrawn in the meantime allows nothing.
   return signal.aborted ? undefined : outcome;
 }
 
@@ -199,7 +199,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     const isPlan = toolName === 'ExitPlanMode';
     const isQuestion = toolName === 'AskUserQuestion';
     if (isNonOwnerSession && (isPlan || isQuestion)) return refuse(REFUSED.unasked);
-    const asker = await context.open(withdrawn);
+    const asker = await context.open(withdrawn, options.agentID !== undefined);
 
     if (isPlan) {
       const { plan } = toolInput;
@@ -241,7 +241,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     return changed.ok ? allow(changed.effectiveToolInput, isForSession) : refuse(changed.denyReason);
   };
 
-  /** A server may keep a no for good, so it only gets one the user has given; anything else is a cancel. */
+  /** A server may keep a refusal for good, so it only gets one the user has given; anything else is a cancel. */
   const onElicitation: OnElicitation = async (request, { signal: withdrawn, requestId }) => {
     const prompt: McpPrompt = {
       serverName: request.serverName,
@@ -253,7 +253,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     if (isNonOwnerSession || !canShowMcpPrompt(prompt)) return { action: 'cancel' };
     const offersSession = offersSessionAnswer(prompt);
     if (offersSession && sessionAnswers.has(answerKey(prompt))) return elicitationResult(mcpPromptAnswer(prompt, 'session'));
-    const asker = await context.open(withdrawn);
+    const asker = await context.open(withdrawn, false);
     const name = request.displayName?.trim() || request.serverName;
     const outcome = await ask(asker, { ...mcpPromptRequest(prompt, requestId, `Claude Code · ${name}`), outlivesTurn });
     if (!outcome) return { action: 'cancel' };
@@ -265,7 +265,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
 
   const onUserDialog: OnUserDialog = async ({ dialogKind, payload }, { signal: withdrawn, requestId }) => {
     if (isNonOwnerSession || dialogKind !== 'resume_return') return { behavior: 'cancelled' };
-    const asker = await context.open(withdrawn);
+    const asker = await context.open(withdrawn, false);
     if (!asker.callbacks) return { behavior: 'cancelled' };
     const request = questionRequest({ callId: requestId, toolName: dialogKind, questions: [resumeQuestion(payload)] });
     const given = await askQuestions(asker.callbacks, { ...request, outlivesTurn }, asker.signal);

@@ -1,4 +1,4 @@
-import { inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -7,6 +7,7 @@ import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
+import { shownContextUse } from './context-use.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import {
   buildAutonomyModal,
@@ -32,7 +33,11 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
+import { programOf } from '../program-models.ts';
+import { buildImportModal } from './modals/import-conversations.ts';
+import { buildProgramAccountsModal } from './modals/program-accounts.ts';
 import { buildUsageModal } from './modals/usage.ts';
+import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
@@ -48,6 +53,7 @@ import {
   sessionFolder,
   sessionFolderHere,
   shownBackgroundWork,
+  shownElsewhere,
   stopKey,
   type ActiveWorkspaceModal,
   type TuiSessionState,
@@ -132,26 +138,39 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
 }
 
 export function getContextInspectorData(s: TuiSessionState): {
-  readonly contextWindow: number;
+  /** Missing until the service has told it. */
+  readonly contextWindow?: number | undefined;
   readonly systemTokens: number;
   readonly toolSchemaTokens: number;
+  /** What the whole conversation takes, when that was counted and not guessed from the texts shown. */
+  readonly usedTokens?: number | undefined;
   readonly messages: readonly { readonly role: 'system' | 'user' | 'assistant' | 'tool'; readonly label: string; readonly tokens: number }[];
   readonly warnCompact: boolean;
 } {
   const msgs = (s.client.getState().messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const cur = getActiveSession(s);
-  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
-  const systemTokens = 1_200;
-  const toolSchemaTokens = s.toolCount * 110;
   const messages = msgs.map((m) => ({
     role: m.role,
     label: m.content.replace(/\s+/g, ' ').slice(0, 72) || '(empty)',
     tokens: Math.max(1, Math.ceil(m.content.length / 4)),
   }));
+  if (cur.driverId === 'native') {
+    const use = shownContextUse(s);
+    return {
+      contextWindow: use?.contextWindow,
+      systemTokens: 0,
+      toolSchemaTokens: use?.toolTokens ?? 0,
+      usedTokens: use?.usedTokens,
+      messages,
+      warnCompact: use !== undefined && use.usedTokens >= use.contextWindow * 0.8,
+    };
+  }
+  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
+  const systemTokens = 1_200;
+  const toolSchemaTokens = s.toolCount * 110;
   const totalMsgTokens = messages.reduce((a, m) => a + m.tokens, 0);
   const totalTokens = systemTokens + toolSchemaTokens + totalMsgTokens;
-  const pct = contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0;
-  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: pct >= 80 };
+  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: totalTokens >= contextWindow * 0.8 };
 }
 
 const listNumbers = new WeakMap<object, number>();
@@ -179,7 +198,8 @@ function computeWorkspaceModalCacheKey(
       const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
       const cur = getActiveSession(s);
       const last = msgs[msgs.length - 1];
-      return `${base}|${wm.scrollBack}|${msgs.length}|${last?.id ?? ''}:${last?.content.length ?? 0}|${s.toolCount}|${cur.model ?? ''}`;
+      const use = shownContextUse(s);
+      return `${base}|${wm.scrollBack}|${msgs.length}|${last?.id ?? ''}:${last?.content.length ?? 0}|${s.toolCount}|${cur.model ?? ''}|${use?.usedTokens ?? ''}/${use?.contextWindow ?? ''}`;
     }
     case 'compaction':
       return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
@@ -192,13 +212,15 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
     }
     case 'mcp':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${wm.servers.map((sv) => `${sv.id}:${sv.status}:${sv.toolCount}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.otherProject ?? ''}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
       return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
+    case 'program-accounts':
+      return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -224,6 +246,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
       return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
+    case 'import':
+      return `${base}|${wm.revision}`;
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
@@ -294,6 +318,7 @@ function buildWorkspaceModalLayerUncached(
       contextWindow: ctxData.contextWindow,
       systemTokens: ctxData.systemTokens,
       toolSchemaTokens: ctxData.toolSchemaTokens,
+      usedTokens: ctxData.usedTokens,
       scrollBack: wm.scrollBack,
       messages: ctxData.messages,
       isLight,
@@ -413,6 +438,10 @@ function buildWorkspaceModalLayerUncached(
     });
     return { kind: 'surface', title: 'Agent Drivers & Harnesses', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
+  if (wm.kind === 'program-accounts') {
+    const layer = buildProgramAccountsModal({ cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
+    return { kind: 'surface', title: 'Accounts of Other Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
   if (wm.kind === 'program-server') {
     const layer = buildProgramServerModal({
       cols,
@@ -466,7 +495,8 @@ function buildWorkspaceModalLayerUncached(
   }
   if (wm.kind === 'settings') {
     const ctxData = getContextInspectorData(s);
-    const usedTok = ctxData.systemTokens + ctxData.toolSchemaTokens + ctxData.messages.reduce((sum, m) => sum + m.tokens, 0);
+    const usedTok = ctxData.usedTokens
+      ?? ctxData.systemTokens + ctxData.toolSchemaTokens + ctxData.messages.reduce((sum, m) => sum + m.tokens, 0);
     const curSess = getActiveSession(s);
     const st = s.client.getState();
     const liveContext: SettingsLiveContext = {
@@ -543,6 +573,10 @@ function buildWorkspaceModalLayerUncached(
     });
     return { kind: 'surface', title: 'Sessions', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
+  if (wm.kind === 'import') {
+    const layer = buildImportModal({ screen: wm, cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Import conversations', query: wm.query, items: [], selectedIndex: 0, surfaceLayer: layer };
+  }
   if (wm.kind === 'modules') {
     const layer = buildModulesModal({
       cols,
@@ -565,7 +599,7 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
       isLight,
       tokens,
     });
@@ -632,6 +666,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const cur = getActiveSession(s);
   const nextMessage = offeredNextMessage(s);
   const backgroundWork = shownBackgroundWork(s);
+  const elsewhere = shownElsewhere(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApproval = st.approvals.find(
     (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
@@ -672,8 +707,13 @@ export function renderTuiFrame(s: TuiSessionState): void {
 
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
   const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
-  const estTokens = sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
-  const contextPercent = sessionMsgs.length > 0 ? Math.min(100, Math.max(1, Math.round((estTokens / 200_000) * 100))) : undefined;
+  const contextUse = shownContextUse(s);
+  const usedShare = cur.driverId !== 'native'
+    ? sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0) / 200_000
+    : contextUse && contextUse.usedTokens / contextUse.contextWindow;
+  const contextPercent = sessionMsgs.length > 0 && usedShare !== undefined
+    ? Math.min(100, Math.max(1, Math.round(usedShare * 100)))
+    : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 
   const activePluginPrompt = s.pendingPluginPrompts[0];
@@ -682,6 +722,9 @@ export function renderTuiFrame(s: TuiSessionState): void {
     ?? (activePluginPrompt
       ? `[plugin:${sanitizeDisplayText(activePluginPrompt.pluginId)}] Prompt awaiting reply (${s.pendingPluginPrompts.length} pending): ${sanitizeDisplayText(activePluginPrompt.prompt).slice(0, 80)}`
       : undefined);
+
+  const program = programOf(cur);
+  const trouble = program && accountTrouble(st.programAccounts, { ...program, projectId: cur.projectId, hasBegun: true });
 
   const pluginStatuses = s.pluginStatusItems.size > 0
     ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
@@ -693,7 +736,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
-      model: cur.model,
+      model: cur.model ?? contextUse?.model,
       permissionMode: effectivePermMode,
       autonomyLevel: getCurrentAutonomyLevel(s),
       gitBranch: cur.branchName,
@@ -724,7 +767,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
               // In an agent's session Esc goes back, and Ctrl+C leaves.
               ...(isBeingStopped || stopKey(s) !== 'esc' ? {} : { throbberKey: { key: 'esc', does: 'stop' } }),
             }
-          : {}),
+          : elsewhere !== undefined ? { throbberText: elsewhere } : {}),
     },
     splash: {
       workingDir: sessionFolder(s),
@@ -745,6 +788,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
     ...(pluginWidgets ? { pluginWidgets } : {}),
+    ...(trouble ? { trouble: `${trouble} /model shows the accounts that can answer.` } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

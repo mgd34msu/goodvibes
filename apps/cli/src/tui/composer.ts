@@ -1,7 +1,7 @@
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { splitCommandLine, type AttachmentRecord } from '@goodvibes/contracts';
 import { runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
@@ -718,58 +718,6 @@ export class ComposerBuffer {
   }
 }
 
-/** Parse `$VISUAL`/`$EDITOR` honoring single/double quotes and backslash escapes (never `sh -c`). */
-export function parseEditorCommand(rawEditor: string): string[] {
-  const argv: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  let hasToken = false;
-  for (let i = 0; i < rawEditor.length; i += 1) {
-    const ch = rawEditor[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else cur += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '\\' && i + 1 < rawEditor.length && (rawEditor[i + 1] === '"' || rawEditor[i + 1] === '\\')) {
-        cur += rawEditor[i + 1]!;
-        i += 1;
-      } else if (ch === '"') {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      hasToken = true;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < rawEditor.length) {
-      cur += rawEditor[i + 1]!;
-      hasToken = true;
-      i += 1;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (hasToken || cur.length > 0) {
-        argv.push(cur);
-        cur = '';
-        hasToken = false;
-      }
-      continue;
-    }
-    cur += ch;
-    hasToken = true;
-  }
-  if (hasToken || cur.length > 0) {
-    argv.push(cur);
-  }
-  return argv;
-}
-
 /**
  * Open the user's `$VISUAL` or `$EDITOR` on a mode-0600 temporary file to edit long prompts.
  * Uses argv-only execution via `@goodvibes/sandbox` (never `sh -c`).
@@ -779,7 +727,7 @@ export function openExternalEditor(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): { readonly ok: boolean; readonly text: string; readonly error?: string | undefined } {
   const rawEditor = (env['VISUAL'] || env['EDITOR'] || 'vi').trim();
-  const argv = parseEditorCommand(rawEditor);
+  const argv = splitCommandLine(rawEditor);
   if (argv.length === 0 || !argv[0]) {
     return { ok: false, text: initialText, error: 'No $VISUAL or $EDITOR configured' };
   }

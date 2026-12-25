@@ -3,12 +3,14 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { unrefTimer, type DriverStatusRecord, type SignInAnswer, type SignInMethod } from '@goodvibes/contracts';
 import {
+  AccountUnavailableError,
   assertDriverModelCompatible,
   buildCodexHarnessEnv,
   buildNonOwnerPartyEnv,
   codexHomeDir,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
+  ProgramNotInstalledError,
   ProgramSignInNeededError,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
@@ -26,17 +28,21 @@ import {
   type DriverUsageLimits,
   type ProgramRecordFolders,
   type SignInRun,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { prepareCodexHome, refuseKeychain, type CodexHome } from './account-home.ts';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
-import { readCodexModels, type CodexRequest } from './models.ts';
+import { readCodexConfig, readCodexModels, type CodexRequest } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
 import { ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
 import { CODEX_SIGN_IN_METHODS, CODEX_TOO_OLD, codexAuthStatus, codexSignIn, isTooOld, withOwnServer } from './sign-in.ts';
+import { CodexStoredConversations } from './stored-conversations.ts';
 import { codexUsageLimits } from './usage-limits.ts';
 
+export { type CodexHome } from './account-home.ts';
 export type { CodexSubprocessLike } from './app-server.ts';
 export { normalizeCodexModelId } from './models.ts';
 
@@ -55,6 +61,12 @@ export interface CodexDriverOptions {
   readonly spawnImpl?: CodexSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** After `app-server`. */
+  readonly arguments?: readonly string[] | undefined;
+  /** The folders of an account that has its own; without it Codex uses the one of its environment. */
+  readonly home?: CodexHome | undefined;
+  /** What the account does not share although it should be shared, each time Codex is started for it. */
+  readonly onHomePrepared?: ((warnings: readonly string[]) => void) | undefined;
   /** Another account is signed in now. */
   readonly onAuthChanged?: (() => void) | undefined;
 }
@@ -64,6 +76,8 @@ const SIGN_OUT_TIMEOUT_MS = 30_000;
 const QUESTION_TIMEOUT_MS = 8_000;
 const MODELS_TIMEOUT_MS = 20_000;
 const FRESH_MODELS_WAIT_MS = 3_000;
+/** Stored turns come many in one line, with the output of their commands. */
+const MAX_STORED_LINE_CHARS = 128 * 1024 * 1024;
 
 /** Runs Codex through its own `codex app-server`, which signs in, keeps threads and runs the tools itself. */
 export class CodexAgentDriver implements AgentDriver {
@@ -88,16 +102,27 @@ export class CodexAgentDriver implements AgentDriver {
     return this.options.env ?? process.env;
   }
 
-  private spawnAppServer(
+  private async spawnAppServer(
     cwd: string,
     party?: DriverSessionOptions['turnInputParty'],
     folders?: {
       readonly workspace: ReturnType<typeof partitionWorkspaceBinds>;
       readonly attachments: string | undefined;
     },
-  ): CodexSubprocessLike {
-    const command = [this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex', 'app-server'];
-    const env = buildCodexHarnessEnv(this.env, buildNonOwnerPartyEnv(resolveEffectiveTurnInputParty(party, this.env), this.env));
+  ): Promise<CodexSubprocessLike> {
+    const { home } = this.options;
+    const prepared = home && await prepareCodexHome(home, this.env);
+    if (prepared) this.options.onHomePrepared?.(prepared.warnings);
+    const command = [
+      this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex',
+      'app-server',
+      ...(prepared?.arguments ?? []),
+      ...(this.options.arguments ?? []),
+    ];
+    const env = {
+      ...buildCodexHarnessEnv(this.env, buildNonOwnerPartyEnv(resolveEffectiveTurnInputParty(party, this.env), this.env)),
+      ...prepared?.variables,
+    };
     if (this.options.spawnImpl) return connected(this.options.spawnImpl(command, { cwd, env }));
     const handle = spawnExternalProgram(command, {
       cwd,
@@ -106,6 +131,7 @@ export class CodexAgentDriver implements AgentDriver {
       requireOsContainment: this.options.requireOsContainment,
       workspaceRoots: folders?.workspace,
       extraRoBinds: folders?.attachments ? [folders.attachments] : undefined,
+      extraRwBinds: home?.shared === undefined ? undefined : [home.shared],
       stateDir: this.options.stateDir,
       spawnContainedImpl: this.options.spawnContainedImpl,
     });
@@ -119,16 +145,27 @@ export class CodexAgentDriver implements AgentDriver {
     });
   }
 
+  /** Only an account that shares the settings of another one has to have its sign-in in a file. */
+  private get checkSignInPlace(): ((request: CodexRequest) => Promise<void>) | undefined {
+    return this.options.home?.shared === undefined ? undefined : async (request) => { refuseKeychain(await readCodexConfig(request)); };
+  }
+
+  private get signInFolder(): string {
+    return this.options.home?.folder ?? codexHomeDir(this.env);
+  }
+
   /** Starts Codex, asks it, and ends it again. Throws when it does not start or answer. */
   private async askAppServer<T>(
     ask: (request: CodexRequest) => Promise<T>,
     timeoutMs = QUESTION_TIMEOUT_MS,
   ): Promise<T> {
-    const program = this.spawnAppServer(resolveSafeProbeCwd());
+    const program = await this.spawnAppServer(resolveSafeProbeCwd());
     const server = new CodexAppServer(program);
+    const request: CodexRequest = (method, params, limitMs = timeoutMs) => server.request(method, params, { timeoutMs: limitMs });
     try {
       await server.initialize(timeoutMs);
-      return await ask((method, params, limitMs = timeoutMs) => server.request(method, params, { timeoutMs: limitMs }));
+      await this.checkSignInPlace?.(request);
+      return await ask(request);
     } finally {
       await server.close();
       await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
@@ -136,10 +173,14 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   async authStatus(): Promise<DriverAuthStatus> {
-    const answer = await this.askAppServer(async (request) => record(await request('account/read', { refreshToken: false }))).catch(() => undefined);
-    return answer
-      ? this.noteAccount(answer)
-      : { driverId: 'codex', loggedIn: false, supported: false, isUnknown: true, detail: 'Codex did not answer when asked for its account.' };
+    let why = 'Codex did not answer when asked for its account.';
+    try {
+      const answer = await this.askAppServer(async (request) => record(await request('account/read', { refreshToken: false })));
+      if (answer) return this.noteAccount(answer);
+    } catch (err) {
+      if (err instanceof AccountUnavailableError) why = err.message;
+    }
+    return { driverId: 'codex', loggedIn: false, supported: false, isUnknown: true, detail: why };
   }
 
   private noteAccount(answer: Fields): DriverAuthStatus {
@@ -169,6 +210,7 @@ export class CodexAgentDriver implements AgentDriver {
       remote: options.remote === true,
       startProgram: () => this.spawnAppServer(resolveSafeProbeCwd()),
       stopSessions: async () => options.stopSessions?.(),
+      check: this.checkSignInPlace,
     });
     return this.signIns.start(method.id, 'Starting Codex…', async (stage) => {
       await signIn(stage);
@@ -218,11 +260,11 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   recordFolders(): ProgramRecordFolders {
-    return { account: codexHomeDir(this.env), others: [] };
+    return { account: this.options.home?.shared ?? this.signInFolder, others: [] };
   }
 
   private hasSignInFile(): boolean {
-    return existsSync(join(codexHomeDir(this.env), 'auth.json'));
+    return existsSync(join(this.signInFolder, 'auth.json'));
   }
 
   private installedBinary(): string | null {
@@ -254,7 +296,7 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   private async hasReadModelsSince(startedAt: number): Promise<boolean> {
-    const file = join(codexHomeDir(this.env), 'models_cache.json');
+    const file = join(this.signInFolder, 'models_cache.json');
     const deadline = Date.now() + FRESH_MODELS_WAIT_MS;
     while (Date.now() < deadline) {
       try {
@@ -272,6 +314,23 @@ export class CodexAgentDriver implements AgentDriver {
     const answer = await this.askAppServer(async (request) => record(await request('account/rateLimits/read', {}))).catch(() => undefined);
     if (!answer) return { driverId: 'codex', available: false, summary: 'Codex did not answer when asked for its limits', windows: [] };
     return codexUsageLimits(record(answer['rateLimits']) ?? answer);
+  }
+
+  async openConversations(): Promise<StoredConversations> {
+    if (!this.installedBinary()) throw new ProgramNotInstalledError('Codex is not installed.');
+    const program = await this.spawnAppServer(resolveSafeProbeCwd());
+    const server = new CodexAppServer(program, undefined, MAX_STORED_LINE_CHARS);
+    const end = async (): Promise<void> => {
+      await server.close();
+      await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
+    };
+    try {
+      await server.initialize(Math.max(500, this.options.handshakeTimeoutMs ?? START_TIMEOUT_MS));
+    } catch (err) {
+      await end();
+      throw err;
+    }
+    return new CodexStoredConversations(server, end);
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
@@ -297,10 +356,11 @@ export class CodexAgentDriver implements AgentDriver {
     const level = sessionAutonomyLevel(sessionOpts);
     const marked = partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots);
     return CodexConversation.open({
-      program: this.spawnAppServer(cwd, turnInputParty, {
+      program: await this.spawnAppServer(cwd, turnInputParty, {
         workspace: partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots, level === 'off' || isNonOwner),
         attachments: attachmentsDir,
       }),
+      ...(this.options.home?.shared === undefined ? {} : { checkConfig: refuseKeychain }),
       sessionOpts,
       level,
       isNonOwner,

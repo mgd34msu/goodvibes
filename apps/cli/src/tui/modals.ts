@@ -54,6 +54,7 @@ export {
 export {
   type McpWorkspaceServerEntry,
   filterMcpServers,
+  mcpProjectText,
   buildMcpWorkspaceModal,
   type ProviderFilterTab,
   type SubscriptionAuthKind,
@@ -66,6 +67,7 @@ export {
   buildProgramServerModal,
   type DriverModalEntry,
   driverSetupKeys,
+  keepsConversations,
   buildDriversModal,
   type PermissionsTab,
   type PermissionRuleEntry,

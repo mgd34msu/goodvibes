@@ -37,6 +37,8 @@ export interface McpToolPinCheckResult {
 interface PinServerRecord {
   readonly updatedAt: string;
   readonly tools: Map<string, string>;
+  /** Missing in what GoodVibes 4.3.0 and older pinned: only the first page of a server's list. */
+  readonly allPages?: boolean | undefined;
 }
 
 interface PinStoreState {
@@ -206,6 +208,7 @@ export interface McpServerPinSnapshot {
   readonly serverKey: string;
   readonly existed: boolean;
   readonly updatedAt?: string | undefined;
+  readonly allPages?: boolean | undefined;
   readonly tools?: Readonly<Record<string, string>> | undefined;
 }
 
@@ -240,7 +243,7 @@ export class McpToolPinStore {
     for (const [k, rawEntry] of Object.entries(rawServers)) {
       const safeTools = new Map<string, string>();
       const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)
-        ? (rawEntry as { readonly updatedAt?: unknown; readonly tools?: unknown })
+        ? (rawEntry as { readonly updatedAt?: unknown; readonly tools?: unknown; readonly allPages?: unknown })
         : undefined;
       if (entry?.tools && typeof entry.tools === 'object' && !Array.isArray(entry.tools)) {
         for (const [tk, tv] of Object.entries(entry.tools as Record<string, unknown>)) {
@@ -250,6 +253,7 @@ export class McpToolPinStore {
       servers.set(k, {
         updatedAt: typeof entry?.updatedAt === 'string' ? entry.updatedAt : '',
         tools: safeTools,
+        allPages: entry?.allPages === true,
       });
     }
     return { version: 1, servers };
@@ -264,6 +268,7 @@ export class McpToolPinStore {
       }
       defineOwnDataProperty(serializedServers, serverKey, {
         updatedAt: rec.updatedAt,
+        ...(rec.allPages ? { allPages: true } : {}),
         tools: serializedTools,
       });
     }
@@ -271,7 +276,13 @@ export class McpToolPinStore {
     writeFileAtomic(this.filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
   }
 
-  verifyOrAutoPin(serverName: string, endpoint: string, tools: readonly PinnableMcpTool[]): McpToolPinCheckResult {
+  /** `onFirstPage`: how many of the tools the first page of the server's list holds. */
+  verifyOrAutoPin(
+    serverName: string,
+    endpoint: string,
+    tools: readonly PinnableMcpTool[],
+    onFirstPage = tools.length,
+  ): McpToolPinCheckResult {
     const key = pinServerKey(serverName, endpoint);
     const currentHashes = new Map<string, string>();
     for (const tool of tools) {
@@ -289,19 +300,29 @@ export class McpToolPinStore {
       const rawKey = `${serverName}::${endpoint}`;
       const existing = data.servers.get(key) ?? (rawKey !== key ? data.servers.get(rawKey) : undefined);
       if (!existing) {
-        data.servers.set(key, { updatedAt: new Date().toISOString(), tools: currentHashes });
+        data.servers.set(key, { updatedAt: new Date().toISOString(), allPages: true, tools: currentHashes });
         this.save(data);
         return { status: 'auto-pinned', serverKey: key, drifted: [], pinnedCount: currentHashes.size };
       }
 
+      // The tools of the other pages are not new when an older version made the pins: it did not read them.
+      const neverRead = new Set(existing.allPages ? [] : tools.slice(onFirstPage).map((tool) => tool.name));
       const drifted: McpToolDriftItem[] = [];
       for (const [toolName, actualHash] of currentHashes) {
         const expectedHash = existing.tools.get(toolName);
         if (expectedHash === undefined) {
-          drifted.push({ toolName, expectedHash: 'unpinned-new-tool', actualHash });
+          if (!neverRead.has(toolName)) drifted.push({ toolName, expectedHash: 'unpinned-new-tool', actualHash });
         } else if (expectedHash !== actualHash) {
           drifted.push({ toolName, expectedHash, actualHash });
         }
+      }
+      if (drifted.length === 0 && !existing.allPages) {
+        data.servers.set(key, {
+          updatedAt: new Date().toISOString(),
+          allPages: true,
+          tools: new Map([...existing.tools, ...currentHashes]),
+        });
+        this.save(data);
       }
       return {
         status: drifted.length === 0 ? 'verified' : 'drifted',
@@ -326,7 +347,7 @@ export class McpToolPinStore {
     }
     return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
       const data = this.load();
-      data.servers.set(key, { updatedAt: new Date().toISOString(), tools: hashes });
+      data.servers.set(key, { updatedAt: new Date().toISOString(), allPages: true, tools: hashes });
       this.save(data);
       return { status: 'verified', serverKey: key, drifted: [], pinnedCount: hashes.size };
     });
@@ -353,6 +374,7 @@ export class McpToolPinStore {
         serverKey: key,
         existed: true,
         updatedAt: existing.updatedAt,
+        allPages: existing.allPages,
         tools: toolsObj,
       };
     });
@@ -376,6 +398,7 @@ export class McpToolPinStore {
         }
         data.servers.set(snapshot.serverKey, {
           updatedAt: snapshot.updatedAt ?? new Date().toISOString(),
+          allPages: snapshot.allPages,
           tools: restoredTools,
         });
       }

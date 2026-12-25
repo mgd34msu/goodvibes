@@ -72,9 +72,12 @@ export function measureContextInspectorScroll(
 
 export function buildContextInspectorModal(input: {
   readonly messages: readonly ContextMessageSummary[];
-  readonly contextWindow: number;
+  /** Missing until it is known. */
+  readonly contextWindow?: number | undefined;
   readonly systemTokens: number;
   readonly toolSchemaTokens: number;
+  /** What everything together takes, when that was counted; else the sum of the parts. */
+  readonly usedTokens?: number | undefined;
   readonly lastRequestTokens?: number | undefined;
   readonly scrollBack?: number | undefined;
   readonly cols: number;
@@ -84,8 +87,9 @@ export function buildContextInspectorModal(input: {
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const totalMsgTokens = input.messages.reduce((a, m) => a + m.tokens, 0);
-  const totalTokens = input.systemTokens + input.toolSchemaTokens + totalMsgTokens;
-  const frac = input.contextWindow > 0 ? totalTokens / input.contextWindow : 0;
+  const totalTokens = input.usedTokens ?? input.systemTokens + input.toolSchemaTokens + totalMsgTokens;
+  const contextWindow = input.contextWindow ?? 0;
+  const frac = contextWindow > 0 ? totalTokens / contextWindow : 0;
   const pct = frac * 100;
   const warnCompact = pct >= 80;
 
@@ -111,7 +115,9 @@ export function buildContextInspectorModal(input: {
     frame.l + meterW + 2,
     y,
     clipText(
-      `Total: ${totalTokens.toLocaleString()} / ${input.contextWindow.toLocaleString()} tokens (${pct.toFixed(1)}%)${input.lastRequestTokens ? ` · last req ${input.lastRequestTokens.toLocaleString()}` : ''}`,
+      input.contextWindow === undefined
+        ? 'Counting the tokens…'
+        : `Total: ${totalTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens (${pct.toFixed(1)}%)${input.lastRequestTokens ? ` · last req ${input.lastRequestTokens.toLocaleString()}` : ''}`,
       Math.max(1, innerW - meterW - 2),
     ),
     { fg: tokens.text, bold: true },
@@ -120,7 +126,14 @@ export function buildContextInspectorModal(input: {
   frame.canvas.put(
     frame.l,
     y,
-    clipText(`Breakdown: system ${input.systemTokens.toLocaleString()} · tools ${input.toolSchemaTokens.toLocaleString()} · messages ${totalMsgTokens.toLocaleString()}`, innerW),
+    clipText(
+      input.usedTokens !== undefined
+        ? `Breakdown: tools ${input.toolSchemaTokens.toLocaleString()} · instructions, messages and tool output ${Math.max(0, input.usedTokens - input.toolSchemaTokens).toLocaleString()}`
+        : input.contextWindow === undefined
+          ? ''
+          : `Breakdown: system ${input.systemTokens.toLocaleString()} · tools ${input.toolSchemaTokens.toLocaleString()} · messages ${totalMsgTokens.toLocaleString()}`,
+      innerW,
+    ),
     { fg: tokens.textMuted },
   );
   y += 1;
@@ -143,7 +156,7 @@ export function buildContextInspectorModal(input: {
   const listRows: KitRow[] = [];
   for (let i = start; i < end; i += 1) {
     const m = input.messages[i]!;
-    const share = input.contextWindow > 0 ? (m.tokens / input.contextWindow) * 100 : 0;
+    const share = contextWindow > 0 ? (m.tokens / contextWindow) * 100 : 0;
     const heavy = share >= 10;
     listRows.push({
       mark: heavy ? '●' : undefined,
@@ -373,6 +386,8 @@ export function buildShortcutsHelpModal(input: {
 
 export interface ResourceInspectorItem {
   readonly id: string;
+  /** The folder of the project a skill is for; empty for all. */
+  readonly project?: string | undefined;
   readonly label: string;
   readonly desc?: string | undefined;
   readonly right?: string | undefined;

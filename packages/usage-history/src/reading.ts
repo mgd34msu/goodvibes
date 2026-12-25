@@ -65,6 +65,8 @@ export class RecordReading {
     private readonly programs: readonly ProgramFolders[],
     /** Files that changed since then are read first. */
     readonly since: number,
+    /** These are not all folders of the programs, so nothing is concluded from what is not in them. */
+    private readonly isPart = false,
   ) {
     const period = Promise.withResolvers<void>();
     this.periodRead = period.promise;
@@ -102,10 +104,10 @@ export class RecordReading {
         for (const file of await reader.files(real.path)) found.set(file.path, { owner, reader, file, known: known.get(file.path) });
       }
     } catch {
-      this.store.noteUnreadable(program);
+      if (!this.isPart) this.store.noteUnreadable(program);
       return undefined;
     }
-    this.store.forgetFiles(program, [...known.keys()].filter((path) => !found.has(path)));
+    if (!this.isPart) this.store.forgetFiles(program, [...known.keys()].filter((path) => !found.has(path)));
     return found;
   }
 
@@ -130,6 +132,7 @@ export class RecordReading {
       older.push(...changed.filter((work) => !isRecent(work)));
       await eachOf(changed.filter(isRecent), (work) => this.readFile(work));
     }
+    if (this.isPart) return older;
     const oldest = files.reduce((at, { file }) => Math.min(at, file.changedAt), Number.POSITIVE_INFINITY);
     this.store.noteRead(program, this.now(), !KEEPS_ALL_RECORDS.has(program) && files.length > 0 ? oldest : undefined);
     return older;

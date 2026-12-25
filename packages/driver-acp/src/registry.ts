@@ -97,6 +97,10 @@ export interface DynamicAcpRegistryOptions {
 
 export interface DynamicAcpLaunchOptions {
   readonly cwd: string;
+  /** What the user set for an account of the agent, in place of what the agent was added with. */
+  readonly program?: string | undefined;
+  readonly arguments?: readonly string[] | undefined;
+  readonly env?: AcpDriverOptions['env'];
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly tools?: readonly string[] | undefined;
@@ -205,6 +209,18 @@ function parseCapabilitiesHint(raw: unknown): AcpAdapterCapabilitiesHint | undef
   };
 }
 
+/** The public list of ACP names a package instead of a command: `npx` and `uvx` fetch it and run it. */
+function packageCommand(distribution: Record<string, unknown>): string[] | undefined {
+  for (const [runner, flags] of [['npx', ['-y']], ['uvx', []]] as const) {
+    const { package: name, args } = asPlainRecord(distribution[runner]) ?? {};
+    // A name that begins like an option would be one.
+    if (typeof name !== 'string' || !/^[@\w][\w@./+:=~^-]*$/.test(name)) continue;
+    const more = Array.isArray(args) ? args.filter((arg): arg is string => typeof arg === 'string') : [];
+    return [runner, ...flags, name, ...more];
+  }
+  return undefined;
+}
+
 function parseManifestEntry(raw: unknown): AcpRegistryEntryInput | { readonly invalidId: string; readonly reason: string } {
   const rec = asPlainRecord(raw);
   if (!rec) {
@@ -236,7 +252,16 @@ function parseManifestEntry(raw: unknown): AcpRegistryEntryInput | { readonly in
     args = [...rec['args']];
   }
   if ((!command || command.length === 0) && !binary) {
-    return { invalidId: rawId, reason: 'Registry entry must include "command" or "binary"' };
+    const distribution = asPlainRecord(rec['distribution']);
+    command = distribution ? packageCommand(distribution) : undefined;
+    if (!command) {
+      return {
+        invalidId: rawId,
+        reason: distribution
+          ? 'It is only offered as a download. Install it yourself, then add it by its command.'
+          : 'Registry entry must include "command" or "binary"',
+      };
+    }
   }
   const addDirFlag = rec['addDirFlag'] === false
     ? false
@@ -474,7 +499,8 @@ export class DynamicAcpRegistry {
     return {
       id: 'acp',
       displayName: entry.displayName,
-      command: [entry.binary, ...entry.args],
+      command: [launchOpts.program ?? entry.binary, ...(launchOpts.arguments ?? entry.args)],
+      env: launchOpts.env,
       ...(entry.addDirFlag !== undefined ? { addDirFlag: entry.addDirFlag } : {}),
       ...(effectiveRequireOsContainment !== undefined ? { requireOsContainment: effectiveRequireOsContainment } : {}),
       ...(this.options.stateDir !== undefined ? { stateDir: this.options.stateDir } : {}),

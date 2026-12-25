@@ -55,7 +55,10 @@ export class CodexTurnUsage {
     this.reply = undefined;
   }
 
-  /** Reads a `thread/tokenUsage/updated`. Answers what the reply has used so far, when the notice is about it. */
+  /**
+   * Reads a `thread/tokenUsage/updated`. Answers what the reply has used so far when the notice is about it,
+   * and otherwise what Codex has used beside it since the last notice.
+   */
   add(notice: Fields, isAboutReply: boolean): DriverTurnUsage | undefined {
     const usage = record(notice['tokenUsage']);
     const total = record(usage?.['total']);
@@ -72,7 +75,7 @@ export class CodexTurnUsage {
       // It was sent for the reply before this one and is older than what is known by now.
       const isOutdated = before !== undefined && !goesOn && this.reply !== undefined;
       if (!isOutdated) this.thread = now;
-      return undefined;
+      return goesOn && isBelow(before, now) ? withCounts(now, before, -1) : undefined;
     }
 
     this.thread = now;

@@ -82,7 +82,7 @@ export interface PolicyGateEvalContext {
   readonly matchKept: (req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny') => RememberedRule | undefined;
   readonly matchPolicyPackRules: (
     req: PolicyRequest,
-    filterAction?: 'allow' | 'deny' | 'ask',
+    action: 'allow' | 'deny' | 'ask',
     precomputed?: {
       readonly cmdCandidates?: readonly string[] | undefined;
       readonly candidateCwds?: readonly string[] | undefined;

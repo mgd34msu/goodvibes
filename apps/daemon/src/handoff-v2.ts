@@ -1,7 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
 import { z } from 'zod';
 import {
   boundToolOutput,
@@ -12,10 +11,8 @@ import {
   MAX_SESSION_NOTES,
   SessionNoteSchema,
   ThreadHandoffBundleV2Schema,
-  type CheckpointRecord,
   type DriverId,
   type HandoffContextEdit,
-  type HandoffGitState,
   type HandoffSecurityState,
   type HandoffSubagentBundle,
   type HandoffSubagentDepth2,
@@ -28,6 +25,7 @@ import {
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
 import { cleanMessage } from './clean-messages.ts';
+import { conversationToMove, keepMovedConversation, MovedConversationSchema } from './model-conversation.ts';
 import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import {
   redactExportText,
@@ -35,29 +33,17 @@ import {
   type ExportRedactionContext,
 } from '@goodvibes/redaction';
 import {
-  buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
-  runContained,
 } from '@goodvibes/sandbox';
-import {
-  buildHardenedGitArgs,
-  buildHardenedGitEnv,
-  captureWorkingTreeSnapshot,
-  createGitBundle,
-  importGitBundle,
-  materializeHandoffWorktree,
-  removeManagedWorktree,
-  resolveGitRepoRoot,
-  sanitizeHandoffSlug,
-} from '@goodvibes/vcs-git';
+import type { PeerRpcError } from '@goodvibes/mod-peer-links';
+import { execHardenedGit } from '@goodvibes/vcs-git';
 import {
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
   getPrincipalRedactionContext,
   isPeerPrincipal,
-  isPrincipalAllowedProject,
   isRelayedHttpRequest,
   isRestrictedDevicePrincipal,
   linkSessionLimit,
@@ -72,6 +58,16 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { isOwnWordsExposure } from './daemon-migrations.ts';
+import {
+  arriveHandoffFolders,
+  collectHandoffFolders,
+  dropCutOffArrivals,
+  handoffTree,
+  HandoffFoldersSchema,
+  type ArrivedHandoffFolders,
+  type ArrivedPlace,
+} from './handoff-folders.ts';
+import { createHandoffWaiting, type HandoffWaiting } from './handoff-waiting.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestBytes, type HttpRequestHelpers } from './http/shared.ts';
 
@@ -85,17 +81,22 @@ const MAX_HANDOFF_SHOWN_CHARS = 16 * 1024 * 1024;
 const PEER_QUOTA_WINDOW_MS = 10 * 60_000;
 const HANDOFF_TRANSFER_TTL_MS = 10 * 60_000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const STRICT_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+/** The least that is tried for the files beside a long conversation. */
+const MIN_HANDOFF_GIT_BYTES = 1024 * 1024;
+/** Sessions that arrived, by the hand-over that brought them, so that one sent twice is there once. */
+const ARRIVED_HANDOFFS_KEY = 'handoff.arrived';
+const MAX_ARRIVED_HANDOFFS = 200;
 
 const HandoffEnvelopeV2Schema = z.object({
   bundle: ThreadHandoffBundleV2Schema,
   targetProjectId: z.string().min(1).max(256).optional(),
-  gitBundleBase64: z.string().optional(),
-  subagentGitBundles: z.record(z.string().min(1).max(256), z.string()).optional(),
+  folders: HandoffFoldersSchema.optional(),
   /** What tool calls gave back, by the session they were made in. */
   toolOutputs: z.record(z.string().min(1).max(256), z.array(z.object({ turnId: z.string(), callId: z.string(), text: z.string() }))).optional(),
   /** Text shown between messages, by session. */
   notes: z.record(z.string().min(1).max(256), z.array(SessionNoteSchema).max(MAX_SESSION_NOTES)).optional(),
+  /** What the model of GoodVibes' own agent was given, by session. */
+  modelMessages: z.record(z.string().min(1).max(256), MovedConversationSchema).optional(),
   warnings: z.array(z.string()).optional(),
 });
 
@@ -135,6 +136,7 @@ export interface HandoffCommitResult {
 }
 
 export interface DaemonHandoffV2Service {
+  readonly waiting: HandoffWaiting;
   readonly registerRpcs: (ctx: ModuleContext) => void;
   readonly exportBundleV2: (input: {
     readonly sessionId: string;
@@ -184,34 +186,22 @@ function buildHandoffExportRedactionContext(daemon: DaemonContext): ExportRedact
   };
 }
 
-async function runHardenedGitHelper(
-  daemon: DaemonContext,
-  cwd: string,
-  args: readonly string[],
-): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string }> {
-  const hardenedArgs = buildHardenedGitArgs(cwd, [
-    '-c', 'transfer.fsckObjects=true',
-    '-c', 'receive.fsckObjects=true',
-    '-c', 'core.hooksPath=/dev/null',
-    ...args,
-  ]);
-  const baseEnv: Record<string, string | undefined> = { ...process.env };
-  delete baseEnv['GIT_INDEX_FILE'];
-  const sanitizedEnv = buildSanitizedEnv(baseEnv, undefined, []);
-  const hardenedEnv = buildHardenedGitEnv(sanitizedEnv);
-  const requireContainment = daemon.policy.requiresOsContainment();
-  const res = await runContained(['git', ...hardenedArgs], {
-    cwd,
-    workspaceRoot: cwd,
-    timeoutMs: 30_000,
-    env: hardenedEnv,
-    replaceEnv: true,
-    boundary: requireContainment ? 'required' : 'host-allowed',
-    useBubblewrap: requireContainment,
-    allowDangerousEnvKeys: ['GIT_ASKPASS'],
-    maxOutputBytes: 1024 * 1024,
-  });
-  return { ok: res.exitCode === 0, stdout: res.stdout, stderr: res.stderr };
+/** How long sending so much and the work with it on the other side may take, also over a slow line. */
+const answerTimeoutMs = (bytes: number): number => 2 * 60_000 + Math.ceil(bytes / 64);
+
+const NOTHING_LISTENS = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|Unable to connect|Could not resolve/i;
+
+/** Why the other computer did not take the session, for the person who sent it. */
+function notHandedOver(err: unknown, sentWhole: boolean): Error {
+  const remote = err instanceof Error && err.name === 'PeerRpcError' ? (err as PeerRpcError) : undefined;
+  if (remote?.status === 401) return new Error('The other computer does not accept this token.');
+  if (remote?.remoteMessage) return new Error(remote.remoteMessage);
+  if (remote?.status) return remote;
+  const text = err instanceof Error ? `${(err as { code?: unknown }).code ?? ''} ${err.message}` : String(err);
+  if (NOTHING_LISTENS.test(text)) return new Error('The other computer can\'t be reached. The session stays here.');
+  return new Error(sentWhole
+    ? 'The other computer did not answer. The session stays here, but may have arrived there as well: sending it again makes no second copy as long as nothing changes here.'
+    : 'The connection to the other computer was lost. The session stays here.');
 }
 
 /** Parts that arrived, naming only sessions that arrived with them: any other id could be one of this host's own. */
@@ -309,124 +299,8 @@ export function collectSecurityStateForSession(
   };
 }
 
-async function captureGitStateForSession(
-  daemon: DaemonContext,
-  repoDir: string,
-  checkpoints: readonly CheckpointRecord[],
-  exportCtx: ExportRedactionContext,
-): Promise<{
-  readonly git?: HandoffGitState | undefined;
-  readonly gitBundleBase64?: string | undefined;
-  readonly warnings: readonly string[];
-}> {
-  const requireOs = (): boolean => daemon.policy.requiresOsContainment();
-  const repoRoot = await resolveGitRepoRoot(repoDir, { requireOsContainment: requireOs });
-  if (!repoRoot) {
-    return {
-      warnings: ['Project directory is not a Git repository; no Git history or working tree changes were transferred.'],
-    };
-  }
-
-  const warnings: string[] = [];
-  const revSpecs: string[] = ['HEAD'];
-  const seenRefs = new Set<string>(['HEAD']);
-  const tempCheckpointRefs: string[] = [];
-  const safeCheckpoints: CheckpointRecord[] = [];
-
-  const tmpDir = join(daemon.dataDir, 'tmp');
-  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-  const tmpBundlePath = join(tmpDir, `handoff-export-${randomUUID()}.bundle`);
-  try {
-    for (const cp of checkpoints) {
-      const sha = cp.commitSha.trim().toLowerCase();
-      const refName = cp.refName.trim();
-      const { repoPath: _hostRepoPath, ...cpNoHostPath } = cp;
-
-      if (refName.startsWith('refs/')) {
-        const refRes = await runHardenedGitHelper(daemon, repoRoot, ['rev-parse', '--verify', `${refName}^{commit}`]);
-        if (refRes.ok) {
-          const resolvedSha = refRes.stdout.trim().toLowerCase();
-          if (!seenRefs.has(refName)) {
-            seenRefs.add(refName);
-            revSpecs.push(refName);
-          }
-          safeCheckpoints.push({
-            ...cpNoHostPath,
-            commitSha: STRICT_COMMIT_SHA_RE.test(resolvedSha) ? resolvedSha : sha,
-            label: redactExportText(cp.label, exportCtx),
-          });
-          continue;
-        }
-      }
-
-      if (STRICT_COMMIT_SHA_RE.test(sha)) {
-        const shaRes = await runHardenedGitHelper(daemon, repoRoot, ['rev-parse', '--verify', `${sha}^{commit}`]);
-        if (shaRes.ok) {
-          const ancRes = await runHardenedGitHelper(daemon, repoRoot, ['merge-base', '--is-ancestor', sha, 'HEAD']);
-          if (!ancRes.ok) {
-            const tmpRef = `refs/goodvibes/handoff-export/${randomUUID().slice(0, 12)}`;
-            const updRes = await runHardenedGitHelper(daemon, repoRoot, ['update-ref', '--', tmpRef, sha]);
-            if (updRes.ok) {
-              tempCheckpointRefs.push(tmpRef);
-              revSpecs.push(tmpRef);
-            }
-          }
-          safeCheckpoints.push({
-            ...cpNoHostPath,
-            commitSha: sha,
-            label: redactExportText(cp.label, exportCtx),
-          });
-          continue;
-        }
-      }
-
-      warnings.push(
-        `Checkpoint "${cp.id}" (${sha.slice(0, 8) || 'invalid'}) could not be resolved in source repository and was omitted from the handoff bundle.`,
-      );
-    }
-
-    const bundleRes = await createGitBundle(repoRoot, {
-      outFile: tmpBundlePath,
-      revRange: revSpecs,
-      requireOsContainment: requireOs,
-    });
-    if (bundleRes.warnings && bundleRes.warnings.length > 0) {
-      warnings.push(...bundleRes.warnings);
-    }
-
-    const snapshot = await captureWorkingTreeSnapshot(repoRoot, { requireOsContainment: requireOs });
-    const gitBundleBase64 = readFileSync(bundleRes.bundlePath).toString('base64');
-
-    const git: HandoffGitState = {
-      baseSha: bundleRes.baseSha,
-      headSha: bundleRes.headSha,
-      branchName: bundleRes.branchName,
-      bundleSha256: bundleRes.bundleSha256,
-      bundleByteLength: bundleRes.bundleByteLength,
-      checkpoints: safeCheckpoints,
-      ...(snapshot.workingTreePatch ? { workingTreePatch: snapshot.workingTreePatch } : {}),
-      ...(snapshot.stagedPatch ? { stagedPatch: snapshot.stagedPatch } : {}),
-      ...(snapshot.unstagedPatch ? { unstagedPatch: snapshot.unstagedPatch } : {}),
-      untrackedFiles: [...snapshot.untrackedFiles],
-    };
-    return { git, gitBundleBase64, warnings };
-  } finally {
-    for (const tmpRef of tempCheckpointRefs) {
-      try {
-        await runHardenedGitHelper(daemon, repoRoot, ['update-ref', '-d', '--', tmpRef]);
-      } catch {
-        // best-effort temp ref cleanup
-      }
-    }
-    try {
-      rmSync(tmpBundlePath, { force: true });
-    } catch {
-      // ignore cleanup error
-    }
-  }
-}
-
 export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHandoffV2Service {
+  void dropCutOffArrivals(daemon);
   const pendingTransfers = new Map<string, PendingHandoffTransfer>();
   const peerByteHistory = new Map<string, PeerQuotaEntry[]>();
 
@@ -482,18 +356,10 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     const exportCtx = buildHandoffExportRedactionContext(daemon);
     const includeGit = input.includeGit !== false;
     const allSessions = daemon.sink.listSessions();
-    const subagentGitBundles: Record<string, string> = {};
-    const exportWarnings: string[] = [];
-    const seenExportWarnings = new Set<string>();
-    const addExportWarning = (w: string): void => {
-      if (!seenExportWarnings.has(w)) {
-        seenExportWarnings.add(w);
-        exportWarnings.push(w);
-      }
-    };
 
     const toolOutputs: NonNullable<HandoffEnvelopeV2['toolOutputs']> = {};
     const notes: NonNullable<HandoffEnvelopeV2['notes']> = {};
+    const modelMessages: NonNullable<HandoffEnvelopeV2['modelMessages']> = {};
     let shownCharsLeft = MAX_HANDOFF_SHOWN_CHARS;
 
     /** Take along what a session shows besides its messages, as far as there is room. */
@@ -518,6 +384,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         }
       }
       if (outputs.length > 0) toolOutputs[sessionId] = outputs;
+      const moved = conversationToMove(daemon.sink, sessionId, (text) => redactExportText(text, exportCtx));
+      if (moved.length > 0) modelMessages[sessionId] = moved;
     };
 
     const exportNodeCommon = async (sessionId: string): Promise<{
@@ -525,15 +393,14 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       readonly messages: MessageRecord[];
       readonly contextEdits: HandoffContextEdit[];
       readonly queued: ThreadHandoffBundleV2['queued'];
-      readonly git?: HandoffGitState | undefined;
-      readonly gitBundleBase64?: string | undefined;
       readonly security: HandoffSecurityState;
     }> => {
       const detail = daemon.sink.getSessionDetail(sessionId);
       if (!detail) {
         throw new Error(`Session not found during handoff export: ${sessionId}`);
       }
-      const { worktreePath: _wt, ...sessionNoHostPath } = detail.session;
+      // The other machine has accounts of its own.
+      const { worktreePath: _wt, accountId: _account, ...sessionNoHostPath } = detail.session;
       const attachedWorkspaces = daemon.sink.listSessionWorkspaces(sessionId);
       const safeWorkspaceRoots = attachedWorkspaces.length > 0
         ? attachedWorkspaces.map((r) => {
@@ -556,39 +423,17 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const fullMessages = sourceMessages.map((m) => cleanMessage(m, exportCtx));
       exportShown(sessionId, sourceMessages);
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
-      const queued = daemon.sink.listQueued(sessionId).map((q) => ({
+      // What the program here goes on with by itself stays with it.
+      const queued = daemon.sink.listQueued(sessionId).filter((q) => !q.ownTurn).map((q) => ({
         ...q,
         content: redactExportText(q.content, exportCtx),
       }));
       const security = collectSecurityStateForSession(daemon, sessionId);
-      let git: HandoffGitState | undefined;
-      let gitBundleBase64: string | undefined;
-      if (includeGit) {
-        const proj = daemon.sink.listProjects().find((p) => p.id === detail.session.projectId);
-        const repoDir = detail.session.worktreePath ?? proj?.path;
-        if (repoDir) {
-          const captured = await captureGitStateForSession(
-            daemon,
-            repoDir,
-            detail.checkpoints,
-            exportCtx,
-          );
-          for (const w of captured.warnings) addExportWarning(w);
-          if (captured.git) {
-            git = captured.git;
-            gitBundleBase64 = captured.gitBundleBase64;
-          }
-        } else {
-          addExportWarning('Project directory is not a Git repository; no Git history or working tree changes were transferred.');
-        }
-      }
       return {
         session: safeSession,
         messages: fullMessages,
         contextEdits,
         queued,
-        ...(git ? { git } : {}),
-        ...(gitBundleBase64 ? { gitBundleBase64 } : {}),
         security,
       };
     };
@@ -601,13 +446,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       for (const child of children) {
         visited.add(child.id);
         const common = await exportNodeCommon(child.id);
-        if (common.gitBundleBase64) subagentGitBundles[child.id] = common.gitBundleBase64;
         out.push({
           session: common.session,
           messages: common.messages,
           contextEdits: common.contextEdits,
           queued: common.queued,
-          ...(common.git ? { git: common.git } : {}),
           security: common.security,
           subagents: [],
         });
@@ -621,14 +464,12 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       for (const child of children) {
         visited.add(child.id);
         const common = await exportNodeCommon(child.id);
-        if (common.gitBundleBase64) subagentGitBundles[child.id] = common.gitBundleBase64;
         const grandChildren = await exportDepth3(child.id);
         out.push({
           session: common.session,
           messages: common.messages,
           contextEdits: common.contextEdits,
           queued: common.queued,
-          ...(common.git ? { git: common.git } : {}),
           security: common.security,
           subagents: grandChildren,
         });
@@ -642,14 +483,12 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       for (const child of children) {
         visited.add(child.id);
         const common = await exportNodeCommon(child.id);
-        if (common.gitBundleBase64) subagentGitBundles[child.id] = common.gitBundleBase64;
         const nested = await exportDepth2(child.id);
         out.push({
           session: common.session,
           messages: common.messages,
           contextEdits: common.contextEdits,
           queued: common.queued,
-          ...(common.git ? { git: common.git } : {}),
           security: common.security,
           subagents: nested,
         });
@@ -659,29 +498,45 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
 
     const rootCommon = await exportNodeCommon(input.sessionId);
     const subagents = await exportDepth1(input.sessionId);
-    const handoffId = `ho2_${daemon.clockNow().toString(36)}_${randomBytes(4).toString('hex')}`;
+    const conversation = { ...rootCommon, subagents };
+    const conversationText = JSON.stringify(conversation);
+    // Base64 makes four bytes of three, and what holds the parts together needs some room as well.
+    const roomForGit = Math.floor((MAX_HANDOFF_V2_BYTES - Buffer.byteLength(conversationText) - 1024 * 1024) * 3 / 4);
+    const { folders, warnings, contentKey } = await collectHandoffFolders(daemon, handoffTree(allSessions, input.sessionId), {
+      includeGit,
+      maxGitBytes: Math.max(MIN_HANDOFF_GIT_BYTES, roomForGit),
+      cleanText: (text) => redactExportText(text, exportCtx),
+    });
+    // The same session with the same files is the same hand-over, however often it is sent.
+    const handoffId = `ho2_${sha256Hex([conversationText, contentKey, input.targetProjectId ?? ''].join('\0')).slice(0, 26)}`;
+    const own = folders.worktrees[folders.sessions[input.sessionId]!.place.worktree ?? ''];
     const bundle: ThreadHandoffBundleV2 = ThreadHandoffBundleV2Schema.parse({
       version: 2,
       handoffId,
       ...(daemon.live.clusterService ? { sourceNodeId: daemon.live.clusterService.group.nodeId } : {}),
-      session: rootCommon.session,
-      messages: rootCommon.messages,
-      contextEdits: rootCommon.contextEdits,
-      queued: rootCommon.queued,
-      subagents,
-      ...(rootCommon.git ? { git: rootCommon.git } : {}),
-      security: rootCommon.security,
+      ...conversation,
+      ...(own ? {
+        git: {
+          baseSha: own.filesSha,
+          headSha: own.filesSha,
+          branchName: 'HEAD',
+          bundleSha256: folders.repositories[own.repository]!.sha256,
+          bundleByteLength: 0,
+          checkpoints: [],
+          untrackedFiles: [],
+        },
+      } : {}),
       exportedAt: daemon.clockNow(),
     });
 
     return {
       bundle,
       ...(input.targetProjectId ? { targetProjectId: input.targetProjectId } : {}),
-      ...(rootCommon.gitBundleBase64 ? { gitBundleBase64: rootCommon.gitBundleBase64 } : {}),
-      ...(Object.keys(subagentGitBundles).length > 0 ? { subagentGitBundles } : {}),
+      folders,
       ...(Object.keys(toolOutputs).length > 0 ? { toolOutputs } : {}),
       ...(Object.keys(notes).length > 0 ? { notes } : {}),
-      ...(exportWarnings.length > 0 ? { warnings: exportWarnings } : {}),
+      ...(Object.keys(modelMessages).length > 0 ? { modelMessages } : {}),
+      ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
     };
   };
 
@@ -690,28 +545,80 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     readonly messages: readonly MessageRecord[];
     readonly contextEdits: readonly HandoffContextEdit[];
     readonly queued: ThreadHandoffBundleV2['queued'];
-    readonly git?: HandoffGitState | undefined;
     readonly security: HandoffSecurityState;
     readonly subagents: readonly ImportedNodeLike[];
   }
 
+  const driverOf = (node: ImportedNodeLike): DriverId => {
+    const sent = DriverIdSchema.safeParse(node.session.driverId);
+    return sent.success ? sent.data : daemon.sink.getSetting<DriverId>('drivers.default', 'native');
+  };
+  const titleOf = (node: ImportedNodeLike, depth: number): string => (depth === 0 ? `${node.session.title} (handoff v2)` : node.session.title);
+
+  /** What this session became here before, unless it was deleted since. */
+  const arrivedBefore = (handoffId: string): HandoffCommitResult | undefined => {
+    const known = daemon.sink.getSetting<readonly HandoffCommitResult[]>(ARRIVED_HANDOFFS_KEY, []).find((a) => a.handoffId === handoffId);
+    return known && daemon.sink.getSession(known.sessionId) ? known : undefined;
+  };
+
+  const arriving = new Map<string, Promise<HandoffCommitResult>>();
+  /** A session whose answer got lost is sent again: it joins the first one, or gets the same answer. */
   const commitHandoffV2Envelope = async (
     envelope: HandoffEnvelopeV2,
     caller: AuthPrincipal | undefined,
   ): Promise<HandoffCommitResult> => {
     const validated = HandoffEnvelopeV2Schema.parse(envelope);
+    const { handoffId } = validated.bundle;
+    const pending = arriving.get(handoffId);
+    if (pending) return pending;
+    const known = arrivedBefore(handoffId);
+    if (known) return known;
+    const arrival = takeIn(validated, caller).finally(() => arriving.delete(handoffId));
+    arriving.set(handoffId, arrival);
+    return arrival;
+  };
+
+  const takeIn = async (validated: HandoffEnvelopeV2, caller: AuthPrincipal | undefined): Promise<HandoffCommitResult> => {
     const { bundle } = validated;
-    const project = daemon.resolveTargetProject(validated.targetProjectId, 'receive v2 handoff bundle');
-    const requireOs = (): boolean => daemon.policy.requiresOsContainment();
-    const targetRepoRoot = await resolveGitRepoRoot(project.path, { requireOsContainment: requireOs });
-    const isGitRepo = targetRepoRoot !== null;
+    if (bundle.git && !validated.folders) {
+      throw new Error('GoodVibes on the computer the session comes from is too old to send files along. Update it there, then send the session again.');
+    }
+    const walk = (node: ImportedNodeLike, depth: number): { readonly node: ImportedNodeLike; readonly depth: number }[] => {
+      if (depth > MAX_HANDOFF_SUBAGENT_DEPTH) {
+        throw new Error(`Handoff subagent tree exceeds maximum depth (${MAX_HANDOFF_SUBAGENT_DEPTH})`);
+      }
+      return [{ node, depth }, ...node.subagents.flatMap((child) => walk(child, depth + 1))];
+    };
+    const nodes = walk(bundle, 0);
+    for (const { node } of nodes) daemon.assertDriverAllowedByManagedPolicy(driverOf(node));
+
     const now = daemon.clockNow();
     const commitWarnings: string[] = [];
-
     const createdSessionIds: string[] = [];
-    const createdWorktrees: Array<{ readonly repoRoot: string; readonly worktreePath: string; readonly branchName: string }> = [];
-    const createdRefs: Array<{ readonly repoRoot: string; readonly refName: string }> = [];
-    const tmpFilesToDelete: string[] = [];
+    const checkpointRefs: { readonly repoRoot: string; readonly refName: string; readonly commitSha: string }[] = [];
+
+    let folders: ArrivedHandoffFolders | undefined;
+    let placeOf: (sessionId: string) => ArrivedPlace;
+    if (validated.folders) {
+      const sent = validated.folders;
+      folders = await arriveHandoffFolders(daemon, sent, {
+        handoffId: bundle.handoffId,
+        rootSessionId: bundle.session.id,
+        rootProject: validated.targetProjectId ? daemon.resolveTargetProject(validated.targetProjectId, 'receive a session') : undefined,
+        caller,
+      });
+      commitWarnings.push(...folders.warnings);
+      const { at } = folders;
+      placeOf = (sessionId) => {
+        const place = sent.sessions[sessionId]?.place;
+        if (!place) throw new Error('The session did not arrive as a whole.');
+        return at(place);
+      };
+    } else {
+      // Sent by a version that doesn't say which folders the session worked in.
+      const project = daemon.resolveTargetProject(validated.targetProjectId, 'receive v2 handoff bundle');
+      placeOf = () => ({ projectId: project.id, path: project.path, repoRoot: null });
+    }
 
     const rollbackAll = async (): Promise<void> => {
       for (const sid of [...createdSessionIds].reverse()) {
@@ -735,142 +642,27 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           // ignore
         }
       }
-      for (const wt of [...createdWorktrees].reverse()) {
-        try {
-          await removeManagedWorktree(wt.repoRoot, wt.worktreePath, {
-            force: true,
-            deleteBranch: true,
-            branchName: wt.branchName,
-            requireOsContainment: () => daemon.policy.requiresOsContainment(),
-          });
-        } catch {
-          // best-effort worktree rollback
-        }
-      }
-      for (const ref of [...createdRefs].reverse()) {
-        try {
-          await runHardenedGitHelper(daemon, ref.repoRoot, ['update-ref', '-d', '--', ref.refName]);
-        } catch {
-          // best-effort ref cleanup
-        }
-      }
+      await folders?.undo();
     };
 
     let totalImportedMessages = 0;
-    let totalImportedCheckpoints = 0;
     const subagentSessionIds: string[] = [];
     /** The sessions made here, by the ids they had where they came from. */
     const arrivedSessionIds = new Map<string, string>();
-    let rootQuarantineBranch: string | undefined;
-    let rootQuarantineWorktreePath: string | undefined;
 
-    const importTreeNode = async (
-      node: ImportedNodeLike,
-      depth: number,
-      localParentSessionId: string | undefined,
-      gitBundleBase64: string | undefined,
-    ): Promise<string> => {
-      if (depth > MAX_HANDOFF_SUBAGENT_DEPTH) {
-        throw new Error(`Handoff subagent tree exceeds maximum depth (${MAX_HANDOFF_SUBAGENT_DEPTH})`);
-      }
-
-      const parsedDriver = DriverIdSchema.safeParse(node.session.driverId);
-      const requestedDriver: DriverId | undefined = parsedDriver.success ? parsedDriver.data : undefined;
-      const effectiveDriver: DriverId = requestedDriver ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
-      daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
-
-      const title = depth === 0 ? `${node.session.title} (handoff v2)` : node.session.title;
-
-      await daemon.runPreSessionHooks({
-        projectId: project.id,
-        title,
-        cwd: project.path,
-        driverId: effectiveDriver,
-        ...(node.session.model ? { model: node.session.model } : {}),
-        source: 'handoff-v2',
-      });
-
-      let quarantineWorktreePath: string | undefined;
-      let quarantineBranch: string | undefined;
-      let importedHeadSha: string | undefined;
-
-      if (node.git && targetRepoRoot) {
-        const scopedSlug = sanitizeHandoffSlug(
-          depth === 0
-            ? `${bundle.handoffId}-${randomBytes(2).toString('hex')}`
-            : `${bundle.handoffId}-sub${depth}-${randomBytes(2).toString('hex')}`,
-        );
-
-        if (gitBundleBase64 && gitBundleBase64.length > 0) {
-          const bundleBytes = Buffer.from(gitBundleBase64, 'base64');
-          if (bundleBytes.byteLength > MAX_HANDOFF_V2_BYTES) {
-            throw new Error(`Git bundle exceeds 64 MiB limit (${bundleBytes.byteLength} bytes)`);
-          }
-          const tmpDir = join(daemon.dataDir, 'tmp');
-          mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-          const tmpBundle = join(tmpDir, `handoff-import-${randomUUID()}.bundle`);
-          writeFileSync(tmpBundle, bundleBytes, { mode: 0o600, flag: 'wx' });
-          tmpFilesToDelete.push(tmpBundle);
-
-          const imported = await importGitBundle(targetRepoRoot, tmpBundle, scopedSlug, {
-            expectedSha256: node.git.bundleSha256,
-            maxBundleBytes: MAX_HANDOFF_V2_BYTES,
-            requireOsContainment: requireOs,
-          });
-          importedHeadSha = imported.headSha;
-          for (const ref of imported.refs) {
-            createdRefs.push({ repoRoot: targetRepoRoot, refName: ref.targetRef });
-          }
-        }
-
-        const materialized = await materializeHandoffWorktree(
-          targetRepoRoot,
-          daemon.dataDir,
-          scopedSlug,
-          {
-            ...(importedHeadSha ? { baseRef: importedHeadSha } : {}),
-            ...(node.git.workingTreePatch ? { workingTreePatch: node.git.workingTreePatch } : {}),
-            ...(node.git.stagedPatch ? { stagedPatch: node.git.stagedPatch } : {}),
-            ...(node.git.unstagedPatch ? { unstagedPatch: node.git.unstagedPatch } : {}),
-            ...(node.git.untrackedFiles.length > 0
-              ? {
-                  untrackedFiles: node.git.untrackedFiles.map((f) => ({
-                    path: f.path,
-                    sha256: f.sha256,
-                    sizeBytes: f.sizeBytes,
-                    contentBase64: f.contentBase64,
-                    mode: f.mode ?? 0o644,
-                  })),
-                }
-              : {}),
-            requireOsContainment: requireOs,
-          },
-        );
-        quarantineWorktreePath = materialized.worktreePath;
-        quarantineBranch = materialized.branchName;
-        createdWorktrees.push({
-          repoRoot: targetRepoRoot,
-          worktreePath: materialized.worktreePath,
-          branchName: materialized.branchName,
-        });
-        if (depth === 0) {
-          rootQuarantineBranch = quarantineBranch;
-          rootQuarantineWorktreePath = quarantineWorktreePath;
-        }
-      } else if (node.git && !isGitRepo) {
-        commitWarnings.push(
-          'Target project directory is not a Git repository; Git history, working tree changes, and checkpoints were not imported.',
-        );
-      }
-
+    /** Without a wait in between, so that a service that ends here leaves no half of it behind. */
+    const importTreeNode = (node: ImportedNodeLike, depth: number, localParentSessionId: string | undefined): string => {
+      const place = placeOf(node.session.id);
+      const effectiveDriver = driverOf(node);
+      const title = titleOf(node, depth);
       const created = daemon.engine.createSession({
-        projectId: project.id,
+        projectId: place.projectId!,
         ...(localParentSessionId ? { parentSessionId: localParentSessionId } : {}),
         title,
         driverId: effectiveDriver,
         ...(node.session.model ? { model: node.session.model } : {}),
-        ...(quarantineWorktreePath ? { worktreePath: quarantineWorktreePath } : {}),
-        ...(quarantineBranch ? { branchName: quarantineBranch } : {}),
+        ...(place.worktreePath ? { worktreePath: place.worktreePath } : {}),
+        ...(place.branchName ? { branchName: place.branchName } : {}),
       });
       createdSessionIds.push(created.id);
       arrivedSessionIds.set(node.session.id, created.id);
@@ -878,23 +670,18 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         subagentSessionIds.push(created.id);
       }
 
-      // Restore attached multi-repo workspaceRoots matched cleanly to local registered projects allowed for caller
-      if (node.session.workspaceRoots && node.session.workspaceRoots.length > 0) {
-        const localProjects = daemon.sink.listProjects();
-        for (const root of node.session.workspaceRoots) {
-          if (root.role === 'primary') continue;
-          const matchedProj = root.projectId
-            ? localProjects.find((pr) => pr.id === root.projectId)
-            : undefined;
-          if (!matchedProj || !isPrincipalAllowedProject(caller, matchedProj.id)) continue;
-          daemon.sink.attachSessionWorkspace(created.id, {
-            path: matchedProj.path,
-            projectId: matchedProj.id,
-            role: 'attached',
-            ...(root.readOnly !== undefined ? { readOnly: root.readOnly } : {}),
-            attachedAt: now,
-          });
-        }
+      const sent = validated.folders?.sessions[node.session.id];
+      for (const { place: sentPlace, readOnly } of sent?.attached ?? []) {
+        const { path, projectId, worktreePath, branchName } = folders!.at(sentPlace);
+        daemon.sink.attachSessionWorkspace(created.id, {
+          path,
+          role: 'attached',
+          ...(projectId ? { projectId } : {}),
+          ...(worktreePath && worktreePath !== path ? { worktreePath } : {}),
+          ...(branchName ? { branchName } : {}),
+          ...(readOnly !== undefined ? { readOnly } : {}),
+          attachedAt: now,
+        });
       }
 
       const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
@@ -927,6 +714,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(m.usage ? { usage: m.usage } : {}),
           ...(m.model ? { model: m.model } : {}),
           ...(m.error ? { error: m.error } : {}),
+          ...(m.isSteered ? { isSteered: true } : {}),
+          ...(m.ownTurn ? { ownTurn: m.ownTurn } : {}),
           ...(m.turnId ? { turnId: m.turnId } : {}),
           createdAt: m.createdAt ?? (now + msgIdx),
           updatedAt: m.updatedAt ?? m.createdAt ?? (now + msgIdx),
@@ -944,12 +733,14 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         }];
       });
 
-      // Restore context edits in memory
-      if (node.contextEdits.length > 0) {
-        const restoredEdits: ContextEditEntry[] = node.contextEdits.map((e, i) => ({
+      /** The messages left out of what the model gets, by the ids they have here. */
+      const arrivedEdits = (): ContextEditEntry[] => node.contextEdits.flatMap((e, i) => {
+        const targetMessageId = e.targetMessageId === undefined ? undefined : messageIds.get(e.targetMessageId);
+        if (e.targetMessageId !== undefined && targetMessageId === undefined) return [];
+        return [{
           type: 'context_edit' as const,
           editId: e.editId,
-          ...(e.targetMessageId !== undefined ? { targetMessageId: e.targetMessageId } : {}),
+          ...(targetMessageId !== undefined ? { targetMessageId } : {}),
           ...(e.targetIndex !== undefined ? { targetIndex: e.targetIndex } : {}),
           operation: e.operation,
           ...(e.replacementContent !== undefined
@@ -958,9 +749,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(e.reason !== undefined ? { reason: e.reason } : {}),
           createdAt: e.createdAt,
           sequence: e.sequence ?? i,
-        }));
-        daemon.pendingContextEdits.set(created.id, restoredEdits);
-      }
+        }];
+      });
 
       // Restore queued messages cleanly
       for (let qIdx = 0; qIdx < node.queued.length; qIdx += 1) {
@@ -971,7 +761,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
             type: 'queue.enqueued',
             item: {
               ...q,
-              id: `ho2q_${now}_${depth}_${qIdx}`,
+              id: `ho2q_${now}_${randomBytes(4).toString('hex')}_${qIdx}`,
               sessionId: created.id,
               content: q.content,
             },
@@ -979,58 +769,38 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         });
       }
 
-      // Verify imported checkpoint SHAs against local unpacked objects BEFORE recording local checkpoint refs
-      if (node.git && node.git.checkpoints.length > 0 && targetRepoRoot) {
-        for (const cp of node.git.checkpoints) {
-          const sha = cp.commitSha.trim().toLowerCase();
-          if (!STRICT_COMMIT_SHA_RE.test(sha)) {
-            commitWarnings.push(
-              `Checkpoint "${cp.id}" has invalid commit SHA and could not be imported.`,
-            );
-            continue;
-          }
-          const verifyRes = await runHardenedGitHelper(daemon, targetRepoRoot, ['rev-parse', '--verify', `${sha}^{commit}`]);
-          if (!verifyRes.ok) {
-            commitWarnings.push(
-              `Checkpoint "${cp.id}" (${sha.slice(0, 8)}) could not be resolved in target repository and was skipped.`,
-            );
-            continue;
-          }
-          const localCpId = `cp_${randomUUID().slice(0, 12)}`;
-          const localRefName = `refs/goodvibes/checkpoints/${created.id}/${localCpId}`;
-          const updRes = await runHardenedGitHelper(daemon, targetRepoRoot, ['update-ref', '--', localRefName, sha]);
-          if (!updRes.ok) {
-            commitWarnings.push(
-              `Checkpoint "${cp.id}" (${sha.slice(0, 8)}) failed to register ref "${localRefName}" and was skipped.`,
-            );
-            continue;
-          }
-          createdRefs.push({ repoRoot: targetRepoRoot, refName: localRefName });
-          batch.push({
-            sessionId: created.id,
-            event: {
-              type: 'checkpoint.created',
-              checkpoint: {
-                id: localCpId,
-                sessionId: created.id,
-                label: cp.label,
-                refName: localRefName,
-                commitSha: sha,
-                ...(quarantineWorktreePath ? { repoPath: quarantineWorktreePath } : {}),
-                ...(cp.turnId ? { turnId: cp.turnId } : {}),
-                createdAt: cp.createdAt,
-              },
+      for (const { place: sentPlace, commitSha, label, turnId, groupId, createdAt } of sent?.checkpoints ?? []) {
+        const { repoRoot, projectId, worktreePath } = folders!.at(sentPlace);
+        if (!repoRoot || !worktreePath) continue;
+        const id = `cp_${randomUUID().slice(0, 12)}`;
+        const refName = `refs/goodvibes/checkpoints/${created.id}/${id}`;
+        checkpointRefs.push({ repoRoot, refName, commitSha });
+        batch.push({
+          sessionId: created.id,
+          event: {
+            type: 'checkpoint.created',
+            checkpoint: {
+              id,
+              sessionId: created.id,
+              label,
+              refName,
+              commitSha,
+              repoPath: worktreePath,
+              ...(projectId ? { projectId } : {}),
+              ...(turnId ? { turnId } : {}),
+              ...(groupId ? { groupId } : {}),
+              createdAt,
             },
-          });
-          totalImportedCheckpoints += 1;
-        }
+          },
+        });
       }
 
       applyArrivedSecurity(daemon, created.id, node.security, caller, localParentSessionId);
 
-      // Reconstruct delegationDepth & FleetCoordinator tree
       if (depth > 0) {
+        // How deep it is counts for the agents it starts; it does not work, so it takes no place among those that do.
         daemon.markDelegatedChild(created.id, depth);
+        daemon.releaseDelegatedChild(created.id);
       }
       daemon.fleet.upsertNode({
         id: depth === 0 ? `session:${created.id}` : `sub_${created.id}`,
@@ -1045,47 +815,74 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         isBackgroundService: false,
       });
 
-      for (const child of node.subagents) {
-        const childGitBundle = validated.subagentGitBundles?.[child.session.id];
-        await importTreeNode(child, depth + 1, created.id, childGitBundle);
-      }
+      for (const child of node.subagents) importTreeNode(child, depth + 1, created.id);
 
       const messages = arrivedMessages();
       const arrived = [...messages, ...arrivedNotes(), ...batch];
       if (arrived.length > 0) daemon.sink.commit(arrived);
       daemon.sink.addToolOutputs(created.id, outputs);
+      keepMovedConversation(daemon.sink, created.id, validated.modelMessages?.[node.session.id] ?? [], messageIds);
+      daemon.pendingContextEdits.set(created.id, arrivedEdits());
       totalImportedMessages += messages.length;
 
       return created.id;
     };
 
     try {
-      const rootSessionId = await importTreeNode(bundle, 0, undefined, validated.gitBundleBase64);
-      const stripHostPaths = shouldStripHostPathsForPrincipal(caller);
-      return {
+      for (const { node, depth } of nodes) {
+        const { projectId, path } = placeOf(node.session.id);
+        await daemon.runPreSessionHooks({
+          projectId: projectId!,
+          title: titleOf(node, depth),
+          cwd: path,
+          driverId: driverOf(node),
+          ...(node.session.model ? { model: node.session.model } : {}),
+          source: 'handoff-v2',
+        });
+      }
+      if (daemon.live.daemonStopped || daemon.sink.isClosed()) throw new Error('GoodVibes is stopping there.');
+
+      const rootSessionId = importTreeNode(bundle, 0, undefined);
+      const leftBehind = [...new Set([...(validated.warnings ?? []), ...commitWarnings])];
+      if (leftBehind.length > 0) {
+        daemon.engine.addNote({
+          sessionId: rootSessionId,
+          id: `handoff_${bundle.handoffId}`,
+          text: `This session moved here from another computer.\n${leftBehind.join('\n')}`,
+          tone: 'plain',
+        });
+      }
+      const { projectId, branchName, worktreePath } = placeOf(bundle.session.id);
+      const result: HandoffCommitResult = {
         ok: true,
         handoffId: bundle.handoffId,
         sessionId: rootSessionId,
-        projectId: project.id,
+        projectId: projectId!,
         importedMessages: totalImportedMessages,
         importedSubagents: subagentSessionIds.length,
-        importedCheckpoints: totalImportedCheckpoints,
-        ...(rootQuarantineBranch ? { quarantineBranch: rootQuarantineBranch } : {}),
-        ...(!stripHostPaths && rootQuarantineWorktreePath ? { quarantineWorktreePath: rootQuarantineWorktreePath } : {}),
+        importedCheckpoints: checkpointRefs.length,
+        ...(branchName ? { quarantineBranch: branchName } : {}),
+        ...(branchName && worktreePath && !shouldStripHostPathsForPrincipal(caller) ? { quarantineWorktreePath: worktreePath } : {}),
         subagentSessionIds,
         ...(commitWarnings.length > 0 ? { warnings: commitWarnings } : {}),
       };
+      const arrived = daemon.sink.getSetting<readonly HandoffCommitResult[]>(ARRIVED_HANDOFFS_KEY, []);
+      daemon.sink.setSetting(ARRIVED_HANDOFFS_KEY, [...arrived.slice(1 - MAX_ARRIVED_HANDOFFS), result]);
+      folders?.arrived();
+
+      let named = true;
+      for (const { repoRoot, refName, commitSha } of checkpointRefs) {
+        const set = await execHardenedGit(repoRoot, ['update-ref', '--', refName, commitSha], {
+          requireOsContainment: () => daemon.policy.requiresOsContainment(),
+        }).catch(() => undefined);
+        named &&= set?.ok === true;
+      }
+      // Until each checkpoint has its own name, what brought it here keeps Git from clearing it away.
+      if (named) await folders?.settle();
+      return result;
     } catch (err) {
       await rollbackAll();
       throw err;
-    } finally {
-      for (const tmp of tmpFilesToDelete) {
-        try {
-          rmSync(tmp, { force: true });
-        } catch {
-          // ignore
-        }
-      }
     }
   };
 
@@ -1101,7 +898,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     });
     let payloadBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
     // The conversation goes before what is shown beside it.
-    for (const without of [{ toolOutputs: undefined }, { toolOutputs: undefined, notes: undefined }]) {
+    for (const without of [
+      { modelMessages: undefined },
+      { modelMessages: undefined, toolOutputs: undefined },
+      { modelMessages: undefined, toolOutputs: undefined, notes: undefined },
+    ]) {
       if (payloadBuf.byteLength <= MAX_HANDOFF_V2_BYTES) break;
       payloadBuf = Buffer.from(JSON.stringify({ ...envelope, ...without }), 'utf8');
     }
@@ -1145,44 +946,64 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         const slice = payloadBuf.subarray(i * chunkSize, (i + 1) * chunkSize);
         chunks.push({ transferId, index: i, dataBase64: slice.toString('base64') });
       }
-      const forwarded = await daemon.live.peerLinksStore.forwardHandoffChunks(
-        input.linkId,
-        { ...initPayload, transferId },
-        chunks,
-        { transferId, sha256 },
-        {
-          bearerToken: trimmedBearer,
-          initMethod: 'session.handoff.init',
-          chunkMethod: 'session.handoff.chunk',
-          commitMethod: 'session.handoff.commit',
-        },
-      );
-      remote = forwarded.commitResponse;
+      try {
+        const forwarded = await daemon.live.peerLinksStore.forwardHandoffChunks(
+          input.linkId,
+          { ...initPayload, transferId },
+          chunks,
+          { transferId, sha256 },
+          {
+            bearerToken: trimmedBearer,
+            initMethod: 'session.handoff.init',
+            chunkMethod: 'session.handoff.chunk',
+            commitMethod: 'session.handoff.commit',
+            timeoutMs: answerTimeoutMs(chunkSize),
+            commitTimeoutMs: answerTimeoutMs(payloadBuf.byteLength),
+          },
+        );
+        remote = forwarded.commitResponse;
+      } catch (err) {
+        throw notHandedOver(err, err instanceof Error && err.name === 'PeerRpcError' && (err as PeerRpcError).method === 'session.handoff.commit');
+      }
     } else if (input.targetUrl) {
       const dest = await resolveSafeServiceDestination(input.targetUrl, 'session handoff v2 target URL');
       const uploadUrl = new URL('/api/handoff/upload', dest.url);
-      const resp = await pinnedHttpRequestAnyAddress(uploadUrl, dest.addresses, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${trimmedBearer}`,
-          'x-handoff-sha256': sha256,
-        },
-        signal: AbortSignal.timeout(60_000),
-        body: payloadBuf.toString('utf8'),
-      });
-      if (!resp.ok) {
-        throw new Error(`Handoff v2 upload failed: HTTP ${resp.status}`);
+      try {
+        const resp = await pinnedHttpRequestAnyAddress(uploadUrl, dest.addresses, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${trimmedBearer}`,
+            'x-handoff-sha256': sha256,
+          },
+          signal: AbortSignal.timeout(answerTimeoutMs(payloadBuf.byteLength)),
+          body: payloadBuf.toString('utf8'),
+        });
+        const answer = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff v2 upload response').catch((err: unknown) => {
+          if (resp.ok) throw err;
+          return undefined;
+        });
+        if (!resp.ok) {
+          const message = answer && typeof answer === 'object' && 'message' in answer ? answer.message : undefined;
+          throw Object.assign(new Error(`The other computer answered with HTTP ${resp.status}.`), {
+            name: 'PeerRpcError',
+            status: resp.status,
+            ...(typeof message === 'string' && message ? { remoteMessage: message } : {}),
+          });
+        }
+        remote = answer;
+      } catch (err) {
+        throw notHandedOver(err, true);
       }
-      remote = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff v2 upload response');
     } else {
       throw new Error('sendChunkedHandoffV2 requires linkId or targetUrl');
     }
 
-    const remoteWarnings =
-      remote && typeof remote === 'object' && 'warnings' in remote && Array.isArray((remote as { warnings?: unknown }).warnings)
-        ? ((remote as { warnings: unknown[] }).warnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0))
-        : [];
+    // Over a link the answer comes as the result of a call.
+    const answered = remote && typeof remote === 'object' && 'result' in remote ? remote.result : remote;
+    const remoteWarnings = answered && typeof answered === 'object' && 'warnings' in answered && Array.isArray(answered.warnings)
+      ? answered.warnings.filter((w: unknown): w is string => typeof w === 'string' && w.trim().length > 0)
+      : [];
     const combinedWarnings = [...new Set([...(envelope.warnings ?? []), ...remoteWarnings])];
 
     return {
@@ -1567,6 +1388,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
   };
 
   return {
+    waiting: createHandoffWaiting(daemon),
     registerRpcs,
     exportBundleV2,
     sendChunkedHandoffV2,

@@ -944,11 +944,39 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(dstDaemon.engine.getSessionOverrides(remoteCommit.subagentSessionIds[0]!)?.permissionMode).toBe('ask');
     expect(dstDaemon.fleet.listNodes(true).some((n) => n.sessionId === remoteCommit.subagentSessionIds[0])).toBe(true);
 
-    // Test chunked init -> chunk -> commit with mid-import malicious symlink patch -> atomic rollback leaves 0 orphans!
+    // Sent once more, as after an answer that got lost, it is the same session there
+    const again = await callRpc(srcDaemon.url, srcAuth, 'session.handoff', {
+      sessionId: rootSess.id,
+      targetUrl: dstDaemon.url,
+      bearerToken: dstDaemon.token,
+      targetProjectId: dstProj.id,
+      version: 2,
+      markReadOnly: false,
+    });
+    expect((again.body['result'] as { remote: { sessionId: string } }).remote.sessionId).toBe(remoteCommit.sessionId);
+
+    // In chunks: the folder of the first session is made, the one of the second is broken, and nothing stays behind
     const sessionsBeforeBad = dstDaemon.sink.listSessions().length;
+    const worktreesBeforeBad = await runGit(dstRepoDir, ['worktree', 'list']);
+    const refsBeforeBad = await runGit(dstRepoDir, ['for-each-ref']);
+    const goodBundlePath = join(srcDataDir, 'good.bundle');
+    await runGit(srcRepoDir, ['bundle', 'create', goodBundlePath, 'HEAD']);
+    const goodBundle = readFileSync(goodBundlePath);
     const badBundlePayload = Buffer.from(
       JSON.stringify({
         targetProjectId: dstProj.id,
+        folders: {
+          projects: { p0: { name: 'Repo' } },
+          worktrees: { w0: { repository: 'r0', headSha, filesSha: headSha }, w1: { repository: 'r1', headSha, filesSha: headSha } },
+          repositories: {
+            r0: { sha256: createHash('sha256').update(goodBundle).digest('hex'), bundleBase64: goodBundle.toString('base64') },
+            r1: { sha256: 'a'.repeat(64), bundleBase64: Buffer.from('cut off').toString('base64') },
+          },
+          sessions: {
+            src_root_bad: { place: { project: 'p0', inside: '', worktree: 'w0' }, attached: [], checkpoints: [] },
+            src_sub_bad: { place: { project: 'p0', inside: '', worktree: 'w1' }, attached: [], checkpoints: [] },
+          },
+        },
         bundle: {
           version: 2,
           handoffId: 'ho2-atomic-rollback-test',
@@ -958,6 +986,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
             title: 'Should Roll Back',
             driverId: 'native',
             status: 'idle',
+            activeTurnId: null,
             createdAt: now,
             updatedAt: now,
           },
@@ -973,25 +1002,16 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
                 id: 'src_sub_bad',
                 projectId: dstProj.id,
                 parentSessionId: 'src_root_bad',
-                title: 'Poisoned Subagent',
+                title: 'Agent With Broken Files',
                 driverId: 'native',
                 status: 'idle',
+                activeTurnId: null,
                 createdAt: now,
                 updatedAt: now,
               },
               messages: [],
               contextEdits: [],
               queued: [],
-              git: {
-                baseSha: headSha,
-                headSha,
-                branchName: 'main',
-                bundleSha256: createHash('sha256').update('').digest('hex'),
-                bundleByteLength: 0,
-                checkpoints: [],
-                workingTreePatch: 'diff --git a/evil b/evil\nnew file mode 120000\n--- /dev/null\n+++ b/evil\n@@ -0,0 +1 @@\n+/etc/passwd\n',
-                untrackedFiles: [],
-              },
               security: { exposure: [], tainted: false, taintIncomplete: false, turnInputParty: { party: 'owner' } },
               subagents: [],
             },
@@ -1031,8 +1051,10 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       sha256: badSha,
     });
     expect(commitBad.body['ok']).toBe(false);
-    // Atomic rollback: zero orphan sessions added!
+    expect(String(commitBad.body['message'])).toContain('SHA-256 mismatch');
     expect(dstDaemon.sink.listSessions().length).toBe(sessionsBeforeBad);
+    expect(await runGit(dstRepoDir, ['worktree', 'list'])).toBe(worktreesBeforeBad);
+    expect(await runGit(dstRepoDir, ['for-each-ref'])).toBe(refsBeforeBad);
   });
 
   test('Remote delegate.spawn cluster placement & FleetCoordinator remote control proxy forward fenced job.control frames', async () => {

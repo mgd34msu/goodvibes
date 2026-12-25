@@ -12,10 +12,11 @@ import {
   type UsageProgramState, type UsageProject, type UsageRequest,
 } from '@goodvibes/contracts/usage';
 import { isDriverAllowedByManagedPolicy } from '@goodvibes/policy';
+import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { UsageHistoryThread, type NotedEntry, type ProgramFolders } from '@goodvibes/usage-history';
 import { UsageLedger, type LedgerRow, type ReplyUsage } from '@goodvibes/usage-history/ledger';
 import type { DaemonContext } from './daemon-context.ts';
-import { programProfileId } from './turn-driver.ts';
+import { programProfileId, sessionProfileId } from './turn-driver.ts';
 import { projectOfFolder } from './work-project.ts';
 
 const AFTER_START_MS = 60_000;
@@ -25,8 +26,10 @@ const ROWS_AT_ONCE = 1_000;
 
 const NOTED_DRIVERS = ['native', 'acp'] as const satisfies readonly DriverId[];
 
-/** ACP agents that write the same records as a program whose records are read. */
-const ALSO_RECORDED: ReadonlyMap<string, RecordingProgram> = new Map([['claude-code-acp', 'claude-code']]);
+/** ACP agents that write the same records as a program whose records are read, and the variable that names another folder for them. */
+const ALSO_RECORDED: ReadonlyMap<string, { readonly program: RecordingProgram; readonly folder: string }> = new Map([
+  ['claude-code-acp', { program: 'claude-code', folder: 'CLAUDE_CONFIG_DIR' }],
+]);
 
 const RatesSchema = z.object({
   input: z.number().min(0),
@@ -53,7 +56,7 @@ export function ownPrices(sink: DaemonContext['sink']): readonly OwnPrice[] {
 export interface UsageHistoryHost extends Pick<
   DaemonContext,
   'dataDir' | 'dbPath' | 'drivers' | 'engine' | 'harnessProviderService' | 'idleDriverSessions' | 'live' | 'managedPolicy' | 'nativeDriver'
-  | 'resolveSessionCwd' | 'sink'
+  | 'programAccounts' | 'resolveSessionCwd' | 'sink'
 > {
   readonly acpAgentName: (agentId: string) => string | undefined;
 }
@@ -66,9 +69,12 @@ export class DaemonUsageHistory {
   private projects: { readonly text: string; readonly names: Map<string, string | undefined> } = { text: '', names: new Map() };
   private readAt = 0;
   private readonly timers: ReturnType<typeof setTimeout>[] = [];
+  /** By program, the folders of its accounts when they last changed. */
+  private folders: ReadonlyMap<RecordingProgram, ProgramFolders['folders']>;
 
   constructor(private readonly host: UsageHistoryHost) {
     const { dataDir, dbPath, sink } = host;
+    this.folders = this.allFolders();
     const isStored = dbPath !== ':memory:';
     this.thread = new UsageHistoryThread(isStored ? join(dataDir, 'usage.db') : dbPath);
     this.ledger = new UsageLedger(sink.db);
@@ -86,6 +92,16 @@ export class DaemonUsageHistory {
   /** Notes what a reply used. */
   record(used: ReplyUsage): void {
     (this.host.live.observeService ?? this.ledger).recordUsage(used);
+  }
+
+  /** An account was removed or has another folder: what is new in the one it had is read a last time. */
+  accountsChanged(): void {
+    const before = this.folders;
+    this.folders = this.allFolders();
+    for (const [program, folders] of before) {
+      const left = folders.filter(({ path }) => !this.folders.get(program)?.some((known) => known.path === path));
+      if (left.length > 0 && this.isCounted(program)) void this.thread.ask('readNow', { program, folders: left }).catch(() => {});
+    }
   }
 
   /** With `read`, the records are gone through once more, and the answer says how far that is. */
@@ -149,8 +165,7 @@ export class DaemonUsageHistory {
     const used = await Promise.all([...this.programsOf(sessionId)].map(async ([program, ids]) => {
       const recording = RECORDING_PROGRAMS.find((id) => id === program);
       if (recording && !this.isCounted(recording)) return { program };
-      const [account] = recording ? this.foldersOf(recording) : [];
-      const folders = recording && account ? { program: recording, folders: [account] } : undefined;
+      const folders = recording && { program: recording, folders: this.foldersOfSession(sessionId, recording, ids.size) };
       return { program, figures: await this.thread.ask('conversation', program, [...ids], folders) };
     }));
     return {
@@ -234,17 +249,49 @@ export class DaemonUsageHistory {
     return isDriverAllowedByManagedPolicy(program, managedPolicy) && isSwitchOn(readUsage, sink.getSetting<unknown>(readUsage.key, undefined));
   }
 
-  /** The folder of the account in use comes first. */
+  private allFolders(): ReadonlyMap<RecordingProgram, ProgramFolders['folders']> {
+    return new Map(RECORDING_PROGRAMS.map((program) => [program, this.foldersOf(program)]));
+  }
+
+  /** Each folder with records of a program once, that of the account in use in front. */
   private foldersOf(program: RecordingProgram): ProgramFolders['folders'] {
-    const { drivers, harnessProviderService, sink } = this.host;
-    const profileId = programProfileId(sink, program);
-    const folders = drivers.get(program)?.recordFolders?.({ profileId });
-    if (!folders) return [];
-    const others = [...new Set(folders.others)].filter((path) => path !== folders.account);
-    return [
-      { path: folders.account, isSubscription: harnessProviderService.isSubscription(program, profileId) },
-      ...others.map((path) => ({ path })),
-    ];
+    const { drivers, harnessProviderService, programAccounts, sink } = this.host;
+    const profiles = new Set([programProfileId(sink, program), ...programAccounts.of(program).map(({ profileId }) => profileId)]);
+    const found = new Map<string, ProgramFolders['folders'][number]>();
+    const others: string[] = [];
+    for (const profileId of profiles) {
+      const folders = drivers.get(program)?.recordFolders?.({ profileId });
+      if (!folders) continue;
+      others.push(...folders.others);
+      const place = resolvePathThroughSymlinks(folders.account);
+      const { path, isSubscription: known } = found.get(place) ?? { path: folders.account };
+      const isSubscription = harnessProviderService.isSubscription(program, profileId);
+      // In a folder of two accounts nothing says which of them a request was for.
+      found.set(place, !found.has(place) || known === isSubscription ? { path, isSubscription } : { path });
+    }
+    for (const [agent, recorded] of ALSO_RECORDED) {
+      if (recorded.program !== program) continue;
+      others.push(...programAccounts.of('acp', agent).flatMap((account) => programAccounts.startNow(account, 'acp')?.variables[recorded.folder] ?? []));
+    }
+    for (const path of others) {
+      const place = resolvePathThroughSymlinks(path);
+      if (!found.has(place)) found.set(place, { path });
+    }
+    return [...found.values()];
+  }
+
+  /** The folders that can have something new of a session's conversations with a program. */
+  private foldersOfSession(sessionId: string, program: RecordingProgram, conversations: number): ProgramFolders['folders'] {
+    const { drivers, idleDriverSessions, programAccounts, sink } = this.host;
+    const folders = this.foldersOf(program);
+    const session = sink.getSession(sessionId);
+    if (!session || session.driverId === 'acp') return folders;
+    if (programAccounts.of(program).length < 2) return folders.slice(0, 1);
+    if (conversations > 1) return folders;
+    const { profileId } = idleDriverSessions.conversations.get(sessionId, program) ?? { profileId: sessionProfileId(sink, session, program) };
+    const path = drivers.get(program)?.recordFolders?.({ profileId }).account;
+    const own = folders.find((folder) => path !== undefined && resolvePathThroughSymlinks(folder.path) === resolvePathThroughSymlinks(path));
+    return own ? [own] : folders;
   }
 
   private leftOutModels(): readonly string[] {
@@ -266,7 +313,7 @@ export class DaemonUsageHistory {
     const { engine, idleDriverSessions } = this.host;
     const programs = new Map<string, Set<string>>();
     const add = (used: string, conversation: string | null): void => {
-      const recording = RECORDING_PROGRAMS.find((id) => id === used) ?? ALSO_RECORDED.get(used.replace(/^acp:/u, ''));
+      const recording = RECORDING_PROGRAMS.find((id) => id === used) ?? ALSO_RECORDED.get(used.replace(/^acp:/u, ''))?.program;
       const program = recording ?? used;
       const ids = programs.get(program) ?? new Set<string>();
       programs.set(program, ids);

@@ -3,6 +3,7 @@
  * the program gives now, with the choice kept for that program alone.
  */
 import {
+  accountSettingKey,
   acpModel,
   acpSelection,
   findProgramModel,
@@ -12,23 +13,25 @@ import {
   type ProgramModels,
 } from '@goodvibes/contracts/programs';
 
-/** The program that answers a conversation, and for ACP which agent. */
+/** The program that answers a conversation, for ACP which agent, and which of its accounts. */
 export interface ProgramChoice {
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
+  /** Without one it is the account new conversations use. */
+  readonly accountId?: string | undefined;
 }
 
 export type ProgramRpcCall = (
   method: string,
   params: Record<string, unknown>,
-  options?: { readonly timeoutMs?: number | undefined },
+  options?: { readonly timeoutMs?: number | undefined; readonly idempotencyKey?: string | undefined },
 ) => Promise<unknown>;
 
 /** An ACP agent may take a minute to give its list. */
 const PROGRAM_MODELS_TIMEOUT_MS = 90_000;
 
-function programParams(program: ProgramChoice): Record<string, unknown> {
-  return { driverId: program.driverId, ...(program.acpAgentId ? { acpAgentId: program.acpAgentId } : {}) };
+function programParams({ driverId, acpAgentId, accountId }: ProgramChoice): Record<string, unknown> {
+  return { driverId, ...(acpAgentId ? { acpAgentId } : {}), ...(accountId ? { profileId: accountId } : {}) };
 }
 
 /** Hands over the list known now and, when it is due or asked for, the one the program gives. */
@@ -51,9 +54,12 @@ export async function loadProgramModels(
   onList(list, false);
 }
 
-/** The program's last list, however old. The program is only asked when it never gave one. */
-export async function lastProgramModels(call: ProgramRpcCall, program: ProgramChoice): Promise<ProgramModels> {
-  const params = programParams(program);
+/**
+ * The program's last list, however old. The program is only asked when it never gave one.
+ * `withHidden`: also the models the user hid, for the page on which that is changed.
+ */
+export async function lastProgramModels(call: ProgramRpcCall, program: ProgramChoice, withHidden = false): Promise<ProgramModels> {
+  const params = { ...programParams(program), ...(withHidden ? { hidden: true } : {}) };
   const saved = await call('drivers.models', { ...params, saved: true }) as ProgramModels;
   if (saved.checkedAt !== undefined || saved.problem) return saved;
   return await call('drivers.models', params, { timeoutMs: PROGRAM_MODELS_TIMEOUT_MS }) as ProgramModels;
@@ -88,17 +94,22 @@ export function unlistedProgramModel(list: ProgramModels | undefined, model: str
 }
 
 /**
- * Sets a conversation's model and keeps it for this program; without one, the program's own default runs.
- * Gives a line on what was set for the earlier model and the new one does not have.
+ * Sets a conversation's model and keeps it for this account of the program; without one, the program's own
+ * default runs. New conversations use the account too. Gives a line on what was set for the earlier model
+ * and the new one does not have.
  */
 export async function chooseProgramModel(
   call: ProgramRpcCall,
   sessionId: string,
   program: ProgramChoice,
   modelId: string | undefined,
+  /** The account the conversation was with. */
+  before = program.accountId,
 ): Promise<string | undefined> {
-  const model = program.driverId === 'acp' && program.acpAgentId ? acpModel(program.acpAgentId, modelId) : modelId ?? null;
-  const { notice } = await call('session.update', { sessionId, model }) as { readonly notice?: string };
-  await call('settings.set', { key: modelSettingKey(program.driverId, program.acpAgentId), value: modelId ?? null });
+  const { driverId, acpAgentId, accountId } = program;
+  const model = driverId === 'acp' && acpAgentId ? acpModel(acpAgentId, modelId) : modelId ?? null;
+  const { notice } = await call('session.update', { sessionId, model, ...(accountId ? { accountId } : {}) }) as { readonly notice?: string };
+  await call('settings.set', { key: modelSettingKey(driverId, acpAgentId, accountId), value: modelId ?? null });
+  if (accountId && accountId !== before) await call('settings.set', { key: accountSettingKey(driverId, acpAgentId), value: accountId });
   return notice;
 }

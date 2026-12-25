@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useState, type RefObject } from 'react';
+import { Suspense, lazy, memo, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import {
   Archive,
   BookOpen,
@@ -103,6 +103,9 @@ interface SidebarSessionRowProps {
   readonly onRequestDeleteSession: (sessionId: string) => void;
 }
 
+/** The longest two taps of a double tap are apart. */
+const DOUBLE_TAP_MS = 500;
+
 export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionRowProps) {
   const {
     session: s,
@@ -121,9 +124,25 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
     onToggleArchive,
     onRequestDeleteSession,
   } = props;
+  const pressedBy = useRef('');
+  const tappedOpenAt = useRef(-Infinity);
+  const openChat = (e: MouseEvent): void => {
+    if (pressedBy.current === 'touch') tappedOpenAt.current = e.timeStamp;
+    onSelectSession(s.id);
+  };
+  /** A finger presses a button of the open chat only, and not with the second tap that opened it. */
+  const handleActionTap = (e: MouseEvent): void => {
+    if (pressedBy.current !== 'touch') return;
+    if (isActive && e.timeStamp - tappedOpenAt.current > DOUBLE_TAP_MS) return;
+    e.stopPropagation();
+    if (!isActive) openChat(e);
+  };
 
   return (
-    <div className={`gv-session-row ${isActive ? 'active' : ''}`}>
+    <div
+      className={`gv-session-row ${isActive ? 'active' : ''}`}
+      onPointerDownCapture={(e) => { pressedBy.current = e.pointerType; }}
+    >
       {isRenaming ? (
         <input
           autoFocus
@@ -148,12 +167,12 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
           <button
             type="button"
             className="gv-session-select"
-            onClick={() => onSelectSession(s.id)}
+            onClick={openChat}
           >
             <span className="gv-truncate">{s.title}</span>
             {s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
           </button>
-          <div className="gv-session-hover-actions">
+          <div className="gv-session-hover-actions" onClickCapture={handleActionTap}>
             <button
               type="button"
               className="gv-icon-btn"

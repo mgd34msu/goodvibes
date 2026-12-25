@@ -363,7 +363,8 @@ export class VoiceStreamClient {
     expectedGeneration?: number,
   ): Promise<string> {
     const gen = expectedGeneration ?? this.spokenGeneration;
-    const { voice, provider, language } = typeof voiceOrOptions === 'string' ? { voice: voiceOrOptions } : voiceOrOptions ?? {};
+    const options: VoiceSpeakOptions = typeof voiceOrOptions === 'string' ? { voice: voiceOrOptions } : voiceOrOptions ?? {};
+    const { voice, provider, language } = options;
     const params: Record<string, unknown> = {
       ...(voice ? { voice } : {}),
       ...(provider ? { provider } : {}),

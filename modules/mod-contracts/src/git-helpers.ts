@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync,readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
@@ -9,7 +9,15 @@ import {
   spawnContainedProcess,
   stopChildGracefully,
 } from '@goodvibes/sandbox';
-import { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError, prepareGit } from '@goodvibes/vcs-git';
+import {
+  buildHardenedGitArgs,
+  buildHardenedGitEnv,
+  countCommitsOnlyHere,
+  GitHardeningError,
+  hidesFromStatus,
+  inspectSubmodules,
+  prepareGit,
+} from '@goodvibes/vcs-git';
 import {
   MAX_PROOF_FILE_BYTES,
   MAX_PROOF_PATHS,
@@ -668,49 +676,12 @@ export async function verifyGitHeadArtifacts(
 const STATUS_ARGS = ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty', '-z'] as const;
 const LISTING_ARGS = ['-c', 'core.quotepath=false', 'ls-files', '-v', '--stage', '-z'] as const;
 const HIDDEN_FROM_STATUS = 'Worktree git index contains skip-worktree or assume-unchanged entries; clear index flags and commit cleanly';
-const SUBMODULES_AT_A_TIME = 8;
-
-/** Whether the listing of the index has files that Git leaves out of its status: skip-worktree is `S`, assume-unchanged a small letter. */
-function hidesFromStatus(listing: string): boolean {
-  return /(?:^|\0)[Sa-z]/.test(listing);
-}
-
-function submodulesIn(listing: string): string[] {
-  return [...listing.matchAll(/(?:^|\0)\S 160000 [^\t]*\t([^\0]+)/g)].map((entry) => entry[1]!);
-}
 
 /** What is not in a commit in one of the submodules, also in one inside another, or undefined. `listing` is that of `top`. */
-async function findChangeInSubmodules(
-  top: string,
-  listing: string,
-  requireOsContainment: boolean | undefined,
-  within = '',
-): Promise<string | undefined> {
-  const inspect = async (path: string): Promise<string | undefined> => {
-    const name = `${within}${path}`;
-    const folder = join(top, path);
-    let names: string[];
-    try {
-      if (!lstatSync(folder).isDirectory() || realpathSync.native(folder) !== folder) return `The submodule "${name}" is not a folder of its own any more`;
-      names = readdirSync(folder);
-    } catch {
-      return `The folder of the submodule "${name}" can't be read`;
-    }
-    if (!names.includes('.git')) {
-      return names.length > 0 ? `There are files in the folder of the submodule "${name}", but it is not checked out: they are in no commit` : undefined;
-    }
-    const [status, files] = await Promise.all([STATUS_ARGS, LISTING_ARGS].map((args) =>
-      runHardenedGit(folder, args, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment })));
-    if (!status!.ok || !files!.ok || files!.truncated) return `The submodule "${name}" can't be checked: ${(status!.stderr || files!.stderr).trim()}`;
-    if (status!.stdout.length > 0 || hidesFromStatus(files!.stdout)) return `The submodule "${name}" has changes that are not committed in it`;
-    return findChangeInSubmodules(folder, files!.stdout, requireOsContainment, `${name}/`);
-  };
-  const paths = submodulesIn(listing);
-  for (let at = 0; at < paths.length; at += SUBMODULES_AT_A_TIME) {
-    const found = (await Promise.all(paths.slice(at, at + SUBMODULES_AT_A_TIME).map(inspect))).find((change) => change !== undefined);
-    if (found !== undefined) return found;
-  }
-  return undefined;
+async function findChangeInSubmodules(top: string, listing: string, requireOsContainment: boolean | undefined): Promise<string | undefined> {
+  const submodules = await inspectSubmodules(top, listing, { requireOsContainment });
+  const changed = submodules.find((submodule) => submodule.problem !== undefined || submodule.files > 0 || submodule.hidesChanges);
+  return changed && (changed.problem ?? `The submodule "${changed.path}" has changes that are not committed in it`);
 }
 
 /**
@@ -729,8 +700,7 @@ export async function findSubmoduleCommitOnlyHere(
     } catch {
       continue; // Deleted
     }
-    const own = await runHardenedGit(folder, ['rev-list', '--max-count=1', 'HEAD', '--not', '--remotes'], { requireOsContainment });
-    if (!own.ok || own.stdout.trim()) return path;
+    if (await countCommitsOnlyHere(folder, ['HEAD'], { requireOsContainment }) !== 0) return path;
   }
   return undefined;
 }

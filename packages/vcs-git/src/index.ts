@@ -27,7 +27,9 @@ import { findNameBytes, isDamagedName, joinNames, listNameBytes, moveFile, onNam
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
+import { describeSubmoduleWork, findWorkOnlyInSubmodules, type SubmoduleWork } from './submodules.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
+export { countCommitsOnlyHere, hidesFromStatus, inspectSubmodules, type SubmoduleWork } from './submodules.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
@@ -143,6 +145,8 @@ export interface WorktreeSafetyReport {
   readonly dirty: boolean;
   readonly dirtyFilesCount: number;
   readonly unmergedCommitsCount: number;
+  /** What is only in its submodules. The two counts leave that out. */
+  readonly submodules?: readonly SubmoduleWork[] | undefined;
   readonly hasUnmergedWork: boolean;
   readonly safeToDelete: boolean;
   readonly error?: string | undefined;
@@ -852,10 +856,13 @@ export async function resolveGitRepoRoot(
   }
 }
 
-/** Before a worktree is deleted its new files count, also when the user's Git is set to leave them out of `git status`. */
-const COUNT_NEW_FILES = ['-c', 'status.showUntrackedFiles=normal'] as const;
+/**
+ * The files that would be gone with a worktree. New ones count also when the user's Git is set to leave them out of
+ * `git status`. A submodule is in it when it is at another commit; what is only in the submodule itself is not.
+ */
+const UNSAVED_FILES = ['-c', 'status.showUntrackedFiles=normal', '-c', 'core.quotepath=false', 'status', '--ignore-submodules=dirty', '--porcelain', '-z'] as const;
 
-function countPorcelainZEntries(stdout: string): number {
+export function countPorcelainZEntries(stdout: string): number {
   let count = 0;
   const entries = stdout.split('\0');
   for (let i = 0; i < entries.length; i += 1) {
@@ -871,9 +878,20 @@ function countPorcelainZEntries(stdout: string): number {
   return count;
 }
 
+/** What keeps a worktree from being cleaned up, as part of a sentence: "it has …". */
+export function describeUnsavedWork(report: WorktreeSafetyReport): string {
+  if (report.error) return `unable to verify worktree is clean (${report.error})`;
+  const parts = [
+    ...(report.dirtyFilesCount > 0 ? [`${report.dirtyFilesCount} uncommitted/untracked file(s)`] : []),
+    ...(report.unmergedCommitsCount > 0 ? [`${report.unmergedCommitsCount} unmerged commit(s)`] : []),
+    ...(report.submodules ?? []).map(describeSubmoduleWork),
+  ];
+  return parts.join(' and ') || 'unmerged work detected';
+}
+
 /**
- * Inspect a worktree for BOTH uncommitted/untracked changes and unmerged commits on its branch/HEAD.
- * Fails closed (`safeToDelete: false`) whenever git state cannot be verified cleanly.
+ * Inspect a worktree for uncommitted/untracked changes, unmerged commits on its branch/HEAD and work that is only in
+ * its submodules. Fails closed (`safeToDelete: false`) whenever git state cannot be verified cleanly.
  */
 export async function inspectWorktreeSafety(
   repoRoot: string,
@@ -921,18 +939,16 @@ export async function inspectWorktreeSafety(
   }
 
   let dirtyFilesCount = 0;
+  let submodules: readonly SubmoduleWork[] = [];
   let effectiveBranch = branchName?.trim() || undefined;
   let targetCommitSpec: string | undefined;
 
   if (wtExists) {
-    const [statusRes, symBranchRes, wtHeadRes] = await Promise.all([
-      git(
-        safeWorktreePath,
-        [...COUNT_NEW_FILES, '-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
-        { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
-      ),
+    const [statusRes, symBranchRes, wtHeadRes, submodulesRes] = await Promise.all([
+      git(safeWorktreePath, UNSAVED_FILES, { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
       git(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c),
       git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
+      findWorkOnlyInSubmodules(safeWorktreePath, c).catch((err: unknown) => err instanceof Error ? err : new Error(String(err))),
     ]);
     if (!statusRes.ok || statusRes.truncated) {
       return {
@@ -966,6 +982,20 @@ export async function inspectWorktreeSafety(
         error: `Unable to resolve worktree HEAD: ${(wtHeadRes.stderr || wtHeadRes.stdout).trim() || `exit ${wtHeadRes.exitCode}`}`,
       };
     }
+    if (submodulesRes instanceof Error) {
+      return {
+        worktreePath: safeWorktreePath,
+        ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+        exists: true,
+        dirty: dirtyFilesCount > 0,
+        dirtyFilesCount,
+        unmergedCommitsCount: 0,
+        hasUnmergedWork: true,
+        safeToDelete: false,
+        error: submodulesRes.message,
+      };
+    }
+    submodules = submodulesRes;
     targetCommitSpec = wtHeadRes.stdout.trim();
   } else if (effectiveBranch && effectiveBranch !== 'detached') {
     let safeBranch: string;
@@ -1062,7 +1092,7 @@ export async function inspectWorktreeSafety(
   unmergedCommitsCount = parsedCount;
 
   const dirty = dirtyFilesCount > 0;
-  const hasUnmergedWork = dirty || unmergedCommitsCount > 0;
+  const hasUnmergedWork = dirty || unmergedCommitsCount > 0 || submodules.length > 0;
   return {
     worktreePath: safeWorktreePath,
     ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
@@ -1070,6 +1100,7 @@ export async function inspectWorktreeSafety(
     dirty,
     dirtyFilesCount,
     unmergedCommitsCount,
+    ...(submodules.length > 0 ? { submodules } : {}),
     hasUnmergedWork,
     safeToDelete: !hasUnmergedWork,
   };
@@ -1339,9 +1370,25 @@ export async function removeWorktree(
   if (target === safeRepoRoot) {
     throw new Error('Refused to remove main repository root as a worktree');
   }
+  const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
+  const adminDir = worktreeAdminDir(target, expectedCommonGitDir);
+  if (!force && existsSync(target)) {
+    const [files, submodules] = await Promise.all([
+      git(target, UNSAVED_FILES, { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+      findWorkOnlyInSubmodules(target, c),
+    ]);
+    if (!files.ok || files.truncated) {
+      throw new Error(`git worktree remove failed: unable to verify clean worktree '${target}'${files.ok ? '' : `: ${files.stderr.trim()}`}`);
+    }
+    if (files.stdout.length > 0) {
+      throw new Error(`git worktree remove failed: '${target}' contains modified or untracked files, use --force to delete it`);
+    }
+    if (submodules.length > 0) {
+      throw new Error(`git worktree remove failed: '${target}' has ${submodules.map(describeSubmoduleWork).join(' and ')}, use --force to delete it`);
+    }
+  }
   // In the sandbox Git cannot delete the folder without write access to the one around it, so that happens here.
   if (isContainmentRequested(c)) {
-    const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
     const worktrees = await listWorktrees(safeRepoRoot, c);
     const matched = worktrees.find((wt) => {
       try {
@@ -1353,7 +1400,6 @@ export async function removeWorktree(
     if (!matched) {
       throw new Error(`git worktree remove failed: '${target}' is not a working tree`);
     }
-    const adminDir = worktreeAdminDir(target, expectedCommonGitDir);
     if (
       matched.locked === true
       || (adminDir !== null && (() => { try { lstatSync(join(adminDir, 'locked')); return true; } catch { return false; } })())
@@ -1361,34 +1407,20 @@ export async function removeWorktree(
     ) {
       throw new Error(`git worktree remove failed: '${target}' is locked`);
     }
-    if (!force && existsSync(target)) {
-      const statusRes = await git(
-        target,
-        [...COUNT_NEW_FILES, '-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
-        { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
-      );
-      if (!statusRes.ok || statusRes.truncated) {
-        throw new Error(`git worktree remove failed: unable to verify clean worktree '${target}'`);
-      }
-      if (statusRes.stdout.length > 0) {
-        throw new Error(`git worktree remove failed: '${target}' contains modified or untracked files, use --force to delete it`);
-      }
-      const staged = await git(target, ['ls-files', '--stage', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES });
-      if (!staged.ok || staged.truncated || /(?:^|\0)160000 /.test(staged.stdout)) {
-        throw new Error(`git worktree remove failed: '${target}' contains submodules, use --force to delete it`);
-      }
-    }
     rmSync(target, { recursive: true, force: true });
+    if (adminDir !== null) {
+      // `git worktree prune` would also take every other worktree whose folder is away at the moment, on a disk that is not there.
+      rmSync(adminDir, { recursive: true, force: true });
+      return;
+    }
     const pruneRes = await git(safeRepoRoot, ['worktree', 'prune'], c);
     if (!pruneRes.ok) {
       throw new Error(`git worktree remove prune failed: ${pruneRes.stderr || pruneRes.stdout}`);
     }
     return;
   }
-  const args = [...COUNT_NEW_FILES, 'worktree', 'remove'];
-  if (force) args.push('--force');
-  args.push('--', target);
-  const res = await git(safeRepoRoot, args, { ...c, filesWorktree: target });
+  // Without it Git keeps every worktree that has submodules, also when nothing is only in them.
+  const res = await git(safeRepoRoot, ['worktree', 'remove', '--force', '--', target], { ...c, filesWorktree: target });
   if (!res.ok) {
     throw new Error(`git worktree remove failed: ${res.stderr || res.stdout}`);
   }

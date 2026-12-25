@@ -28,6 +28,7 @@ import {
   cleanupSessionManagedWorktrees,
   createHiddenCheckpoint,
   createMultiRepoCheckpointGroup,
+  describeUnsavedWork,
   inspectWorktreeSafety,
   isMarkedProductWorktree,
   listWorktrees,
@@ -630,19 +631,13 @@ export function createDaemonExecutionRuntime(
             { requireOsContainment: requireOs },
           );
           if (!safety.safeToDelete) {
-            const parts: string[] = [];
-            if (safety.dirtyFilesCount > 0) parts.push(`${safety.dirtyFilesCount} uncommitted/untracked file(s)`);
-            if (safety.unmergedCommitsCount > 0) parts.push(`${safety.unmergedCommitsCount} unmerged commit(s)`);
-            const reason = safety.error
-              ? `unable to verify worktree is clean (${safety.error})`
-              : (parts.join(' and ') || 'unmerged work detected');
             const effectiveBranch = safety.branchName ?? target.branchName;
             preservedWorktrees.push({
               worktreePath: target.worktreePath,
               ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
               dirtyFilesCount: safety.dirtyFilesCount,
               unmergedCommitsCount: safety.unmergedCommitsCount,
-              reason,
+              reason: describeUnsavedWork(safety),
             });
             continue;
           }

@@ -1,4 +1,5 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { copyExactly, isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from './json-schema.ts';
 import { booleanValueBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, paramFillBattery, withBatteryAbortSignal } from './batteries.ts';
 
@@ -63,7 +64,13 @@ export interface AutoRepairResult {
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && !isLongNumber(v);
+}
+
+/** The number of a plain decimal text, with all its digits. */
+function numberOfText(text: string): unknown {
+  const [, sign = '', whole = '', fraction] = /^([+-]?)0*(\d*?)(?:\.(\d+))?$/.exec(text) ?? [];
+  return parseJsonExactly(`${sign === '-' ? '-' : ''}${whole || '0'}${fraction === undefined ? '' : `.${fraction}`}`);
 }
 
 function toSnakeCase(key: string): string {
@@ -309,7 +316,7 @@ function repairShapesAndScalars(
         const trimmed = val.trim();
         if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
           try {
-            const parsed: unknown = JSON.parse(trimmed);
+            const parsed = parseJsonExactly(trimmed);
             if (isPlainObject(parsed)) {
               setSafeOwnProp(obj, k, parsed);
               repairs.push(`Parsed JSON object string for '${k}'`);
@@ -339,7 +346,7 @@ function repairShapesAndScalars(
       } else if (expected === 'array' && !Array.isArray(val)) {
         if (typeof val === 'string' && val.trim().startsWith('[')) {
           try {
-            const parsed: unknown = JSON.parse(val.trim());
+            const parsed = parseJsonExactly(val.trim());
             if (Array.isArray(parsed)) {
               setSafeOwnProp(obj, k, parsed);
               repairs.push(`Parsed JSON array string for '${k}'`);
@@ -365,10 +372,14 @@ function repairShapesAndScalars(
         if (PLAIN_DECIMAL_RE.test(trimmed)) {
           const num = Number(trimmed);
           if (Number.isFinite(num) && (expected === 'number' || Number.isInteger(num))) {
-            setSafeOwnProp(obj, k, num);
-            repairs.push(`Coerced decimal string '${k}' -> ${num}`);
+            const exact = numberOfText(trimmed);
+            setSafeOwnProp(obj, k, exact);
+            repairs.push(`Coerced decimal string '${k}' -> ${JSON.stringify(exact)}`);
           }
         }
+      } else if (expected === 'string' && isLongNumber(cur)) {
+        setSafeOwnProp(obj, k, cur.rawJSON);
+        repairs.push(`Took the number '${k}' as text`);
       }
 
       // Rule 4: literal boolean coercion (`'true'`/`'false'`; other strings queued for Phase 2 System One reading)
@@ -544,7 +555,7 @@ export function formatRepairs(
   rawArgs: Record<string, unknown>,
   schema: JsonSchemaObject | undefined,
 ): { readonly args: Record<string, unknown>; readonly repairs: string[]; readonly pendingBooleans: PendingBooleanString[] } {
-  const args = structuredClone(rawArgs);
+  const args = copyExactly(rawArgs);
   const repairs: string[] = [];
   const pendingBooleans: PendingBooleanString[] = [];
 
@@ -649,7 +660,7 @@ export async function repairToolCall(
     if (missingReqStrings.length === 1 && spareStrings.length === 1) {
       const targetKey = missingReqStrings[0]!;
       const spareKey = spareStrings[0]!;
-      const candidate = structuredClone(args);
+      const candidate = copyExactly(args);
       setSafeOwnProp(candidate, targetKey, candidate[spareKey]);
       delete candidate[spareKey];
       try {

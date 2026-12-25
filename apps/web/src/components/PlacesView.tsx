@@ -1,6 +1,13 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
-import { splitCommandLine } from '@goodvibes/contracts';
+import {
+  isSigningIn,
+  mcpServerAfterCallsLine,
+  splitCommandLine,
+  type McpServerAfterCalls,
+  type McpServerSignIn as McpServerSignInState,
+} from '@goodvibes/contracts';
+import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
@@ -20,8 +27,10 @@ import {
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
+import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
+import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 
 const DaemonOpsPanel = lazy(() =>
@@ -31,7 +40,9 @@ const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
 
-export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
+const SCHEDULE_SWITCHES = [SCHEDULES_AND_WATCHERS];
+
+export type PlacesTab ='mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
 export interface PasskeyCredentialView {
   readonly credentialId: string;
@@ -279,10 +290,11 @@ export function PlacesView(props: {
     readonly lastAttemptAt?: number | undefined;
     readonly nextRetryAt?: number | undefined;
     readonly attemptCount?: number | undefined;
+    readonly afterCalls?: McpServerAfterCalls | undefined;
     readonly changedTools?: readonly string[] | undefined;
     readonly toolCount: number;
     readonly digest?: string | undefined;
-  }>>([]);
+  } & McpServerSignInState>>([]);
   const [reconnectingMcpId, setReconnectingMcpId] = useState<string | null>(null);
   const [mcpId, setMcpId] = useState('');
   const [mcpCmd, setMcpCmd] = useState('');
@@ -293,7 +305,7 @@ export function PlacesView(props: {
   const [secKey, setSecKey] = useState('');
   const [secVal, setSecVal] = useState('');
 
-  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; projectId?: string; cron: string; timezone?: string; prompt: string; enabled: boolean }>>([]);
+  const [schedules, setSchedules] = useState<Array<ListedSchedule & { id: string; name: string; projectId?: string; prompt: string; enabled: boolean }>>([]);
   const [defaultTimeZone, setDefaultTimeZone] = useState('');
   const [scheduleRuns, setScheduleRuns] = useState<ScheduleRunView[]>([]);
   const [schName, setSchName] = useState('');
@@ -966,7 +978,7 @@ export function PlacesView(props: {
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
                     try {
-                      await callWithStepUp('mcp.servers.add', {
+                      const added = await callWithStepUp<{ id: string; needsSignIn?: boolean }>('mcp.servers.add', {
                         id: mcpId.trim(),
                         project: mcpProject,
                         ...(mcpUrl.trim()
@@ -978,7 +990,9 @@ export function PlacesView(props: {
                       setMcpCmd('');
                       setMcpUrl('');
                       await loadTab();
-                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Connected MCP server & pinned tool digest', 'success');
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      if (added.needsSignIn) onNotify(`The MCP server "${added.id}" is saved. It connects when you have signed in to it.`, 'info');
+                      else onNotify('Connected MCP server & pinned tool digest', 'success');
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     }
@@ -1031,111 +1045,125 @@ export function PlacesView(props: {
                         ? 'gv-pill gv-pill-warn'
                         : 'gv-pill gv-pill-danger';
                   const isReconnectingThis = reconnectingMcpId === s.id;
+                  const signInPill = isSigningIn(s) ? 'signing in' : s.needsSignIn ? 'sign-in needed' : undefined;
                   return (
-                    <div key={s.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
-                      <div style={{ minWidth: 0 }}>
-                        <strong>{s.id}</strong> ({s.transport}){' '}
-                        <span className={pillClass}>{status}</span> · {s.toolCount} tools
-                        {s.digest && <div className="gv-muted" style={{ fontSize: 11 }}>SHA-256: {s.digest.slice(0, 16)}…</div>}
-                        {status !== 'connected' && s.lastError && (
-                          <div className="gv-muted" style={{ fontSize: 11, color: 'var(--gv-danger, #f87171)' }}>
-                            {s.lastError}
-                          </div>
-                        )}
-                        {s.changedTools && (
-                          <div className="gv-muted" style={{ fontSize: 11 }}>
-                            {s.changedTools.length > 0
-                              ? `New or changed tools, not used yet: ${s.changedTools.join(', ')}`
-                              : 'Its tools changed.'}
-                          </div>
-                        )}
-                      </div>
-                      <div className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
-                        <McpProjectSelect
-                          label={`Projects that get the tools of ${s.id}`}
-                          projects={state.projects}
-                          value={s.project ?? ''}
-                          onChange={(project) => void giveMcpServerToProject(s.id, project)}
-                        />
-                        {s.changedTools && (
+                    <div key={s.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
+                        <div style={{ minWidth: 0 }}>
+                          <strong>{s.id}</strong> ({s.transport}){' '}
+                          <span className={signInPill ? 'gv-pill gv-pill-warn' : pillClass}>{signInPill ?? status}</span> · {s.toolCount} tools
+                          {s.digest && <div className="gv-muted" style={{ fontSize: 11 }}>SHA-256: {s.digest.slice(0, 16)}…</div>}
+                          {s.lastError && !signInPill && (
+                            <div className="gv-muted" style={{ fontSize: 11, color: 'var(--gv-danger, #f87171)', overflowWrap: 'anywhere' }}>
+                              {s.lastError}
+                            </div>
+                          )}
+                          {s.afterCalls && (
+                            <div className="gv-muted" role="status" style={{ fontSize: 11 }}>
+                              {mcpServerAfterCallsLine(s.afterCalls)}
+                            </div>
+                          )}
+                          {s.changedTools && (
+                            <div className="gv-muted" style={{ fontSize: 11 }}>
+                              {s.changedTools.length > 0
+                                ? `New or changed tools, not used yet: ${s.changedTools.join(', ')}`
+                                : 'Its tools changed.'}
+                            </div>
+                          )}
+                        </div>
+                        <div className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+                          <McpProjectSelect
+                            label={`Projects that get the tools of ${s.id}`}
+                            projects={state.projects}
+                            value={s.project ?? ''}
+                            onChange={(project) => void giveMcpServerToProject(s.id, project)}
+                          />
+                          {s.changedTools && (
+                            <button
+                              type="button"
+                              className="gv-btn"
+                              onClick={async () => {
+                                const reqClient = client;
+                                if (!reqClient) return;
+                                const reqHostGen = hostGenRef.current;
+                                try {
+                                  const res = await callWithStepUp<{ afterCalls?: boolean }>('mcp.repin', { id: s.id });
+                                  if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                  await loadTab('mcp');
+                                  if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                  if (res.afterCalls) onNotify(`"${s.id}": ${mcpServerAfterCallsLine('change')}`, 'info');
+                                  else onNotify(`All tools of "${s.id}" are used now`, 'success');
+                                } catch (err) {
+                                  if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                }
+                              }}
+                            >
+                              Use these tools
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="gv-btn"
+                            disabled={isReconnectingThis}
                             onClick={async () => {
                               const reqClient = client;
                               if (!reqClient) return;
                               const reqHostGen = hostGenRef.current;
+                              setReconnectingMcpId(s.id);
                               try {
-                                await callWithStepUp('mcp.repin', { id: s.id });
+                                const res = await callWithStepUp<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>(
+                                  'mcp.servers.reconnect',
+                                  { id: s.id },
+                                );
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 await loadTab('mcp');
-                                if (isCurrentHost(reqClient, reqHostGen)) onNotify(`All tools of "${s.id}" are used now`, 'success');
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                if (res.afterCalls) {
+                                  onNotify(`"${s.id}": ${mcpServerAfterCallsLine('reconnect')}`, 'info');
+                                } else {
+                                  const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
+                                  onNotify(`Reconnected MCP server "${s.id}" (${count} tools)`, 'success');
+                                }
                               } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                  notifyRpcErr(err);
+                                  void loadTab('mcp');
+                                }
+                              } finally {
+                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                  setReconnectingMcpId((cur) => (cur === s.id ? null : cur));
+                                }
                               }
                             }}
                           >
-                            Use these tools
+                            {isReconnectingThis ? 'Reconnecting…' : 'Reconnect'}
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="gv-btn"
-                          disabled={isReconnectingThis}
-                          onClick={async () => {
-                            const reqClient = client;
-                            if (!reqClient) return;
-                            const reqHostGen = hostGenRef.current;
-                            setReconnectingMcpId(s.id);
-                            try {
-                              const res = await callWithStepUp<{ id: string; toolNames?: readonly string[] }>(
-                                'mcp.servers.reconnect',
-                                { id: s.id },
-                              );
-                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                              await loadTab('mcp');
-                              if (isCurrentHost(reqClient, reqHostGen)) {
-                                const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
-                                onNotify(`Reconnected MCP server "${s.id}" (${count} tools)`, 'success');
-                              }
-                            } catch (err) {
-                              if (isCurrentHost(reqClient, reqHostGen)) {
-                                notifyRpcErr(err);
-                                void loadTab('mcp');
-                              }
-                            } finally {
-                              if (isCurrentHost(reqClient, reqHostGen)) {
-                                setReconnectingMcpId((cur) => (cur === s.id ? null : cur));
-                              }
-                            }
-                          }}
-                        >
-                          {isReconnectingThis ? 'Reconnecting…' : 'Reconnect'}
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-btn gv-btn-danger"
-                          onClick={() => setConfirmAction({
-                            title: 'Disconnect MCP Server?',
-                            message: `Remove MCP server "${s.id}" (${s.transport}) and revoke its pinned tool digest?`,
-                            confirmLabel: 'Disconnect',
-                            danger: true,
-                            run: async () => {
-                              const reqClient = client;
-                              if (!reqClient) return;
-                              const reqHostGen = hostGenRef.current;
-                              try {
-                                await callWithStepUp('mcp.servers.remove', { id: s.id });
-                                if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
-                              } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                              }
-                            },
-                          })}
-                        >
-                          Disconnect
-                        </button>
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-danger"
+                            onClick={() => setConfirmAction({
+                              title: 'Disconnect MCP Server?',
+                              message: `Remove MCP server "${s.id}" (${s.transport}) and revoke its pinned tool digest?`,
+                              confirmLabel: 'Disconnect',
+                              danger: true,
+                              run: async () => {
+                                const reqClient = client;
+                                if (!reqClient) return;
+                                const reqHostGen = hostGenRef.current;
+                                try {
+                                  await callWithStepUp('mcp.servers.remove', { id: s.id });
+                                  if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
+                                } catch (err) {
+                                  if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                }
+                              },
+                            })}
+                          >
+                            Disconnect
+                          </button>
+                        </div>
                       </div>
+                      {client && <McpServerSignIn client={client} server={s} onChanged={() => void loadTab('mcp')} onNotify={onNotify} />}
                     </div>
                   );
                 })}
@@ -1209,6 +1237,17 @@ export function PlacesView(props: {
 
           {tab === 'schedules' && (
             <div className="gv-dest-stack">
+            <ProgramSwitches
+              title="Schedules and Watchers"
+              switches={SCHEDULE_SWITCHES}
+              client={client}
+              isConnected={state.connection === 'connected'}
+              onSet={async (key, value) => {
+                await callWithStepUp('settings.set', { key, value });
+                await loadTab();
+              }}
+              onError={notifyRpcErr}
+            />
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Create Cron Schedule{defaultTimeZone && ` (${defaultTimeZone})`}</strong>
@@ -1248,7 +1287,7 @@ export function PlacesView(props: {
                 {schedules.map((s) => (
                   <div key={s.id} className="gv-row-between">
                     <div>
-                      <strong>{s.name}</strong> · <code>{s.cron}</code>{s.cron && ` ${s.timezone ?? defaultTimeZone}`}
+                      <strong>{s.name}</strong> · {scheduleTimeText(s, defaultTimeZone)}
                       <ProjectTag projects={state.projects} projectId={s.projectId} otherwise="runs in the project used last" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>{s.prompt}</div>
                     </div>

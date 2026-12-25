@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { RiskClass } from '@goodvibes/contracts';
+import { RPC_ANSWER_PART_HEADER, RPC_PARTS_PATH, type RiskClass } from '@goodvibes/contracts';
 import type { EventSink, ModuleRegistry } from '@goodvibes/kernel';
 import type {
   DaemonLocalResponse,
@@ -24,6 +24,7 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
+import { rpcParts } from './http/rpc-parts.ts';
 import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
 
@@ -389,6 +390,10 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               if (path === '/api/backup/export') {
                 return { riskClass: 'admin' };
               }
+              // Parts do nothing by themselves: the passkey is asked for with the call they belong to
+              if (path === RPC_PARTS_PATH) {
+                return { riskClass: 'read' };
+              }
               if (path.startsWith('/api/rpc/')) {
                 const methodName = path.slice('/api/rpc/'.length);
                 const meta = registry.listMethods().find((m) => m.method === methodName);
@@ -507,7 +512,34 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
             },
           },
         );
-        return (req) => relayRequestBodyStorage.run(req.body, () => stepUpDispatched(req));
+        return async (req) => {
+          if (req.path !== '/api/rpc' || !req.body) {
+            return relayRequestBodyStorage.run(req.body, () => stepUpDispatched(req));
+          }
+          // The checks have to see the whole call, so its parts are put together before them
+          const call = rpcParts.read(req.body);
+          if (!call.ok) {
+            return {
+              status: call.refusal.status,
+              headers: { 'content-type': 'application/json' },
+              body: new Uint8Array(await call.refusal.arrayBuffer()),
+            };
+          }
+          const { body } = call;
+          const answer = await relayRequestBodyStorage.run(body, () => stepUpDispatched({
+            ...req,
+            headers: { ...req.headers, 'content-length': String(body.byteLength) },
+            body,
+          }));
+          // A relay closes a connection whose other end takes in a large answer more slowly than it comes
+          const partBytes = Number(req.headers[RPC_ANSWER_PART_HEADER] ?? NaN);
+          const parts = answer.body && Number.isSafeInteger(partBytes) && partBytes >= 1024
+            ? rpcParts.hold(answer.body, partBytes)
+            : null;
+          return parts
+            ? { status: answer.status, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ parts })) }
+            : answer;
+        };
       })(),
     });
     return controller;

@@ -19,10 +19,10 @@ export function newAccountCode(): string {
   return `GV-${part()}-${part()}`;
 }
 
-/** True when the message holds this code. Only the first code in a message counts, so one message is one try. */
-export function holdsAccountCode(content: string, code: string): boolean {
+/** The one-time code a message holds. Only the first one counts, so one message is one try. */
+export function accountCodeIn(content: string): string | undefined {
   const found = CODE_RE.exec(content);
-  return found !== null && `GV-${found[1]}-${found[2]}`.toUpperCase() === code;
+  return found ? `GV-${found[1]}-${found[2]}`.toUpperCase() : undefined;
 }
 
 export function needsKnownAccount(kind: string, target: string): boolean {

@@ -12,6 +12,8 @@ const TICK_MS = 2_000;
 const SILENT_MS = 45_000;
 const FIRST_DELAY_MS = 2_000;
 const MAX_DELAY_MS = 15_000;
+/** Within this time a machine that is there has tried to connect again, however often it failed before. */
+const LOOK_MS = MAX_DELAY_MS + 2 * TICK_MS;
 
 const ListenSchema = z.object({ host: z.string().min(1), port: z.number().int().min(1).max(65535) });
 const PeersSchema = z.array(z.object({ peerId: z.string().min(1), url: z.string().min(1) }));
@@ -31,7 +33,12 @@ export class MeshLinks {
   private place: z.infer<typeof ListenSchema> | undefined;
   /** The machines this one connects to. */
   private readonly peers = new Map<string, string>();
-  private readonly links = new Map<string, { readonly since: number; heardAt: number }>();
+  private readonly links = new Map<string, { readonly since: number; heardAt: number; isUnheard?: boolean }>();
+  /** When this machine began to look for the others: at its start, and after every sleep. */
+  private lookingSince = 0;
+  /** When the link to a machine was lost. */
+  private readonly lostAt = new Map<string, number>();
+  private readonly lookers = new Set<{ readonly peerId: string; readonly done: () => void }>();
   /** When something that failed is tried again; the listener has the empty key. */
   private readonly retries = new Map<string, { readonly at: number; readonly delay: number }>();
   private readonly dialing = new Set<string>();
@@ -48,6 +55,7 @@ export class MeshLinks {
     this.place = ListenSchema.safeParse(this.read('mesh.listen')).data;
     for (const { peerId, url } of PeersSchema.safeParse(this.read('mesh.peers')).data ?? []) this.peers.set(peerId, url);
     if (!this.place && this.peers.size === 0) return;
+    this.lookingSince = Date.now();
     this.watch();
     this.tick();
   }
@@ -62,6 +70,7 @@ export class MeshLinks {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.tellLookers();
   }
 
   keepListening(place: { readonly host: string; readonly port: number }): void {
@@ -104,32 +113,75 @@ export class MeshLinks {
     return link !== undefined && Date.now() - link.heardAt > SILENT_MS;
   }
 
+  /** Whether this machine has begun, or was asleep, so lately that some of the others may be there without a link yet. */
+  isLooking(): boolean {
+    this.noticeSleep();
+    return this.timer !== null && Date.now() - this.lookingSince <= LOOK_MS;
+  }
+
+  /** Whether that machine may be there although it has no link: one that is there connects again within `LOOK_MS`. */
+  mayConnect(peerId: string): boolean {
+    this.noticeSleep();
+    const link = this.links.get(peerId);
+    if (this.timer === null || (link && !link.isUnheard)) return false;
+    return Date.now() - Math.max(this.lookingSince, this.lostAt.get(peerId) ?? 0) <= LOOK_MS;
+  }
+
+  /** Settles as soon as that machine is linked, or is known not to be there. */
+  lookFor(peerId: string): Promise<void> {
+    if (!this.mayConnect(peerId)) return Promise.resolve();
+    return new Promise((done) => { this.lookers.add({ peerId, done }); });
+  }
+
   connected(peerId: string): void {
     this.links.set(peerId, { since: Date.now(), heardAt: Date.now() });
+    this.tellLookers();
   }
 
   heard(peerId: string): void {
     const link = this.links.get(peerId);
-    if (link) link.heardAt = Date.now();
+    if (!link) return;
+    link.heardAt = Date.now();
+    if (!link.isUnheard) return;
+    delete link.isUnheard;
+    this.tellLookers();
   }
 
   disconnected(peerId: string): void {
     const link = this.links.get(peerId);
     this.links.delete(peerId);
+    if (link) this.lostAt.set(peerId, Date.now());
     if (!this.peers.has(peerId)) return;
     // One that never holds for long is not tried again every other second.
     if (link && Date.now() - link.since > MAX_DELAY_MS) this.retries.delete(peerId);
     else this.postpone(peerId);
   }
 
-  private tick(): void {
+  private noticeSleep(): void {
     const now = Date.now();
-    if (now - this.tickedAt > 5 * TICK_MS) {
-      // This machine was asleep or frozen: nothing could be heard of the others, and there is no reason to wait longer.
-      for (const [peerId, link] of this.links) if (!this.peers.has(peerId)) link.heardAt = now;
-      this.retries.clear();
+    if (this.timer === null || now - this.tickedAt <= 5 * TICK_MS) return;
+    // This machine was asleep or frozen: nothing could be heard of the others, and there is no reason to wait longer.
+    for (const [peerId, link] of this.links) {
+      link.isUnheard = true;
+      if (!this.peers.has(peerId)) link.heardAt = now;
     }
+    this.retries.clear();
+    this.lookingSince = now;
     this.tickedAt = now;
+  }
+
+  private tellLookers(): void {
+    for (const looker of this.lookers) {
+      if (this.mayConnect(looker.peerId)) continue;
+      this.lookers.delete(looker);
+      looker.done();
+    }
+  }
+
+  private tick(): void {
+    this.noticeSleep();
+    this.tickedAt = Date.now();
+    this.tellLookers();
     if (!this.port.isInGroup()) return;
     if (this.place && !this.port.isListening() && this.isDue('')) this.listen(this.place);
     for (const peerId of this.peers.keys()) if (this.isSilent(peerId)) this.port.disconnect(peerId);
@@ -169,7 +221,8 @@ export class MeshLinks {
   }
 
   private postpone(key: string): void {
-    const before = this.retries.get(key);
+    // As long as others may wait for that machine, it is tried at short intervals.
+    const before = this.mayConnect(key) ? undefined : this.retries.get(key);
     const delay = before ? Math.min(MAX_DELAY_MS, before.delay * 2) : FIRST_DELAY_MS;
     this.retries.set(key, { at: Date.now() + delay, delay });
   }

@@ -1,7 +1,9 @@
 import {
+  postRpc,
   relayBase64UrlEncode,
   type ActiveClientTransport,
   type GoodVibesClient,
+  type SendRequest,
 } from '@goodvibes/client-runtime';
 import { getAppBasePath } from './desktop-bridge.ts';
 import { errMsg } from './rpc-helpers.ts';
@@ -664,53 +666,33 @@ async function postRpcOverHttpOrRelay<TResult = unknown>(
   const useRelayTunnel =
     transport === 'relay'
     || (typeof rawClient.getActiveRoute === 'function' && rawClient.getActiveRoute()?.kind === 'relay');
-  const token = resolveClientAuthToken(rawClient, options?.token);
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (stepUpAssertion) {
-    headers[STEP_UP_ASSERTION_HEADER] = stepUpAssertion;
-  }
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-  if (options?.idempotencyKey) {
-    headers['X-Idempotency-Key'] = options.idempotencyKey;
-  }
-  const payload = JSON.stringify({
-    method: rpcMethod,
-    ...(params !== undefined ? { params } : {}),
-    ...(stepUpAssertion ? { stepUpAssertion } : {}),
-  });
-  const signal = options?.timeoutMs && options.timeoutMs > 0
-    ? AbortSignal.timeout(options.timeoutMs)
-    : undefined;
-
-  let res: Response;
-  if (useRelayTunnel) {
-    const tunnel = typeof rawClient.getRelayTunnel === 'function' ? rawClient.getRelayTunnel() : null;
+  // All of a call goes to where it began, also when it takes several requests
+  const tunnel = useRelayTunnel && typeof rawClient.getRelayTunnel === 'function' ? rawClient.getRelayTunnel() : null;
+  const base = useRelayTunnel ? '' : resolveHttpBaseUrl(rawClient);
+  const sendOverRelay: SendRequest = async (path, init) => {
     if (!tunnel || !tunnel.isConnected) {
       throw new Error('GoodVibes relay tunnel is not connected');
     }
-    res = await tunnel.fetch('/api/rpc', {
-      method: 'POST',
-      headers,
-      body: payload,
-      ...(signal ? { signal } : {}),
-    });
-  } else {
+    return tunnel.fetch(path, init);
+  };
+  const sendOverHttp: SendRequest = (path, init) => {
     const fetchFn = options?.fetchImpl ?? globalThis.fetch;
-    const base = resolveHttpBaseUrl(rawClient);
-    res = await fetchFn(`${base}/api/rpc`, {
-      method: 'POST',
-      headers,
-      body: payload,
+    return fetchFn(`${base}${path}`, {
+      ...init,
       ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
-      ...(signal ? { signal } : {}),
     });
-  }
+  };
+  const res = await postRpc(useRelayTunnel ? sendOverRelay : sendOverHttp, {
+    method: rpcMethod,
+    params,
+    token: resolveClientAuthToken(rawClient, options?.token),
+    idempotencyKey: options?.idempotencyKey,
+    stepUpAssertion,
+    repeatable: options?.idempotencyKey !== undefined,
+    timeoutMs: options?.timeoutMs ?? 0,
+  }, tunnel);
 
-  const rawText = await res.text();
+  const rawText = res.text;
   let parsed: Record<string, unknown> | null = null;
   if (rawText.trim()) {
     try {

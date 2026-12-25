@@ -1,8 +1,11 @@
 import type { Database } from 'bun:sqlite';
+import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  isSwitchOn,
   PermissionModeSchema,
+  SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type ModuleContext,
@@ -15,7 +18,8 @@ import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
-import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { ForgejoService } from '@goodvibes/forge-forgejo';
+import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -48,6 +52,7 @@ import type {
 } from '@goodvibes/mod-workflows';
 import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
+import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
@@ -125,6 +130,7 @@ function resolveAllowedBrowserSecretKey(key: string): string | undefined {
     || normalized.startsWith('push.')
     || normalized.startsWith('mcp.')
     || normalized.startsWith('provider.pool.')
+    || normalized.startsWith('provider.connection.')
     || normalized.startsWith('gitlab.')
     || normalized.startsWith('forgejo.')
     || normalized.startsWith('bitbucket.')
@@ -568,6 +574,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
   readonly subscribeSetting?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
+  readonly ciRepairSessions?: CiRepairSessions | undefined;
   readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
   readonly onPromptTrigger?: ((
     outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome,
@@ -577,11 +584,15 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
   readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
-  readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }) => Promise<void> | void) | undefined;
+  readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }) => Promise<boolean>) | undefined;
+  /** Settles which of the user's machines answers a chat that several have set up. */
+  readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
+  /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
+  readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -589,6 +600,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly githubForge?: GitHubForgeService | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
+  readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
@@ -871,6 +883,7 @@ export function createDefaultOptInCatalog(deps: {
       create: () => createLazyOptInModule(manifest, loader),
     };
   };
+  const areSchedulesAndWatchersOn = (): boolean => isSwitchOn(SCHEDULES_AND_WATCHERS, deps.readSetting?.(SCHEDULES_AND_WATCHERS.key));
 
   return [
     // Intelligence, Browser & Automation
@@ -928,12 +941,15 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isOn: areSchedulesAndWatchersOn,
+        ...(deps.subscribeSetting ? { onSwitch: (listener) => deps.subscribeSetting!(SCHEDULES_AND_WATCHERS.key, listener) } : {}),
       });
     }),
     entry('mod-watchers', async () => {
       const { createWatchersModule } = await import('@goodvibes/mod-watchers');
       return createWatchersModule(deps.db, {
         onChanges: deps.onWatcherChanges,
+        isOn: areSchedulesAndWatchersOn,
         onReady: deps.onWatchersReady,
         resolveProject: deps.resolveProject,
         pollIntervalMs: 10_000,
@@ -949,6 +965,7 @@ export function createDefaultOptInCatalog(deps: {
         defaultCwd: resolveDefaultTriggerCwd,
         resolveProject: deps.resolveProject,
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
+        commandFolder: deps.commandFolder,
         ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
       });
@@ -965,15 +982,19 @@ export function createDefaultOptInCatalog(deps: {
         deps.optInRuntimes.ciWatch = { formatFailingCheckSummary };
       }
       const githubForge = deps.githubForge ?? new GitHubForgeService({ secretResolver: deps.secretResolver });
-      const multiForgeFetcher = async (target: CiWatchTarget): Promise<readonly CiCheckRun[]> => {
+      const multiForgeFetcher: ForgeCheckFetcher = async (target, newestOf) => {
         await warmExternalSecrets();
         if (target.forge === 'github') {
-          return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true });
+          return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true, verdict: true });
         }
         if (target.forge === 'gitlab') {
-          const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
+          const { GitLabForgeService, mergeRequestOfRef } = await import('@goodvibes/forge-gitlab');
           const gitlab = new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
-          const pipelines = await gitlab.listPipelineChecks(`${target.owner}/${target.repo}`, target.ref, { latestOnly: true });
+          const project = `${target.owner}/${target.repo}`;
+          const { ref } = target;
+          const mergeRequest = newestOf ? newestOf.mergeRequest : mergeRequestOfRef(ref) ?? target.prNumber;
+          const newest = newestOf && await gitlab.newestPipeline(project, mergeRequest === undefined ? { ref } : { mergeRequest });
+          const pipelines = newestOf ? (newest ? [newest] : []) : await gitlab.decidingPipelines(project, { ref, mergeRequest });
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
@@ -981,25 +1002,41 @@ export function createDefaultOptInCatalog(deps: {
               status: mapped.status,
               conclusion: mapped.conclusion,
               ...(pl.webUrl ? { detailsUrl: pl.webUrl } : {}),
+              ...(pl.mergeRequest !== undefined ? { mergeRequest: pl.mergeRequest } : {}),
             };
           });
         }
         if (target.forge === 'forgejo') {
-          const { ForgejoService } = await import('@goodvibes/forge-forgejo');
-          const forgejo = new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+          const forgejo = await forgejoService();
           const checks = await forgejo.getCommitChecks(target.owner, target.repo, target.ref);
-          return checks.map((c) => {
+          const meanings = new Map<string | undefined, Promise<FailedJobMeans>>();
+          return Promise.all(checks.map(async (c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
-            return {
+            const check = {
               name: c.context || 'forgejo-status',
               status: mapped.status,
               conclusion: mapped.conclusion,
               ...(c.targetUrl ? { detailsUrl: c.targetUrl } : {}),
               ...(c.description ? { jobLogExcerpt: c.description } : {}),
             };
-          });
+            if (mapped.conclusion !== 'failure') return check;
+            const run = c.targetUrl?.replace(/\/jobs\/\d+\/?$/, '');
+            const means = meanings.get(run) ?? forgejo.meaningOfFailedJob(target.owner, target.repo, c.targetUrl);
+            meanings.set(run, means);
+            return asItCounts(check, await means);
+          }));
         }
         return [];
+      };
+      const forgejoService = async (): Promise<ForgejoService> => {
+        const { ForgejoService } = await import('@goodvibes/forge-forgejo');
+        return new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+      };
+      const meaningOfFailure = async ({ forge, owner, repo, check, suiteId }: ReportedFailure): Promise<FailedJobMeans> => {
+        if (forge === 'github') return suiteId === undefined ? 'failure' : githubForge.meaningOfFailedJob(owner, repo, suiteId);
+        if (forge !== 'forgejo') return 'failure';
+        await warmExternalSecrets();
+        return (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl);
       };
       return wrapModuleWithWarmSecrets(createCiWatchModule(
         () => new CiWatchService(
@@ -1007,6 +1044,8 @@ export function createDefaultOptInCatalog(deps: {
           deps.db,
           {
             forgeCheckFetcher: multiForgeFetcher,
+            meaningOfFailure,
+            sessions: deps.ciRepairSessions,
           },
         ),
         {
@@ -1156,6 +1195,7 @@ export function createDefaultOptInCatalog(deps: {
           judgmentPort: deps.judgmentPort,
           secretStore: resolvedSecretPort,
           requireOsContainment: deps.requireOsContainment,
+          commandFolder: deps.commandFolder,
         },
       ));
     }),
@@ -1182,6 +1222,7 @@ export function createDefaultOptInCatalog(deps: {
             void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});
           },
         } : {}),
+        onAccounts: deps.onEmailAccounts,
       }));
     }),
     entry('mod-calendar', async () => {
@@ -1296,11 +1337,13 @@ export function createDefaultOptInCatalog(deps: {
         warmSecrets: warmExternalSecrets,
         resolveHomeAssistantBaseUrl,
         onInboundMessage: deps.onChannelInbound,
-        onPaymentReplyOffer: async (replyText) => {
+        sharing: deps.messageSharing,
+        onPaymentReplyOffer: async (replyText, isOneOfSeveral) => {
           if (!activePayments) return { handled: false };
-          const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel' });
+          const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel', isOneOfSeveral });
           return { handled: res.handled };
         },
+        isPaymentReplyAwaited: () => (activePayments?.windows.listWaitingForReply().length ?? 0) > 0,
         onReady: deps.onChannelsReady,
         ...(deps.onHomeAssistantTurn ? { onHomeAssistantTurn: deps.onHomeAssistantTurn } : {}),
         ...(deps.getCallerPrincipal ? { getCallerPrincipal: deps.getCallerPrincipal } : {}),
@@ -1592,6 +1635,8 @@ export function createDefaultOptInCatalog(deps: {
               delete: (k) => deps.secretPort!.delete(k),
             }
           : undefined,
+        // macOS adds `.local` to the name.
+        label: hostname().replace(/\.local$/i, '').slice(0, 64),
         onServiceReady: deps.onClusterReady,
       });
       return {

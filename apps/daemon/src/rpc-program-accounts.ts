@@ -1,10 +1,9 @@
-/** The accounts of the outside programs: listing, adding, changing, turning off and removing them. */
+/** The account of each outside program: what is set for it, changing that, and turning the program off. */
 import { hostname } from 'node:os';
 import { z } from 'zod';
 import {
   AccountModelsSchema,
   DriverIdSchema,
-  FIRST_ACCOUNT,
   MAX_ACCOUNT_NAME_CHARS,
   MAX_ACCOUNT_VALUE_CHARS,
   MAX_ACCOUNT_VARIABLES,
@@ -19,11 +18,8 @@ const ProgramSchema = z.object({
   acpAgentId: z.string().trim().min(1).max(64).optional(),
 });
 
-const AccountSchema = ProgramSchema.extend({ id: z.string().trim().min(1).max(128) });
-
 const ChangeSchema = z.object({
   name: z.string().max(MAX_ACCOUNT_NAME_CHARS * 4).optional(),
-  color: z.string().max(16).nullable().optional(),
   isOn: z.boolean().optional(),
   project: z.object({ id: z.string().min(1).max(256), isOn: z.boolean().nullable() }).optional(),
   fields: z.record(z.string().max(64), z.string().max(MAX_ACCOUNT_VALUE_CHARS).nullable()).optional(),
@@ -37,12 +33,12 @@ const ChangeSchema = z.object({
 
 export function registerProgramAccountRpcs(
   ctx: ModuleContext,
-  { programAccounts, harnessProviderService, assertDriverAllowedByManagedPolicy }: DaemonContext,
+  { programAccounts, assertDriverAllowedByManagedPolicy }: DaemonContext,
 ): void {
   ctx.registerRpc({
     method: 'drivers.accounts.list',
     riskClass: 'read',
-    description: 'The accounts of the outside programs with what is set for each. Secrets are only said to be there.',
+    description: 'The outside programs with what is set for each. Secrets are only said to be there.',
     inputSchema: z.object({
       /** Try references into a password manager once more. */
       readAgain: z.boolean().optional(),
@@ -54,43 +50,24 @@ export function registerProgramAccountRpcs(
   });
 
   ctx.registerRpc({
-    method: 'drivers.accounts.add',
+    method: 'drivers.accounts.change',
     riskClass: 'admin',
-    description: 'Add another account of an outside program',
+    description: 'Change some settings of an outside program. They count from the next message on; turning it off stops its conversations.',
     inputSchema: ProgramSchema.extend({ change: ChangeSchema }),
     handler: async ({ change, ...program }): Promise<ProgramAccountSettings> => {
       assertDriverAllowedByManagedPolicy(program.driverId);
-      return programAccounts.add(program, change);
+      return programAccounts.change(program, change);
     },
   });
 
   ctx.registerRpc({
-    method: 'drivers.accounts.change',
+    method: 'drivers.accounts.reset',
     riskClass: 'admin',
-    description: 'Change some settings of an account of an outside program. They count from the next message on; turning it off stops its conversations.',
-    inputSchema: AccountSchema.extend({ change: ChangeSchema }),
-    handler: async ({ change, ...account }): Promise<ProgramAccountSettings> => {
-      assertDriverAllowedByManagedPolicy(account.driverId);
-      return programAccounts.change(account, change);
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'drivers.accounts.remove',
-    riskClass: 'admin',
-    description: "Remove an account of an outside program with its stored secrets, and stop its conversations. The first account goes back to its defaults. The program's folder stays.",
-    inputSchema: AccountSchema.extend({
-      /** First sign the program out, so that no valid sign-in stays in its folder. */
-      signOut: z.boolean().optional(),
-    }),
-    handler: async ({ signOut, ...account }): Promise<{ readonly removed: true }> => {
-      const { driverId, acpAgentId, id } = account;
-      if (signOut && id !== FIRST_ACCOUNT) {
-        const { ok, detail } = await harnessProviderService.signOut(driverId, { acpAgentId, profileId: id });
-        if (!ok) throw new Error(`The account was not removed, because the sign-out did not succeed. ${detail ?? ''}`.trim());
-      }
-      await programAccounts.remove(account);
-      return { removed: true };
+    description: "Take back everything that was set for an outside program, with its stored secrets. The program's folder and its sign-in stay.",
+    inputSchema: ProgramSchema,
+    handler: async (program): Promise<{ readonly reset: true }> => {
+      programAccounts.reset(program);
+      return { reset: true };
     },
   });
 }

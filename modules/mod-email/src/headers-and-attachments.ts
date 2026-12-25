@@ -3,7 +3,7 @@ import type * as tls from 'node:tls';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
-import type { EmailSecretStorePort } from './accounts.ts';
+import type { EmailAccountRecord, EmailSecretStorePort } from './accounts.ts';
 import {
   extractCanonicalEmailAddress,
   type InboundTriageNotice,
@@ -78,6 +78,8 @@ export interface EmailTransportOptions {
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly onTriageNotice?: ((notice: InboundTriageNotice) => void) | undefined;
+  /** Gets the connected accounts at the start, whenever they change, and when the module ends. */
+  readonly onAccounts?: ((accounts: readonly EmailAccountRecord[]) => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
   readonly imapSocketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;

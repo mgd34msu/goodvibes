@@ -15,14 +15,18 @@ const HELPER: DriverBackgroundWork = { id: 'a1', kind: 'subagent', label: 'Look 
 const SERVER: DriverBackgroundWork = { id: 'b1', kind: 'shell', label: 'npm run dev' };
 
 /** One life of the daemon: what it takes up again when it starts. */
-function boot(name: string, whileUp: (sink: EventSink, engine: SessionEngine, conversations: DriverConversations) => void): readonly string[] {
+function boot(
+  name: string,
+  whileUp: (sink: EventSink, engine: SessionEngine, conversations: DriverConversations) => void,
+  chats?: ConstructorParameters<typeof CutOffWork>[5],
+): readonly string[] {
   const sink = new EventSink(join(dir, name));
   runDaemonMigrations(sink);
   const { cutOffTurns } = sink.recoverInterruptedWork();
   const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
   const conversations = new DriverConversations(sink);
   const before = new Set(sink.listSessions().flatMap(({ id }) => sink.listMessages(id).map((message) => message.id)));
-  new CutOffWork(engine, sink, conversations, () => true).continueAfterStart(cutOffTurns);
+  new CutOffWork(engine, sink, conversations, () => true, undefined, chats).continueAfterStart(cutOffTurns);
   const prompts = sink.listSessions().flatMap(({ id }) =>
     sink.listMessages(id).filter((message) => message.role === 'user' && !before.has(message.id)).map((message) => message.content.split('.')[0]!),
   );
@@ -62,7 +66,7 @@ function programHasIt(
 ): void {
   sink.claimPendingOutbox(10);
   conversations.set(sessionId, 'claude-code', {
-    profileId: 'default', cwd: dir, isNonOwner: false, isWorkStopped, instructionsHash: '',
+    cwd: dir, isNonOwner: false, isWorkStopped, instructionsHash: '',
     resume: { sessionId: 'c1', turns: [], backgroundWork }, lastMessageId,
   }, undefined);
 }
@@ -94,6 +98,22 @@ test('A cut-off reply goes on, but not one that waited for an answer, was turned
     sink.setSetting('drivers.continueAfterRestart', false);
   });
   expect(boot('c.db', () => {})).toEqual([]);
+});
+
+test('A chat that waits for a cut-off reply of the own agent gets it, or hears that it does not go on', () => {
+  for (const [name, isOn, expected] of [['chat.db', true, [1, 0]], ['chat-off.db', false, [0, 1]]] as const) {
+    boot(name, (sink, engine, conversations) => {
+      leaveRunning(sink, engine, conversations, { driverId: 'native' });
+      sink.setSetting('drivers.continueAfterRestart', isOn);
+    });
+    const told: string[] = [];
+    const prompts = boot(name, () => {}, {
+      goOn: (_sessionId, _cutOff, send) => send(),
+      isAwaited: () => true,
+      tellCutOff: (sessionId) => { told.push(sessionId); },
+    });
+    expect([prompts.length, told.length]).toEqual([...expected]);
+  }
 });
 
 test('A reply that crashes the daemon each time is taken up three times; one that was stopped with it always', () => {

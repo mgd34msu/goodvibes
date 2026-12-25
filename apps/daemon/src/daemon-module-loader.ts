@@ -28,7 +28,6 @@ import { createSecretsModule, type EncryptedSecretsStore } from '@goodvibes/secr
 import {
   createVcsGitModule,
   createWorktree,
-  DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
   diffWorktree,
   execHardenedGit,
   folderInRepository,
@@ -62,8 +61,10 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
+import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
@@ -74,11 +75,13 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { MailNotices } from './mail-notices.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
@@ -86,6 +89,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
+import { keepInSession } from './safety-checkpoints.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -403,6 +407,7 @@ export function populateOptInCatalog(deps: {
   readonly turnPipeline: DaemonTurnPipeline;
   readonly authoritySync: DaemonAuthoritySync;
   readonly channelBridge: DaemonChannelBridge;
+  readonly channelReplies: ChannelReplies;
   readonly contractWorktreeProvisioner: ContractWorktreeProvisioner;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly builtinOptInIds: Set<string>;
@@ -423,7 +428,6 @@ export function populateOptInCatalog(deps: {
   readonly getBoundPort: () => number;
   readonly isServerBound: () => boolean;
   readonly isDaemonIdle: () => boolean;
-  readonly isSurfaceLeader: (surface: string) => boolean;
   readonly secretValuesProvider: () => readonly string[];
   readonly resolvePrimaryWorkspaceRoot: () => string;
   readonly resolveEmbeddingProvider: () => import('@goodvibes/tools-core').EmbeddingProvider;
@@ -462,6 +466,7 @@ export function populateOptInCatalog(deps: {
     turnPipeline,
     authoritySync,
     channelBridge,
+    channelReplies,
     contractWorktreeProvisioner,
     optInMap,
     builtinOptInIds,
@@ -482,7 +487,6 @@ export function populateOptInCatalog(deps: {
     getBoundPort,
     isServerBound,
     isDaemonIdle,
-    isSurfaceLeader,
     secretValuesProvider,
     resolvePrimaryWorkspaceRoot,
     resolveEmbeddingProvider,
@@ -499,11 +503,32 @@ export function populateOptInCatalog(deps: {
     clearTriggerSlots,
   } = deps;
 
+  /** The run of a workflow whose step a session works on. */
+  const workflowRunOf = (sessionId: string): string | undefined => {
+    if (live.daemonStopped || sink.isClosed()) return undefined;
+    const trimmed = sessionId.trim();
+    if (!trimmed) return undefined;
+    try {
+      const row = sink.db.query<{ run_id: string }, [string]>(
+        'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
+      ).get(trimmed);
+      return row?.run_id?.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const messageSharing = daemonCtx.clusterBridges?.messages;
+  const mailNotices = new MailNotices(sink, channelBridge.dispatchScopedPush, () => messageSharing);
+  messageSharing?.addTaker(() => live.channelManager);
+  messageSharing?.addTaker(() => mailNotices);
+
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
+    commandFolder: (sid) => commandFolder({ engine, sink, policy, dataDir }, sid),
     isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other',
     isKnownSession: (sid) => {
       const s = sink.getSession(sid);
@@ -554,9 +579,11 @@ export function populateOptInCatalog(deps: {
       engine,
       sink,
       live,
+      channelReplies,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
+      isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -612,6 +639,12 @@ export function populateOptInCatalog(deps: {
       fleet,
       daemonCtx,
       activeDriverSessions,
+      pausedSessions: pausedFleetSessions,
+      delegationDepth,
+      workflowCallerOf: (sessionId) => {
+        const runId = live.workflowsEngine ? workflowRunOf(sessionId) : undefined;
+        return runId === undefined ? undefined : live.workflowsEngine?.callerOf(runId);
+      },
       isStopped: () => live.daemonStopped || sink.isClosed(),
     }),
     contractWorktreeProvisioner,
@@ -631,7 +664,10 @@ export function populateOptInCatalog(deps: {
     }),
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
-    onContractsReady: (eng) => { live.contractsEngine = eng; },
+    onContractsReady: (eng) => {
+      live.contractsEngine = eng;
+      if (eng) eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+    },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
         step,
@@ -647,19 +683,7 @@ export function populateOptInCatalog(deps: {
       daemonCtx.clusterBridges?.onWorkflowsReady(eng);
     },
     whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
-    resolveWorkflowParentRunId: (sessionId) => {
-      if (live.daemonStopped || sink.isClosed()) return undefined;
-      const trimmed = sessionId.trim();
-      if (!trimmed) return undefined;
-      try {
-        const row = sink.db.query<{ run_id: string }, [string]>(
-          'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
-        ).get(trimmed);
-        return row?.run_id?.trim() || undefined;
-      } catch {
-        return undefined;
-      }
-    },
+    resolveWorkflowParentRunId: workflowRunOf,
     autoResumeInterruptedWorkflows: true,
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
@@ -983,6 +1007,15 @@ export function populateOptInCatalog(deps: {
     },
     ...(options.powerManagerOptions ? { powerManagerOptions: options.powerManagerOptions } : {}),
     onCiFailure: channelBridge.handleCiFailure,
+    ciRepairSessions: {
+      ready: () => daemonCtx.whenToolsReady([]),
+      isAtWork: (sessionId) => !sink.isClosed() && (
+        Boolean(sink.getSession(sessionId)?.activeTurnId)
+        || engine.isCutOffByPause(sessionId)
+        || daemonCtx.clusterBridges?.worksElsewhere(sessionId) === true
+      ),
+      onStopped: (branch) => daemonCtx.clusterBridges?.tellCiRepairStopped(branch),
+    },
     onPromptTrigger: channelBridge.handlePromptTrigger,
     onConsolidationReceipt: (receipt, formatted) => {
       if (live.daemonStopped || sink.isClosed()) return;
@@ -994,18 +1027,10 @@ export function populateOptInCatalog(deps: {
     },
     onEmailTriageNotice: (notice) => {
       if (live.daemonStopped || sink.isClosed()) return;
-      if (!isSurfaceLeader('email')) return;
-      channelBridge.dispatchScopedPush({
-        title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
-        body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
-        data: {
-          kind: 'email-triage',
-          emailId: notice.emailId,
-          accountId: notice.accountId,
-        },
-        requiredAnyScopes: ['admin'],
-      });
+      return mailNotices.arrived(notice);
     },
+    onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
       const first = due[0]!;
@@ -1154,6 +1179,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
@@ -1190,7 +1216,15 @@ export async function registerCoreAndBuiltinModules(deps: {
     if (!ds?.session.rollback) return false;
     return ds.session.rollback(turns, firstPromptOfLastTurns(sink.listMessages(sessionId), turns));
   };
-  const rawVcsGitModule = createVcsGitModule({ requireOsContainment: requireGitOsContainment, rollbackDriverForSession });
+  const rawVcsGitModule = createVcsGitModule({
+    requireOsContainment: requireGitOsContainment,
+    rollbackDriverForSession,
+    trustOf: (cwd) => {
+      const folder = sink.getWorkspaceTrust(cwd) === 'unknown' ? projectFolderFor(sink, cwd) : cwd;
+      return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
+    },
+    isSandboxOff: daemonCtx.isSandboxOff,
+  });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
       {
@@ -1284,16 +1318,15 @@ export async function registerCoreAndBuiltinModules(deps: {
                         : undefined;
                     const takenBack = forceFsOnly
                       ? undefined
-                      : turnsToTakeBack(sink.listMessages(sessionId), {
-                          ...(explicitRollbackTurns === undefined && trackedCp.turnId ? { turnId: trackedCp.turnId } : {}),
-                          turns: explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
-                        });
-                    const effectiveRollbackTurns = Math.min(100, takenBack?.turns ?? explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS);
+                      : turnsToTakeBack(sink.listMessages(sessionId), explicitRollbackTurns === undefined ? trackedCp : { turns: explicitRollbackTurns });
+                    const foundTurns = takenBack?.turns ?? explicitRollbackTurns;
+                    // Undefined when only the files go back.
+                    const rollbackTurns = forceFsOnly || foundTurns === undefined ? undefined : Math.min(100, foundTurns);
                     const forwardedInput = rec
                       ? {
                           ...rec,
                           cwd: restoreDirs[0]!,
-                          ...(!forceFsOnly ? { rollbackTurns: effectiveRollbackTurns } : {}),
+                          ...(rollbackTurns === undefined ? { forceFilesystemOnly: true } : { rollbackTurns }),
                         }
                       : input;
                     // A checkpoint of 4.3.0 can cover several folders of the session: they are put back together or not at all.
@@ -1302,13 +1335,11 @@ export async function registerCoreAndBuiltinModules(deps: {
                         ...gitOptions,
                         groupId: trackedCp.groupId ?? trackedCp.id,
                         entries: restoreDirs.map((cwd) => ({ cwd, checkpoint: trackedCp })),
-                        ...(forceFsOnly
+                        ...(rollbackTurns === undefined
                           ? {}
-                          : { rollbackDriver: () => rollbackDriverForSession(sessionId, effectiveRollbackTurns) }),
+                          : { rollbackDriver: () => rollbackDriverForSession(sessionId, rollbackTurns) }),
+                        keepSafetyCheckpoints: keepInSession({ sink, live }, sessionId),
                       });
-                      for (const checkpoint of group.safetyCheckpoints) {
-                        ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, sessionId);
-                      }
                       const safetyCheckpoint = group.safetyCheckpoints[0];
                       return {
                         checkpointId,
@@ -1331,7 +1362,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
                       throw new Error(`Cannot commit checkpoint restore for session "${sessionId}": status changed to "${liveSess.status}"`);
                     }
-                    const shouldEvictDriverSession = !forceFsOnly && !res?.driverRolledBack;
+                    const shouldEvictDriverSession = rollbackTurns !== undefined && !res?.driverRolledBack;
                     const liveDs = activeDriverSessions.get(sessionId);
                     const closing = shouldEvictDriverSession
                       ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)

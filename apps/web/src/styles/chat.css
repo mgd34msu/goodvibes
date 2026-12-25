@@ -301,6 +301,14 @@ button.gv-own-turn-head:hover { color: var(--text); }
 }
 
 .gv-tool-left, .gv-tool-right { display: flex; align-items: center; gap: 6px; }
+.gv-tool-progress {
+  padding: 0 10px 5px 37px;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .gv-tool-detail {
   padding: 6px 10px 10px 22px;
   display: flex;

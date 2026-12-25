@@ -206,9 +206,9 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(overlap.allowed).toBe(false);
       expect(overlap.reason).toContain('already running');
 
-      // 5. completeContinuationBySession closes active continuation cleanly
-      const completed = svc1.completeContinuationBySession('sess_ci_1', 'completed');
-      expect(completed?.status).toBe('completed');
+      // 5. The end of its session closes the active continuation
+      svc1.sessionEnded('sess_ci_1', 'completed');
+      expect(svc1.listContinuations(target.id)[0]?.status).toBe('completed');
 
       // Start another running continuation and simulate unclean daemon restart + corrupted JSON row
       const second = svc1.beginContinuation({
@@ -1255,6 +1255,57 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(missingRawResp.status).toBe(401);
 
       mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a branch that fails again gets its next repair once, when the paused one has ended, also over a restart', async () => {
+    const db = new Database(':memory:');
+    let checks: readonly GitHubCheckRun[] = [];
+    const fail = (run: number): void => {
+      checks = [{ name: 'test', status: 'completed', conclusion: 'failure', detailsUrl: `https://github.com/acme/app/actions/runs/${run}` }];
+    };
+    const paused = new Set(['s1']);
+    const open = (): { svc: CiWatchService; held: Promise<string>; begun: string[] } => {
+      const { promise: held, resolve } = Promise.withResolvers<string>();
+      const begun: string[] = [];
+      const svc = new CiWatchService(new GitHubForgeService(), db, {
+        forgeCheckFetcher: async () => checks,
+        sessions: { ready: async () => {}, isAtWork: (id) => paused.has(id) },
+      });
+      svc.onHeldFailure = (target, seen) => { begun.push(...svc.failureOf(target, seen).runs); resolve(target.id); };
+      return { svc, held, begun };
+    };
+    try {
+      const { svc: first } = open();
+      const { id } = first.add('acme', 'app', 'main');
+      fail(1);
+      expect((await first.check(id)).newlyFailing).toBe(true);
+      first.knownFailures.noteTakenHere(['https://github.com/acme/app/actions/runs/1']);
+      expect(first.beginContinuation({ watchId: id, failingChecks: ['test'], sessionId: 's1' }).allowed).toBe(true);
+      checks = [{ name: 'test', status: 'in_progress', conclusion: null }];
+      await first.check(id);
+      fail(2);
+      await first.check(id);
+      expect(first.beginContinuation({ watchId: id, failingChecks: ['test'] }).allowed).toBe(false);
+
+      const { svc, held, begun } = open();
+      await svc.check(id);
+      expect(svc.listContinuations(id)[0]?.status).toBe('running');
+      expect(begun).toEqual([]);
+      paused.clear();
+      svc.sessionEnded('s1', 'completed');
+      svc.sessionEnded('s1', 'stopped');
+      expect(await held).toBe(id);
+      await svc.check(id);
+      expect(begun).toEqual(['https://github.com/acme/app/actions/runs/2']);
+
+      // One the user stops is no attempt.
+      const second = svc.beginContinuation({ watchId: id, failingChecks: ['test'], sessionId: 's2' });
+      expect(second.continuation?.attemptNumber).toBe(2);
+      svc.sessionEnded('s2', 'stopped');
+      expect(svc.get(id)?.repairAttempts).toBe(1);
     } finally {
       db.close();
     }

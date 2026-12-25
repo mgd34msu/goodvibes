@@ -1,6 +1,5 @@
-/** What is typed on the page of an account and not saved yet. Only what was touched is in it. */
+/** What is typed on the page of a program and not saved yet. Only what was touched is in it. */
 import {
-  accountColorProblem,
   accountFields,
   accountNameProblem,
   fieldProblem,
@@ -8,7 +7,6 @@ import {
   variableNameProblem,
   type AccountChange,
   type AccountField,
-  type AccountRef,
   type AccountVariable,
   type ProgramAccountSettings,
   type VariableChange,
@@ -29,7 +27,6 @@ export interface NewVariable {
 
 export interface AccountDraft {
   readonly name?: string | undefined;
-  readonly color?: string | null | undefined;
   /** `null` deletes a stored secret. */
   readonly fields: Readonly<Record<string, string | null>>;
   readonly variables: Readonly<Record<string, VariableEdit>>;
@@ -38,10 +35,8 @@ export interface AccountDraft {
 
 export const EMPTY_DRAFT: AccountDraft = { fields: {}, variables: {}, added: [] };
 
-type DraftedAccount = AccountRef & Pick<ProgramAccountSettings, 'name' | 'color' | 'fields' | 'storedFields' | 'variables'>;
-
-export function draftedFields(account: DraftedAccount, { fields }: AccountDraft): readonly AccountField[] {
-  return shownFields(account, { ...account.fields, ...withoutNull(fields) });
+export function draftedFields(account: ProgramAccountSettings, { fields }: AccountDraft): readonly AccountField[] {
+  return shownFields(account.driverId, { ...account.fields, ...withoutNull(fields) });
 }
 
 function withoutNull(fields: AccountDraft['fields']): Readonly<Record<string, string>> {
@@ -58,9 +53,9 @@ function variableChange(known: AccountVariable, { value, isSecret, isRemoved }: 
 }
 
 /** What to send for it; nothing when all is as it was. */
-export function draftChange(account: DraftedAccount, draft: AccountDraft): AccountChange | undefined {
-  const { name, color, added } = draft;
-  const known = accountFields(account);
+export function draftChange(account: ProgramAccountSettings, draft: AccountDraft): AccountChange | undefined {
+  const { name, added } = draft;
+  const known = accountFields(account.driverId);
   const fields = Object.entries(draft.fields).filter(([id, value]) => {
     const isStored = account.storedFields.includes(id);
     if (known.find((field) => field.id === id)?.kind === 'secret' && isStored) return value !== '';
@@ -72,7 +67,6 @@ export function draftChange(account: DraftedAccount, draft: AccountDraft): Accou
   ];
   const change: AccountChange = {
     ...(name !== undefined && name.trim() !== account.name ? { name: name.trim() } : {}),
-    ...(color !== undefined && (color ?? undefined) !== account.color ? { color } : {}),
     ...(fields.length > 0 ? { fields: Object.fromEntries(fields) } : {}),
     ...(variables.length > 0 ? { variables } : {}),
   };
@@ -81,7 +75,6 @@ export function draftChange(account: DraftedAccount, draft: AccountDraft): Accou
 
 export interface DraftProblems {
   readonly name?: string | undefined;
-  readonly color?: string | undefined;
   /** By the id of the field. */
   readonly fields: Readonly<Record<string, string>>;
   /** By the key of the new row. */
@@ -89,9 +82,8 @@ export interface DraftProblems {
   readonly hasAny: boolean;
 }
 
-export function draftProblems(account: DraftedAccount, draft: AccountDraft, others: readonly ProgramAccountSettings[]): DraftProblems {
-  const name = draft.name === undefined ? undefined : accountNameProblem(account, draft.name, others);
-  const color = draft.color ? accountColorProblem(draft.color) : undefined;
+export function draftProblems(account: ProgramAccountSettings, draft: AccountDraft): DraftProblems {
+  const name = draft.name === undefined ? undefined : accountNameProblem(draft.name);
   const fields = Object.fromEntries(draftedFields(account, draft).flatMap((field) => {
     const typed = draft.fields[field.id];
     const problem = typed ? fieldProblem(account.driverId, field, typed) : undefined;
@@ -107,5 +99,5 @@ export function draftProblems(account: DraftedAccount, draft: AccountDraft, othe
     if (problem) added.set(row.key, problem);
     taken.add(typed);
   }
-  return { name, color, fields, added, hasAny: Boolean(name || color) || Object.keys(fields).length > 0 || added.size > 0 };
+  return { name, fields, added, hasAny: name !== undefined || Object.keys(fields).length > 0 || added.size > 0 };
 }

@@ -4,7 +4,7 @@ import { checkAnswers, markCheckedAnswers, projectAnswers } from './answers.ts';
 import { PreparedBody, toJudgmentError } from './client.ts';
 import { acceptsBackendModel, askBackend, CLOUDFLARE_MAX_QUESTIONS, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';
 import { DEFAULT_ATTEMPT_TIMEOUT_MS, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
-import { DEADLINE_COOLDOWN_MS, DEADLINE_MISSES_BEFORE_COOLDOWN } from './deadline.ts';
+import { AnswerWatch, type AnswerWatches } from './answer-watch.ts';
 import { JudgmentContextLimitError, JudgmentError, type JudgmentFailureReason } from './errors.ts';
 import { partitionJudgmentInput, type JudgmentPart, type RequestLimit } from './fit.ts';
 import { checkInputBytes, LIMITS, requiresLongContextFor, serializeInput, validateQuestions, wireBody, wireBodyBytes, type SerializedInput } from './limits.ts';
@@ -14,8 +14,8 @@ import { withRequestId } from './request-id.ts';
 import { connectionRefused, delay, interruptible, retryable, retryDelay, retryPolicy } from './retry.ts';
 import { recordNativeModelObservation } from './model-observation.ts';
 import { captureJudgmentInput } from './input-snapshot.ts';
-import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, slowTargetsNotice } from './availability-notice.ts';
-import type { EntryType, JudgmentAttempt, JudgmentEndpointHealth, JudgmentPort, JudgmentRequest, JudgmentResult } from './types.ts';
+import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, SILENT_MODELS_NOTICE } from './availability-notice.ts';
+import { noul, type EntryType, type JudgmentAttempt, type JudgmentEndpointHealth, type JudgmentPort, type JudgmentRequest, type JudgmentResult } from './types.ts';
 
 /** Optional ambient provider supplying W3C trace headers (`traceparent`, `tracestate`) for outbound judgment requests. */
 export type JudgmentTraceHeaderProvider = () => Readonly<Record<string, string>> | undefined;
@@ -84,6 +84,14 @@ function unavailableMessage(reason: JudgmentFailureReason | undefined, status: n
   return targets === 1 ? `The decision endpoint ${what}. ${next}` : `None of the ${targets} decision targets answered; the last ${what}. ${next}`;
 }
 
+/** The smallest request there is, to find out whether a model answers at all. */
+const TEST_QUESTION = serializeInput('', { ok: noul('Answer yes.') });
+
+/** Whether an error came from the model's server, also when it refuses the question. A server that is down or overloaded does not count. */
+const isAnswer = (error: unknown): boolean => error instanceof APIError
+  ? error.status < 500 && error.status !== 408
+  : error instanceof JudgmentError && (error.kind === 'invalid-response' || error.status !== undefined);
+
 /** Requests split for one target run side by side, at most this many at once. */
 const PARTS_AT_ONCE = 8;
 
@@ -121,14 +129,55 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     const timer = setTimeout(expire, ms);
     return () => clearTimeout(timer);
   });
+  // A target is skipped until the time its Retry-After named; the status it
+  // came with says why (429 is a rate limit; anything else an outage).
   const cooldowns = targets.map(() => 0);
-  // Why each target is cooling: missed deadlines, or a provider's Retry-After
-  // with the status it came with (429 is a rate limit; anything else an outage).
-  const cooledFor = targets.map((): 'deadline' | 'retry-after' => 'retry-after');
   const cooledStatus = targets.map((): number | undefined => undefined);
-  const deadlineMisses = targets.map(() => 0);
   const defaultModel = config.model;
   const ownerSignal = config.signal;
+
+  const known: AnswerWatches = config.watches ?? new Map();
+  const watchKeys = targets.map(({ endpoint, model }) => JSON.stringify([endpoint.baseURL, endpoint.adapter, endpoint.apiKey, model]));
+  const watches = watchKeys.map((key) => {
+    const watch = known.get(key) ?? new AnswerWatch();
+    known.set(key, watch);
+    return watch;
+  });
+  for (const key of [...known.keys()]) if (!watchKeys.includes(key)) known.delete(key);
+  const isSkipped = (endpointIndex: number): boolean => watches[endpointIndex]!.isSilent || cooldowns[endpointIndex]! > Date.now();
+
+  let answersNow = !watches.every(watch => watch.isSilent);
+  const noteAnswering = (answers: boolean): void => {
+    if (answers === answersNow) return;
+    answersNow = answers;
+    config.onAnswering?.(answers);
+  };
+  const testTarget = async (target: typeof targets[number]): Promise<boolean> => {
+    if (ownerSignal?.aborted) return false;
+    const controller = new AbortController();
+    const stopTimer = startAttemptTimer(timeoutMs, () => controller.abort(new APITimeoutError(timeoutMs)));
+    try {
+      await interruptible(askBackend(
+        { ...target, timeoutMs, retry: {}, ...(fetch !== undefined ? { fetch } : {}), ...(dnsLookupFn !== undefined ? { dnsLookupFn } : {}) },
+        new PreparedBody(wireBody(TEST_QUESTION, target.model)),
+        controller.signal,
+      ), controller.signal);
+      return true;
+    } catch (error) {
+      return isAnswer(error);
+    } finally {
+      stopTimer();
+    }
+  };
+  for (const [index, watch] of watches.entries()) {
+    watch.ownedBy({
+      test: () => testTarget(targets[index]!),
+      isNeeded: () => config.isNeeded?.() ?? false,
+      onSilent: () => { if (watches.every(each => each.isSilent)) noteAnswering(false); },
+      onAnswer: () => noteAnswering(true),
+    });
+  }
+  config.onAnswering?.(answersNow);
   const health: JudgmentEndpointHealth[] = targets.map(({ endpoint, model }, endpointIndex) => ({ endpointIndex, endpointKind: endpoint.kind, model, attempts: 0, consecutiveFailures: 0 }));
   const noteFailedAttempt = (endpointIndex: number, outcome: JudgmentAttempt['outcome']): void => {
     health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: health[endpointIndex]!.consecutiveFailures + 1, lastOutcome: outcome };
@@ -146,7 +195,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
       const logicalRequestId = crypto.randomUUID();
       const attempts: JudgmentAttempt[] = [];
       let attemptCount = 0;
-      const countedDeadlineMisses = new Set<number>();
       const lineage = () => ({ logicalRequestId, attempts: [...attempts],
         ...(attemptCount > attempts.length ? { omittedAttempts: attemptCount - attempts.length } : {}) });
       const remember = (attempt: JudgmentAttempt) => {
@@ -161,7 +209,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
       // An owner aborted by AbortSignal.timeout is a deadline, not a cancellation.
       const cancelled = () => controller.abort(owners.some(owner => owner.aborted && isTimeoutReason(owner.reason))
         ? missedDeadline : new JudgmentError('aborted', 'the judgment call was cancelled'));
-      const pastDeadline = () => controller.signal.aborted && controller.signal.reason === missedDeadline;
       let deadlineAt: number | undefined;
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       for (const owner of owners) {
@@ -215,13 +262,15 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         // Targets whose latest attempt failed in a way waiting can heal (5xx,
         // 429, timeout, connection). With none, the chain was refused, not down.
         const transientTargets = new Set<number>();
-        let skippedForCooldown = false;
+        let skippedTarget = false;
         const eligible = targets.map((target, endpointIndex) => ({ target, endpointIndex }));
         for (let eligibleIndex = 0; eligibleIndex < eligible.length; eligibleIndex++) {
           const entry = eligible[eligibleIndex];
           if (entry === undefined) throw new JudgmentError('invalid-request', 'invalid judgment target order');
           const { target, endpointIndex } = entry;
-          if (cooldowns[endpointIndex]! > Date.now()) { skippedForCooldown = true; continue; }
+          const watch = watches[endpointIndex]!;
+          if (watch.isSilent) watch.wasWanted();
+          if (isSkipped(endpointIndex)) { skippedTarget = true; continue; }
           const targetModel = endpointIndex === 0 ? requestedModel : target.model;
           // Split only as far as this target needs, so another target's limits never cut its request.
           let parts: readonly JudgmentPart[] = [whole];
@@ -272,8 +321,19 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               controller.signal.addEventListener('abort', abortAttempt, { once: true });
               stop.signal.addEventListener('abort', stopAttempt, { once: true });
               let attemptTimedOut = false;
-              const stopAttemptTimer = timeoutMs > 0 ? startAttemptTimer(timeoutMs, () => { attemptTimedOut = true; attemptController.abort(new APITimeoutError(timeoutMs)); }) : undefined;
               let failure: unknown;
+              const waitOver = watch.questionSent(() => { attemptTimedOut = true; attemptController.abort(new APITimeoutError(timeoutMs)); });
+              const answersBefore = watch.answers;
+              let stopAttemptTimer: (() => void) | undefined;
+              const giveUpAfter = (ms: number): void => {
+                stopAttemptTimer = startAttemptTimer(Math.max(1, Math.ceil(ms)), () => {
+                  const leftMs = timeoutMs - (performance.now() - attemptStarted);
+                  // The model answered other questions meanwhile, so this one gets its whole time.
+                  if (watch.answers !== answersBefore && leftMs >= 1) giveUpAfter(leftMs);
+                  else watch.gaveNoAnswer();
+                });
+              };
+              giveUpAfter(timeoutMs - watch.waitedMs);
               try {
                 const serialized = serializedFor(target.endpoint, part);
                 checkInputBytes(serialized);
@@ -307,6 +367,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                   ),
                   (id) => { requestId = safeId(id); },
                 ), attemptController.signal);
+                watch.answered();
                 checkCancellation();
                 if (!result || typeof result.model !== 'string' || keys.some((key) => result.model.includes(key)) || !result.answers || !result.usage
                   || ![result.usage.input_tokens, result.usage.output_tokens].every((n) => Number.isFinite(n) && n >= 0)) {
@@ -332,6 +393,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 });
                 return;
               } catch (error) {
+                if (dispatched && isAnswer(error)) watch.answered();
                 failure = controller.signal.aborted ? controller.signal.reason : attemptController.signal.aborted ? attemptController.signal.reason : error;
                 // Another part failed first and stopped this one: what happens to the target is decided by that one.
                 const stopped = stop.signal.aborted;
@@ -363,6 +425,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                   attemptController.abort(failure);
                 }
                 stopAttemptTimer?.();
+                waitOver();
                 controller.signal.removeEventListener('abort', abortAttempt);
                 stop.signal.removeEventListener('abort', stopAttempt);
               }
@@ -384,7 +447,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 name,
                 done.find((part) => Object.hasOwn(part.answers, name))!.answers[name],
               ]))) as JudgmentResult<Q>['answers'];
-              deadlineMisses[endpointIndex] = 0;
               health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: 0, lastOutcome: 'answered' };
               const answered = recordNativeModelObservation({
                 answers, requestedModel, model: first.model,
@@ -412,19 +474,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               else transientTargets.delete(endpointIndex);
               remember(attempt);
               noteFailedAttempt(endpointIndex, last.kind);
-              // A target that keeps missing deadlines is skipped for a while, so
-              // the next decisions take their fallback, or the next target, at once.
-              // Count at most one deadline miss per endpoint per logical ask() call so
-              // a retry does not trip cooldown on a single timeout.
-              if ((pastDeadline() || attemptTimedOut) && !countedDeadlineMisses.has(endpointIndex)) {
-                countedDeadlineMisses.add(endpointIndex);
-                deadlineMisses[endpointIndex] = deadlineMisses[endpointIndex]! + 1;
-                if (deadlineMisses[endpointIndex]! >= DEADLINE_MISSES_BEFORE_COOLDOWN) {
-                  deadlineMisses[endpointIndex] = 0;
-                  cooldowns[endpointIndex] = Date.now() + DEADLINE_COOLDOWN_MS;
-                  cooledFor[endpointIndex] = 'deadline';
-                }
-              }
               // Host admission failures leave above. A valid semantic refusal or
               // abstention is final; HTTP/config/response failures (including
               // HTTP 3xx redirects on this target) belong to this target and may
@@ -444,8 +493,8 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               // One further attempt on the same target for a transient failure,
               // when no other target is ready to take the call and the wait fits
               // inside both the backoff ceiling and the remaining deadline.
-              const laterTargetReady = eligible.slice(eligibleIndex + 1).some(next => cooldowns[next.endpointIndex]! <= Date.now());
-              if (!retried && !laterTargetReady && !controller.signal.aborted && retryable(cause) && !connectionRefused(cause)) {
+              const laterTargetReady = eligible.slice(eligibleIndex + 1).some(next => !isSkipped(next.endpointIndex));
+              if (!retried && !laterTargetReady && !watch.isSilent && !controller.signal.aborted && retryable(cause) && !connectionRefused(cause)) {
                 const wait = retryDelay(cause, 0, policy);
                 if (wait <= policy.backoffMaxMs && (deadlineAt === undefined || wait < deadlineAt - performance.now())) retryWaitMs = wait;
               }
@@ -456,7 +505,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 && (cause.headers.has('retry-after') || cause.headers.has('retry-after-ms'))
               ) {
                 cooldowns[endpointIndex] = Date.now() + retryDelay(cause, 0, policy);
-                cooledFor[endpointIndex] = 'retry-after';
                 cooledStatus[endpointIndex] = cause.status;
               }
             }
@@ -507,7 +555,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         // revoked key, a context limit, a capability limit), the refusal is
         // the answer, whatever the number of targets: a fallback endpoint must
         // not turn "fix your key" into "the service is down".
-        if (lastFailure && lastFailure.kind !== 'unavailable' && transientTargets.size === 0 && !skippedForCooldown) {
+        if (lastFailure && lastFailure.kind !== 'unavailable' && transientTargets.size === 0 && !skippedTarget) {
           if (lastFailure.kind === 'rejected' && (lastFailure.status === 401 || lastFailure.status === 403)) {
             throw new JudgmentError('rejected', `${lastFailure.message}. ${DECISION_MODELS_UNAVAILABLE_NOTICE}`, {
               status: lastFailure.status,
@@ -516,19 +564,16 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
           }
           throw lastFailure;
         }
+        // Nothing was asked: a model that does not answer is not waited for again.
+        if (last === undefined && watches.some(watch => watch.isSilent)) {
+          throw new JudgmentError('unavailable', SILENT_MODELS_NOTICE, { reason: 'targets-slow' });
+        }
         // When every target is cooling down, the useful advice is the wait,
-        // named for what caused it: missed deadlines, a rate limit (429), or
-        // an outage that sent Retry-After with another status.
+        // named for what caused it: a rate limit (429), or an outage that sent
+        // Retry-After with another status.
         const now = Date.now();
         const waits = cooldowns.map(until => until - now);
-        const allCooling = waits.every(wait => wait > 0);
-        if (allCooling && cooledFor.includes('deadline')) {
-          throw new JudgmentError('unavailable', slowTargetsNotice(Math.ceil(Math.min(...waits))), { reason: 'targets-slow',
-            ...(last?.status === undefined ? {} : { status: last.status }),
-            ...(last?.requestId === undefined ? {} : { requestId: last.requestId }),
-          });
-        }
-        if (allCooling) {
+        if (waits.every(wait => wait > 0)) {
           const retryAfterMs = Math.ceil(Math.min(...waits));
           const rateLimited = cooledStatus.every(status => status === 429);
           const status = rateLimited ? 429 : cooledStatus.find(code => code !== 429);

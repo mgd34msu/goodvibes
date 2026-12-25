@@ -37,12 +37,19 @@ import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './command-line.ts';
+export * from './connections.ts';
+export * from './key-hold.ts';
+export * from './plugin-log.ts';
 export * from './programs.ts';
+export * from './schedules.ts';
 export * from './program-conversations.ts';
 export * from './purchases.ts';
 export * from './usage.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
+export * from './paged-list.ts';
+export * from './rpc-parts.ts';
+export type * from './commits.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './search-text.ts';
@@ -235,6 +242,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     assistantMessageId: z.string(),
     driverId: DriverIdSchema,
     branchId: z.string().min(1).optional(),
+    /** The turn that a pause cut off and that goes on with this one. */
+    goesOnFrom: z.string().optional(),
   }),
   z.object({
     type: z.literal('turn.delta'),
@@ -266,12 +275,24 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     sessionId: z.string(),
     turnId: z.string(),
     usage: TurnUsageSchema,
+    /** A later turn has said what it used, so this is not the last of the session. */
+    isOfEarlierTurn: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal('turn.tool_call'),
     sessionId: z.string(),
     turnId: z.string(),
     tool: ToolActivitySummarySchema,
+  }),
+  /** A call that still runs says how far it is. */
+  z.object({
+    type: z.literal('turn.tool_progress'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    callId: z.string(),
+    /** Empty when there is nothing to say any more. */
+    progress: z.string(),
+    since: z.number().int().optional(),
   }),
   z.object({
     type: z.literal('turn.tool_result'),
@@ -288,6 +309,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   }),
   /** A workflow the session started moved on. */
   z.object({ type: z.literal('workflow.updated'), sessionId: z.string(), run: WorkflowRunViewSchema }),
+  /** A work contract, or one of its tasks or attempts, changed. A screen that shows it loads it again. Not stored. */
+  z.object({ type: z.literal('contract.updated'), contractId: z.string() }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -303,6 +326,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     partialContent: z.string(),
     /** Stopped for an instruction the user sent; the session goes on with that. */
     isSteered: z.boolean().optional(),
+    /** A pause cut it off, and it goes on when the session is resumed. If it is stopped before that, this comes again without it. */
+    isPaused: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('turn.failed'),
@@ -419,6 +444,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
   switch (event.type) {
     case 'project.upserted':
     case 'project.deleted':
+    case 'contract.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':
@@ -435,6 +461,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'queue.dequeued':
       return 'queue';
     case 'turn.tool_call':
+    case 'turn.tool_progress':
     case 'turn.tool_result':
     case 'workflow.updated':
       return 'tools';
@@ -614,6 +641,11 @@ export interface ModuleToolRegistration {
   readonly activityLabel?: ((input: unknown) => string) | undefined;
   /** The tool puts a file into the project, under the name its input has in `path`. */
   readonly writesPath?: boolean | undefined;
+  /**
+   * Why a session doesn't get the tool, or with an input why not this call. The tool isn't offered then, and a call
+   * is turned away before the user would be asked about it.
+   */
+  readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

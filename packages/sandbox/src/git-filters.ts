@@ -121,7 +121,8 @@ function hasSystemFilters(cwd: string, env: Readonly<Record<string, string>>): P
   return systemFilters.any;
 }
 
-const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+/** A value as one word for the shell. */
+export const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 const isTrue = (value: string | undefined): boolean => value !== undefined && /^(?:true|yes|on|[1-9]\d*)$/i.test(value.trim());
 
 /** A program file, and not just any file that `.git/config` names to have it shown in the sandbox. */

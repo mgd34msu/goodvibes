@@ -42,6 +42,20 @@ const MOD_CI_WATCH_V1_DDL = `
   CREATE INDEX IF NOT EXISTS idx_ci_watch_targets_lookup ON mod_ci_watch_targets(forge, owner, repo, ref);
 `;
 
+const MOD_CI_WATCH_V2_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_ci_known_failures (
+    run TEXT PRIMARY KEY,
+    taken_by TEXT NOT NULL,
+    noted_at INTEGER NOT NULL
+  );
+`;
+
+/** It failed again while an agent still repaired the branch. */
+const MOD_CI_WATCH_V3_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN failure_waits INTEGER NOT NULL DEFAULT 0';
+
+/** The newest GitLab pipeline of the branch and of each merge request. Watches from before learn it with the next answer. */
+const MOD_CI_WATCH_V4_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN newest_pipelines_json TEXT;';
+
 const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
@@ -69,6 +83,31 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of CI_WATCH_ADDITIVE_COLS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_ci_watch_targets ADD COLUMN ${col} ${def}`);
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_ci_watch_v2_known_failures',
+    checksumSource: MOD_CI_WATCH_V2_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CI_WATCH_V2_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_ci_watch_v3_failure_waits',
+    checksumSource: MOD_CI_WATCH_V3_DDL,
+    up(db: Database): void {
+      const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_ci_watch_targets)').all();
+      if (!cols.some((c) => c.name === 'failure_waits')) db.exec(MOD_CI_WATCH_V3_DDL);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_ci_watch_v4_newest_pipelines',
+    checksumSource: MOD_CI_WATCH_V4_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CI_WATCH_V4_DDL);
     },
   },
 ];

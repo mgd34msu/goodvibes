@@ -2,7 +2,9 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { checkConnectionsTo } from './connection-checks.ts';
 import { Pace } from './pace.ts';
+import { unrefTimer } from './spawn.ts';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',
@@ -532,21 +534,72 @@ function stripSensitiveHeadersForCrossOrigin(headers: Record<string, string>): R
   return out;
 }
 
+/** The signals that have their lasting listener. */
+const keptRunning = new WeakSet<AbortSignal>();
+const listenOn = (): void => {};
+
+/**
+ * Bun ends a time limit when the last listener is taken off its signal, and a listener added later never hears of it.
+ * One that stays has the limit go on over further addresses and redirects. It does not keep the program running.
+ */
+function keepRunning(signal: AbortSignal): void {
+  if (keptRunning.has(signal)) return;
+  keptRunning.add(signal);
+  signal.addEventListener('abort', listenOn, { once: true });
+}
+
+function abortReason(signal: AbortSignal | undefined): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+/** Looking an address up can't be stopped, but nothing waits for it longer than `signal` allows. */
+function withinLimit<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  keepRunning(signal);
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => reject(abortReason(signal));
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
+export interface PinnedRequestInit {
+  readonly method?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly body?: Uint8Array | string | undefined;
+  readonly signal?: AbortSignal | undefined;
+  /** For a request that waits as long as it takes: it ends when the other side is gone without having said so. */
+  readonly isOpenEnded?: boolean | undefined;
+}
+
+const CUT_OFF = 'Pinned HTTP response stream closed prematurely';
+const LOOK_FOR_CONNECTION_MS = 30_000;
+
+function proxyPort(isHttps: boolean): number | undefined {
+  const proxy = isHttps ? process.env['https_proxy'] || process.env['HTTPS_PROXY'] : process.env['http_proxy'] || process.env['HTTP_PROXY'];
+  if (!proxy || !URL.canParse(proxy)) return undefined;
+  const { port, protocol } = new URL(proxy);
+  return Number(port) || (protocol === 'https:' ? 443 : 80);
+}
+
+/** Has the system check the connection once it has been open for a while. Ends with the function it gives back. */
+function keepChecked(address: string, port: number, isHttps: boolean): () => void {
+  const timer = setInterval(() => {
+    if (checkConnectionsTo(address, port, proxyPort(isHttps))) clearInterval(timer);
+  }, LOOK_FOR_CONNECTION_MS);
+  unrefTimer(timer);
+  return () => clearInterval(timer);
+}
+
 /**
  * Perform a single HTTP/HTTPS request pinned to a pre-validated IP address using `node:http`/`node:https`
  * while preserving the original `Host` header, TLS SNI (`servername`), and certificate hostname verification,
  * eliminating DNS-rebinding TOCTOU windows.
  */
-export function pinnedHttpRequest(
-  targetUrl: URL,
-  pinnedAddress: string,
-  init?: {
-    readonly method?: string | undefined;
-    readonly headers?: Record<string, string> | undefined;
-    readonly body?: Uint8Array | string | undefined;
-    readonly signal?: AbortSignal | undefined;
-  },
-): Promise<Response> {
+export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: PinnedRequestInit): Promise<Response> {
   const isHttps = targetUrl.protocol === 'https:';
   const family = pinnedAddress.includes(':') ? 6 : 4;
   const hostname = targetUrl.hostname.replace(/^\[|\]$/g, '');
@@ -571,16 +624,13 @@ export function pinnedHttpRequest(
   };
 
   return new Promise<Response>((resolve, reject) => {
-    const makeAbortError = (): Error => {
-      if (init?.signal?.reason instanceof Error) return init.signal.reason;
-      const err = new Error('The operation was aborted.');
-      err.name = 'AbortError';
-      return err;
-    };
-    if (init?.signal?.aborted) {
+    const signal = init?.signal;
+    const makeAbortError = (): Error => abortReason(signal);
+    if (signal?.aborted) {
       reject(makeAbortError());
       return;
     }
+    if (signal) keepRunning(signal);
     let settled = false;
     const settleResolve = (resp: Response): void => {
       if (settled) return;
@@ -595,7 +645,9 @@ export function pinnedHttpRequest(
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
     let streamClosed = false;
     let activeRes: http.IncomingMessage | null = null;
+    const endChecks = init?.isOpenEnded ? keepChecked(pinnedAddress, port, isHttps) : undefined;
     const onAbort = (): void => {
+      endChecks?.();
       const abortErr = makeAbortError();
       if (streamController && !streamClosed) {
         streamClosed = true;
@@ -612,6 +664,7 @@ export function pinnedHttpRequest(
       settleReject(abortErr);
     };
     const cleanupAbort = (): void => {
+      endChecks?.();
       init?.signal?.removeEventListener('abort', onAbort);
     };
 
@@ -680,7 +733,7 @@ export function pinnedHttpRequest(
               if (init?.signal?.aborted) {
                 controller.error(makeAbortError());
               } else if (!res.complete) {
-                controller.error(new Error('Pinned HTTP response stream closed prematurely'));
+                controller.error(new Error(CUT_OFF));
               } else {
                 controller.close();
               }
@@ -729,22 +782,36 @@ export function pinnedHttpRequest(
   });
 }
 
+const UNSENT_CODES: ReadonlySet<string> = new Set([
+  'ECONNREFUSED', 'ConnectionRefused', 'FailedToOpenSocket', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL',
+]);
+/** The other side showed a certificate that doesn't count, which is before the request goes out. */
+const CERTIFICATE_CODE = /^(?:CERT_|CRL_|DEPTH_ZERO_|ERR_TLS_|HOSTNAME_MISMATCH|INVALID_CA|INVALID_PURPOSE|PATH_LENGTH_|SELF_SIGNED_|UNABLE_TO_)/;
+
+/** The request ended with this error before anything of it can have arrived. */
+export function wasNeverSent(err: unknown): boolean {
+  const code = err instanceof Error && 'code' in err ? err.code : undefined;
+  return typeof code === 'string' && (UNSENT_CODES.has(code) || CERTIFICATE_CODE.test(code));
+}
+
+/** The connection stood, and then was reset, closed, or given up by the system because nothing answered on the other side. */
+export function wasConnectionLost(err: unknown): boolean {
+  return err instanceof Error && (('code' in err && err.code === 'ECONNRESET') || err.message === CUT_OFF);
+}
+
 /**
- * Try each validated resolved IP in order on pre-response connection failure (dual-stack fallback).
+ * Tries the addresses of a host in order. What could do something twice only goes on to the next one while
+ * nothing of it can have arrived; reading does so after any failure.
  */
 export async function pinnedHttpRequestAnyAddress(
   targetUrl: URL,
   addresses: readonly string[],
-  init?: {
-    readonly method?: string | undefined;
-    readonly headers?: Record<string, string> | undefined;
-    readonly body?: Uint8Array | string | undefined;
-    readonly signal?: AbortSignal | undefined;
-  },
+  init?: PinnedRequestInit,
 ): Promise<Response> {
   if (addresses.length === 0) {
     throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);
   }
+  const onlyReads = ['GET', 'HEAD'].includes((init?.method ?? 'GET').toUpperCase());
   let lastErr: unknown;
   for (const addr of addresses) {
     if (init?.signal?.aborted) {
@@ -754,7 +821,7 @@ export async function pinnedHttpRequestAnyAddress(
       return await pinnedHttpRequest(targetUrl, addr, init);
     } catch (err) {
       lastErr = err;
-      if (init?.signal?.aborted) throw err;
+      if (init?.signal?.aborted || !(onlyReads || wasNeverSent(err))) throw err;
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);
@@ -774,6 +841,7 @@ export async function fetchSafePublicText(
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly requireHttps?: boolean | undefined;
+    readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<{ readonly status: number; readonly ok: boolean; readonly finalUrl: string; readonly text: string; readonly truncated: boolean }> {
   const fetchFn = options?.fetchImpl ?? fetch;
@@ -791,11 +859,11 @@ export async function fetchSafePublicText(
     return resolveSafePublicDestination(target, undefined, { requireHttps: options?.requireHttps });
   };
 
-  let current = await resolveDest(rawUrl);
+  const signal = options?.signal ?? AbortSignal.timeout(15_000);
+  let current = await withinLimit(resolveDest(rawUrl), signal);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
   let activeHeaders: Record<string, string> = { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}`, ...(options?.headers ?? {}) };
-  const signal = options?.signal ?? AbortSignal.timeout(15_000);
 
   for (let hop = 0; hop <= 5; hop += 1) {
     const resp = usePinnedRealSocket && current.addresses.length > 0
@@ -803,6 +871,7 @@ export async function fetchSafePublicText(
           method: 'GET',
           headers: activeHeaders,
           signal,
+          isOpenEnded: options?.isOpenEnded,
         })
       : await fetchFn(current.url.toString(), {
           method: 'GET',
@@ -817,7 +886,7 @@ export async function fetchSafePublicText(
       if (!location) {
         return { status: resp.status, ok: false, finalUrl: current.url.toString(), text: '', truncated: false };
       }
-      const next = await resolveDest(new URL(location, current.url).toString());
+      const next = await withinLimit(resolveDest(new URL(location, current.url).toString()), signal);
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
         throw new Error(`Redirect loop detected at ${nextKey}`);
@@ -863,13 +932,11 @@ export async function pinnedHttpsFetch(
 ): Promise<Response> {
   const fetchFn: PinnedHttpsFetchImpl = options?.fetchImpl ?? fetch;
   const usePinnedRealSocket = options?.fetchImpl === undefined;
-  const dest: ResolvedDestination = options?.dnsLookupFn
-    ? await resolveSafePublicDestination(rawUrl, options.dnsLookupFn, { requireHttps: true })
-    : usePinnedRealSocket
-      ? await resolveSafePublicDestination(rawUrl, undefined, { requireHttps: true })
-      : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
-
   const signal = options?.signal ?? AbortSignal.timeout(30_000);
+  const dest: ResolvedDestination = options?.dnsLookupFn || usePinnedRealSocket
+    ? await withinLimit(resolveSafePublicDestination(rawUrl, options?.dnsLookupFn, { requireHttps: true }), signal)
+    : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
+
   const fetchBody: BodyInit | undefined =
     options?.body === undefined
       ? undefined

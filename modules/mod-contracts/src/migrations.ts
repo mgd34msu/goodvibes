@@ -106,6 +106,9 @@ const MOD_CONTRACTS_V3_PROJECT_FOLDER_DDL = 'ALTER TABLE mod_contract_attempts A
 /** Whether the attempt goes on after a restart. The ones made before this did not, and may have been left for weeks. */
 const MOD_CONTRACTS_V4_GOES_ON_DDL = 'ALTER TABLE mod_contract_attempts ADD COLUMN goes_on INTEGER NOT NULL DEFAULT 0;';
 
+/** Before this, the reason stood behind the start of the answer in `summary`, and only when there was room for it. */
+const MOD_CONTRACTS_V5_FAILURE_REASON_DDL = 'ALTER TABLE mod_contract_attempts ADD COLUMN failure_reason TEXT;';
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -194,6 +197,14 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V4_GOES_ON_DDL,
     up(db: Database): void {
       db.exec(MOD_CONTRACTS_V4_GOES_ON_DDL);
+    },
+  },
+  {
+    version: 5,
+    name: 'mod_contracts_v5_failure_reason',
+    checksumSource: MOD_CONTRACTS_V5_FAILURE_REASON_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V5_FAILURE_REASON_DDL);
     },
   },
 ];

@@ -137,18 +137,10 @@ export function registerChannelsAbiHandlers(
               .listProfiles()
               .filter((p) => p.kind === 'slack' && p.enabled && !/^https?:\/\//i.test(p.target.trim()));
             const matched = profiles.find((p) => p.target.trim() === slackChannel);
-            if (matched) {
-              try {
-                activeChannels.receiveInbound({
-                  channelId: matched.id,
-                  sender,
-                  content: text,
-                  ...(stableExternalId ? { externalMessageId: stableExternalId } : {}),
-                });
-                accepted += 1;
-              } catch (err) {
-                if (!isDroppedInbound(err)) throw err;
-              }
+            try {
+              if (await activeChannels.receiveFromSlack({ slackChannel, sender, content: text, id: stableExternalId }, matched?.id)) accepted += 1;
+            } catch (err) {
+              if (!isDroppedInbound(err)) throw err;
             }
           }
         }

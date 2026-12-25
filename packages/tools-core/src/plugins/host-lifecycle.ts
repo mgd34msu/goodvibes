@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -30,6 +31,7 @@ import {
 } from './host-dispatch.ts';
 import {
   ALLOWED_PLUGIN_EXTENSIONS,
+  bundleLimitedPluginSource,
   clampPluginToolRiskClass,
   isPluginEventSubscriptionAllowed,
   loadLimitedPluginInWorker,
@@ -86,6 +88,7 @@ import {
   readBundleManifestFromSnapshot,
   resolvePluginEntryFileFromSnapshot,
 } from './status-mappers.ts';
+import { pageWithStyleSheet } from './style-sheets.ts';
 import {
   capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
@@ -630,11 +633,13 @@ export async function performPluginReload(
       };
 
       const manifestAllowedDomains = extractManifestAllowedDomains(manifestRead.raw);
+      const { code, css } = await bundleLimitedPluginSource(installDir, entryFile, { snapshot });
       newInstance = await loadLimitedPluginInWorker({
         pluginId: manifest.id,
         pluginDir: installDir,
         entry: entryFile,
         snapshot,
+        prebundledCode: code,
         trustTier: effectiveTier,
         declaredCapabilities: plan.activeCapabilities.runtime,
         getWorkspaceRoot: () => ctx.resolveRawWorkspaceRoot(),
@@ -764,7 +769,7 @@ export async function performPluginReload(
             }
             const bucket = ctx.fallbackPluginKv.get(manifest.id);
             const hit = bucket?.get(key);
-            return hit ? (JSON.parse(hit.json) as unknown) : undefined;
+            return hit ? parseJsonExactly(hit.json) : undefined;
           },
           hostStorageSet: async (_pluginId, key, value) => {
             if (unloadState.unloaded) {
@@ -1402,7 +1407,10 @@ export async function performPluginReload(
                   throw new Error(`Plugin "${manifest.id}" is unloaded.`);
                 }
                 guard.enforce('runtime', 'register.panel');
-                return panel.renderStructured(width, height);
+                const rendered = await panel.renderStructured(width, height);
+                const page = rendered.structured?.uiHtml;
+                if (css === undefined || page === undefined || page.trim().length === 0) return rendered;
+                return { ...rendered, structured: { ...rendered.structured, uiHtml: pageWithStyleSheet(page, css) } };
               },
               ...(panel.onAction
                 ? {

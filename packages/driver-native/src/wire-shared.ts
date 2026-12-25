@@ -6,7 +6,7 @@ import {
   type DriverSession,
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
@@ -14,7 +14,7 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import type { ReadImage } from '@goodvibes/tools-core';
+import type { PagePart, ReadImage } from '@goodvibes/tools-core';
 import { BUILTIN_PROVIDER_MAP } from './provider-catalog.ts';
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
@@ -48,6 +48,23 @@ export interface NativeProviderEndpoint {
   readonly vertexRegion?: string | undefined;
   readonly resolvedAddresses?: readonly string[] | undefined;
   readonly localOnly?: boolean | undefined;
+  /** A connection of `providers.json`. */
+  readonly isConnection?: boolean | undefined;
+  /** It takes requests without a key. */
+  readonly isKeyless?: boolean | undefined;
+}
+
+/** Whether a request can be sent: there is a key, or none is needed. */
+export function canReach(endpoint: NativeProviderEndpoint): boolean {
+  return Boolean(endpoint.apiKey || endpoint.awsSigV4 || endpoint.localOnly || endpoint.isKeyless) || endpoint.kind === 'ollama';
+}
+
+/**
+ * Proxies and local servers often leave out the event that ends a reply. Theirs is whole when the stream
+ * ends in order; one that breaks off ends with an error.
+ */
+export function mayLackFinalEvent(endpoint: NativeProviderEndpoint): boolean {
+  return endpoint.isConnection === true || endpoint.localOnly === true;
 }
 
 export interface ThinkingBlockRecord {
@@ -76,6 +93,14 @@ export interface ConversationMessage {
   images?: readonly ReadImage[] | undefined;
 }
 
+/** What goes to a model with the text of a message, in this order. */
+export type WirePart = PagePart;
+
+/** A message as it goes to a provider: its files in the form the model gets them. */
+export interface WireMessage extends Omit<ConversationMessage, 'attachments' | 'images'> {
+  parts?: readonly WirePart[] | undefined;
+}
+
 export interface TruncatedToolCallResult {
   readonly id: string;
   readonly role: 'tool';
@@ -85,11 +110,11 @@ export interface TruncatedToolCallResult {
   readonly isError: true;
 }
 
-/** True when a provider stop/finish reason indicates the assistant output hit the token length limit. */
+/** How a provider says that an answer breaks off because it reached its longest length, or the end of the model's window. */
+const CUT_OFF_REASONS: ReadonlySet<string> = new Set(['max_tokens', 'length', 'max_output_tokens', 'model_context_window_exceeded']);
+
 export function isTruncatedStopReason(finishReason: string | undefined): boolean {
-  if (!finishReason) return false;
-  const normalized = finishReason.trim().toLowerCase();
-  return normalized === 'max_tokens' || normalized === 'length' || normalized === 'max_output_tokens';
+  return finishReason !== undefined && CUT_OFF_REASONS.has(finishReason.trim().toLowerCase());
 }
 
 /**
@@ -615,10 +640,15 @@ export function compactConversationHistory(
   ];
 }
 
+/** Reads until the stream ends, or until its last event where a server then leaves the connection open. */
 export async function readSseLines(
   stream: ReadableStream<Uint8Array>,
   onData: (data: string) => void,
-  options?: { readonly maxTotalBytes?: number | undefined },
+  options?: {
+    readonly maxTotalBytes?: number | undefined;
+    /** The last event has come. */
+    readonly isFinished?: (() => boolean) | undefined;
+  },
 ): Promise<{ readonly sawDone: boolean }> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -849,6 +879,11 @@ export async function readSseLines(
       if (buf.length > MAX_SSE_BUFFER_BYTES) {
         throw new Error(`Provider SSE stream exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
       }
+      if (sawDone || options?.isFinished?.()) {
+        finished = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
     }
     return { sawDone };
   } catch (err) {
@@ -959,7 +994,7 @@ export async function readWireJsonResponse(
     throw new ProviderHttpError(`${label} returned an empty response body`, { statusCode: 502 });
   }
   try {
-    return JSON.parse(text) as unknown;
+    return parseJsonExactly(text);
   } catch {
     throw new ProviderHttpError(`${label} returned invalid JSON`, { statusCode: 502 });
   }
@@ -1034,6 +1069,43 @@ export function classifyOpenAiErrorStatus(err?: { readonly status?: unknown; rea
   return 500;
 }
 
+const MAX_ERROR_TEXT_CHARS = 400;
+const ERROR_TEXT_FIELDS = ['error', 'message', 'msg', 'detail', 'details', 'error_description', 'title'];
+
+function errorTextIn(value: unknown, depth = 0): string | undefined {
+  if (typeof value === 'string') return value.trim() || undefined;
+  if (Array.isArray(value)) return errorTextIn(value[0], depth + 1);
+  const record = depth > 4 ? null : asRecord(value);
+  if (!record) return undefined;
+  for (const field of ERROR_TEXT_FIELDS) {
+    const text = errorTextIn(record[field], depth + 1);
+    if (text) return text;
+  }
+  return undefined;
+}
+
+/** What an error answer says, wherever a proxy puts it: in one of several fields, in an HTML page or as plain text. */
+export function readableErrorBody(body: string): string | undefined {
+  const written = body.trim();
+  if (written.startsWith('<')) {
+    const page = /<title[^>]*>([^<]+)</i.exec(written) ?? /<h1[^>]*>([^<]+)</i.exec(written);
+    return page?.[1]?.replace(/\s+/g, ' ').trim().slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
+  }
+  let text: string | undefined;
+  try {
+    text = errorTextIn(JSON.parse(written));
+  } catch {
+    // Plain text
+  }
+  return (text ?? written).slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
+}
+
+/** What a proxy says in an answer that is none, sent as a success and without the `error` the formats have. */
+export function errorInAnswer(answer: Readonly<Record<string, unknown>>, secretValues: readonly string[]): string | undefined {
+  const text = errorTextIn({ message: answer['message'], msg: answer['msg'], detail: answer['detail'] });
+  return text === undefined ? undefined : redactKnownValues(text, secretValues).slice(0, MAX_ERROR_TEXT_CHARS);
+}
+
 export async function buildHttpError(
   label: string,
   resp: Response,
@@ -1045,7 +1117,8 @@ export async function buildHttpError(
   const safeBody = redactKnownValues(rawBody, secretValues);
   const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
   const errorCode = extractErrorCodeFromBody(safeBody);
-  return new ProviderHttpError(`${label} HTTP ${resp.status}: ${safeBody.slice(0, 400)}`, {
+  const shown = safeBody.trimStart().startsWith('<') ? readableErrorBody(safeBody) ?? 'a web page' : safeBody.slice(0, MAX_ERROR_TEXT_CHARS);
+  return new ProviderHttpError(`${label} HTTP ${resp.status}: ${shown}`, {
     statusCode: resp.status,
     body: safeBody,
     retryAfterMs,

@@ -3,7 +3,9 @@
  * and the files that are kept in the conversation.
  */
 import { isDeepStrictEqual } from 'node:util';
-import { fileSizeText, MAX_ATTACHMENT_BYTES, pictureType } from '@goodvibes/contracts';
+import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
+import { mediaTypeOf } from '@goodvibes/documents/pictures';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ReadImage, ToolFile } from '../index.ts';
 
 export interface McpToolResult {
@@ -19,6 +21,7 @@ const PDF = 'application/pdf';
 const EXTENSIONS: Readonly<Record<string, string>> = {
   'image/jpeg': 'jpg',
   'image/svg+xml': 'svg',
+  'image/x-icon': 'ico',
   'audio/mpeg': 'mp3',
   'audio/x-wav': 'wav',
   'text/plain': 'txt',
@@ -57,7 +60,7 @@ function isSaidAlready(structured: unknown, texts: readonly string[]): boolean {
   return texts.some((text) => {
     if (!/^\s*[[{]/.test(text)) return false;
     try {
-      return isDeepStrictEqual(JSON.parse(text), structured);
+      return isDeepStrictEqual(parseJsonExactly(text), structured);
     } catch {
       return false;
     }
@@ -80,8 +83,10 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
       texts.push(`[The tool gave an empty ${kind}${givenName ? `: ${givenName}` : ''}.]`);
       return;
     }
-    const picture = pictureType(bytes);
-    const mimeType = picture ?? (givenType || 'application/octet-stream');
+    // Servers name some kinds wrongly, or not at all.
+    const seenType = mediaTypeOf(bytes);
+    const picture = seenType === PDF ? undefined : seenType;
+    const mimeType = seenType ?? (givenType || 'application/octet-stream');
     const text = picture || kind === 'sound' ? undefined : textIn(bytes);
     const name = givenName || newName(mimeType);
     if (text !== undefined && mimeType !== PDF) {

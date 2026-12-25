@@ -1,4 +1,5 @@
 import type { TerminalEvent } from './compositor.ts';
+import { handleContractChangeKey, leaveContractChange } from './contract-change.ts';
 import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import { handleMailKey, leaveMailPart } from './mail-screen.ts';
@@ -45,6 +46,8 @@ import {
   handleThemeModalKey,
   toggleModuleEntry,
 } from './modal-keys/settings-modules.ts';
+import { handleConnectionKey, leaveConnection } from './connections.ts';
+import { closeLog, followSelectedLog } from './plugin-log.ts';
 import { handleProgramAccountsKey, leaveProgramAccounts } from './program-accounts.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -129,7 +132,7 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
-    if ((wm.kind === 'providers' || wm.kind === 'program-server') && wm.mode === 'sign-in' && !(ev.ctrl && ev.name === 'c')) {
+    if ((wm.kind === 'providers' || wm.kind === 'program-server' || wm.kind === 'mcp') && wm.mode === 'sign-in' && !(ev.ctrl && ev.name === 'c')) {
       cancelShownSignIn(tui, actions, wm);
       return;
     }
@@ -147,10 +150,22 @@ export function handleWorkspaceModalKey(
       leaveProgramAccounts(tui, actions, wm);
       return;
     }
+    if (wm.kind === 'connection' && !(ev.ctrl && ev.name === 'c')) {
+      leaveConnection(tui, actions, wm);
+      return;
+    }
+    if (wm.kind === 'contract-change' && !(ev.ctrl && ev.name === 'c')) {
+      leaveContractChange(tui, actions, wm);
+      return;
+    }
     if (wm.kind === 'permissions' && wm.addingNeverRun && !(ev.ctrl && ev.name === 'c')) {
       wm.addingNeverRun = false;
       wm.neverRunDraft = '';
       actions.renderNow();
+      return;
+    }
+    if (wm.kind === 'plugins' && wm.log?.isOpen && !(ev.ctrl && ev.name === 'c')) {
+      closeLog(tui, actions, wm);
       return;
     }
     if (wm.kind === 'plugins' && wm.confirmAction && !(ev.ctrl && ev.name === 'c')) {
@@ -162,6 +177,7 @@ export function handleWorkspaceModalKey(
     if (wm.kind === 'plugins' && wm.query.length > 0 && !(ev.ctrl && ev.name === 'c')) {
       wm.query = '';
       wm.selectedIndex = 0;
+      followSelectedLog(tui, actions, wm);
       actions.renderNow();
       return;
     }
@@ -259,8 +275,14 @@ export function handleWorkspaceModalKey(
     case 'program-accounts':
       handleProgramAccountsKey(tui, actions, wm, ev, nav);
       return;
+    case 'connection':
+      handleConnectionKey(tui, actions, wm, ev, nav);
+      return;
     case 'program-server':
       handleProgramServerKey(tui, actions, wm, ev, nav);
+      return;
+    case 'contract-change':
+      handleContractChangeKey(tui, actions, wm, ev, nav);
       return;
     case 'permissions':
       handlePermissionsModalKey(tui, actions, wm, ev, nav);

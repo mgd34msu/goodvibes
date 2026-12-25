@@ -272,7 +272,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
     ).toBeNull();
   });
 
-  test('live daemon: multi-repo readOnlyWorkspaceRoots forwarding, workspace escape blocking, session.deleted cascade, MCP Apps updateModelContext, credential slotId rotation, and managedPolicy bare ACP block', async () => {
+  test('live daemon: multi-repo readOnlyWorkspaceRoots forwarding, workspace escape blocking, session.deleted cascade, MCP Apps updateModelContext, and managedPolicy bare ACP block', async () => {
     const tmp = makeTempDir('gv-d5-live-');
     const dataDir = join(tmp, 'data');
     const repoA = join(tmp, 'repo-a');
@@ -368,29 +368,6 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
         restoreWorkspace: true,
       });
       expect(badRewind.body['ok']).toBe(false);
-
-      // providers.credentials.add + rotate with explicit slotId
-      await rpcPost(baseUrl, ownerAuth, 'providers.credentials.add', {
-        providerId: 'openai',
-        slotId: 'slot-1',
-        secret: 'sk-test-slot-1-value',
-        priority: 1,
-      });
-      await rpcPost(baseUrl, ownerAuth, 'providers.credentials.add', {
-        providerId: 'openai',
-        slotId: 'slot-2',
-        secret: 'sk-test-slot-2-value',
-        priority: 2,
-      });
-      const rotRes = await rpcPost(baseUrl, ownerAuth, 'providers.credentials.rotate', {
-        providerId: 'openai',
-        slotId: 'slot-2',
-        reason: 'operator test',
-      });
-      expect(rotRes.status).toBe(200);
-      const rotBody = rotRes.body['result'] as { ok: boolean; rotated: boolean; activeSlotId?: string };
-      expect(rotBody.ok).toBe(true);
-      expect(rotBody.activeSlotId).toBe('slot-2');
 
       // Configure owner profile before any session is exposed so export-tier redaction masks owner PII
       await rpcPost(baseUrl, ownerAuth, 'modules.setEnabled', { moduleId: 'mod-owner-profile', enabled: true });

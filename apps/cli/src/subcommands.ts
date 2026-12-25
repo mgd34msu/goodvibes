@@ -6,13 +6,16 @@ import { createInterface } from 'node:readline';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   FOLDER_WITHOUT_PROJECT,
+  scheduleTimeText,
   type DriverId,
   type FleetNodeRecord,
+  type ListedSchedule,
   type PermissionMode,
   type ProjectRecord,
 } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import { emitUsageError } from './cli-args.ts';
+import { projectToStartIn } from './session-folder.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
@@ -470,7 +473,7 @@ async function startFromFolder<T>(
     return await ensureModuleRpc<T>(client, moduleId, method, { ...params, from: { cwd } });
   } catch (err) {
     if (!(err instanceof Error ? err.message : String(err)).includes(FOLDER_WITHOUT_PROJECT)) throw err;
-    const project = await client.call<{ id: string }>('project.upsert', { name: basename(cwd) || 'workspace', path: cwd });
+    const project = await projectToStartIn(client, cwd);
     return ensureModuleRpc<T>(client, moduleId, method, { ...params, projectId: project.id });
   }
 }
@@ -1268,7 +1271,13 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
     }
-    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false }), 'schedules'));
+    const listed = await ensureModuleRpc<{ readonly schedules: readonly ListedSchedule[]; readonly defaultTimeZone?: string }>(
+      client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false },
+    );
+    printVal(await withProjectNames(client, {
+      ...listed,
+      schedules: listed.schedules.map((s) => ({ ...s, when: scheduleTimeText(s, listed.defaultTimeZone) })),
+    }, 'schedules'));
     return 0;
   }
 

@@ -10,6 +10,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
 } from '@goodvibes/contracts';
+import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
@@ -33,6 +34,7 @@ import {
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
+import { Connections } from './Connections.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
@@ -450,10 +452,10 @@ export function SettingsModal(props: {
   const q =search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const filteredProviders = providers.filter(
-    (p) => !q
+    (p) => !p.isConnection && (!q
       || resolveProviderDisplayName(p).toLowerCase().includes(q)
       || p.id.toLowerCase().includes(q)
-      || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q)),
+      || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q))),
   );
 
   const activeMeta = SETTINGS_SECTION_META[section];
@@ -938,6 +940,18 @@ export function SettingsModal(props: {
                     </div>
                   )}
                 </div>
+                {client && (
+                  <Connections
+                    client={client}
+                    onNotify={onNotify}
+                    onChanged={() => {
+                      const reqHostGen = hostGenRef.current;
+                      void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => {
+                        if (isCurrentHost(client, reqHostGen)) setProviders(r.providers);
+                      }).catch(() => {});
+                    }}
+                  />
+                )}
                 <div className="gv-card">
                   <strong>Built-In Native Providers ({filteredProviders.length})</strong>
                   {filteredProviders.map((p) => (
@@ -948,7 +962,9 @@ export function SettingsModal(props: {
                           {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.apiKeyEnv}</div>}
                         </div>
                         <div className="gv-row">
-                          <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'configured' : 'unconfigured'}</span>
+                          {p.hold
+                            ? <span className="gv-pill gv-pill-warn">{keyHoldLine(p.hold)}</span>
+                            : <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'configured' : 'unconfigured'}</span>}
                           {p.apiKeyEnv && (
                             <button
                               type="button"

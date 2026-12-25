@@ -8,6 +8,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { nameForModels } from '@goodvibes/tools-core';
 
 /**
  * Full prompt-caching capability registry, multi-breakpoint strategy engine,
@@ -721,25 +722,6 @@ export class GeminiExplicitCacheManager {
     this.invalidateByResource(cachedContentName, scope);
   }
 
-  /** Invalidate all cached explicit-cache entries bound to a rotated/revoked Gemini API key slot. */
-  invalidateByApiKey(apiKey: string): number {
-    const trimmed = apiKey.trim();
-    if (!trimmed) return 0;
-    let removed = 0;
-    for (const [k, v] of this.entries.entries()) {
-      if (v.apiKey === trimmed) {
-        this.entries.delete(k);
-        this.seenOnce.delete(k);
-        this.inflight.delete(k);
-        removed += 1;
-      }
-    }
-    if (removed > 0) {
-      this.generation += 1;
-    }
-    return removed;
-  }
-
   clear(): void {
     this.generation += 1;
     this.entries.clear();
@@ -1306,19 +1288,19 @@ export function formatToolLoadoutDeltaNotice(
 ): string {
   const lines: string[] = ['[Tool Loadout Update]'];
   if (delta.toolsAdded.length > 0) {
-    lines.push(`Tools added: ${delta.toolsAdded.join(', ')}`);
+    lines.push(`Tools added: ${delta.toolsAdded.map(nameForModels).join(', ')}`);
     if (addedToolSummaries && addedToolSummaries.length > 0) {
       const byName = new Map(addedToolSummaries.map((t) => [t.name, t.description]));
       for (const name of delta.toolsAdded) {
         const desc = byName.get(name)?.trim();
         if (desc) {
-          lines.push(`- ${name}: ${desc}`);
+          lines.push(`- ${nameForModels(name)}: ${desc}`);
         }
       }
     }
   }
   if (delta.toolsRemoved.length > 0) {
-    lines.push(`Tools removed: ${delta.toolsRemoved.join(', ')}`);
+    lines.push(`Tools removed: ${delta.toolsRemoved.map(nameForModels).join(', ')}`);
   }
   lines.push('Active callable tool availability has been updated accordingly.');
   return lines.join('\n');

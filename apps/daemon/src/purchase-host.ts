@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { PurchaseHost } from '@goodvibes/mod-payments';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 
 /** What the payments module needs of the service: who decides at which level, the question to the user, and how the agent goes on. */
@@ -9,9 +10,12 @@ export function createPurchaseHost(deps: {
   readonly engine: SessionEngine;
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
+  readonly channelReplies: ChannelReplies;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
+  /** Whether a purchase on another machine waits for an answer from the same chat. */
+  readonly isOtherMachineWaiting: () => Promise<boolean>;
 }): PurchaseHost {
   const { engine, sink, live } = deps;
   const isStopped = (): boolean => live.daemonStopped || sink.isClosed();
@@ -32,7 +36,9 @@ export function createPurchaseHost(deps: {
       }
     },
     ask: async ({ sessionId, windowId, text, inReply, isOnlyOne, isRepeated }) => {
-      if (!isRepeated) live.channelManager?.tellOwner(`${text} ${isOnlyOne ? 'Answer "confirm" or "decline".' : 'Several purchases are waiting, so answer in the app.'}`);
+      if (!isRepeated) void deps.isOtherMachineWaiting().then((isOther) => {
+        live.channelManager?.tellOwner(`${text} ${isOnlyOne && !isOther ? 'Answer "confirm" or "decline".' : 'Several purchases are waiting, so answer in the app.'}`);
+      });
       const stops = engine.stopCount(sessionId);
       const answer = await engine.askOwner({
         sessionId,
@@ -68,7 +74,7 @@ export function createPurchaseHost(deps: {
       if (isStopped() || !sink.getSession(sessionId)) return;
       const isUsersOwn = !deps.isTriggerOrigin(sessionId) || engine.isSessionInteractiveOwner(sessionId);
       try {
-        engine.sendMessage(sessionId, text, { explicitOwnerTurn: isUsersOwn });
+        deps.channelReplies.goOn(sessionId, undefined, () => engine.sendMessage(sessionId, text, { explicitOwnerTurn: isUsersOwn }));
       } catch {
         // The session was closed in the meantime; the purchase keeps its state on the Payments page.
       }

@@ -14,7 +14,6 @@ import { ProgramConversations } from './program-conversations.ts';
 const PROGRAM = {
   driverId: DriverIdSchema,
   acpAgentId: z.string().trim().min(1).max(64).optional(),
-  profileId: z.string().min(1).optional(),
 };
 const CONVERSATION = {
   id: z.string().min(1).max(1024),

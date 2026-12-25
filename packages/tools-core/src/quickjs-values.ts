@@ -1,3 +1,4 @@
+import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import type { QuickJSContext, QuickJSHandle } from 'quickjs-emscripten-core';
 
 /**
@@ -15,6 +16,8 @@ const DEFAULT_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
 const DEFAULT_MAX_VALUES = 100_000;
 const MAX_ERROR_NAME_CHARS = 256;
 const MAX_ERROR_MESSAGE_CHARS = 64 * 1024;
+/** Marks the places of `fromJson` that hold the digits of a BigInt. */
+const BIG_PLACE = 4;
 
 /** The sandbox's own functions, fetched before any code of the script can replace them. */
 export interface QuickJsIntrinsics {
@@ -27,11 +30,23 @@ export interface QuickJsIntrinsics {
   readonly dispose: () => void;
 }
 
+/** Whole numbers with more digits than a JavaScript number holds are BigInts in the script, and JSON has them as numbers. */
 const INTRINSICS = `(() => {
   const { isArray } = Array;
-  const { keys } = Object;
+  const { keys, defineProperty } = Object;
   const { parse, stringify } = JSON;
+  const Big = BigInt;
+  const { toString } = BigInt.prototype;
+  const { includes, replace } = String.prototype;
+  const call = Function.prototype.call.bind(Function.prototype.call);
   const odd = [undefined, NaN, Infinity, -Infinity];
+  const bigInJson = /"\\\\u0001(-?[0-9]+)n"/g;
+  const set = (at, name, value) => defineProperty(at, name, { value, writable: true, enumerable: false, configurable: true });
+  set(BigInt.prototype, 'toJSON', function toJSON() { return '\\u0001' + call(toString, this) + 'n'; });
+  set(JSON, 'stringify', (value, replacer, space) => {
+    const text = stringify(value, replacer, space);
+    return typeof text === 'string' && call(includes, text, '"\\\\u0001') ? call(replace, text, bigInJson, '$1') : text;
+  });
   return [isArray, keys, (text) => stringify(text), (text, places) => {
     const value = parse(text);
     const list = parse(places);
@@ -39,7 +54,8 @@ const INTRINSICS = `(() => {
       const path = list[i];
       let at = value;
       for (let k = 1; k < path.length - 1; k += 1) at = at[path[k]];
-      at[path[path.length - 1]] = odd[path[0]];
+      const last = path[path.length - 1];
+      at[last] = path[0] === ${BIG_PLACE} ? Big(at[last]) : odd[path[0]];
     }
     return value;
   }];
@@ -73,15 +89,17 @@ export function assertQuickJsAllocated(ctx: QuickJSContext, handle: QuickJSHandl
   return handle;
 }
 
-/** Places of `fromJson`: which value of `odd` belongs there, then the way to it. */
+/** Places of `fromJson`: which value of `odd` belongs there or `BIG_PLACE`, then the way to it. */
 type OddPlace = readonly [number, ...(string | number)[]];
 
 /** Makes a value in the script that the script can use and change like one of its own. */
-export function toQuickJsValue(ctx: QuickJSContext, value: unknown, intrinsics: QuickJsIntrinsics): QuickJSHandle {
+export function toQuickJsValue(ctx: QuickJSContext, given: unknown, intrinsics: QuickJsIntrinsics): QuickJSHandle {
+  const value = toScriptValue(given);
   if (value === undefined) return ctx.undefined;
   if (value === null) return ctx.null;
   if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
   if (typeof value === 'number') return assertQuickJsAllocated(ctx, ctx.newNumber(value));
+  if (typeof value === 'bigint') return assertQuickJsAllocated(ctx, ctx.newBigInt(value));
   if (typeof value !== 'object') {
     const text = String(value);
     // The direct way ends at the first NUL.
@@ -98,6 +116,7 @@ export function toQuickJsValue(ctx: QuickJSContext, value: unknown, intrinsics: 
       return null;
     }
     if (typeof v === 'number') return v;
+    if (typeof v === 'bigint') places.push([BIG_PLACE, ...path]);
     if (typeof v !== 'object') return String(v);
     if (ancestors.has(v)) return '[Circular]';
     if (path.length >= MAX_DEPTH) throw new Error(`The value is nested more than ${MAX_DEPTH} levels deep`);
@@ -168,7 +187,7 @@ export function readQuickJsLength(ctx: QuickJSContext, handle: QuickJSHandle): n
 
 const count = (n: number): string => n.toLocaleString('en-US');
 
-/** Copies a value out of the script. */
+/** Copies a value out of the script. A BigInt is a number with all its digits, see `LongNumber`. */
 export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, options: QuickJsReadOptions = {}): unknown {
   const { intrinsics, checkRunning } = options;
   const maxStringChars = options.maxStringChars ?? DEFAULT_MAX_STRING_CHARS;
@@ -300,7 +319,7 @@ export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, opt
       if (kind === 'boolean') return ctx.sameValue(current, ctx.true);
       if (kind === 'number') return ctx.getNumber(current);
       if (kind === 'string') return readText(current);
-      if (kind === 'bigint') return ctx.getBigInt(current).toString();
+      if (kind === 'bigint') return fromScriptValue(ctx.getBigInt(current));
       if (kind !== 'object') return undefined;
       if (ctx.sameValue(current, ctx.null)) return null;
       if (ancestors.length >= MAX_DEPTH) {

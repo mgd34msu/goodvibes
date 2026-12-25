@@ -58,6 +58,8 @@ export interface CodeRange {
 export interface NamedScopes {
   readonly functions?: readonly CodeRange[] | undefined;
   readonly classes?: readonly CodeRange[] | undefined;
+  /** The file has syntax errors, so what is found may reach too far. */
+  readonly isBroken?: boolean | undefined;
 }
 
 const FUNCTION_KINDS = ['function_declaration', 'generator_function_declaration', 'function_expression', 'generator_function', 'method_definition', 'variable_declarator'];
@@ -101,6 +103,8 @@ export async function findNamedScopes(
   } catch {
     return undefined;
   }
+  // What the parser puts in for something missing, such as a closing brace, is empty.
+  const isBroken = nodesOfKind(root, 'ERROR').length > 0 || root.findAll({ rule: { regex: '^$' } }).length > 0;
   const rangesOf = (kinds: readonly string[], name: string): readonly CodeRange[] | undefined => {
     const ranges = kinds
       .flatMap((kind) => nodesOfKind(root, kind))
@@ -108,9 +112,10 @@ export async function findNamedScopes(
         && (node.kind() !== 'variable_declarator' || FUNCTION_VALUE_KINDS.has(node.field('value')?.kind())))
       .map((node) => wholeDeclaration(content, node));
     // In a file with syntax errors a function may be missing from the tree.
-    return ranges.length === 0 && nodesOfKind(root, 'ERROR').length > 0 ? undefined : ranges;
+    return ranges.length === 0 && isBroken ? undefined : ranges;
   };
   return {
+    isBroken,
     functions: names.functionName ? rangesOf(FUNCTION_KINDS, names.functionName) : undefined,
     classes: names.className ? rangesOf(CLASS_KINDS, names.className) : undefined,
   };

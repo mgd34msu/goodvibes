@@ -97,6 +97,10 @@ const findSystemFile = (): string => {
   return systemFile;
 };
 
+/** Whether Git leaves out the settings of the computer in this environment, and whatever stands in their place. */
+export const isWithoutSystemGitSettings = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  !/^(?:|0+|false|no|off)$/i.test(env['GIT_CONFIG_NOSYSTEM'] ?? '');
+
 /** Where a person's own settings are, in the order Git reads them. */
 export function gitSettingsFiles(home: string): readonly string[] {
   return [join(process.env['XDG_CONFIG_HOME']?.trim() || join(home, '.config'), 'git', 'config'), join(home, '.gitconfig')];

@@ -47,9 +47,15 @@ export interface McpServerPolicyCheck {
     readonly additionalWorkspaceRoots?: readonly string[] | undefined;
     readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
     readonly projectId?: string | undefined;
-  }):
-    | Promise<{ readonly allowed: boolean; readonly reason?: string; readonly isolateNetwork?: boolean | undefined }>
-    | { readonly allowed: boolean; readonly reason?: string; readonly isolateNetwork?: boolean | undefined };
+  }): Promise<McpServerPolicyDecision> | McpServerPolicyDecision;
+}
+
+export interface McpServerPolicyDecision {
+  readonly allowed: boolean;
+  readonly reason?: string;
+  readonly isolateNetwork?: boolean | undefined;
+  /** Nothing may be written, as in plan mode. */
+  readonly isReadOnlySession?: boolean | undefined;
 }
 
 export interface McpToolResultNotification {

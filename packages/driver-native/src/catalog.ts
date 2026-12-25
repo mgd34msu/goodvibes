@@ -444,8 +444,11 @@ export interface ResolvedContextWindow {
   readonly origin: string;
 }
 
+/** Up to version 2, `observed` could hold the length of a refused request in the place of the model's limit. */
+const FIRST_VERSION_WITH_TRUE_LIMITS = 3;
+
 interface PersistedContextWindowState {
-  readonly version: 2;
+  readonly version: typeof FIRST_VERSION_WITH_TRUE_LIMITS;
   readonly overrides: Record<string, number>;
   readonly observed: Record<string, number>;
   readonly accepted: Record<string, number>;
@@ -476,11 +479,11 @@ const bareModelName = (model: string): string =>
   normalizedAnthropicCapKey(model.replace(/@default$/, '').replace(/:[a-z]+$/i, '')).replace(/^.*\//, '');
 
 /** Looks a model up in a downloaded list: as its provider has it, else as its maker has it. A local server decides by itself. */
-export function listedLimits(
-  models: ReadonlyArray<ModelLimits & { readonly id: string; readonly provider: string }>,
-): (model: string) => ModelLimits | undefined {
-  const byId = new Map<string, ModelLimits>();
-  const byMaker = new Map<string, ModelLimits>();
+export function listedModels<E extends { readonly id: string; readonly provider: string }>(
+  models: readonly E[],
+): (model: string) => { readonly entry: E; readonly isOfMaker: boolean } | undefined {
+  const byId = new Map<string, E>();
+  const byMaker = new Map<string, E>();
   for (const entry of models) {
     byId.set(entry.id.toLowerCase(), entry);
     const name = bareModelName(entry.id);
@@ -489,7 +492,9 @@ export function listedLimits(
   return (rawModel) => {
     const { provider, model } = splitModelKey(rawModel);
     if (provider && (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:') || provider.startsWith('local-endpoint-'))) return undefined;
-    return byId.get(`${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase()) ?? byMaker.get(bareModelName(model));
+    const own = byId.get(`${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase());
+    const entry = own ?? byMaker.get(bareModelName(model));
+    return entry && { entry, isOfMaker: own === undefined };
   };
 }
 
@@ -516,12 +521,14 @@ export class ContextWindowRegistry {
   private hydrateFromDisk(): void {
     if (!this.persistPath || !existsSync(this.persistPath)) return;
     try {
-      const raw = JSON.parse(readFileSync(this.persistPath, 'utf8')) as Partial<PersistedContextWindowState>;
+      const raw = JSON.parse(readFileSync(this.persistPath, 'utf8')) as Partial<Omit<PersistedContextWindowState, 'version'>> & { readonly version?: number };
+      const hasTrueLimits = (raw.version ?? 0) >= FIRST_VERSION_WITH_TRUE_LIMITS;
       for (const [k, v] of Object.entries(raw.overrides ?? {})) {
         const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
         if (clamped !== null) this.overrides.set(k, clamped);
       }
-      for (const [k, v] of Object.entries(raw.observed ?? {})) {
+      // The provider says it again with its next refusal.
+      for (const [k, v] of Object.entries((hasTrueLimits ? raw.observed : undefined) ?? {})) {
         const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
         if (clamped !== null) this.observed.set(k, clamped);
       }
@@ -541,7 +548,7 @@ export class ContextWindowRegistry {
   private persist(): void {
     if (!this.persistPath) return;
     const payload: PersistedContextWindowState = {
-      version: 2,
+      version: FIRST_VERSION_WITH_TRUE_LIMITS,
       overrides: Object.fromEntries(this.overrides),
       observed: Object.fromEntries(this.observed),
       accepted: Object.fromEntries(this.accepted),

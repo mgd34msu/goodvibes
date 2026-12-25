@@ -2,7 +2,7 @@ import { extname } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
-import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type NamedScopes } from './code-scopes.ts';
+import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type CodeRange, type NamedScopes } from './code-scopes.ts';
 
 export { AST_GREP_LANG_BY_EXTENSION } from './code-scopes.ts';
 
@@ -464,6 +464,97 @@ function skipBalancedDelimiter(content: string, pos: number, openCh: string, clo
   return -1;
 }
 
+/** Past the block that opens at `pos`, or the end of the file when its closing brace is missing. */
+function skipBlock(content: string, pos: number): number {
+  if (content[pos] !== '{') return -1;
+  const end = skipBalancedDelimiter(content, pos, '{', '}');
+  return end < 0 ? content.length : end;
+}
+
+/** Past the string, comment or regular expression that starts at `pos`, or past one character. */
+function skipToken(content: string, pos: number): number {
+  const past = skipStringOrComment(content, pos);
+  return Math.max(pos + 1, past === pos && content[pos] === '/' ? skipRegexLiteral(content, pos) : past);
+}
+
+function hasUnmatchedBrace(content: string): boolean {
+  let i = 0;
+  while (i < content.length) {
+    if (content[i] === '}') return true;
+    i = content[i] === '{' ? skipBalancedDelimiter(content, i, '{', '}') : skipToken(content, i);
+    if (i < 0) return true;
+  }
+  return false;
+}
+
+/** A line that begins like this ends a block or goes on with an expression. */
+const CONTINUING_LINE = /[{})\];,.?:&|+\-=>/]/;
+const NEXT_FUNCTION = /(?:(?:export|default|declare|abstract|final|async|public|private|protected|static|override|get|set)[ \t]+)*(?:(?:function|class)\b|(?:const|let|var)[ \t]+[\w$]+[^=\n]{0,300}=[ \t]*(?:async\b[ \t]*)?(?:function\b|[\w$]+[ \t]*=>|[(<][^\n]{0,300}=>)|(?!(?:if|for|while|switch|catch|with)\b)[*#]?[\w$]+[ \t]*\([^;\n]{0,300}\)[^;=\n]{0,300}\{)/y;
+
+/**
+ * Where a function or class ends at the latest when braces are missing in the file: at the next line that stands as far left
+ * as its first one, with the comment above it. If its own lines are not indented, that is where the next function begins.
+ */
+function latestEnd(content: string, start: number): number {
+  const indentAt = (lineStart: number): { readonly width: number; readonly first: number } => {
+    let width = 0;
+    let first = lineStart;
+    while (content[first] === ' ' || content[first] === '\t') {
+      width += content[first] === '\t' ? 4 : 1;
+      first += 1;
+    }
+    return { width, first };
+  };
+  const own = indentAt(content.lastIndexOf('\n', start - 1) + 1).width;
+  let isIndented: boolean | undefined;
+  let commentAt: number | undefined;
+  let i = start;
+  while (i < content.length) {
+    if (content[i] !== '\n') {
+      const next = skipToken(content, i);
+      // A comment to the end of the line takes the line end with it.
+      i = content.startsWith('//', i) && content[next - 1] === '\n' ? next - 1 : next;
+      continue;
+    }
+    const { width, first } = indentAt(i + 1);
+    const lineStart = i + 1;
+    i = first;
+    const ch = content[first];
+    if (ch === undefined || ch === '\n' || ch === '\r') continue;
+    if (content.startsWith('//', first) || content.startsWith('/*', first)) {
+      if (width <= own) commentAt ??= lineStart;
+      continue;
+    }
+    if (width <= own && !CONTINUING_LINE.test(ch)) {
+      isIndented ??= false;
+      NEXT_FUNCTION.lastIndex = first;
+      if (isIndented || NEXT_FUNCTION.test(content)) return commentAt ?? lineStart;
+    } else if (width > own) {
+      isIndented ??= true;
+    }
+    commentAt = undefined;
+  }
+  return commentAt ?? content.length;
+}
+
+/** Takes the range of a function or class with braces; with a brace missing in the file, no more than what is its own. */
+function blockRangesTo(content: string, push: (start: number, end: number) => void): (start: number, end: number) => void {
+  let isBroken: boolean | undefined;
+  return (start, end) => {
+    isBroken ??= hasUnmatchedBrace(content);
+    push(start, isBroken || end === content.length ? Math.min(end, latestEnd(content, start)) : end);
+  };
+}
+
+/** What the syntax tree says about functions and classes. In a broken file it can take the next one in as well. */
+async function namedScopesOf(content: string, spec: EditSpec): Promise<NamedScopes | undefined> {
+  const found = await findNamedScopes(content, spec.path, { functionName: spec.hints?.in_function, className: spec.hints?.in_class });
+  if (!found?.isBroken) return found;
+  const limited = (ranges: readonly CodeRange[] | undefined): readonly CodeRange[] | undefined =>
+    ranges?.map(({ start, end }) => ({ start, end: Math.min(end, latestEnd(content, start)) }));
+  return { functions: limited(found.functions), classes: limited(found.classes) };
+}
+
 /**
  * Advance past a TypeScript type annotation starting right after `:`,
  * handling nested `{}` object types, `<...>` generics, `(...)` function/grouped types,
@@ -644,6 +735,12 @@ function findPythonDefEnd(content: string, anchorIdx: number, colonPos: number):
     }
     if (ch === '(' || ch === '[' || ch === '{') depth += 1;
     else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === '\n' && depth > 0) {
+      // No function begins within brackets: one of them is not closed.
+      const next = /[ \t]*(?:@|(?:async[ \t]+)?def[ \t]+\w+[ \t]*\(|class[ \t]+\w+[ \t]*[(:])/y;
+      next.lastIndex = i + 1;
+      if (next.test(content) && (content.slice(i + 1, next.lastIndex).match(/^[ \t]*/)?.[0] ?? '').length <= baseIndent) return commentAt ?? i + 1;
+    }
     else if (ch === '\n' && depth === 0) {
       let first = i + 1;
       while (content[first] === ' ' || content[first] === '\t') first += 1;
@@ -677,7 +774,7 @@ function findFunctionBodyEndAfterSignature(content: string, afterNamePos: number
     pos = skipTsTypeAnnotation(content, pos + 1, '{');
     if (pos < 0) return -1;
   }
-  return skipBalancedDelimiter(content, pos, '{', '}');
+  return skipBlock(content, pos);
 }
 
 function findFunctionScopeRanges(
@@ -694,13 +791,14 @@ function findFunctionScopeRanges(
       ranges.push({ start, end });
     }
   };
+  const pushBlock = blockRangesTo(content, pushRange);
 
   // 1. `function foo(...)` declarations (including async / generator / export)
   const fnDeclRe = new RegExp(`\\bfunction(?:\\s*\\*\\s*|\\s+)${fnName}\\b`, 'g');
   let m: RegExpExecArray | null;
   while ((m = fnDeclRe.exec(content)) !== null) {
     const end = findFunctionBodyEndAfterSignature(content, m.index + m[0].length);
-    if (end >= 0) pushRange(m.index, end);
+    if (end >= 0) pushBlock(m.index, end);
   }
 
   // 2. `const|let|var foo = (...) => ...` or `const foo = function(...) { ... }`
@@ -723,7 +821,7 @@ function findFunctionScopeRanges(
         while (pos < content.length && /[A-Za-z0-9_$]/.test(content[pos]!)) pos += 1;
       }
       const end = findFunctionBodyEndAfterSignature(content, pos);
-      if (end >= 0) pushRange(m.index, end);
+      if (end >= 0) pushBlock(m.index, end);
       continue;
     }
     // Arrow function: optional `<T>`, then `(...)` or single param identifier, optional `: ReturnType`, then `=>`
@@ -748,8 +846,8 @@ function findFunctionScopeRanges(
     if (content[pos] !== '=' || content[pos + 1] !== '>') continue;
     pos = skipWsAndComments(content, pos + 2);
     // An expression-bodied arrow function is bound strictly to its own expression so we never swallow a subsequent block
-    const end = content[pos] === '{' ? skipBalancedDelimiter(content, pos, '{', '}') : findExpressionArrowEnd(content, pos);
-    if (end > pos) pushRange(m.index, end);
+    const end = content[pos] === '{' ? skipBlock(content, pos) : findExpressionArrowEnd(content, pos);
+    if (end > pos) pushBlock(m.index, end);
   }
 
   // 3. Python `def foo(...):`
@@ -784,7 +882,7 @@ function findFunctionScopeRanges(
       const start = m.index + (m[0].length - m[1]!.length);
       const afterName = m.index + m[0].length;
       const end = findFunctionBodyEndAfterSignature(content, afterName);
-      if (end >= 0) pushRange(start, end);
+      if (end >= 0) pushBlock(start, end);
     }
   }
 
@@ -809,6 +907,7 @@ function findClassScopeRanges(
       ranges.push({ start, end });
     }
   };
+  const pushBlock = blockRangesTo(content, pushRange);
 
   let pos = 0;
   while (pos < content.length) {
@@ -861,8 +960,7 @@ function findClassScopeRanges(
             continue;
           }
           if (h === '{') {
-            const end = skipBalancedDelimiter(content, p, '{', '}');
-            if (end >= 0) pushRange(pos, end);
+            pushBlock(pos, skipBlock(content, p));
             pos = p;
             break;
           }
@@ -1222,7 +1320,7 @@ export async function computeSingleEdit(
   const whitespaceSensitive = spec.match?.whitespace_sensitive !== false;
   const multiline = spec.match?.multiline === true;
 
-  const scopes = await findNamedScopes(content, spec.path, { functionName: spec.hints?.in_function, className: spec.hints?.in_class });
+  const scopes = await namedScopesOf(content, spec);
 
   // 1. Structural `ast_pattern` via `@ast-grep/napi`
   if (mode === 'ast_pattern') {

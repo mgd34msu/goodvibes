@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
+  addIgnoredFiles,
   CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
   createTempCheckpointIndexDir,
   createWorktree,
   execHardenedGit,
+  listIgnoredTrackedFiles,
   listUntrackedRepositories,
   markProductWorktree,
   removeManagedWorktree,
@@ -249,7 +251,7 @@ async function foldersLeftBehind(
 async function withTemporaryIndex<T>(
   worktree: string,
   c: VcsContainmentOptions,
-  use: (options: GitExecOptions) => Promise<T>,
+  use: (options: GitExecOptions, dir: string) => Promise<T>,
 ): Promise<T> {
   const dir = await createTempCheckpointIndexDir(worktree, c);
   try {
@@ -259,7 +261,7 @@ async function withTemporaryIndex<T>(
       extraRwBinds: [dir],
       exactFiles: true,
       timeoutMs: LONG_GIT_TIMEOUT_MS,
-    });
+    }, dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -282,6 +284,16 @@ interface CommittedWorktree {
   readonly staged: StoredFiles | undefined;
 }
 
+/** False only for a file that is there and can't be read. */
+function isReadable(path: string): boolean {
+  try {
+    if (lstatSync(path).isFile()) accessSync(path, constants.R_OK);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
 const quoted = (names: readonly string[]): string => names.map((name) => `"${name}"`).join(', ');
 
 /** Commits the files and what is staged on top of HEAD, without touching the user's branch, list of staged files or files. */
@@ -295,7 +307,10 @@ async function commitWorktree(
   const left = await foldersLeftBehind(worktree, leaveOut, c);
   const warnings = [...left.warnings];
 
-  const files = await withTemporaryIndex(worktree, c, async (options) => {
+  // Staged all the same with `git add -f`: Git passes over them when it adds the files as they are now.
+  const ignored = (await listIgnoredTrackedFiles(worktree, c))
+    .filter((path) => !left.folders.some((folder) => path.startsWith(`${folder}/`)));
+  const files = await withTemporaryIndex(worktree, c, async (options, dir) => {
     if (headSha) await gitOutput(worktree, ['read-tree', headSha], 'read the last commit', options);
     const excluded = left.folders.map((folder) => `:(top,exclude,literal)${folder}`);
     const added = await execHardenedGit(
@@ -306,8 +321,10 @@ async function commitWorktree(
     const unreadable = new Set([...added.stderr.matchAll(
       /^(?:error: open\("(.+)"\)|error: unable to index file '(.+)'|warning: could not open directory '(.+?)\/?')/gm,
     )].map((match) => match[1] ?? match[2] ?? match[3]!));
+    if (unreadable.size === 0 && !added.ok) throw new Error(`Git could not store the files: ${added.stderr.trim() || added.stdout.trim()}`);
+    for (const path of ignored) if (!isReadable(join(worktree, path))) unreadable.add(path);
     if (unreadable.size > 0) warnings.push(`Could not be read, so it stays behind: ${quoted([...unreadable])}.`);
-    else if (!added.ok) throw new Error(`Git could not store the files: ${added.stderr.trim() || added.stdout.trim()}`);
+    await addIgnoredFiles(worktree, ignored.filter((path) => !unreadable.has(path)), dir, options);
     return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), headSha, c);
   });
 

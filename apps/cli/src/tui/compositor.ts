@@ -1,6 +1,6 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
+import { approvalChoices, approvalDetailLabel, formatElapsed } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -49,7 +49,6 @@ import {
   type TuiThemePalette,
   type TuiThemeTokens,
 } from './themes.ts';
-import { formatElapsed } from './tool-words.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, TranscriptWrapCache, type TranscriptRow, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
 
@@ -1027,7 +1026,7 @@ export interface CompositorRenderState {
   readonly secretPrompt?: SecretPromptRow | undefined;
   readonly queued: readonly QueuedMessageRecord[];
   readonly fleetPaneOpen: boolean;
-  readonly fleetNodes: readonly FleetNodeRecord[];
+  readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
   readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
   /** Why no message can be sent now, and what to do. */
   readonly trouble?: string | undefined;

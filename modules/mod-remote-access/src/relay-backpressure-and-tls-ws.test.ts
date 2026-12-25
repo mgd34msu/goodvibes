@@ -365,7 +365,7 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
     ).rejects.toThrow(/restricted host/i);
   });
 
-  test('#33: RelayDaemonRegistration honors outbound getBufferedAmount/onDrain backpressure so DaemonStreamPump enforces its chunk cap', async () => {
+  test('#33: RelayDaemonRegistration honors outbound getBufferedAmount/onDrain backpressure: a stream is read no further than one frame ahead and loses nothing', async () => {
     const { identity } = await generateRelayIdentity();
     const srv = new RelayServer();
     const dPair = createMemoryRelaySocketPair('127.0.0.1');
@@ -395,24 +395,21 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
       onDrain: (cb) => { drainCbs.push(cb); },
     };
 
-    let releaseProducer!: () => void;
-    const producerGate = new Promise<void>((resolve) => { releaseProducer = resolve; });
+    const chunkBytes = 100 * 1024;
+    let chunksRead = 0;
     const reg = new RelayDaemonRegistration({
       identity,
       maxOutboundBufferedBytes: 64,
       dispatchLocalRequest: async () => ({
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
-        streamMaxChunks: 2,
         stream: (async function* () {
           pauseSending = true;
-          yield new TextEncoder().encode('chunk-0-trips-buffer');
-          await hitBackpressure;
-          // While socket is backpressured, enqueue 5 chunks into a maxChunks=2 pump -> overflows!
-          for (let i = 1; i <= 5; i += 1) {
-            yield new TextEncoder().encode(`chunk-${i}`);
+          for (let i = 0; i < 20; i += 1) {
+            chunksRead += 1;
+            yield new Uint8Array(chunkBytes).fill(i);
+            if (i === 0) await hitBackpressure;
           }
-          await producerGate;
         })(),
       }),
     });
@@ -428,39 +425,20 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
     });
     await tunnel.connect();
 
-    let overflowCount = 0;
-    const receivedChunks: string[] = [];
-    let resolveDone!: () => void;
-    const streamDone = new Promise<void>((resolve) => { resolveDone = resolve; });
-
-    const reqPromise = tunnel.request({
-      method: 'GET',
-      path: '/events',
-      stream: {
-        onData: (chunk) => {
-          receivedChunks.push(new TextDecoder().decode(chunk));
-        },
-        onOverflow: (dropped) => {
-          overflowCount += dropped;
-        },
-      },
-    }).then(() => resolveDone());
-
+    const response = tunnel.request({ method: 'GET', path: '/events' });
     await hitBackpressure;
-    // Allow microtasks for producer to yield chunks 1..5 into DaemonStreamPump while sendQueue waits on drain
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    // Enough turns for all 20 chunks, if they were read while the line is full
+    for (let turn = 0; turn < 500; turn += 1) await Promise.resolve();
+    expect(chunksRead).toBeLessThan(8);
 
-    // Release backpressure & producer
     pauseSending = false;
     simulatedBuffered = 0;
     for (const cb of drainCbs) cb();
-    releaseProducer();
 
-    await Promise.all([reqPromise, streamDone]);
-    expect(receivedChunks[0]).toBe('chunk-0-trips-buffer');
-    expect(overflowCount).toBeGreaterThan(0);
+    const { body } = await response;
+    expect(chunksRead).toBe(20);
+    expect(body.byteLength).toBe(20 * chunkBytes);
+    expect(Array.from({ length: 20 }, (_, i) => body[i * chunkBytes])).toEqual(Array.from({ length: 20 }, (_, i) => i));
 
     tunnel.close();
     reg.stop();

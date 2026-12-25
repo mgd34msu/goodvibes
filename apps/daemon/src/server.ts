@@ -143,6 +143,7 @@ import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
+import { KeptDatabases } from './kept-database.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
@@ -292,6 +293,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
+    let keptDatabases: KeptDatabases | undefined;
     if (dbPath !== ':memory:') {
       if (!options.checkStartOnly) {
         const undone = await checkout?.goBackFromCrashes(dataDir, bootRollback).catch((err) => {
@@ -324,6 +326,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       if (bootAttempt?.rolledBack) {
         throw new BootRollbackTriggeredError(bootAttempt);
       }
+      // A trial start may be undone, so it leaves them alone.
+      if (!options.checkStartOnly) keptDatabases = new KeptDatabases(dbPath);
       // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
       // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
       try {
@@ -349,6 +353,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const sink = new EventSink(dbPath, { dataDir });
     cleanupRefs.sink = sink;
     runDaemonMigrations(sink);
+    keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash
     const { cutOffTurns } = sink.recoverInterruptedWork();
     const sharedCardRedactor = new CardMaterialRedactor();
@@ -1609,6 +1614,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         createContainedOptInModule,
         secretValuesProvider,
       });
+      // Not every module writes down the updates of its tables.
+      keptDatabases?.takeOver(sink.db);
 
       // Load installed sandboxed third-party plugins (fail-safe: per-plugin quarantine/errors never crash daemon)
       await pluginHost.loadAll();

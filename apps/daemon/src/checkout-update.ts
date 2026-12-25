@@ -8,6 +8,7 @@ import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import { BootRollbackCoordinator, CRASH_LOOP_WINDOW_MS, type BootReceipt } from './boot-rollback.ts';
+import { whatIsKept } from './kept-database.ts';
 import {
   byHand,
   CHECK_START_ENV,
@@ -331,17 +332,21 @@ export class CheckoutUpdate {
   private async goBack(plan: UpdatePlan, bootRollback: BootRollbackCoordinator, mayTouchData: boolean, wasCutOff: boolean): Promise<string> {
     const { old, newest, begun, why } = plan;
     const isRollback = why?.kind === 'rollback';
+    let kept = '';
     try {
       this.write(plan);
       await this.goBackTo(plan, wasCutOff);
-      // What was done with a version that ran stays, unless the old one cannot read it.
-      if (mayTouchData) bootRollback.restoreDbBackupSince(begun, { onlyWhenChanged: isRollback });
+      if (mayTouchData) {
+        if (isRollback) kept = ` ${whatIsKept(bootRollback.putDbBackSince(begun, newest.label), old.label)}`;
+        // A trial start has done nothing that has to stay.
+        else bootRollback.restoreDbBackupSince(begun);
+      }
       await this.flush(plan.dataDir);
     } catch (err) {
       return this.tell(bootRollback, 'update-error', `${why?.message}. Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`);
     }
     if (isRollback) bootRollback.rejectCheckout(newest.label);
-    const told = this.tell(bootRollback, why?.kind ?? 'update-error', `${why?.message}. ${old.label} is back.`);
+    const told = this.tell(bootRollback, why?.kind ?? 'update-error', `${why?.message}. ${old.label} is back.${kept}`);
     await this.cleanUp();
     return told;
   }

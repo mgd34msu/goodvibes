@@ -495,7 +495,6 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(src).toContain('Shell ${prev.length + 1}');
     expect(src).toContain('spawningDelegateRef');
     expect(src).toContain('savingCheckpointRef');
-    expect(src).toContain('committingGitRef');
     expect(src).toContain('creatingWorktreeRef');
     expect(src).toContain('creatingPrRef');
     // Fleet steer input clears inside .then, not optimistically before turn.steer

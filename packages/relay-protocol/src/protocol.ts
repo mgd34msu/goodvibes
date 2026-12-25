@@ -29,6 +29,13 @@ export const RELAY_PIPE_ID_BYTES = 16;
 export const MAX_RELAY_HANDSHAKE_FRAME_BYTES = 128;
 export const DEFAULT_MAX_RELAY_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_RELAY_CONTROL_FRAME_BYTES = 64 * 1024;
+/** What a relay passes on in each direction of one connection. It closes the connection when more comes. */
+export const RELAY_PIPE_BYTES_PER_SECOND = 16 * 1024 * 1024;
+/** A client that has read this much more tells the service how much it has read, and the service sends no faster than that. */
+export const RELAY_READ_REPORT_BYTES = 128 * 1024;
+/** Both sides count a frame as at least this much, so that a client is never sent more small ones than it can keep waiting. */
+const MIN_FRAME_CHARGE_BYTES = 8 * 1024;
+export const relayFrameCharge = (frameBytes: number): number => Math.max(MIN_FRAME_CHARGE_BYTES, frameBytes);
 export const RELAY_PAIRING_PREFIX = 'gvrelay1.';
 
 export const RELAY_VIA_HEADER = 'x-goodvibes-via-relay';
@@ -441,7 +448,13 @@ export function tunnelFragmentRawChunkBytes(maxMessageBytes: number): number {
   return Math.max(1024, Math.floor(((limit - 256) * 3) / 4));
 }
 
-export type RelayTunnelMessage =
+/**
+ * `readReports` on a request says that the client can tell what it has read; on a message of the service it asks for it.
+ * Neither side sends `read` to one that doesn't know it.
+ */
+export type RelayTunnelMessage = RelayTunnelMessageKind & { readonly readReports?: true | undefined };
+
+type RelayTunnelMessageKind =
   | {
       readonly kind: 'request';
       readonly id: string;
@@ -451,6 +464,8 @@ export type RelayTunnelMessage =
       readonly bodyBase64?: string | undefined;
     }
   | { readonly kind: 'request-cancel'; readonly id: string }
+  /** The charges of all frames that the client has read since the handshake. */
+  | { readonly kind: 'read'; readonly id: string; readonly total: number }
   | {
       readonly kind: 'response';
       readonly id: string;
@@ -569,7 +584,11 @@ export function decodeTunnelMessage(
   if (typeof kind !== 'string' || typeof id !== 'string' || id.length === 0 || id.length > 256) {
     throw new Error('Malformed relay tunnel message: invalid kind or id');
   }
+  const message = decodeMessageOfKind(kind, id, rec);
+  return rec['readReports'] === true ? { ...message, readReports: true } : message;
+}
 
+function decodeMessageOfKind(kind: string, id: string, rec: Record<string, unknown>): RelayTunnelMessage {
   switch (kind) {
     case 'request': {
       const method = rec['method'];
@@ -597,6 +616,13 @@ export function decodeTunnelMessage(
     }
     case 'request-cancel':
       return { kind: 'request-cancel', id };
+    case 'read': {
+      const total = rec['total'];
+      if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) {
+        throw new Error('Malformed relay tunnel read: invalid total');
+      }
+      return { kind: 'read', id, total };
+    }
     case 'response': {
       const status = rec['status'];
       const bodyBase64 = rec['bodyBase64'];

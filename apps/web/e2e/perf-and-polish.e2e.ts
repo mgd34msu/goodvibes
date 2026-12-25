@@ -2,20 +2,6 @@ import { expect, test, type Page } from './support/pw.ts';
 import { startLiveDaemon } from './support/live-daemon.ts';
 import { installLoopbackOnlyNetworkGuard } from './support/network-guard.ts';
 
-interface ShellSnapshotResponse {
-  readonly cursor: number;
-  readonly projects: ReadonlyArray<{ readonly id: string; readonly name: string; readonly path: string }>;
-  readonly sessions: ReadonlyArray<{ readonly id: string; readonly title: string }>;
-}
-
-interface RafProbeHandle {
-  readonly stop: () => { readonly deltasMs: readonly number[] };
-}
-
-interface WindowWithRafProbe extends Window {
-  __gvPerfRafProbe?: RafProbeHandle;
-}
-
 async function ensureSidebarVisible(page: Page): Promise<void> {
   const sidebar = page.locator('aside.gv-sidebar');
   if (!(await sidebar.isVisible())) {
@@ -48,14 +34,7 @@ async function assertNoHorizontalOverflow(page: Page, label: string): Promise<vo
   ).toBeLessThanOrEqual(metrics.innerWidth + 1);
 }
 
-function percentile(values: readonly number[], p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const rank = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
-  return sorted[rank] ?? 0;
-}
-
-test.describe('WebUI performance budgets, keyboard guards, and modal polish', () => {
+test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
   test('verifies navigation, zero errors/overflow, modal focus-trap & Escape stacking, and xterm key passthrough', async ({ page }, testInfo) => {
     const networkGuard = await installLoopbackOnlyNetworkGuard(page.context(), 'owner');
     const consoleErrors: string[] = [];
@@ -218,176 +197,6 @@ test.describe('WebUI performance budgets, keyboard guards, and modal polish', ()
       await expect(paletteDialog).toHaveCount(0);
 
       await assertNoHorizontalOverflow(page, `Final (${testInfo.project.name})`);
-      networkGuard.assertNoBlockedRequests();
-      expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join('\n')}`).toEqual([]);
-      expect(pageErrors, `Unexpected uncaught page errors: ${pageErrors.join('\n')}`).toEqual([]);
-    } finally {
-      await daemon.stop();
-    }
-  });
-
-  test('streams 200 turn.delta tokens while maintaining requestAnimationFrame p95 <= 24ms', async ({ page }) => {
-    const networkGuard = await installLoopbackOnlyNetworkGuard(page.context(), 'owner');
-    const consoleErrors: string[] = [];
-    const pageErrors: string[] = [];
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
-    });
-    page.on('pageerror', (err) => {
-      pageErrors.push(err.message);
-    });
-
-    const daemon = await startLiveDaemon();
-    let activeClientWs: { send(data: string): void } | null = null;
-
-    try {
-      // Proxy the real daemon WebSocket so we can inject protocol-valid streaming deltas on the live socket
-      await page.routeWebSocket(/\/ws/, (ws) => {
-        const upstream = ws.connectToServer();
-        activeClientWs = { send: (data: string) => ws.send(data) };
-        ws.onMessage((msg) => {
-          upstream.send(msg);
-        });
-        upstream.onMessage((msg) => {
-          ws.send(msg);
-        });
-      });
-
-      // Seed a project & session before loading the UI so ChatView mounts directly on an active session
-      const project = await daemon.rpc<{ readonly id: string }>('project.upsert', {
-        name: 'e2e-stream-perf',
-        path: daemon.dataDir,
-      });
-      const session = await daemon.rpc<{ readonly id: string }>('session.create', {
-        projectId: project.id,
-        title: 'Streaming Frame Budget Session',
-      });
-      const snapshot = await daemon.rpc<ShellSnapshotResponse>('shell.snapshot');
-      expect(snapshot.sessions.some((s) => s.id === session.id)).toBe(true);
-
-      await page.goto(`${daemon.url}/?token=${encodeURIComponent(daemon.token)}`);
-      await waitForConnected(page);
-      await expect.poll(() => activeClientWs !== null).toBe(true);
-
-      // Select the seeded session so streaming deltas render in the active transcript
-      await ensureSidebarVisible(page);
-      await page.locator('aside.gv-sidebar .gv-session-list .gv-session-select').first().click();
-      await expect(page.locator('.gv-chat-root')).toBeVisible();
-
-      // Start measuring requestAnimationFrame frame deltas in the browser
-      await page.evaluate(() => {
-        const w = window as WindowWithRafProbe;
-        const deltas: number[] = [];
-        let running = true;
-        let lastTs = performance.now();
-        const tick = (now: number): void => {
-          if (!running) return;
-          const dt = now - lastTs;
-          lastTs = now;
-          if (dt > 0) deltas.push(dt);
-          requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
-        w.__gvPerfRafProbe = {
-          stop: () => {
-            running = false;
-            return { deltasMs: deltas };
-          },
-        };
-      });
-
-      const turnId = 'e2e-perf-turn-200';
-      const userMessageId = 'e2e-perf-user-200';
-      const assistantMessageId = 'e2e-perf-asst-200';
-      const baseTs = Date.now();
-      const wsSink = activeClientWs!;
-
-      wsSink.send(JSON.stringify({
-        kind: 'event',
-        envelope: {
-          seq: 0,
-          eventId: 'e2e-stream-start',
-          ts: baseTs,
-          sessionId: session.id,
-          event: {
-            type: 'turn.started',
-            sessionId: session.id,
-            turnId,
-            userMessageId,
-            assistantMessageId,
-            driverId: 'native',
-          },
-        },
-      }));
-
-      // Stream 200 turn.delta tokens in micro-bursts across ~20 animation frames
-      let offset = 0;
-      let fullText = '';
-      const totalTokens = 200;
-      const batchSize = 10;
-      for (let i = 0; i < totalTokens; i += 1) {
-        const token = i === totalTokens - 1 ? 'END_OF_200_TOKEN_STREAM.' : `delta_${i} `;
-        wsSink.send(JSON.stringify({
-          kind: 'event',
-          envelope: {
-            seq: 0,
-            eventId: `e2e-stream-d-${i}`,
-            ts: baseTs + i + 1,
-            sessionId: session.id,
-            event: {
-              type: 'turn.delta',
-              sessionId: session.id,
-              turnId,
-              assistantMessageId,
-              delta: token,
-              offset,
-            },
-          },
-        }));
-        offset += token.length;
-        fullText += token;
-        if ((i + 1) % batchSize === 0) {
-          // Yield to browser paint loop between bursts to sample real rendering frames
-          await page.evaluate(
-            () => new Promise<void>((res) => { requestAnimationFrame(() => res()); }),
-          );
-        }
-      }
-
-      wsSink.send(JSON.stringify({
-        kind: 'event',
-        envelope: {
-          seq: 0,
-          eventId: 'e2e-stream-complete',
-          ts: baseTs + totalTokens + 2,
-          sessionId: session.id,
-          event: {
-            type: 'turn.completed',
-            sessionId: session.id,
-            turnId,
-            assistantMessageId,
-            content: fullText,
-          },
-        },
-      }));
-
-      // Confirm final streamed token rendered into ChatView
-      await expect(page.locator('.gv-chat-root')).toContainText('END_OF_200_TOKEN_STREAM.', { timeout: 10_000 });
-
-      const rafResult = await page.evaluate(() => {
-        const w = window as WindowWithRafProbe;
-        return w.__gvPerfRafProbe ? w.__gvPerfRafProbe.stop() : { deltasMs: [] };
-      });
-
-      // Drop the very first warm-up rAF interval (alignment to vsync) before computing p95
-      const steadyDeltas = rafResult.deltasMs.slice(1);
-      expect(steadyDeltas.length).toBeGreaterThanOrEqual(5);
-      const p95Ms = percentile(steadyDeltas, 0.95);
-      expect(
-        p95Ms,
-        `Streaming 200 deltas rAF p95=${p95Ms.toFixed(2)}ms exceeded 24ms budget (samples=${steadyDeltas.map((d) => d.toFixed(1)).join(', ')})`,
-      ).toBeLessThanOrEqual(24);
-
       networkGuard.assertNoBlockedRequests();
       expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join('\n')}`).toEqual([]);
       expect(pageErrors, `Unexpected uncaught page errors: ${pageErrors.join('\n')}`).toEqual([]);

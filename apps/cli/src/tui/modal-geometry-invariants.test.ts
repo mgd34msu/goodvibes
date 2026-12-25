@@ -492,7 +492,6 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
                   key: `codex\n${i}`, id: String(i), title: `Conversation 日本語 🚀 ${i}`, cwd: `/work/日本語/${'folder/'.repeat(12)}${i}`, lastUsedAt: i * 86_400_000,
                   source: { driverId: 'codex', name: 'Codex', account: 'Arbeit 日本語' }, from: 'Codex · Arbeit 日本語', canDelete: true, isWithoutHistory: i % 2 === 0,
                 })),
-                choices: [{ key: 'codex', name: 'Codex, all accounts', isNotInstalled: false }],
                 programs: [{ key: 'codex', name: 'Codex', isAsking: false, isNotInstalled: false, problem: 'Codex 日本語 does not list its conversations, a newer version does.' }],
                 isAsking: true, isAnswered: true, hasMore: true,
               },
@@ -979,6 +978,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.program-server',
       'modal.program-accounts',
       'modal.connection',
+      'modal.contract-change',
       'modal.changes',
       'modal.mcp',
       'modal.settings',
@@ -997,6 +997,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.resource',
       'modal.onboarding',
       'modal.hosts',
+      'modal.mail',
       'modal.usage',
     ];
     expect(MODAL_KEY_CONTEXTS.length).toBe(expectedModalContexts.length);

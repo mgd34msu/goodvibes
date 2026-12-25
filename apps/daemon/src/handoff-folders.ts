@@ -36,7 +36,9 @@ export const HandoffProjectSchema = z.object({
   name: z.string().min(1),
   /** Where it lies below the user's home folder. */
   inHome: PathBelowSchema.optional(),
-  /** Its folder in the repository. */
+  /** The whole path of a folder that does not lie there. */
+  path: z.string().max(4096).optional(),
+  /** Its folder in the repository; missing without Git. */
   inRepository: PathBelowSchema.optional(),
   /** Where the repository is hosted, `origin` first. */
   remotes: z.array(z.string()).optional(),
@@ -130,7 +132,7 @@ async function describeProject(folder: string, project: ProjectRecord | undefine
   const about: HandoffProject = {
     ...(project ? { id: project.id } : {}),
     name: project?.name || basename(folder) || folder,
-    ...(inHome ? { inHome } : {}),
+    ...(inHome === undefined ? { path: real(folder) } : { inHome }),
   };
   if (!here.repoRoot) return about;
   const first = await execHardenedGit(here.repoRoot, ['rev-list', '--max-parents=0', `--max-count=${MAX_FIRST_COMMITS}`, 'HEAD'], c);
@@ -143,7 +145,10 @@ export async function describeProjectHere(daemon: Pick<DaemonContext, 'policy'>,
   return describeProject(project.path, project, containment(daemon));
 }
 
-/** The same project on this computer. One of which only the name or the place is the same may hold something else. */
+/**
+ * The same project on this computer: the same repository or, when neither has Git, the same place. One of which only
+ * the name is the same may hold something else.
+ */
 export async function findSameProject(daemon: Pick<DaemonContext, 'sink' | 'policy'>, sent: HandoffProject): Promise<ProjectRecord | undefined> {
   const found = await createFolderFinder(daemon, undefined)(sent, 'same-project');
   return found?.inside === '' ? found.project : undefined;
@@ -355,6 +360,7 @@ function createFolderFinder(
       if (same === false) continue;
       const sameName = project.name === sent.name;
       const sameHome = sent.inHome !== undefined && inHomeOf(project.path) === sent.inHome;
+      const samePlace = sent.inHome === undefined ? real(project.path) === sent.path : sameHome;
       const at: LocalFolder = { ...here, project, path: project.path, inside: '' };
       if (same) {
         const inside = below(`/${here.inRepository}`, `/${sent.inRepository}`);
@@ -363,7 +369,9 @@ function createFolderFinder(
         // The project itself before one that holds it, the same origin before a fork, then what it is called and where it lies.
         const rank = 1_000 - inside.length + (inside === '' ? 5_000 : 0) + (sameOrigin ? 2_000 : 0) + (sameHome ? 200 : 0) + (sameName ? 100 : 0);
         found.push({ at: { ...at, inside }, rank: 10_000 + rank });
-      } else if (wanted !== 'same-project' && (sameHome || sameName)) {
+      } else if (wanted === 'same-project') {
+        if (samePlace && sent.inRepository === undefined && !here.repoRoot) found.push({ at, rank: 2 });
+      } else if (sameHome || sameName) {
         found.push({ at, rank: sameHome ? 2 : 1 });
       }
     }
@@ -371,7 +379,7 @@ function createFolderFinder(
     const best = found[0];
     // A name alone says nothing when two projects have it.
     if (best && !(best.rank === 1 && found[1]?.rank === 1)) return best.at;
-    if (wanted !== 'folder' || sent.inHome === undefined || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) return undefined;
+    if (wanted !== 'folder' || !sent.inHome || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) return undefined;
     const path = join(homedir(), sent.inHome);
     if (!existsSync(path) || !statSync(path).isDirectory()) return undefined;
     const here = await look(path);

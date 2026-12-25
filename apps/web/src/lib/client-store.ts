@@ -26,7 +26,7 @@ import type {
   SessionRecord,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { isRuleNote } from '@goodvibes/contracts/message-parts';
+import { isReplyNote } from '@goodvibes/contracts/message-parts';
 
 const EMPTY_MESSAGES: readonly MessageRecord[] = Object.freeze([]);
 const EMPTY_QUEUED: readonly QueuedMessageRecord[] = Object.freeze([]);
@@ -45,6 +45,7 @@ function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState)
     || prev.drivers !== next.drivers
     || prev.projects !== next.projects
     || prev.sessions !== next.sessions
+    || prev.loadedSessions !== next.loadedSessions
     || prev.approvals !== next.approvals
     || prev.pendingSecretPrompts !== next.pendingSecretPrompts
     || prev.suspendedBySession !== next.suspendedBySession
@@ -285,6 +286,10 @@ export function useSessionMessages(
   return useClientStore(store, (s) => (sessionId ? (s.messagesBySession[sessionId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES));
 }
 
+export function useIsSessionLoaded(store: ClientStore, sessionId: string | undefined): boolean {
+  return useClientStore(store, (s) => sessionId !== undefined && s.loadedSessions?.[sessionId] === true);
+}
+
 /** How many messages of a session come before the loaded ones. */
 export function useOlderMessageCount(store: ClientStore, sessionId: string | undefined): number {
   return useClientStore(store, (s) => (sessionId ? (s.olderMessagesBySession?.[sessionId] ?? 0) : 0));
@@ -301,16 +306,16 @@ export function useSessionQueued(
   return useClientStore(store, (s) => (sessionId ? (s.queuedBySession[sessionId] ?? EMPTY_QUEUED) : EMPTY_QUEUED));
 }
 
-/** What rules of packs had to say in a session, by the message it is shown after. */
-export function useRuleNotes(store: ClientStore, sessionId: string | undefined): ReadonlyMap<string, readonly string[]> {
+/** What GoodVibes had to say about the replies of a session, by the message it is shown after; without one before the first message. */
+export function useReplyNotes(store: ClientStore, sessionId: string | undefined): ReadonlyMap<string | undefined, readonly SessionNote[]> {
   const notes = useClientStore(store, (s) => (sessionId ? s.notesBySession?.[sessionId] : undefined));
   return useMemo(() => {
-    const byMessage = new Map<string, string[]>();
+    const byMessage = new Map<string | undefined, SessionNote[]>();
     for (const note of notes ?? []) {
-      if (!note.afterMessageId || !isRuleNote(note)) continue;
+      if (!isReplyNote(note)) continue;
       const known = byMessage.get(note.afterMessageId);
-      if (!known) byMessage.set(note.afterMessageId, [note.text]);
-      else if (!known.includes(note.text)) known.push(note.text);
+      if (!known) byMessage.set(note.afterMessageId, [note]);
+      else if (!known.some(({ text }) => text === note.text)) known.push(note);
     }
     return byMessage;
   }, [notes]);

@@ -23,6 +23,7 @@ import {
 import { getThemeTokens, type TuiThemePalette, type TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
 import { sanitizeModalInput } from './layout.ts';
+import { noticeLine } from './notice.ts';
 
 function drawAutonomyBar(
   canvas: ReturnType<typeof beginModal>['canvas'],
@@ -438,13 +439,15 @@ export function buildSettingsModal(input: {
           y += 1;
         }
         if (input.statusNotice && y <= p.bottom) {
-          frame.canvas.put(p.l, y, clipText(`✓ ${sanitizeModalInput(input.statusNotice)}`, p.r - p.l + 1), { fg: pt.success, bold: true, bg: pt.backgroundPanel });
+          const notice = noticeLine(input.statusNotice, pt);
+          frame.canvas.put(p.l, y, clipText(notice.text, p.r - p.l + 1), { ...notice.style, bg: pt.backgroundPanel });
         }
       } else {
         const p = inset(frame.canvas, cardX, cardTop, cardW, Math.min(availCardH, 9));
         let y = p.top;
         if (input.statusNotice && y <= p.bottom) {
-          frame.canvas.put(p.l, y, clipText(`✓ ${sanitizeModalInput(input.statusNotice)}`, p.r - p.l + 1), { fg: tokens.success, bold: true, bg: p.bg });
+          const notice = noticeLine(input.statusNotice, tokens);
+          frame.canvas.put(p.l, y, clipText(notice.text, p.r - p.l + 1), { ...notice.style, bg: p.bg });
           y += 1;
         }
         let showedWidget = false;
@@ -563,7 +566,7 @@ export function buildSettingsModal(input: {
     if ((focused || input.statusNotice) && cardTop + 2 <= frame.bottom) {
       const p = inset(frame.canvas, frame.l, cardTop, frame.r - frame.l + 1, Math.min(4, frame.bottom - cardTop + 1));
       insetLines(frame.canvas, p, p.l, p.top, [
-        ...(input.statusNotice ? [{ text: `✓ ${sanitizeModalInput(input.statusNotice)}`, style: { fg: tokens.success, bold: true } }] : []),
+        ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
         ...(focused ? [{ text: focused.description, style: { fg: tokens.textMuted } }] : []),
       ]);
     }

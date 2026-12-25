@@ -14,6 +14,8 @@ export {
   type ChangesViewScope,
   type ChangedFileEntry,
   buildSteerMessageFromReviewComments,
+  canStopCommit,
+  commitViewOf,
   isUnstaging,
   measureChangesDiffMaxScroll,
   buildChangesModal,
@@ -34,6 +36,7 @@ export {
   type ResourceInspectorItem,
   filterInspectorItems,
   buildResourceInspectorModal,
+  maxOpenItemScroll,
 } from './modals/inspectors.ts';
 
 export {

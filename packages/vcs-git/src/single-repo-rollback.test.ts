@@ -64,7 +64,7 @@ describe('single-repo restoreHiddenCheckpoint atomic rollback on mid-restore fai
       expect(rbErr.checkpointId).toBe(cp1.id);
       expect(rbErr.rolledBack).toBe(true);
       expect(rbErr.safetyCheckpoint?.id).toBeTruthy();
-      expect(rbErr.message).toContain('atomically rolled back');
+      expect(rbErr.message).toContain('All files are as they were before');
 
       // Both modified app.txt AND previously deleted extra.txt are fully restored from safety snapshot!
       expect(readFileSync(join(dir, 'app.txt'), 'utf8')).toBe('version-2-current-work\n');

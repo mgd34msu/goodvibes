@@ -287,6 +287,11 @@ export async function runInteractivePicker(options: {
           render();
           return;
         }
+        if (key?.name === 'home' || key?.name === 'end') {
+          cursor = key.name === 'home' ? 0 : Math.max(0, filtered.length - 1);
+          render();
+          return;
+        }
         if (key?.name === 'backspace') {
           query = deleteLastCodePoint(query);
           cursor = 0;

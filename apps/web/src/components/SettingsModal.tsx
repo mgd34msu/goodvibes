@@ -12,6 +12,7 @@ import {
 } from '@goodvibes/contracts';
 import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
+import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import {
   getDesktopInfo,
@@ -155,7 +156,8 @@ export function SettingsModal(props: {
   const [savingMaxToolRounds, setSavingMaxToolRounds] = useState(false);
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
-  const [voicePrefName, setVoicePrefName] = useState('alloy');
+  const [voicePrefName, setVoicePrefName] = useState('');
+  const [voiceLanguage, setVoiceLanguage] = useState('');
   const [savingVoice, setSavingVoice] = useState(false);
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
@@ -263,7 +265,7 @@ export function SettingsModal(props: {
       setSavingMaxToolRounds(false);
       setVoiceProviders([]);
       setVoicePrefProvider('');
-      setVoicePrefName('alloy');
+      setVoicePrefName('');
       setSavingVoice(false);
       setCopilotFlow(null);
       setCodexSubFlow(null);
@@ -417,7 +419,10 @@ export function SettingsModal(props: {
       if (!cancelled) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
-      if (!cancelled) setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy');
+      if (!cancelled) setVoicePrefName(typeof r.value === 'string' ? r.value : '');
+    }).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).then((r) => {
+      if (!cancelled) setVoiceLanguage(speechLanguage(r.value) ?? '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).then((r) => {
       if (cancelled) return;
@@ -1392,9 +1397,41 @@ export function SettingsModal(props: {
             {section === 'voice' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
+                  <div className="gv-row-between">
+                    <strong>Language You Speak</strong>
+                    <select
+                      aria-label="Language You Speak"
+                      className="gv-select"
+                      value={voiceLanguage}
+                      disabled={!client || state.connection !== 'connected'}
+                      onChange={async (e) => {
+                        const prev = voiceLanguage;
+                        const next = e.target.value;
+                        const reqClient = client;
+                        const reqHostGen = hostGenRef.current;
+                        setVoiceLanguage(next);
+                        try {
+                          await callWithStepUp('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: next });
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            setVoiceLanguage(prev);
+                            notifyRpcErr(err);
+                          }
+                        }
+                      }}
+                    >
+                      <option value="">Automatic ({speechLanguageName(speechLanguage(navigator.language) ?? 'en-US')})</option>
+                      {speechLanguageChoices().map(({ tag, name }) => <option key={tag} value={tag}>{name}</option>)}
+                    </select>
+                  </div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    For the microphone and the wake word. Automatic takes the language of the browser you speak to.
+                  </div>
+                </div>
+                <div className="gv-card">
                   <strong>Voice Providers (TTS / STT)</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Used for chat microphone dictation (MediaRecorder fallback on Linux/Firefox) and read-aloud TTS.
+                    Used for chat microphone dictation (MediaRecorder fallback on Linux/Firefox) and read-aloud TTS. Without a voice name, the provider speaks each text in its language.
                   </div>
                   {voiceProviders.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -1435,7 +1472,7 @@ export function SettingsModal(props: {
                     <input
                       className="gv-input"
                       style={{ flex: 1 }}
-                      placeholder="Voice name (e.g. alloy)"
+                      placeholder="Voice name (optional)"
                       value={voicePrefName}
                       onChange={(e) => setVoicePrefName(e.target.value)}
                     />
@@ -1448,7 +1485,7 @@ export function SettingsModal(props: {
                         if (!reqClient || state.connection !== 'connected' || savingVoice) return;
                         const reqHostGen = hostGenRef.current;
                         const nextProvider = voicePrefProvider;
-                        const nextVoice = voicePrefName.trim() || 'alloy';
+                        const nextVoice = voicePrefName.trim();
                         setSavingVoice(true);
                         try {
                           await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: nextProvider });
@@ -1476,6 +1513,7 @@ export function SettingsModal(props: {
                         try {
                           const res = await reqClient.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
                             text: 'GoodVibes voice is ready.',
+                            language: navigator.language,
                             ...(voicePrefProvider ? { provider: voicePrefProvider } : {}),
                             ...(voicePrefName.trim() ? { voice: voicePrefName.trim() } : {}),
                           });

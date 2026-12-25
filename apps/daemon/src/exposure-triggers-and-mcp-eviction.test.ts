@@ -645,8 +645,9 @@ describe('regressions', () => {
           return new Response(cur.bytes, { status: 200 });
         }) as typeof fetch;
 
-      const v2Bytes = new TextEncoder().encode('NEW_V2_BINARY');
-      const v3Bytes = new TextEncoder().encode('NEW_V3_BINARY');
+      const newProgram = '#!/bin/sh\necho goodvibes-daemon 4.2.6\n';
+      const v2Bytes = new TextEncoder().encode(newProgram);
+      const v3Bytes = new TextEncoder().encode('#!/bin/sh\necho goodvibes-daemon 4.3.0\n');
 
       // Part A: `onInstalled` throws AFTER live binary swap -> handover still completes, updater is paused, and second checkNow() does NOT overwrite `.previous`
       {
@@ -675,15 +676,15 @@ describe('regressions', () => {
         expect(res1.status).toBe('updated');
         expect(restartCalls).toBe(1);
         expect(updater.getStatus().paused).toBe(true);
-        expect(readFileSync(binPath, 'utf8')).toBe('NEW_V2_BINARY');
+        expect(readFileSync(binPath, 'utf8')).toBe(newProgram);
         expect(readFileSync(`${binPath}.previous`, 'utf8')).toBe('OLD_V1_BINARY');
 
-        // Re-entering checkNow() with a newer release MUST return paused and NEVER overwrite `.previous` with `NEW_V2_BINARY`
+        // Re-entering checkNow() with a newer release MUST return paused and NEVER overwrite `.previous` with the 4.2.6 program
         feedVer = { version: '4.3.0', bytes: v3Bytes };
         const res2 = await updater.checkNow();
         expect(res2).toEqual({ status: 'paused' });
         expect(downloads).toBe(1);
-        expect(readFileSync(binPath, 'utf8')).toBe('NEW_V2_BINARY');
+        expect(readFileSync(binPath, 'utf8')).toBe(newProgram);
         expect(readFileSync(`${binPath}.previous`, 'utf8')).toBe('OLD_V1_BINARY');
       }
 
@@ -714,7 +715,7 @@ describe('regressions', () => {
         expect(res1.status).toBe('updated');
         expect(restartCalls).toBe(1);
         expect(updater.getStatus().paused).toBe(true);
-        expect(readFileSync(binPath, 'utf8')).toBe('NEW_V2_BINARY');
+        expect(readFileSync(binPath, 'utf8')).toBe(newProgram);
         expect(readFileSync(`${binPath}.previous`, 'utf8')).toBe('OLD_V1_BINARY');
 
         feedVer = { version: '4.3.0', bytes: v3Bytes };
@@ -743,14 +744,14 @@ describe('regressions', () => {
         const res1 = await updater.checkNow();
         expect(res1.status).toBe('updated');
         expect(updater.getStatus().paused).toBe(true);
-        expect(readFileSync(binPath, 'utf8')).toBe('NEW_V2_BINARY');
+        expect(readFileSync(binPath, 'utf8')).toBe(newProgram);
         expect(readFileSync(`${binPath}.previous`, 'utf8')).toBe('OLD_V1_BINARY');
 
         feedVer = { version: '4.3.0', bytes: v3Bytes };
         const res2 = await updater.checkNow();
         expect(res2).toEqual({ status: 'paused' });
         expect(downloads).toBe(1);
-        expect(readFileSync(binPath, 'utf8')).toBe('NEW_V2_BINARY');
+        expect(readFileSync(binPath, 'utf8')).toBe(newProgram);
         expect(readFileSync(`${binPath}.previous`, 'utf8')).toBe('OLD_V1_BINARY');
       }
     } finally {

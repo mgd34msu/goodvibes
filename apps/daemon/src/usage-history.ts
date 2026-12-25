@@ -94,9 +94,13 @@ export class DaemonUsageHistory {
     this.thread.close();
   }
 
-  /** Notes what a reply used. */
-  record(used: ReplyUsage): void {
-    (this.host.live.observeService ?? this.ledger).recordUsage(used);
+  /** Notes what a reply used. The answer is what `recordCost` takes when its cost comes later. */
+  record(used: ReplyUsage): string {
+    return (this.host.live.observeService ?? this.ledger).recordUsage(used).id;
+  }
+
+  recordCost(id: string, costUsd: number): void {
+    (this.host.live.observeService ?? this.ledger).recordCost(id, costUsd);
   }
 
   /** A program may have another folder now: what is new in the one it had is read a last time. */

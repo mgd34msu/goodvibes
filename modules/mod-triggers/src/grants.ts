@@ -958,6 +958,7 @@ export async function executeActionGrant(
     readonly useBubblewrap?: boolean | undefined;
     readonly boundary?: 'required' | 'host-allowed' | undefined;
     readonly isolateNetwork?: boolean | undefined;
+    readonly sessionFolder?: string | undefined;
   },
 ): Promise<GrantExecutionResult> {
   if (options?.requirePinnedAction && options.pinnedAction === undefined) {
@@ -1009,6 +1010,7 @@ export async function executeActionGrant(
       workspaceRoot: cwd,
       useBubblewrap: options?.useBubblewrap ?? true,
       boundary: options?.boundary ?? 'required',
+      sessionFolder: options?.sessionFolder,
       ...(options?.isolateNetwork ? { isolateNetwork: true } : {}),
       timeoutMs,
       ...(options?.signal ? { signal: options.signal } : {}),
@@ -1031,7 +1033,7 @@ export async function executeActionGrant(
     refused: false,
     exitCode: res.exitCode,
     stdout: res.stdout,
-    stderr: res.stderr,
+    stderr: [res.stderr, ...(res.newFileNotes ?? [])].filter(Boolean).join('\n'),
     ...(res.aborted
       ? { error: 'Action grant aborted' }
       : res.timedOut

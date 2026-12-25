@@ -1,5 +1,3 @@
-import { existsSync } from 'node:fs';
-import { basename, join } from 'node:path';
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   permissionModeToAutonomyLevel,
@@ -36,10 +34,18 @@ import {
   parseSshTarget,
   SshToolShimClient,
 } from '../ssh-remote.ts';
-import { folderOfSession, folderOfSessionHere, projectOfSession } from '../session-folder.ts';
+import {
+  folderOfSession,
+  folderOfSessionHere,
+  inStartFolder,
+  placeOfSession,
+  projectToStartIn,
+  type StartedIn,
+} from '../session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
+import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
@@ -60,10 +66,12 @@ export interface RunInteractiveCliSessionInput {
   readonly activeClient: GoodVibesClient;
   readonly snapshot: ShellSnapshot;
   readonly lifecycle: DaemonSessionLifecycleState;
-  readonly project: { readonly id: string };
+  readonly project: StartedIn;
   readonly session: SessionRecord;
   readonly activeAutonomyLevel: AutonomyLevel | undefined;
   readonly activeModeOverride: PermissionMode | undefined;
+  readonly startNote?: string | undefined;
+  readonly typedAhead?: TypedAhead | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }
@@ -101,7 +109,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const embeddedDaemon = lifecycle.embeddedDaemon;
 
   const state: InteractiveMutableState = {
-    activeProjectId: project.id,
+    startedIn: project,
     activeSessionId: session.id,
     activeAutonomyLevel: input.activeAutonomyLevel,
     activeModeOverride: input.activeModeOverride,
@@ -144,16 +152,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     const stillExists = peerSessions.some((s) => s.id === state.activeSessionId);
     let nextSid: string | undefined = stillExists ? state.activeSessionId : undefined;
     if (!stillExists) {
-      const peerProj = await activeClient.call<{ id: string }>('project.upsert', {
-        name: basename(cwd) || 'workspace',
-        path: cwd,
-      }).catch(() => null);
+      const peerProj = await projectToStartIn(activeClient, cwd).catch(() => null);
       if (peerProj?.id) {
-        state.activeProjectId = peerProj.id;
+        state.startedIn = peerProj;
       }
       const candidateSession = peerSessions[0]
         ?? (await activeClient.call<SessionRecord>('session.create', {
-          projectId: state.activeProjectId,
+          ...inStartFolder(state.startedIn),
           title: 'Terminal session',
         }).catch(() => null));
       if (candidateSession?.id) {
@@ -162,8 +167,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
     } else {
       const matchedPeerSession = peerSessions.find((s) => s.id === state.activeSessionId);
-      if (matchedPeerSession?.projectId) {
-        state.activeProjectId = matchedPeerSession.projectId;
+      if (matchedPeerSession?.projectId && matchedPeerSession.projectId !== state.startedIn.id) {
+        state.startedIn = { id: matchedPeerSession.projectId, path: folderOfSession(activeClient, matchedPeerSession.id, cwd) };
       }
     }
     if (nextSid) {
@@ -504,117 +509,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
   const isDumbTerm = process.env['TERM'] === 'dumb';
   const isInteractiveTty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  const inputStreamForTrust = (options.stdin ?? process.stdin) as NodeJS.ReadableStream & {
-    isTTY?: boolean;
-    readableEnded?: boolean;
-    pause?: () => void;
-    resume?: () => void;
-    unshift?: (chunk: Buffer | string) => void;
-  };
-  const isRealTtyInput = options.stdin === undefined
-    ? Boolean(process.stdin.isTTY && process.stdout.isTTY)
-    : Boolean(inputStreamForTrust.isTTY);
-  const hasRepoLocalSkills =
-    existsSync(join(cwd, '.goodvibes', 'skills'))
-    || existsSync(join(cwd, '.agents', 'skills'));
-
-  // One-time interactive workspace folder trust prompt for unseen directories on real TTYs
-  // (or whenever repo-local skills exist). Never blocks `--resume`, `--continue`, `--trust`,
-  // SSH sessions, or piped/synthetic non-TTY streams without repo-local skills.
-  if (
-    isInteractiveTty
-    && !parsed.sshTarget
-    && !parsed.trust
-    && !parsed.resumeSessionId
-    && !parsed.continueLast
-    && (isRealTtyInput || hasRepoLocalSkills)
-  ) {
-    const trustCheck = await activeClient
-      .call<{ status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>('workspace.trust.status', { path: cwd })
-      .catch(() => null);
-    if (trustCheck?.status === 'unknown') {
-      const inputStream = inputStreamForTrust;
-      out(`Trust workspace ${sanitizeDisplayText(cwd)}? [Y/n] `);
-      let interrupted = false;
-      // Ctrl+D ends the input: that is a No, and no key could reach the app any more.
-      let ended = Boolean(inputStream.readableEnded);
-      const answer = ended
-        ? ''
-        : await new Promise<string>((resolveAns) => {
-            const chunks: Buffer[] = [];
-            let settled = false;
-            const cleanup = (val: string): void => {
-              if (settled) return;
-              settled = true;
-              inputStream.off('data', onData);
-              inputStream.off('end', onEnd);
-              inputStream.off('close', onEnd);
-              inputStream.off('error', onEnd);
-              try { inputStream.pause?.(); } catch { /* ignore */ }
-              resolveAns(val);
-            };
-            const onEnd = (): void => {
-              ended = true;
-              cleanup('');
-            };
-            const onData = (rawChunk: Buffer | string): void => {
-              const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk;
-              if (buf.includes(0x03)) {
-                interrupted = true;
-                cleanup('');
-                return;
-              }
-              if (buf.includes(0x04)) {
-                onEnd();
-                return;
-              }
-              const lfIdx = buf.indexOf(0x0a);
-              const crIdx = buf.indexOf(0x0d);
-              const nlIdx = lfIdx === -1 ? crIdx : crIdx === -1 ? lfIdx : Math.min(lfIdx, crIdx);
-              if (nlIdx !== -1) {
-                chunks.push(buf.subarray(0, nlIdx));
-                const skipBytes = buf[nlIdx] === 0x0d && buf[nlIdx + 1] === 0x0a ? 2 : 1;
-                const rest = buf.subarray(nlIdx + skipBytes);
-                inputStream.off('data', onData);
-                inputStream.off('end', onEnd);
-                inputStream.off('close', onEnd);
-                inputStream.off('error', onEnd);
-                try { inputStream.pause?.(); } catch { /* ignore */ }
-                if (rest.byteLength > 0 && typeof inputStream.unshift === 'function') {
-                  inputStream.unshift(rest);
-                }
-                settled = true;
-                resolveAns(Buffer.concat(chunks).toString('utf8'));
-                return;
-              }
-              chunks.push(buf);
-            };
-            inputStream.on('data', onData);
-            inputStream.once('end', onEnd);
-            inputStream.once('close', onEnd);
-            inputStream.once('error', onEnd);
-            inputStream.resume?.();
-          });
-      if (interrupted) {
-        return 130;
-      }
-      const normAns = answer.trim().toLowerCase();
-      const trusted = !ended && (normAns === '' || normAns === 'y' || normAns === 'yes');
-      if (ended) out('\n');
-      await activeClient.call('workspace.trust.set', { path: cwd, trusted }).catch(() => {});
-      if (!parsed.quiet) {
-        out(
-          trusted
-            ? `Trusted workspace ${sanitizeDisplayText(cwd)} (repo-local skills enabled).\n`
-            : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills inactive).\n`,
-        );
-      }
-      if (ended || inputStream.readableEnded) {
-        return 0;
-      }
-    }
-  }
-
   if (isInteractiveTty) getReadyForClosedTerminal();
 
   const useFullScreenCompositor = isInteractiveTty
@@ -641,6 +535,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             ...(c.pluginId ? { pluginId: c.pluginId } : {}),
           }))
       : [];
+    let noteAfterExit: string | undefined;
     await runFullScreenTuiSession({
       client: activeClient,
       cwd,
@@ -678,7 +573,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             buildContext: () => ({
               client: activeClient,
               sessionId: io.getSessionId(),
-              projectId: projectOfSession(activeClient, io.getSessionId(), state.activeProjectId),
+              ...placeOfSession(activeClient, io.getSessionId(), state.startedIn),
               cwd: folderOf(io.getSessionId()),
               dataDir,
               sshActive: Boolean(parsed.sshTarget),
@@ -769,7 +664,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 await io.refreshTools?.();
               }),
               refreshStatus: () => {},
-              exit: () => io.exitTui(),
+              exit: (note) => {
+                noteAfterExit = note;
+                io.exitTui();
+              },
             }),
           });
         } catch (err) {
@@ -783,6 +681,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...(parsed.prompt?.trim()
         ? { initialPrompt: parsed.prompt.trim() }
         : {}),
+      startNote: input.startNote,
+      typedAhead: input.typedAhead?.handOver(),
       onSessionChanged: (id) => {
         state.activeSessionId = id;
         state.activeModeOverride = undefined;
@@ -809,6 +709,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       removeHostProfile: (id) => hostController.removeHostProfile(id),
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
     });
+    if (noteAfterExit) out(noteAfterExit);
     return 0;
   }
     return await runInlineReplSession({
@@ -835,6 +736,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       persistedHistory,
       out,
       errOut,
+      startNote: input.startNote,
+      typedAhead: input.typedAhead?.handOver(),
     });
   } finally {
     usageMachines.disconnect();

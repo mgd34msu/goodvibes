@@ -6,6 +6,7 @@ import {
   type ToolExecutionContext,
 } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { parseToolInput } from '../tool-input.ts';
 
 export interface PythonPtcSecurityPosture {
   readonly backend: 'local-contained';
@@ -88,7 +89,7 @@ export function applyPythonPtcUpdatedInput(
       error: `Invalid rewritten arguments for "${tool.name}": expected plain object`,
     };
   }
-  const reParsed = tool.inputSchema.safeParse(updatedInput);
+  const reParsed = parseToolInput(tool.inputSchema, updatedInput);
   if (!reParsed.success) {
     return {
       ok: false,

@@ -135,6 +135,8 @@ export type OneUseSecretPromptStatus = z.infer<typeof OneUseSecretPromptStatusSc
 export const OneUseSecretPromptRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
+  /** The session the user writes in, when an agent it started asks. */
+  userSessionId: z.string().min(1).optional(),
   turnId: z.string().min(1).optional(),
   label: z.string().min(1),
   description: z.string().optional(),

@@ -36,6 +36,10 @@ export class OwnReply {
   /** What has been written so far. */
   content = '';
   error: string | undefined;
+  /** The turn that a pause cut off, until another one goes on with it. */
+  private pausedTurnId: string | undefined;
+  /** What was written before a pause. */
+  private beforePause = '';
   private readonly unsubscribe: () => void;
 
   private constructor(
@@ -47,7 +51,11 @@ export class OwnReply {
     private readonly listeners: OwnReplyListeners,
     earlier: readonly EventEnvelope[],
   ) {
-    if (turnId !== undefined) {
+    if (turnId !== undefined && deps.engine.isCutOffByPause(sessionId, turnId)) {
+      this.pausedTurnId = turnId;
+      this.beforePause = deps.sink.listMessages(sessionId).findLast((m) => m.turnId === turnId && m.role === 'assistant')?.content ?? '';
+      this.content = this.beforePause;
+    } else if (turnId !== undefined) {
       this.turnId = turnId;
       this.status = 'running';
     }
@@ -90,7 +98,8 @@ export class OwnReply {
   stop(): void {
     if (this.isOver) return;
     try {
-      if (this.turnId === undefined) this.deps.engine.deleteQueuedMessage(this.sessionId, this.messageId);
+      if (this.pausedTurnId !== undefined) this.deps.engine.dropPausedTurn(this.sessionId);
+      else if (this.turnId === undefined) this.deps.engine.deleteQueuedMessage(this.sessionId, this.messageId);
       else if (this.deps.sink.getSession(this.sessionId)?.activeTurnId === this.turnId) this.deps.programActivities.stop(this.sessionId);
     } catch {
       // The session is closed or gone, and the message with it.
@@ -134,18 +143,38 @@ export class OwnReply {
         this.content += event.delta;
         this.listeners.onDelta?.(event.delta);
         return;
+      case 'turn.started':
+        if (event.goesOnFrom === undefined || event.goesOnFrom !== this.pausedTurnId) return;
+        this.pausedTurnId = undefined;
+        this.turnId = event.turnId;
+        this.status = 'running';
+        this.listeners.onChange?.(this);
+        if (!this.beforePause) return;
+        this.beforePause += '\n\n';
+        this.content = this.beforePause;
+        this.listeners.onDelta?.('\n\n');
+        return;
       case 'turn.completed':
-        if (event.turnId === this.turnId) this.settle('completed', event.content);
+        if (event.turnId === this.turnId) this.settle('completed', this.beforePause + event.content);
         return;
       case 'turn.failed':
         if (event.turnId === this.turnId) this.settle('failed', undefined, event.error);
         return;
       case 'turn.cancelled': {
-        if (event.turnId !== this.turnId) return;
+        if (event.turnId !== (this.turnId ?? this.pausedTurnId)) return;
+        if (event.isPaused) {
+          this.pausedTurnId = event.turnId;
+          this.beforePause += event.partialContent;
+          this.content = this.beforePause;
+          this.turnId = undefined;
+          this.status = 'queued';
+          this.listeners.onChange?.(this);
+          return;
+        }
         // Stopped for an instruction, it goes on with that in the next turn.
         const instruction = instructionAfter(this.deps.sink, event);
         if (!instruction) {
-          this.settle('canceled', event.partialContent, 'The reply was stopped.');
+          this.settle('canceled', this.pausedTurnId === undefined ? this.beforePause + event.partialContent : this.beforePause, 'The reply was stopped.');
           return;
         }
         this.messageId = instruction.id;

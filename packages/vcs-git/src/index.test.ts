@@ -142,6 +142,7 @@ describe('vcs-git', () => {
       await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
       await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
       writeFileSync(join(dir, 'base.txt'), 'line1\n', 'utf8');
+      writeFileSync(join(dir, 'out'), 'a file\n', 'utf8');
       await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
       await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
 
@@ -168,6 +169,15 @@ describe('vcs-git', () => {
       await stageFiles(dir, ['staged-after.txt']);
       writeFileSync(join(dir, 'untracked-after.txt'), 'temp\n', 'utf8');
       writeFileSync(join(dir, '.env'), 'LOCAL=1\n', 'utf8');
+      // An ignored file that was staged all the same, and changed since
+      writeFileSync(join(dir, '.git', 'info', 'exclude'), '*.cfg\n', 'utf8');
+      writeFileSync(join(dir, 'local.cfg'), 'staged\n', 'utf8');
+      await runContained(['git', 'add', '-f', 'local.cfg'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'local.cfg'), 'my work\n', 'utf8');
+      // An ignored file in a folder that has taken the place of a file
+      rmSync(join(dir, 'out'));
+      mkdirSync(join(dir, 'out'));
+      writeFileSync(join(dir, 'out', 'run.cfg'), 'in the way\n', 'utf8');
 
       // Restore checkpoint
       const res = await restoreHiddenCheckpoint({ cwd: dir, checkpoint: cp });
@@ -181,6 +191,9 @@ describe('vcs-git', () => {
       expect(existsSync(join(dir, 'staged-after.txt'))).toBe(false);
       expect(existsSync(join(dir, 'untracked-after.txt'))).toBe(false);
       expect(existsSync(join(dir, '.env'))).toBe(true);
+      expect(readFileSync(join(dir, 'local.cfg'), 'utf8')).toBe('my work\n');
+      expect(readFileSync(join(dir, 'out'), 'utf8')).toBe('a file\n');
+      writeFileSync(join(dir, 'local.cfg'), 'overwritten\n', 'utf8');
       expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nstaged-by-user\n');
 
       // User's staged git index for base.txt was NOT clobbered!
@@ -194,6 +207,8 @@ describe('vcs-git', () => {
         skipSafetyCheckpoint: true,
       });
       expect(existsSync(join(dir, 'sub', 'tracked-after.txt'))).toBe(true);
+      expect(readFileSync(join(dir, 'local.cfg'), 'utf8')).toBe('my work\n');
+      expect(readFileSync(join(dir, 'out', 'run.cfg'), 'utf8')).toBe('in the way\n');
       expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nuser-index-preserved\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -359,7 +374,7 @@ describe('vcs-git', () => {
       expect(res.removedFiles).not.toContain('swapdir/victim.txt');
 
       // Directory replacement must be cleaned cleanly without EISDIR
-      expect(res.removedFiles).toContain('became-dir');
+      expect(res.removedFiles).toContain('became-dir/nested/child.txt');
       expect(existsSync(join(dir, 'became-dir'))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -483,6 +498,36 @@ describe('vcs-git', () => {
       expect(await getGitDiff(dir, undefined, 'unstaged')).toBe('');
       await revertHunkChanges(dir, change);
       expect(readFileSync(file).equals(before)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('reverting a renamed file brings the old one back, and loses nothing when that is not possible', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-rename-'));
+    const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const oldFile = join(dir, 'old.txt');
+    const newFile = join(dir, '-new.txt');
+    try {
+      await run('init', '-b', 'main');
+      await run('config', 'user.email', 'test@goodvibes.local');
+      await run('config', 'user.name', 'GoodVibes Test');
+      writeFileSync(oldFile, 'committed\n');
+      await run('add', '-A');
+      await run('commit', '-m', 'init');
+      await run('mv', '--', 'old.txt', '-new.txt');
+      writeFileSync(newFile, 'edited\n');
+
+      writeFileSync(oldFile, 'something else\n');
+      await expect(revertFileChanges(dir, '-new.txt', { oldPath: 'old.txt' })).rejects.toThrow(/something new at "old.txt"/);
+      expect(readFileSync(oldFile, 'utf8')).toBe('something else\n');
+      expect(readFileSync(newFile, 'utf8')).toBe('edited\n');
+
+      rmSync(oldFile);
+      await revertFileChanges(dir, '-new.txt', { oldPath: 'old.txt' });
+      expect(readFileSync(oldFile, 'utf8')).toBe('committed\n');
+      expect(existsSync(newFile)).toBe(false);
+      expect((await run('status', '--porcelain')).stdout).toBe('');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

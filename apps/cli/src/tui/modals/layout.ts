@@ -48,6 +48,22 @@ export function computeModalBodyHeight(rows: number): number {
   return Math.max(1, h - 6);
 }
 
+const wrappedTexts = new WeakMap<object, { readonly width: number; readonly lines: readonly string[] }>();
+
+/** The rows the text of `owner` takes, whole. They are kept, for scrolling asks for them with every step. */
+export function textRows(owner: object, text: string, width: number): readonly string[] {
+  const known = wrappedTexts.get(owner);
+  if (known?.width === width) return known.lines;
+  const plain = stripAllAnsi(text)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '  ')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trimEnd();
+  const lines = plain.split('\n').flatMap((line) => wrapAnsiLine(line, width));
+  wrappedTexts.set(owner, { width, lines });
+  return lines;
+}
+
 export function sanitizeModalInput(text: string): string {
   return stripAllAnsi(text).replace(/[\r\n\t]+/g, ' ');
 }

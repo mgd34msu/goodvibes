@@ -29,7 +29,7 @@ export interface McpForm {
 /** A field of the form; a number is the variable at that place. */
 export type McpFormField = 'name' | 'scope' | 'transport' | 'target' | 'key' | 'key-header' | number;
 
-const NO_KEY = { value: '', header: '' } as const;
+const NO_KEY: NonNullable<McpForm['key']> = { value: '', header: '' };
 
 /** The variables, with an empty one at the end for the next. */
 function variableRows({ variables = [] }: McpForm): readonly McpVariableDraft[] {
@@ -149,7 +149,7 @@ export function mcpFormAccess(form: McpForm): { readonly access: Readonly<Record
     if ('problem' in wanted) return wanted;
     return { access: Object.keys(wanted.changes).length > 0 ? { variables: wanted.changes } : {} };
   }
-  const { value, header, saved, isRemoved } = form.key ?? { ...NO_KEY, saved: undefined, isRemoved: false };
+  const { value, header, saved, isRemoved } = form.key ?? NO_KEY;
   if (value.trim()) return { access: { key: { value: value.trim(), ...(header.trim() ? { header: header.trim() } : {}) } } };
   if (isRemoved) return { access: { key: null } };
   if (header.trim() === (saved?.header ?? '')) return { access: {} };

@@ -1,11 +1,24 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  approvalChoices,
+  approvedText,
+  commitAndWatch,
+  commitDoneLine,
+  commitRunLine,
+  lookForUpdate,
+  readWholeList,
+  unofferedApprovalText,
+  versionLine,
+  type GoodVibesClient,
+  type ProgramRpcCall,
+} from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
+  type CommitResult,
   DRIVER_IDS,
   keyHoldLine,
   mcpServerAfterCallsLine,
@@ -14,12 +27,15 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  SCHEDULES_AND_WATCHERS,
+  scheduleTimeText,
   shownMessage,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
   type KeyHold,
+  type ListedSchedule,
   type McpServerSignIn,
   type MessageRecord,
   type PermissionMode,
@@ -50,10 +66,11 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
-import { isOnThisComputer } from './session-folder.ts';
+import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles } from './tui/git-changes.ts';
+import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { readSignInProvider } from './tui/setting-switches.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
@@ -136,6 +153,7 @@ export type WorkspaceModalKind =
   | 'program-accounts'
   | 'permissions'
   | 'effort'
+  | 'speech-language'
   | 'setup'
   | 'settings'
   | 'autonomy'
@@ -146,6 +164,7 @@ export type WorkspaceModalKind =
   | 'plugins'
   | 'panels'
   | 'hosts'
+  | 'mail'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -164,6 +183,8 @@ export interface SlashCommandContext {
   /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
   readonly cwd: string;
+  /** The folder in the project that a new session starts in, when it is not the project's own. */
+  readonly startIn?: string | undefined;
   readonly dataDir?: string | undefined;
   readonly sshActive?: boolean | undefined;
   readonly nextCheckpointNum: () => number;
@@ -185,7 +206,8 @@ export interface SlashCommandContext {
   readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
   readonly refreshStatus?: () => void;
-  readonly exit: () => void;
+  /** With a screen of its own the app shows `note` once that is closed. */
+  readonly exit: (note?: string) => void;
 }
 
 export interface SlashCommandDef {
@@ -354,7 +376,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const title = args.join(' ').trim() || 'New terminal chat';
         const created = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title,
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
@@ -445,7 +467,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         if (targetId === ctx.sessionId) {
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
-            projectId: ctx.projectId,
+            ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
             title: 'New terminal chat',
             ...(ctx.sshActive ? { driverId: 'native' } : {}),
           });
@@ -712,7 +734,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/clear',
       async run(_args, ctx) {
         const fresh = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title: 'New terminal chat',
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
@@ -1570,11 +1592,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('memory', q ? { initialQuery: q } : undefined);
           return;
         }
-        const res = q
-          ? await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.search', { query: q })
-          : await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.list', {});
-        if (res.memories.length === 0) { ctx.write('No memories found.\n'); return; }
-        for (const m of res.memories.slice(0, 15)) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
+        const memories = await readWholeList(async (offset) => {
+          const res = await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }>; total?: number }>(
+            ctx, 'mod-memory', q ? 'memory.search' : 'memory.list', q ? { query: q, limit: 100, offset } : { limit: 500, offset },
+          );
+          // A daemon up to 4.4.0 gives no total, and only the first ones
+          return { items: res.memories, total: res.total ?? 0 };
+        });
+        if (memories.length === 0) { ctx.write('No memories found.\n'); return; }
+        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
       },
     }),
     defineCommand({
@@ -1804,7 +1830,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'schedules',
       category: 'modules',
-      summary: 'List, toggle, or delete cron schedules',
+      summary: 'List, toggle, or delete schedules',
       usage: '/schedules [list|toggle <id> <on|off>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {
@@ -1822,9 +1848,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
+        const res = await callWithAutoEnable<{
+          schedules: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
+          defaultTimeZone?: string;
+          areOn?: boolean;
+        }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
+        if (res.areOn === false) ctx.write(`  ${SCHEDULES_AND_WATCHERS.whenOff}\n`);
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(scheduleTimeText(s, res.defaultTimeZone))}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
       },
     }),
     defineCommand({
@@ -2082,13 +2113,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'update',
       category: 'system',
-      summary: 'Check GoodVibes CLI & daemon version status',
+      summary: 'Update GoodVibes to the newest version, or show the installed and the newest one',
       usage: '/update [check|status]',
       complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
-      async run(_args, ctx) {
-        const st = ctx.client.getState();
-        const daemon = await ctx.client.call<{ version?: string }>('daemon.status', {}).catch(() => null);
-        ctx.write(`GoodVibes ${CLI_VERSION} · Daemon: ${daemon?.version ? `${sanitizeDisplayText(daemon.version)}, ` : ''}${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+      async run(args, ctx) {
+        const call: ProgramRpcCall = (method, params, options) => ctx.client.call(method, params, options);
+        const writeLine = (text: string): void => ctx.write(`${sanitizeDisplayText(text)}\n`);
+        if (args.length === 0) {
+          // An update can wait for a long reply, and the next message must not wait for the update.
+          void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
+          return;
+        }
+        const found = await lookForUpdate(call, true);
+        writeLine(`GoodVibes ${versionLine(found)}`);
+        if (!found.installed.startsWith(CLI_VERSION)) writeLine(`This window runs ${CLI_VERSION}. Open it again to use the installed version.`);
       },
     }),
     defineCommand({
@@ -2356,14 +2394,39 @@ export function buildWriteQuitCommitMessage(changes: readonly WriteQuitGitChange
   return scopeLabel ? `Update ${scopeLabel}` : `Update ${changes.length} files`;
 }
 
+type WriteQuitContext = Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit' | 'sshActive' | 'openWorkspaceModal' | 'lines'>;
+
+/** Commits, says which hook of the repository runs meanwhile, and lets the user stop it. */
+async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise<CommitResult> {
+  const { client, cwd, lines } = ctx;
+  let hook: string | undefined;
+  let isOver = false;
+  const made = commitAndWatch(client, cwd, message, (run) => {
+    if (!run?.hook || run.hook === hook) return;
+    // The window shows how it goes on and can stop it.
+    if (!hook && !lines) void ctx.openWorkspaceModal?.('changes');
+    hook = run.hook;
+    ctx.write(`[wq] ${commitRunLine(run)}${lines ? ' Ctrl+C stops it.' : ''}\n`);
+  }).finally(() => { isOver = true; });
+  let force = false;
+  while (lines && !isOver) {
+    await lines.untilStopped(async (stopped) => {
+      await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
+    });
+    if (isOver) break;
+    const answer: { readonly stopped: boolean } = await client.call('git.commit.stop', { cwd, force });
+    if (answer.stopped && !force) ctx.write('[wq] Stopping the hook. Ctrl+C again ends it at once.\n');
+    force ||= answer.stopped;
+  }
+  return made;
+}
+
 /**
  * Exact v3 `:wq` shared quit handler: checks for a Git repository, stages all changes,
  * builds a descriptive commit message, waits for commit completion, and exits.
  * Non-Git directories quit cleanly; commit failures report the error and keep the session open.
  */
-export async function executeWriteQuit(
-  ctx: Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit' | 'sshActive'>,
-): Promise<void> {
+export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
   if (ctx.sshActive) {
     ctx.write('[wq] Refused :wq while --ssh is active: local Git commit would target the local directory instead of the remote SSH workspace. Use /quit to exit.\n');
     return;
@@ -2395,13 +2458,15 @@ export async function executeWriteQuit(
     const changes = collectWriteQuitChanges(files);
     const message = buildWriteQuitCommitMessage(changes);
     ctx.write(`[wq] Committing ${changes.length} change${changes.length === 1 ? '' : 's'}: ${sanitizeDisplayText(message)}\n`);
-    const result = await ctx.client.call<{ sha?: string; summary?: string }>('git.commit', { cwd: ctx.cwd, message });
+    const result = await commitBeforeQuit(ctx, message);
     const shortHash = typeof result?.sha === 'string' && result.sha.length > 0 ? result.sha.slice(0, 7) : 'unknown';
-    ctx.write(`[wq] Commit complete: ${shortHash} ${sanitizeDisplayText(message)}\n`);
-    ctx.exit();
+    const done = `[wq] Commit complete: ${commitDoneLine(`${shortHash} ${sanitizeDisplayText(message)}`, result)}\n`;
+    if (result.hookOutput) ctx.write(`${stripAllAnsi(result.hookOutput)}\n`);
+    ctx.write(done);
+    ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    ctx.write(`[wq] Commit failed: ${sanitizeDisplayText(msg)}\n`);
+    ctx.write(`[wq] Commit failed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }
 

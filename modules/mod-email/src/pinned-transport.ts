@@ -1,6 +1,7 @@
+import { isUtf8 } from 'node:buffer';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
-import { unrefTimer } from '@goodvibes/contracts';
+import { readCharacters, unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
@@ -205,6 +206,14 @@ export interface ImapResponseChunk {
   readonly literalBytes?: Buffer | undefined;
 }
 
+/**
+ * The character set of a text in the structure of a mail. Older programs write names and subjects as they are, in that
+ * same set.
+ */
+export function setNamedIn(answer: string): string | undefined {
+  return /"charset"\s+"([^"]+)"/i.exec(answer)?.[1];
+}
+
 const MAIL_IDLE_TIMEOUT_MS = 15_000;
 const MAIL_COMMAND_DEADLINE_MS = 30_000;
 export const MAIL_SESSION_DEADLINE_MS = 60_000;
@@ -398,7 +407,8 @@ export function createLineSocketReader(
           ? rawLine.length - 2
           : rawLine.length - 1;
         maybeResume();
-        return rawLine.subarray(0, lineEnd).toString('utf8');
+        const line = rawLine.subarray(0, lineEnd);
+        return isUtf8(line) ? line.toString('utf8') : readCharacters(line, setNamedIn(line.toString('latin1')));
       }
       if (queuedBytes > MAX_MAIL_LINE_BUFFER) {
         overflowed = true;
@@ -473,6 +483,7 @@ export function createLineSocketReader(
     async readImapChunksUntilTag(tag: string) {
       const commandDeadlineAt = Date.now() + commandDeadlineMs;
       const chunks: ImapResponseChunk[] = [];
+      let charset: string | undefined;
       let totalBytes = 0;
       const trackBytes = (bytes: number): void => {
         totalBytes += bytes;
@@ -498,8 +509,9 @@ export function createLineSocketReader(
             throw new Error(`IMAP literal size ${litBytes} exceeds max buffer limit (${MAX_MAIL_LINE_BUFFER} bytes)`);
           }
           trackBytes(litBytes);
+          charset = setNamedIn(line) ?? (line.startsWith('* ') ? undefined : charset);
           const literalBytes = litBytes > 0 ? await readExactBytes(litBytes, commandDeadlineAt) : Buffer.alloc(0);
-          const literal = literalBytes.toString('utf8');
+          const literal = isUtf8(literalBytes) ? literalBytes.toString('utf8') : readCharacters(literalBytes, charset);
           chunks.push({ line, literal, literalBytes });
           continue;
         }

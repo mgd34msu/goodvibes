@@ -36,6 +36,7 @@ import {
   discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,
 } from './index.ts';
+import { shownArgs } from './mounts.testing.ts';
 
 describe('@goodvibes/sandbox', () => {
   test('assertWithinWorkspace rejects traversal outside root and resolves inner paths', () => {
@@ -209,6 +210,25 @@ describe('@goodvibes/sandbox', () => {
         stdout: 'bun-seatbelt-ok',
         stderr: '',
       });
+    }
+  });
+
+  test('a request that could do something twice does not go to the next address once it may have arrived', async () => {
+    const arrived: string[] = [];
+    const server = createServer((req) => {
+      arrived.push(req.method ?? '');
+      req.socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as { port: number };
+    const send = (method: string): Promise<Response> =>
+      pinnedHttpRequestAnyAddress(new URL(`http://localhost:${port}/orders`), ['127.0.0.1', '127.0.0.1'], { method });
+    try {
+      await expect(send('POST')).rejects.toThrow();
+      await expect(send('GET')).rejects.toThrow();
+      expect(arrived).toEqual(['POST', 'GET', 'GET']);
+    } finally {
+      server.close();
     }
   });
 
@@ -438,11 +458,7 @@ describe('@goodvibes/sandbox', () => {
         useBubblewrap: true,
         extraRwBinds: ['/run', '/var/run', '/var/log', '/var/lib', '/home'],
       });
-      expect(wrapped.cmd).not.toContain('/run');
-      expect(wrapped.cmd).not.toContain('/var/run');
-      expect(wrapped.cmd).not.toContain('/var/log');
-      expect(wrapped.cmd).not.toContain('/var/lib');
-      expect(wrapped.cmd).not.toContain('/home');
+      for (const path of ['/run', '/var/run', '/var/log', '/var/lib', '/home']) expect(shownArgs(wrapped)).not.toContain(path);
 
       const sbProfile = buildSeatbeltProfile(work, false, undefined, undefined, {
         extraRwBinds: ['/run', '/var/run', '/var/log', '/home', '/Users'],
@@ -609,7 +625,7 @@ describe('@goodvibes/sandbox', () => {
         extraRwBinds: bwrapForbidden,
       });
       for (const forbidden of bwrapForbidden) {
-        expect(wrapped.cmd, `bwrap must not bind ${forbidden}`).not.toContain(forbidden);
+        expect(shownArgs(wrapped), `bwrap must not bind ${forbidden}`).not.toContain(forbidden);
       }
     } finally {
       rmSync(tmpVarDir, { recursive: true, force: true });
@@ -714,12 +730,9 @@ describe('@goodvibes/sandbox', () => {
         mkdirSync(join(fakeHome, 'project'), { recursive: true });
 
         const wrappedHome = wrapContainedCommand(['sh', '-c', 'true'], { cwd: fakeHome, useBubblewrap: true });
-        expect(wrappedHome.cmd).toContain(join(fakeHome, '.bash_profile'));
-        expect(wrappedHome.cmd).toContain(join(fakeHome, '.gitconfig'));
-        expect(wrappedHome.cmd).toContain(join(fakeHome, '.config/gh'));
-        expect(wrappedHome.cmd).toContain(join(fakeHome, '.azure'));
-        expect(wrappedHome.cmd).toContain(join(fakeHome, '.password-store'));
-        expect(wrappedHome.cmd).toContain(danglingTarget);
+        const homeArgs = shownArgs(wrappedHome);
+        for (const path of ['.bash_profile', '.gitconfig', '.config/gh', '.azure', '.password-store']) expect(homeArgs).toContain(join(fakeHome, path));
+        expect(homeArgs).toContain(danglingTarget);
 
         // Live bwrap proof: writes to absent .bash_profile, .gitconfig, and dangling ~/.bashrc fail closed; non-sensitive subdir file persists
         const liveRes = await runContained(
@@ -744,13 +757,14 @@ describe('@goodvibes/sandbox', () => {
         await Bun.write(fakeKey, 'not-a-real-key');
         symlinkSync(fakeKey, tmpLinkToSsh);
         const wrappedSshLink = wrapContainedCommand([tmpLinkToSsh], { cwd: workDir, useBubblewrap: true });
-        const argsBeforeDashSsh = wrappedSshLink.cmd.slice(0, wrappedSshLink.cmd.indexOf('--'));
+        const beforeDash = (args: readonly string[]): readonly string[] => args.slice(0, args.indexOf('--'));
+        const argsBeforeDashSsh = beforeDash(shownArgs(wrappedSshLink));
         expect(argsBeforeDashSsh).not.toContain(tmpLinkToSsh);
         expect(argsBeforeDashSsh).not.toContain(fakeKey);
 
         symlinkSync('/etc/hosts', tmpLinkToShadow);
         const wrappedEtcLink = wrapContainedCommand([tmpLinkToShadow], { cwd: workDir, useBubblewrap: true });
-        const argsBeforeDashEtc = wrappedEtcLink.cmd.slice(0, wrappedEtcLink.cmd.indexOf('--'));
+        const argsBeforeDashEtc = beforeDash(shownArgs(wrappedEtcLink));
         expect(argsBeforeDashEtc).not.toContain(tmpLinkToShadow);
         expect(argsBeforeDashEtc).not.toContain('/etc/hosts');
 
@@ -758,7 +772,7 @@ describe('@goodvibes/sandbox', () => {
         await Bun.write(tmpOkScript, '#!/bin/sh\necho ok\n');
         chmodSync(tmpOkScript, 0o755);
         const wrappedOkScript = wrapContainedCommand([tmpOkScript], { cwd: workDir, useBubblewrap: true });
-        const argsBeforeDashOk = wrappedOkScript.cmd.slice(0, wrappedOkScript.cmd.indexOf('--'));
+        const argsBeforeDashOk = beforeDash(shownArgs(wrappedOkScript));
         expect(argsBeforeDashOk).toContain(tmpOkScript);
       } finally {
         if (prevHome === undefined) delete process.env['HOME'];
@@ -878,7 +892,8 @@ describe('@goodvibes/sandbox', () => {
           await Bun.write(fakeCargoCreds, 'SECRET_CARGO_TOKEN_VALUE\n');
 
           const cargoWrapped = wrapContainedCommand([fakeCargoBin], { cwd: workDir, useBubblewrap: true });
-          const cargoArgsBeforeDash = cargoWrapped.cmd.slice(0, cargoWrapped.cmd.indexOf('--'));
+          const cargoArgs = shownArgs(cargoWrapped);
+          const cargoArgsBeforeDash = cargoArgs.slice(0, cargoArgs.indexOf('--'));
           expect(cargoArgsBeforeDash).toContain(cargoBinDir);
           expect(cargoArgsBeforeDash).toContain(fakeCargoConfig);
           expect(cargoArgsBeforeDash).not.toContain(cargoDir);
@@ -913,8 +928,8 @@ describe('@goodvibes/sandbox', () => {
             useBubblewrap: true,
             extraRoBinds: [workDir],
           });
-          const bindCwdIdx = homeWrapped.cmd.indexOf(fakeHome);
-          const credCoverIdx = homeWrapped.cmd.indexOf(fakeCargoCreds);
+          const bindCwdIdx = shownArgs(homeWrapped).indexOf(fakeHome);
+          const credCoverIdx = shownArgs(homeWrapped).indexOf(fakeCargoCreds);
           expect(bindCwdIdx).toBeGreaterThan(-1);
           expect(credCoverIdx).toBeGreaterThan(bindCwdIdx);
 
@@ -928,10 +943,10 @@ describe('@goodvibes/sandbox', () => {
               cwd: fakeHome,
               useBubblewrap: true,
             });
-            expect(extWrapped.cmd).not.toContain(externalGvHome);
+            expect(shownArgs(extWrapped)).not.toContain(externalGvHome);
             // Sensitive $HOME subpaths remain covered when cwd === fakeHome
-            expect(extWrapped.cmd).toContain(join(fakeHome, '.ssh'));
-            expect(extWrapped.cmd).toContain(join(fakeHome, '.goodvibes'));
+            expect(shownArgs(extWrapped)).toContain(join(fakeHome, '.ssh'));
+            expect(shownArgs(extWrapped)).toContain(join(fakeHome, '.goodvibes'));
 
             const extLive = await runContained(['echo', 'EXT_OK'], {
               cwd: fakeHome,
@@ -1240,7 +1255,7 @@ describe('@goodvibes/sandbox', () => {
         writeFileSync(siblingSecret, 'TOP_SECRET_SIBLING_DATA\n');
 
         const wrapped = wrapContainedCommand([toolBin], { cwd: wsDir, useBubblewrap: true });
-        const beforeDash = wrapped.cmd.slice(0, wrapped.cmd.indexOf('--'));
+        const beforeDash = shownArgs(wrapped).slice(0, shownArgs(wrapped).indexOf('--'));
         expect(beforeDash).toContain(toolBin);
         expect(beforeDash).not.toContain(siblingToolDir);
 
@@ -1256,8 +1271,7 @@ describe('@goodvibes/sandbox', () => {
           const usrLinkDotfile = join(realHome, '.netrc');
           symlinkSync('/usr/bin/env', usrLinkDotfile);
           const wrappedHome = wrapContainedCommand(['true'], { cwd: realHome, useBubblewrap: true });
-          const homeArgs = wrappedHome.cmd.slice(0, wrappedHome.cmd.indexOf('--'));
-          expect(homeArgs).toContain(realpathSync('/usr/bin/env'));
+          expect(shownArgs(wrappedHome)).toContain(realpathSync('/usr/bin/env'));
         }
       }
     } finally {

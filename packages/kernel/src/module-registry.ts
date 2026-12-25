@@ -24,6 +24,7 @@ import {
   MODULE_HTTP_METHODS,
   MODULE_HTTP_SCOPE_PATTERN,
   OUTBOX_REPLAY_CLASSES,
+  RPC_PARTS_PATH,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
 import type { EventSink } from './event-sink.ts';
@@ -166,7 +167,7 @@ const ROUTE_INVALID_CHAR_PATTERN = /[\u0000-\u001f\u007f\s?#\\%*]/;
 const LOOKUP_INVALID_CHAR_PATTERN = /[\u0000-\u001f\u007f\s\\]/;
 
 const RESERVED_CORE_EXACT_PATHS = new Set<string>([
-  '/', '/health', '/ws', '/events', '/api', '/api/rpc', '/api/events',
+  '/', '/health', '/ws', '/events', '/api', '/api/rpc', RPC_PARTS_PATH, '/api/events',
   '/api/local-session', '/api/browser-session', '/api/ws-ticket', '/api/logout',
   '/api/pair', '/api/auth', '/api/share', '/api/handoff', '/api/backup',
   '/api/plugins/channels', '/api/plugins/panel-html',
@@ -185,7 +186,7 @@ const RESERVED_CORE_PREFIX_SEGMENTS: readonly (readonly string[])[] = RESERVED_C
 );
 const RESERVED_CORE_PROBE_PATHS = [
   '/', '/health', '/ws', '/ws/stream', '/events', '/events/stream',
-  '/api', '/api/rpc', '/api/rpc/call', '/api/events', '/api/local-session', '/api/browser-session',
+  '/api', '/api/rpc', '/api/rpc/call', RPC_PARTS_PATH, '/api/events', '/api/local-session', '/api/browser-session',
   '/api/ws-ticket', '/api/logout', '/api/pair', '/api/pair/redeem',
   '/api/auth', '/api/auth/oidc/status', '/api/auth/oidc/start', '/api/auth/oidc/callback', '/api/auth/oidc/logout',
   '/api/share', '/api/share/redeem', '/api/handoff', '/api/handoff/upload',

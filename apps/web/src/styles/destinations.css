@@ -58,6 +58,8 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 48px;
 }
+.gv-long-list > .gv-nav-item { white-space: normal; }
+.gv-long-list > .gv-nav-item > .gv-pill { flex: none; }
 
 .gv-kpi-grid {
   display: grid;

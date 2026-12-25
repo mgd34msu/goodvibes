@@ -11,7 +11,7 @@ import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import type { CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { CiFailure, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
@@ -31,16 +31,17 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
+  DaemonContext,
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
 import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
-import { instructionAfter } from './own-reply.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -50,7 +51,8 @@ export interface DaemonChannelBridge {
     readonly body: string;
     readonly data?: Readonly<Record<string, unknown>> | undefined;
     readonly requiredAnyScopes: readonly ('admin' | 'session:read')[];
-  }) => void;
+    /** Settles with how many devices were told. */
+  }) => Promise<number>;
   /** Tells the devices of the user's that a conversation is done. */
   readonly announceFinished: (turn: FinishedTurn) => void;
   readonly screenUntrustedContent: (
@@ -67,7 +69,8 @@ export interface DaemonChannelBridge {
       readonly fromReview?: true | undefined;
     },
     opts?: { readonly allowAdminImplicitBind?: boolean | undefined },
-  ) => Promise<void>;
+    /** False when no session here can take it. Rejects when GoodVibes ends before one has. */
+  ) => Promise<boolean>;
   readonly handleTriggerBusEvent: (env: EventEnvelope) => void;
   readonly handleScheduleDue: (
     sched: ScheduleRecord,
@@ -93,6 +96,7 @@ export interface DaemonChannelBridge {
 export function createDaemonChannelBridge(deps: {
   readonly sink: EventSink;
   readonly engine: SessionEngine;
+  readonly channelReplies: ChannelReplies;
   readonly policy: PolicyGate;
   readonly exposure: ExposureTracker;
   readonly fleet: FleetCoordinator;
@@ -118,21 +122,14 @@ export function createDaemonChannelBridge(deps: {
   readonly getPersistentTurnInjectionHistory: () => TurnInjectionHistory | null;
   readonly secretValuesProvider: () => readonly string[];
   readonly isSurfaceLeader: (surface: string) => boolean;
-  readonly startOnLeader: DaemonClusterBridges['startOnLeader'];
+  readonly getClusterBridges: () => Pick<DaemonClusterBridges, 'startOnLeader' | 'takeCiFailure'> | undefined;
   readonly resolveTargetProject: (
     explicitProjectId: string | undefined,
     contextLabel: string,
     hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
   ) => ProjectRecord;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
-  readonly runPreSessionHooks: (input: {
-    readonly projectId: string;
-    readonly title: string;
-    readonly cwd?: string | undefined;
-    readonly driverId?: string | undefined;
-    readonly model?: string | undefined;
-    readonly source?: string | undefined;
-  }) => Promise<void>;
+  readonly runPreSessionHooks: DaemonContext['runPreSessionHooks'];
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   readonly releaseDelegatedChild: (sessionId: string) => void;
@@ -150,6 +147,7 @@ export function createDaemonChannelBridge(deps: {
   const {
     sink,
     engine,
+    channelReplies,
     policy,
     exposure,
     fleet,
@@ -175,7 +173,7 @@ export function createDaemonChannelBridge(deps: {
     getPersistentTurnInjectionHistory,
     secretValuesProvider,
     isSurfaceLeader,
-    startOnLeader,
+    getClusterBridges,
     resolveTargetProject,
     resolveSessionCwd,
     runPreSessionHooks,
@@ -191,63 +189,6 @@ export function createDaemonChannelBridge(deps: {
   } = deps;
 
   let sourceScreeningSeq = 0;
-
-  interface PendingChannelReply {
-    readonly sessionId: string;
-    readonly channelId: string;
-    readonly sender: string;
-    readonly messageId: string;
-    readonly turnId?: string | undefined;
-  }
-
-  const pendingChannelRepliesByMessageId = new Map<string, PendingChannelReply>();
-  const pendingChannelRepliesByTurnId = new Map<string, PendingChannelReply>();
-
-  const countPendingRepliesForSession = (sessionId: string): number => {
-    let count = 0;
-    for (const entry of pendingChannelRepliesByMessageId.values()) {
-      if (entry.sessionId === sessionId) count += 1;
-    }
-    for (const entry of pendingChannelRepliesByTurnId.values()) {
-      if (entry.sessionId === sessionId) count += 1;
-    }
-    return count;
-  };
-
-  const clearPendingRepliesForSession = (sessionId: string): void => {
-    for (const [msgId, entry] of pendingChannelRepliesByMessageId.entries()) {
-      if (entry.sessionId === sessionId) pendingChannelRepliesByMessageId.delete(msgId);
-    }
-    for (const [turnId, entry] of pendingChannelRepliesByTurnId.entries()) {
-      if (entry.sessionId === sessionId) pendingChannelRepliesByTurnId.delete(turnId);
-    }
-  };
-
-  const deliverChannelReply = (entry: PendingChannelReply, rawText: string, turnId: string): void => {
-    if (live.daemonStopped || sink.isClosed()) return;
-    const reply = rawText.trim();
-    if (reply.length === 0) return;
-    const boundedReply = reply.length > 3_800 ? `${reply.slice(0, 3_797)}...` : reply;
-
-    if (entry.channelId.startsWith('plugin:')) {
-      const pluginSelector = entry.channelId.slice('plugin:'.length).trim();
-      const colonIdx = pluginSelector.indexOf(':');
-      if (colonIdx > 0 && colonIdx < pluginSelector.length - 1) {
-        void pluginHost.sendChannelMessage(pluginSelector, {
-          text: boundedReply,
-          content: boundedReply,
-          sessionId: entry.sessionId,
-          turnId,
-          sender: entry.sender,
-        }).catch(() => {});
-      }
-      return;
-    }
-
-    if (live.channelManager) {
-      void live.channelManager.send(entry.channelId, boundedReply).catch(() => {});
-    }
-  };
 
   const ensureChannelBindingSenderColumn = (): void => {
     ensureChannelSessionBindingsSchema(sink.db);
@@ -327,9 +268,9 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
-  const dispatchScopedPush: DaemonChannelBridge['dispatchScopedPush'] = (input) => {
+  const sendScopedPush: DaemonChannelBridge['dispatchScopedPush'] = async (input) => {
     const remote = live.remoteAccessService;
-    if (!remote || live.daemonStopped || sink.isClosed()) return;
+    if (!remote || live.daemonStopped || sink.isClosed()) return 0;
     const exportCtx = buildDefaultExportRedactionContext({
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
@@ -342,108 +283,137 @@ export function createDaemonChannelBridge(deps: {
       if (d.revokedAt !== undefined) return false;
       return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
     });
-    if (authorizedDevices.length === 0) return;
-    void Promise.all(
+    const sent = await Promise.all(
       authorizedDevices.map((d) =>
         remote.dispatchPush({
           deviceId: d.id,
           title: safeTitle,
           body: safeBody,
           ...(safeData ? { data: safeData } : {}),
-        }).catch(() => 0),
+        }).then((r) => r.sent, () => 0),
       ),
-    ).catch(() => {});
+    );
+    return sent.reduce((sum, n) => sum + n, 0);
+  };
+  const dispatchScopedPush: DaemonChannelBridge['dispatchScopedPush'] = (input) => sendScopedPush(input).catch(() => 0);
+
+  /** The names of the failed checks, cleaned; undefined when one of them is held back. */
+  const screenCheckNames = async (target: CiWatchTarget): Promise<string[] | undefined> => {
+    const names: string[] = [];
+    for (const rawCheckName of target.failingChecks) {
+      const screenedName = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, rawCheckName);
+      if (screenedName.held) return undefined;
+      const cleanName = screenedName.text.replace(/[\r\n]+/g, ' ').trim();
+      if (cleanName) names.push(cleanName);
+    }
+    return names;
   };
 
-  const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks) => {
+  const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {
     if (live.daemonStopped || sink.isClosed()) return;
-    if (!isSurfaceLeader('ci-watch')) return;
     const capturedCiWatch = live.ciWatchService;
+    const repo = `${target.owner}/${target.repo}`;
+    const title = `CI failure: ${repo}@${target.ref}`;
     let project: ProjectRecord | undefined;
     try {
-      project = resolveTargetProject(target.projectId, `handle CI failure for ${target.owner}/${target.repo}`);
+      project = resolveTargetProject(target.projectId, `handle CI failure for ${repo}`);
     } catch {
       project = undefined;
     }
-    const checkDetails = checks && checks.length > 0
-      ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '')
-      : '';
-    const rawSummary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
+    const checkDetails = checks.length > 0 ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '') : '';
+    const rawSummary = checkDetails || [target.failingChecks.join(', ') || 'CI check failed', target.lastJobLogExcerpt].filter(Boolean).join('\n\n');
     void (async () => {
-      if (live.daemonStopped || sink.isClosed()) return;
-      const screenedSummary = await screenUntrustedContent(`ci-failure:${target.owner}/${target.repo}`, rawSummary);
+      const screenedSummary = await screenUntrustedContent(`ci-failure:${repo}`, rawSummary);
       if (live.daemonStopped || sink.isClosed()) return;
       const summary = screenedSummary.held
         ? `[CI failure summary quarantined by security screening: ${screenedSummary.holdReason ?? 'protected-input'}]`
         : screenedSummary.text;
-      dispatchScopedPush({
-        title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
-        body: summary.slice(0, 180),
-        requiredAnyScopes: ['admin', 'session:read'],
+      const contract = target.contractId ? live.contractsEngine?.getContractDetail(target.contractId)?.contract : undefined;
+      // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
+      // are never interpolated outside the untrusted CI log fence.
+      const failingChecks = project && !screenedSummary.held && contract?.status !== 'cancelled' ? await screenCheckNames(target) : undefined;
+      if (live.daemonStopped || sink.isClosed()) return;
+      const machines = getClusterBridges();
+      const ciWatch = capturedCiWatch && live.ciWatchService === capturedCiWatch ? capturedCiWatch : undefined;
+      // One that waits for the end of a repair is only told now.
+      const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !ciWatch.whyNoRepair(target.id, target.policyRevision));
+      if (!mayRepair) ciWatch?.holdFailure(target.id);
+      const failure = ciWatch?.failureOf(target, checks);
+      const isTold = mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true;
+      if (ciWatch && failure && machines) {
+        const lookUp = async (): Promise<CiFailure> => ciWatch.failureOf(target, (await ciWatch.check(target.id)).checks);
+        const isMine = await machines.takeCiFailure(failure, mayRepair, lookUp);
+        if (live.daemonStopped || sink.isClosed()) return;
+        if (!isMine) {
+          if (mayRepair) ciWatch.countRepairElsewhere(target.id);
+          return;
+        }
+      }
+      if (!isTold) {
+        dispatchScopedPush({
+          title: `CI failed: ${repo}@${target.ref}`,
+          body: summary.slice(0, 180),
+          requiredAnyScopes: ['admin', 'session:read'],
+        });
+      }
+      if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
+      // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
+      const contRes = ciWatch.beginContinuation({
+        watchId: target.id,
+        failingChecks: failingChecks ?? [],
+        logs: summary,
+        expectedPolicyRevision: target.policyRevision,
+        ...(contract?.goal ? { contractGoal: contract.goal } : {}),
+        ...(contract?.criteria?.length ? { acceptanceCriteria: contract.criteria } : {}),
       });
-      if (screenedSummary.held) {
+      if (!contRes.allowed || !contRes.continuation || !contRes.repairPrompt) {
+        ciWatch.holdFailure(target.id);
         return;
       }
-      if (project) {
-        if (!capturedCiWatch || live.ciWatchService !== capturedCiWatch) {
+      if (failure.runs.length === 0) {
+        // After the repair it is looked whether another run failed meanwhile, so it has to be known which one this is about.
+        void ciWatch.check(target.id).then(({ checks: seen }) => ciWatch.knownFailures.noteTakenHere(ciWatch.failureOf(target, seen).runs)).catch(() => {});
+      }
+      const { repairPrompt, continuation } = contRes;
+      const run = isSurfaceLeader('ci-watch') ? null : await machines?.startOnLeader({
+        project,
+        title,
+        prompt: repairPrompt,
+        signal: daemonShutdownAbort.signal,
+        ci: { ...failure, summary },
+      }).catch(() => null);
+      if (run) {
+        markTriggerOrigin(run.sessionId);
+        // It was called off while the machine was asked.
+        if (!ciWatch.completeContinuation(continuation.id, 'running', run.sessionId)) run.stop();
+        return;
+      }
+      let createdSessionId: string | undefined;
+      try {
+        const isOver = (): boolean => live.daemonStopped || sink.isClosed() || live.ciWatchService !== ciWatch;
+        const tellWarnings = isOver()
+          ? undefined
+          : await runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: 'ci-watch' });
+        if (isOver()) {
+          ciWatch.completeContinuation(continuation.id, 'failed');
           return;
         }
-        const contractDetail = target.contractId ? live.contractsEngine?.getContractDetail(target.contractId) : undefined;
-        if (contractDetail?.contract.status === 'cancelled') {
+        const s = engine.createSession({ projectId: project.id, title });
+        createdSessionId = s.id;
+        tellWarnings?.(s.id);
+        markTriggerOrigin(s.id);
+        const bound = ciWatch.completeContinuation(continuation.id, 'running', s.id);
+        if (!bound) {
+          try { engine.deleteSession(s.id); } catch { /* ignore */ }
           return;
         }
-        // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
-        // are never interpolated outside the untrusted CI log fence.
-        const projectedChecks: string[] = [];
-        for (const rawCheckName of target.failingChecks) {
-          const screenedName = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, rawCheckName);
-          if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== capturedCiWatch) return;
-          if (screenedName.held) {
-            return;
-          }
-          const cleanName = screenedName.text.replace(/[\r\n]+/g, ' ').trim();
-          if (cleanName) projectedChecks.push(cleanName);
-        }
-        // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
-        const contRes = capturedCiWatch.beginContinuation({
-          watchId: target.id,
-          failingChecks: projectedChecks,
-          logs: summary,
-          expectedPolicyRevision: target.policyRevision,
-          ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
-          ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
-        });
-        if (!contRes.allowed || !contRes.continuation || !contRes.repairPrompt) {
-          return;
-        }
-        let createdSessionId: string | undefined;
-        try {
-          await runPreSessionHooks({
-            projectId: project.id,
-            title: `CI failure: ${target.owner}/${target.repo}@${target.ref}`,
-            cwd: project.path,
-            source: 'ci-watch',
-          });
-          if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== capturedCiWatch) {
-            capturedCiWatch.completeContinuation(contRes.continuation.id, 'failed');
-            return;
-          }
-          const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
-          createdSessionId = s.id;
-          markTriggerOrigin(s.id);
-          const bound = capturedCiWatch.completeContinuation(contRes.continuation.id, 'running', s.id);
-          if (!bound) {
-            try { engine.deleteSession(s.id); } catch { /* ignore */ }
-            return;
-          }
-          exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
-          policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
-          engine.sendMessage(s.id, contRes.repairPrompt, { explicitOwnerTurn: false });
-        } catch {
-          if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
-            try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
-          }
-          capturedCiWatch.completeContinuation(contRes.continuation.id, 'failed');
+        exposure.record(s.id, 'ci', repo);
+        policy.taintLedger.recordRead(s.id, 'ci', repo, summary);
+        engine.sendMessage(s.id, repairPrompt, { explicitOwnerTurn: false });
+      } catch {
+        ciWatch.completeContinuation(continuation.id, 'failed');
+        if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
+          try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
         }
       }
     })();
@@ -498,15 +468,17 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const handleChannelInbound: DaemonChannelBridge['handleChannelInbound'] = async (msg, opts) => {
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-    if (!isSurfaceLeader('channels')) return;
+    const assertNotEnding = (): void => {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('GoodVibes is ending');
+    };
+    assertNotEnding();
     // What a channel passes on is the user's own message. It runs as if typed here: at the user's level,
     // unmarked, and without stopping what is running. Two things are text from outside instead: a
     // Telegram message from an account that is not added, let through from the review, and a plugin's
     // channel, whose public webhook names no account GoodVibes could check.
     const fromOutside = msg.fromReview === true || msg.channelId.startsWith('plugin:');
     const outside = fromOutside ? await screenOutsideMessage(msg) : undefined;
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+    assertNotEnding();
     const text = outside?.text ?? msg.content;
     const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
     let targetSessionId: string | undefined;
@@ -519,7 +491,7 @@ export function createDaemonChannelBridge(deps: {
       opts?.allowAdminImplicitBind === true && !isRestrictedDevicePrincipal(inboundCaller);
     if (msg.sessionId) {
       const existingTarget = sink.getSession(msg.sessionId);
-      if (!existingTarget || existingTarget.status === 'closed') return;
+      if (!existingTarget || existingTarget.status === 'closed') return false;
       const bound = sink.db.query<{ channel_id: string }, [string, string]>(
         'SELECT channel_id FROM channel_session_bindings WHERE channel_id = ? AND session_id = ?',
       ).get(msg.channelId, existingTarget.id);
@@ -527,7 +499,7 @@ export function createDaemonChannelBridge(deps: {
         if (!canImplicitBindExistingSession) {
           // Only a session the channel already writes to can be named here, so a public webhook can never
           // reach another live session.
-          return;
+          return false;
         }
         sink.db.query(
           'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
@@ -552,18 +524,21 @@ export function createDaemonChannelBridge(deps: {
       }
       if (project) {
         const channelTitle = `Channel: ${safeSender.slice(0, 32)}`;
+        let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
         try {
-          await runPreSessionHooks({
+          tellWarnings = await runPreSessionHooks({
             projectId: project.id,
             title: channelTitle,
             cwd: project.path,
             source: 'channel',
           });
         } catch {
-          return;
+          // The user's hook has turned it down.
+          return true;
         }
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+        assertNotEnding();
         const created = engine.createSession({ projectId: project.id, title: channelTitle });
+        tellWarnings(created.id);
         sink.db.query(
           'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
         ).run(msg.channelId, created.id, Date.now(), safeSender);
@@ -571,59 +546,45 @@ export function createDaemonChannelBridge(deps: {
         isNewlyBoundSession = true;
       }
     }
-    if (targetSessionId) {
-      const lockedTargetSessionId = targetSessionId;
-      await withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-        const lockedSess = sink.getSession(lockedTargetSessionId);
-        if (!lockedSess || lockedSess.status === 'closed') return;
-        if (outside?.holdReason !== undefined) {
-          if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender });
-          // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
-          sink.commit([{
-            sessionId: lockedTargetSessionId,
-            event: {
-              type: 'message.upserted',
-              message: {
-                id: `ch_hold_${randomUUID()}`,
-                sessionId: lockedTargetSessionId,
-                role: 'system',
-                content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${outside.holdReason}]`,
-                deliveryState: 'sent',
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              },
+    if (!targetSessionId) return false;
+    const lockedTargetSessionId = targetSessionId;
+    return withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
+      assertNotEnding();
+      const lockedSess = sink.getSession(lockedTargetSessionId);
+      if (!lockedSess || lockedSess.status === 'closed') return false;
+      if (outside?.holdReason !== undefined) {
+        if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender });
+        // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
+        sink.commit([{
+          sessionId: lockedTargetSessionId,
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: `ch_hold_${randomUUID()}`,
+              sessionId: lockedTargetSessionId,
+              role: 'system',
+              content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${outside.holdReason}]`,
+              deliveryState: 'sent',
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
             },
-          }]);
-          return;
-        }
-        if (fromOutside) {
-          await holdOutsideSession(lockedSess, { channelId: msg.channelId, sender: safeSender, text }, wasAlreadyChannelBound);
-          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-          const postStopSess = sink.getSession(lockedTargetSessionId);
-          if (!postStopSess || postStopSess.status === 'closed') return;
-        }
-        const sent = engine.sendMessage(
-          lockedTargetSessionId,
-          `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
-          { explicitOwnerTurn: !fromOutside },
-        );
-        if (countPendingRepliesForSession(lockedTargetSessionId) < 16) {
-          const pendingEntry: PendingChannelReply = {
-            sessionId: lockedTargetSessionId,
-            channelId: msg.channelId,
-            sender: safeSender,
-            messageId: sent.messageId,
-            ...(!sent.queued && sent.turnId ? { turnId: sent.turnId } : {}),
-          };
-          if (!sent.queued && sent.turnId) {
-            pendingChannelRepliesByTurnId.set(sent.turnId, pendingEntry);
-          } else {
-            pendingChannelRepliesByMessageId.set(sent.messageId, pendingEntry);
-          }
-        }
-      });
-    }
+          },
+        }]);
+        return true;
+      }
+      if (fromOutside) {
+        await holdOutsideSession(lockedSess, { channelId: msg.channelId, sender: safeSender, text }, wasAlreadyChannelBound);
+        assertNotEnding();
+        const postStopSess = sink.getSession(lockedTargetSessionId);
+        if (!postStopSess || postStopSess.status === 'closed') return false;
+      }
+      channelReplies.answerIn(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender }, () => engine.sendMessage(
+        lockedTargetSessionId,
+        `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
+        { explicitOwnerTurn: !fromOutside },
+      ));
+      return true;
+    });
   };
 
   // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so
@@ -664,8 +625,9 @@ export function createDaemonChannelBridge(deps: {
           if (outcome.rule.grantId) continue; // Already executed via pinned action grant
           const project = projectOfRule(outcome.rule) ?? eventProject;
           if (!project) continue;
+          let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
           try {
-            await runPreSessionHooks({
+            tellWarnings = await runPreSessionHooks({
               projectId: project.id,
               title: `Trigger: ${outcome.rule.name}`,
               cwd: project.path,
@@ -688,6 +650,7 @@ export function createDaemonChannelBridge(deps: {
             try { engine.deleteSession(sess.id); } catch { /* ignore */ }
             continue;
           }
+          tellWarnings(sess.id);
           markTriggerOrigin(sess.id);
           try {
             engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
@@ -705,7 +668,7 @@ export function createDaemonChannelBridge(deps: {
     project: ProjectRecord,
     runCtx: ScheduleRunContext | undefined,
   ): Promise<boolean> => {
-    const run = await startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
+    const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
     if (!run) return false;
     markTriggerOrigin(run.sessionId);
     runCtx?.addNote(`On ${run.label}`);
@@ -729,6 +692,7 @@ export function createDaemonChannelBridge(deps: {
     if (!isSurfaceLeader('schedules') && await runScheduleOnLeader(sched, project, runCtx)) return;
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const hookAbortSentinel = Symbol('schedule-hook-abort');
+    let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
     try {
       const hookPromise = runPreSessionHooks({
         projectId: project.id,
@@ -740,7 +704,7 @@ export function createDaemonChannelBridge(deps: {
       void hookPromise.catch(() => {});
       let onHookAbort: (() => void) | undefined;
       try {
-        await Promise.race([
+        tellWarnings = await Promise.race([
           hookPromise,
           new Promise<never>((_resolve, reject) => {
             onHookAbort = (): void => {
@@ -774,6 +738,7 @@ export function createDaemonChannelBridge(deps: {
     }
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
+    tellWarnings(session.id);
     markTriggerOrigin(session.id);
     const schedReason = `Schedule: ${sched.name}`;
     const releaseSchedulePowerLock = (): void => {
@@ -827,6 +792,7 @@ export function createDaemonChannelBridge(deps: {
           sessionId: session.id,
           getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
           isTurnRunning: (id) => engine.isTurnRunning(id),
+          isPaused: (id) => engine.isCutOffByPause(id),
           onHang: () => {
             if (!live.daemonStopped && !sink.isClosed()) {
               try { engine.cancelTurn(session.id); } catch { /* ignore */ }
@@ -844,7 +810,7 @@ export function createDaemonChannelBridge(deps: {
           }
           if (
             env.event.type === 'turn.completed'
-            || (env.event.type === 'turn.cancelled' && !env.event.isSteered)
+            || (env.event.type === 'turn.cancelled' && !env.event.isSteered && !env.event.isPaused)
             || env.event.type === 'session.deleted'
           ) {
             finish();
@@ -868,8 +834,8 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const handleWatcherChanges: DaemonChannelBridge['handleWatcherChanges'] = (changes) => {
-    if (live.daemonStopped || sink.isClosed()) return;
-    if (!live.triggersEngine || !isSurfaceLeader('watchers')) return;
+    // A watcher belongs to the machine it was made on, and what changed there is dealt with there.
+    if (live.daemonStopped || sink.isClosed() || !live.triggersEngine) return;
     const projects = sink.listProjects();
     for (const ch of changes) {
       const watcher = live.watchersRegistry?.get(ch.watcherId);
@@ -926,8 +892,9 @@ export function createDaemonChannelBridge(deps: {
           const safeChangePath = screenedPath.text
             .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ')
             .trim();
+          let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
           try {
-            await runPreSessionHooks({
+            tellWarnings = await runPreSessionHooks({
               projectId: project.id,
               title: `Watcher: ${outcome.rule.name}`,
               cwd: project.path,
@@ -950,6 +917,7 @@ export function createDaemonChannelBridge(deps: {
             try { engine.deleteSession(s.id); } catch { /* ignore */ }
             continue;
           }
+          tellWarnings(s.id);
           markTriggerOrigin(s.id);
           exposure.record(s.id, 'watcher', ch.watcherId);
           policy.taintLedger.recordRead(s.id, 'watcher', ch.watcherId, safeChangePath);
@@ -971,8 +939,9 @@ export function createDaemonChannelBridge(deps: {
     } catch {
       return;
     }
+    let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
     try {
-      await runPreSessionHooks({
+      tellWarnings = await runPreSessionHooks({
         projectId: project.id,
         title: `Trigger: ${outcome.rule.name}`,
         cwd: project.path,
@@ -994,6 +963,7 @@ export function createDaemonChannelBridge(deps: {
     }
     registerTransferredTriggerSlot(sess.id, dispatchCtx.releaseSlot);
     markTriggerOrigin(sess.id);
+    tellWarnings(sess.id);
     try {
       engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
     } catch {
@@ -1009,7 +979,7 @@ export function createDaemonChannelBridge(deps: {
     const safeConvId =
       (req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 64) || 'assist';
     const haTitle = `Home Assistant: ${safeConvId}`;
-    await runPreSessionHooks({
+    const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
       title: haTitle,
       cwd: project.path,
@@ -1020,6 +990,7 @@ export function createDaemonChannelBridge(deps: {
     }
     // What arrives from Home Assistant is the user, so it runs like a message typed here.
     const sess = engine.createSession({ projectId: project.id, title: haTitle });
+    tellWarnings(sess.id);
     return new Promise<string>((resolveReply, rejectReply) => {
       let settled = false;
       const cleanup = (): void => {
@@ -1059,7 +1030,7 @@ export function createDaemonChannelBridge(deps: {
           settled = true;
           cleanup();
           rejectReply(new Error(envelope.event.error));
-        } else if (envelope.event.type === 'turn.cancelled' && !envelope.event.isSteered) {
+        } else if (envelope.event.type === 'turn.cancelled' && !envelope.event.isSteered && !envelope.event.isPaused) {
           settled = true;
           cleanup();
           rejectReply(new Error('Home Assistant turn cancelled'));
@@ -1127,6 +1098,8 @@ export function createDaemonChannelBridge(deps: {
           sessionId: ev.sessionId,
           summary: `Session ${ev.sessionId} deleted`,
         }).catch(() => {});
+        live.ciWatchService?.sessionEnded(ev.sessionId, 'stopped');
+        live.contractsEngine?.sessionDeleted(ev.sessionId);
         deleteSessionCeiling(sink, ev.sessionId);
         clearCoreToolSession(ev.sessionId);
         triggerOriginSessions.delete(ev.sessionId);
@@ -1160,7 +1133,6 @@ export function createDaemonChannelBridge(deps: {
         }
         fleet.pruneBySessionId(ev.sessionId);
         fleet.syncFromEvent(ev);
-        clearPendingRepliesForSession(ev.sessionId);
         try { sink.db.query('DELETE FROM channel_session_bindings WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
         try { sink.db.query('DELETE FROM daemon_workflow_run_sessions WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
         try { sink.db.query('UPDATE rooms SET session_id = NULL WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
@@ -1185,7 +1157,7 @@ export function createDaemonChannelBridge(deps: {
           }
         }
       }
-      // A turn stopped for an instruction goes on with that in the next one.
+      // A turn stopped for an instruction goes on with that in the next one. A paused one holds nothing up.
       if (
         (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isSteered))
         && activeSchedulePowerIds.has(ev.sessionId)
@@ -1206,53 +1178,15 @@ export function createDaemonChannelBridge(deps: {
         releaseTriggerSlotForSession(ev.sessionId);
       }
       if (
-        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isPaused))
         && delegatedChildSessions.has(ev.sessionId)
-        && !pausedFleetSessions.has(ev.sessionId)
         && sink.listQueued(ev.sessionId).length === 0
       ) {
-        fleet.finishNode(`sub_${ev.sessionId}`, ev.type === 'turn.failed' ? 'error' : 'done');
+        // It was done before the pause had stopped it, so there is nothing to resume.
+        const wasPaused = pausedFleetSessions.delete(ev.sessionId);
+        fleet.finishNode(`sub_${ev.sessionId}`, ev.type === 'turn.failed' ? 'error' : 'done', { allowOverwritePaused: wasPaused });
+        if (wasPaused) fleet.showPause(ev.sessionId, 'idle');
         releaseDelegatedChild(ev.sessionId);
-      }
-      if (ev.type === 'queue.dequeued') {
-        const queuedReply = pendingChannelRepliesByMessageId.get(ev.itemId);
-        if (queuedReply && queuedReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByMessageId.delete(ev.itemId);
-          pendingChannelRepliesByTurnId.set(ev.turnId, { ...queuedReply, turnId: ev.turnId });
-        }
-      } else if (ev.type === 'turn.started') {
-        const queuedReply = pendingChannelRepliesByMessageId.get(ev.userMessageId);
-        if (queuedReply && queuedReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByMessageId.delete(ev.userMessageId);
-          pendingChannelRepliesByTurnId.set(ev.turnId, { ...queuedReply, turnId: ev.turnId });
-        }
-      } else if (ev.type === 'queue.deleted') {
-        pendingChannelRepliesByMessageId.delete(ev.itemId);
-      }
-      if (ev.type === 'turn.failed') {
-        const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
-        if (pendingReply && pendingReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByTurnId.delete(ev.turnId);
-          const rawReason = ev.error.trim();
-          const notice = rawReason
-            ? `[GoodVibes] Turn failed: ${rawReason.slice(0, 400)}`
-            : '[GoodVibes] Turn failed before a reply could be generated.';
-          deliverChannelReply(pendingReply, notice, ev.turnId);
-        }
-      } else if (ev.type === 'turn.cancelled') {
-        const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
-        if (pendingReply && pendingReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByTurnId.delete(ev.turnId);
-          const instruction = instructionAfter(sink, ev);
-          if (instruction) pendingChannelRepliesByMessageId.set(instruction.id, pendingReply);
-          else deliverChannelReply(pendingReply, '[GoodVibes] Request was cancelled before completion.', ev.turnId);
-        }
-      } else if (ev.type === 'turn.completed') {
-        const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
-        if (pendingReply && pendingReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByTurnId.delete(ev.turnId);
-          deliverChannelReply(pendingReply, ev.content, ev.turnId);
-        }
       }
       if (live.remoteAccessService) {
         if (ev.type === 'approval.requested') {

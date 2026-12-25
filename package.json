@@ -25,7 +25,6 @@
     "shortcuts:check": "bun scripts/shortcuts-check.ts",
     "web:bundle-budget": "bun scripts/web-bundle-budget.ts",
     "desktop:bundle-check": "bun scripts/desktop-bundle-check.ts",
-    "perf:bench": "bun scripts/perf-bench.ts",
     "llms:generate": "bun scripts/generate-llms-full.ts",
     "llms:check": "bun scripts/generate-llms-full.ts --check",
     "dev:daemon": "bun apps/daemon/src/index.ts",
@@ -39,6 +38,7 @@
     "@types/bun": "^1.3.14",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
+    "spdx-license-list": "6.12.0",
     "typescript": "^5.8.3"
   },
   "overrides": {

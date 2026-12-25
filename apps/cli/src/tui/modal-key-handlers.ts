@@ -1,6 +1,8 @@
 import type { TerminalEvent } from './compositor.ts';
+import { handleContractChangeKey, leaveContractChange } from './contract-change.ts';
 import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
+import { handleMailKey, leaveMailPart } from './mail-screen.ts';
 import {
   handleBookmarksModalKey,
   handleChangesModalKey,
@@ -152,6 +154,10 @@ export function handleWorkspaceModalKey(
       leaveConnection(tui, actions, wm);
       return;
     }
+    if (wm.kind === 'contract-change' && !(ev.ctrl && ev.name === 'c')) {
+      leaveContractChange(tui, actions, wm);
+      return;
+    }
     if (wm.kind === 'permissions' && wm.addingNeverRun && !(ev.ctrl && ev.name === 'c')) {
       wm.addingNeverRun = false;
       wm.neverRunDraft = '';
@@ -198,7 +204,14 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'inspector' && wm.readFrom !== undefined && !(ev.ctrl && ev.name === 'c')) {
+      wm.readFrom = undefined;
+      wm.statusNotice = undefined;
+      actions.renderNow();
+      return;
+    }
     if (wm.kind === 'import' && !(ev.ctrl && ev.name === 'c') && backInImport(actions, wm)) return;
+    if (wm.kind === 'mail' && !(ev.ctrl && ev.name === 'c') && leaveMailPart(actions, wm)) return;
     if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
@@ -268,6 +281,9 @@ export function handleWorkspaceModalKey(
     case 'program-server':
       handleProgramServerKey(tui, actions, wm, ev, nav);
       return;
+    case 'contract-change':
+      handleContractChangeKey(tui, actions, wm, ev, nav);
+      return;
     case 'permissions':
       handlePermissionsModalKey(tui, actions, wm, ev, nav);
       return;
@@ -276,6 +292,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'setup':
       handleOnboardingModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'mail':
+      handleMailKey(tui, actions, wm, ev, nav);
       return;
     case 'usage':
       handleUsageKey(tui, actions, wm, ev, nav);

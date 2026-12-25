@@ -19,13 +19,16 @@ import {
 } from './archive-extract.ts';
 import {
   compareVersions,
+  CRASH_LOOP_WINDOW_MS,
   formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
   writePreviousVersionSidecar,
   type BootReceipt,
 } from './boot-rollback.ts';
+import { reasonIn } from './checkout-update.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import { runCommand } from '@goodvibes/driver-core';
 
 export { compareVersions };
 
@@ -142,6 +145,9 @@ export interface DaemonAutoUpdaterOptions {
   readonly beforeTargetSwap?: ((targetPath: string) => void) | undefined;
 }
 
+/** Where a user's own request looks when no other feed is set. Automatic updates need the setting. */
+const DEFAULT_RELEASES_URL = 'https://api.github.com/repos/mgd34msu/goodvibes/releases/latest';
+const IDLE_LOOK_MS = 1_000;
 const DEFAULT_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_FIRST_CHECK_DELAY_MS = 30_000;
 const DEFAULT_BUSY_RETRY_MS = 60_000;
@@ -225,6 +231,10 @@ export class DaemonAutoUpdater {
   private paused = false;
   private scheduleSuspended = false;
   private checkingPromise: Promise<UpdateCheckOutcome> | null = null;
+  /** The user has asked for the update that runs: it waits for running replies instead of being put off. */
+  private request: { readonly onState: (status: DaemonUpdateStatus) => void } | undefined;
+  /** The last download whose programs cannot be used here. */
+  private unusable: { readonly sha256: string; readonly reason: string } | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private readonly stopAbortController = new AbortController();
@@ -290,6 +300,7 @@ export class DaemonAutoUpdater {
   private setState(next: UpdateState): void {
     this.state = next;
     this.onStateChange?.(this.getStatus());
+    this.request?.onState(this.getStatus());
   }
 
   private emitReceipt(receipt: BootReceipt): void {
@@ -522,10 +533,51 @@ export class DaemonAutoUpdater {
     if (!this.isEnabled()) return { status: 'disabled' };
     if (this.paused) return { status: 'paused' };
     if (this.checkingPromise) return this.checkingPromise;
-    this.checkingPromise = this.runCheckInternal().finally(() => {
+    this.checkingPromise = this.runCheckInternal(this.resolveFeedUrl()).finally(() => {
       this.checkingPromise = null;
     });
     return this.checkingPromise;
+  }
+
+  private feedForUser(): string {
+    if (!this.binaryPath) throw new Error('only an installed release, or the service `goodvibes` starts from its Git checkout, can be updated');
+    return this.resolveFeedUrl() ?? this.releasesLatestUrl ?? DEFAULT_RELEASES_URL;
+  }
+
+  /** The newest release for this computer, also while automatic updates are off. */
+  async newestVersion(): Promise<string> {
+    const { version } = await this.resolveLatestManifest(this.feedForUser());
+    this.latestVersion = version;
+    return version;
+  }
+
+  /** The user's own request: it works while automatic updates are off, and waits for running replies. */
+  async installNow(onState: (status: DaemonUpdateStatus) => void): Promise<UpdateCheckOutcome> {
+    const feedUrl = this.feedForUser();
+    while (this.checkingPromise) await this.checkingPromise.catch(() => {});
+    if (this.stopped) return { status: 'disabled' };
+    if (this.paused) return { status: 'paused' };
+    this.request = { onState };
+    this.checkingPromise = this.runCheckInternal(feedUrl).finally(() => {
+      this.checkingPromise = null;
+      this.request = undefined;
+    });
+    return this.checkingPromise;
+  }
+
+  canRestart(): boolean {
+    return this.requestRestart !== undefined;
+  }
+
+  /** Whether the update has to be put off for running work; the user's own request waits for it here instead. */
+  private async mustPutOff(): Promise<boolean> {
+    while (!this.isIdle()) {
+      this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
+      this.setState('deferred-busy');
+      if (!this.request || this.stopped) return true;
+      await new Promise((resolve) => setTimeout(resolve, IDLE_LOOK_MS));
+    }
+    return false;
   }
 
   private recordRecoveryIfNeeded(): void {
@@ -562,8 +614,33 @@ export class DaemonAutoUpdater {
     }
   }
 
-  private async runCheckInternal(): Promise<UpdateCheckOutcome> {
-    const feedUrl = this.resolveFeedUrl();
+  /** Starts a new program once, before it takes the place of the old one. Throws when it cannot run here or is another version. */
+  private async expectRunning(path: string, name: string, { version, sha256 }: ReleaseAssetManifest): Promise<void> {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
+    let why: string | undefined;
+    try {
+      const { exitCode, stdout, stderr, stopped } = await runCommand([path, '--version'], {
+        env,
+        signal: this.stopAbortController.signal,
+        timeoutMs: CRASH_LOOP_WINDOW_MS,
+      });
+      const answer = stdout.trim();
+      if (stopped || exitCode !== 0) {
+        why = `does not run on this computer: ${stopped ? 'it does not answer' : reasonIn(stderr.replaceAll(`${path}: `, '')) ?? `it ended with ${exitCode}`}`;
+      } else if (normalizeVersion(answer.split(/\s+/).at(-1) ?? '') !== version) {
+        why = `is not ${version}: it says ${answer ? `"${answer.slice(0, 100)}"` : 'nothing'}`;
+      }
+    } catch (err) {
+      why = `cannot be started on this computer: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (why === undefined) return;
+    const reason = `the new ${name} ${why}. ${this.currentVersion} stays`;
+    if (!this.stopped) this.unusable = { sha256, reason };
+    throw new Error(reason);
+  }
+
+  private async runCheckInternal(feedUrl: string | undefined): Promise<UpdateCheckOutcome> {
     if (!feedUrl || !this.binaryPath) {
       return { status: 'disabled' };
     }
@@ -597,8 +674,11 @@ export class DaemonAutoUpdater {
       return { status: 'held-rejected', version: manifest.version };
     }
 
+    // Downloading the same file every hour would not make it run. The user's own request tries it again.
+    if (!this.request && this.unusable?.sha256 === manifest.sha256) return this.handleFailure(this.unusable.reason);
+
     // First idle gate: do not even download while the daemon has work in flight
-    if (!this.isIdle()) {
+    if (!this.request && !this.isIdle()) {
       this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
       this.setState('deferred-busy');
       return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
@@ -671,25 +751,33 @@ export class DaemonAutoUpdater {
         throw new Error(`SHA-256 verification failed: expected ${manifest.sha256}, got ${actualHash}`);
       }
 
-      // Guard against stop() invoked while download was in flight
-      if (this.stopped) {
-        rmSync(stagedPath, { force: true });
-        return { status: 'disabled' };
-      }
-
-      // Second synchronous idle gate immediately before extraction / live binary swap
-      if (!this.isIdle()) {
-        rmSync(stagedPath, { force: true });
-        this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
-        this.setState('deferred-busy');
-        return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
-      }
+      /** The outcome when the swap may not happen now. Nothing of the download stays then. */
+      const mayNotSwap = async (): Promise<UpdateCheckOutcome | undefined> => {
+        // The service may have been stopped, or a reply begun, in the meantime.
+        const outcome: UpdateCheckOutcome | undefined = this.stopped
+          ? { status: 'disabled' }
+          : await this.mustPutOff()
+            ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
+            : undefined;
+        if (outcome) {
+          rmSync(stagedPath, { force: true });
+          if (stageExtractDir) rmSync(stageExtractDir, { recursive: true, force: true });
+        }
+        return outcome;
+      };
+      // Extracting takes the processor from replies that run.
+      const early = await mayNotSwap();
+      if (early) return early;
 
       const assetFormat = manifest.format ?? detectReleaseAssetFormat(manifest.assetUrl, manifest.assetName);
 
       if (assetFormat === 'raw') {
         this.setState('applying');
         chmodSync(stagedPath, 0o755);
+        await this.expectRunning(stagedPath, basename(this.binaryPath), manifest);
+        const late = await mayNotSwap();
+        if (late) return late;
+        this.setState('applying');
 
         const previousPath = `${this.binaryPath}.previous`;
         const hadLive = existsSync(this.binaryPath);
@@ -736,20 +824,13 @@ export class DaemonAutoUpdater {
           throw new Error(`Release archive missing required binary "${requiredBinName}"`);
         }
 
-        if (this.stopped) {
-          rmSync(stagedPath, { force: true });
-          return { status: 'disabled' };
-        }
-        if (!this.isIdle()) {
-          rmSync(stagedPath, { force: true });
-          this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
-          this.setState('deferred-busy');
-          return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
-        }
-
         this.setState('applying');
         stageExtractDir = join(binDir, `.goodvibes-update-stage.${process.pid}.${randomBytes(6).toString('hex')}`);
         const staged = writeExtractedArchiveToStagingDir(extracted, stageExtractDir);
+        for (const { name, stagedPath: path } of staged.binaries) await this.expectRunning(path, name, manifest);
+        const late = await mayNotSwap();
+        if (late) return late;
+        this.setState('applying');
 
         interface SwapTargetPlan {
           readonly kind: 'file' | 'dir';
@@ -930,7 +1011,7 @@ export class DaemonAutoUpdater {
     const receipt: BootReceipt = {
       at: ts,
       kind: 'update',
-      message: `Updated daemon from ${this.currentVersion} to ${manifest.version} at ${formatReceiptTimestamp(ts)}`,
+      message: `Updated from ${this.currentVersion} to ${manifest.version}.`,
     };
     try {
       this.emitReceipt(receipt);

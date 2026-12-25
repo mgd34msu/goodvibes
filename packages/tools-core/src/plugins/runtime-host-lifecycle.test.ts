@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   normalizeAndValidatePluginFetchRequest,
 } from './confinement.ts';
@@ -893,7 +894,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       expect(received[0]?.init?.timeoutMs).toBe(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS);
       expect(received[0]?.init?.body).toBe('{"ok":true}');
       expect(received[0]?.init?.headers).toEqual({
-        'user-agent': 'GoodVibes-Plugin/4.0',
+        'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
         Accept: 'application/json',
         'X-Plugin-Trace': 'trace-1',
       });
@@ -941,7 +942,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     expect(normalizedGet.timeoutMs).toBe(100);
     expect(normalizedGet.body).toBeUndefined();
     expect(normalizedGet.headers).toEqual({
-      'user-agent': 'GoodVibes-Plugin/4.0',
+      'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
       'X-Safe': 'yes',
     });
 

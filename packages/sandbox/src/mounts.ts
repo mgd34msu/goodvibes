@@ -1,0 +1,289 @@
+import { constants, existsSync, readlinkSync, realpathSync } from 'node:fs';
+import { runBackendSyncProbe } from './backends.ts';
+import { BUN_HELPER, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
+
+/** One thing a command sees in its sandbox. */
+export interface Mount {
+  /**
+   * `bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where the kernel (before
+   * 5.2) or bubblewrap can't do that, the file itself is there, read-only.
+   */
+  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'tmpfs' | 'symlink' | 'link';
+  /** The real path, or where a link leads. Empty for `tmpfs`. For `link`, the path of the link. */
+  readonly source: string;
+  /** Where the command sees it. */
+  readonly path: string;
+  /** Whether it is a folder, where that is known already. */
+  readonly folder?: boolean | undefined;
+}
+
+const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'tmpfs', 'symlink'];
+const isKind = (kind: string): kind is Mount['kind'] => KINDS.includes(kind);
+
+/** Bubblewrap's arguments for a mount. */
+export const mountArgs = ({ kind, source, path }: Mount): readonly string[] => {
+  if (kind === 'tmpfs') return ['--tmpfs', path];
+  return kind === 'link' ? ['--ro-bind', path, path] : [`--${kind}`, source, path];
+};
+
+/** The mounts that bubblewrap's arguments stand for. */
+export function mountsOf(args: readonly string[]): Mount[] {
+  const mounts: Mount[] = [];
+  for (let i = 0; i < args.length;) {
+    const kind = (args[i] ?? '').replace(/^--/, '');
+    if (!isKind(kind)) throw new Error(`Not a mount: ${args[i]}`);
+    const hasSource = kind !== 'tmpfs';
+    mounts.push({ kind, source: hasSource ? args[i + 1] ?? '' : '', path: args[i + (hasSource ? 2 : 1)] ?? '' });
+    i += hasSource ? 3 : 2;
+  }
+  return mounts;
+}
+
+/** A folder in which a command could not delete, rename or make something by itself, though it may. */
+export interface WatchedFolder {
+  /** Where the command sees it. */
+  readonly seenAt: string;
+  /** The real folder. */
+  readonly target: string;
+  /** Where a folder of the command's own stands in for the real one: its path, and when the real one last changed. */
+  readonly standIn?: { readonly path: string; readonly changed: string } | undefined;
+  /** Names that stay as they are, whether there is something or not. */
+  readonly never: readonly string[];
+}
+
+/**
+ * Something protected in a folder that the command shares with every other program. When one of those puts another file in
+ * its place, what was mounted on the old one goes with that, so the helper mounts it again.
+ */
+export interface SharedCover {
+  readonly path: string;
+  /** The folder the command may write to that it lies in. */
+  readonly root: string;
+  /** Whether the command can read it. */
+  readonly isReadable: boolean;
+}
+
+/**
+ * Bubblewrap reads the list of all mounts again after each one it makes, which takes a third of a second for a home folder
+ * with 300 entries. So it only makes the first few, and a helper inside the sandbox makes the others with one call each:
+ *
+ * - Bubblewrap shows the helper the whole computer in `HOST_FOLDER`.
+ * - The helper starts the process that becomes the command. That one goes into a mount namespace of its own, makes the
+ *   mounts and covers `HOST_FOLDER`. Nothing can take that cover away again. Then it gives up all its rights, for good.
+ * - The helper stays as process 1, as bubblewrap's own would, and does for the command what it can't do by itself in the
+ *   folders given as `WatchedFolder`.
+ * - It leaves the process group of bubblewrap, which the command could end otherwise with `kill 0`. By then it no longer
+ *   outlives bubblewrap: `--die-with-parent` holds from the moment it starts.
+ */
+const HOST_FOLDER = '/run/goodvibes-host';
+/** Made by the helper: stays empty and read-only. */
+const EMPTY_FOLDER = `${HOST_FOLDER}/empty`;
+/** Made by the helper: a file that can't be read or written. */
+const CLOSED_FILE = `${HOST_FOLDER}/null`;
+const BUN_AT = '/run/goodvibes-bun';
+
+interface Calls {
+  /** What the kernel calls this kind of processor in a filter. */
+  readonly arch: number;
+  readonly numbers: Readonly<Record<string, number>>;
+}
+
+/** The numbers of the system calls that the helper makes, and of the ones it is asked about. */
+const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
+  x64: {
+    arch: 0xc000003e,
+    numbers: {
+      read: 0, open: 2, close: 3, rt_sigprocmask: 14, execve: 59, wait4: 61, rename: 82, mkdir: 83, rmdir: 84, creat: 85, unlink: 87, chmod: 90, capset: 126,
+      prctl: 157, mount: 165, umount2: 166, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, newfstatat: 262, unlinkat: 263, renameat: 264, fchmodat: 268, faccessat: 269,
+      ppoll: 271, unshare: 272, signalfd4: 289, inotify_init1: 294, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317,
+    },
+  },
+  arm64: {
+    arch: 0xc00000b7,
+    numbers: {
+      inotify_init1: 26, inotify_add_watch: 27, mkdirat: 34, unlinkat: 35, renameat: 38, umount2: 39, mount: 40, faccessat: 48, fchmodat: 53, openat: 56, close: 57, read: 63, ppoll: 73,
+      signalfd4: 74, newfstatat: 79, capset: 91, exit_group: 94, unshare: 97, rt_sigprocmask: 135, prctl: 167, execve: 221, wait4: 260, setns: 268, process_vm_readv: 270,
+      renameat2: 276, seccomp: 277,
+    },
+  },
+};
+/** The same on every kind of processor. */
+const NEW_CALLS: Readonly<Record<string, number>> = {
+  open_tree: 428, move_mount: 429, pidfd_open: 434, close_range: 436, openat2: 437, pidfd_getfd: 438, mount_setattr: 442, fchmodat2: 452,
+};
+
+const numbersOf = (calls: Calls): string =>
+  Object.entries({ ...calls.numbers, ...NEW_CALLS, nofollow: constants.O_NOFOLLOW }).map(([name, number]) => `${name}=${number}`).join(',');
+
+const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
+/** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
+const MAKE = ['mkdir', 'mkdirat', 'chmod', 'fchmodat', 'fchmodat2', 'creat', 'openat2'];
+const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
+
+/** A filter that sends the calls the helper answers to it. Every other call goes on without a detour. */
+function filterFor({ arch, numbers }: Calls, mayMake: boolean): string {
+  const all: Readonly<Record<string, number>> = { ...numbers, ...NEW_CALLS };
+  const steps: number[][] = [];
+  const [LOAD, IF_EQUAL, IF_SET, RETURN] = [0x20, 0x15, 0x45, 0x06];
+  const [ALLOW, ASK] = [0x7fff0000, 0x7fc00000];
+  steps.push([LOAD, 0, 0, 4], [IF_EQUAL, 1, 0, arch], [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]);
+  for (const name of [...LEAVE_OR_MOVE, ...(mayMake ? MAKE : [])]) {
+    const number = all[name];
+    if (number !== undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
+  }
+  for (const [name, flags] of mayMake ? Object.entries(OPEN) : []) {
+    const number = all[name];
+    if (number !== undefined) steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 0, 1, 0o100], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
+  }
+  steps.push([RETURN, 0, 0, ALLOW]);
+  const code = Buffer.alloc(steps.length * 8);
+  steps.forEach(([what = 0, yes = 0, no = 0, value = 0], i) => {
+    code.writeUInt16LE(what, i * 8);
+    code.writeUInt8(yes, i * 8 + 2);
+    code.writeUInt8(no, i * 8 + 3);
+    code.writeUInt32LE(value, i * 8 + 4);
+  });
+  return code.toString('hex');
+}
+
+export interface MountHelper {
+  readonly language: 'perl' | 'bun';
+  /** Whether it can do for a command what that can't do by itself. Needs Linux 5.9. */
+  readonly canWatch: boolean;
+  readonly args: Fixed;
+}
+
+const PERL = '/usr/bin/perl';
+
+const realPathOf = (path: string): string | null => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+};
+
+/** The folders that the helper needs to start, and that every command sees. Where one is a link to another, it stays one. */
+const firstMounts = (): readonly string[] =>
+  ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/nix/store'].flatMap((path) => {
+    const real = realPathOf(path);
+    if (real === null) return [];
+    return real !== path && real.startsWith('/usr/') ? ['--symlink', readlinkSync(path), path] : ['--ro-bind', path, path];
+  });
+
+/** What stays the same for every command: the arguments before `list`, and the ones after `cwd` for each filter. */
+interface Fixed {
+  readonly before: readonly string[];
+  readonly after: { readonly making: readonly string[]; readonly moving: readonly string[] };
+}
+
+function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
+  const rights = ['CAP_SYS_ADMIN', 'CAP_SETPCAP', 'CAP_SYS_CHROOT', 'CAP_SYS_PTRACE'].flatMap((right) => ['--cap-add', right]);
+  const numbers = numbersOf(calls);
+  const watcher = language === 'perl' ? PERL_WATCHER : '';
+  return {
+    before: [
+      ...firstMounts(),
+      '--proc', '/proc',
+      '--dev-bind', '/dev', '/dev',
+      ...(language === 'perl' ? ['--setenv', 'PERL_BADLANG', '0'] : ['--ro-bind', process.execPath, BUN_AT, '--setenv', 'BUN_BE_BUN', '1']),
+      '--bind', '/', `${HOST_FOLDER}/real`,
+      '--chdir', '/',
+      '--as-pid-1',
+      '--cap-drop', 'ALL', ...rights,
+      '--',
+      ...(language === 'perl' ? [PERL, '-e', PERL_HELPER, '--'] : [BUN_AT, '-e', BUN_HELPER, '--']),
+    ],
+    after: { making: [numbers, filterFor(calls, true), watcher], moving: [numbers, filterFor(calls, false), watcher] },
+  };
+}
+
+const found = new Map<string, MountHelper | null>();
+const TRIED_IN = '/run/goodvibes-try';
+
+/** Which helper works on this computer, and what it can do. Tried once. */
+export function detectMountHelper(bwrap: string): MountHelper | null {
+  const known = found.get(bwrap);
+  if (known !== undefined) return known;
+  const calls = CALLS[process.arch];
+  let helper: MountHelper | null = null;
+  for (const canWatch of [true, false]) {
+    for (const language of ['perl', 'bun'] as const) {
+      if (helper || !calls || !existsSync(language === 'perl' ? PERL : process.execPath)) continue;
+      const args = fixedArgs(language, calls);
+      // A file is made and deleted in a folder that is read-only for the command, so the helper has to do it.
+      const watching = canWatch ? `git\n${TRIED_IN}\n${TRIED_IN}\n` : '';
+      const list = `${watching}devices\n\n\nro\n${TRIED_IN}\n${TRIED_IN}\n`;
+      try {
+        const { exitCode } = runBackendSyncProbe(
+          [
+            bwrap, '--unshare-pid', '--die-with-parent', '--dir', TRIED_IN,
+            ...args.before, list, String(watching.length), HOST_FOLDER, TRIED_IN, ...args.after.making, '/bin/sh', '-c', canWatch ? ': > a && rm a' : ':',
+          ],
+          { stdout: 'ignore', stderr: 'ignore' },
+        );
+        if (exitCode === 0) helper = { language, canWatch, args };
+      } catch {
+        // Not this one.
+      }
+    }
+  }
+  found.set(bwrap, helper);
+  return helper;
+}
+
+export interface HelperList {
+  readonly text: string;
+  /** How many bytes of it are about what to watch. */
+  readonly watching: number;
+}
+
+/** What to put in the helper's list. The `closed` mounts become read-only in the end. */
+export function helperList(
+  mounts: readonly Mount[],
+  closed: readonly string[],
+  watched: readonly WatchedFolder[] = [],
+  shared: readonly SharedCover[] = [],
+): HelperList {
+  const real = (path: string): string => `${HOST_FOLDER}/real${path}`;
+  const toClose = new Set(closed);
+  const aboveOthers = new Set<string>();
+  for (const { path } of mounts) {
+    for (let cut = path.lastIndexOf('/'); cut > 0; cut = path.lastIndexOf('/', cut - 1)) {
+      const above = path.slice(0, cut);
+      if (aboveOthers.has(above)) break;
+      aboveOthers.add(above);
+    }
+  }
+  const watching = watched.flatMap(({ seenAt, target, standIn, never }) => [
+    ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : ['git', real(target), seenAt]),
+    ...never.flatMap((name) => ['never', name, '']),
+  ]);
+  const fields = mounts.flatMap(({ kind, source, path }) => {
+    if (kind === 'symlink') return [kind, source, path];
+    if (source === '/dev/null') return ['bind', CLOSED_FILE, path];
+    if (kind !== 'tmpfs') return [kind === 'ro-bind' ? 'ro' : kind, real(source), path];
+    // A `tmpfs` takes five times as long as a bind, so all folders that stay empty are the same one.
+    return !aboveOthers.has(path) && toClose.delete(path) ? ['bind', EMPTY_FOLDER, path] : [kind, source, path];
+  });
+  const system = ['/opt', '/etc'].flatMap((path) => {
+    const source = realPathOf(path);
+    return source === null ? [] : ['ro', real(source), path];
+  });
+  const all = (parts: readonly string[]): string => parts.map((part) => `${part}\0`).join('');
+  const first = all([...watching, ...shared.flatMap(({ path, root, isReadable }) => [isReadable ? 'fixed' : 'hidden', root, path])]);
+  const rest = all(['devices', '', '', ...system, ...fields, ...[...toClose].flatMap((path) => ['closed', '', path])]);
+  return { text: first + rest, watching: Buffer.byteLength(first) };
+}
+
+/** Bubblewrap's last arguments for a command whose mounts the helper makes. `file` is where the list is. */
+export const helperArgs = (
+  { args }: MountHelper,
+  { file, list, watched, cwd }: { readonly file: string; readonly list: HelperList; readonly watched: readonly WatchedFolder[]; readonly cwd: string },
+  argv: readonly string[],
+): string[] => [
+  ...args.before,
+  `${HOST_FOLDER}/real${file}`, String(list.watching), HOST_FOLDER, cwd,
+  ...(watched.some(({ standIn }) => !standIn) ? args.after.making : args.after.moving),
+  ...argv,
+];

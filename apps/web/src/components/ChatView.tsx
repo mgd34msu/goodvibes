@@ -25,6 +25,7 @@ import {
   elsewhereLine,
   isStopping,
   newIdempotencyKey,
+  secretPromptIn,
   suggestedNextMessage,
   type ClientRuntimeState,
   type GoodVibesClient,
@@ -65,12 +66,14 @@ import {
   useDriverState,
   useElsewhereLine,
   useHasCursor,
+  useIsSessionLoaded,
   useIsStopping,
   useOlderMessageCount,
   usePendingApprovals,
+  usePendingSecretPrompts,
   usePermissionState,
   useProjectList,
-  useRuleNotes,
+  useReplyNotes,
   useSessionLastUsage,
   useSessionList,
   useSessionMessages,
@@ -122,6 +125,7 @@ import { MessageRow } from './MessageRow.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
+import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
@@ -142,9 +146,16 @@ const ProgramModelPicker = lazy(() =>
 const ProgramSignInDialog = lazy(() =>
   import('./ProgramSignIn.tsx').then((m) => ({ default: m.ProgramSignInDialog })),
 );
+const SecretPromptCard = lazy(() =>
+  import('./SecretPromptCard.tsx').then((m) => ({ default: m.SecretPromptCard })),
+);
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
+
+/** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
+const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
+  message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
 
 export async function retryFailedTurn(params: {
   readonly client: {
@@ -239,6 +250,11 @@ export function ChatView(props: {
   /** The computer whose sessions these are. */
   readonly hostId?: string | undefined;
   readonly activeSession?: SessionRecord | undefined;
+  /** The user has just made this session here, so there is nothing to wait for. */
+  readonly isFresh?: boolean | undefined;
+  /** Why the messages of the session could not be loaded. */
+  readonly loadError?: string | undefined;
+  readonly onLoadAgain?: (() => void) | undefined;
   readonly activeProjectName?: string | undefined;
   readonly activeCwd: string;
   readonly reasoningEffort: ReasoningEffort;
@@ -257,6 +273,9 @@ export function ChatView(props: {
     clientStore: storeProp,
     hostId = 'default',
     activeSession,
+    isFresh = false,
+    loadError,
+    onLoadAgain,
     activeCwd,
     reasoningEffort,
     onChangeReasoningEffort,
@@ -282,9 +301,13 @@ export function ChatView(props: {
   const storeDrivers = useDriverState(effectiveStore);
   const { autonomyLevel: storeAutonomyLevel } = usePermissionState(effectiveStore);
   const storeApprovals = usePendingApprovals(effectiveStore);
+  const storeSecretPrompts = usePendingSecretPrompts(effectiveStore);
   const storeAccounts = useClientStore(effectiveStore, (known) => known.programAccounts);
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
+  const isLoaded = useIsSessionLoaded(effectiveStore, activeSessionId);
+  const isFirstConnecting = useClientStore(effectiveStore, (known) =>
+    known.cursor === 0 && known.connection !== 'connected' && !(known.connection === 'disconnected' && known.lastError));
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
   const storeNotes = useSessionNotes(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
@@ -292,7 +315,7 @@ export function ChatView(props: {
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
   const storeSuggestion = useSuggestedNextMessage(effectiveStore, activeSessionId);
   const storeIsStopping = useIsStopping(effectiveStore, activeSessionId);
-  const ruleNotes = useRuleNotes(effectiveStore, activeSessionId);
+  const replyNotes = useReplyNotes(effectiveStore, activeSessionId);
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
   const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
 
@@ -303,6 +326,8 @@ export function ChatView(props: {
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
   const approvals = stateProp ? stateProp.approvals : storeApprovals;
+  const secretPrompts = (stateProp ? stateProp.pendingSecretPrompts : storeSecretPrompts)
+    .filter((prompt) => secretPromptIn([prompt], activeSessionId));
   const hasCursor = stateProp ? stateProp.cursor > 0 : storeHasCursor;
   const messages = stateProp
     ? (activeSessionId ? (stateProp.messagesBySession[activeSessionId] ?? []) : [])
@@ -310,7 +335,10 @@ export function ChatView(props: {
   const olderCount = stateProp
     ? (activeSessionId ? (stateProp.olderMessagesBySession?.[activeSessionId] ?? 0) : 0)
     : storeOlderCount;
-  const isNewChat = olderCount === 0 && messages.every(holdsOnlyStarted);
+  // Without a session: while the list of them is on its way, or the app is about to open one of it.
+  const isLoading = !stateProp && !isFresh && !isLoaded
+    && (activeSessionId !== undefined || sessions.length > 0 || isFirstConnecting);
+  const isNewChat = !isLoading && olderCount === 0 && messages.every(holdsOnlyStarted);
   const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
@@ -1154,6 +1182,8 @@ export function ChatView(props: {
       const editedId = list[msgIndex]?.id;
       const known = await history.messagesWith((loaded) => loaded[0]?.id !== editedId);
       if (!known) return;
+      const edited = known.find((m) => m.id === editedId);
+      const attachments = edited && (await withItsFiles(reqClient, edited)).attachments;
       const prevMsg = known[known.findIndex((m) => m.id === editedId) - 1];
       const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
       let targetBranch: SessionRecord;
@@ -1184,7 +1214,6 @@ export function ChatView(props: {
       }
       setEditingMsgId(null);
       onSelectSession(targetBranch.id, { freshlyCreated: true });
-      const attachments = known.find((m) => m.id === editedId)?.attachments;
       await callWithStepUp('turn.send', {
         sessionId: targetBranch.id,
         content: newText.trim(),
@@ -1243,10 +1272,12 @@ export function ChatView(props: {
       // Without the message before the one to send again, the whole session would be cleared.
       const known = await history.messagesWith((loaded) => loaded.findLastIndex((m) => m.role === 'user') > 0);
       if (!known) return;
+      const prompt = known.findLast((m) => m.role === 'user');
+      const whole = prompt && await withItsFiles(reqClient, prompt);
       const retried = await retryFailedTurn({
         client: { call: callWithStepUp, loadSessionDetail: reqClient.loadSessionDetail.bind(reqClient) },
         sessionId: reqSessionId,
-        messages: known,
+        messages: known.map((m) => (whole && m === prompt ? whole : m)),
         shouldContinue: isStillActiveSession,
         shouldContinueAfterRewind: isSameHost,
       });
@@ -1505,7 +1536,14 @@ export function ChatView(props: {
         onClickCapture={scroll.onClick}
       >
       <div ref={scroll.contentRef} className="gv-chat-content">
-        {(() => {
+        {isLoading ? (
+          loadError !== undefined && connection === 'connected' ? (
+            <div className="gv-lazy-fallback gv-row-wrap" role="alert">
+              <span>The messages could not be loaded: {loadError}</span>
+              {onLoadAgain && <button type="button" className="gv-btn" onClick={onLoadAgain}>Try again</button>}
+            </div>
+          ) : <div className="gv-lazy-fallback">Loading Chat…</div>
+        ) : (() => {
           const compactionBoundaryIdx = messages.findIndex(
             (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
           );
@@ -1537,6 +1575,7 @@ export function ChatView(props: {
                     <h2 className="gv-greeting-title">{greeting}</h2>
                   </div>
                   <ImportNote store={effectiveStore} sessionId={activeSessionId} />
+                  <ReplyNotes notes={replyNotes.get(undefined)} />
                 </div>
               </>
             );
@@ -1581,6 +1620,9 @@ export function ChatView(props: {
                 </button>
               )}
               <ImportNote store={effectiveStore} sessionId={activeSessionId} />
+              {olderCount === 0 && replyNotes.has(undefined) && (
+                <div className="gv-message-wrap"><ReplyNotes notes={replyNotes.get(undefined)} /></div>
+              )}
               {compactionBoundaryIdx < start && compactionCard}
               {topSpacerPx > 0 && (
                 <div
@@ -1592,9 +1634,15 @@ export function ChatView(props: {
               {messages.slice(start, end).map((m, localIdx) => {
                 const idx = start + localIdx;
                 const missingText = missing.get(m.id);
+                const notes = replyNotes.get(m.id);
                 // What a session started before its first reply shows in Fleet.
                 if (holdsOnlyStarted(m) || ownTurns.empty.has(m.id)) {
-                  return missingText === undefined ? null : <MissingTurnRow key={m.id} text={missingText} />;
+                  return (
+                    <Fragment key={m.id}>
+                      {missingText !== undefined && <MissingTurnRow text={missingText} />}
+                      <ReplyNotes notes={notes} />
+                    </Fragment>
+                  );
                 }
                 const compactionHere = idx === compactionBoundaryIdx ? compactionCard : undefined;
                 const trailingCard = missingText === undefined
@@ -1611,7 +1659,7 @@ export function ChatView(props: {
                       isFolded={ownTurns.byMessage.get(m.id)?.isFolded === true}
                       isSearchHit={searchMatchSet.has(m.id)}
                       branchActionBusy={branchActionBusy}
-                      trailingCard={trailingCard}
+                      trailingCard={<><ReplyNotes notes={notes} />{trailingCard}</>}
                       onRegisterRef={handleRegisterMsgRef}
                       helperRow={helperRow}
                       onForkAt={handleForkAtStable}
@@ -1624,7 +1672,7 @@ export function ChatView(props: {
                 );
                 // Suppress trailing failed assistant bubble ONLY when it has no partial text, tools, reasoning, or attachments
                 if (isFailedTrailingAssistant && failedTrailingDisplay?.suppressBubble) {
-                  return trailingCard ? <Fragment key={m.id}>{trailingCard}</Fragment> : null;
+                  return <Fragment key={m.id}><ReplyNotes notes={notes} />{trailingCard}</Fragment>;
                 }
                 const displayContent = isFailedTrailingAssistant && failedTrailingDisplay
                   ? failedTrailingDisplay.displayContent
@@ -1655,7 +1703,7 @@ export function ChatView(props: {
                     branchActionBusy={branchActionBusy}
                     showMemoryProvenance={showMemoryProvenance}
                     turnInjection={turnInjection}
-                    ruleNotes={ruleNotes.get(m.id)}
+                    notes={notes}
                     client={client}
                     trailingCompactionCard={trailingCard}
                     onRegisterRef={handleRegisterMsgRef}
@@ -1705,7 +1753,7 @@ export function ChatView(props: {
               })
             : undefined;
           const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
-          if (!failureText || isTurnActive) return null;
+          if (!failureText || isTurnActive || isLoading) return null;
           return (
             <TurnFailureRow
               errorText={failureText}
@@ -1751,8 +1799,13 @@ export function ChatView(props: {
         </div>
       )}
 
-      {sortedApprovals.length > 0 && (
+      {(sortedApprovals.length > 0 || secretPrompts.length > 0) && (
         <section className="gv-approval-tray" aria-label="Pending approvals">
+          {secretPrompts.map((prompt) => (
+            <Suspense key={prompt.id} fallback={null}>
+              <SecretPromptCard prompt={prompt} client={client} hostId={hostId} onNotify={onNotify} />
+            </Suspense>
+          ))}
           {sortedApprovals.map((app) => {
             const appSession = sessions.find((s) => s.id === app.sessionId);
             const isOtherSession = app.sessionId !== activeSessionId;
@@ -2240,7 +2293,7 @@ export function ChatView(props: {
               )}
             </div>
 
-            <div className="gv-row" style={{ gap: 6 }}>
+            <div className="gv-composer-choices">
               <select
                 aria-label="Session harness"
                 className="gv-composer-harness-select"
@@ -2334,31 +2387,33 @@ export function ChatView(props: {
                   <ChevronDown size={13} />
                 </button>
               )}
-              {isTurnActive && activeSessionId && (
-                <>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    style={{ padding: '4px 9px', fontSize: 12 }}
-                    disabled={isSending || (!composer.trim() && attachments.length === 0)}
-                    title="Interrupt active turn and steer immediately (Ctrl+Enter)"
-                    onClick={() => void handleSend(true)}
-                  >
-                    <Zap size={13} /> Steer
-                  </button>
-                  <StopButton isStopping={isBeingStopped} title="Stop active turn (Esc)" onStop={stopSession} />
-                </>
-              )}
-              <button
-                type="button"
-                className="gv-send-circle"
-                aria-label={isTurnActive ? 'Queue message' : 'Send message'}
-                title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
-                disabled={isSending || (!composer.trim() && attachments.length === 0)}
-                onClick={() => void handleSend(false)}
-              >
-                <ArrowUp size={16} />
-              </button>
+              <div className="gv-composer-actions">
+                {isTurnActive && activeSessionId && (
+                  <>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      style={{ padding: '4px 9px', fontSize: 12 }}
+                      disabled={isSending || (!composer.trim() && attachments.length === 0)}
+                      title="Interrupt active turn and steer immediately (Ctrl+Enter)"
+                      onClick={() => void handleSend(true)}
+                    >
+                      <Zap size={13} /> Steer
+                    </button>
+                    <StopButton isStopping={isBeingStopped} title="Stop active turn (Esc)" onStop={stopSession} />
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="gv-send-circle"
+                  aria-label={isTurnActive ? 'Queue message' : 'Send message'}
+                  title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
+                  disabled={isSending || (!composer.trim() && attachments.length === 0)}
+                  onClick={() => void handleSend(false)}
+                >
+                  <ArrowUp size={16} />
+                </button>
+              </div>
             </div>
           </div>
         </div>

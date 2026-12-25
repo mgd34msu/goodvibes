@@ -287,6 +287,7 @@ export async function provisionOperation(
   let tunnelOutcome: Awaited<ReturnType<typeof ensureTunnel>> | undefined;
   let tunnelTokenRef: string | undefined;
   let tunnelRetiredHostnameConfirmed = false;
+  let tunnelKeepsRetiredHostname = false;
   let abortedNewTunnel = false;
   let accessOutcome: Awaited<ReturnType<typeof ensureAccess>> | undefined;
   let connectorStarted = false;
@@ -418,6 +419,7 @@ export async function provisionOperation(
       });
       tunnelTokenRef = tunnelOutcome.tokenRef;
       tunnelRetiredHostnameConfirmed = tunnelOutcome.retiredHostnameConfirmed;
+      tunnelKeepsRetiredHostname = tunnelOutcome.keepsRetiredHostname === true;
       addDynamicSecret(tunnelOutcome.connectorToken);
       addDynamicSecret(tunnelOutcome.token);
     }
@@ -449,6 +451,7 @@ export async function provisionOperation(
         allowedEmails: input.accessAllowedEmails,
         allowedDomains: input.accessAllowedDomains,
         policies: input.accessPolicies,
+        ownPolicyIds: sameAccountProvisioned?.access?.policyIds,
         zone,
         skipVaultTokenWrite: true,
         persist,
@@ -481,6 +484,7 @@ export async function provisionOperation(
         rollback: rollbackTracker,
       });
       tunnelRetiredHostnameConfirmed = ingressOutcome.retiredHostnameConfirmed;
+      tunnelKeepsRetiredHostname = ingressOutcome.keepsRetiredHostname === true;
       if (ingressOutcome.ingressBlocked) {
         tunnelIngressBlocked = true;
       }
@@ -493,7 +497,7 @@ export async function provisionOperation(
       let allReverted = true;
       for (const cfg of [...rollbackTracker.updatedTunnelConfigs].reverse()) {
         try {
-          await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg));
+          await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg), cfg.previousIngress);
           steps.push({
             name: 'zero-trust-tunnel-config-revert',
             status: 'ok',
@@ -1310,6 +1314,15 @@ export async function provisionOperation(
               name: 'dns-previous-daemon-cname-retired',
               status: 'warning',
               message: `Skipped deleting previous daemon DNS CNAME ${prevRec.name} because it was pre-existing (not created by GoodVibes).`,
+              resourceId: prevRecId,
+            });
+            continue;
+          }
+          if (tunnelKeepsRetiredHostname) {
+            steps.push({
+              name: 'dns-previous-daemon-cname-retired',
+              status: 'warning',
+              message: `Left DNS record ${prevRec.name} in place because your tunnel has rules of your own for it.`,
               resourceId: prevRecId,
             });
             continue;

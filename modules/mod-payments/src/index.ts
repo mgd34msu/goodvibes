@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { calendarDayIn, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
@@ -87,6 +87,8 @@ export class PaymentVaultStore {
   constructor(
     private readonly db: Database,
     private readonly redactor?: CardFieldGuard,
+    /** The user's time zone, by which their days and months begin. */
+    private readonly timeZone: () => string = () => userTimeZone(undefined),
   ) {
     runSchemaMigrations(this.db, 'mod-payments-vault', MOD_PAYMENTS_VAULT_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -183,11 +185,14 @@ export class PaymentVaultStore {
     }));
   }
 
-  private rawDailySpentUsd(profileId: string, now = new Date()): number {
-    const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  /** What was spent with a card since the user's day or month began. */
+  private spentUsdSince(profileId: string, start: 'day' | 'month', now: Date): number {
+    const zone = this.timeZone();
+    const today = calendarDayIn(zone, now);
+    const from = startOfDayIn(zone, start === 'day' ? today : { ...today, day: 1 });
     return this.db.query<{ total: number | null }, [string, number]>(
       'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
-    ).get(profileId, dayStart)?.total ?? 0;
+    ).get(profileId, from)?.total ?? 0;
   }
 
   private static ceilUsdCents(amount: number): number {
@@ -207,9 +212,8 @@ export class PaymentVaultStore {
   ): { readonly allowed: boolean; readonly reason: string; readonly resolvedAmountUsd?: number | undefined } {
     const profile = this.listProfiles().find((p) => p.id === profileId);
     if (!profile) return { allowed: false, reason: `Unknown payment profile: ${redactPaymentCards(profileId)}` };
-    const nowYear = now.getUTCFullYear();
-    const nowMonth = now.getUTCMonth() + 1;
-    if (profile.expYear < nowYear || (profile.expYear === nowYear && profile.expMonth < nowMonth)) {
+    const today = calendarDayIn(this.timeZone(), now);
+    if (profile.expYear < today.year || (profile.expYear === today.year && profile.expMonth < today.month)) {
       return { allowed: false, reason: `Card ending in ${profile.last4} is expired (${profile.expMonth}/${profile.expYear})` };
     }
     let currency: string;
@@ -239,7 +243,7 @@ export class PaymentVaultStore {
     if (effectiveUsd > profile.spendLimitUsd + 1e-9) {
       return { allowed: false, reason: `Amount $${PaymentVaultStore.ceilUsdCents(effectiveUsd).toFixed(2)} exceeds profile spend cap $${profile.spendLimitUsd.toFixed(2)}`, resolvedAmountUsd: effectiveUsd };
     }
-    const rawDaily = this.rawDailySpentUsd(profileId, now);
+    const rawDaily = this.spentUsdSince(profileId, 'day', now);
     const reserved = Math.max(0, options?.reservedUsd ?? 0);
     const projectedRaw = rawDaily + reserved + effectiveUsd;
     const projectedDaily = PaymentVaultStore.ceilUsdCents(projectedRaw);
@@ -366,14 +370,6 @@ export class PaymentVaultStore {
   }
 
   budgetStatus(profileId: string, now = new Date()): { readonly dailySpentUsd: number; readonly monthlySpentUsd: number; readonly recent: PurchaseLedgerEntry[] } {
-    const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
-    const daily = this.db.query<{ total: number | null }, [string, number]>(
-      'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
-    ).get(profileId, dayStart)?.total ?? 0;
-    const monthly = this.db.query<{ total: number | null }, [string, number]>(
-      'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
-    ).get(profileId, monthStart)?.total ?? 0;
     const recent = this.db.query<
       { id: string; profile_id: string; merchant: string; amount_usd: number; currency: string | null; amount_minor: number | null; fx_rate_to_usd: number | null; note: string | null; created_at: number; window_id: string | null; unconfirmed: number },
       [string]
@@ -391,8 +387,8 @@ export class PaymentVaultStore {
       ...(r.unconfirmed ? { unconfirmed: true } : {}),
     }));
     return {
-      dailySpentUsd: PaymentVaultStore.ceilUsdCents(daily),
-      monthlySpentUsd: PaymentVaultStore.ceilUsdCents(monthly),
+      dailySpentUsd: PaymentVaultStore.ceilUsdCents(this.spentUsdSince(profileId, 'day', now)),
+      monthlySpentUsd: PaymentVaultStore.ceilUsdCents(this.spentUsdSince(profileId, 'month', now)),
       recent,
     };
   }
@@ -537,6 +533,8 @@ export function createPaymentsModule(
   options?: {
     /** Asks the user about each purchase; without it a purchase only waits on the Payments page. */
     readonly purchaseHost?: PurchaseHost | undefined;
+    /** The time zone in the user's profile, if there is one. */
+    readonly getTimeZone?: (() => string | undefined) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -559,7 +557,7 @@ export function createPaymentsModule(
   const withoutCards = (text: string, sessionId?: string, pageId?: string): string => redactor.redact(redactPaymentCards(text), sessionId, pageId);
 
   const getStore = (): PaymentVaultStore => {
-    if (!store) store = new PaymentVaultStore(db, redactor);
+    if (!store) store = new PaymentVaultStore(db, redactor, () => userTimeZone(options?.getTimeZone?.()));
     return store;
   };
   const getWindows = (): PurchaseWindowManager => {

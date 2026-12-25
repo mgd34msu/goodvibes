@@ -595,7 +595,7 @@ sleep 10
     expect(warnings.some((w) => w.includes('zone_requested_missing'))).toBe(true);
   });
 
-  test('upsertDnsRecord preserves proxied=false, ttl, and GoodVibes ownership comment on update', async () => {
+  test('upsertDnsRecord sends only what was given, so the rest of the record stays', async () => {
     const records: CloudflareDnsRecord[] = [
       {
         id: 'rec_ssh',
@@ -616,7 +616,7 @@ sleep 10
         comment: DNS_RECORD_COMMENT,
       },
     ];
-    const putBodies: Array<Record<string, unknown>> = [];
+    const sent: Array<Record<string, unknown>> = [];
 
     const svc = new CloudflareService(
       async (input, init) => {
@@ -631,11 +631,10 @@ sleep 10
             result: records.filter((r) => (!typeFilter || r.type === typeFilter) && (!nameFilter || r.name === nameFilter)),
           });
         }
-        if (method === 'PUT' && path.startsWith('/zones/zone_40/dns_records/')) {
-          const id = path.split('/').pop()!;
+        if (method === 'PATCH' && path.startsWith('/zones/zone_40/dns_records/')) {
           const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-          putBodies.push(body);
-          return Response.json({ success: true, result: { id, ...body } });
+          sent.push(body);
+          return Response.json({ success: true, result: { ...records.find((r) => r.id === path.split('/').pop()), ...body } });
         }
         return Response.json({ success: true, result: [] });
       },
@@ -651,9 +650,8 @@ sleep 10
     expect(updatedSsh.proxied).toBe(false);
     expect(updatedSsh.ttl).toBe(300);
     expect(updatedSsh.comment).toBe('SSH bastion');
-    expect(putBodies[0]?.['proxied']).toBe(false);
-    expect(putBodies[0]?.['ttl']).toBe(300);
-    expect(putBodies[0]?.['comment']).toBe('SSH bastion');
+    // Cloudflare keeps every field that isn't sent, also those GoodVibes doesn't know of
+    expect(sent[0]).toEqual({ type: 'A', name: 'ssh.example.com', content: '203.0.113.20' });
 
     const updatedGv = await svc.upsertDnsRecord({
       zoneId: 'zone_40',

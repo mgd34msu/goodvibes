@@ -1,6 +1,7 @@
 import { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, FileCode2, FolderOpen, X } from 'lucide-react';
-import { fileText, type MessageRecord } from '@goodvibes/contracts';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
 import { isDesktopShell, openWorkspaceFile, revealInFileManager } from '../lib/desktop-bridge.ts';
 import {
   decodeBase64Bytes,
@@ -11,6 +12,7 @@ import {
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
+import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
@@ -24,6 +26,7 @@ export interface SessionArtifact {
   readonly content: string;
   readonly messageId: string;
   readonly isAttachment?: boolean | undefined;
+  readonly source?: { readonly sessionId: string; readonly attachment: AttachmentRecord } | undefined;
   readonly filePath?: string | undefined;
 }
 
@@ -49,10 +52,11 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
       out.push({
         id: `${msg.id}_att_${att.id}`,
         title: `Attachment: ${name}`,
-        language: docKind ?? (isSafeAttachmentImageMime(mime) ? 'image' : 'text'),
+        language: docKind ?? (attachedPictureType(att) || isSafeAttachmentImageMime(mime) ? 'image' : 'text'),
         content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || (docKind ? getDocumentMimeType(docKind) : 'application/octet-stream')};base64,${att.dataBase64}` : (att.path ?? name),
         messageId: msg.id,
         isAttachment: true,
+        source: { sessionId: msg.sessionId, attachment: att },
         ...(attPath ? { filePath: attPath } : {}),
       });
     }
@@ -89,6 +93,7 @@ function textOfAttachment(artifact: SessionArtifact): string | undefined {
 
 export function ArtifactsPanel(props: {
   readonly open: boolean;
+  readonly client?: GoodVibesClient | null | undefined;
   readonly messages: readonly MessageRecord[];
   /** Earlier messages, and what they hold, are still on their way. */
   readonly isLoading?: boolean | undefined;
@@ -96,7 +101,7 @@ export function ArtifactsPanel(props: {
   readonly onClose: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { open, messages, isLoading, activeCwd, onClose, onNotify } = props;
+  const { open, client, messages, isLoading, activeCwd, onClose, onNotify } = props;
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const portalTarget = useModalPortalTarget();
@@ -160,10 +165,7 @@ export function ArtifactsPanel(props: {
   const svgDataUri = active && active.language === 'svg' && active.content.trim().startsWith('<svg')
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(active.content)}`
     : null;
-  const imageDataUriMatch = active && active.language === 'image'
-    ? /^data:([^;,]+);base64,/i.exec(active.content)
-    : null;
-  const isImageDataUri = Boolean(imageDataUriMatch?.[1] && isSafeAttachmentImageMime(imageDataUriMatch[1]));
+  const picture = active?.language === 'image' && active.source?.attachment.dataBase64 ? active.source : undefined;
   const activeDocKind: DocumentArtifactKind | null =
     active && (active.language === 'pdf' || active.language === 'docx' || active.language === 'xlsx' || active.language === 'pptx')
       ? active.language
@@ -270,9 +272,9 @@ export function ArtifactsPanel(props: {
                   </div>
                 )}
                 <div className="gv-artifacts-preview">
-                  {isImageDataUri ? (
+                  {picture ? (
                     <div className="gv-card" style={{ alignItems: 'center', justifyContent: 'center', padding: 16 }}>
-                      <img src={active.content} alt={active.title} style={{ maxHeight: '60vh', maxWidth: '100%', borderRadius: 6 }} />
+                      <AttachedPicture key={active.id} client={client} messageId={active.messageId} {...picture} maxHeight="60vh" />
                     </div>
                   ) : isDocDataUri && activeDocKind ? (
                     <Suspense fallback={<div className="gv-card gv-muted">Loading {activeDocKind.toUpperCase()} viewer…</div>}>

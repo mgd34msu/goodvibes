@@ -115,6 +115,13 @@ export class CodexTurn {
       case 'item/completed':
         this.onItemEnd(record(params['item']) ?? params);
         return;
+      case 'item/mcpToolCall/progress': {
+        const { itemId, message } = params;
+        if (typeof itemId === 'string' && typeof message === 'string' && message) {
+          this.tell((callbacks) => { callbacks.onToolProgress?.(itemId, message.replace(/\s+/g, ' ').slice(0, 200)); });
+        }
+        return;
+      }
       case 'turn/plan/updated':
         this.tell((callbacks) => { showTaskList(callbacks, 'tasks', readTaskList(params['plan']) ?? []); });
         return;

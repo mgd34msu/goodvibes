@@ -764,7 +764,7 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
     expect(JSON.stringify(committedPayloads[0])).not.toContain(plaintext);
   });
 
-  test('McpStdioPluginClient tracks live child under setsid -w and stops cleanly', async () => {
+  test('McpStdioPluginClient tracks a live child in a session of its own and stops cleanly', async () => {
     const ws = makeTempDir('gv-mcp-setsid-');
     const serverScript = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',

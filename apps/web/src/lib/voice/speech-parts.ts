@@ -1,24 +1,11 @@
+import { spokenText } from '@goodvibes/contracts/spoken-text';
+
 /** Short enough that the first sound comes soon, long enough to make the next part while this one plays. */
 const PART_CHARS = 600;
 /** The daemon makes a piece of each sentence, and takes 64 pieces at a time. */
 const PART_SENTENCES = 30;
 /** Speech services take 4,096 characters at once. */
 const LONGEST_WORD = 4_000;
-
-/** Leaves out code and keys. A block without an end reaches to the end of the text. */
-function withoutCode(text: string): string {
-  let isCode = false;
-  const lines: string[] = [];
-  for (const line of text.split('\n')) {
-    if (/^[ \t]*```/.test(line)) {
-      isCode = !isCode;
-      if (isCode) lines.push('(code omitted)');
-    } else if (!isCode) {
-      lines.push(line);
-    }
-  }
-  return lines.join('\n').replace(/-----BEGIN [^\n-]+-----[\s\S]*?(?:-----END [^\n-]+-----|$)/g, '(key omitted)');
-}
 
 function endOfPart(text: string, maxChars: number): number {
   let sentences = 0;
@@ -40,10 +27,10 @@ function endOfPart(text: string, maxChars: number): number {
   return Math.min(end || text.length, LONGEST_WORD);
 }
 
-/** Takes a text apart at the ends of sentences, for speaking one part after the other. */
+/** Takes the words of a message apart at the ends of sentences, for speaking one part after the other. */
 export function splitForSpeech(text: string, maxChars = PART_CHARS): string[] {
   const parts: string[] = [];
-  let rest = withoutCode(text).trim();
+  let rest = spokenText(text).trim();
   while (rest) {
     const end = endOfPart(rest, maxChars);
     parts.push(rest.slice(0, end).trim());

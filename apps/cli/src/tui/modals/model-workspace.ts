@@ -18,6 +18,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
+import { noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 6. Two-Column Model Workspace Modal
@@ -664,9 +665,7 @@ export function buildModelWorkspaceModal(input: {
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, frame.bottom - bodyTop + 1));
 
     const lines: InsetLine[] = [
-      ...(input.statusNotice
-        ? [{ text: input.statusNotice, style: { fg: input.refreshing ? tokens.brand : tokens.success, bold: true } }, { text: '' }]
-        : []),
+      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
     ];
 
     if (focused?.kind === 'provider') {
@@ -767,7 +766,8 @@ export function buildModelWorkspaceModal(input: {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.warning, bold: true });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

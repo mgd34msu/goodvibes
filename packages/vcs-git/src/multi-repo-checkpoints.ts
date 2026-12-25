@@ -4,10 +4,12 @@ import type { CheckpointRecord } from '@goodvibes/contracts';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   createHiddenCheckpoint,
+  describeFailedRestore,
   execHardenedGit,
   listWorktrees,
   removeManagedWorktree,
   restoreHiddenCheckpoint,
+  type KeepSafetyCheckpoints,
   type RemoveManagedWorktreeResult,
   type RollbackSyncResult,
   type VcsContainmentOptions,
@@ -45,6 +47,7 @@ export interface RestoreMultiRepoCheckpointGroupInput extends VcsContainmentOpti
   readonly entries: readonly MultiRepoRestoreEntry[];
   readonly cleanUntracked?: boolean | undefined;
   readonly rollbackDriver?: (() => Promise<boolean>) | undefined;
+  readonly keepSafetyCheckpoints?: KeepSafetyCheckpoints | undefined;
   /** Optional restore implementation override for deterministic rollback fault-injection tests. */
   readonly restoreSingleCheckpoint?: ((input: {
     readonly cwd: string;
@@ -82,12 +85,11 @@ export class MultiRepoRestoreRollbackError extends Error {
     readonly rollbackErrors: readonly { readonly repoPath: string; readonly error: string }[];
     readonly safetyCheckpoints: readonly CheckpointRecord[];
   }) {
-    const rollbackSummary = input.rollbackErrors.length === 0
-      ? `rolled back ${input.rolledBackRepos.length} previously mutated repo(s)`
-      : `rolled back ${input.rolledBackRepos.length} repo(s) with ${input.rollbackErrors.length} rollback error(s)`;
-    super(
-      `Atomic multi-repo checkpoint restore failed on "${input.failedRepoPath}" (group "${input.groupId}"): ${input.causeMessage}; ${rollbackSummary}.`,
-    );
+    super(describeFailedRestore(input.failedRepoPath, input.causeMessage, input.rollbackErrors.map(({ repoPath, error }) => ({
+      folder: repoPath,
+      error,
+      checkpointId: input.safetyCheckpoints.find((checkpoint) => checkpoint.repoPath === repoPath)?.id,
+    }))));
     this.name = 'MultiRepoRestoreRollbackError';
     this.groupId = input.groupId;
     this.failedRepoPath = input.failedRepoPath;
@@ -214,6 +216,8 @@ export async function restoreMultiRepoCheckpointGroup(
   }
 
   // Phase 1b: Capture a pre-restore safety checkpoint across ALL repos BEFORE mutating any working tree.
+  // The same group can be restored more than once: what is saved each time is a group of its own.
+  const safetyGroupId = `safety_${randomUUID().slice(0, 12)}`;
   const safetyByRepo: Array<{ readonly cwd: string; readonly safetyCheckpoint: CheckpointRecord }> = [];
   for (const item of validated) {
     const safetyCheckpoint = await createHiddenCheckpoint({
@@ -221,13 +225,14 @@ export async function restoreMultiRepoCheckpointGroup(
       sessionId: item.checkpoint.sessionId,
       turnNumber: 0,
       label: `Pre-restore safety checkpoint (${input.groupId})`,
+      beforeRestoring: item.checkpoint.commitSha,
       ...containment,
     });
     safetyByRepo.push({
       cwd: item.cwd,
       safetyCheckpoint: {
         ...safetyCheckpoint,
-        groupId: `safety_${input.groupId}`,
+        groupId: safetyGroupId,
         repoPath: item.cwd,
         ...(item.checkpoint.projectId ? { projectId: item.checkpoint.projectId } : {}),
       },
@@ -235,6 +240,7 @@ export async function restoreMultiRepoCheckpointGroup(
   }
 
   const allSafetyCheckpoints = safetyByRepo.map((s) => s.safetyCheckpoint);
+  input.keepSafetyCheckpoints?.(allSafetyCheckpoints);
   const rollbackRepos = async (
     targets: readonly { readonly cwd: string; readonly safetyCheckpoint: CheckpointRecord }[],
   ): Promise<{

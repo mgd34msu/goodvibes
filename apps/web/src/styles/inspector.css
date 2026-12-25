@@ -75,11 +75,17 @@
 .gv-diff-file-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 2px 8px;
   padding: 7px 10px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   font-size: var(--text-xs);
+}
+
+.gv-diff-file-head > .gv-row {
+  margin-left: auto;
 }
 
 .gv-diff-file-toggle {
@@ -91,6 +97,12 @@
   gap: 5px;
   cursor: pointer;
   min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.gv-diff-file-toggle > svg {
+  flex-shrink: 0;
 }
 
 .gv-diff-body {
@@ -134,6 +146,34 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* Commit */
+.gv-commit-run,
+.gv-commit-note,
+.gv-commit-report {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.gv-commit-run .gv-btn,
+.gv-commit-note .gv-btn,
+.gv-commit-report .gv-icon-btn {
+  flex-shrink: 0;
+}
+
+.gv-commit-output {
+  max-height: 320px;
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--code);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
 }
 
 /* Preview */

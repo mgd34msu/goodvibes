@@ -10,7 +10,7 @@ import {
   type YesNoReading,
   withCallLimit,
 } from '@goodvibes/judgment';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { isLongNumber, longNumbersAsText, parseJsonExactly, redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   autonomousDispositionBattery,
   boundaryBattery,
@@ -409,7 +409,7 @@ function equalsAllowingCanonicalJsonString(
     const trimmed = orig.trim();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        return JSON.stringify(JSON.parse(trimmed)) === red;
+        return JSON.stringify(parseJsonExactly(trimmed)) === red;
       } catch {
         return false;
       }
@@ -561,12 +561,12 @@ function maskSensitiveFields(value: unknown, depth = 0): unknown {
     const trimmed = value.trim();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
     try {
-      return JSON.stringify(maskSensitiveFields(JSON.parse(trimmed), depth + 1));
+      return JSON.stringify(maskSensitiveFields(parseJsonExactly(trimmed), depth + 1));
     } catch {
       return value;
     }
   }
-  if (value === null || typeof value !== 'object') return value;
+  if (value === null || typeof value !== 'object' || isLongNumber(value)) return value;
   if (Array.isArray(value)) return value.map((entry) => maskSensitiveFields(entry, depth + 1));
   const entries = Object.entries(value);
   const namesSecret = entries.some(([key, entry]) =>
@@ -587,10 +587,11 @@ function clipForModel(text: string): string {
   return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out …]\n${text.slice(-tail)}`;
 }
 
+/** The model's side counts with JavaScript's numbers, so a number that is too long for them goes to it as text. */
 function toParsedSafeRawInput(safeRawInputJson: string | undefined): JsonValue | undefined {
   if (safeRawInputJson === undefined) return undefined;
   try {
-    return JSON.parse(safeRawInputJson) as JsonValue;
+    return longNumbersAsText(parseJsonExactly(safeRawInputJson)) as JsonValue;
   } catch {
     return safeRawInputJson;
   }
@@ -632,7 +633,7 @@ export async function readGateAction(
     if (decidesAlone) {
       // Nobody is asked instead of the model at High, so it gets the input with every key and password masked.
       const masked = serialized.ok
-        ? safeJsonStringify(maskSensitiveFields(redactValue(JSON.parse(serialized.text), 'local', { secretValues })))
+        ? safeJsonStringify(maskSensitiveFields(redactValue(parseJsonExactly(serialized.text), 'local', { secretValues })))
         : serialized;
       safeRawInputJson = masked.ok ? redactLocalText(masked.text, secretValues) : '"[could not be read]"';
     } else {

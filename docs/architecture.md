@@ -10,7 +10,7 @@ GoodVibes v4.4.0 is a strict layered workspace built on **Bun 1.3.14**, **strict
 packages/     27 core platform spine, unified driver, protocol, and shared service packages
 modules/      37 opt-in defineModule(...) extensions (lazily loaded, ModuleContext ABI, live-toggleable)
 apps/         4 unified surfaces (cli, daemon, web/PWA, desktop) sharing one daemon & wire protocol
-scripts/      19 automated CI validation checks, isolated test runner, perf benchmarks, docs generator, installers
+scripts/      19 automated CI validation checks, isolated test runner, docs generator, installers
 docs/         User, operator, security, and generated LLM reference docs
 ```
 
@@ -56,7 +56,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 
 ### 4. Unified Applications (`apps/`)
 
-- `apps/daemon` — Single-process WAL SQLite daemon serving 680 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
+- `apps/daemon` — Single-process WAL SQLite daemon serving 681 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
 - `apps/web` — Code-split React WebUI & installable mobile PWA (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Service Worker offline/update lifecycle) enforced under a 550 KB eager JS bundle budget.
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP, single-instance handoff, multi-monitor window-state clamping, deep-link validation, host switcher, dedicated preview window, native screenshot capture + annotator, native speech dictation hook, and workspace-contained file reveal/open.
 - `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor with frame coalescing, borderless modal kit, 73 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, `db salvage` / `backup` CLI, and headless `goodvibes run`.
@@ -95,7 +95,9 @@ GoodVibes intentionally executes the **native driver (`@goodvibes/driver-native`
 
 ## Auto-Update & Wire Compatibility (`protocolVersion: 1`)
 
-- **Safe multi-binary auto-updater (`apps/daemon/src/auto-updater.ts`, `boot-rollback.ts`)**: Downloads verified release archives (`SHA256SUMS.txt`), defers upgrades while turns or fleet runs are active (`deferred-busy`), stages `goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, and `web-dist` atomically, and automatically rolls back to the previous binary version if a newly upgraded daemon fails startup health verification.
+- **Safe multi-binary auto-updater (`apps/daemon/src/auto-updater.ts`, `boot-rollback.ts`)**: Downloads verified release archives (`SHA256SUMS.txt`), defers upgrades while turns or fleet runs are active (`deferred-busy`), starts each new program once with `--version`, swaps `goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, and `web-dist` atomically, and automatically rolls back to the previous binary version if a newly upgraded daemon fails startup health verification.
+- **The database when a version is undone (`apps/daemon/src/kept-database.ts`)**: Before a new version changes the database, a copy is made. When the version before comes back and cannot read the changed one, that copy is put in place again with every row that was added, changed or deleted since, compared with the copy after the same schema migrations, so that what a migration did isn't taken for the user's work. Rows and columns the old structure has no place for are listed in the changed database, which stays beside it as `goodvibes.db.from-<version>`. Each start takes over from it what has got a place, after the migrations of the core, the daemon and every module, and removes the file once the list is empty.
+- **Updates the user asks for (`apps/daemon/src/updates.ts`, `checkout-update.ts`)**: `daemon.update.check` looks for the newest version, `daemon.update.install` installs it, and `daemon.update.status` says how far it is. A release goes through the auto-updater, also while automatic updates are off. In a Git checkout the packages and the web app of the new commit are prepared beside it, in `.tmp/goodvibes-update`; once nothing runs, the service ends, moves the checkout forward, and starts the new version once to see whether it comes up. That start also loads the enabled opt-in modules, without their setup, so it begins none of their work. If it doesn't come up, the old commit, its packages, its web app and the database go back, and so they do when the new version crashes again and again after its start (the counting of `boot-rollback.ts`). What the update is about to do is written to `update.json` there before the first change. `whole-checkout.ts`, the first import of every program, looks for it, and has the prepared copy finish an update that was cut off before anything else is loaded.
 - **Non-breaking `protocolVersion: 1` wire contract**: The daemon HTTP/WebSocket RPC, cursor-resumable delta stream, and E2EE relay transport maintain backward-compatible `protocolVersion: 1` semantics across non-breaking releases. New RPC methods and event fields are additive and optional, allowing CLI/TUI, WebUI, mobile PWA, and packaged Tauri Desktop clients to upgrade independently across minor and patch versions without forced lockstep restarts or dropped cursors.
 
 ---
@@ -116,7 +118,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
 | `ddl:check` | `bun run ddl:check` | All 171 SQLite tables unique across production files (0 duplicates) |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
-| `rpc-auth:check` | `bun run rpc-auth:check` | All 680 RPC methods classified across owner-only, admin, and scoped principals |
+| `rpc-auth:check` | `bun run rpc-auth:check` | All 681 RPC methods classified across owner-only, admin, and scoped principals |
 | `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |
 | `shortcuts:check` | `bun run shortcuts:check` | Zero WebUI/TUI keyboard shortcut collisions and allowlisted `keydown` listeners |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |

@@ -114,12 +114,17 @@ export function formatPluginPromptLines(ev: ParsedPluginPromptEvent): string {
   return `${header}\n(Enter response, or empty to cancel)`;
 }
 
+/** An answer as it was typed. Only the line breaks go that a paste brings at its ends. */
+function typedAnswer(rawLine: string): string {
+  return rawLine.replace(/^[\r\n]+|[\r\n]+$/g, '');
+}
+
 export function parsePluginPromptAnswer(
   ev: ParsedPluginPromptEvent,
   rawLine: string,
 ): { readonly cancelled: boolean; readonly value?: string | boolean | undefined; readonly invalidReason?: string | undefined } {
   const trimmed = rawLine.trim();
-  if (!trimmed || trimmed === '/cancel') {
+  if (!trimmed) {
     return { cancelled: true };
   }
   if (ev.kind === 'confirm') {
@@ -140,11 +145,14 @@ export function parsePluginPromptAnswer(
     }
     return { cancelled: false, invalidReason: `Choose 1-${choices.length} or a listed option (or empty to cancel).` };
   }
-  return { cancelled: false, value: rawLine };
+  return { cancelled: false, value: typedAnswer(rawLine) };
 }
 
 /** Said under a question of an external program. */
 export const QUESTION_HINT = 'Type a number or an answer, or n to decline.';
+
+/** The same for a secret, where the terminal shows what is typed into the line. */
+export const HIDDEN_QUESTION_HINT = 'Press Enter on an empty line to type the answer, hidden, or n to decline.';
 
 /** The answers given so far to a card's questions, which are asked one after the other. */
 export type QuestionProgress = Map<string, ApprovalAnswer[]>;
@@ -183,24 +191,28 @@ function parseQuestionAnswer(
   }
   const named = question.options.findIndex((option) => option.label.toLowerCase() === trimmed.toLowerCase());
   if (named >= 0) return fitting({ options: [named] });
-  if (question.allowText || count === 0) return fitting({ options: [], text: trimmed });
+  if (question.allowText || count === 0) return fitting({ options: [], text: typedAnswer(rawLine) });
   return { invalidReason: `Choose 1-${count}, or n to decline.` };
 }
 
-/** A typed line that is a slash command rather than an answer; a path such as `/tmp/x` is an answer. */
-export function isCommandWhileAsked(line: string): boolean {
-  return /^\/[a-z][\w-]*(?:\s|$)/i.test(line.trim()) || /^:(?:q|wq|qa|q!)$/.test(line.trim());
+/** Whether a line is a text of its own, and neither one of the options nor the n that declines. */
+export function isOwnText(question: ApprovalQuestion, line: string): boolean {
+  const parsed = parseQuestionAnswer(question, line);
+  return 'answer' in parsed && parsed.answer.text !== undefined;
 }
 
-/** Take a typed line as the answer to the next question of a card. */
+export type QuestionStep =
+  | { readonly kind: 'invalid'; readonly reason: string }
+  | { readonly kind: 'next' }
+  | { readonly kind: 'send'; readonly approved: boolean; readonly answers?: ApprovalAnswer[] | undefined };
+
+/** Take a typed line as the answer to the next question of a card. `isExact` takes every character of it as the answer. */
 export function takeQuestionLine(
   card: Pick<ApprovalRecord, 'id' | 'questions'>,
   progress: QuestionProgress,
   rawLine: string,
-):
-  | { readonly kind: 'invalid'; readonly reason: string }
-  | { readonly kind: 'next' }
-  | { readonly kind: 'send'; readonly approved: boolean; readonly answers?: ApprovalAnswer[] | undefined } {
+  isExact = false,
+): QuestionStep {
   const questions = card.questions ?? [];
   const given = progress.get(card.id) ?? [];
   const question = questions[given.length];
@@ -208,7 +220,7 @@ export function takeQuestionLine(
     progress.delete(card.id);
     return { kind: 'send', approved: false };
   }
-  const parsed = parseQuestionAnswer(question, rawLine);
+  const parsed = isExact && rawLine ? { answer: { options: [], text: rawLine } } : parseQuestionAnswer(question, rawLine);
   if ('invalidReason' in parsed) return { kind: 'invalid', reason: parsed.invalidReason };
   if ('declined' in parsed) {
     progress.delete(card.id);

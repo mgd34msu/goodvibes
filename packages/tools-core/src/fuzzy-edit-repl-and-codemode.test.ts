@@ -1811,6 +1811,13 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       expect(quoteEdit.status).toBe('not_found');
     }
 
+    // A missing closing brace must not carry the end of `a` into the next function either, and can be added.
+    for (const path of ['open.ts', 'open.vue']) {
+      const open = (body: string) => `class C {\n  a() {\n    return x;\n${body}\n  b() {\n    return x;\n  }\n}\n`;
+      const braceEdit = await computeSingleEdit(open(''), { path, find: 'return x;', replace: 'return x;\n  }', hints: { in_function: 'a' } });
+      expect(braceEdit.updatedContent).toBe(open('  }\n'));
+    }
+
     // Finding #14: auto-repair collectUnknownParameters catches Object.prototype keys (`toString`, `valueOf`)
     const protoHints = collectUnknownParameters(
       'read',

@@ -141,6 +141,11 @@ export class UsageLedger {
     return { id, recordedAt };
   }
 
+  /** What a reply that was recorded without its cost has cost. */
+  recordCost(id: string, costUsd: number): void {
+    this.db.query('UPDATE usage_ledger SET cost_usd = ? WHERE id = ?').run(recordedCost(costUsd) ?? null, id);
+  }
+
   /** The rows of these drivers that stand after `place`, oldest first. */
   rowsAfter(place: number, driverIds: readonly string[], limit: number): LedgerRow[] {
     return this.db.query<LedgerRow, [number, string, number]>(`

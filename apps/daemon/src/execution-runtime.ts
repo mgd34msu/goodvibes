@@ -16,6 +16,7 @@ import {
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
@@ -26,6 +27,7 @@ import {
   cleanupSessionManagedWorktrees,
   createHiddenCheckpoint,
   createMultiRepoCheckpointGroup,
+  describeUnsavedWork,
   inspectWorktreeSafety,
   isMarkedProductWorktree,
   listWorktrees,
@@ -41,6 +43,7 @@ import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
 import { mcpServersOfValue } from './mcp-manager.ts';
+import { keepInSession } from './safety-checkpoints.ts';
 
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
@@ -117,7 +120,6 @@ export interface DaemonExecutionRuntime {
     readonly firstRemovedTurnId: string;
   }) => Promise<{
     readonly workspaceRestored: boolean;
-    readonly safetyCheckpoints: readonly CheckpointRecord[];
     /** What the restore left alone because it is, or belongs to, another repository inside the project. */
     readonly leftAlone?: readonly string[] | undefined;
   }>;
@@ -194,10 +196,14 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     onPromptRequested: (prompt) => {
       if (daemon.live.daemonStopped || daemon.sink.isClosed()) return;
       try {
+        const userSessionId = daemon.engine.userSessionOf(prompt.sessionId);
         daemon.sink.commit([
           {
             sessionId: prompt.sessionId,
-            event: { type: 'secret_prompt.requested', prompt },
+            event: {
+              type: 'secret_prompt.requested',
+              prompt: userSessionId === prompt.sessionId ? prompt : { ...prompt, userSessionId },
+            },
           },
         ]);
       } catch {
@@ -231,6 +237,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
 
   const pythonPtc = new PythonPtcKernelManager({
     registry: daemon.tools,
+    folderOf: (sessionId) => sessionFolder(sessionId, daemon.dataDir),
     permissionMode: (sessionId) => {
       reclampSessionCeilingForLiveGlobal(
         daemon.sink,
@@ -425,11 +432,11 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     firstRemovedTurnId,
   }) => {
     const sess = daemon.sink.getSession(sessionId);
-    if (!sess) return { workspaceRestored: false, safetyCheckpoints: [] };
+    if (!sess) return { workspaceRestored: false };
     const allCps = daemon.sink.listCheckpoints(sessionId);
     const matchingTurnCps = allCps.filter((c) => c.turnId === firstRemovedTurnId);
     if (matchingTurnCps.length === 0) {
-      return { workspaceRestored: false, safetyCheckpoints: [] };
+      return { workspaceRestored: false };
     }
     const primaryCwd = daemon.resolveSessionCwd(sessionId);
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
@@ -456,31 +463,13 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
     for (const cp of targetCps) entries.push(...(await placesOf(cp)));
     if (entries.length === 0) {
-      return { workspaceRestored: false, safetyCheckpoints: [] };
+      return { workspaceRestored: false };
     }
-    if (entries.length > 1 || groupCps.length > 1) {
-      const restored = await restoreMultiRepoCheckpointGroup({
-        groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id,
-        entries,
-        requireOsContainment: requireOs,
-      });
-      return {
-        workspaceRestored: true,
-        safetyCheckpoints: restored.safetyCheckpoints,
-        leftAlone: restored.leftAlone,
-      };
-    }
-
-    const restoreRes = await restoreHiddenCheckpoint({
-      cwd: entries[0]!.cwd,
-      checkpoint: entries[0]!.checkpoint,
-      requireOsContainment: requireOs,
-    });
-    return {
-      workspaceRestored: true,
-      safetyCheckpoints: restoreRes.safetyCheckpoint ? [restoreRes.safetyCheckpoint] : [],
-      leftAlone: restoreRes.leftAlone,
-    };
+    const options = { keepSafetyCheckpoints: keepInSession(daemon, sessionId), requireOsContainment: requireOs };
+    const restored = entries.length > 1 || groupCps.length > 1
+      ? await restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
+      : await restoreHiddenCheckpoint({ ...options, ...entries[0]! });
+    return { workspaceRestored: true, leftAlone: restored.leftAlone };
   };
 
   const cleanupSessionResources: DaemonExecutionRuntime['cleanupSessionResources'] = async (
@@ -616,19 +605,13 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
             { requireOsContainment: requireOs },
           );
           if (!safety.safeToDelete) {
-            const parts: string[] = [];
-            if (safety.dirtyFilesCount > 0) parts.push(`${safety.dirtyFilesCount} uncommitted/untracked file(s)`);
-            if (safety.unmergedCommitsCount > 0) parts.push(`${safety.unmergedCommitsCount} unmerged commit(s)`);
-            const reason = safety.error
-              ? `unable to verify worktree is clean (${safety.error})`
-              : (parts.join(' and ') || 'unmerged work detected');
             const effectiveBranch = safety.branchName ?? target.branchName;
             preservedWorktrees.push({
               worktreePath: target.worktreePath,
               ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
               dirtyFilesCount: safety.dirtyFilesCount,
               unmergedCommitsCount: safety.unmergedCommitsCount,
-              reason,
+              reason: describeUnsavedWork(safety),
             });
             continue;
           }

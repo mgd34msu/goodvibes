@@ -17,10 +17,33 @@ import { accountSecretNames, type StoredAccount } from './program-accounts.ts';
 import type { ProgramRecords } from './usage-history.ts';
 
 interface FormerAccount {
-  readonly driverId: DriverId | undefined;
+  readonly driverId: DriverId;
   readonly acpAgentId: string;
   readonly id: string;
   readonly stored: StoredAccount;
+}
+
+/** One with a `profile` is the account the program goes on with. Only its secrets are still under the former name as well. */
+interface FormerlyStored extends StoredAccount {
+  readonly isTakenOver?: boolean | undefined;
+}
+
+function formerAccounts(sink: DaemonContext['sink']) {
+  return sink.db
+    .query<{ driver_id: string; acp_agent_id: string; account_id: string; account_json: string }, []>(
+      'SELECT driver_id, acp_agent_id, account_id, account_json FROM daemon_former_accounts',
+    )
+    .all()
+    .map((row) => {
+      const driverId = DRIVER_IDS.find((known) => known === row.driver_id);
+      let stored: FormerlyStored = {};
+      try {
+        stored = JSON.parse(row.account_json) as FormerlyStored;
+      } catch {
+        // What it had is not known any more.
+      }
+      return { row, id: row.account_id, stored, program: driverId && { driverId, acpAgentId: row.acp_agent_id } };
+    });
 }
 
 function digest(id: string, length: number): string {
@@ -68,29 +91,18 @@ function recordsOf({ driverId, acpAgentId, id, stored }: FormerAccount, dataDir:
 export async function letGoOfFormerAccounts(
   { dataDir, drivers, secrets, sink, usageHistory }: Pick<DaemonContext, 'dataDir' | 'drivers' | 'secrets' | 'sink' | 'usageHistory'>,
 ): Promise<void> {
-  const rows = sink.db
-    .query<{ driver_id: string; acp_agent_id: string; account_id: string; account_json: string }, []>(
-      'SELECT driver_id, acp_agent_id, account_id, account_json FROM daemon_former_accounts',
-    )
-    .all();
-  for (const { driver_id, acp_agent_id: acpAgentId, account_id: id, account_json } of rows) {
-    let stored: StoredAccount = {};
-    try {
-      stored = JSON.parse(account_json) as StoredAccount;
-    } catch {
-      // What it had is not known any more.
-    }
-    const account = { driverId: DRIVER_IDS.find((known) => known === driver_id), acpAgentId, id, stored };
-    const { driverId } = account;
-    if (driverId) {
-      for (const name of accountSecretNames({ driverId, acpAgentId }, stored, id)) secrets.delete(`drivers.account.${name}`);
-      if (driverId === 'acp') drivers.get('acp')?.forgetAccount?.({ acpAgentId: `${acpAgentId}.${id}` });
-      const records = recordsOf(account, dataDir);
+  for (const { row, program, id, stored } of formerAccounts(sink)) {
+    const isStillUsed = stored.profile !== undefined;
+    if (isStillUsed && !stored.isTakenOver) continue;
+    if (program) {
+      for (const name of accountSecretNames(program, stored, id)) secrets.delete(`drivers.account.${name}`);
+      if (program.driverId === 'acp') drivers.get('acp')?.forgetAccount?.({ acpAgentId: `${program.acpAgentId}.${id}` });
+      const records = isStillUsed ? undefined : recordsOf({ ...program, id, stored }, dataDir);
       if (records) await usageHistory.readLast(records);
       if (sink.isClosed()) return;
     }
     sink.db.query('DELETE FROM daemon_former_accounts WHERE driver_id = ? AND acp_agent_id = ? AND account_id = ?')
-      .run(driver_id, acpAgentId, id);
+      .run(row.driver_id, row.acp_agent_id, id);
   }
 }
 
@@ -99,7 +111,7 @@ export async function letGoOfFormerAccounts(
  * account of it that more could be set for. The program goes on with it, in its folder. Call before the
  * accounts are read.
  */
-export function takeOverNamedAccounts({ dataDir, secrets, sink }: Pick<DaemonContext, 'dataDir' | 'secrets' | 'sink'>): void {
+export function takeOverNamedAccounts({ dataDir, sink }: Pick<DaemonContext, 'dataDir' | 'sink'>): void {
   const all = sink.getSetting<unknown>('drivers.profiles', undefined);
   for (const driverId of ['claude-code', 'antigravity'] as const) {
     const folderOf = (id: string): string | undefined => (driverId === 'claude-code'
@@ -124,28 +136,26 @@ export function takeOverNamedAccounts({ dataDir, secrets, sink }: Pick<DaemonCon
       // Said where the accounts are read.
     }
     const { profile, ...others } = stored;
-    if (profile === undefined) continue;
-    const names = accountSecretNames({ driverId }, stored);
-    const former = accountSecretNames({ driverId }, stored, profile);
-    let hasAll = true;
-    for (const [at, name] of names.entries()) {
-      const value = secrets.get(`drivers.account.${former[at]}`);
-      if (value) {
-        secrets.set(`drivers.account.${name}`, value, 'daemon-needed');
-        secrets.delete(`drivers.account.${former[at]}`);
-      } else {
-        // The store may be locked now and open at the next start.
-        hasAll &&= secrets.has(`drivers.account.${name}`);
-      }
-    }
-    if (driverId === 'antigravity') continue;
+    if (driverId === 'antigravity' || profile === undefined) continue;
     const folder = others.fields?.[HOME_FIELD]?.trim() ? undefined : folderOf(profile);
-    const next: StoredAccount = {
-      ...others,
-      ...(folder ? { fields: { ...others.fields, [HOME_FIELD]: folder } } : {}),
-      ...(hasAll ? {} : { profile }),
-    };
+    const next: StoredAccount = { ...others, ...(folder ? { fields: { ...others.fields, [HOME_FIELD]: folder } } : {}) };
     sink.db.query("UPDATE daemon_program_accounts SET account_json = ? WHERE driver_id = ? AND acp_agent_id = ''").run(JSON.stringify(next), driverId);
   }
   sink.deleteSetting('drivers.profiles');
+}
+
+/** Copies them: the version before finds them again if this one does not start. */
+export function takeOverSecretsOfNamedAccounts({ secrets, sink }: Pick<DaemonContext, 'secrets' | 'sink'>): void {
+  for (const { program, id, stored } of formerAccounts(sink)) {
+    if (!program || stored.profile === undefined || stored.isTakenOver) continue;
+    const names = accountSecretNames(program, stored);
+    // The store may be locked now and open at the next start.
+    if (names.length > 0 && secrets.list().length === 0) continue;
+    for (const [at, former] of accountSecretNames(program, stored, id).entries()) {
+      const value = secrets.get(`drivers.account.${former}`);
+      if (value) secrets.set(`drivers.account.${names[at]!}`, value, 'daemon-needed');
+    }
+    sink.db.query('UPDATE daemon_former_accounts SET account_json = ? WHERE driver_id = ? AND acp_agent_id = ? AND account_id = ?')
+      .run(JSON.stringify({ ...stored, isTakenOver: true } satisfies FormerlyStored), program.driverId, program.acpAgentId, id);
+  }
 }

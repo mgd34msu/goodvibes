@@ -4,15 +4,16 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import type { RuleWarning } from '@goodvibes/policy';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
+  readBoundedTextStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   spawnContainedProcess,
@@ -236,7 +237,7 @@ export function matchesHookPattern(
 }
 
 type RichHookPayloadValue = {
-  readonly decision?: 'allow' | 'deny' | 'ask' | undefined;
+  readonly decision?: HookAction | undefined;
   readonly allow?: boolean | undefined;
   readonly reason?: string | undefined;
   readonly updatedInput?: Record<string, unknown> | undefined;
@@ -257,14 +258,14 @@ function validateRichHookPayload(
   }
   const parsed = parsedUnknown as Record<string, unknown>;
   const dec = parsed['decision'];
-  if (dec !== undefined && dec !== 'allow' && dec !== 'deny' && dec !== 'ask') {
+  const decision = dec === 'allow' || dec === 'deny' || dec === 'ask' || dec === 'warn' ? dec : undefined;
+  if (dec !== undefined && !decision) {
     return { kind: 'malformed', reason: `${sourceLabel} returned invalid JSON decision value (fail-closed)` };
   }
   const allowRaw = parsed['allow'];
   if (allowRaw !== undefined && typeof allowRaw !== 'boolean') {
     return { kind: 'malformed', reason: `${sourceLabel} returned non-boolean JSON allow value (fail-closed)` };
   }
-  const decision = dec === 'allow' || dec === 'deny' || dec === 'ask' ? dec : undefined;
   const allow = typeof allowRaw === 'boolean' ? allowRaw : undefined;
   const reason = typeof parsed['reason'] === 'string' ? parsed['reason'] : undefined;
   const updatedInput = parsed['updatedInput'] && typeof parsed['updatedInput'] === 'object' && !Array.isArray(parsed['updatedInput'])
@@ -288,7 +289,7 @@ function parseRichHookJson(raw: string): RichHookJsonParseResult {
   if (!trimmed.startsWith('{')) return { kind: 'none' };
   let parsedUnknown: unknown;
   try {
-    parsedUnknown = JSON.parse(trimmed);
+    parsedUnknown = parseJsonExactly(trimmed);
   } catch {
     return { kind: 'malformed', reason: 'Hook command returned malformed JSON payload (fail-closed)' };
   }
@@ -371,6 +372,7 @@ export type HookCommandRunnerFn = (
     readonly timeoutMs: number;
     readonly maxOutputBytes: number;
     readonly boundary?: 'host-allowed' | 'required' | undefined;
+    readonly sessionFolder?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   },
 ) => Promise<HookCommandRunResult>;
@@ -384,6 +386,7 @@ async function runHookCommandWithStdin(
     readonly timeoutMs: number;
     readonly maxOutputBytes: number;
     readonly boundary?: 'host-allowed' | 'required' | undefined;
+    readonly sessionFolder?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   },
 ): Promise<HookCommandRunResult> {
@@ -407,6 +410,7 @@ async function runHookCommandWithStdin(
     stderr: 'pipe',
     sandboxPolicy: 'contain',
     boundary: options.boundary ?? 'host-allowed',
+    sessionFolder: options.sessionFolder,
   });
   try {
     proc.stdin?.write(stdinPayload);
@@ -478,6 +482,8 @@ export class HookChainEngine {
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly secretStore?: HookSecretStore | undefined;
   private readonly requireOsContainment?: (() => boolean) | undefined;
+  private readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
+  private readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
   private readonly disposeController = new AbortController();
 
@@ -488,13 +494,19 @@ export class HookChainEngine {
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       readonly secretStore?: HookSecretStore | undefined;
       readonly requireOsContainment?: (() => boolean) | undefined;
+      /** What a session's commands have as `/tmp`, see `sessionFolder`. */
+      readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
+      /** Tells the user what a hook warns of in a session. */
+      readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
     },
   ) {
     this.db = db;
+    this.onWarning = options?.onWarning;
     this.isNeverRun = options?.isNeverRun;
     this.judgmentPort = options?.judgmentPort;
     this.secretStore = options?.secretStore;
     this.requireOsContainment = options?.requireOsContainment;
+    this.commandFolder = options?.commandFolder;
     if (db) {
       runSchemaMigrations(db, 'mod-hooks', MOD_HOOKS_MIGRATIONS, {
         allowBaselineChecksumAdoption: true,
@@ -821,6 +833,12 @@ export class HookChainEngine {
     const additionalContext: string[] = [];
     let updatedInput: Record<string, unknown> | undefined;
     let pendingAsk: { readonly ruleName: string; readonly reason: string } | undefined;
+    const warn = (rule: HookRule, reason: string, durationMs: number): void => {
+      const text = `${rule.name}: ${reason}`;
+      warnings.push(text);
+      this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'warn', durationMs, detail: reason });
+      if (context?.sessionId !== undefined) this.onWarning?.(context.sessionId, { id: `hook_${rule.id}`, text });
+    };
 
     for (const rule of this.listInternal()) {
       // Re-verify live rule membership across async `await` boundaries so rules removed or
@@ -890,6 +908,7 @@ export class HookChainEngine {
             timeoutMs: 15_000,
             maxOutputBytes: 64 * 1024,
             boundary,
+            sessionFolder: this.commandFolder?.(context?.sessionId),
             signal,
             env: {
               GV_HOOK_STAGE: stage,
@@ -981,6 +1000,10 @@ export class HookChainEngine {
             const reason = rich.reason ?? rule.message;
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
             pendingAsk ??= { ruleName: rule.name, reason };
+            continue;
+          }
+          if (rich.decision === 'warn') {
+            warn(rule, rich.reason ?? rule.message, dur);
             continue;
           }
         }
@@ -1173,7 +1196,7 @@ export class HookChainEngine {
           if (isJsonResp) {
             let parsed: unknown;
             try {
-              parsed = await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook');
+              parsed = parseJsonExactly((await readBoundedTextStrict(resp, 32 * 1024, 'HTTP hook')).trim() || '{}');
             } catch (err) {
               const bodyDur = Date.now() - t0;
               if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
@@ -1212,6 +1235,10 @@ export class HookChainEngine {
               const reason = data.reason ?? rule.message;
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
               pendingAsk ??= { ruleName: rule.name, reason };
+              continue;
+            }
+            if (data.decision === 'warn') {
+              warn(rule, data.reason ?? rule.message, dur);
               continue;
             }
           } else {
@@ -1358,10 +1385,7 @@ export class HookChainEngine {
         pendingAsk ??= { ruleName: rule.name, reason: rule.message };
         continue;
       }
-      if (rule.action === 'warn') {
-        warnings.push(`${rule.name}: ${rule.message}`);
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'warn', durationMs: 0, detail: rule.message });
-      }
+      if (rule.action === 'warn') warn(rule, rule.message, 0);
     }
     if (pendingAsk) {
       return {
@@ -1392,6 +1416,8 @@ export function createHooksModule(
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly secretStore?: HookSecretStore | undefined;
     readonly requireOsContainment?: (() => boolean) | undefined;
+    readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
+    readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   },
 ): GoodVibesModule {
   let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;

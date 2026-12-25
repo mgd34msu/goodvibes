@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -94,7 +95,7 @@ function redactAccessPolicyResult<T>(value: T, secrets: readonly string[]): T {
 const READ_ONLY_FIELDS: ReadonlySet<string> = new Set([
   'id', 'uid', 'aud', 'account_id', 'created_at', 'updated_at', 'reusable', 'app_count',
 ]);
-const TUNNEL_CONFIG_FIELDS: ReadonlySet<string> = new Set(['ingress', 'warp-routing']);
+const TUNNEL_CONFIG_FIELDS: ReadonlySet<string> = new Set(['ingress']);
 const ACCESS_POLICY_FIELDS: ReadonlySet<string> = new Set([
   ...READ_ONLY_FIELDS, 'name', 'decision', 'precedence', 'include', 'exclude', 'require', 'session_duration',
 ]);
@@ -118,6 +119,8 @@ interface RawAccessPolicy {
   readonly exclude?: CloudflareAccessPolicyRecord['exclude'];
   readonly require?: CloudflareAccessPolicyRecord['require'];
   readonly session_duration?: string;
+  readonly reusable?: boolean;
+  readonly app_count?: number;
 }
 
 interface RawAccessApp {
@@ -151,7 +154,21 @@ function toAccessPolicyRecord(
     ...(Array.isArray(p.exclude) ? { exclude: p.exclude } : {}),
     ...(Array.isArray(p.require) ? { require: p.require } : {}),
     ...(typeof p.session_duration === 'string' ? { sessionDuration: p.session_duration } : {}),
+    ...(typeof p.reusable === 'boolean' ? { reusable: p.reusable } : {}),
   };
+}
+
+/** The settings of an app or policy as Cloudflare takes them back: without the ones it fills in by itself. */
+function writableFields(raw: object): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(raw).filter(([key, value]) => !READ_ONLY_FIELDS.has(key) && value !== null && value !== undefined),
+  );
+}
+
+function writableAppFields(app: RawAccessApp): Record<string, unknown> {
+  const { policies: _policies, ...rest } = writableFields(app);
+  void _policies;
+  return rest;
 }
 
 function accessPolicyBody(input: CloudflareAccessPolicyInput): Record<string, unknown> {
@@ -184,9 +201,24 @@ function movedAppAddresses(app: RawAccessApp, domain: string): Record<string, un
   };
 }
 
+const NOT_FOUND_RULE: CloudflareTunnelIngressRule = { service: 'http_status:404' };
+
+/** The rule for every request no other rule takes. Cloudflare wants one at the end of a tunnel's rules. */
+function isCatchAllRule(rule: CloudflareTunnelIngressRule): boolean {
+  const host = normalizeHostname(rule.hostname);
+  return (!host || host === '*') && !rule.path;
+}
+
+/** The rules as they are, with an answer for all other requests behind them if they have none. */
+export function withCatchAllRule(ingress: readonly CloudflareTunnelIngressRule[]): CloudflareTunnelIngressRule[] {
+  const last = ingress.at(-1);
+  return last && isCatchAllRule(last) ? [...ingress] : [...ingress, NOT_FOUND_RULE];
+}
+
 /**
  * The rules of a tunnel with one hostname (and path) pointed at a service. A rule that is there keeps its place and its
- * other settings. cloudflared takes the first rule that fits, so a new one goes before the first that would take its requests.
+ * other settings. cloudflared takes the first rule that fits, so a new one, or one that an earlier rule leaves without
+ * requests, goes before the first that would take them.
  */
 export function withTunnelIngressRule(
   ingress: readonly CloudflareTunnelIngressRule[],
@@ -195,18 +227,16 @@ export function withTunnelIngressRule(
   const at = ingress.findIndex(
     (r) => normalizeHostname(r.hostname) === rule.hostname && (r.path || undefined) === rule.path,
   );
-  if (at >= 0) return ingress.map((r, i) => (i === at ? { ...r, ...rule } : r));
   const takesItsRequests = (r: CloudflareTunnelIngressRule): boolean => {
     const host = normalizeHostname(r.hostname);
     if (host === rule.hostname) return !r.path;
-    return !host || (host.startsWith('*.') && rule.hostname.endsWith(host.slice(1)));
+    return !host || host === '*' || (host.startsWith('*.') && rule.hostname.endsWith(host.slice(1)));
   };
-  const before = ingress.findIndex(takesItsRequests);
-  const rules = before >= 0
-    ? [...ingress.slice(0, before), rule, ...ingress.slice(before)]
-    : [...ingress, rule];
-  const last = rules.at(-1);
-  return last && !last.hostname && !last.path ? rules : [...rules, { service: 'http_status:404' }];
+  const own = { ...ingress[at], ...rule };
+  const others = ingress.filter((_, i) => i !== at);
+  const before = others.findIndex(takesItsRequests);
+  const place = at >= 0 && (before < 0 || at <= before) ? at : before < 0 ? others.length : before;
+  return withCatchAllRule([...others.slice(0, place), own, ...others.slice(place)]);
 }
 
 /**
@@ -904,7 +934,9 @@ export class CloudflareApiClient {
           config: {
             ...config.otherSettings,
             ingress: config.ingress,
-            ...(config.warpRouting ? { 'warp-routing': { enabled: config.warpRouting.enabled } } : {}),
+            ...(config.warpRouting
+              ? { 'warp-routing': { ...(config.otherSettings?.['warp-routing'] ?? {}), enabled: config.warpRouting.enabled } }
+              : {}),
           },
         },
       },
@@ -944,10 +976,15 @@ export class CloudflareApiClient {
     });
   }
 
+  /**
+   * Replaces the configuration of a tunnel. The rules in `unchanged` are at Cloudflare already: they go back exactly as
+   * they came, whatever they are. Only the others are checked.
+   */
   async updateTunnelConfiguration(
     accountId: string,
     tunnelId: string,
     config: CloudflareTunnelConfig,
+    unchanged: readonly CloudflareTunnelIngressRule[] = [],
   ): Promise<CloudflareTunnelConfig> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const tunId = assertCloudflareSlug(tunnelId, 'tunnelId');
@@ -955,7 +992,7 @@ export class CloudflareApiClient {
       throw new CloudflareControlPlaneError('Tunnel ingress configuration must contain at least one catch-all rule', 'CLOUDFLARE_INVALID_INGRESS', 400);
     }
     const lastRule = config.ingress[config.ingress.length - 1];
-    if (!lastRule || lastRule.hostname !== undefined || lastRule.path !== undefined) {
+    if (!lastRule || !isCatchAllRule(lastRule)) {
       throw new CloudflareControlPlaneError(
         'Tunnel ingress configuration must end with a catch-all rule (without hostname or path)',
         'CLOUDFLARE_INVALID_INGRESS',
@@ -966,13 +1003,9 @@ export class CloudflareApiClient {
     const extraSecrets = this.secretList();
     for (let i = 0; i < config.ingress.length; i += 1) {
       const rule = config.ingress[i]!;
-      const isLast = i === config.ingress.length - 1;
-      if (!isLast && rule.hostname === undefined && rule.path === undefined) {
-        throw new CloudflareControlPlaneError(
-          'Tunnel ingress configuration cannot contain a catch-all rule (without hostname or path) before the final rule',
-          'CLOUDFLARE_INVALID_INGRESS',
-          400,
-        );
+      if (unchanged.some((r) => r === rule || isDeepStrictEqual(r, rule))) {
+        normalizedIngress.push(rule);
+        continue;
       }
       if (rule.path !== undefined && !cleanString(rule.path)) {
         throw new CloudflareControlPlaneError(
@@ -981,8 +1014,15 @@ export class CloudflareApiClient {
           400,
         );
       }
+      if (i < config.ingress.length - 1 && isCatchAllRule(rule)) {
+        throw new CloudflareControlPlaneError(
+          'Tunnel ingress configuration cannot contain a catch-all rule (without hostname or path) before the final rule',
+          'CLOUDFLARE_INVALID_INGRESS',
+          400,
+        );
+      }
       const normalizedHostname =
-        rule.hostname !== undefined
+        rule.hostname !== undefined && !isCatchAllRule(rule)
           ? assertValidTunnelIngressHostname(rule.hostname, 'tunnel ingress hostname')
           : undefined;
       const normalizedService = await validateTunnelIngressServiceResolved(rule.service, {
@@ -990,10 +1030,9 @@ export class CloudflareApiClient {
         extraSecrets,
       });
       normalizedIngress.push({
+        ...rule,
         ...(normalizedHostname !== undefined ? { hostname: normalizedHostname } : {}),
-        ...(rule.path !== undefined ? { path: rule.path } : {}),
         service: normalizedService,
-        ...(rule.originRequest !== undefined ? { originRequest: rule.originRequest } : {}),
       });
     }
     return this.putTunnelConfiguration(accId, tunId, { ...config, ingress: normalizedIngress });
@@ -1090,6 +1129,7 @@ export class CloudflareApiClient {
     };
   }
 
+  /** Changes what `input` names. Everything else of the record, its tags and settings too, stays as it is at Cloudflare. */
   async updateDnsRecord(
     zoneId: string,
     recordId: string,
@@ -1116,16 +1156,15 @@ export class CloudflareApiClient {
         400,
       );
     }
-    const proxied = input.type === 'TXT' ? false : (input.proxied ?? true);
     const r = await this.request<{ id?: string; type?: string; name?: string; content?: string; proxied?: boolean; ttl?: number; comment?: string }>(
       `/zones/${zId}/dns_records/${rId}`,
       {
-        method: 'PUT',
+        method: 'PATCH',
         body: {
           type: input.type,
           name,
           content,
-          proxied,
+          ...(input.proxied !== undefined ? { proxied: input.proxied } : {}),
           ...(input.ttl !== undefined ? { ttl: input.ttl } : {}),
           ...(input.comment !== undefined ? { comment: input.comment } : {}),
         },
@@ -1258,8 +1297,7 @@ export class CloudflareApiClient {
     const updated = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, {
       method: 'PUT',
       body: {
-        ...Object.fromEntries(Object.entries(app).filter(([key, value]) =>
-          !READ_ONLY_FIELDS.has(key) && key !== 'policies' && value !== null && value !== undefined)),
+        ...writableAppFields(app),
         ...(name !== undefined ? { name } : {}),
         ...(domain !== undefined ? { domain, ...movedAppAddresses(app, domain) } : {}),
         ...(changes.type ? { type: changes.type } : {}),
@@ -1380,6 +1418,42 @@ export class CloudflareApiClient {
     return rows.map((p) => ({ ...toAccessPolicyRecord(p), ...otherSettingsOf(p, ACCESS_POLICY_FIELDS) }));
   }
 
+  /**
+   * A reusable policy belongs to the account and any number of apps can use it, so it is read, changed and deleted at
+   * the account's own address. Undefined if this is a policy of one app only.
+   */
+  private async readReusablePolicy(accId: string, polId: string): Promise<RawAccessPolicy | undefined> {
+    try {
+      return await this.request<RawAccessPolicy>(`/accounts/${accId}/access/policies/${polId}`, { preserveSecretsInResult: true });
+    } catch (err) {
+      if (err instanceof CloudflareControlPlaneError && (err.status === 404 || err.status === 403)) return undefined;
+      throw err;
+    }
+  }
+
+  /** `known` is what Cloudflare said about the policy, which doesn't always name whether it is reusable. */
+  private async isReusablePolicy(accId: string, polId: string, known?: { readonly reusable?: boolean | undefined }): Promise<boolean> {
+    return known?.reusable ?? (await this.readReusablePolicy(accId, polId)) !== undefined;
+  }
+
+  /** Sends the policies of an app back with `change` made to them. An app's own policies go whole, the reusable ones as links. */
+  private async changePoliciesOfApp(
+    accId: string,
+    aId: string,
+    change: (policies: readonly RawAccessPolicy[]) => readonly RawAccessPolicy[],
+  ): Promise<void> {
+    const before = await this.readRawAccessPolicies(accId, aId);
+    const after = change(before);
+    if (after.length === before.length && after.every((p, i) => p === before[i])) return;
+    const app = await this.readRawAccessApplication(accId, aId);
+    const policies: unknown[] = [];
+    for (const p of after) {
+      const reusable = await this.isReusablePolicy(accId, String(p.id ?? ''), p);
+      policies.push({ ...(reusable ? { precedence: p.precedence } : writableFields(p)), id: p.id });
+    }
+    await this.request(`/accounts/${accId}/access/apps/${aId}`, { method: 'PUT', body: { ...writableAppFields(app), policies } });
+  }
+
   /** One policy with all of its settings, unmasked: only for changing it and sending it back, never to show or log. */
   async readAccessPolicy(accountId: string, appId: string, policyId: string): Promise<CloudflareAccessPolicyRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
@@ -1396,7 +1470,10 @@ export class CloudflareApiClient {
         502,
       );
     }
-    return { ...toAccessPolicyRecord(p, { id: polId }), ...otherSettingsOf(p, ACCESS_POLICY_FIELDS) };
+    return {
+      ...toAccessPolicyRecord({ ...p, reusable: await this.isReusablePolicy(accId, polId, p) }, { id: polId }),
+      ...otherSettingsOf(p, ACCESS_POLICY_FIELDS),
+    };
   }
 
   async createAccessPolicy(
@@ -1420,23 +1497,65 @@ export class CloudflareApiClient {
     appId: string,
     policyId: string,
     input: CloudflareAccessPolicyInput,
+    current?: Pick<CloudflareAccessPolicyRecord, 'reusable' | 'precedence'>,
   ): Promise<CloudflareAccessPolicyRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
     const polId = assertCloudflareSlug(policyId, 'policyId');
-    const rawP = await this.request<RawAccessPolicy>(`/accounts/${accId}/access/apps/${aId}/policies/${polId}`, {
-      method: 'PUT',
-      preserveSecretsInResult: true,
-      body: accessPolicyBody(input),
-    });
-    return toAccessPolicyRecord(redactAccessPolicyResult(rawP, this.secretList()), { id: polId, input });
+    const reusable = await this.isReusablePolicy(accId, polId, current);
+    const { precedence, ...settings } = input;
+    const rawP = await this.request<RawAccessPolicy>(
+      reusable ? `/accounts/${accId}/access/policies/${polId}` : `/accounts/${accId}/access/apps/${aId}/policies/${polId}`,
+      {
+        method: 'PUT',
+        preserveSecretsInResult: true,
+        body: accessPolicyBody(reusable ? settings : input),
+      },
+    );
+    // The place of a reusable policy among the others belongs to the app, not to the policy.
+    if (reusable && precedence !== undefined && precedence !== current?.precedence) {
+      await this.changePoliciesOfApp(accId, aId, (policies) => policies.map((p) => (p.id === polId ? { ...p, precedence } : p)));
+    }
+    return toAccessPolicyRecord(
+      redactAccessPolicyResult({ ...rawP, ...(reusable ? { reusable, ...(precedence !== undefined ? { precedence } : {}) } : {}) }, this.secretList()),
+      { id: polId, input },
+    );
   }
 
-  async deleteAccessPolicy(accountId: string, appId: string, policyId: string): Promise<void> {
+  /**
+   * Deletes a policy of an app. A reusable one is taken out of the app, and deleted unless other apps still use it:
+   * `usedByOtherApps` says how many do.
+   */
+  async deleteAccessPolicy(
+    accountId: string,
+    appId: string,
+    policyId: string,
+    known?: Pick<CloudflareAccessPolicyRecord, 'reusable'>,
+  ): Promise<{ readonly usedByOtherApps: number }> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
     const polId = assertCloudflareSlug(policyId, 'policyId');
-    await this.request(`/accounts/${accId}/access/apps/${aId}/policies/${polId}`, { method: 'DELETE' });
+    const reusable = known?.reusable === false ? undefined : await this.readReusablePolicy(accId, polId);
+    if (!reusable) {
+      await this.request(`/accounts/${accId}/access/apps/${aId}/policies/${polId}`, { method: 'DELETE' });
+      return { usedByOtherApps: 0 };
+    }
+    let usedHere = false;
+    await this.changePoliciesOfApp(accId, aId, (policies) => {
+      usedHere = policies.some((p) => p.id === polId);
+      return policies.filter((p) => p.id !== polId);
+    });
+    const usedByOtherApps = (await this.readReusablePolicy(accId, polId))?.app_count ?? 0;
+    if (usedByOtherApps === 0) {
+      await this.request(`/accounts/${accId}/access/policies/${polId}`, { method: 'DELETE' });
+    } else if (!usedHere) {
+      throw new CloudflareControlPlaneError(
+        `This Access application doesn't use that policy, other ones do (${usedByOtherApps}). Nothing was changed.`,
+        'CLOUDFLARE_ACCESS_POLICY_NOT_IN_APP',
+        409,
+      );
+    }
+    return { usedByOtherApps };
   }
 
   async listAccessServiceTokens(accountId: string): Promise<CloudflareAccessServiceTokenRecord[]> {

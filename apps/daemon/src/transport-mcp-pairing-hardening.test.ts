@@ -17,7 +17,7 @@ import {
   RELAY_VIA_HEADER,
   RelayTunnelClient,
 } from '@goodvibes/mod-remote-access';
-import { formatDaemonStartupLines, resolveDaemonWebDistDir } from './index.ts';
+import { formatDaemonStartupLines, resolveDaemonWebDistDir } from './daemon-cli.ts';
 import { startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(

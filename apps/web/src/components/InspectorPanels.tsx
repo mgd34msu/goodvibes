@@ -4,7 +4,6 @@ import {
   ExternalLink,
   FolderOpen,
   GitBranch,
-  GitCommitHorizontal,
   GitPullRequest,
   History,
   Monitor,
@@ -17,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { describeLeftAlone, elsewhereLine, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, elsewhereLine, fleetNodeStatus, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import {
@@ -29,7 +28,9 @@ import {
   parseSafeDaemonUrl,
   revealInFileManager,
 } from '../lib/desktop-bridge.ts';
-import { parseUnifiedDiff, type ParsedDiffHunk } from '../lib/diff-parser.ts';
+import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
+import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
+import { folderCommits } from '../lib/folder-commits.ts';
 import {
   buildPreviewTunnelWsUrl,
   extractPreviewTargetPort,
@@ -44,7 +45,10 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
+import { useForgeList } from '../lib/use-forge-list.ts';
+import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
+import { ForgeListRows } from './ForgeListRows.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import type {
   PluginPanelDescriptor,
@@ -123,14 +127,12 @@ interface GitStatusView {
   readonly dirty: boolean;
   readonly totalAdditions: number;
   readonly totalDeletions: number;
-  readonly files: ReadonlyArray<{
-    readonly path: string;
-    readonly additions: number;
-    readonly deletions: number;
-    readonly status?: string;
-    readonly indexStatus?: string;
-    readonly worktreeStatus?: string;
-  }>;
+  readonly files: ReadonlyArray<GitFileState & { readonly additions: number; readonly deletions: number }>;
+}
+
+interface GitChangesView extends GitChanges {
+  readonly mode: 'head' | 'unstaged' | 'staged';
+  readonly status: readonly GitFileState[];
 }
 
 interface WorktreeView {
@@ -146,6 +148,8 @@ interface PullRequestView {
   readonly url: string;
   readonly headBranch?: string;
 }
+
+const pullRequestNumber = (pr: PullRequestView): number => pr.number;
 
 interface PtyTabEntry {
   readonly ptyId: string;
@@ -168,6 +172,9 @@ export function InspectorPanels(props: {
   readonly initialPluginPanelKey?: string | undefined;
   readonly onSelectPluginPanelKey?: ((key: string) => void) | undefined;
   readonly onOpenPluginPage?: ((panelKey: string) => void) | undefined;
+  /** Goes up when the user has decided whether they trust a folder. */
+  readonly trustChanges?: number | undefined;
+  readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
 }) {
   const {
     client,
@@ -184,6 +191,8 @@ export function InspectorPanels(props: {
     initialPluginPanelKey,
     onSelectPluginPanelKey,
     onOpenPluginPage,
+    trustChanges = 0,
+    onTrustFolder,
   } = props;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -208,12 +217,14 @@ export function InspectorPanels(props: {
 
   // Git / Diff / Worktree / PR state
   const [gitStatus, setGitStatus] = useState<GitStatusView | null>(null);
-  const [gitDiff, setGitDiff] = useState('');
+  /** What changed in `mode`, with the state of the files at that moment. Null until it is here. */
+  const [gitChanges, setGitChanges] = useState<GitChangesView | null>(null);
+  const [gitChangesError, setGitChangesError] = useState('');
   const [diffMode, setDiffMode] = useState<'head' | 'unstaged' | 'staged'>('head');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
-  const [pullRequests, setPullRequests] = useState<PullRequestView[]>([]);
+  const pullRequests = useForgeList<PullRequestView>(pullRequestNumber, client, activeCwd);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
-  const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly cwd: string } | null>(null);
+  const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
   const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<{ readonly path: string; readonly branch: string; readonly cwd: string } | null>(null);
   const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<{
@@ -223,8 +234,6 @@ export function InspectorPanels(props: {
   } | null>(null);
   const [savingCheckpoint, setSavingCheckpoint] = useState(false);
   const savingCheckpointRef = useRef(false);
-  const [committingGit, setCommittingGit] = useState(false);
-  const committingGitRef = useRef(false);
   const [creatingWorktree, setCreatingWorktree] = useState(false);
   const creatingWorktreeRef = useRef(false);
   const [creatingPr, setCreatingPr] = useState(false);
@@ -321,7 +330,6 @@ export function InspectorPanels(props: {
   const activeClientRef = useRef<GoodVibesClient>(client);
   activeClientRef.current = client;
   const panelHostGenRef = useRef(0);
-  const ghPrReqGenRef = useRef(0);
   const createPrGenRef = useRef(0);
   const ghChecksReqGenRef = useRef(0);
   const clientHostKeyRef = useRef<{ client: GoodVibesClient; key: number }>({ client, key: 0 });
@@ -339,7 +347,6 @@ export function InspectorPanels(props: {
       mountedRef.current = false;
       panelHostGenRef.current += 1;
       gitReqGenRef.current += 1;
-      ghPrReqGenRef.current += 1;
       createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       pluginPanelGenRef.current += 1;
@@ -380,8 +387,6 @@ export function InspectorPanels(props: {
       setConfirmStopFleetNode(null);
       savingCheckpointRef.current = false;
       setSavingCheckpoint(false);
-      committingGitRef.current = false;
-      setCommittingGit(false);
       creatingWorktreeRef.current = false;
       setCreatingWorktree(false);
       creatingPrRef.current = false;
@@ -391,13 +396,12 @@ export function InspectorPanels(props: {
       setPrReviewNumber('');
       setPrReviewBody('');
       gitReqGenRef.current += 1;
-      ghPrReqGenRef.current += 1;
       createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       setGitStatus(null);
-      setGitDiff('');
+      setGitChanges(null);
+      setGitChangesError('');
       setWorktrees([]);
-      setPullRequests([]);
       setGhChecks([]);
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
@@ -416,7 +420,6 @@ export function InspectorPanels(props: {
     if (prevCwdRef.current !== activeCwd) {
       prevCwdRef.current = activeCwd;
       gitReqGenRef.current += 1;
-      ghPrReqGenRef.current += 1;
       createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       creatingPrRef.current = false;
@@ -430,9 +433,9 @@ export function InspectorPanels(props: {
       setConfirmRemoveWorktree(null);
       setConfirmRestoreCheckpoint(null);
       setGitStatus(null);
-      setGitDiff('');
+      setGitChanges(null);
+      setGitChangesError('');
       setWorktrees([]);
-      setPullRequests([]);
       setGhChecks([]);
     }
   }, [activeCwd]);
@@ -441,32 +444,51 @@ export function InspectorPanels(props: {
     setConfirmPluginAction(null);
   }, [selectedPluginPanelKey]);
 
+  const loadPullRequests = (owner: string, repo: string, onError: (err: unknown) => void): Promise<void> => {
+    const reqClient = client;
+    return pullRequests.load(async (cursor) => {
+      const res = await reqClient.call<{ pullRequests?: readonly PullRequestView[]; nextCursor?: string }>('github.pr.list', { owner, repo, cursor });
+      return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
+    }, onError);
+  };
+
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     const reqCwd = activeCwd;
     if (!reqCwd) {
       setGitStatus(null);
-      setGitDiff('');
+      setGitChanges(null);
+      setGitChangesError('No project folder is open.');
       setWorktrees([]);
       return;
     }
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
-    const effectiveMode = modeOverride ?? diffMode;
+    const mode = modeOverride ?? diffMode;
     const reqGen = ++gitReqGenRef.current;
+    void folderCommits(reqClient, reqCwd).load();
     try {
       const [s, d, wt] = await Promise.all([
         reqClient.call<GitStatusView>('git.status', { cwd: reqCwd }),
-        reqClient.call<{ diff: string }>('git.diff', { cwd: reqCwd, mode: effectiveMode }),
+        reqClient.call<GitChanges>('git.diff', { cwd: reqCwd, mode, newFiles: true }),
         reqClient.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: reqCwd }),
       ]);
       if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || activeCwdRef.current !== reqCwd) return;
-      setGitStatus(s && typeof s === 'object' ? s : null);
-      setGitDiff(typeof d?.diff === 'string' ? d.diff : '');
+      const status = s && typeof s === 'object' ? s : null;
+      setGitStatus(status);
+      setGitChanges({
+        mode,
+        diff: typeof d?.diff === 'string' ? d.diff : '',
+        ...(Array.isArray(d?.counts) ? { counts: d.counts } : {}),
+        status: Array.isArray(status?.files) ? status.files : [],
+      });
+      setGitChangesError('');
       setWorktrees(Array.isArray(wt?.worktrees) ? wt.worktrees : []);
-    } catch {
+    } catch (err) {
       if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || activeCwdRef.current !== reqCwd) return;
+      const text = errMsg(err);
       setGitStatus(null);
-      setGitDiff('');
+      setGitChanges(null);
+      setGitChangesError(/not a git repository/i.test(text) ? 'This folder is not in a Git repository.' : text);
       setWorktrees([]);
     }
   };
@@ -618,7 +640,16 @@ export function InspectorPanels(props: {
     void loadPluginPanel(selectedPluginPanelKey);
   }, [activeTab, selectedPluginPanelKey, state.connection, client, hostChangedSinceEffect]);
 
-  const parsedDiffFiles = useMemo(() => parseUnifiedDiff(gitDiff), [gitDiff]);
+  const changedFiles = useMemo(
+    () => (gitChanges ? listChangedFiles(gitChanges, gitChanges.status, gitChanges.mode) : []),
+    [gitChanges],
+  );
+  const changedFilesRef = useRef(changedFiles);
+  changedFilesRef.current = changedFiles;
+  const gitChangesRef = useRef(gitChanges);
+  gitChangesRef.current = gitChanges;
+  /** Files of `of` that did not fit in with the others and were asked for by themselves. */
+  const [loadedFiles, setLoadedFiles] = useState<{ readonly of: GitChangesView | null; readonly files: ReadonlyMap<string, ChangedFile> }>({ of: null, files: new Map() });
   const refreshGitRef = useRef(refreshGit);
   refreshGitRef.current = refreshGit;
   const onSendToChatRef = useRef(onSendToChat);
@@ -636,7 +667,8 @@ export function InspectorPanels(props: {
     const cwd = activeCwdRef.current;
     void (async () => {
       try {
-        await reqClient.call('git.stage', { cwd, paths: [filePath] });
+        const paths = changedFilesRef.current.find((f) => f.path === filePath)?.toStage ?? [];
+        await reqClient.call('git.stage', { cwd, paths: paths.length > 0 ? paths : [filePath] });
         if (!isCurrentHost(reqClient, reqHostGen)) return;
         await refreshGitRef.current();
         if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -655,7 +687,8 @@ export function InspectorPanels(props: {
     const cwd = activeCwdRef.current;
     void (async () => {
       try {
-        await reqClient.call('git.unstage', { cwd, paths: [filePath] });
+        const paths = changedFilesRef.current.find((f) => f.path === filePath)?.toUnstage ?? [];
+        await reqClient.call('git.unstage', { cwd, paths: paths.length > 0 ? paths : [filePath] });
         if (!isCurrentHost(reqClient, reqHostGen)) return;
         await refreshGitRef.current();
         if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -668,9 +701,33 @@ export function InspectorPanels(props: {
     })();
   }, []);
 
+  const handleLoadDiffFile = useCallback((filePath: string) => {
+    const reqClient = activeClientRef.current;
+    const reqHostGen = panelHostGenRef.current;
+    const of = gitChangesRef.current;
+    const file = changedFilesRef.current.find((f) => f.path === filePath);
+    if (!of || !file) return;
+    void reqClient.call<GitChanges>('git.diff', { cwd: activeCwdRef.current, mode: of.mode, newFiles: true, filePath })
+      .then((changes) => {
+        if (!isCurrentHost(reqClient, reqHostGen) || gitChangesRef.current !== of) return;
+        setLoadedFiles((prev) => ({
+          of,
+          files: new Map<string, ChangedFile>([...(prev.of === of ? prev.files : []), [filePath, withAllLines(file, changes)]]),
+        }));
+      })
+      .catch((err: unknown) => {
+        if (isCurrentHost(reqClient, reqHostGen)) onNotifyRef.current(errMsg(err), 'error');
+      });
+  }, []);
+
   const handleRequestRevertDiffFile = useCallback((filePath: string) => {
     const cwd = activeCwdRef.current;
-    if (cwd) setConfirmRevertFilePath({ filePath, cwd });
+    const file = changedFilesRef.current.find((f) => f.path === filePath);
+    if (file?.isNew) {
+      onNotifyRef.current(`${filePath} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`, 'info');
+    } else if (cwd) {
+      setConfirmRevertFilePath({ filePath, cwd, ...(file?.oldPath ? { oldPath: file.oldPath } : {}) });
+    }
   }, []);
 
   const handleStageDiffHunk = useCallback((filePath: string, hunk: ParsedDiffHunk) => {
@@ -1002,7 +1059,7 @@ export function InspectorPanels(props: {
                             remote: {node.hostNodeId}
                           </span>
                         )}
-                        <span className="gv-pill">{node.status}</span>
+                        <span className="gv-pill">{fleetNodeStatus(state, node)}</span>
                       </div>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -1275,8 +1332,8 @@ export function InspectorPanels(props: {
               <div className="gv-row-between">
                 <strong>Branch: {gitStatus?.branch ?? '—'}</strong>
                 <span style={{ fontSize: 12 }}>
-                  <span className="gv-text-success">+{gitStatus?.totalAdditions ?? 0}</span>{' '}
-                  <span className="gv-text-danger">-{gitStatus?.totalDeletions ?? 0}</span>
+                  <span className="gv-text-success">+{changedFiles.reduce((sum, file) => sum + file.additions, 0)}</span>{' '}
+                  <span className="gv-text-danger">-{changedFiles.reduce((sum, file) => sum + file.deletions, 0)}</span>
                 </span>
               </div>
               <div className="gv-row-wrap">
@@ -1318,62 +1375,27 @@ export function InspectorPanels(props: {
                   <RefreshCw size={13} /> Refresh
                 </button>
               </div>
-              <div className="gv-row-between">
-                <label className="gv-check-label" style={{ fontSize: 12 }}>
-                  <input type="checkbox" checked={stageAllOnCommit} onChange={(e) => setStageAllOnCommit(e.target.checked)} />
-                  Stage all modified files on commit
-                </label>
-              </div>
-              <div className="gv-row">
-                <input
-                  className="gv-input"
-                  style={{ flex: 1 }}
-                  placeholder="Commit message..."
-                  value={commitMessage}
-                  onChange={(e) => setCommitMessage(e.target.value)}
+              {activeCwd && (
+                <CommitBox
+                  key={activeCwd}
+                  client={client}
+                  cwd={activeCwd}
+                  message={commitMessage}
+                  onMessage={setCommitMessage}
+                  stageAll={stageAllOnCommit}
+                  onStageAll={setStageAllOnCommit}
+                  trustChanges={trustChanges}
+                  onTrustFolder={onTrustFolder}
+                  onChanged={() => void refreshGit()}
+                  onNotify={onNotify}
                 />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={committingGit || !commitMessage.trim() || !activeCwd}
-                  onClick={async () => {
-                    if (committingGitRef.current || !commitMessage.trim() || !activeCwd) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    const reqCwd = activeCwd;
-                    committingGitRef.current = true;
-                    setCommittingGit(true);
-                    try {
-                      if (stageAllOnCommit) {
-                        await reqClient.call('git.stage', { cwd: reqCwd, paths: ['.'] });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      }
-                      await reqClient.call('git.commit', { cwd: reqCwd, message: commitMessage.trim() });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setCommitMessage('');
-                      await refreshGit();
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(stageAllOnCommit ? 'Staged all & committed' : 'Committed staged changes', 'success');
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(err instanceof Error ? err.message : String(err), 'error');
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
-                        committingGitRef.current = false;
-                        setCommittingGit(false);
-                      }
-                    }
-                  }}
-                >
-                  <GitCommitHorizontal size={13} /> {committingGit ? 'Committing…' : 'Commit'}
-                </button>
-              </div>
+              )}
             </div>
 
             {/* Parsed Diff Multibuffer */}
             <div className="gv-card">
               <div className="gv-row-between">
-                <strong>Diff Multibuffer ({parsedDiffFiles.length} files)</strong>
+                <strong>Diff Multibuffer ({changedFiles.length} files)</strong>
                 <div className="gv-row" style={{ gap: 4 }}>
                   {(['head', 'unstaged', 'staged'] as const).map((m) => (
                     <button
@@ -1388,26 +1410,26 @@ export function InspectorPanels(props: {
                   ))}
                 </div>
               </div>
-              {parsedDiffFiles.length === 0 ? (
+              {gitChanges === null || changedFiles.length === 0 ? (
                 <div className="gv-muted" style={{ fontSize: 12 }}>
-                  {diffMode === 'staged' ? 'No staged changes.' : diffMode === 'unstaged' ? 'No unstaged changes.' : 'Working tree clean.'}
+                  {gitChanges === null
+                    ? gitChangesError || 'Loading changes…'
+                    : gitChanges.mode === 'staged' ? 'No staged changes.' : gitChanges.mode === 'unstaged' ? 'No unstaged changes.' : 'Working tree clean.'}
                 </div>
               ) : (
-                parsedDiffFiles.map((file) => {
-                  const fileSt = gitStatus?.files.find((f) => f.path === file.path);
-                  const isStaged = Boolean(fileSt && fileSt.indexStatus && fileSt.indexStatus !== ' ' && fileSt.indexStatus !== '?');
-                  // Git names a new folder instead of the files in it.
-                  const isNew = fileSt ? fileSt.worktreeStatus === '?' : gitStatus?.headSha === '';
-                  const isUnstaged = Boolean(fileSt && fileSt.worktreeStatus && fileSt.worktreeStatus !== ' ' && !isNew);
+                changedFiles.map((changed) => {
+                  const file = (loadedFiles.of === gitChanges ? loadedFiles.files.get(changed.path) : undefined) ?? changed;
                   return (
                     <DiffFileCard
                       key={file.path}
                       file={file}
                       collapsed={Boolean(collapsedFiles[file.path])}
-                      diffMode={diffMode}
-                      isStaged={isStaged}
-                      isUnstaged={isUnstaged}
-                      isNew={isNew}
+                      diffMode={gitChanges.mode}
+                      isStaged={file.isStaged}
+                      isUnstaged={file.isUnstaged}
+                      isNew={file.isNew}
+                      isCut={file.isCut}
+                      onLoadLines={handleLoadDiffFile}
                       hasSendToChat={Boolean(onSendToChat)}
                       workspaceRoot={activeCwd}
                       onNotify={onNotify}
@@ -1552,18 +1574,7 @@ export function InspectorPanels(props: {
                     onClick={async () => {
                       const [owner, repo] = ghRepo.trim().split('/');
                       if (!owner || !repo) return;
-                      const reqClient = client;
-                      const reqHostGen = panelHostGenRef.current;
-                      const reqCwd = activeCwd;
-                      const reqPrGen = ++ghPrReqGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
-                        setPullRequests(res.pullRequests ?? []);
-                      } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
-                        notifyRpcErr(err);
-                      }
+                      await loadPullRequests(owner, repo, notifyRpcErr);
                     }}
                   >
                     Load
@@ -1626,15 +1637,8 @@ export function InspectorPanels(props: {
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
                       setPrTitle('');
                       onNotify('Created GitHub pull request', 'success');
-                      const reqListGen = ++ghPrReqGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                        if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd && ghPrReqGenRef.current === reqListGen) {
-                          setPullRequests(res.pullRequests ?? []);
-                        }
-                      } catch {
-                        // PR was already created; preserve success toast even if refresh fails
-                      }
+                      // The pull request is there: its notice stays, also when the list does not load.
+                      await loadPullRequests(owner, repo, () => undefined);
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
                       notifyRpcErr(err);
@@ -1658,31 +1662,33 @@ export function InspectorPanels(props: {
                   ))}
                 </div>
               )}
-              {pullRequests.map((pr) => (
-                <div key={pr.number} className="gv-row-between" style={{ fontSize: 12 }}>
-                  <span>#{pr.number} {pr.title}</span>
-                  <div className="gv-row" style={{ gap: 4 }}>
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      style={{ fontSize: 11, padding: '2px 6px' }}
-                      aria-label={`Select PR #${pr.number} for review`}
-                      onClick={() => setPrReviewNumber(String(pr.number))}
-                    >
-                      Review
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Open pull request #${pr.number}`}
-                      title={`Open pull request #${pr.number}`}
-                      onClick={() => void openExternalUrl(pr.url)}
-                    >
-                      <ExternalLink size={12} />
-                    </button>
+              <ForgeListRows list={pullRequests} noun="pull requests">
+                {(pr) => (
+                  <div className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span>#{pr.number} {pr.title}</span>
+                    <div className="gv-row" style={{ gap: 4 }}>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        style={{ fontSize: 11, padding: '2px 6px' }}
+                        aria-label={`Select PR #${pr.number} for review`}
+                        onClick={() => setPrReviewNumber(String(pr.number))}
+                      >
+                        Review
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Open pull request #${pr.number}`}
+                        title={`Open pull request #${pr.number}`}
+                        onClick={() => void openExternalUrl(pr.url)}
+                      >
+                        <ExternalLink size={12} />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                )}
+              </ForgeListRows>
               <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }} data-testid="github-pr-review-form">
                 <div className="gv-section-label">Submit PR Review</div>
                 <div className="gv-row-wrap" style={{ gap: 6 }}>
@@ -2183,7 +2189,9 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRevertFilePath !== null}
         title="Revert File Changes"
-        message={`Discard all unstaged working-tree edits in "${confirmRevertFilePath?.filePath ?? ''}" and restore from HEAD?`}
+        message={confirmRevertFilePath?.oldPath
+          ? `Put "${confirmRevertFilePath.oldPath}" back as it is in the last commit and remove "${confirmRevertFilePath.filePath}"? Edits made since are lost.`
+          : `Discard all unstaged working-tree edits in "${confirmRevertFilePath?.filePath ?? ''}" and restore from HEAD?`}
         confirmLabel="Revert File"
         danger
         onCancel={() => setConfirmRevertFilePath(null)}
@@ -2194,11 +2202,11 @@ export function InspectorPanels(props: {
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            await reqClient.call('git.revertFile', { cwd: pending.cwd, filePath: pending.filePath });
+            await reqClient.call('git.revertFile', { cwd: pending.cwd, filePath: pending.filePath, ...(pending.oldPath ? { oldPath: pending.oldPath } : {}) });
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(`Reverted ${pending.filePath}`, 'info');
+            onNotify(pending.oldPath ? `Put ${pending.oldPath} back` : `Reverted ${pending.filePath}`, 'info');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);

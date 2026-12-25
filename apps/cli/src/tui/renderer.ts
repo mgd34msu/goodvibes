@@ -182,7 +182,7 @@ function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number):
 }
 
 /** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`). */
-export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme()): string {
+export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme(), questionHint = QUESTION_HINT): string {
   const width = getTerminalWidth();
   const innerW = Math.max(24, width - 4);
   const title = approval.askedBy ? `─ ${sanitizeDisplayText(approval.askedBy)} asks ` : '─ Approval Required ';
@@ -241,7 +241,7 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
     : '';
   const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
   const choices = approvalChoices(approval);
-  const keys = question ? `│ ${QUESTION_HINT}` : `│ ${[
+  const keys = question ? `│ ${questionHint}` : `│ ${[
     ...(choices.includes('once') ? [`[${ansiWrap(theme.success, 'y')}] ${onceLabel}`] : []),
     ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] session`] : []),
     ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] workspace`] : []),

@@ -1,7 +1,7 @@
 const ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
 
-/** Reads a name that Git put in quotes (`"a/caf\303\251.txt"`). Undefined when it is not written the way Git does it. */
-function unquoteGitName(quoted: string): string | undefined {
+/** Reads a name that Git put in quotes (`"a/caf\303\251.txt"`), byte for byte. Undefined when it is not written the way Git does it. */
+export function unquoteGitName(quoted: string): Buffer | undefined {
   const inner = /^"((?:[^"\\]|\\.)*)"$/s.exec(quoted)?.[1];
   if (inner === undefined) return undefined;
   const parts: Buffer[] = [];
@@ -14,11 +14,13 @@ function unquoteGitName(quoted: string): string | undefined {
     if (byte === undefined || byte > 255) return undefined;
     parts.push(Buffer.from([byte]));
   }
-  return Buffer.concat(parts).toString('utf8');
+  return Buffer.concat(parts);
 }
 
 export interface PatchName {
   readonly path: string;
+  /** `path` as it is in Git. The two differ when the name is not UTF-8. */
+  readonly bytes: Buffer;
   /** Git marked where the name ends, so spaces and quotes in it belong to it. */
   readonly exact: boolean;
 }
@@ -31,17 +33,18 @@ export function readPatchName(line: string, start: '--- a/' | '+++ b/'): PatchNa
   const field = rest.endsWith('\t') ? rest.slice(0, -1) : rest;
   if (field === '/dev/null') return null;
   const quoted = field.startsWith('"');
-  const name = quoted ? unquoteGitName(field) : field;
-  if (!name?.startsWith(start.slice(4)) || name.length === 2) return undefined;
-  return { path: name.slice(2), exact: quoted || field !== rest };
+  const name = quoted ? unquoteGitName(field) : Buffer.from(field, 'utf8');
+  if (name?.subarray(0, 2).toString('latin1') !== start.slice(4) || name.length === 2) return undefined;
+  const bytes = name.subarray(2);
+  return { path: bytes.toString('utf8'), bytes, exact: quoted || field !== rest };
 }
 
 /** A name for a `---` or `+++` line, in quotes wherever Git could read it differently without them. */
-export function writePatchName(name: string): string {
-  if (!/[\s"\\\x00-\x1f\x7f]/.test(name)) return name;
-  const escaped = name.replace(/["\\\x00-\x1f\x7f]/g, (c) =>
+export function writePatchName(start: 'a/' | 'b/', { path, bytes }: PatchName): string {
+  if (!/[\s"\\\x00-\x1f\x7f\ufffd]/.test(path)) return `${start}${path}`;
+  const escaped = bytes.toString('latin1').replace(/["\\\x00-\x1f\x7f-\xff]/g, (c) =>
     c === '"' || c === '\\' ? `\\${c}` : `\\${c.charCodeAt(0).toString(8).padStart(3, '0')}`);
-  return `"${escaped}"`;
+  return `"${start}${escaped}"`;
 }
 
 /** The part of a `@@` line that says where the change is; what follows it is only there to be read. */

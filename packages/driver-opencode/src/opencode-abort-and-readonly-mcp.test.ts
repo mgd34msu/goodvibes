@@ -109,8 +109,9 @@ describe('OpenCode abort serialization and read-only MCP prompt suppression', ()
     await session.stop();
   });
 
-  test('omits mcpServerIds from OpenCode append system prompt only in non-owner sessions', async () => {
+  test('gives OpenCode the MCP servers and names them in its instructions, except in non-owner sessions', async () => {
     const capturedSystems: string[] = [];
+    const added: string[] = [];
     const driver = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:14097',
       password: 'local-test-password',
@@ -119,6 +120,11 @@ describe('OpenCode abort serialization and read-only MCP prompt suppression', ()
         const method = (init?.method ?? 'GET').toUpperCase();
         if (method === 'POST' && url.endsWith('/session')) {
           return Response.json({ id: 'oc-sess-mcp' });
+        }
+        if (method === 'POST' && url.endsWith('/mcp')) {
+          const { name } = JSON.parse(String(init?.body ?? '{}')) as { name: string };
+          added.push(name);
+          return Response.json({ [name]: { status: 'connected' } });
         }
         if (method === 'GET' && url.endsWith('/event')) {
           return new Response('', { status: 404 });
@@ -148,6 +154,7 @@ describe('OpenCode abort serialization and read-only MCP prompt suppression', ()
     });
     await planSess.sendTurn('inspect', cb, new AbortController().signal);
     await planSess.stop();
+    expect(added.splice(0)).toEqual(['owner-http']);
 
     const nonOwnerSess = await driver.startSession({
       sessionId: 's-oc-nonowner',
@@ -158,6 +165,7 @@ describe('OpenCode abort serialization and read-only MCP prompt suppression', ()
     });
     await nonOwnerSess.sendTurn('inspect', cb, new AbortController().signal);
     await nonOwnerSess.stop();
+    expect(added).toEqual([]);
 
     const ownerSess = await driver.startSession({
       sessionId: 's-oc-owner',
@@ -167,6 +175,7 @@ describe('OpenCode abort serialization and read-only MCP prompt suppression', ()
     });
     await ownerSess.sendTurn('inspect', cb, new AbortController().signal);
     await ownerSess.stop();
+    expect(added).toEqual(['owner-http']);
 
     expect(capturedSystems).toHaveLength(3);
     expect(capturedSystems[0]).toContain('owner-http');

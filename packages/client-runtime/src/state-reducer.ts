@@ -25,7 +25,7 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { addTextPart, addThinkingPart, putPart, settleParts, withToolAttachments } from '@goodvibes/contracts/message-parts';
+import { addTextPart, addThinkingPart, putPart, settleParts, withProgress, withToolAttachments } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -70,6 +70,8 @@ export interface ClientRuntimeState {
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
+  /** The sessions whose messages were loaded. Of others, `messagesBySession` may hold what came in meanwhile. */
+  readonly loadedSessions?: Readonly<Record<string, true>> | undefined;
   /** How many messages come before the loaded ones, for sessions of which only the newest part is loaded. */
   readonly olderMessagesBySession?: Readonly<Record<string, number>> | undefined;
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
@@ -83,6 +85,8 @@ export interface ClientRuntimeState {
   readonly notesBySession?: Readonly<Record<string, readonly SessionNote[]>> | undefined;
   readonly suggestionBySession?: Readonly<Record<string, NextMessageSuggestion>> | undefined;
   readonly activityBySession?: Readonly<Record<string, ProgramActivity>> | undefined;
+  /** How often each work contract changed since this client connected; a screen that shows it loads it again. */
+  readonly contractChanges?: Readonly<Record<string, number>> | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -137,7 +141,7 @@ function cloneRecord<V>(record: Readonly<Record<string, V>> | undefined): Record
   return next;
 }
 
-function setOwnRecordEntry<V>(
+export function setOwnRecordEntry<V>(
   record: Readonly<Record<string, V>> | undefined,
   key: string,
   value: V,
@@ -227,6 +231,7 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
   return {
     id: prompt.id,
     sessionId: prompt.sessionId,
+    ...(prompt.userSessionId !== undefined ? { userSessionId: prompt.userSessionId } : {}),
     ...(prompt.turnId !== undefined ? { turnId: prompt.turnId } : {}),
     label: prompt.label,
     ...(prompt.description !== undefined ? { description: prompt.description } : {}),
@@ -235,6 +240,23 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
     createdAt: prompt.createdAt,
     ...(prompt.resolvedAt !== undefined ? { resolvedAt: prompt.resolvedAt } : {}),
   };
+}
+
+/** What the lists of sessions say of one whose agent waits for a secret. */
+export const SECRET_WANTED = 'Waiting for a secret';
+
+/** How a request for a secret ended that wasn't answered in this window. */
+export const secretEndText = (status: Exclude<OneUseSecretPromptRecord['status'], 'pending'>): string =>
+  ({ submitted: 'given somewhere else', expired: 'the time ran out', cancelled: 'no longer wanted' })[status];
+
+/** The first secret that is asked for in a session, by its agent or by one that agent started. */
+export function secretPromptIn(
+  prompts: readonly OneUseSecretPromptRecord[],
+  sessionId: string | undefined,
+): OneUseSecretPromptRecord | undefined {
+  return sessionId === undefined
+    ? undefined
+    : prompts.find((prompt) => prompt.sessionId === sessionId || prompt.userSessionId === sessionId);
 }
 
 export function createInitialClientState(): ClientRuntimeState {
@@ -277,9 +299,9 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   let messageCursorById: Record<string, number> | undefined;
   let suspendedBySession: Record<string, SessionSuspensionSummary> | undefined;
   let lastSignalBySession: Record<string, SessionSignalSummary> | undefined;
-  const pendingSecretPrompts = clearDetailCaches
-    ? []
-    : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId));
+  // Without a list the service is an older one, which tells of them only as they come up.
+  const pendingSecretPrompts = snap.secretPrompts?.map(sanitizeSecretPromptRecord)
+    ?? (clearDetailCaches ? [] : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId)));
   if (!clearDetailCaches) {
     const validMessageIds = new Set<string>();
     for (const [sid, msgs] of Object.entries(state.messagesBySession)) {
@@ -358,6 +380,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   const nextResyncEpoch = clearDetailCaches ? (state.resyncEpoch ?? 0) + 1 : (state.resyncEpoch ?? 0);
   const {
     olderMessagesBySession: prevOlderMessages,
+    loadedSessions: prevLoadedSessions,
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
     rewindBySession: _prevRewind,
@@ -383,6 +406,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
+    ...(prevLoadedSessions && !clearDetailCaches ? { loadedSessions: prevLoadedSessions } : {}),
     ...(prevOlderMessages && !clearDetailCaches ? { olderMessagesBySession: prevOlderMessages } : {}),
     queuedBySession,
     checkpointsBySession,
@@ -564,6 +588,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...baseState,
     sessions: nextSessions,
     messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, messages),
+    loadedSessions: getOwn(state.loadedSessions, sid) ? state.loadedSessions : setOwnRecordEntry(state.loadedSessions, sid, true as const),
     ...withOlderCount(state, sid, olderMessages),
     agentRunsBySession: setOwnRecordEntry(
       state.agentRunsBySession ?? {}, sid, isStaleSnapshot || keepsOlder ? mergeAgentRuns(knownRuns, detail.agents ?? []) : detail.agents ?? [],
@@ -639,6 +664,14 @@ export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string)
   if (!background || state.sessions.find((session) => session.id === sessionId)?.activeTurnId) return undefined;
   const names = nameProgramWork(background.work);
   return `${background.program} still works in the background${names && `: ${names}`}`;
+}
+
+/** How a row of the fleet stands, in one word. One that waits, though nobody is asked anything, is paused. */
+export function fleetNodeStatus(state: ClientRuntimeState, { sessionId, status, hostNodeId }: FleetNodeRecord): FleetNodeRecord['status'] | 'paused' {
+  if (status !== 'waiting' || !sessionId) return status;
+  if (hostNodeId) return elsewhereLine(state, sessionId) ? 'paused' : status;
+  const session = state.sessions.find(({ id }) => id === sessionId);
+  return session?.status === 'idle' || session?.status === 'running' ? 'paused' : status;
 }
 
 /** What a Stop or Pause of the session's agent has come to on the machine it works on. */
@@ -866,6 +899,7 @@ export function applySessionEvent(
         pendingSecretPrompts: state.pendingSecretPrompts.filter((p) => p.sessionId !== ev.sessionId),
         fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
         messagesBySession: restMessages,
+        ...(state.loadedSessions ? { loadedSessions: deleteOwnRecordEntry(state.loadedSessions, ev.sessionId) } : {}),
         ...withOlderCount(state, ev.sessionId, 0),
         queuedBySession: restQueued,
         checkpointsBySession: restCheckpoints,
@@ -988,6 +1022,11 @@ export function applySessionEvent(
       return { ...state, suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, ev.sessionId, ev.suggestion) };
     case 'session.activity':
       return { ...state, activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, ev.sessionId, ev.activity) };
+    case 'contract.updated':
+      return {
+        ...state,
+        contractChanges: setOwnRecordEntry(state.contractChanges ?? {}, ev.contractId, (getOwn(state.contractChanges, ev.contractId) ?? 0) + 1),
+      };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.
@@ -1171,7 +1210,7 @@ export function applySessionEvent(
               ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
               : m))),
         } : {}),
-        lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
+        ...(ev.isOfEarlierTurn ? {} : { lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage) }),
       };
     }
     case 'turn.tool_call': {
@@ -1191,6 +1230,23 @@ export function applySessionEvent(
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
+    case 'turn.tool_progress': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const touchedIds: string[] = [];
+      const updated = prev.map((m) => {
+        if (m.turnId !== ev.turnId || m.role !== 'assistant' || !m.tools) return m;
+        touchedIds.push(m.id);
+        const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? withProgress(t, ev.progress, ev.since) : t));
+        return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
+      });
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
     case 'turn.tool_result': {
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       if (!prev) return state;
@@ -1198,18 +1254,17 @@ export function applySessionEvent(
       const updated = prev.map((m) => {
         if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
         touchedIds.push(m.id);
-        const tools = (m.tools ?? []).map((t) =>
-          t.callId === ev.callId
-            ? {
-                ...t,
-                status: ev.status,
-                ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
-                ...(ev.error !== undefined ? { error: ev.error } : {}),
-                ...(ev.output !== undefined ? { output: ev.output } : {}),
-                finishedAt: ev.finishedAt,
-              }
-            : t,
-        );
+        const tools = (m.tools ?? []).map((t) => {
+          if (t.callId !== ev.callId) return t;
+          return {
+            ...withProgress(t),
+            status: ev.status,
+            ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
+            ...(ev.error !== undefined ? { error: ev.error } : {}),
+            ...(ev.output !== undefined ? { output: ev.output } : {}),
+            finishedAt: ev.finishedAt,
+          };
+        });
         return {
           ...m,
           tools,

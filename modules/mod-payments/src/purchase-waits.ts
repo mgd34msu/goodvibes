@@ -49,8 +49,6 @@ export interface PurchaseQuestion {
   readonly inReply: boolean;
   /** Nothing else waits for a word of the user, so a message that says only "confirm" is about this. */
   readonly isOnlyOne: boolean;
-  /** The same question once more, because the reply it stood in ended. */
-  readonly isRepeated: boolean;
 }
 
 /** What a purchase may cost without the user's confirmation. */
@@ -250,6 +248,7 @@ export class PurchaseWaits {
     }
   }
 
+  /** `isRepeated` when it is the same question once more, because the reply it stood in ended. */
   private ask(win: PurchaseWindowRecord, waiting: Waiting, isRepeated = false): void {
     if (waiting.asked) this.host.closeQuestion(win.id, false);
     const asked = { text: this.question(win) };
@@ -260,7 +259,6 @@ export class PurchaseWaits {
       text: asked.text,
       inReply: !isRepeated && waiting.calls.size > 0,
       isOnlyOne: this.windows.listWaitingForReply().length <= 1,
-      isRepeated,
     }).then((answer) => {
       if (waiting.asked !== asked || this.waiting.get(win.id) !== waiting || answer === undefined) return;
       waiting.asked = undefined;

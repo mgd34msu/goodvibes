@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import { MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION } from '@goodvibes/contracts';
+import { MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
@@ -561,6 +561,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     }
     if (url.pathname === '/api/rpc' && req.method === 'POST') {
       return rpcSseWs.handleRpcPost(req, httpCtx, helpers);
+    }
+    if (url.pathname === RPC_PARTS_PATH) {
+      return rpcSseWs.handleRpcParts(req, helpers);
     }
     if (url.pathname === '/api/backup/export') {
       if (req.method !== 'POST') {

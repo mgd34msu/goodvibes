@@ -261,7 +261,7 @@ export function readChangedFiles(
       ...(file.lines.length > 0 ? { hunks: file.lines } : { noLines: describeNoLines(file, inDiff.has(file.path), scope) }),
       ...(canUndoPart ? { firstHunkPatch: `${[...file.names, ...file.firstHunk].join('\n')}\n` } : {}),
       ...(isCut ? { isCut: true } : {}),
-      ...(states.get(file.path)?.indexStatus === '?' || (file.isNew && toUnstage.length === 0) ? { isUnknownToGit: true } : {}),
+      ...(!file.oldPath && (states.get(file.path)?.indexStatus === '?' || (file.isNew && toUnstage.length === 0)) ? { isUnknownToGit: true } : {}),
     };
   });
 }

@@ -437,18 +437,10 @@ describe('mod-cloudflare', () => {
         records.push(created);
         return Response.json({ success: true, result: created });
       }
-      if (method === 'PUT' && path.startsWith('/zones/zone_up/dns_records/')) {
-        const recordId = path.split('/').pop() ?? '';
-        const body = JSON.parse(String(init?.body)) as { type: string; name: string; content: string; proxied?: boolean };
-        const idx = records.findIndex((r) => r.id === recordId);
-        const updated: CloudflareDnsRecord = {
-          id: recordId,
-          type: body.type,
-          name: body.name,
-          content: body.content,
-          proxied: Boolean(body.proxied),
-        };
-        if (idx >= 0) records[idx] = updated;
+      if (method === 'PATCH' && path.startsWith('/zones/zone_up/dns_records/')) {
+        const idx = records.findIndex((r) => r.id === path.split('/').pop());
+        const updated = { ...records[idx]!, ...(JSON.parse(String(init?.body)) as Partial<CloudflareDnsRecord>) };
+        records[idx] = updated;
         return Response.json({ success: true, result: updated });
       }
       return Response.json({ success: false, errors: [{ message: `unexpected ${method} ${path}` }] }, { status: 404 });
@@ -488,7 +480,7 @@ describe('mod-cloudflare', () => {
     expect(first.content).toBe('tun-a.cfargotunnel.com');
     expect(records.length).toBe(1);
 
-    // 2. Second CNAME upsert (case + trailing dot variation) updates via PUT without duplicate POST
+    // 2. Second CNAME upsert (case + trailing dot variation) changes the record without duplicate POST
     const second = (await upsertHandler!({
       zoneId: 'zone_up',
       type: 'CNAME',
@@ -501,7 +493,7 @@ describe('mod-cloudflare', () => {
     expect(second.proxied).toBe(false);
     expect(records.length).toBe(1);
     expect(requests.filter((r) => r === 'POST /zones/zone_up/dns_records').length).toBe(1);
-    expect(requests.filter((r) => r === 'PUT /zones/zone_up/dns_records/rec_1').length).toBe(1);
+    expect(requests.filter((r) => r === 'PATCH /zones/zone_up/dns_records/rec_1').length).toBe(1);
 
     // 3. TXT upsert creates first, updates unambiguous single TXT, and creates when ambiguous
     const txt1 = await svc.upsertDnsRecord({

@@ -13,6 +13,11 @@ import {
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
   REASONING_EFFORTS,
+  SCHEDULES_AND_WATCHERS,
+  SPEECH_LANGUAGE_SETTING,
+  speechLanguage,
+  speechLanguageChoices,
+  speechLanguageName,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -36,7 +41,6 @@ import {
 import {
   formatPluginPromptLines,
   formatQuestionLines,
-  isCommandWhileAsked,
   parsePluginPromptAnswer,
   takeQuestionLine,
 } from '../plugin-ui-events.ts';
@@ -57,10 +61,12 @@ import {
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { openExternalEditor, type ComposerDraft } from './composer.ts';
+import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
+import { refreshContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
+import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
 import { NEW_MCP_FORM } from './mcp-form.ts';
 import {
@@ -77,6 +83,7 @@ import {
 } from './modal-keys/plugins-panels.ts';
 import { openConnection } from './connections.ts';
 import { followAccountCodes } from './modal-keys/channel-account-code.ts';
+import { searchMemories } from './modal-keys/inspector-items.ts';
 import {
   filterProviderModalEntries,
   newConnectionEntry,
@@ -97,6 +104,7 @@ import {
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
+import { doneNotice, failedNotice } from './modals/notice.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   classifyLuminance,
@@ -108,6 +116,7 @@ import { openProgramAccounts } from './program-accounts.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
+import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import { isModuleSwitchOn, NO_SIGN_IN_PROVIDER, readSignInProvider, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
@@ -133,10 +142,11 @@ import {
   getTuiTheme,
   hydrateSessionFolds,
   hydrateSessionTranscript,
+  isAnswering,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
-  PASTE_INACTIVITY_TIMEOUT_MS,
+  openQuestionCard,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
   redrawStreamedReply,
@@ -154,12 +164,15 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadContextUse } from './context-use.ts';
+import { openMailScreen } from './mail-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
+
+const AUTOMATIC_LANGUAGE = 'Automatic';
 
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
@@ -397,6 +410,31 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       setTransientStatus(`Reasoning effort set to "${picked.id}"`);
     } catch (err) {
       setTransientStatus(`Reasoning effort error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const pickSpeechLanguage = async (): Promise<void> => {
+    const hostGen = tui.hostGen;
+    const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null);
+    if (tui.closed || tui.hostGen !== hostGen) return;
+    const chosen = speechLanguage(stored?.value) ?? '';
+    const items: PickerItem[] = [{ tag: '', name: AUTOMATIC_LANGUAGE }, ...speechLanguageChoices()].map(({ tag, name }) => ({
+      id: tag,
+      label: tag === chosen ? `${name} ✓` : name,
+      category: 'Language',
+    }));
+    const picked = await openModalPicker({
+      title: 'Language You Speak',
+      items,
+      placeholder: 'Filter languages...',
+      selectedIndex: Math.max(0, items.findIndex(({ id }) => id === chosen)),
+    });
+    if (!picked || tui.closed || tui.hostGen !== hostGen) return;
+    try {
+      await tui.client.call('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: picked.id });
+      setTransientStatus(`Language you speak: ${picked.id ? speechLanguageName(picked.id) : AUTOMATIC_LANGUAGE}`);
+    } catch (err) {
+      setTransientStatus(`Language error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -638,7 +676,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (force) {
             const liveCount = res.refreshedProviders ?? 0;
             const mdTag = res.modelsDevStatus === 'fetched' || res.modelsDevStatus === 'not-modified' ? ' + models.dev' : '';
-            wm.statusNotice = `✓ Refreshed ${wm.models.length.toLocaleString()} models (${liveCount} live provider${liveCount === 1 ? '' : 's'}${mdTag})`;
+            wm.statusNotice = doneNotice(`Refreshed ${wm.models.length.toLocaleString()} models (${liveCount} live provider${liveCount === 1 ? '' : 's'}${mdTag})`);
           }
           return;
         }
@@ -652,8 +690,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
         if (force) {
           wm.statusNotice = fallback.discoveredCount > 0
-            ? `✓ Discovered ${fallback.models.length} models (restart daemon for models.dev)`
-            : 'Restart daemon to enable full models.dev live catalog';
+            ? doneNotice(`Discovered ${fallback.models.length} models (restart daemon for models.dev)`)
+            : failedNotice('Restart daemon to enable full models.dev live catalog');
         }
       })
       .catch(async (err) => {
@@ -668,11 +706,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             clampModelWorkspaceSelection(wm);
           }
           wm.statusNotice = fallback.discoveredCount > 0
-            ? `✓ Discovered ${fallback.models.length} models (restart daemon for models.dev)`
-            : 'Stale daemon: restart dev:daemon for live models.dev catalog';
+            ? doneNotice(`Discovered ${fallback.models.length} models (restart daemon for models.dev)`)
+            : failedNotice('Stale daemon: restart dev:daemon for live models.dev catalog');
           return;
         }
-        if (force) wm.statusNotice = 'Offline or unavailable — using cached model catalog';
+        if (force) wm.statusNotice = failedNotice('Offline or unavailable — using cached model catalog');
       })
       .finally(() => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -879,14 +917,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 wm.selectedIndex = keptIdx >= 0
                   ? keptIdx
                   : Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-                wm.statusNotice = st.message ?? `✓ Signed in to ${subProvider}`;
+                wm.statusNotice = doneNotice(st.message ?? `Signed in to ${subProvider}`);
                 renderNow();
               } else if (st.status === 'error' || st.status === 'expired' || st.status === 'cancelled') {
                 clearThisTimer();
                 wm.mode = 'browse';
                 wm.oauthInfo = undefined;
                 wm.codeDraft = '';
-                wm.statusNotice = st.message ?? `Sign-in ${st.status}`;
+                const text = st.message ?? `Sign-in ${st.status}`;
+                wm.statusNotice = st.status === 'cancelled' ? text : failedNotice(text);
                 renderNow();
               }
             })
@@ -908,9 +947,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.toLowerCase().includes('unknown') || msg.toLowerCase().includes('not found')) {
-          wm.statusNotice = 'Restart dev:daemon to enable subscription OAuth login';
+          wm.statusNotice = failedNotice('Restart dev:daemon to enable subscription OAuth login');
         } else {
-          wm.statusNotice = `Sign-in error: ${msg}`;
+          wm.statusNotice = failedNotice(`Sign-in error: ${msg}`);
         }
         renderNow();
       });
@@ -936,6 +975,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'ssh',
     'cluster',
     'work',
+    'mail',
     'import',
   ]);
 
@@ -1077,6 +1117,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
+    if (kind === 'mail') { openMailScreen(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
     if (kind === 'settings') {
@@ -1097,12 +1138,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         mcpRes,
         programSwitches,
         historyRes,
+        languageRes,
       ] = await Promise.all([
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'safety.sandbox' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'automation.enabled' }).catch(() => null),
+        tui.client.call<{ value?: unknown }>('settings.get', { key: SCHEDULES_AND_WATCHERS.key }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => null),
         readSignInProvider(tui.client),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showThinking' }).catch(() => null),
@@ -1124,6 +1166,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           };
         })),
         tui.client.call<{ value?: unknown }>('settings.get', { key: HISTORY_AS_TEXT.key }).catch(() => null),
+        tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
       tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
@@ -1148,7 +1191,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ? baseMaxToolRoundsChoices
         : [maxToolRoundsVal, ...baseMaxToolRoundsChoices];
       const sandboxOn = sandboxRes?.value !== false;
-      const automationOn = automationRes?.value === true;
+      const automationOn = isSwitchOn(SCHEDULES_AND_WATCHERS, automationRes?.value);
       const switchValue = (settingKey: string): 'on' | 'off' => (isModuleSwitchOn(settingKey, modRes?.modules) ? 'on' : 'off');
       const thinkingOn = showThinkingRes?.value !== undefined && showThinkingRes?.value !== null
         ? Boolean(showThinkingRes.value)
@@ -1160,6 +1203,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'not configured';
+      const spokenLanguage = speechLanguage(languageRes?.value);
       const historyTokens = isHistoryTokens(historyRes?.value) ? historyRes.value : HISTORY_AS_TEXT.initial;
       const curAutonomy = getCurrentAutonomyLevel(tui);
       const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
@@ -1349,6 +1393,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'action',
           value: `${tui.bookmarks.list().length} saved`,
         },
+        {
+          id: 'open:mail',
+          category: 'Workspace',
+          label: 'Mail',
+          description: 'Read the mail of your email accounts, and open or save the files that came with it.',
+          kind: 'action',
+          value: 'Open',
+        },
         // 6. Extensions
         {
           id: 'open:mcp',
@@ -1371,9 +1423,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'toggle:automation',
           category: 'Automation',
           label: 'Background Schedules & Watchers',
-          description: 'Allow enabled schedule and watcher modules to run background triggers.',
+          description: SCHEDULES_AND_WATCHERS.description,
           kind: 'toggle',
-          settingKey: 'automation.enabled',
+          settingKey: SCHEDULES_AND_WATCHERS.key,
           value: automationOn ? 'on' : 'off',
         },
         {
@@ -1393,6 +1445,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'toggle',
           settingKey: 'voice.enabled',
           value: switchValue('voice.enabled'),
+        },
+        {
+          id: 'open:speech-language',
+          category: 'Automation',
+          label: 'Language You Speak',
+          description: 'For the microphone and the wake word of the web app. Automatic takes the language of the browser you speak to.',
+          kind: 'action',
+          value: spokenLanguage ? speechLanguageName(spokenLanguage) : AUTOMATIC_LANGUAGE,
         },
         {
           id: 'toggle:devices',
@@ -1430,8 +1490,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'action',
           value: 'Launch Setup',
         },
+        ...versionEntries(),
       ];
-      tui.activeWorkspaceModal = {
+      const settings: Extract<ActiveWorkspaceModal, { kind: 'settings' }> = {
         kind: 'settings',
         sessionId: openSessionId,
         entries,
@@ -1445,6 +1506,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modulesEnabled: enabledModCount,
         modulesTotal: optInMods.length,
       };
+      tui.activeWorkspaceModal = settings;
+      showVersions(tui, { renderNow }, settings);
       syncSpinner();
       renderNow();
       return;
@@ -1494,7 +1557,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'changes') {
-      await openChangesModal(tui, { renderNow });
+      await openChangesModal(tui, { renderNow, setTransientStatus, refreshGitDirty });
       return;
     }
 
@@ -1677,6 +1740,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
 
+    if (kind === 'speech-language') {
+      await pickSpeechLanguage();
+      return;
+    }
+
     if (kind !== 'setup') {
       const data = await loadResourceInspector(tui, kind);
       if (isStaleOpen()) return;
@@ -1695,6 +1763,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       renderNow();
       followAccountCodes(tui, { renderNow }, tui.activeWorkspaceModal);
+      if (kind === 'memory') void searchMemories(tui, { renderNow }, tui.activeWorkspaceModal);
       return;
     }
 
@@ -1722,7 +1791,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       readBoolSetting('safety.sandbox', true),
       readStringSetting('model.reasoningEffort', 'medium'),
       readStringSetting('remote.cloudflareHostname', ''),
-      readBoolSetting('automation.enabled', false),
+      readBoolSetting(SCHEDULES_AND_WATCHERS.key, SCHEDULES_AND_WATCHERS.isOnByDefault),
       tui.client
         .call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})
         .catch(() => null),
@@ -1758,7 +1827,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'telemetry.enabled', label: 'Local Observability Telemetry', kind: 'checklist', description: 'Keep on this computer how long replies, tools and decisions take', value: isOn('telemetry.enabled') },
       ],
       automation: [
-        { id: 'automation.enabled', label: 'Background Schedules & Watchers', kind: 'checklist', description: 'Enable scheduled jobs, watchers, and triggers', value: automationEnabled },
+        { id: SCHEDULES_AND_WATCHERS.key, label: 'Background Schedules & Watchers', kind: 'checklist', description: SCHEDULES_AND_WATCHERS.description, value: automationEnabled },
       ],
       'devices-voice': [
         { id: 'voice.enabled', label: 'Voice', kind: 'checklist', description: 'Speak to GoodVibes and have replies read aloud', value: isOn('voice.enabled') },
@@ -1960,7 +2029,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
-      if (id !== tui.activeSessionId) keepSessionView(tui);
+      if (id !== tui.activeSessionId) {
+        keepSessionView(tui);
+        leaveSecretField(tui);
+      }
       tui.activeSessionId = id;
       tui.openedFrom.length = 0;
       if (isSessionScopedWorkspaceModal(tui.activeWorkspaceModal)) {
@@ -2184,6 +2256,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
+      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Modal', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
@@ -2223,6 +2296,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
+    if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }
@@ -2415,18 +2489,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
-  /** The card on screen, when an external program asks a question with it. */
-  const openQuestionCard = (): ApprovalRecord | undefined => {
-    const shown = tui.client.getState().approvals.find(
-      (a) => a.sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(a.id),
-    );
-    return shown?.questions?.length ? shown : undefined;
-  };
-
-  /** A typed line answers the open question; a slash command still runs. */
+  /** A typed line answers the open question. */
   const answerOpenQuestion = (rawText: string): boolean => {
-    const card = openQuestionCard();
-    if (!card || isCommandWhileAsked(rawText)) return false;
+    const card = openQuestionCard(tui);
+    if (!card) return false;
     const step = takeQuestionLine(card, tui.questionProgress, rawText);
     if (step.kind === 'invalid') {
       // The line stays where it was written, to be corrected.
@@ -2545,7 +2611,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const submitComposer = (): void => {
     const expanded = tui.composer.getExpandedText();
     const images = tui.composer.getImages();
-    if (images.length > 0 && (tui.pendingPluginPrompts.length > 0 || openQuestionCard() || /^\s*[/!]/.test(expanded))) {
+    if (images.length > 0 && (isAnswering(tui) || /^\s*[/!]/.test(expanded))) {
       setTransientStatus('Images go with a message, not a command or an answer — remove the image or send it as a message');
       renderNow();
       return;
@@ -2676,6 +2742,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       hydrateSessionTranscript(tui);
       resyncActiveSession();
     }
+    if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
@@ -2722,7 +2789,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     unrefTimer(tui.escapeFlushTimer);
   };
 
-  const feedDecoded = (chunk: string, syncFlushStandaloneEsc = false): void => {
+  const feedDecoded = (chunk: string, syncFlushStandaloneEsc = false, isTypedAhead = false): void => {
     if (tui.escapeFlushTimer) {
       clearTimeout(tui.escapeFlushTimer);
       tui.escapeFlushTimer = null;
@@ -2739,7 +2806,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     const isBurstBatch = keyEventCount > 1;
     frameScheduler.batch(() => {
-      for (const ev of decodedEvents) handleTerminalEvent(tui, actions, ev, { isBurstBatch });
+      for (const ev of decodedEvents) handleTerminalEvent(tui, actions, ev, { isBurstBatch, isTypedAhead });
     });
     if (wasInPaste && !tui.decoder.isInPaste()) {
       tui.pasteTrackerState.inPaste = false;
@@ -2873,6 +2940,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     triggerPaletteProbe();
 
     syncSpinner();
+    if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
 
     deps.onReadyController?.({
@@ -2923,6 +2991,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           renderNow();
         });
     }
+    if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
   }).finally(async () => {
     tui.closed = true;
     frameScheduler.dispose();

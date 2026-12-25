@@ -173,3 +173,5 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 ## License
 
 [MIT](LICENSE).
+
+What else is built into GoodVibes, under which licenses and where its source is: an installed GoodVibes has the list and all license texts in `~/.goodvibes/v4/runtime/web-dist/licenses`, the desktop packages in their folder `licenses`. The list begins with how to use your own version of the parts under the LGPL ([`licenses/LIST.txt`](licenses/LIST.txt)).

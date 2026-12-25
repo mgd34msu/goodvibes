@@ -1,0 +1,87 @@
+/** What stands in the list of an inspector: all its items, those the typed text filters, or what a search found. */
+import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
+import { failure } from '../modals/notice.ts';
+import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import { callAutoEnableRpc, memoryItem, type MemoryEntry } from './loaders.ts';
+
+export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
+
+const SEARCHING = 'Searching…';
+/** The most hits a daemon up to 4.4.0 gives at a time. */
+const HITS_PER_CALL = 100;
+
+/** What the search for the typed text found, once it has. */
+export function foundItems(wm: InspectorModal): InspectorModal['found'] {
+  return wm.found && wm.found.query === wm.query.trim() ? wm.found : undefined;
+}
+
+export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[] {
+  const found = foundItems(wm);
+  if (found) return found.items;
+  const filtered = filterInspectorItems(wm.items, wm.query);
+  const query = wm.query.trim();
+  if (wm.resourceKind !== 'memory' || !query) return filtered;
+  return [...filtered, {
+    id: 'search',
+    isSearch: true,
+    label: `Search memories for "${query}"`,
+    detailLines: ['Finds the memories that have any of these words or are similar, best match first.'],
+  }];
+}
+
+/** Shows the items as they are now. The selected one stays selected, and open if it was, as long as it is among them. */
+export function showItems(wm: InspectorModal, items: ResourceInspectorItem[]): void {
+  const before = shownItems(wm)[wm.selectedIndex];
+  wm.items = items;
+  if (wm.found) {
+    const now = new Map(items.map((item) => [item.id, item]));
+    const still = wm.found.items.flatMap((item) => now.get(item.id) ?? []);
+    wm.found = { ...wm.found, items: still, total: wm.found.total - (wm.found.items.length - still.length) };
+  }
+  const shown = shownItems(wm);
+  const at = shown.findIndex((item) => item.id === before?.id && item.project === before.project);
+  if (at < 0) wm.readFrom = undefined;
+  wm.selectedIndex = at < 0 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
+}
+
+const searches = new WeakMap<InspectorModal, object>();
+
+/** Searches the memories for the typed text. The best hits are shown at once, the others follow. */
+export async function searchMemories(tui: TuiSessionState, actions: Pick<TuiSessionActions, 'renderNow'>, wm: InspectorModal): Promise<void> {
+  const query = wm.query.trim();
+  if (!query) return;
+  const search = {};
+  searches.set(wm, search);
+  const hostGen = tui.hostGen;
+  const isWanted = (): boolean =>
+    !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && searches.get(wm) === search && wm.query.trim() === query;
+  wm.statusNotice = SEARCHING;
+  actions.renderNow();
+  let read = 0;
+  try {
+    for (;;) {
+      const page = await callAutoEnableRpc<{ memories: MemoryEntry[]; total?: number }>(
+        tui, 'mod-memory', 'memory.search', { query, limit: HITS_PER_CALL, offset: read },
+      );
+      if (!isWanted()) break;
+      const before = read > 0 ? wm.found?.items ?? [] : [];
+      const known = new Set(before.map(({ id }) => id));
+      const items = [...before, ...page.memories.map(memoryItem).filter(({ id }) => !known.has(id))];
+      if (read === 0) {
+        wm.selectedIndex = 0;
+        wm.readFrom = undefined;
+      }
+      read += page.memories.length;
+      // A daemon up to 4.4.0 gives no total, and only the first hits
+      const isLast = page.memories.length === 0 || read >= (page.total ?? 0);
+      wm.found = { query, items, total: isLast ? items.length : page.total ?? items.length };
+      if (wm.statusNotice === SEARCHING) wm.statusNotice = undefined;
+      actions.renderNow();
+      if (isLast) return;
+    }
+  } catch (err) {
+    if (isWanted()) wm.statusNotice = failure(err, 'Search failed');
+  }
+  if (searches.get(wm) === search && wm.statusNotice === SEARCHING) wm.statusNotice = undefined;
+  if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
+}

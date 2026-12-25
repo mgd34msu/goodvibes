@@ -1,10 +1,11 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_CURSOR_CHARS,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
@@ -196,22 +197,37 @@ export class JiraTrackerService {
   }
 
   async searchIssues(input: { readonly jql: string; readonly maxResults?: number | undefined }): Promise<JiraIssueRecord[]> {
-    const maxResults = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.maxResults) ? input.maxResults! : 25)));
-    const data = await this.request<unknown>('/rest/api/3/search/jql', {
-      method: 'POST',
-      body: { jql: input.jql.trim(), maxResults, fields: ['summary', 'status'] },
-    });
-    const issues = isRecord(data) && Array.isArray(data['issues']) ? data['issues'].filter(isRecord) : [];
-    return issues.map((issue) => {
-      const fields = isRecord(issue['fields']) ? issue['fields'] : {};
-      const status = isRecord(fields['status']) ? fields['status'] : {};
+    return [...(await this.pageOfIssues(input)).items];
+  }
+
+  /** One page of what the search finds, `maxResults` of it. Without that and a cursor, all of it. */
+  async pageOfIssues(input: {
+    readonly jql: string;
+    readonly maxResults?: number | undefined;
+    readonly cursor?: string | undefined;
+  }): Promise<ListPage<JiraIssueRecord>> {
+    const maxResults = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.maxResults) ? input.maxResults! : 100)));
+    return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
+      const data = await this.request<unknown>('/rest/api/3/search/jql', {
+        method: 'POST',
+        body: { jql: input.jql.trim(), maxResults, fields: ['summary', 'status'], ...(cursor ? { nextPageToken: cursor } : {}) },
+      });
+      const answer = isRecord(data) ? data : {};
+      const issues = Array.isArray(answer['issues']) ? answer['issues'].filter(isRecord) : [];
       return {
-        id: String(issue['id'] ?? ''),
-        key: String(issue['key'] ?? ''),
-        summary: String(fields['summary'] ?? ''),
-        status: String(status['name'] ?? ''),
+        items: issues.map((issue) => {
+          const fields = isRecord(issue['fields']) ? issue['fields'] : {};
+          const status = isRecord(fields['status']) ? fields['status'] : {};
+          return {
+            id: String(issue['id'] ?? ''),
+            key: String(issue['key'] ?? ''),
+            summary: String(fields['summary'] ?? ''),
+            status: String(status['name'] ?? ''),
+          };
+        }),
+        nextCursor: answer['isLast'] !== true && typeof answer['nextPageToken'] === 'string' ? answer['nextPageToken'] : undefined,
       };
-    });
+    }, (issue) => issue.id);
   }
 
   async createIssue(input: {
@@ -320,22 +336,23 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.search',
         riskClass: 'network',
-        description: 'Search Jira issues with JQL',
+        description: 'Search Jira issues with JQL: all that match, or maxResults at a time with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           jql: z.string().trim().min(1).max(4_096),
           maxResults: z.number().int().min(1).max(100).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('jira.issues.search', p.sessionId);
-          const issues = await service.searchIssues(p);
+          const { items: issues, nextCursor } = await service.pageOfIssues(p);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.key} [${iss.status}] ${iss.summary}`)
               .join('\n');
             recordRead(sid, `jira:${p.jql.trim().slice(0, 80)}`, summary);
           }
-          return { issues };
+          return { issues, nextCursor };
         },
       });
       ctx.registerRpc({
@@ -370,9 +387,13 @@ export function createJiraTrackerModule(
       });
       ctx.registerTool?.({
         name: 'jira_issues',
-        description: 'Search Jira issues using a JQL query.',
+        description: 'Search Jira issues using a JQL query, maxResults (default 20) at a time.',
         riskClass: 'network',
-        inputSchema: z.object({ jql: z.string().min(1).max(4_096), maxResults: z.number().int().min(1).max(50).optional() }),
+        inputSchema: z.object({
+          jql: z.string().min(1).max(4_096),
+          maxResults: z.number().int().min(1).max(50).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
+        }),
         activityLabel: () => 'Searching Jira issues',
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
@@ -396,9 +417,10 @@ export function createJiraTrackerModule(
               isError: true,
             };
           }
-          const p = i as { jql: string; maxResults?: number };
-          const issues = await service.searchIssues({ jql: p.jql, maxResults: p.maxResults ?? 20 });
-          const output = issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)';
+          const p = i as { jql: string; maxResults?: number; cursor?: string };
+          const page = await service.pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
+          const issues = page.items;
+          const output = (issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)') + sayMorePages(page);
           if (effectiveSessionId) {
             recordRead(effectiveSessionId, `jira:${p.jql.trim().slice(0, 80)}`, output);
           }

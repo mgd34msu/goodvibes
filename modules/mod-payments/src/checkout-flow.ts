@@ -618,6 +618,8 @@ export class PurchaseWindowManager {
     readonly replyText: string;
     readonly transport: PaymentEntryTransport;
     readonly windowId?: string | undefined;
+    /** Purchases on the user's other machines wait for a reply too. */
+    readonly isOneOfSeveral?: boolean | undefined;
   }): Promise<OwnerReplyOutcome> {
     // Approval/denial/abort replies may arrive over local-cli, local-webui, or paired-channel.
     // Sensitive card/CVV entry is gated separately by assertAllowedCardEntryTransport (local-cli/local-webui ONLY).
@@ -632,14 +634,14 @@ export class PurchaseWindowManager {
       active = this.getWindow(params.windowId);
     } else {
       const candidates = this.listWaitingForReply();
-      if (candidates.length > 1) {
+      if (candidates.length > 1 || (params.isOneOfSeveral && candidates.length > 0)) {
         // The answer is for one of them, so none of them has gone unanswered.
         for (const candidate of candidates) this.leaveUnclear(candidate.id);
         return {
           handled: false,
           action: 'ignored',
           evaluatedBy: 'deterministic',
-          reason: `Ambiguous reply: ${candidates.length} active purchase windows are awaiting a reply — specify windowId explicitly.`,
+          reason: `Ambiguous reply: ${candidates.length > 1 ? `${candidates.length} active purchase windows are` : 'more than one active purchase window is'} awaiting a reply — specify windowId explicitly.`,
         };
       }
       active = candidates[0] ?? null;

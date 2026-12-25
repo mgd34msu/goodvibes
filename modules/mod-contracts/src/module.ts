@@ -17,6 +17,7 @@ import {
   groupJudgeBattery,
 } from './batteries.ts';
 import { pickUpAttempts } from './after-restart.ts';
+import { earlierFailures, readAttempt } from './earlier-failures.ts';
 import { ContractEngine } from './engine.ts';
 import {
   createAcceptancePolicySnapshot,
@@ -539,7 +540,7 @@ export function createContractsModule(
           }
           if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
             throw new Error(
-              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before running again`,
+              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}). Change the contract to give it new rounds.`,
             );
           }
           if (!options?.launchAttempt) throw new Error('Contract run launcher is not wired');
@@ -560,7 +561,8 @@ export function createContractsModule(
           const tasksBlock = detail.tasks.length > 0
             ? `\nTasks:\n${detail.tasks.map((t) => `- [${t.status}] ${t.title}`).join('\n')}`
             : '';
-          const prompt = `Work Contract: ${detail.contract.title}\nGoal: ${detail.contract.goal}${criteriaBlock}${tasksBlock}\n\nExecute this contract thoroughly and summarize verifiable results.`;
+          const failures = earlierFailures(detail.attempts);
+          const prompt = `Work Contract: ${detail.contract.title}\nGoal: ${detail.contract.goal}${criteriaBlock}${tasksBlock}${failures.prompt}\n\nExecute this contract thoroughly and summarize verifiable results.`;
           const launched: Array<{
             attemptId: string;
             sessionId: string;
@@ -630,6 +632,7 @@ export function createContractsModule(
                 projectId: detail.contract.projectId,
                 title: `${detail.contract.title} — ${cand.label}`,
                 prompt: candidatePrompt,
+                ...(failures.longTexts.length > 0 ? { longTexts: failures.longTexts } : {}),
                 driverId: cand.driverId,
                 model: cand.model,
                 // Always disable implicit subagent worktree auto-provisioning in the launcher:
@@ -647,7 +650,7 @@ export function createContractsModule(
                 onSessionCreated: (sid) => {
                   const trimmed = sid.trim();
                   if (trimmed) spawnedSessionId = trimmed;
-                  eng.registerExpectedContractSession(sid);
+                  eng.registerExpectedContractSession(sid, p.contractId);
                 },
               });
               spawnedSessionId = spawned.sessionId;
@@ -1394,28 +1397,88 @@ export function createContractsModule(
       });
       ctx.registerTool?.({
         name: 'contract_list',
-        description: 'List active GoodVibes work contracts and their goals/criteria.',
+        description: 'List active GoodVibes work contracts and their goals/criteria. With attemptId: the whole text one attempt ended with, and why it failed.',
         riskClass: 'read',
-        inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional() }),
-        activityLabel: () => 'Listing work contracts',
+        inputSchema: z.object({
+          limit: z.number().int().min(1).max(50).optional(),
+          attemptId: z.string().min(1).optional(),
+          from: z.number().int().min(0).optional().describe('With attemptId: the character to read on from'),
+        }),
+        activityLabel: (input) => ((input as { attemptId?: string }).attemptId ? 'Reading an earlier attempt' : 'Listing work contracts'),
         execute: async (input, toolCtx) => {
           const eng = assertActive();
-          const parsed = input as { limit?: number };
+          const parsed = input as { limit?: number; attemptId?: string; from?: number };
           const sessionId = toolCtx?.sessionId ?? '';
           const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
-          if (nonOwner) {
-            const projectId = sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
-            if (!projectId) {
-              return {
-                output: 'Non-owner session cannot list work contracts without a scoped project.',
-                isError: true,
-              };
+          const projectId = nonOwner && sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+          if (nonOwner && !projectId) {
+            return {
+              output: 'Non-owner session cannot list work contracts without a scoped project.',
+              isError: true,
+            };
+          }
+          if (parsed.attemptId !== undefined) {
+            const attempt = eng.getAttempt(parsed.attemptId);
+            if (!attempt || (nonOwner && eng.getContractDetail(attempt.contractId)?.contract.projectId !== projectId)) {
+              return { output: `Contract attempt not found: ${parsed.attemptId}`, isError: true };
             }
+            const text = readAttempt(attempt, parsed.from);
+            return {
+              output: nonOwner ? redactValue(text, 'export', buildHostExportRedactionContext()) as string : text,
+              detail: attempt.label,
+            };
+          }
+          if (nonOwner) {
             const list = redactValue(eng.listContracts(parsed.limit ?? 20, projectId), 'export', buildHostExportRedactionContext()) as WorkContractRecord[];
             return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
           }
           const list = eng.listContracts(parsed.limit ?? 20);
           return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
+        },
+      });
+      // An agent doesn't change what its own work is measured by.
+      const whyNoContractChange = (sessionId: string, input?: unknown): string | undefined => {
+        const measuredBy = !disposed && gen === generation ? engine?.measuredBy(sessionId) : undefined;
+        if (measuredBy === undefined) return undefined;
+        const contractId = input === undefined ? measuredBy : (input as { contractId?: unknown }).contractId;
+        return contractId === measuredBy ? `This agent works on contract "${measuredBy}", so it can't change it.` : undefined;
+      };
+      ctx.registerTool?.({
+        name: 'contract_change',
+        description:
+          'Change a work contract: add, reword or drop its acceptance criteria. It gets new rounds, so one that has used up its rounds can run again. Attempts that passed are judged again by new or reworded criteria. contract_list shows the ids of the contracts and of their criteria.',
+        riskClass: 'write',
+        inputSchema: z.object({
+          contractId: z.string().trim().min(1),
+          instruction: z.string().trim().min(1).describe('Why the contract is changed'),
+          add: z.array(z.string().trim().min(1)).optional(),
+          reword: z.record(z.string().trim().min(1)).optional().describe('New text by the id of the criterion'),
+          dropIds: z.array(z.string().min(1)).optional(),
+        }),
+        activityLabel: (i) => `Changing contract ${(i as { contractId?: string }).contractId ?? ''}`.slice(0, 120),
+        whyWithheld: whyNoContractChange,
+        execute: async (input, toolCtx) => {
+          const eng = assertActive();
+          const withheld = whyNoContractChange(toolCtx?.sessionId?.trim() ?? '', input);
+          if (withheld !== undefined) return { output: withheld, isError: true };
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
+            return { output: 'Non-owner session cannot change work contracts.', isError: true };
+          }
+          const change = input as Parameters<ContractEngine['amendContract']>[0];
+          const known = new Set(eng.getContractDetail(change.contractId)?.contract.structuredCriteria.map(({ id }) => id));
+          const unknown = [...Object.keys(change.reword ?? {}), ...(change.dropIds ?? [])].filter((id) => !known.has(id));
+          if (unknown.length > 0) {
+            return { output: `Contract "${change.contractId}" has no criterion ${unknown.join(', ')}. Its criteria: ${[...known].join(', ') || 'none'}.`, isError: true };
+          }
+          const { notes } = eng.amendContract(change);
+          const { contract } = eng.getContractDetail(change.contractId)!;
+          return {
+            output: [
+              notes.length > 0 ? notes.join('\n') : 'The criteria stayed the same.',
+              `It has ${contract.maxFixRounds} new rounds. Status: ${contract.status}.`,
+            ].join('\n'),
+            detail: contract.title,
+          };
         },
       });
       ctx.registerTool?.({

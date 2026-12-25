@@ -37,7 +37,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-schedules` | `@goodvibes/mod-schedules` | Cron & one-shot scheduled autonomous jobs |
+| `mod-schedules` | `@goodvibes/mod-schedules` | Cron & one-shot scheduled autonomous jobs. Cron times are in the time zone of your profile, without one in that of the computer, unless a schedule names its own |
 | `mod-workflows` | `@goodvibes/mod-workflows` | Multi-step DAG workflows and repeatable routines |
 | `mod-watchers` | `@goodvibes/mod-watchers` | Filesystem and state watchers |
 | `mod-triggers` | `@goodvibes/mod-triggers` | Event-driven automation triggers |
@@ -48,21 +48,23 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-calendar` | `@goodvibes/mod-calendar` | CalDAV / local calendar events and scheduling |
-| `mod-email` | `@goodvibes/mod-email` | IMAP/SMTP email reading & drafting (marks sessions externally exposed) |
+| `mod-email` | `@goodvibes/mod-email` | Email of your IMAP, Gmail and Outlook accounts: reading, drafting and sending (marks sessions externally exposed). Mail is under Personal in the web app and under Settings, Workspace in the terminal. A reply, yours or the agent's, stays in the conversation of the mail it answers and goes to where that mail wants its answers. A mail is shown with all its texts, and its pictures and files stand between them where they were put. Attached files stay in the mail account until you or the agent open or save one; the pictures of a mail you open in the web app are fetched with it. A file that is only linked from OneDrive or SharePoint is a link |
 | `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles (Telegram, Slack, Discord, Signal, WhatsApp, Matrix) |
 | `mod-checkins` | `@goodvibes/mod-checkins` | Scheduled proactive check-ins governed by PolicyGate |
 | `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |
-| `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines |
+| `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines. The microphone and the wake word take the language of your browser, or the one you pick under **Language You Speak** in the settings (web and terminal). Without a voice name in the settings, Google and Azure read each text with their voice for its language, and in the language you speak when the text doesn't tell; ElevenLabs and OpenAI speak every language with one voice |
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
 | `mod-payments` | `@goodvibes/mod-payments` | Payment cards with their CVV, stored encrypted, and [purchases](autonomy-and-permissions.md#purchases) by the agent within the limit you set per card |
 
 #### Your Account on Chat Channels
 
-A message you send from a chat channel runs at your level, as if you typed it in the terminal.
+A message you send from a chat channel runs at your level, as if you typed it in the terminal. The answer comes back to that chat, and so does what the agent says there later by itself, for example when work in the background has ended or GoodVibes was restarted. What you write in the app in the same session is answered in the app.
 
 - **Slack, Discord, and WhatsApp set to accept any number (`*`)**: Only accounts you have added can write to GoodVibes. Until you add yours, nobody can, and the channel says so. When you set up the channel you get a code. Press **Start** if the channel has that button, then send the code once in the channel from your own account. GoodVibes remembers that account as yours. The code works once, only for that channel, and the agent does not see it. You can also enter your account ID yourself (on WhatsApp, your phone number).
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
 - **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking.
+
+You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off.
 
 The code and the account ID field are in the web app under **Places** → **Channels**. In the terminal app, open `/channels`, select the channel and press `Enter` for a code; press it again for a new one, which replaces the old one.
 
@@ -100,6 +102,9 @@ Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|impor
 - **`.mcp.json` Import**: Press `Ctrl+O` in `/mcp` or run `goodvibes mcp import` to load project `.mcp.json` definitions. The servers are for that project only.
 - **SHA-256 Tool Schema Digest Pinning (`McpToolPinStore`)**: Pins discovered tool definitions by SHA-256 digest to detect silent rug-pull schema mutations on reconnect. Explicitly review and re-approve changed schemas with `goodvibes mcp repin <server>`.
 - **MCP Elicitation (`elicitation/create`)**: Enforces strict JSON-Schema validation over requested fields (`string`, `number`, `integer`, `boolean`, `array` with bounded formats) and resolves prompts through a 3-tier autonomous/owner/decline policy gate (`mcp-elicitation:<server>`), isolated from remote `mcp:<server>:<tool>` rules.
+- **Long Tool Calls**: A call has no time limit. It ends with the server's answer, when the server's process has ended or the connection to it is lost, or when you stop the reply; then the server is told. What a server reports about its progress is shown at the call. When it answers nothing any more, not even whether it is still there, the call says since when, and you decide whether to go on waiting.
+- **Tool Names**: A tool is called `mcp:<server>:<tool>` everywhere in GoodVibes, also in rules and hooks, whatever letters the names have. Providers take fewer names, so a model gets the same tool as `mcp__<server>__<tool>`, or under a shortened name with a checksum when that is too long, has other letters or could mean two tools.
+- **In Other Agent Programs**: Claude Code, Codex, OpenCode, Muse and ACP agents get these servers as well, in your conversations with them in GoodVibes. Only an OpenCode server that you run yourself does not: it has one list of MCP servers for all its conversations, also those outside GoodVibes.
 - **PolicyGate Enforcement**: Every MCP tool call passes through the same Autonomy Slider, System One / Jev decision gate, and exposure taint tracking as built-in tools.
 
 ### Running GoodVibes as an MCP Server
@@ -113,10 +118,10 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 ## Skills, Hooks & Sandboxed Plugins
 
 - **Skills (`SKILL.md`)**: Place reusable instructions in a project's `.goodvibes/skills` or `.agents/skills`, for that project only, or in `~/.goodvibes/v4/skills` for all projects, and discover/read them via `/skills` or `goodvibes skills`. A project's own skill takes the place of one with the same name for all projects. A skill whose file is gone is not offered and leaves the list.
-- **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`.
+- **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`. The text of a hook that warns stands in the chat. A command or HTTP hook warns with `{"decision":"warn","reason":"…"}`.
 - **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
   - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation. Set the tier in the settings' Plugins tab, with `Ctrl+T` in the terminal app's `/plugins`, or with `goodvibes plugin trust`.
-  - **Worker-Isolated QuickJS-WASM Sandbox & Triple-Parser Macro Blocking**: Sandboxed plugins execute inside dedicated Bun Worker threads (`worker-proxy.ts` / `plugin-worker-entry.ts`) backed by QuickJS-WASM and a `SharedArrayBuffer` Atomics interrupt channel, keeping the main daemon event loop responsive even if a plugin spins synchronously. Plugins receive the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
+  - **Worker-Isolated QuickJS-WASM Sandbox & Triple-Parser Macro Blocking**: Sandboxed plugins execute inside dedicated Bun Worker threads (`worker-proxy.ts` / `plugin-worker-entry.ts`) backed by QuickJS-WASM and a `SharedArrayBuffer` Atomics interrupt channel, keeping the main daemon event loop responsive even if a plugin spins synchronously. Plugins receive the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges. A whole number above 2^53 in a tool's arguments arrives as a BigInt, with all its digits; a tool can return one the same way.
   - **Plugin-Scoped Persistent SQLite KV Storage (`api.storage`)**: Every active plugin gets a namespace-isolated persistent key-value API (`api.storage.{get,set,delete,list}`) backed by the daemon's `plugin_kv_storage` SQLite table with per-plugin quotas (max 500 keys, 64 KiB per value, 2 MiB total per plugin) and automatic cleanup on bundle uninstall.
   - **Signed & SHA-256 Pinned Bundles**: Package plugins, skills, hook packs, or policy packs as USTAR bundles with mandatory `--sha256` pinning (`MAX_BUNDLE_BYTES = 64 MiB`, symlink/path-traversal refusal) and Ed25519 manifest + code-digest signing and verification:
     ```sh

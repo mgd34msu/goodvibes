@@ -28,12 +28,14 @@ import {
   RELAY_CODE_HEADER,
   RELAY_FRAME_OVERHEAD_BYTES,
   RELAY_PROTOCOL_VERSION,
+  RELAY_READ_REPORT_BYTES,
   TunnelFragmentJoiner,
   decodeTunnelMessage,
   encodeTunnelMessage,
   fragmentTunnelBytes,
   isNullBodyHttpStatus,
   parseRelayControlFrame,
+  relayFrameCharge,
   tunnelFragmentRawChunkBytes,
   tunnelFrameLimit,
   validateTunnelHeaders,
@@ -267,6 +269,9 @@ export class RelayTunnelSession {
   private readonly clientLabel: string;
   private nextPingSeq = 1;
   private receivedAt = 0;
+  private readTotal = 0;
+  private readTotalReported = 0;
+  private readReportsWanted = false;
   private maxMessageBytes = DEFAULT_MAX_RELAY_MESSAGE_BYTES;
   private pipeId: string | null = null;
   private closed = false;
@@ -358,7 +363,11 @@ export class RelayTunnelSession {
       this.pendingRecvCount += 1;
       this.pendingRecvBytes += frameBytes;
       this.recvQueue = this.recvQueue
-        .then(() => this.handleBinary(bytes))
+        .then(async () => {
+          const isHandshake = this.channel === null;
+          await this.handleBinary(bytes);
+          if (!isHandshake) this.countRead(frameBytes);
+        })
         .catch((err) => {
           this.failAndClose(err instanceof Error ? err : new Error(String(err)), 1002, 'tunnel-error');
         })
@@ -371,6 +380,14 @@ export class RelayTunnelSession {
     socket.onClose((_code, reason) => {
       this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`));
     });
+  }
+
+  /** Tells the service every now and then how much has been read here, once it has asked for it. */
+  private countRead(frameBytes: number): void {
+    this.readTotal += relayFrameCharge(frameBytes);
+    if (!this.readReportsWanted || this.readTotal - this.readTotalReported < RELAY_READ_REPORT_BYTES) return;
+    this.readTotalReported = this.readTotal;
+    void this.sendTunnelMessage('read', { kind: 'read', id: 'read', total: this.readTotal }).catch(() => {});
   }
 
   private maxIncomingBinaryFrameBytes(): number {
@@ -533,6 +550,7 @@ export class RelayTunnelSession {
       path: input.path,
       headers,
       ...(input.body ? { bodyBase64: base64UrlEncode(input.body) } : {}),
+      readReports: true,
     };
 
     const promise = new Promise<RelayTunnelResponse>((resolve, reject) => {
@@ -1043,6 +1061,7 @@ export class RelayTunnelSession {
       this.failAndClose(new Error('Malformed decrypted tunnel message'), 1002, 'bad-tunnel-frame');
       return;
     }
+    if (msg.readReports) this.readReportsWanted = true;
 
     const joined = this.joiner.feed(msg);
     if (joined.state === 'pending') return;

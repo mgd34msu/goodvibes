@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   getToolJsonSchema,
   jsonSchemaToGeminiSchema,
@@ -26,10 +26,11 @@ import {
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
-  type ConversationMessage,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type WireMessage,
+  type WirePart,
 } from './wire-shared.ts';
 
 export function classifyGeminiErrorStatus(err?: { readonly code?: unknown; readonly status?: unknown }): number {
@@ -75,10 +76,14 @@ export function resolveGeminiThinkingConfig(
   return undefined;
 }
 
+const geminiPart = (part: WirePart): Record<string, unknown> => (part.type === 'text'
+  ? { text: part.text }
+  : { inlineData: { mimeType: part.type === 'picture' ? part.mimeType : 'application/pdf', data: part.dataBase64 } });
+
 export async function callGemini(
   endpoint: NativeProviderEndpoint,
   model: string,
-  messages: readonly ConversationMessage[],
+  messages: readonly WireMessage[],
   tools: readonly CoreToolDefinition[],
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
@@ -102,7 +107,7 @@ export async function callGemini(
       if (m.content) parts.push({ text: m.content });
       for (const tc of m.toolCalls ?? []) {
         let args: Record<string, unknown> = {};
-        try { args = asRecord(JSON.parse(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
+        try { args = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
         parts.push({
           functionCall: { name: tc.name, args },
           ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
@@ -124,12 +129,7 @@ export async function callGemini(
             ...(m.isError ? { isError: true } : {}),
           },
         },
-      }];
-      for (const img of m.images ?? []) {
-        if (img.mimeType.startsWith('image/') || img.mimeType === 'application/pdf') {
-          toolParts.push({ inlineData: { mimeType: img.mimeType, data: img.dataBase64 } });
-        }
-      }
+      }, ...(m.parts ?? []).map(geminiPart)];
       const prev = contents[contents.length - 1];
       if (prev && prev.role === 'user') {
         prev.parts.push(...toolParts);
@@ -141,13 +141,7 @@ export async function callGemini(
       if (m.content.length > 0) {
         parts.push({ text: m.content });
       }
-      for (const att of m.attachments ?? []) {
-        if ((att.mimeType.startsWith('image/') || att.mimeType === 'application/pdf') && att.dataBase64) {
-          parts.push({ inlineData: { mimeType: att.mimeType, data: att.dataBase64 } });
-        } else if (att.path) {
-          parts.push({ text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
-        }
-      }
+      parts.push(...(m.parts ?? []).map(geminiPart));
       if (parts.length === 0) {
         parts.push({ text: m.content });
       }
@@ -392,7 +386,7 @@ export async function callGemini(
         await readSseLines(classified.stream, (data) => {
           let rawParsed: unknown;
           try {
-            rawParsed = JSON.parse(data);
+            rawParsed = parseJsonExactly(data);
           } catch {
             return;
           }

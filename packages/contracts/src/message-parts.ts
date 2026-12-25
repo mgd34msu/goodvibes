@@ -75,6 +75,9 @@ export const modelFailureNoteId = (at: number): string => `${MODEL_FAILURE_NOTE}
 /** What GoodVibes says about a reply while it runs. It belongs to the reply, so it is shown with it. */
 export const isReplyNote = ({ id }: { readonly id: string }): boolean => id.startsWith(RULE_NOTE) || id.startsWith(MODEL_FAILURE_NOTE);
 
+/** How the note begins that stands in the terminal for an app of an MCP server. The web app shows the app itself. */
+export const MCP_APP_NOTE = '[MCP App UI Fallback]';
+
 /** The text of each text part, given the content they point into. */
 export function partTexts(parts: Parts, content: string): ReadonlyMap<MessagePart, string> {
   return sliceParts(parts.filter((p) => p.kind === 'text'), content);

@@ -1,5 +1,5 @@
 /** What the model providers take for their models, by the names the programs use for them. */
-import type { ModelRates, UsageSpeed } from '@goodvibes/contracts/usage';
+import type { ModelRates, OwnPrice, UsageSpeed } from '@goodvibes/contracts/usage';
 
 /** The prices of a request with more input than `above` tokens. */
 export interface LongRequestRates extends ModelRates {
@@ -38,6 +38,22 @@ export function listedPrice(list: PriceList, model: string): ListedPrice | undef
   const names = [key, key.replace(/-latest$/u, ''), key.replace(DATE_AT_END, '')];
   const known = names.find((name) => Object.hasOwn(list.models, name));
   return known === undefined ? undefined : list.models[known];
+}
+
+/** Where the price of a model comes from: the user gave it, or the list has it under this name. */
+export type PriceOrigin = { readonly rates: ModelRates } | { readonly listedAs: string };
+
+/** Follows "count this name like that model". Names that lead back to themselves count as they are. */
+export function priceOrigin(model: string, own: ReadonlyMap<string, OwnPrice>): PriceOrigin {
+  const seen = new Set<string>();
+  for (let at = model; !seen.has(at);) {
+    seen.add(at);
+    const price = own.get(at);
+    if (!price) return { listedAs: at };
+    if ('rates' in price) return { rates: price.rates };
+    at = price.sameAs;
+  }
+  return { listedAs: model };
 }
 
 export interface RequestRates {

@@ -152,9 +152,14 @@ export interface DriverApprovalOutcome {
 }
 
 export interface DriverTurnUsage {
+  /** Contains what was read from the cache and written to it, except in what Claude Code reports. */
   readonly inputTokens: number;
+  /** Contains `thinkingTokens`. */
   readonly outputTokens: number;
   readonly cacheReadTokens?: number | undefined;
+  readonly cacheWriteTokens?: number | undefined;
+  readonly thinkingTokens?: number | undefined;
+  /** Missing when nobody knows it; 0 is said only of what cost nothing. */
   readonly costUsd?: number | undefined;
   /** The model that did the work, when the program says which it was. */
   readonly model?: string | undefined;

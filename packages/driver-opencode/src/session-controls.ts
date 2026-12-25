@@ -291,11 +291,15 @@ export function addOpenCodeStepUsage(total: DriverTurnUsage | undefined, tokens:
   const used = asRecord(tokens);
   const cache = asRecord(used?.['cache']);
   const fromCache = count(cache?.['read']);
+  const toCache = count(cache?.['write']);
+  const thinking = count(used?.['reasoning']);
   const costUsd = typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
   return {
-    inputTokens: (total?.inputTokens ?? 0) + count(used?.['input']) + fromCache + count(cache?.['write']),
-    outputTokens: (total?.outputTokens ?? 0) + count(used?.['output']) + count(used?.['reasoning']),
+    inputTokens: (total?.inputTokens ?? 0) + count(used?.['input']) + fromCache + toCache,
+    outputTokens: (total?.outputTokens ?? 0) + count(used?.['output']) + thinking,
     cacheReadTokens: (total?.cacheReadTokens ?? 0) + fromCache,
+    cacheWriteTokens: (total?.cacheWriteTokens ?? 0) + toCache,
+    thinkingTokens: (total?.thinkingTokens ?? 0) + thinking,
     ...(costUsd !== undefined || total?.costUsd !== undefined ? { costUsd: (total?.costUsd ?? 0) + (costUsd ?? 0) } : {}),
   };
 }

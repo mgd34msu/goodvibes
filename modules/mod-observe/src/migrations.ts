@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { costsFromRunningTotals, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { costsFromRunningTotals, rebuildTableSafely, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_OBSERVE_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_usage_ledger (
@@ -61,6 +61,36 @@ function correctClaudeCodeCosts(db: Database): void {
   });
 }
 
+const LEDGER_V3_DDL = `
+  CREATE TABLE mod_usage_ledger_v3 (
+    place INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    driver_id TEXT NOT NULL,
+    agent TEXT,
+    folder TEXT,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    recorded_at INTEGER NOT NULL
+  )
+`;
+
+/**
+ * Up to 4.3.0 a cost nobody had named was recorded as 0. Only Claude Code and OpenCode name one for every
+ * reply, so only their 0 stands for a reply that cost nothing.
+ */
+const LEDGER_V3_COPY = `
+  INSERT INTO mod_usage_ledger_v3 (id, session_id, driver_id, model, input_tokens, output_tokens, cache_read_tokens, cost_usd, recorded_at)
+  SELECT id, session_id, driver_id, model, input_tokens, output_tokens, cache_read_tokens,
+    CASE WHEN cost_usd = 0 AND driver_id NOT IN ('claude-code', 'opencode') THEN NULL ELSE cost_usd END, recorded_at
+  FROM mod_usage_ledger ORDER BY recorded_at, rowid
+`;
+
 export const MOD_OBSERVE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -75,5 +105,19 @@ export const MOD_OBSERVE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_observe_v2_claude_code_cost_per_turn',
     checksumSource: '-- data-v2:mod_usage_ledger(cost_usd)',
     up: correctClaudeCodeCosts,
+  },
+  {
+    version: 3,
+    name: 'mod_observe_v3_unknown_costs_and_all_tokens',
+    checksumSource: LEDGER_V3_DDL + LEDGER_V3_COPY,
+    up(db: Database): void {
+      rebuildTableSafely(db, {
+        tableName: 'mod_usage_ledger',
+        tempTableName: 'mod_usage_ledger_v3',
+        createTempSql: LEDGER_V3_DDL,
+        copySql: LEDGER_V3_COPY,
+        recreateIndexesSql: 'CREATE INDEX idx_usage_recorded ON mod_usage_ledger(recorded_at)',
+      });
+    },
   },
 ];

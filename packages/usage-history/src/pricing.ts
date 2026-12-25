@@ -1,10 +1,9 @@
 /** Works out what each request cost: the user's own price, else what the program wrote, else the list. */
-import { listedPrice, modelKey, ratesForRequest, requestRates, type ListedPrice, type PriceList, type RequestRates } from '@goodvibes/driver-core/price-list';
-import type { ModelRates, OwnPrice, UsagePrices, UsageSpeed } from '@goodvibes/contracts/usage';
+import {
+  listedPrice, modelKey, priceOrigin, ratesForRequest, requestRates, type ListedPrice, type PriceList, type RequestRates,
+} from '@goodvibes/driver-core/price-list';
+import type { OwnPrice, UsagePrices, UsageSpeed } from '@goodvibes/contracts/usage';
 import type { UsageStore } from './store.ts';
-
-/** Where the price of a model comes from. */
-type PriceOrigin = { readonly rates: ModelRates } | { readonly listedAs: string };
 
 const SPEEDS: readonly UsageSpeed[] = ['standard', 'fast', 'ultrafast'];
 /** The programs and providers under which OpenCode sells models itself. */
@@ -41,7 +40,7 @@ export class UsagePricing {
     const models = this.store.modelNames();
     const next = new Map(own.map((price) => [price.model, price]));
     if (JSON.stringify([...before]) !== JSON.stringify([...next])) {
-      const changed = models.filter(({ name }) => JSON.stringify(origin(name, before)) !== JSON.stringify(origin(name, next)));
+      const changed = models.filter(({ name }) => JSON.stringify(priceOrigin(name, before)) !== JSON.stringify(priceOrigin(name, next)));
       this.store.db.transaction(() => {
         this.store.db.query('DELETE FROM usage_own_prices').run();
         for (const price of own) {
@@ -54,7 +53,7 @@ export class UsagePricing {
     if (list && list.fetchedAt !== this.list?.fetchedAt) {
       this.list = list;
       for (const { id, name } of models) {
-        const from = origin(name, this.own);
+        const from = priceOrigin(name, this.own);
         if ('listedAs' in from && (this.notePrice(from.listedAs) || this.isFreeInOpenCode(name))) this.markUnpriced(id);
       }
     }
@@ -100,7 +99,7 @@ export class UsagePricing {
   }
 
   private priceGroup(group: Group): void {
-    const from = origin(group.modelName, this.own);
+    const from = priceOrigin(group.modelName, this.own);
     if ('rates' in from) {
       this.set(group, '', requestRates(from.rates, group.modelName), { isOwn: true });
       return;
@@ -173,17 +172,4 @@ export class UsagePricing {
       listedAt: this.list?.fetchedAt,
     };
   }
-}
-
-/** Follows "count this name like that model". Names that lead back to themselves count as they are. */
-function origin(model: string, own: ReadonlyMap<string, OwnPrice>): PriceOrigin {
-  const seen = new Set<string>();
-  for (let at = model; !seen.has(at);) {
-    seen.add(at);
-    const price = own.get(at);
-    if (!price) return { listedAs: at };
-    if ('rates' in price) return { rates: price.rates };
-    at = price.sameAs;
-  }
-  return { listedAs: model };
 }

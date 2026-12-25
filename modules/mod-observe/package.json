@@ -3,7 +3,7 @@
   "version": "4.3.0",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": { ".": "./src/index.ts", "./usage-ledger": "./src/usage-ledger.ts" },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/judgment": "workspace:*",

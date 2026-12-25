@@ -16,12 +16,7 @@ import {
 } from '@goodvibes/sandbox';
 import type { ReadImage } from '@goodvibes/tools-core';
 import { BUILTIN_PROVIDER_MAP } from './provider-catalog.ts';
-import {
-  BARE_MODEL_TAG_SUFFIX_RE,
-  computeUsageCostUsd,
-  KNOWN_COLON_PROVIDER_PREFIXES,
-  type ResolvePricingOptions,
-} from './catalog.ts';
+import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
 import {
@@ -145,7 +140,8 @@ export interface ParsedLlmResponse {
     readonly malformedArgs?: boolean | undefined;
     readonly thoughtSignature?: string | undefined;
   }>;
-  readonly usage?: (DriverTurnUsage & { readonly cacheWriteTokens?: number | undefined; readonly cacheWriteLongTokens?: number | undefined }) | undefined;
+  /** Without the cost: that depends on prices only the driver knows. */
+  readonly usage?: (Omit<DriverTurnUsage, 'costUsd'> & { readonly cacheWriteLongTokens?: number | undefined }) | undefined;
   readonly finishReason?: string | undefined;
 }
 
@@ -1388,14 +1384,4 @@ export async function fetchProviderOnce(
     throw await buildHttpError(options.label, resp, options.secretValues ?? []);
   }
   return resp;
-}
-
-export function providerCostOrFallback(
-  model: string,
-  usage: { readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number | undefined; readonly cacheWriteTokens?: number | undefined; readonly cacheWriteLongTokens?: number | undefined },
-  options?: ResolvePricingOptions,
-): number | undefined {
-  const resolved = computeUsageCostUsd(model, usage, options);
-  if (resolved !== null) return resolved;
-  return undefined;
 }

@@ -16,7 +16,6 @@ import {
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
-  providerCostOrFallback,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -278,6 +277,7 @@ export async function callOpenAiResponses(
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
+      let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
       let sawTerminalResponse = false;
 
@@ -509,6 +509,7 @@ export async function callOpenAiResponses(
                 if (inTok !== undefined) inputTokens = inTok;
                 if (outTok !== undefined) outputTokens = outTok;
                 if (cachedTok !== undefined) cacheReadTokens = cachedTok;
+                thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec['output_tokens_details'])?.['reasoning_tokens']) ?? thinkingTokens;
               }
               if (ev.type === 'response.incomplete' || respRec['status'] === 'incomplete') {
                 const incRec = asRecord(respRec['incomplete_details']);
@@ -642,12 +643,9 @@ export async function callOpenAiResponses(
         inputTokens = nonNegativeFiniteNumber(usageRec?.['input_tokens']) ?? 0;
         outputTokens = nonNegativeFiniteNumber(usageRec?.['output_tokens']) ?? 0;
         cacheReadTokens = nonNegativeFiniteNumber(inDetailsRec?.['cached_tokens']) ?? 0;
+        thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['output_tokens_details'])?.['reasoning_tokens']);
       }
 
-      const freshInput = Math.max(0, inputTokens - cacheReadTokens);
-      const costUsd = endpoint.localOnly
-        ? undefined
-        : providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens });
       return {
         text,
         toolCalls: deduplicateToolCallIds(toolCalls),
@@ -656,7 +654,7 @@ export async function callOpenAiResponses(
           inputTokens,
           outputTokens,
           cacheReadTokens,
-          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
         },
       };
     },

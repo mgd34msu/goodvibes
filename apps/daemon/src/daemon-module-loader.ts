@@ -612,6 +612,7 @@ export function populateOptInCatalog(deps: {
       fleet,
       daemonCtx,
       activeDriverSessions,
+      pausedSessions: pausedFleetSessions,
       isStopped: () => live.daemonStopped || sink.isClosed(),
     }),
     contractWorktreeProvisioner,

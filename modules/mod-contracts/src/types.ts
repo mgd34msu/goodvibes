@@ -63,6 +63,8 @@ export interface ContractAttemptRecord {
   readonly diffStat?: string | undefined;
   readonly unifiedDiff?: string | undefined;
   readonly verificationStatus: 'pending' | 'passed' | 'failed';
+  /** The user paused it, and it goes on when they resume it. */
+  readonly isPaused?: true | undefined;
   readonly decisionId?: string | undefined;
   readonly score?: number | undefined;
   readonly winner: boolean;
@@ -137,7 +139,7 @@ export interface ContractWorktreeProvisioner {
   }) => Promise<ContractWorktreeVerification> | ContractWorktreeVerification) | undefined;
 }
 
-/** How far an attempt's session has got. */
+/** How far an attempt's session has got. One that is paused is still at work. */
 export type AttemptSessionState =
   | { readonly at: 'work' }
   | { readonly at: 'interrupted' }
@@ -151,6 +153,9 @@ export interface ContractAttemptSessions {
   readonly state: (sessionId: string) => AttemptSessionState;
   /** Lets a session go on with what a restart interrupted. */
   readonly goOn: (sessionId: string) => void;
+  readonly isPaused: (sessionId: string) => boolean;
+  /** Lets a session go on with what a pause cut off. False when it takes no turn now. */
+  readonly goOnAfterPause: (sessionId: string) => boolean;
   /** Ends what the session works on and waits until it has ended. False when it wasn't working. */
   readonly stop: (sessionId: string) => Promise<boolean>;
 }
@@ -210,7 +215,8 @@ export interface VerifyAttemptResult {
 
 export interface ContractPostTurnInput {
   readonly sessionId: string;
-  readonly status: 'completed' | 'cancelled' | 'failed';
+  /** `paused`: the turn ended because the user paused it, and the work goes on when they resume it. */
+  readonly status: 'completed' | 'cancelled' | 'failed' | 'paused';
   readonly content: string;
   readonly projectPath?: string | undefined;
   readonly touchedPaths?: readonly string[] | undefined;

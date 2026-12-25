@@ -185,7 +185,11 @@ export class ContractEngine {
     });
     const attempts = this.db.query<RawAttemptRow, [string]>(
       'SELECT * FROM mod_contract_attempts WHERE contract_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 50',
-    ).all(contractId).map(rowToAttempt);
+    ).all(contractId).map(rowToAttempt).map((attempt) => (
+      attempt.verificationStatus === 'pending' && attempt.sessionId !== undefined && this.attemptSessions?.isPaused(attempt.sessionId)
+        ? { ...attempt, isPaused: true as const }
+        : attempt
+    ));
     return {
       contract: rowToContract(r),
       tasks,
@@ -731,6 +735,23 @@ export class ContractEngine {
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();
+  }
+
+  /** Whether the session works on an attempt that has no verdict yet. */
+  isAtWork(sessionId: string): boolean {
+    return this.listOpenAttempts().some((attempt) => attempt.sessionId === sessionId);
+  }
+
+  /** Lets an attempt go on that was paused. False when the session works on none, or takes no turn now. */
+  goOnAfterPause(sessionId: string): boolean {
+    return this.attemptSessions !== undefined && this.isAtWork(sessionId) && this.attemptSessions.goOnAfterPause(sessionId);
+  }
+
+  /** A paused attempt was stopped for good. Its turn has ended before, so nothing else says so. */
+  stoppedWhilePaused(sessionId: string): void {
+    const state = this.attemptSessions?.state(sessionId);
+    if (!state || state.at === 'work' || (state.at === 'end' && state.status === 'completed') || !this.isAtWork(sessionId)) return;
+    void this.onPostTurn({ sessionId, status: 'cancelled', content: '' }).catch(() => {});
   }
 
   /** Ends the attempts of a contract that are still at work, except this one, and waits until they have ended. */

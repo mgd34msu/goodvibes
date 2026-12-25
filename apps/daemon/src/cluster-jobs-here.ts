@@ -18,13 +18,11 @@ import type {
   JobResultFrame,
   MeshExecutionFrame,
 } from '@goodvibes/mod-cluster';
+import { GO_ON_AFTER_PAUSE } from './after-restart.ts';
 import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
-
-const GO_ON_AFTER_PAUSE =
-  'You were paused while you worked on this. Go on from where you stopped, and do not do again what is already done.';
 
 /** A machine with an earlier version never says that it has a result, so it is not sent for ever. */
 const MAX_RESULT_TRIES = 5;

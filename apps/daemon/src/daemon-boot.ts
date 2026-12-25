@@ -1194,26 +1194,30 @@ export function createDaemonFleetCoordinator(deps: {
     onRemoteControl,
   } = deps;
 
+  const endPause = (sessionId: string): void => {
+    if (pausedFleetSessions.delete(sessionId)) live.contractsEngine?.stoppedWhilePaused(sessionId);
+  };
+
   const fleet = new FleetCoordinator(sink, {
     ...(onRemoteControl ? { onRemoteControl } : {}),
     pausedSessions: pausedFleetSessions,
     onStopNode: (node) => {
       if (node.sessionId) {
-        pausedFleetSessions.delete(node.sessionId);
+        endPause(node.sessionId);
         releaseDelegatedChild(node.sessionId);
         programActivities.stop(node.sessionId);
       }
     },
     onInterruptNode: (node) => {
       if (node.sessionId) {
-        pausedFleetSessions.delete(node.sessionId);
+        endPause(node.sessionId);
         releaseDelegatedChild(node.sessionId);
         programActivities.stop(node.sessionId);
       }
     },
     onKillNode: (node) => {
       if (node.sessionId) {
-        pausedFleetSessions.delete(node.sessionId);
+        endPause(node.sessionId);
         releaseDelegatedChild(node.sessionId);
         engine.cancelTurn(node.sessionId);
         void idleDriverSessions.closeOf(node.sessionId);
@@ -1229,10 +1233,10 @@ export function createDaemonFleetCoordinator(deps: {
       if (!node.sessionId) return false;
       const sid = node.sessionId;
       pausedFleetSessions.delete(sid);
-      const drained = engine.drainSessionQueue(sid);
+      const drained = engine.drainSessionQueue(sid) || live.contractsEngine?.goOnAfterPause(sid) === true;
       const refreshedSess = sink.getSession(sid);
-      const hasQueued = sink.listQueued(sid).length > 0;
       const isStillRunningTurn = Boolean(refreshedSess && refreshedSess.status !== 'idle' && refreshedSess.activeTurnId);
+      const isMoreToCome = sink.listQueued(sid).length > 0 || live.contractsEngine?.isAtWork(sid) === true;
       // Ephemeral `turn_*` nodes belong to a single cancelled turn; even if a queued turn drains
       // (creating a brand-new `turn_<next>` node), this `turn_*` node must settle cleanly to `'done'`.
       if (node.id.startsWith('turn_')) {
@@ -1241,8 +1245,8 @@ export function createDaemonFleetCoordinator(deps: {
       if (drained) {
         return true;
       }
-      // Rapid pause->resume while Turn 1 is still settling its abort and queued work is waiting to drain:
-      if (isStillRunningTurn && hasQueued) {
+      // Rapid pause->resume while Turn 1 is still settling its abort: what waits, or the contract attempt, comes next.
+      if (isStillRunningTurn && isMoreToCome) {
         return true;
       }
       // No queued work resumed and no pending drain: release any delegated subagent slot and return `false`

@@ -749,13 +749,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             live.memoryHandle.usageTracker.onTurnAborted(hctx.turnId);
           }
         }
-        if (live.contractsEngine) {
+        // A turn that ends for a message is not the end of an attempt: the message comes next.
+        if (live.contractsEngine && hctx.cutOffFor !== 'message') {
           await live.contractsEngine.onPostTurn({
             sessionId: hctx.sessionId,
-            status: hctx.status,
+            status: hctx.cutOffFor === 'pause' ? 'paused' : hctx.status,
             content: hctx.content,
             projectPath: resolveSessionCwd(hctx.sessionId),
           }).catch(() => {});
+          // It may have been resumed before the paused turn had ended.
+          if (hctx.cutOffFor === 'pause') live.contractsEngine?.goOnAfterPause(hctx.sessionId);
         }
         if (live.ciWatchService) {
           live.ciWatchService.completeContinuationBySession(

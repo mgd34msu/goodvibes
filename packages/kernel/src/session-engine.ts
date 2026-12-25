@@ -143,9 +143,12 @@ export interface PostHookOutcome {
   readonly additionalContext?: string | undefined;
 }
 
+/** Why a turn ended before its work was done: the session was paused, or a message was sent into it that comes next. */
+export type CutOffFor = 'pause' | 'message';
+
 export interface SessionLifecycleHooks {
   readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
-  readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string }) => Promise<void> | void) | undefined;
+  readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly riskClass?: RiskClass | undefined; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTool?: ((ctx: {
     readonly sessionId: string;
@@ -267,6 +270,8 @@ export class SessionEngine {
   private readonly stops = new Map<string, number>();
   /** Turns being stopped for a message that was steered into them. */
   private readonly steeredTurns = new Set<string>();
+  /** Turns being stopped because their session was paused. */
+  private readonly pausedTurns = new Set<string>();
   private readonly outboxHandlers = new Map<
     string,
     {
@@ -971,8 +976,13 @@ export class SessionEngine {
 
   /** Stop the running turn. What the program began by itself and still waits to be shown goes with it. */
   cancelTurn(sessionId: string): boolean {
-    if (this.sink.getSession(sessionId)?.status !== 'closed') {
+    const session = this.sink.getSession(sessionId);
+    if (session?.status !== 'closed') {
       for (const item of this.sink.listQueued(sessionId)) if (item.ownTurn?.isHeld) this.deleteQueuedMessage(sessionId, item.id);
+    }
+    if (session?.activeTurnId) {
+      if (this.isSessionPaused?.(sessionId)) this.pausedTurns.add(session.activeTurnId);
+      else this.pausedTurns.delete(session.activeTurnId);
     }
     const stopped = this.interruptTurn(sessionId);
     if (stopped) this.stops.set(sessionId, this.stopCount(sessionId) + 1);
@@ -1447,6 +1457,7 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval', true);
     this.clearToolMetaForTurn(sessionId, turnId);
+    this.pausedTurns.delete(turnId);
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle');
     this.sink.commit([{ event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content }, sessionId }, fleetUpdate.entry]);
@@ -1459,13 +1470,14 @@ export class SessionEngine {
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn cancelled before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
     const isSteered = this.steeredTurns.delete(turnId) && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
+    const cutOffFor = this.pausedTurns.delete(turnId) ? 'pause' : isSteered ? 'message' : undefined;
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
     this.sink.commit([
       { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent, ...(isSteered ? { isSteered } : {}) }, sessionId },
       fleetUpdate.entry,
     ]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent })).catch(() => {});
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent, cutOffFor })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
@@ -1473,10 +1485,11 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn failed before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
+    const cutOffFor = this.pausedTurns.delete(turnId) ? 'pause' : undefined;
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'error');
     this.sink.commit([{ event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error }, sessionId }, fleetUpdate.entry]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: error })).catch(() => {});
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: error, cutOffFor })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 

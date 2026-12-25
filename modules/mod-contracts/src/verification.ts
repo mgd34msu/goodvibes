@@ -548,6 +548,12 @@ export async function onPostTurnImpl(
     if (!detail || isTerminalContractStatus(detail.contract.status)) return null;
     if (isPastFixing(detail.contract, attempt)) return null;
 
+    if (input.status === 'paused') {
+      host.bumpAttemptEpoch(attempt.id);
+      host.updateAttempt(attempt.id, { verificationStatus: 'pending' });
+      return host.getAttempt(attempt.id);
+    }
+
     if (input.status !== 'completed') {
       // Immediately supersede any in-flight async verification for this attempt before failing.
       host.bumpAttemptEpoch(attempt.id);

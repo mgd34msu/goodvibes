@@ -93,6 +93,8 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
     }, isGone);
     if (isGone()) return;
     at.followed = undefined;
+    // An answer that came after the end was refused; how the sign-in ended is what counts.
+    setProblem(undefined);
     if (ended) latestOnOver.current(ended);
     else setSignIn(undefined);
   };

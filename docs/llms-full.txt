@@ -481,7 +481,7 @@ Every modal with a live search box routes **all printable characters directly in
 - **All search modals:** `Ctrl+U` clears search · `Esc` clears/steps back/closes · `↑/↓` / `PgUp/PgDn` / `Home/End` navigate · `Enter` activates
 - **Model Workspace:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers & Auth
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
-- **MCP Workspace:** `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload
+- **MCP Workspace:** `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
 
 ---
@@ -682,7 +682,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `low` | `ask` | Prompts the owner before writes, shell execution, network egress, and admin actions |
 | `medium` | `jev-decides` | The decision model runs what it is sure about and asks you about the rest. The fixed rules (deletions, key files, GoodVibes' own files and the like) ask you too |
 | `high` | `jev-decides` | The decision model decides alone. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch |
-| `max` | `just-vibes` | Runs everything without a card and without a decision model. Only the `never-run` list and your own deny rules refuse something |
+| `max` | `just-vibes` | Runs everything without a card and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
 At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force, and purchases keep their own approval step.
@@ -993,7 +993,8 @@ Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|impor
 
 - **Transports**: Out-of-process `stdio` (wrapped through `wrapContainedCommand` OS sandboxing), `http` (Streamable HTTP), and `sse`.
 - **OAuth 2.1**: Full RFC 9728 Protected Resource Metadata (PRM) discovery, RFC 8414 / OIDC Authorization Server discovery, CIMD validation, PKCE S256, RFC 7591 Dynamic Client Registration (DCR), RFC 8707/9207 token exchange, and single-flight file-locked rotating refresh-token renewal (`goodvibes mcp oauth <server>`). All OAuth endpoints enforce canonical SSRF checks and store tokens under scoped daemon vault keys (`GOODVIBES_MCP_OAUTH_<NAME>`).
-- **`.mcp.json` Import**: Press `Ctrl+O` in `/mcp` or run `goodvibes mcp import` to load project `.mcp.json` definitions.
+- **For One Project or All**: Each server is for one project or for all of them. Only the sessions of its project get its tools, helpers, schedules and workflows included. You choose it when you add a server, and change it with `Ctrl+E` in `/mcp` or in its row under **Places** → **MCP Plugins** in the web app.
+- **`.mcp.json` Import**: Press `Ctrl+O` in `/mcp` or run `goodvibes mcp import` to load project `.mcp.json` definitions. The servers are for that project only.
 - **SHA-256 Tool Schema Digest Pinning (`McpToolPinStore`)**: Pins discovered tool definitions by SHA-256 digest to detect silent rug-pull schema mutations on reconnect. Explicitly review and re-approve changed schemas with `goodvibes mcp repin <server>`.
 - **MCP Elicitation (`elicitation/create`)**: Enforces strict JSON-Schema validation over requested fields (`string`, `number`, `integer`, `boolean`, `array` with bounded formats) and resolves prompts through a 3-tier autonomous/owner/decline policy gate (`mcp-elicitation:<server>`), isolated from remote `mcp:<server>:<tool>` rules.
 - **PolicyGate Enforcement**: Every MCP tool call passes through the same Autonomy Slider, System One / Jev decision gate, and exposure taint tracking as built-in tools.
@@ -1008,7 +1009,7 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 
 ## Skills, Hooks & Sandboxed Plugins
 
-- **Skills (`SKILL.md`)**: Place reusable instructions in workspace or user skill directories and discover/read them via `/skills` or `goodvibes skills`.
+- **Skills (`SKILL.md`)**: Place reusable instructions in a project's `.goodvibes/skills` or `.agents/skills`, for that project only, or in `~/.goodvibes/v4/skills` for all projects, and discover/read them via `/skills` or `goodvibes skills`. A project's own skill takes the place of one with the same name for all projects. A skill whose file is gone is not offered and leaves the list.
 - **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`.
 - **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
   - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation.
@@ -1023,7 +1024,6 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
     goodvibes plugin verify --dir ./my-plugin-dist --pubkey ./ed25519.pub.pem --require-code-digests
     goodvibes plugin bundles install <ref> --sha256 <sha256-hex> [--yes]
     goodvibes plugin trust my-plugin limited --dir ./my-plugin-dist
-    goodvibes plugin reload
     ```
   - **Live Reload, Opt-In Dev Hot Reload & Panels**: Reload plugins on the fly with `goodvibes plugin reload` or `/reload`, opt into debounced file-watch hot reload for local `limited` dev plugins via setting `plugins.devHotReload = true` (ignores `.git/`, `node_modules/`, swap files, and symlinks; never escalates `untrusted` or silently rebinds `trusted`; broadcasts `plugin.changed` so WebUI/TUI refresh live), and inspect or trigger plugin UI panels with `goodvibes plugin panel [<panelId> [actionId]]` or `/panels`.
 

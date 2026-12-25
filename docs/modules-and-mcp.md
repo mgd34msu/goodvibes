@@ -121,7 +121,6 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
     goodvibes plugin verify --dir ./my-plugin-dist --pubkey ./ed25519.pub.pem --require-code-digests
     goodvibes plugin bundles install <ref> --sha256 <sha256-hex> [--yes]
     goodvibes plugin trust my-plugin limited --dir ./my-plugin-dist
-    goodvibes plugin reload
     ```
   - **Live Reload, Opt-In Dev Hot Reload & Panels**: Reload plugins on the fly with `goodvibes plugin reload` or `/reload`, opt into debounced file-watch hot reload for local `limited` dev plugins via setting `plugins.devHotReload = true` (ignores `.git/`, `node_modules/`, swap files, and symlinks; never escalates `untrusted` or silently rebinds `trusted`; broadcasts `plugin.changed` so WebUI/TUI refresh live), and inspect or trigger plugin UI panels with `goodvibes plugin panel [<panelId> [actionId]]` or `/panels`.
 

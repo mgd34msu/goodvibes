@@ -1190,6 +1190,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
       isSurfaceLeader,
+      startOnLeader: async (run) => await daemonCtxRef?.clusterBridges?.startOnLeader(run) ?? null,
       resolveTargetProject,
       resolveSessionCwd,
       runPreSessionHooks,

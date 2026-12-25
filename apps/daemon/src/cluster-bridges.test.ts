@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -160,6 +160,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         markDelegatedChild: () => {},
         isTriggerOrigin: () => false,
         markTriggerOrigin: () => {},
+        runPreSessionHooks: async () => {},
         delegationDepth: new Map<string, number>(),
         programActivities: { showElsewhere: () => {} },
         live: {
@@ -335,6 +336,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       markDelegatedChild: (sid) => { markedChildren.push(sid); },
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
+      runPreSessionHooks: async () => {},
       delegationDepth: new Map<string, number>(),
       programActivities: { showElsewhere: () => {} },
       live: {
@@ -549,6 +551,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       markDelegatedChild: () => {},
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
+      runPreSessionHooks: async () => {},
       delegationDepth: new Map<string, number>(),
       programActivities: { showElsewhere: () => {} },
       live: {
@@ -741,6 +744,16 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         const omittedRes = receivedResults.find((r) => r.jobId === 'cjob_omitted_multi')!;
         expect(omittedRes.ok).toBe(false);
         expect(omittedRes.error).toContain('omitted project identity');
+
+        // 6. A schedule does not run in a project of the leading machine that only has the same name and path
+        const answers: unknown[] = [];
+        const unsubAnswers = ownerCluster.group.onEnvelope((env) => { if (env.kind === 'project.answer') answers.push(env.payload); });
+        const leads = spyOn(ownerCluster.group.roles, 'holder').mockReturnValue('worker-proj-node');
+        expect(await ownerBridges.startOnLeader({ project: ownerProj, title: 'Schedule: Nightly', prompt: 'nightly', signal: undefined })).toBeNull();
+        expect(answers).toEqual([{ askId: expect.any(String) }]);
+        expect(workerDaemon.sink.listSessions().some((s) => s.title === 'Schedule: Nightly')).toBe(false);
+        leads.mockRestore();
+        unsubAnswers();
       } finally {
         unsubClaimSpy();
         unsubResultSpy();

@@ -30,7 +30,7 @@ const PathBelowSchema = z.string().max(4096).refine(
 );
 
 /** What says which project it is on a computer where it lies somewhere else. */
-const HandoffProjectSchema = z.object({
+export const HandoffProjectSchema = z.object({
   /** Missing for a folder that is no project of GoodVibes. */
   id: KeySchema.optional(),
   name: z.string().min(1),
@@ -99,7 +99,7 @@ function hostedAt(url: string): string | undefined {
 }
 
 type Containment = Pick<Required<VcsContainmentOptions>, 'requireOsContainment'>;
-const containment = (daemon: DaemonContext): Containment => ({ requireOsContainment: () => daemon.policy.requiresOsContainment() });
+const containment = (daemon: Pick<DaemonContext, 'policy'>): Containment => ({ requireOsContainment: () => daemon.policy.requiresOsContainment() });
 
 interface FolderHere {
   readonly repoRoot: string | null;
@@ -137,6 +137,16 @@ async function describeProject(folder: string, project: ProjectRecord | undefine
   const shallow = (await execHardenedGit(here.repoRoot, ['rev-parse', '--is-shallow-repository'], c)).stdout.trim() !== 'false';
   const firstCommits = first.ok && !shallow ? first.stdout.split('\n').filter((sha) => ShaSchema.safeParse(sha).success) : [];
   return { ...about, inRepository: here.inRepository, remotes: [...here.remotes], firstCommits };
+}
+
+export async function describeProjectHere(daemon: Pick<DaemonContext, 'policy'>, project: ProjectRecord): Promise<HandoffProject> {
+  return describeProject(project.path, project, containment(daemon));
+}
+
+/** The same project on this computer. One of which only the name or the place is the same may hold something else. */
+export async function findSameProject(daemon: Pick<DaemonContext, 'sink' | 'policy'>, sent: HandoffProject): Promise<ProjectRecord | undefined> {
+  const found = await createFolderFinder(daemon, undefined)(sent, 'same-project');
+  return found?.inside === '' ? found.project : undefined;
 }
 
 /** The session and every one below it, as far down as a session can be sent. */
@@ -301,7 +311,10 @@ interface LocalFolder extends FolderHere {
 }
 
 /** Finds the folders that came from another computer among the projects and folders of this one. */
-function createFolderFinder(daemon: DaemonContext, caller: AuthPrincipal | undefined): (sent: HandoffProject, mustBeProject: boolean) => Promise<LocalFolder | undefined> {
+function createFolderFinder(
+  daemon: Pick<DaemonContext, 'sink' | 'policy'>,
+  caller: AuthPrincipal | undefined,
+): (sent: HandoffProject, wanted: 'folder' | 'project' | 'same-project') => Promise<LocalFolder | undefined> {
   const c = containment(daemon);
   const projects = daemon.sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id) && existsSync(p.path));
   const lastUsed = new Map<string, number>();
@@ -332,7 +345,7 @@ function createFolderFinder(daemon: DaemonContext, caller: AuthPrincipal | undef
     return comparable ? false : undefined;
   };
 
-  return async (sent, mustBeProject) => {
+  return async (sent, wanted) => {
     const known = projects.find((p) => p.id === sent.id);
     if (known) return { ...await look(known.path), project: known, path: known.path, inside: '' };
     const found: { readonly at: LocalFolder; readonly rank: number }[] = [];
@@ -350,7 +363,7 @@ function createFolderFinder(daemon: DaemonContext, caller: AuthPrincipal | undef
         // The project itself before one that holds it, the same origin before a fork, then what it is called and where it lies.
         const rank = 1_000 - inside.length + (inside === '' ? 5_000 : 0) + (sameOrigin ? 2_000 : 0) + (sameHome ? 200 : 0) + (sameName ? 100 : 0);
         found.push({ at: { ...at, inside }, rank: 10_000 + rank });
-      } else if (sameHome || sameName) {
+      } else if (wanted !== 'same-project' && (sameHome || sameName)) {
         found.push({ at, rank: sameHome ? 2 : 1 });
       }
     }
@@ -358,7 +371,7 @@ function createFolderFinder(daemon: DaemonContext, caller: AuthPrincipal | undef
     const best = found[0];
     // A name alone says nothing when two projects have it.
     if (best && !(best.rank === 1 && found[1]?.rank === 1)) return best.at;
-    if (mustBeProject || sent.inHome === undefined || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) return undefined;
+    if (wanted !== 'folder' || sent.inHome === undefined || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) return undefined;
     const path = join(homedir(), sent.inHome);
     if (!existsSync(path) || !statSync(path).isDirectory()) return undefined;
     const here = await look(path);
@@ -460,7 +473,7 @@ export async function arriveHandoffFolders(
   for (const [key, project] of Object.entries(sent.projects)) {
     const at = key === rootPlace.project && opts.rootProject
       ? { ...await lookAt(opts.rootProject.path, c), project: opts.rootProject, path: opts.rootProject.path, inside: '' }
-      : await find(project, sessionProjects.has(key));
+      : await find(project, sessionProjects.has(key) ? 'project' : 'folder');
     if (at) local.set(key, at);
     else missing.push(`"${project.name}"`);
   }

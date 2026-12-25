@@ -21,6 +21,7 @@ import type {
 import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
+import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
 const GO_ON_AFTER_PAUSE =
   'You were paused while you worked on this. Go on from where you stopped, and do not do again what is already done.';
@@ -111,7 +112,7 @@ export class JobsHere {
       ? (frame.params as Record<string, unknown>)
       : {};
     try {
-      if (frame.method === 'delegate.spawn') this.beginAgent(job, params);
+      if (frame.method === 'delegate.spawn') await this.beginAgent(job, params);
       else if (frame.method === 'workflows.executeStep') await this.runStep(job, params);
       else this.finish(job, false, undefined, `Unsupported cluster job method: "${frame.method}"`);
     } catch (err) {
@@ -201,7 +202,7 @@ export class JobsHere {
     return Boolean(job.agentSessionId && this.daemon.sink.getSession(job.agentSessionId)?.activeTurnId);
   }
 
-  private beginAgent(job: JobHere, params: Readonly<Record<string, unknown>>): void {
+  private async beginAgent(job: JobHere, params: Readonly<Record<string, unknown>>): Promise<void> {
     const { daemon } = this;
     const { frame } = job;
     const prompt = textOf(params['prompt']);
@@ -216,13 +217,30 @@ export class JobsHere {
     const permissionCeiling = sentMode === undefined ? undefined : PermissionModeSchema.catch('plan').parse(sentMode);
     const autonomyCeiling = AutonomyLevelSchema.safeParse(params['autonomyCeiling']).data;
     const model = textOf(params['model']);
-    const project = resolveJobProject(daemon, params, `execute remote cluster job "${frame.jobId}"`);
+    const title = textOf(params['title']) ?? `Cluster job ${frame.jobId}`;
+    const isSchedule = params['origin'] === 'schedule';
+    let project: { readonly id: string; readonly path: string };
+    if (isSchedule) {
+      // The other machine has asked for the project before, so it is this one or none.
+      const asked = daemon.sink.listProjects().find((p) => p.id === textOf(params['projectId']));
+      if (!asked) throw new Error('The project of the schedule is not there any more.');
+      project = asked;
+      await daemon.runPreSessionHooks({ projectId: asked.id, title, cwd: asked.path, source: 'schedule' });
+      if (job.isOver || this.isClosing()) return;
+      if (job.isStopped) {
+        this.finish(job, false, undefined, 'Stopped');
+        return;
+      }
+    } else {
+      project = resolveJobProject(daemon, params, `execute remote cluster job "${frame.jobId}"`);
+    }
     const session = daemon.engine.createSession({
       projectId: project.id,
-      title: textOf(params['title']) ?? `Cluster job ${frame.jobId}`,
+      title,
       driverId,
       ...(model ? { model } : {}),
     });
+    if (isSchedule) daemon.markTriggerOrigin(session.id);
     job.agentSessionId = session.id;
     this.follow(job, session.id);
     // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower
@@ -231,8 +249,23 @@ export class JobsHere {
       ...(autonomyCeiling ? { autonomyLevel: autonomyCeiling } : {}),
     });
 
-    job.detach.push(daemon.sink.subscribe(({ event }) => {
+    const hangWatch = isSchedule
+      ? watchForHang({
+          sessionId: session.id,
+          getSession: (id) => (this.isClosing() ? undefined : daemon.sink.getSession(id)),
+          isTurnRunning: (id) => daemon.engine.isTurnRunning(id),
+          onHang: () => {
+            if (job.isPaused || job.isOver) return;
+            this.finish(job, false, undefined, `It was ${TURN_HUNG}`);
+            this.stopWork(job, 'interrupt');
+          },
+        })
+      : undefined;
+    if (hangWatch) job.detach.push(() => hangWatch.cancel());
+    job.detach.push(daemon.sink.subscribe((envelope) => {
       if (job.isOver) return;
+      hangWatch?.onEnvelope(envelope);
+      const { event } = envelope;
       switch (event.type) {
         case 'message.upserted':
           if (event.message.sessionId !== session.id || event.message.role !== 'assistant') return;

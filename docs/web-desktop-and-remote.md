@@ -104,5 +104,6 @@ Enable only the remote transport modules you need via `/modules` or **Settings â
   - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
   - Leader election with fencing monotonicity and CRDT-based authority and configuration replication.
   - Live heartbeat health, capability-based job routing (`/cluster route <capability...>`), and remote dispatch. An agent you send to another machine runs at the lower of the two machines' autonomy levels. When it or a workflow step waits for your answer there, you see that here, with the name of the machine. You stop, pause and resume it from here; a machine that can't be reached is told as soon as it is back. What had begun on another machine is never run a second time on this one.
+  - Schedules of every machine run once each, on the machine that leads the group when it has the project, otherwise on the machine you made them on. The history says when it was the leading one. The machine you made a schedule on has to be on when it is due.
   - Links that come back by themselves after a restart, a sleep or a lost connection, until you choose **Disconnect**.
 - **Power Management (`mod-power`)**: Prevents OS sleep during long-running autonomous turns and fleet runs (`systemd-inhibit` / `caffeinate`) and reports battery/AC power state to the cluster and connection pool.

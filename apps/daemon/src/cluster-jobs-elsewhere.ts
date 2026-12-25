@@ -38,6 +38,8 @@ export interface AgentElsewhere {
   /** A Pause or Resume its machine has not followed yet. */
   wanted?: 'pause' | 'resume' | undefined;
   askedAt: number;
+  /** Told once when the agent is over here, with what went wrong if anything did. */
+  readonly onEnd?: ((failure: string | undefined) => void) | undefined;
 }
 
 export class JobsElsewhere {
@@ -75,6 +77,11 @@ export class JobsElsewhere {
 
   dispose(): void {
     for (const detach of this.detach.splice(0)) detach();
+    if (!this.isClosing()) {
+      for (const agent of this.agents.values()) {
+        agent.onEnd?.(`The link to the other machines was turned off here while ${this.labelOf(agent.nodeId)} worked on this. It goes on there.`);
+      }
+    }
     this.agents.clear();
   }
 
@@ -257,10 +264,11 @@ export class JobsElsewhere {
       this.leases.requestStop(lease.jobId);
       queueMicrotask(() => this.show());
     }
-    return Object.assign(
-      new Error(`${this.labelOf(lease.workerNodeId)} could not be reached any more while it worked on this step. The step may be done there in part or in full, so it was not run again.`),
-      { code: 'REMOTE_STEP_LOST' },
-    );
+    return Object.assign(new Error(this.lostReason(lease.workerNodeId, 'this step')), { code: 'REMOTE_STEP_LOST' });
+  }
+
+  private lostReason(nodeId: string, what: string): string {
+    return `${this.labelOf(nodeId)} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
   }
 
   waitNotice(nodeId: string): string {
@@ -403,6 +411,7 @@ export class JobsElsewhere {
     void this.dispatchStop(agent.jobId, agent.nodeId, 'kill').then(() => this.show()).catch(() => {});
     this.daemon.fleet.finishNode(`sub_${agent.sessionId}`, 'done', { allowOverwritePaused: true });
     this.daemon.releaseDelegatedChild(agent.sessionId);
+    agent.onEnd?.(undefined);
   }
 
   private showStop(lease: JobLeaseRecord, text: string | undefined): void {
@@ -493,12 +502,13 @@ export class JobsElsewhere {
       if (text) daemon.policy.taintLedger.recordRead(agent.sessionId, 'mcp', origin, text);
     }
     if (!frame.ok && frame.error) text = [text, `[Remote worker error: ${frame.error}]`].filter(Boolean).join('\n\n');
-    this.settle(agent, frame.ok ? 'sent' : 'failed', text);
+    this.settle(agent, frame.ok ? 'sent' : 'failed', text, `On ${this.labelOf(agent.nodeId)}: ${frame.error ?? 'It failed there.'}`);
   }
 
   private applyExpiry(lease: JobLeaseRecord): void {
     const agent = this.current(lease);
-    if (agent) this.settle(agent, 'failed', [agent.text, this.lostNotice(agent.nodeId)].filter(Boolean).join('\n\n'));
+    if (!agent) return;
+    this.settle(agent, 'failed', [agent.text, this.lostNotice(agent.nodeId)].filter(Boolean).join('\n\n'), this.lostReason(agent.nodeId, 'this'));
   }
 
   private lostNotice(nodeId: string): string {
@@ -522,7 +532,7 @@ export class JobsElsewhere {
   }
 
   /** The agent is over here. Whoever stopped it settles its node in the fleet. */
-  private settle(agent: AgentElsewhere, state: 'sent' | 'failed' | 'cancelled', text: string): void {
+  private settle(agent: AgentElsewhere, state: 'sent' | 'failed' | 'cancelled', text: string, failure?: string): void {
     if (!this.agents.delete(agent.jobId)) return;
     const { daemon } = this;
     const session = daemon.sink.getSession(agent.sessionId);
@@ -541,6 +551,7 @@ export class JobsElsewhere {
       daemon.programActivities.showElsewhere(agent.sessionId, undefined);
     }
     daemon.releaseDelegatedChild(agent.sessionId);
+    agent.onEnd?.(state === 'failed' ? failure : undefined);
   }
 }
 

@@ -34,19 +34,16 @@ function createCountingEmbeddingProvider(dims = 8): {
 }
 
 describe('Monotonic-security CRDT Memory Replication', () => {
-  test('exportReplicableMemories exports only global/project scopes, redacts export text, and never leaks private session memories', () => {
+  test('exportReplicableMemories exports only global/project scopes, takes the home folder and user name out, and never leaks private session memories', () => {
     const db = new Database(':memory:');
     try {
-      const store = new MemoryStore(db, {
-        nodeId: 'node-alpha',
-        getExtraSecrets: () => ['vault-secret-999'],
-      });
+      const store = new MemoryStore(db, { nodeId: 'node-alpha' });
 
       const globalRec = store.save({
         id: 'mem-global-1',
         scope: 'global',
         title: 'User prefers dark mode',
-        content: 'Config stored under /home/alice/projects/app with vault-secret-999',
+        content: 'Config stored under /home/alice/projects/app, password: vault-secret-999',
         tags: ['ui'],
         writtenBy: 'owner',
         provenance: ['device:laptop'],
@@ -83,10 +80,10 @@ describe('Monotonic-security CRDT Memory Replication', () => {
       });
       expect(batch.entries.map((e) => e.id)).toEqual(['mem-global-1', 'mem-proj-1']);
       expect(batch.tombstones).toHaveLength(0);
-      // redactExportText stripped home directory & username & vault secret before emit
+      // redactExportText stripped home directory & username before emit; a password in it goes along
       const exportedGlobal = batch.entries.find((e) => e.id === 'mem-global-1')!;
       expect(exportedGlobal.content).not.toContain('/home/alice');
-      expect(exportedGlobal.content).not.toContain('vault-secret-999');
+      expect(exportedGlobal.content).toContain('password: vault-secret-999');
       expect('embedding' in exportedGlobal).toBe(false);
 
       // Refusing explicit session scope export fail-closed
@@ -105,7 +102,7 @@ describe('Monotonic-security CRDT Memory Replication', () => {
     }
   });
 
-  test('ingestReplicatedMemory blocks raw secrets, preserves written_by/provenance without owner promotion, resolves LWW & tombstones, and triggers local re-embedding', async () => {
+  test('ingestReplicatedMemory preserves written_by/provenance without owner promotion, resolves LWW & tombstones, and triggers local re-embedding', async () => {
     const db = new Database(':memory:');
     try {
       const { provider, embeddedTexts } = createCountingEmbeddingProvider(8);
@@ -114,55 +111,13 @@ describe('Monotonic-security CRDT Memory Replication', () => {
         embeddingProvider: provider,
       });
 
-      // 1. Secret-bearing replicated memory MUST be rejected fail-closed
-      const syntheticApiKey = ['sk', 'ant', 'api03', '1234567890abcdef1234'].join('-');
-      const syntheticPem = [['-----BEGIN', 'PRIVATE KEY-----'].join(' '), 'abc'].join('\n');
-
-      await expect(
-        store.ingestReplicatedMemory({
-          id: 'mem-secret-1',
-          scope: 'global',
-          title: 'Key note',
-          content: `Token is ${syntheticApiKey}`,
-          tags: [],
-          cls: 'fact',
-          confidence: 80,
-          reviewState: 'fresh',
-          provenance: [],
-          writtenBy: 'agent',
-          originNodeId: 'node-alpha',
-          lamportRev: 1,
-          updatedAt: 1_000,
-        }),
-      ).rejects.toThrow(/raw credential literal refused/i);
-
-      await expect(
-        store.ingestReplicatedMemory({
-          id: 'mem-secret-2',
-          scope: 'global',
-          title: 'PEM note',
-          content: syntheticPem,
-          tags: [],
-          cls: 'fact',
-          confidence: 80,
-          reviewState: 'fresh',
-          provenance: [],
-          writtenBy: 'agent',
-          originNodeId: 'node-alpha',
-          lamportRev: 2,
-          updatedAt: 1_000,
-        }),
-      ).rejects.toThrow(/raw credential literal refused/i);
-      expect(store.get('mem-secret-1')).toBeUndefined();
-      expect(store.get('mem-secret-2')).toBeUndefined();
-
-      // 2. Non-owner provenance preservation: agent/peer/empty/spoofed owner MUST NEVER promote to 'owner'!
+      // 1. Non-owner provenance preservation: agent/peer/empty/spoofed owner MUST NEVER promote to 'owner'!
       const agentEntry: ReplicatedMemoryEntry = {
         id: 'mem-agent-1',
         scope: 'project',
         scopeId: 'proj-1',
         title: 'Test architecture',
-        content: 'Use isolated test runner scripts/test.ts',
+        content: `Use isolated test runner scripts/test.ts with password=${['Zq', 'pass', '1', 'wort'].join('')}`,
         tags: ['testing'],
         cls: 'procedure',
         confidence: 85,
@@ -177,6 +132,7 @@ describe('Monotonic-security CRDT Memory Replication', () => {
       expect(resAgent.applied).toBe(true);
       expect(resAgent.needsReembed).toBe(true);
       const savedAgent = store.get('mem-agent-1')!;
+      expect(savedAgent.content).toBe(agentEntry.content);
       expect(savedAgent.writtenBy).toBe('agent');
       expect(savedAgent.provenance).toContain('agent:codex');
       expect(savedAgent.provenance).toContain('replicated:node-alpha');

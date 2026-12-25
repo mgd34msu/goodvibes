@@ -99,10 +99,9 @@ describe('mod-ci-watch', () => {
     expect(overlongBranch.minted).toBe(false);
   });
 
-  test('ci.watch.add and ci.watch.remove register with admin riskClass, policy revocation blocks unpinned continuations, GitLab selects latest pipeline only, dynamic extraSecrets redact write+read, and webhook validation throws CiWatchValidationError', async () => {
+  test('ci.watch.add and ci.watch.remove register with admin riskClass, policy revocation blocks unpinned continuations, GitLab selects latest pipeline only, and webhook validation throws CiWatchValidationError', async () => {
     const db = new Database(':memory:');
     try {
-      let liveSecrets: string[] = [];
       const registeredRiskClasses = new Map<string, string>();
       const mod = createCiWatchModule(
         () => new CiWatchService(
@@ -115,7 +114,6 @@ describe('mod-ci-watch', () => {
             ],
           },
         ),
-        { getExtraSecrets: () => liveSecrets },
       );
       let activeSvc: CiWatchService | null = null;
       const modWithReady = createCiWatchModule(
@@ -130,7 +128,6 @@ describe('mod-ci-watch', () => {
           },
         ),
         {
-          getExtraSecrets: () => liveSecrets,
           onReady: (s) => { activeSvc = s; },
         },
       );
@@ -169,34 +166,6 @@ describe('mod-ci-watch', () => {
       const aligned = svc.beginContinuation({ watchId: revWatch.id, failingChecks: ['ci/test'], expectedPolicyRevision: 'v2' });
       expect(aligned.allowed).toBe(true);
 
-      // M-15: Dynamic extraSecrets redact check names, job log excerpts, persisted DB rows, and live reads
-      const customSecret = ['CUSTOM', 'VAULT', 'NONPREFIX', '987654'].join('_');
-      const lateSecret = ['LATE', 'ADDED', 'VAULT', '112233'].join('_');
-      liveSecrets = [customSecret];
-      const secWatch = svc.add('acme', 'sec-repo', 'main', { forge: 'forgejo' });
-      const ingested = svc.ingestWebhookCheckEvent({
-        forge: 'forgejo',
-        owner: 'acme',
-        repo: 'sec-repo',
-        ref: 'main',
-        checks: [{
-          name: `job-${customSecret}`,
-          status: 'completed',
-          conclusion: 'failure',
-          jobLogExcerpt: `failed with ${customSecret} and ${lateSecret}`,
-        }],
-      });
-      expect(ingested.checks[0]!.name).not.toContain(customSecret);
-      expect(ingested.checks[0]!.jobLogExcerpt).not.toContain(customSecret);
-      const dbRow = db.query<{ last_job_log_excerpt: string | null }, [string]>(
-        'SELECT last_job_log_excerpt FROM mod_ci_watch_targets WHERE id = ?',
-      ).get(secWatch.id);
-      expect(dbRow?.last_job_log_excerpt ?? '').not.toContain(customSecret);
-      // Newly added vault secret is also redacted on read
-      liveSecrets = [customSecret, lateSecret];
-      expect(svc.get(secWatch.id)?.lastJobLogExcerpt ?? '').not.toContain(lateSecret);
-      expect(svc.list().find((t) => t.id === secWatch.id)?.lastJobLogExcerpt ?? '').not.toContain(lateSecret);
-
       // L-17: Malformed webhook ref/slug throws typed CiWatchValidationError (statusCode 400)
       let caughtErr: unknown;
       try {
@@ -219,19 +188,17 @@ describe('mod-ci-watch', () => {
     }
   });
 
-  test('incremental webhook re-redacts persisted failingChecks against newly added extraSecrets and redacts returned/onFailure targets', async () => {
+  test('incremental webhook adds and clears failing checks and hands the failing target to onFailure', async () => {
     const db = new Database(':memory:');
     try {
-      const lateCheckSecret = ['LATE', 'CHECK', 'SECRET', '424242'].join('_');
-      let liveSecrets: string[] = [];
       let resolveWatch2Callback!: (snap: { readonly failingChecks: readonly string[]; readonly lastJobLogExcerpt?: string | undefined }) => void;
       const watch2CallbackP = new Promise<{ readonly failingChecks: readonly string[]; readonly lastJobLogExcerpt?: string | undefined }>((r) => {
         resolveWatch2Callback = r;
       });
       let watch2Id = '';
+      const password = ['Zq', 'pass', '1', 'wort'].join('');
 
       const svc = new CiWatchService(undefined, db, {
-        getExtraSecrets: () => liveSecrets,
         onFailure: (target) => {
           if (target.id === watch2Id) {
             resolveWatch2Callback({
@@ -242,9 +209,9 @@ describe('mod-ci-watch', () => {
         },
       });
 
-      const watch = svc.add('acme', 'inc-redaction', 'main', { forge: 'forgejo' });
+      svc.add('acme', 'inc-redaction', 'main', { forge: 'forgejo' });
 
-      // Step 1: Persist a failing check before `lateCheckSecret` is registered in extraSecrets
+      // Step 1: Persist a failing check
       svc.ingestWebhookCheckEvent({
         forge: 'forgejo',
         owner: 'acme',
@@ -252,15 +219,14 @@ describe('mod-ci-watch', () => {
         ref: 'main',
         complete: true,
         checks: [{
-          name: `lint-${lateCheckSecret}`,
+          name: 'lint',
           status: 'completed',
           conclusion: 'failure',
-          jobLogExcerpt: `err=${lateCheckSecret}`,
+          jobLogExcerpt: 'err',
         }],
       });
 
-      // Step 2: Register `lateCheckSecret` in extraSecrets, then receive an incremental (`complete: false`) webhook
-      liveSecrets = [lateCheckSecret];
+      // Step 2: Receive an incremental (`complete: false`) webhook
       const incAdded = svc.ingestWebhookCheckEvent({
         forge: 'forgejo',
         owner: 'acme',
@@ -274,10 +240,9 @@ describe('mod-ci-watch', () => {
         }],
       });
       expect(incAdded.matched).toHaveLength(1);
-      expect(incAdded.matched[0]!.failingChecks.join(',')).not.toContain(lateCheckSecret);
-      expect(incAdded.matched[0]!.lastJobLogExcerpt ?? '').not.toContain(lateCheckSecret);
+      expect(incAdded.matched[0]!.failingChecks).toEqual(['lint', 'unit-tests']);
 
-      // Step 3: Incremental passing check for the originally-failing check name matches its re-redacted form and clears it
+      // Step 3: Incremental passing check for the originally-failing check name clears it
       const incCleared = svc.ingestWebhookCheckEvent({
         forge: 'forgejo',
         owner: 'acme',
@@ -285,14 +250,14 @@ describe('mod-ci-watch', () => {
         ref: 'main',
         complete: false,
         checks: [{
-          name: `lint-${lateCheckSecret}`,
+          name: 'lint',
           status: 'completed',
           conclusion: 'success',
         }],
       });
       expect(incCleared.matched[0]!.failingChecks).toEqual(['unit-tests']);
 
-      // Step 4: Verify onFailure receives redacted target when transitioning from pending -> failing with newly added extraSecret
+      // Step 4: onFailure receives the target with the text of the job log when transitioning from pending -> failing
       const watch2 = svc.add('acme', 'inc-redaction-2', 'main', { forge: 'forgejo' });
       watch2Id = watch2.id;
       const transition = svc.ingestWebhookCheckEvent({
@@ -302,21 +267,18 @@ describe('mod-ci-watch', () => {
         ref: 'main',
         complete: false,
         checks: [{
-          name: `build-${lateCheckSecret}`,
+          name: 'build',
           status: 'completed',
           conclusion: 'failure',
-          jobLogExcerpt: `leaked ${lateCheckSecret}`,
+          jobLogExcerpt: `login failed, password=${password}`,
         }],
       });
       expect(transition.newlyFailing).toHaveLength(1);
       expect(transition.newlyFailing[0]!.id).toBe(watch2.id);
-      expect(transition.newlyFailing[0]!.failingChecks.join(',')).not.toContain(lateCheckSecret);
       const lastCallback = await watch2CallbackP;
-      expect(lastCallback.failingChecks.length).toBe(1);
-      expect(lastCallback.failingChecks.join(',')).not.toContain(lateCheckSecret);
-      expect(lastCallback.lastJobLogExcerpt ?? '').not.toContain(lateCheckSecret);
+      expect(lastCallback.failingChecks).toEqual(['build']);
+      expect(lastCallback.lastJobLogExcerpt).toContain(`login failed, password=${password}`);
 
-      expect(watch.id).toBeTruthy();
       svc.dispose();
     } finally {
       db.close();

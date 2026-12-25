@@ -1,21 +1,24 @@
-/** Models and thinking levels of the program that answers a session, as the terminal's pickers offer them. */
+/** Models of the program that answers a session, and what can be set for them, as the terminal's pickers offer them. */
 import {
-  chooseProgramEffort,
+  chooseModelOption,
   chooseProgramModel,
   groupProgramModels,
+  lastProgramModels,
   loadProgramModels,
-  programEffort,
-  programEffortLevels,
+  modelOptionsView,
   unlistedProgramModel,
   type GoodVibesClient,
+  type ModelOptionsView,
   type ProgramChoice,
 } from '@goodvibes/client-runtime';
 import {
   acpSelection,
-  effortLevelLabel,
   findProgramModel,
+  LEFT_TO_PROGRAM,
   PROGRAM_NAMES,
   REASONING_EFFORTS,
+  THINKING_OPTION,
+  type AutonomyLevel,
   type ProgramModels,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -23,10 +26,13 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import type { PickerItem } from './tui/palette.ts';
 
 type Client = Pick<GoodVibesClient, 'call'>;
-type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model'>;
+type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'>;
 
 const MODEL_ITEM = 'model:';
+const OPTION_ITEM = 'option:';
+const NOTE_ITEM = '__options-note';
 const DEFAULT_ITEM = '__program-default';
+export const OPTIONS_ITEM = '__model-options';
 export const SIGN_IN_ITEM = '__program-sign-in';
 export const REFRESH_ITEM = '__program-refresh';
 
@@ -54,18 +60,28 @@ export function loadPrograms(
 
 export function programModelItems(
   program: ProgramChoice,
-  model: string | undefined,
+  session: AnsweredSession,
   list: ProgramModels | undefined,
   isAsking: boolean,
   loadError?: string,
 ): PickerItem[] {
+  const { model } = session;
   const name = programTitle(program);
+  const options = modelOptionsView({ list, conversation: session, programName: name });
   const current = list ? findProgramModel(list.models, model) : undefined;
   const unlisted = unlistedProgramModel(list, model);
   const problem = loadError ?? list?.problem?.message;
   const inUse = (isInUse: boolean): string => (isInUse ? ' ✓' : '');
   return [
     ...(list?.problem?.canSignIn ? [{ id: SIGN_IN_ITEM, label: `Sign in to ${name}`, category: name, detail: sanitizeDisplayText(problem ?? '') }] : []),
+    ...(options
+      ? [{
+          id: OPTIONS_ITEM,
+          label: 'Model options…',
+          category: name,
+          detail: sanitizeDisplayText([options.summary, options.isFast ? 'fast' : ''].filter(Boolean).join(', ')),
+        }]
+      : []),
     ...(unlisted
       ? [{
           id: `${MODEL_ITEM}${unlisted}`,
@@ -98,27 +114,29 @@ export function pickedProgramModel(item: PickerItem): { readonly modelId: string
 
 /**
  * Sets a session's model and keeps it for new sessions with the same program. GoodVibes' own agent keeps
- * its model apart from those of the programs. Without a model, the default of whoever answers runs.
+ * its model apart from those of the programs. Without a model, the default of whoever answers runs. Gives a
+ * line on what was set for the earlier model and the new one does not have.
  */
-export async function setSessionModel(client: Client, session: AnsweredSession, model: string | undefined): Promise<void> {
+export async function setSessionModel(client: Client, session: AnsweredSession, model: string | undefined): Promise<string | undefined> {
   const program = programOf(session);
   if (!program) {
     await client.call('session.update', { sessionId: session.id, model: model ?? null });
     await client.call('settings.set', { key: 'model.default', value: model ?? null });
-    return;
+    return undefined;
   }
   // `acp:gemini-cli/gemini-3-pro` typed by hand names the agent too.
   const named = program.driverId === 'acp' ? acpSelection(model) : { model };
   if (named.acpAgentId && !named.model) {
     await client.call('session.update', { sessionId: session.id, acpAgentId: named.acpAgentId });
-    return;
+    return undefined;
   }
-  await chooseProgramModel(
+  const notice = await chooseProgramModel(
     (method, params) => client.call(method, params),
     session.id,
     named.acpAgentId ? { ...program, acpAgentId: named.acpAgentId } : program,
     named.model,
   );
+  return notice && sanitizeDisplayText(notice);
 }
 
 /** The names of the models whoever answers can run: a program's own list, or GoodVibes' ready providers. */
@@ -133,28 +151,98 @@ export async function modelNames(client: Client, session: Pick<SessionRecord, 'd
   return (list?.models ?? []).map((model) => model.id);
 }
 
+/** What can be set for a session's model; undefined for GoodVibes' own agent and where there is nothing. */
+async function loadSessionOptions(
+  client: Client,
+  session: AnsweredSession,
+  autonomyLevel?: AutonomyLevel,
+): Promise<ModelOptionsView | undefined> {
+  const program = programOf(session);
+  if (!program) return undefined;
+  const list = await lastProgramModels((method, params, options) => client.call(method, params, options), program);
+  return modelOptionsView({ list, conversation: session, programName: programTitle(program), autonomyLevel });
+}
+
+/** The screen of a model's options: each with its choices, and the switches after them. */
+function optionItems(view: ModelOptionsView): PickerItem[] {
+  const mark = (isOn: boolean): string => (isOn ? ' ✓' : '');
+  return [
+    ...(view.note ? [{ id: NOTE_ITEM, label: sanitizeDisplayText(view.note), category: 'Options' }] : []),
+    ...view.groups.flatMap((group) => group.rows.map((row): PickerItem => {
+      const detail = group.blocked ?? row.blocked ?? row.detail;
+      return {
+        id: `${OPTION_ITEM}${JSON.stringify([group.id, row.value])}`,
+        label: `${sanitizeDisplayText(row.label)}${row.isDefault && row.value !== null ? ' (default)' : ''}${mark(row.isOn)}`,
+        category: sanitizeDisplayText(group.name),
+        ...(detail ? { detail: sanitizeDisplayText(detail) } : {}),
+      };
+    })),
+    ...view.switches.map((option): PickerItem => ({
+      id: `${OPTION_ITEM}${JSON.stringify([option.id, !option.isOn])}`,
+      label: `${sanitizeDisplayText(option.name)}: ${option.isOn ? 'on' : 'off'}`,
+      category: 'On or off',
+      ...(option.detail ? { detail: sanitizeDisplayText(option.detail) } : {}),
+    })),
+  ];
+}
+
+/**
+ * Sets what a line of that screen stands for and gives the session as it is then. Throws, with the reason,
+ * for a line that cannot be picked now.
+ */
+async function setPickedOption(client: Client, session: AnsweredSession, view: ModelOptionsView, item: PickerItem): Promise<AnsweredSession> {
+  if (!item.id.startsWith(OPTION_ITEM)) return session;
+  const [id, value] = JSON.parse(item.id.slice(OPTION_ITEM.length)) as [string, string | boolean | null];
+  const group = view.groups.find((known) => known.id === id);
+  const blocked = group?.blocked ?? group?.rows.find((row) => row.value === value)?.blocked;
+  if (blocked) throw new Error(blocked);
+  const options = await chooseModelOption((method, params) => client.call(method, params), session.id, id, value);
+  return { ...session, options: [...(options ?? [])] };
+}
+
+/** Shows the options of a session's model on one screen, which comes back after each change until it is closed. */
+export async function pickModelOptions(ui: {
+  readonly client: Client;
+  readonly session: AnsweredSession;
+  readonly autonomyLevel: AutonomyLevel;
+  /** Shows the screen; nothing when it is closed or its session has gone. */
+  readonly pick: (title: string, items: readonly PickerItem[], selectedIndex: number) => Promise<PickerItem | null>;
+  readonly say: (line: string) => void;
+}): Promise<void> {
+  const { client, autonomyLevel, pick, say } = ui;
+  let { session } = ui;
+  let selectedIndex = 0;
+  for (;;) {
+    const view = await loadSessionOptions(client, session, autonomyLevel);
+    if (!view) {
+      say('This model has no options to choose from');
+      return;
+    }
+    const items = optionItems(view);
+    const picked = await pick('Model options', items, selectedIndex);
+    if (!picked) return;
+    selectedIndex = Math.max(0, items.indexOf(picked));
+    try {
+      session = await setPickedOption(client, session, view, picked);
+    } catch (err) {
+      say(sanitizeDisplayText(err instanceof Error ? err.message : String(err)));
+    }
+  }
+}
+
 /** The thinking levels to choose from in a session, the one in use marked. */
 export async function effortItems(client: Client, session: AnsweredSession): Promise<PickerItem[]> {
-  const program = programOf(session);
-  if (!program) return REASONING_EFFORTS.map((level) => ({ id: level, label: level, category: 'Effort' }));
-  let list: ProgramModels | undefined;
-  await new Promise<void>((resolve) => {
-    void loadPrograms(client, program, (next) => {
-      list = next;
-      if (next.models.length > 0) resolve();
-    }).then(resolve, () => resolve());
-  });
-  const model = findProgramModel(list?.models ?? [], session.model);
-  const current = programEffort(model, list?.effort);
-  return programEffortLevels(list, session.model).map((level) => ({
-    id: level,
-    label: `${sanitizeDisplayText(effortLevelLabel(model, level))}${level === current ? ' ✓' : ''}`,
+  if (!programOf(session)) return REASONING_EFFORTS.map((level) => ({ id: level, label: level, category: 'Effort' }));
+  const group = (await loadSessionOptions(client, session))?.groups.find(({ id }) => id === THINKING_OPTION);
+  if (group?.blocked) throw new Error(group.blocked);
+  return (group?.rows ?? []).map((row) => ({
+    id: row.value ?? LEFT_TO_PROGRAM,
+    label: `${sanitizeDisplayText(row.label)}${row.isOn ? ' ✓' : ''}`,
     category: 'Effort',
   }));
 }
 
 export async function setSessionEffort(client: Client, session: AnsweredSession, level: string): Promise<void> {
-  const program = programOf(session);
-  if (program) await chooseProgramEffort((method, params) => client.call(method, params), program, level);
+  if (programOf(session)) await chooseModelOption((method, params) => client.call(method, params), session.id, THINKING_OPTION, level);
   else await client.call('settings.set', { key: 'model.reasoningEffort', value: level });
 }

@@ -51,8 +51,6 @@ function sanitizePromptMetadata(prompt: OneUseSecretPromptRecord): OneUseSecretP
     ...(prompt.turnId !== undefined ? { turnId: prompt.turnId } : {}),
     label: prompt.label,
     ...(prompt.description !== undefined ? { description: prompt.description } : {}),
-    ...(prompt.allowedToolName !== undefined ? { allowedToolName: prompt.allowedToolName } : {}),
-    ...(prompt.allowedHost !== undefined ? { allowedHost: prompt.allowedHost } : {}),
     status: prompt.status,
     expiresAt: prompt.expiresAt,
     createdAt: prompt.createdAt,
@@ -81,14 +79,9 @@ export function getSecretPromptRow(tui: TuiSessionState): SecretPromptRow | unde
       inField: true,
     };
   }
-  const about = [
-    prompt.description ?? '',
-    prompt.allowedToolName ? `only for ${prompt.allowedToolName}` : '',
-    prompt.allowedHost ? `only for ${prompt.allowedHost}` : '',
-  ].filter(Boolean).map(sanitizeDisplayText).join(' · ');
   return {
     title: 'Secret wanted',
-    text: about ? `${label} · ${about}` : label,
+    text: prompt.description ? `${label} · ${sanitizeDisplayText(prompt.description)}` : label,
     controls: [{ id: 'field', key: fieldKey, label: 'type it' }],
     inField: false,
   };

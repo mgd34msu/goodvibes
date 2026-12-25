@@ -1,9 +1,4 @@
-export { sanitizeTerminalOutput } from './sanitizer.ts';
-export {
-  applyStreamingChunkRedaction,
-  flushStreamingChunkRedaction,
-  type PtyStreamingRedactionState,
-} from './stream-redactor.ts';
+export { sanitizeTerminalOutput, stripDangerousTerminalEscapesStreaming } from './sanitizer.ts';
 export {
   resolveIsolatedPosixLeaderSessionId,
   selectBsdSessionOrphansFromRows,

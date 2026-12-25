@@ -60,7 +60,6 @@ export interface BrowserControllerHost {
   readonly fetchImpl: BrowserFetchLike;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;

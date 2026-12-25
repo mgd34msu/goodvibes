@@ -587,8 +587,9 @@ export async function handleDaemonManagementCommand(input: {
       for (const group of groupProgramModels(list?.models ?? [])) {
         if (group.name) out(`${sanitizeDisplayText(group.name)}:\n`);
         for (const model of group.models) {
-          const levels = model.effortLevels?.length ? `  [${model.effortLevels.join(', ')}]` : '';
-          out(`${sanitizeDisplayText(model.id).padEnd(34)} ${sanitizeDisplayText(`${model.displayName}${levels}`)}\n`);
+          const options = (model.options ?? []).map((option) =>
+            option.kind === 'choice' ? `${option.name}: ${option.choices.map(({ name }) => name).join(', ')}` : option.name);
+          out(`${sanitizeDisplayText(model.id).padEnd(34)} ${sanitizeDisplayText(`${model.displayName}${options.length > 0 ? `  [${options.join('; ')}]` : ''}`)}\n`);
         }
       }
       if (list?.problem) errOut(`${sanitizeDisplayText(list.problem.message)}${list.models.length > 0 ? ' This is the last list it gave.' : ''}\n`);

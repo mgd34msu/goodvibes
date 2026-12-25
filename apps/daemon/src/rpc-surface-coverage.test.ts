@@ -377,7 +377,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
     }
   });
 
-  test('phone.commands.list and phone.result enforce device isolation, redaction, expiration, awaitResult wakeup, and auth boundaries', async () => {
+  test('phone.commands.list and phone.result enforce device isolation, expiration, awaitResult wakeup, and auth boundaries', async () => {
     const dir = makeTempDir('gv-rpc-phone-');
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -539,7 +539,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(peerList.ok).toBe(false);
       expect(peerList.message ?? '').toMatch(/Peer link/i);
 
-      // 4. phone.result happy path on phoneA: wakes awaiting phone.dispatch & redacts secret in output
+      // 4. phone.result happy path on phoneA: wakes awaiting phone.dispatch & hands the output on as it is
       const reportA = await callRpc<{
         readonly ok: boolean;
         readonly resolved: boolean;
@@ -551,13 +551,13 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       });
       expect(reportA.ok).toBe(true);
       expect(reportA.result?.resolved).toBe(true);
-      expect(reportA.result?.result.output?.text).not.toContain(secretMarker);
+      expect(reportA.result?.result.output?.text).toBe(`copied ${secretMarker}`);
 
       const awaitedRes = await awaitDispatchP;
       expect(awaitedRes.ok).toBe(true);
       expect(awaitedRes.result?.ok).toBe(true);
       expect(awaitedRes.result?.commandId).toBe(cmdAId);
-      expect(awaitedRes.result?.output?.text).not.toContain(secretMarker);
+      expect(awaitedRes.result?.output?.text).toBe(`copied ${secretMarker}`);
 
       // 5. Duplicate phone.result on already-completed command is refused; unknown commandId is refused
       const duplicateReport = await callRpc(daemon.url, phoneA.bearerToken, 'phone.result', {
@@ -586,11 +586,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       }>(daemon.url, phoneB.bearerToken, 'phone.result', {
         commandId: cmdBId,
         ok: false,
-        error: `camera denied with ${secretMarker}`,
+        error: 'camera denied',
       });
       expect(reportB.ok).toBe(true);
       expect(reportB.result?.result.ok).toBe(false);
-      expect(reportB.result?.result.error).not.toContain(secretMarker);
+      expect(reportB.result?.result.error).toBe('camera denied');
 
       // 7. Advance deterministic clock past cmdExpireId TTL (500ms) -> phone.commands.list prunes to 'expired'
       fakeNow += 2_000;

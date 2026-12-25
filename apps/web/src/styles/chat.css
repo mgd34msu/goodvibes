@@ -511,6 +511,14 @@
   transition: background var(--motion-fast) ease-out, color var(--motion-fast) ease-out;
 }
 
+/* On a phone the options are reached from the model sheet, and the model's button names them. */
+.gv-model-options-inline { display: none; }
+
+@media (max-width: 720px) {
+  .gv-composer-options-btn { display: none; }
+  .gv-model-options-inline { display: inline-flex; align-items: center; gap: 3px; color: var(--text-3); }
+}
+
 .gv-composer-model-btn:hover {
   background: var(--surface-2);
   color: var(--text);

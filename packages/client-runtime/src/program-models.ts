@@ -5,11 +5,8 @@
 import {
   acpModel,
   acpSelection,
-  effortSettingKey,
   findProgramModel,
   modelSettingKey,
-  offeredEffort,
-  REASONING_EFFORTS,
   type DriverId,
   type ProgramModel,
   type ProgramModels,
@@ -54,6 +51,14 @@ export async function loadProgramModels(
   onList(list, false);
 }
 
+/** The program's last list, however old. The program is only asked when it never gave one. */
+export async function lastProgramModels(call: ProgramRpcCall, program: ProgramChoice): Promise<ProgramModels> {
+  const params = programParams(program);
+  const saved = await call('drivers.models', { ...params, saved: true }) as ProgramModels;
+  if (saved.checkedAt !== undefined || saved.problem) return saved;
+  return await call('drivers.models', params, { timeoutMs: PROGRAM_MODELS_TIMEOUT_MS }) as ProgramModels;
+}
+
 export interface ProgramModelGroup {
   /** Whose models these are, for a program that offers several providers' models. */
   readonly name?: string | undefined;
@@ -83,35 +88,17 @@ export function unlistedProgramModel(list: ProgramModels | undefined, model: str
 }
 
 /**
- * The thinking levels to choose from: the model's own; all that the program's models have while it doesn't
- * say which one runs; and GoodVibes' when it gives none at all.
+ * Sets a conversation's model and keeps it for this program; without one, the program's own default runs.
+ * Gives a line on what was set for the earlier model and the new one does not have.
  */
-export function programEffortLevels(list: ProgramModels | undefined, model: string | undefined): readonly string[] {
-  const models = list?.models ?? [];
-  const listed = findProgramModel(models, model);
-  if (listed) return listed.effortLevels ?? [];
-  // The longest list first, so that the levels stay in the program's order.
-  const levels = models.map(({ effortLevels = [] }) => effortLevels).sort((a, b) => b.length - a.length).flat();
-  return levels.length > 0 ? [...new Set(levels)] : REASONING_EFFORTS;
-}
-
-/** The thinking level a model runs at when `effort` is asked for. */
-export function programEffort(model: ProgramModel | undefined, effort: string | undefined): string | undefined {
-  return offeredEffort(effort, model?.effortLevels) ?? model?.defaultEffort;
-}
-
-/** Sets a conversation's model and keeps it for this program; without one, the program's own default runs. */
 export async function chooseProgramModel(
   call: ProgramRpcCall,
   sessionId: string,
   program: ProgramChoice,
   modelId: string | undefined,
-): Promise<void> {
+): Promise<string | undefined> {
   const model = program.driverId === 'acp' && program.acpAgentId ? acpModel(program.acpAgentId, modelId) : modelId ?? null;
-  await call('session.update', { sessionId, model });
+  const { notice } = await call('session.update', { sessionId, model }) as { readonly notice?: string };
   await call('settings.set', { key: modelSettingKey(program.driverId, program.acpAgentId), value: modelId ?? null });
-}
-
-export async function chooseProgramEffort(call: ProgramRpcCall, program: ProgramChoice, effort: string): Promise<void> {
-  await call('settings.set', { key: effortSettingKey(program.driverId, program.acpAgentId), value: effort });
+  return notice;
 }

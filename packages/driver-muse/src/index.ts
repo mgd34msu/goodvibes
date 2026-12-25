@@ -19,7 +19,6 @@ import {
   NdjsonLineBuffer,
   COMPACT_COMMAND,
   isCompactCommand,
-  offeredEffort,
   partitionWorkspaceBinds,
   answerValues,
   askQuestions,
@@ -35,8 +34,10 @@ import {
   spawnExternalProgram,
   PROGRAM_STOP_GRACE_MS,
   SteerNotPossibleError,
+  usableChoice,
   type AgentDriver,
   type DriverApprovalRequest,
+  type DriverChoice,
   type DriverModelInfo,
   type DriverModelList,
   type DriverSession,
@@ -435,6 +436,7 @@ export class MuseAgentDriver implements AgentDriver {
     const streamAbort = new AbortController();
     let museSessionId = '';
     let activeModel = sessionOpts.model;
+    let chosen: DriverChoice = sessionOpts;
     /** Muse's models, read when a thinking level is chosen: only they say which levels there are. */
     let models: readonly DriverModelInfo[] = [];
     let pendingAbortedTurnStarts = 0;
@@ -668,6 +670,12 @@ export class MuseAgentDriver implements AgentDriver {
           reject(writeRes.error);
         }
       });
+    };
+
+    const readModels = async (): Promise<void> => {
+      const { reasoningEffort } = chosen;
+      if (!reasoningEffort || reasoningEffort === 'none' || models.length > 0) return;
+      models = museModels(await request('model/list', {}, 5_000).catch(() => null));
     };
 
     const evaluateMuseApproval = async (approvalId: string, params: Record<string, unknown>): Promise<{
@@ -1519,9 +1527,7 @@ export class MuseAgentDriver implements AgentDriver {
           });
         }
       }
-      if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
-        models = museModels(await request('model/list', {}, 5_000).catch(() => null));
-      }
+      await readModels();
       if (disconnected) {
         throw new Error(`Muse CLI disconnected during startup${disconnectSuffix()}`);
       }
@@ -1699,10 +1705,11 @@ export class MuseAgentDriver implements AgentDriver {
               pendingAbortedTurnStarts = Math.max(0, pendingAbortedTurnStarts - 1);
             }
           };
-          const reasoningEffort = offeredEffort(
-            sessionOpts.reasoningEffort,
-            models.find(({ id }) => activeModel !== undefined && normalizeMuseModelId(id) === normalizeMuseModelId(activeModel))?.effortLevels,
+          const { effort: reasoningEffort, refused } = usableChoice(
+            chosen,
+            models.find(({ id }) => activeModel !== undefined && normalizeMuseModelId(id) === normalizeMuseModelId(activeModel))?.options,
           );
+          if (refused.length > 0) safeInvokeCallback(() => { callbacks.onOptionsRefused?.(refused); });
           void request(
             isCompaction ? 'session/compact' : 'turn/start',
             isCompaction ? { sessionId: museSessionId } : {
@@ -1843,7 +1850,11 @@ export class MuseAgentDriver implements AgentDriver {
           input: museInput(prompt, attachments),
         });
       },
-      setModel: async (model: string) => {
+      setOptions: async (next: DriverChoice) => {
+        chosen = next;
+        await readModels();
+      },
+      setModel: async (model: string, next: DriverChoice = chosen) => {
         if (closed || stopping || disconnected) {
           throw new Error(
             disconnected && !closed && !stopping
@@ -1859,6 +1870,8 @@ export class MuseAgentDriver implements AgentDriver {
           model: { modelId: cleanModel, providerId: 'meta' },
         });
         activeModel = model;
+        chosen = next;
+        await readModels();
       },
       interrupt: async () => {
         if (closed || stopping || disconnected) {

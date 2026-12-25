@@ -2,7 +2,6 @@
  * Remote keep-awake policy engine, bounded-TTL lease store (max 24h, `.unref()`'d
  * auto-expiry timer), and battery/AC policy enforcement.
  */
-import { redactLocalText } from '@goodvibes/redaction';
 import type {
   KeepAwakeCondition,
   KeepAwakeLease,
@@ -141,8 +140,7 @@ export class KeepAwakeLeaseStore {
     }
 
     const id = input.leaseId?.trim() || 'operator:manual';
-    const rawReason = input.reason?.trim() || 'GoodVibes keep-awake lease';
-    const cleanReason = redactLocalText(rawReason);
+    const reason = input.reason?.trim() || 'GoodVibes keep-awake lease';
     const source = input.source?.trim() || 'manual';
     const requestedTtl = input.ttlMs ?? this.defaultTtlMs;
     if (!Number.isFinite(requestedTtl) || requestedTtl <= 0) {
@@ -172,7 +170,7 @@ export class KeepAwakeLeaseStore {
 
     const lease: KeepAwakeLease = {
       id,
-      reason: cleanReason,
+      reason,
       source,
       createdAt: existing?.createdAt ?? nowMs,
       updatedAt: nowMs,

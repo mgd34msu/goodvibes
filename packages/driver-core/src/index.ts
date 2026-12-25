@@ -1,15 +1,14 @@
 import { resolve } from 'node:path';
-import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId,DriverStatusRecord, PermissionMode,ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
+import type { DriverChoice } from './model-choice.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
 import type { SignInRun } from './sign-in-flow.ts';
-export { redactLocalText };
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
   ProgramSetups,
@@ -23,15 +22,17 @@ export { runCommand, type CommandResult, type CommandRunner } from './run-comman
 export { saveJsonFile } from './json-file.ts';
 export {
   isListedModel,
-  mergeSessionModels,
+  mergeSessionList,
   noteListedModels,
   ProgramSignInNeededError,
   readStoredModels,
+  readStoredOptions,
   type DriverModelList,
 } from './program-models.ts';
 export { COMPACT_COMMAND, isCompactCommand, programCommand, type DriverCommand } from './commands.ts';
 export { displayPath } from './tool-display.ts';
-export { offeredEffort } from '@goodvibes/contracts';
+export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
+export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
 export { readTaskList, showTaskList } from './task-list.ts';
 export { attachedImages, withAttachmentPaths, type AttachedImage } from './attachments.ts';
@@ -230,6 +231,8 @@ export interface DriverTurnCallbacks {
   readonly onRetry?: ((retry: DriverRetry) => void) | undefined;
   /** The program goes on with another model than the one picked; `model` is its name on the program's list. */
   readonly onModelSwitched?: ((model: string) => void) | undefined;
+  /** The model does not have these choices, or the program refused them: the message went without them. */
+  readonly onOptionsRefused?: ((refused: readonly OptionValue[]) => void) | undefined;
   /** The program shortens its conversation to a summary, because it is full or was told to. */
   readonly onCompaction?: ((state: 'running' | 'done' | 'failed', reason?: string) => void) | undefined;
   /**
@@ -264,7 +267,7 @@ export interface DriverHistoryMessage {
   readonly content: string;
 }
 
-export interface DriverSessionOptions {
+export interface DriverSessionOptions extends DriverChoice {
   readonly sessionId: string;
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
@@ -276,8 +279,6 @@ export interface DriverSessionOptions {
   readonly permissionMode?: PermissionMode | undefined;
   /** The level an external program gets as its own mode; absent means Low. */
   readonly autonomyLevel?: AutonomyLevel | undefined;
-  /** One of GoodVibes' thinking levels, or one the program has for this model. */
-  readonly reasoningEffort?: string | undefined;
   readonly systemPrompt?: string | undefined;
   readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
@@ -292,6 +293,8 @@ export interface DriverSessionOptions {
   readonly resumeHeadId?: string | undefined;
   /** The name a reopened conversation has in the program. */
   readonly resumeTitle?: string | undefined;
+  /** The mode of its own the program was in before GoodVibes set another one in this conversation. */
+  readonly resumeMode?: string | undefined;
   /** What the attachments in a reopened conversation take of what the model accepts. */
   readonly resumeAttached?: DriverAttachedSize | undefined;
   /** Work that ended with the program that had the conversation before; the next prompt says so. */
@@ -359,14 +362,23 @@ export interface DriverSession {
    * `attachments` go only to an outside program; the prompt already names the file of each. `isTyped`:
    * the user wrote it just now, so it does not wait for a command that is running.
    */
-  steer?(prompt: string, attachments?: readonly AttachmentRecord[], isTyped?: boolean): Promise<void>;
+  steer?(
+    prompt: string,
+    attachments?: readonly AttachmentRecord[],
+    isTyped?: boolean,
+    /** What is set for the model now, for a program that takes a new speed with a steer. */
+    options?: readonly OptionValue[],
+  ): Promise<void>;
   /**
    * The user's Stop: ends the running reply or, when none runs, what the program works on by itself.
    * The stopped turn settles once that has really ended. `isForced`: Stop was pressed again meanwhile,
    * so the program is ended without waiting for it.
    */
   interrupt(options?: { readonly isForced?: boolean | undefined }): Promise<void>;
-  setModel?(model: string): Promise<void>;
+  /** `chosen` is what is set for the new model, for a session that has `setOptions`. */
+  setModel?(model: string, chosen?: DriverChoice): Promise<void>;
+  /** Takes over all that is set for the model with the next message. */
+  setOptions?(chosen: DriverChoice): Promise<void>;
   /** The user renamed the session. */
   setTitle?(title: string): Promise<void>;
   readonly setReasoningEffort?:((effort: string | undefined) => Promise<void> | void) | undefined;
@@ -410,6 +422,8 @@ export interface DriverResumeState {
   readonly headId?: string | undefined;
   /** Passed back as `resumeTitle`. */
   readonly title?: string | undefined;
+  /** Passed back as `resumeMode`. */
+  readonly mode?: string | undefined;
   /** Passed back as `resumeAttached`. */
   readonly attached?: DriverAttachedSize | undefined;
   /** Passed back as `resumeBackgroundWork`: what the program works on by itself, or was not yet told it lost. */

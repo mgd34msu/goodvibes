@@ -663,21 +663,19 @@ describe('dynamic MCP workspaceRoot binding & policy pinning', () => {
     }
   });
 
-  test('normalizes trailing slashes without false conflicts, auto-pins single-project defaults, rejects pinned batch mutations, and redacts resolver exceptions', async () => {
+  test('normalizes trailing slashes without false conflicts, auto-pins single-project defaults, rejects pinned batch mutations, and fails closed on resolver exceptions', async () => {
     const wsA = makeTempDir('gv-mcp-edge-a-');
     const wsB = makeTempDir('gv-mcp-edge-b-');
     try {
-      const secretToken = 'super-secret-resolver-token-9988';
       const { recorded, tools } = createRecordingHarness();
       let shouldThrow = false;
       let forcePath: string | undefined;
 
       const handler = createUniversalHttpMcpHandler({
         tools,
-        secretValuesProvider: () => [secretToken],
         resolveHttpWorkspaceRoot: (req, session) => {
           if (shouldThrow) {
-            throw new Error(`database failed with ${secretToken}`);
+            throw new Error('database failed');
           }
           const hdr = req.headers.get('x-workspace-override');
           if (hdr) return { ok: true, workspaceRoot: hdr, projectId: 'proj-other' };
@@ -729,7 +727,7 @@ describe('dynamic MCP workspaceRoot binding & policy pinning', () => {
       const mutateBatchJson = (await mutateBatch.json()) as { error?: { code?: number } };
       expect(mutateBatchJson.error?.code).toBe(MCP_ERROR_CODES.INVALID_PARAMS);
 
-      // Thrown error from resolver fails closed and redacts secret values
+      // Thrown error from resolver fails closed
       shouldThrow = true;
       const errCall = await handler.handle(postJsonRpc(
         'http://127.0.0.1/mcp',
@@ -737,9 +735,8 @@ describe('dynamic MCP workspaceRoot binding & policy pinning', () => {
         { 'Mcp-Session-Id': sid, 'MCP-Protocol-Version': '2025-03-26' },
       ));
       expect(errCall.status).toBe(500);
-      const errJson = (await errCall.json()) as { error?: { code?: number; message?: string } };
+      const errJson = (await errCall.json()) as { error?: { code?: number } };
       expect(errJson.error?.code).toBe(MCP_ERROR_CODES.INTERNAL_ERROR);
-      expect(errJson.error?.message).not.toContain(secretToken);
       expect(recorded.execute).toHaveLength(1);
 
       handler.close();

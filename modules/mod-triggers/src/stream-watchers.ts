@@ -1,12 +1,6 @@
 import { createHash } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { SafeRegex } from '@goodvibes/sandbox';
-import {
-  compileSafeTriggerRegex,
-  looksLikeJsonPayload,
-  MAX_TRIGGER_PAYLOAD_CHARS,
-  redactPayloadForExtraction,
-} from './extract.ts';
+import { compileSafeTriggerRegex, MAX_TRIGGER_PAYLOAD_CHARS, payloadForExtraction } from './extract.ts';
 
 export interface StreamWatcherConfig {
   readonly id: string;
@@ -16,7 +10,6 @@ export interface StreamWatcherConfig {
   readonly dedupTtlMs?: number | undefined;
   readonly maxQueue?: number | undefined;
   readonly maxLineChars?: number | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export interface StreamLineEvent {
@@ -50,7 +43,6 @@ export class StreamLineProcessor {
   private readonly dedupTtlMs: number;
   private readonly maxQueue: number;
   private readonly maxLineChars: number;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private carry = '';
   private discardingOversizedLine = false;
   private readonly dedupSeen = new Map<string, number>();
@@ -64,8 +56,7 @@ export class StreamLineProcessor {
 
   constructor(config: StreamWatcherConfig) {
     this.id = config.id;
-    this.getExtraSecrets = config.getExtraSecrets;
-    this.eventType = redactLocalText(config.eventType.trim(), config.getExtraSecrets?.());
+    this.eventType = config.eventType.trim();
     this.matchRe = config.matchPattern ? compileSafeTriggerRegex(config.matchPattern, 'Stream matchPattern') : null;
     this.excludeRe = config.excludePattern ? compileSafeTriggerRegex(config.excludePattern, 'Stream excludePattern') : null;
     const rawDedupTtl = config.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
@@ -109,7 +100,7 @@ export class StreamLineProcessor {
     }
 
     let truncated = forceTruncated || clean.length > MAX_TRIGGER_PAYLOAD_CHARS;
-    let line = redactPayloadForExtraction(clean, this.getExtraSecrets?.());
+    let line = payloadForExtraction(clean);
     if (line.length > this.maxLineChars) {
       line = line.slice(0, this.maxLineChars);
       truncated = true;
@@ -168,12 +159,7 @@ export class StreamLineProcessor {
       this.processCompleteLine(part, now);
     }
     if (this.carry.length > this.maxLineChars * 2) {
-      if (looksLikeJsonPayload(this.carry)) {
-        this.processCompleteLine('[OVERSIZED_JSON_REDACTED]', now, true);
-      } else {
-        const redactedCarry = redactPayloadForExtraction(this.carry, this.getExtraSecrets?.());
-        this.processCompleteLine(redactedCarry.slice(0, this.maxLineChars), now, true);
-      }
+      this.processCompleteLine(this.carry.slice(0, this.maxLineChars), now, true);
       this.carry = '';
       this.discardingOversizedLine = true;
     }

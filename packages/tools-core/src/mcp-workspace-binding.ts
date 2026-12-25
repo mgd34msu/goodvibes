@@ -1,5 +1,4 @@
 import { resolve } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { ToolRunOutput } from './index.ts';
 import { MCP_ERROR_CODES } from './mcp/protocol.ts';
 
@@ -228,12 +227,10 @@ export async function resolveOperatorWorkspaceRoot(
     readonly additionalWorkspaceRoots?: readonly string[] | undefined;
     readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
     readonly resolveWorkspaceRoot?: McpWorkspaceResolver | undefined;
-    readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   },
   ctx: McpRequestContext | undefined,
   method: string,
 ): Promise<McpWorkspaceResolution> {
-  const extraSecrets = options.secretValuesProvider?.();
   if (options.resolveWorkspaceRoot) {
     try {
       const resolved = await options.resolveWorkspaceRoot(ctx ?? {}, method);
@@ -241,7 +238,7 @@ export async function resolveOperatorWorkspaceRoot(
         return {
           ok: false,
           code: resolved.code,
-          message: redactLocalText(resolved.message, extraSecrets),
+          message: resolved.message,
           ...(resolved.httpStatus !== undefined ? { httpStatus: resolved.httpStatus } : {}),
         };
       }
@@ -269,11 +266,10 @@ export async function resolveOperatorWorkspaceRoot(
         ...(projectId !== undefined ? { projectId } : {}),
       };
     } catch (err) {
-      const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
       return {
         ok: false,
         code: MCP_ERROR_CODES.INTERNAL_ERROR,
-        message: `Workspace resolution failed: ${msg}`,
+        message: `Workspace resolution failed: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
   }
@@ -352,9 +348,8 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
   readonly method: string | undefined;
   readonly session?: MutableHttpWorkspaceSession | undefined;
   readonly resolveHttpWorkspaceRoot?: McpHttpWorkspaceResolver | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }): Promise<HttpWorkspaceResolutionOutcome> {
-  const { req, method, session, resolveHttpWorkspaceRoot, secretValuesProvider } = params;
+  const { req, method, session, resolveHttpWorkspaceRoot } = params;
   if (!resolveHttpWorkspaceRoot) {
     return { action: 'proceed' };
   }
@@ -370,18 +365,16 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
     return { action: 'proceed' };
   }
 
-  const extraSecrets = secretValuesProvider?.();
   const sessionState = toHttpWorkspaceSessionState(session);
   const methodLabel = method ?? '';
   let resolved: McpWorkspaceResolution;
   try {
     resolved = await resolveHttpWorkspaceRoot(req, sessionState, methodLabel);
   } catch (err) {
-    const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
     resolved = {
       ok: false,
       code: MCP_ERROR_CODES.INTERNAL_ERROR,
-      message: `Workspace resolution failed: ${msg}`,
+      message: `Workspace resolution failed: ${err instanceof Error ? err.message : String(err)}`,
       httpStatus: 500,
     };
   }
@@ -437,7 +430,6 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
     }
   }
 
-  const safeMessage = redactLocalText(resolved.message, extraSecrets);
   const httpStatus = resolved.httpStatus ?? 400;
   if (isPinned) {
     return {
@@ -445,7 +437,7 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
       reason: requiresWorkspace ? 'resolution-failed' : 'mutation',
       httpStatus,
       code: resolved.code,
-      message: safeMessage,
+      message: resolved.message,
     };
   }
   if (requiresWorkspace) {
@@ -454,7 +446,7 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
       reason: 'resolution-failed',
       httpStatus,
       code: resolved.code,
-      message: safeMessage,
+      message: resolved.message,
     };
   }
   return { action: 'proceed' };
@@ -557,7 +549,6 @@ export async function runHttpMcpWorkspaceBatch(params: {
   readonly touchSession?: ((session: MutableHttpWorkspaceSession) => void) | undefined;
   readonly recheckAuth: () => Promise<boolean>;
   readonly resolveHttpWorkspaceRoot?: McpHttpWorkspaceResolver | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly handleMessage: (raw: unknown, ctx: McpRequestContext) => Promise<JsonRpcResponse | undefined>;
   readonly sessionMissingResponse: () => Response;
   readonly includeSessionIdOnReject?: boolean | undefined;
@@ -582,7 +573,6 @@ export async function runHttpMcpWorkspaceBatch(params: {
       method: extractJsonRpcMethod(item),
       session: currentSession,
       resolveHttpWorkspaceRoot: params.resolveHttpWorkspaceRoot,
-      secretValuesProvider: params.secretValuesProvider,
     });
     if (wsOutcome.action === 'reject') {
       if (wsOutcome.reason === 'mutation') {

@@ -1,5 +1,4 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from './json-schema.ts';
 import { booleanValueBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, paramFillBattery, withBatteryAbortSignal } from './batteries.ts';
 
@@ -582,7 +581,6 @@ export async function repairToolCall(
   schema: JsonSchemaObject | undefined,
   options?: {
     readonly judgmentPort?: JudgmentPort | undefined;
-    readonly secretValues?: readonly string[] | undefined;
     readonly signal?: AbortSignal | undefined;
   },
 ): Promise<AutoRepairResult> {
@@ -610,7 +608,6 @@ export async function repairToolCall(
         if (options.signal?.aborted) break;
         if (FORBIDDEN_PROTO_KEYS.has(item.key)) continue;
         try {
-          const redactedRaw = redactLocalText(item.raw, options.secretValues);
           const run = await withBatteryAbortSignal(
             options.signal,
             DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
@@ -620,7 +617,7 @@ export async function repairToolCall(
                 {
                   tool: toolName,
                   param: item.key,
-                  raw: redactedRaw,
+                  raw: item.raw,
                 },
                 { site: 'tools-core.auto-repair.boolean', signal },
               ),
@@ -628,7 +625,7 @@ export async function repairToolCall(
           const reading = run.readings.value;
           if (reading.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
             if (setSafeOwnProp(item.target, item.key, reading.choice === 'true')) {
-              const displayRaw = redactedRaw.length > 120 ? `${redactedRaw.slice(0, 120)}...` : redactedRaw;
+              const displayRaw = item.raw.length > 120 ? `${item.raw.slice(0, 120)}...` : item.raw;
               repairs.push(`Semantically coerced '${item.key}' ('${displayRaw}') -> ${reading.choice}`);
             }
           }
@@ -664,8 +661,8 @@ export async function repairToolCall(
               options.judgmentPort!,
               {
                 tool: toolName,
-                original: redactLocalText(safeJsonStringifyBounded(rawArgs), options.secretValues),
-                repaired: redactLocalText(safeJsonStringifyBounded(candidate), options.secretValues),
+                original: safeJsonStringifyBounded(rawArgs),
+                repaired: safeJsonStringifyBounded(candidate),
               },
               { site: 'tools-core.auto-repair.param-fill', signal },
             ),

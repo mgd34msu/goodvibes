@@ -272,7 +272,7 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   ].join('\n'),
   sessions: [
     'goodvibes sessions [list|show <id>|export <id> [markdown|json]|resume <id>] [--json]',
-    'Inspect, export (redacted), or resume persisted WAL SQLite sessions.',
+    'Inspect, export, or resume persisted WAL SQLite sessions.',
   ].join('\n'),
   auth: [
     'goodvibes auth [status|set <KEY> [--stdin]|delete <KEY> [--yes]|login github-copilot|poll github-copilot <codeId>]',

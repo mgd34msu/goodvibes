@@ -1267,7 +1267,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
     }
   });
 
-  test('regression: MemoryUsageTracker.onTurnCompleted and MemoryStore.hybridSearch redact local text before invoking judgmentPort rerank', async () => {
+  test('MemoryUsageTracker.onTurnCompleted and MemoryStore.hybridSearch ask the judgmentPort', async () => {
     const db = new Database(':memory:');
     try {
       const store = new MemoryStore(db);
@@ -1277,7 +1277,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         title: 'Deployment guide alpha',
         content: 'Use staged rollouts for deployment pipeline safety checks.',
       });
-      const memB = store.save({
+      store.save({
         scope: 'project',
         scopeId: 'proj-r4',
         title: 'Deployment guide beta',
@@ -1287,7 +1287,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const capturedStates: unknown[] = [];
       let seq = 0;
       const stubPort: JudgmentPort = {
-        model: 'stub-r4-redact',
+        model: 'stub-r4',
         recorder: {
           recordReadings: () => {},
           recordAction: () => {},
@@ -1312,8 +1312,8 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
             }
           }
           return {
-            requestedModel: 'stub-r4-redact',
-            model: 'stub-r4-redact',
+            requestedModel: 'stub-r4',
+            model: 'stub-r4',
             answers: answers as JudgmentResult<Q>['answers'],
             usage: { inputTokens: 10, outputTokens: 2 },
             latencyMs: 1,
@@ -1323,34 +1323,19 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         },
       };
 
-      // Dynamically assembled synthetic secret tokens so no real credential literal exists in source
-      const syntheticPat = ['ghp', '_', 'A'.repeat(36)].join('');
-      const syntheticJwt = [
-        'eyJhbGciOiJIUzI1NiJ9',
-        'eyJzdWIiOiIxMjM0NTY3ODkwIn0',
-        'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
-      ].join('.');
-
-      // 1. MemoryUsageTracker.onTurnCompleted redacts assistantResponse before rerank
+      // 1. MemoryUsageTracker.onTurnCompleted asks about the memories the turn was given
       const tracker = new MemoryUsageTracker({
         store,
         judgmentPort: () => stubPort,
       });
-      tracker.onComposed('turn_r4_redact', [memA.id]);
-      const usageRes = await tracker.onTurnCompleted(
-        'turn_r4_redact',
-        `Applied deployment guide alpha using token ${syntheticPat} and bearer ${syntheticJwt}`,
-      );
+      tracker.onComposed('turn_r4', [memA.id]);
+      const usageRes = await tracker.onTurnCompleted('turn_r4', 'Applied deployment guide alpha');
       expect(usageRes.assessed).toEqual([memA.id]);
       expect(capturedStates.length).toBeGreaterThan(0);
-      const trackerPayload = JSON.stringify(capturedStates);
-      expect(trackerPayload).not.toContain(syntheticPat);
-      expect(trackerPayload).not.toContain(syntheticJwt);
-      expect(trackerPayload).toContain('[REDACTED');
 
-      // 2. MemoryStore.hybridSearch redacts query before rerank
+      // 2. MemoryStore.hybridSearch reranks what it found
       capturedStates.length = 0;
-      const hits = await store.hybridSearch(`deployment guide ${syntheticPat} ${syntheticJwt}`, {
+      const hits = await store.hybridSearch('deployment guide', {
         scope: 'project',
         scopeId: 'proj-r4',
         limit: 5,
@@ -1358,161 +1343,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       });
       expect(hits.length).toBe(2);
       expect(capturedStates.length).toBeGreaterThan(0);
-      const searchPayload = JSON.stringify(capturedStates);
-      expect(searchPayload).not.toContain(syntheticPat);
-      expect(searchPayload).not.toContain(syntheticJwt);
-      expect(searchPayload).toContain('[REDACTED');
-      expect(memB.id).toBeTruthy();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regressions: redactLocalText runs BEFORE slicing on usage tracker, hybridSearch, reviewQueue, and consolidateAsync judgmentPort payloads', async () => {
-    const db = new Database(':memory:');
-    try {
-      const store = new MemoryStore(db);
-      const memA = store.save({
-        scope: 'project',
-        scopeId: 'proj-r5',
-        title: 'Rollout checklist alpha',
-        content: 'Canary rollout checklist verification procedure for production services.',
-        reviewState: 'stale',
-        confidence: 60,
-      });
-      const memB = store.save({
-        scope: 'project',
-        scopeId: 'proj-r5',
-        title: 'Rollout checklist beta',
-        content: 'Canary rollout checklist verification procedure for production services and alerts.',
-        reviewState: 'stale',
-        confidence: 55,
-      });
-
-      // Dynamically assembled synthetic secrets so zero credential literals exist in source
-      const syntheticPat = ['ghp', '_', 'D'.repeat(36)].join('');
-      const syntheticJwt = [
-        'eyJhbGciOiJIUzI1NiJ9',
-        'eyJzdWIiOiIxMjM0NTY3ODkwIn0',
-        'E'.repeat(43),
-      ].join('.');
-      const patPrefix = syntheticPat.slice(0, 10);
-      const jwtPrefix = syntheticJwt.slice(0, 20);
-
-      // Overwrite raw DB rows directly to simulate legacy/unredacted records with secrets
-      // crossing both slice offset 300 (reviewQueue) and slice offset 400 (rerank/usageTracker)
-      const rawContentA = [
-        'Canary rollout checklist verification procedure ',
-        'a'.repeat(241),
-        ' ',
-        syntheticPat, // starts at 290, crosses offset 300
-        ' ',
-        'b'.repeat(59),
-        ' ',
-        syntheticJwt, // starts at 391, crosses offset 400
-        ' end alpha',
-      ].join('');
-      const rawContentB = [
-        'Canary rollout checklist verification procedure ',
-        'a'.repeat(241),
-        ' ',
-        syntheticPat, // starts at 290, crosses offset 300
-        ' ',
-        'b'.repeat(59),
-        ' ',
-        syntheticJwt, // starts at 391, crosses offset 400
-        ' end beta',
-      ].join('');
-      db.query('UPDATE mod_memories SET title = ?, content = ? WHERE id = ?').run(
-        `Rollout alpha ${syntheticPat}`,
-        rawContentA,
-        memA.id,
-      );
-      db.query('UPDATE mod_memories SET title = ?, content = ? WHERE id = ?').run(
-        `Rollout beta ${syntheticJwt}`,
-        rawContentB,
-        memB.id,
-      );
-
-      const capturedStates: unknown[] = [];
-      let seq = 0;
-      const stubPort: JudgmentPort = {
-        model: 'stub-r5-redact',
-        recorder: {
-          recordReadings: () => {},
-          recordAction: () => {},
-          recordTruth: () => {},
-        },
-        ask: async <const Q extends Questions>(req: {
-          readonly state: unknown;
-          readonly questions: Q;
-        }): Promise<JudgmentResult<Q>> => {
-          seq += 1;
-          capturedStates.push(req.state);
-          const answers: Record<string, unknown> = {};
-          for (const [key, q] of Object.entries(req.questions)) {
-            if (q.type === 'noul') {
-              answers[key] = { type: 'noul', noul: 0.95 };
-            } else if (q.type === 'choice') {
-              const labels = Object.keys(q.criteria);
-              const pick = labels.find((l) => l === 'keep_a') ?? labels.find((l) => l !== 'none') ?? labels[0]!;
-              const probs: Record<string, number> = {};
-              for (const l of labels) probs[l] = l === pick ? 0.95 : 0.05 / Math.max(1, labels.length - 1);
-              answers[key] = { type: 'choice', choice: pick, confidence: 0.95, probabilities: probs };
-            }
-          }
-          return {
-            requestedModel: 'stub-r5-redact',
-            model: 'stub-r5-redact',
-            answers: answers as JudgmentResult<Q>['answers'],
-            usage: { inputTokens: 10, outputTokens: 2 },
-            latencyMs: 1,
-            requestId: `req_r5_mem_${seq}`,
-            decisionId: `dec_r5_mem_${seq}`,
-          };
-        },
-      };
-
-      const assertNoSecrets = (states: readonly unknown[]): void => {
-        expect(states.length).toBeGreaterThan(0);
-        const serialized = JSON.stringify(states);
-        expect(serialized).not.toContain(syntheticPat);
-        expect(serialized).not.toContain(patPrefix);
-        expect(serialized).not.toContain(syntheticJwt);
-        expect(serialized).not.toContain(jwtPrefix);
-        expect(serialized).toContain('[REDACTED');
-      };
-
-      // 1. MemoryUsageTracker.onTurnCompleted: response crosses offset 3000 + raw DB record crosses offset 400
-      const tracker = new MemoryUsageTracker({ store, judgmentPort: () => stubPort });
-      tracker.onComposed('turn_r5_boundary', [memA.id]);
-      const responseCrossing3000 = `${'r'.repeat(2989)} ${syntheticPat} finished`;
-      const usageRes = await tracker.onTurnCompleted('turn_r5_boundary', responseCrossing3000);
-      expect(usageRes.assessed).toEqual([memA.id]);
-      assertNoSecrets(capturedStates);
-
-      // 2. MemoryStore.hybridSearch: raw DB records cross offset 400
-      capturedStates.length = 0;
-      const hits = await store.hybridSearch('Canary rollout checklist verification procedure', {
-        scope: 'project',
-        scopeId: 'proj-r5',
-        limit: 5,
-        judgmentPort: stubPort,
-      });
-      expect(hits.length).toBe(2);
-      assertNoSecrets(capturedStates);
-
-      // 3. MemoryStore.reviewQueue: raw DB records cross offset 300
-      capturedStates.length = 0;
-      const queue = await store.reviewQueue({ limit: 10, judgmentPort: stubPort });
-      expect(queue.length).toBe(2);
-      assertNoSecrets(capturedStates);
-
-      // 4. MemoryStore.consolidateAsync: duplicateAlignmentBattery + consolidationSurvivorBattery
-      capturedStates.length = 0;
-      await store.consolidateAsync({ scope: 'project', dryRun: true, judgmentPort: stubPort });
-      expect(capturedStates.length).toBeGreaterThanOrEqual(2); // duplicateAlignment + consolidationSurvivor
-      assertNoSecrets(capturedStates);
     } finally {
       db.close();
     }

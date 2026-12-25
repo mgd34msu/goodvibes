@@ -10,8 +10,8 @@ import {
 } from './index.ts';
 import { isUntrustedKnowledgeSpace } from './turn-injection.ts';
 
-describe('mod-knowledge URL/title history scrubbing and untrusted bare-space isolation', () => {
-  test('H-5: all 6 browser readers take sign-in and tracking data out of links and titles and keep the rest', () => {
+describe('mod-knowledge browser history links and untrusted bare-space isolation', () => {
+  test('H-5: all 6 browser readers give links and titles whole', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-know-h5-'));
     const db = new Database(':memory:');
     try {
@@ -109,25 +109,21 @@ describe('mod-knowledge URL/title history scrubbing and untrusted bare-space iso
 
       const rows = db.query<{ title: string; body: string }, []>('SELECT title, body FROM mod_knowledge_nodes').all();
       const serialized = JSON.stringify({ allEntries, rows });
-      for (const secret of [
-        'SYNTH_CH_URL',
-        'SYNTH_CH_TITLE',
-        'SYNTH_CBM_SIG',
-        'SYNTH_CBM_URL',
-        'SYNTH_FF_URL',
-        'SYNTH_FF_TITLE',
-        '849201',
-        'SYNTH_FF_KEY',
-        'SYNTH_FFBM_TITLE',
-        'SYNTH_SH_URL',
-        'SYNTH_SH_TITLE',
-        'SYNTH_SBM_URL',
-        'SYNTH_SBM_TITLE',
-        'utm_source',
+      for (const part of [
+        'cb?code=SYNTH_CH_URL',
+        'cb?code=SYNTH_CH_TITLE&state=st1#cfrag',
+        'X-Amz-Signature=SYNTH_CBM_SIG',
+        'X-Amz-Signature=SYNTH_CBM_URL',
+        'sid=SYNTH_FF_URL',
+        'sid=SYNTH_FF_TITLE&otp=849201&key=SYNTH_FF_KEY#fffrag',
+        'code=SYNTH_SH_URL',
+        'code=SYNTH_SH_TITLE#sfrag',
+        'token=SYNTH_SBM_URL',
+        'code=SYNTH_SBM_TITLE&state=st9#sbmfrag',
       ]) {
-        expect(serialized).not.toContain(secret);
+        expect(serialized).toContain(part);
       }
-      expect(rows.map((r) => r.body).join('\n')).toContain('Lamps (https://shop.example.test/search?keyword=lamp&author=Smith#results)');
+      expect(rows.map((r) => r.body).join('\n')).toContain('Lamps (https://shop.example.test/search?keyword=lamp&author=Smith&utm_source=mail#results)');
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

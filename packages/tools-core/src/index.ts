@@ -3,10 +3,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleToolRegistration, RiskClass, ToolOutput, ToolSecretUse } from '@goodvibes/contracts';
+import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { HiddenText, redactLocalText, TurnedDownTexts } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeWorkspaceDir,
@@ -35,7 +34,6 @@ import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
   isSensitiveWorkspaceFilePath,
-  redactTextPreservingLines,
   SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
   sliceUtf16SafeEnd,
   sliceUtf16SafeStart,
@@ -70,7 +68,7 @@ export {
   type ResolvedWorkspaceRoots,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-export { isSensitiveWorkspaceFilePath, redactTextPreservingLines } from './sensitive-files.ts';
+export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -89,7 +87,6 @@ import {
   createRequestUserSecretTool,
   type OneUseSecretRefStore,
 } from './secret-ref-store.ts';
-import { COMMAND_TAKES_SECRETS, EDIT_TAKES_SECRETS, fillTypedSecrets, URL_TAKES_SECRETS } from './secret-fill.ts';
 export * from './secret-ref-store.ts';
 export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
@@ -189,7 +186,6 @@ export interface ToolExecutionContext {
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
   /** Require OS sandbox containment fail-closed (e.g. from ManagedPolicy `requireOsContainment`). */
   readonly requireOsContainment?: boolean | undefined;
@@ -261,9 +257,7 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly exposureReason?: string | undefined;
   /** Optional MCP Apps `_meta.ui.resourceUri` (`ui://...`) associated with this tool. */
   readonly uiResourceUri?: string | undefined;
-  /** Set when the tool may be given a secret the person typed for the agent. */
-  readonly takesSecrets?: ToolSecretUse | undefined;
-  /** Human-readable activity label shown live in WebUI/Desktop/CLI (NEVER `[REDACTED]`). */
+  /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
   describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
@@ -273,10 +267,9 @@ export interface ToolActivityContext {
   readonly workspaceRoot?: string | undefined;
 }
 
-/** What changed in a file. Secrets are taken out of the whole texts: a hunk can show too little of one to tell it by. */
-function shownChange(ctx: ToolExecutionContext, path: string, before: string, after: string): ToolOutput | undefined {
-  const secrets = ctx.secretValuesProvider?.();
-  return diffOutput([{ path, hunks: diffText(before, after, 1, (text) => redactTextPreservingLines(shownFileText(text), secrets)) }]);
+/** What changed in a file. */
+function shownChange(path: string, before: string, after: string): ToolOutput | undefined {
+  return diffOutput([{ path, hunks: diffText(before, after, 1, shownFileText) }]);
 }
 
 /** A wide window has room for this much of a command beside what came of it. */
@@ -333,7 +326,6 @@ export class CoreToolSessionState {
   readonly undoStacks = new Map<string, UndoEntry[]>();
   readonly todoLists = new Map<string, TodoItem[]>();
   readonly bgProcesses = new Map<string, BackgroundProcessRecord>();
-  readonly turnedDown = new TurnedDownTexts();
   readonly replHistory: ReplHistoryStore;
   readonly maxSessions: number;
   readonly maxExitedBgGlobal: number;
@@ -599,7 +591,6 @@ export function createBuiltinCoreTools(options?: {
 
   const sessionState = options?.sessionState ?? new CoreToolSessionState();
   const undoStacks = sessionState.undoStacks;
-  const turnedDown = sessionState.turnedDown;
   const todoLists = sessionState.todoLists;
   const bgProcesses = sessionState.bgProcesses;
 
@@ -900,11 +891,7 @@ export function createBuiltinCoreTools(options?: {
             : textRead.error,
         };
       }
-      const raw = readableFileText(textRead.bytes);
-      // Redact full file text (preserving exact line count) BEFORE slicing/line-numbering
-      // so multi-line PEM private keys and multi-line vault secrets cannot be leaked via startLine >= 2.
-      const redactedFull = redactTextPreservingLines(raw, ctx.secretValuesProvider?.());
-      const lines = redactedFull.split('\n');
+      const lines = readableFileText(textRead.bytes).split('\n');
       const start = Math.max(1, input.startLine ?? 1);
       if (input.endLine !== undefined && input.endLine < start) {
         return {
@@ -943,7 +930,6 @@ export function createBuiltinCoreTools(options?: {
   const writeTool: CoreToolDefinition<{ path: string; content: string }> = {
     name: 'write',
     riskClass: 'write',
-    takesSecrets: { fields: ['content'] },
     description: 'Create or overwrite a file inside the workspace (snapshots previous content for undo_edit).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
@@ -981,13 +967,7 @@ export function createBuiltinCoreTools(options?: {
           if (previous.encoding !== 'utf8-mixed' && encodeFileText(input.content, previous.encoding).ok) encoding = previous.encoding;
         }
       }
-      const file = new HiddenText(existingText, ctx.secretValuesProvider?.(), [input.content]);
-      file.change([{ start: 0, end: file.text.length, text: input.content }]);
-      const content = file.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text));
-      if (!content.ok) {
-        return { ok: false, output: '', error: content.error };
-      }
-      const written = writeRegularFileSafely(ctx, input.path, content.text, {
+      const written = writeRegularFileSafely(ctx, input.path, input.content, {
         actionLabel: 'write',
         existingMode,
         encoding,
@@ -1000,7 +980,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Wrote ${written.bytes.byteLength} bytes to ${input.path}${encoding === 'utf8' ? '' : ` (still as ${encodingName(encoding)})`}`,
         summary: input.path,
-        shown: shownChange(ctx, input.path, existingText, content.text),
+        shown: shownChange(input.path, existingText, input.content),
       };
     },
   };
@@ -1022,7 +1002,6 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'edit',
     riskClass: 'write',
-    takesSecrets: EDIT_TAKES_SECRETS,
     description: 'Edit a workspace file using exact, whitespace-normalized, fuzzy, regex, AST-symbol, or ast_pattern matching (or edit a .ipynb cell).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
@@ -1108,18 +1087,13 @@ export function createBuiltinCoreTools(options?: {
             return { ok: true, indices: [0] };
           };
           const sourceOf = (c: { source?: string | string[] }): string => (Array.isArray(c.source) ? c.source.join('') : (c.source ?? ''));
-          const openCell = (c: { source?: string | string[] }, find: string | undefined, repl: string): HiddenText =>
-            new HiddenText(sourceOf(c), ctx.secretValuesProvider?.(), [find, repl]);
-          const replaceSelectedPositions = (
-            cellText: HiddenText,
-            positions: readonly number[],
-            needleLen: number,
-            repl: string,
-          ): ReturnType<HiddenText['result']> => {
-            const error = cellText.change(positions.map((pos) => ({ start: pos, end: pos + needleLen, text: repl })));
-            return error === undefined
-              ? cellText.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text))
-              : { ok: false, error };
+          const replaceSelectedPositions = (src: string, positions: readonly number[], needleLen: number, repl: string): string => {
+            let out = src;
+            for (let i = positions.length - 1; i >= 0; i -= 1) {
+              const pos = positions[i]!;
+              out = `${out.slice(0, pos)}${repl}${out.slice(pos + needleLen)}`;
+            }
+            return out;
           };
 
           if (input.cellIndex !== undefined) {
@@ -1136,20 +1110,17 @@ export function createBuiltinCoreTools(options?: {
               return { ok: false, output: '', error: resolvedTexts.error };
             }
             const replacementText = resolvedTexts.replace;
-            const cellText = openCell(cell, resolvedTexts.find, replacementText);
-            let nextSrc: ReturnType<HiddenText['result']>;
+            let nextSrc = replacementText;
             if (hasTarget) {
-              const positions = findAllPositions(cellText.text, resolvedTexts.find);
+              const cellText = sourceOf(cell);
+              const positions = findAllPositions(cellText, resolvedTexts.find);
               if (positions.length === 0) return { ok: false, output: '', error: `Target not found in notebook cell ${input.cellIndex}` };
               const picked = pickOccurrenceIndices(positions.length);
               if (!picked.ok) return { ok: false, output: '', error: picked.error };
               const selectedPos = picked.indices.map((i) => positions[i]!);
               nextSrc = replaceSelectedPositions(cellText, selectedPos, resolvedTexts.find.length, replacementText);
-            } else {
-              nextSrc = replaceSelectedPositions(cellText, [0], cellText.text.length, replacementText);
             }
-            if (!nextSrc.ok) return { ok: false, output: '', error: nextSrc.error };
-            cell.source = nextSrc.text.split(/(?<=\n)/);
+            cell.source = nextSrc.split(/(?<=\n)/);
             const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
             const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
               actionLabel: 'edit',
@@ -1163,7 +1134,7 @@ export function createBuiltinCoreTools(options?: {
               ok: true,
               output: `Updated notebook ${input.path} cell ${input.cellIndex}`,
               summary: `${input.path}[${input.cellIndex}]`,
-              shown: shownChange(ctx, input.path, original, nextNotebook),
+              shown: shownChange(input.path, original, nextNotebook),
             };
           }
           if (!input.target && !input.find_base64) {
@@ -1181,9 +1152,8 @@ export function createBuiltinCoreTools(options?: {
           const nbFind = resolvedNb.find;
           const nbReplace = resolvedNb.replace;
           const allOccurrences: Array<{ readonly cellIdx: number; readonly pos: number }> = [];
-          const cellTexts = nbCells.map((c) => openCell(c, nbFind, nbReplace));
           for (let idx = 0; idx < nbCells.length; idx += 1) {
-            for (const pos of findAllPositions(cellTexts[idx]!.text, nbFind)) {
+            for (const pos of findAllPositions(sourceOf(nbCells[idx]!), nbFind)) {
               allOccurrences.push({ cellIdx: idx, pos });
             }
           }
@@ -1202,9 +1172,8 @@ export function createBuiltinCoreTools(options?: {
             byCell.set(occ.cellIdx, list);
           }
           for (const [cellIdx, positions] of byCell.entries()) {
-            const updatedSrc = replaceSelectedPositions(cellTexts[cellIdx]!, positions, nbFind.length, nbReplace);
-            if (!updatedSrc.ok) return { ok: false, output: '', error: `Cell ${cellIdx}: ${updatedSrc.error}` };
-            nbCells[cellIdx]!.source = updatedSrc.text.split(/(?<=\n)/);
+            const cell = nbCells[cellIdx]!;
+            cell.source = replaceSelectedPositions(sourceOf(cell), positions, nbFind.length, nbReplace).split(/(?<=\n)/);
           }
           const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
           const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
@@ -1221,25 +1190,15 @@ export function createBuiltinCoreTools(options?: {
             ok: true,
             output: `Updated notebook ${input.path} (cell ${firstCell}, ${replCount} replacement${replCount === 1 ? '' : 's'})`,
             summary: input.path,
-            shown: shownChange(ctx, input.path, original, nextNotebook),
+            shown: shownChange(input.path, original, nextNotebook),
           };
         }
       }
       if (!input.target && !input.find_base64) {
         return { ok: false, output: '', error: 'target or find_base64 is required for non-notebook edits' };
       }
-      const texts = resolveEditText({
-        find: input.target,
-        find_base64: input.find_base64,
-        replace: input.replacement,
-        replace_base64: input.replace_base64,
-      });
-      // `\[REDACTED\]` in a pattern means the word as well.
-      const file = new HiddenText(original, ctx.secretValuesProvider?.(), texts.ok
-        ? [texts.find.replaceAll('\\[', '['), texts.replace, input.hints?.after, input.hints?.before]
-        : []);
       const computed = await computeSingleEdit(
-        file.text,
+        original,
         {
           path: input.path,
           find: input.target,
@@ -1257,21 +1216,13 @@ export function createBuiltinCoreTools(options?: {
         },
         {
           judgmentPort: ctx.judgmentPort,
-          secretValues: ctx.secretValuesProvider?.(),
           signal: ctx.signal,
         },
       );
-      if (computed.status !== 'applied' || computed.changes === undefined) {
+      if (computed.status !== 'applied' || computed.updatedContent === undefined) {
         return { ok: false, output: '', error: computed.error ?? `Edit failed (${computed.status}) in ${input.path}` };
       }
-      const cutsInto = file.change(computed.changes);
-      const updated = cutsInto === undefined
-        ? file.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text))
-        : { ok: false as const, error: cutsInto };
-      if (!updated.ok) {
-        return { ok: false, output: '', error: updated.error };
-      }
-      const written = writeRegularFileSafely(ctx, input.path, updated.text, {
+      const written = writeRegularFileSafely(ctx, input.path, computed.updatedContent, {
         actionLabel: 'edit',
         expectedIdentity: originalIdentity,
         existingMode: originalIdentity.mode,
@@ -1286,7 +1237,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Updated ${input.path} (${computed.replacements} replacement${computed.replacements === 1 ? '' : 's'})${warnSuffix}`,
         summary: input.path,
-        shown: shownChange(ctx, input.path, original, updated.text),
+        shown: shownChange(input.path, original, computed.updatedContent),
       };
     },
   };
@@ -1297,7 +1248,6 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'multi_edit',
     riskClass: 'write',
-    takesSecrets: EDIT_TAKES_SECRETS,
     description: 'Atomically apply multiple exact text edits to a single workspace file (rolls back if any edit fails).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
@@ -1326,10 +1276,10 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: origRead.error };
       }
       const { text: original, encoding } = decodeFileText(origRead.bytes);
-      const file = new HiddenText(original, ctx.secretValuesProvider?.(), input.edits.flatMap((e) => [e.target, e.replacement]));
+      let working = original;
       for (let i = 0; i < input.edits.length; i += 1) {
         const e = input.edits[i]!;
-        const parts = file.text.split(e.target);
+        const parts = working.split(e.target);
         const count = parts.length - 1;
         if (count === 0) {
           return { ok: false, output: '', error: `Edit #${i + 1} target not found in ${input.path}; no edits applied.` };
@@ -1337,19 +1287,8 @@ export function createBuiltinCoreTools(options?: {
         if (count > 1 && !e.replaceAll) {
           return { ok: false, output: '', error: `Edit #${i + 1} matched ${count} times in ${input.path}; add context or set replaceAll.` };
         }
-        let at = 0;
-        const cutsInto = file.change(parts.slice(0, -1).map((part) => {
-          const start = at + part.length;
-          at = start + e.target.length;
-          return { start, end: at, text: e.replacement };
-        }));
-        if (cutsInto !== undefined) return { ok: false, output: '', error: `Edit #${i + 1}: ${cutsInto}` };
+        working = parts.join(e.replacement);
       }
-      const updated = file.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text));
-      if (!updated.ok) {
-        return { ok: false, output: '', error: updated.error };
-      }
-      const working = updated.text;
       const written = writeRegularFileSafely(ctx, input.path, working, {
         actionLabel: 'edit',
         expectedIdentity: origRead.identity,
@@ -1364,7 +1303,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Applied ${input.edits.length} edits to ${input.path}`,
         summary: `${input.path} (${input.edits.length} edits)`,
-        shown: shownChange(ctx, input.path, original, working),
+        shown: shownChange(input.path, original, working),
       };
     },
   };
@@ -1517,7 +1456,7 @@ export function createBuiltinCoreTools(options?: {
           ? `Took back the last edit of ${rel} and kept what was changed since`
           : `Restored previous content of ${rel}`,
         summary: rel,
-        ...(now ? { shown: shownChange(ctx, rel, now.text, decodeFileText(written.bytes).text) } : {}),
+        ...(now ? { shown: shownChange(rel, now.text, decodeFileText(written.bytes).text) } : {}),
       };
     },
   };
@@ -1532,7 +1471,6 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'exec',
     riskClass: 'exec',
-    takesSecrets: COMMAND_TAKES_SECRETS,
     description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS) with 4-level stream shaping.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
@@ -1543,8 +1481,8 @@ export function createBuiltinCoreTools(options?: {
       verbosity: z.enum(['count_only', 'minimal', 'standard', 'verbose']).optional().describe('Stream output shaping level (default standard)'),
     }),
     describeActivity(input) {
-      const clean = redactLocalText(input.command.replace(/\s+/g, ' ').trim());
-      return { label: `Running ${shortCommand(clean)}`, detail: clean, command: input.command };
+      const command = input.command.replace(/\s+/g, ' ').trim();
+      return { label: `Running ${shortCommand(command)}`, detail: command, command: input.command };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'exec tool input');
@@ -1594,14 +1532,11 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const durationMs = Date.now() - startedAt;
-      const extraSecrets = ctx.secretValuesProvider?.();
-      const rawOut = res.stdout ? redactTextPreservingLines(res.stdout, extraSecrets) : '';
-      const rawErr = res.stderr ? redactTextPreservingLines(res.stderr, extraSecrets) : '';
       const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
       // Under count_only/minimal, shape BEFORE head/tail truncation so dropped line counts reflect the full stream.
       const shapeBeforeCap = verbosity === 'count_only' || verbosity === 'minimal';
-      const cappedOut = shapeBeforeCap ? { text: rawOut, truncated: false, omittedChars: 0 } : truncateHeadTail(rawOut, MAX_EXEC_OUTPUT_CHARS);
-      const cappedErr = shapeBeforeCap ? { text: rawErr, truncated: false, omittedChars: 0 } : truncateHeadTail(rawErr, MAX_EXEC_OUTPUT_CHARS);
+      const cappedOut = shapeBeforeCap ? { text: res.stdout, truncated: false, omittedChars: 0 } : truncateHeadTail(res.stdout, MAX_EXEC_OUTPUT_CHARS);
+      const cappedErr = shapeBeforeCap ? { text: res.stderr, truncated: false, omittedChars: 0 } : truncateHeadTail(res.stderr, MAX_EXEC_OUTPUT_CHARS);
       const stdoutTruncated = cappedOut.truncated || res.truncated;
       const stderrTruncated = cappedErr.truncated || res.truncated;
       const sandboxBoundary = res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none');
@@ -1611,10 +1546,9 @@ export function createBuiltinCoreTools(options?: {
         || (!isSandboxed
           ? 'OS containment is unavailable on this host (no bwrap, Seatbelt, or Landlock backend); command ran unconfined on the host with a sanitized environment.'
           : undefined);
-      const safeContainmentWarning = containmentWarning ? redactLocalText(containmentWarning, extraSecrets) : undefined;
       const formatted = formatExecResult(
         {
-          cmd: redactLocalText(input.command, extraSecrets),
+          cmd: input.command,
           exit_code: res.exitCode,
           success: res.exitCode === 0 && !res.timedOut && !res.aborted,
           stdout: cappedOut.text,
@@ -1625,13 +1559,13 @@ export function createBuiltinCoreTools(options?: {
           cwd,
           sandboxed: isSandboxed,
           sandbox_boundary: sandboxBoundary,
-          ...(safeContainmentWarning ? { sandbox_note: safeContainmentWarning, warnings: [safeContainmentWarning] } : {}),
+          ...(containmentWarning ? { sandbox_note: containmentWarning, warnings: [containmentWarning] } : {}),
           ...(res.timedOut ? { timed_out: true } : {}),
           ...(res.aborted ? { cancelled: true } : {}),
         },
         verbosity,
       );
-      const warningBanner = safeContainmentWarning ? `[warning: unconfined host] ${safeContainmentWarning}` : '';
+      const warningBanner = containmentWarning ? `[warning: unconfined host] ${containmentWarning}` : '';
       const rawRendered =
         verbosity === 'verbose'
           ? JSON.stringify(formatted, null, 2)
@@ -1647,7 +1581,7 @@ export function createBuiltinCoreTools(options?: {
           ok: false,
           output: rendered,
           error: 'Command cancelled.',
-          summary: safeContainmentWarning ? 'cancelled (unconfined host)' : 'cancelled',
+          summary: containmentWarning ? 'cancelled (unconfined host)' : 'cancelled',
         };
       }
       if (res.exitCode !== 0 || res.timedOut) {
@@ -1660,13 +1594,13 @@ export function createBuiltinCoreTools(options?: {
           error: res.timedOut
             ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
             : `Exited with code ${res.exitCode}${netHint}`,
-          summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${safeContainmentWarning ? ' (unconfined host)' : ''}`,
+          summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
         };
       }
       return {
         ok: true,
         output: rendered || '(no output)',
-        summary: safeContainmentWarning ? 'exit 0 (unconfined host)' : 'exit 0',
+        summary: containmentWarning ? 'exit 0 (unconfined host)' : 'exit 0',
       };
     },
   };
@@ -1803,44 +1737,21 @@ export function createBuiltinCoreTools(options?: {
         }
       }
       const maxMatches = input.maxMatches ?? 100;
-      const MAX_GREP_REDACT_READ_BYTES = 2 * 1024 * 1024;
-      const extraSecrets = ctx.secretValuesProvider?.();
-      const formatLine = (l: string): string => {
-        const clean = redactLocalText(l, extraSecrets);
-        return clean.length > MAX_GREP_LINE_CHARS ? `${sliceUtf16SafeStart(clean, MAX_GREP_LINE_CHARS)}… [line truncated]` : clean;
-      };
+      const formatLine = (l: string): string =>
+        l.length > MAX_GREP_LINE_CHARS ? `${sliceUtf16SafeStart(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
       const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
       if (rgPath) {
-        type CachedRedactedFile =
-          | { readonly kind: 'ok'; readonly lines: readonly string[] }
-          | { readonly kind: 'too-large' }
-          | { readonly kind: 'unreadable' };
-        const redactedFileLinesCache = new Map<string, CachedRedactedFile>();
-        const getRedactedFileLine = (
-          fullFile: string,
-          relPath: string,
-          lineNum: number,
-        ): { readonly kind: 'ok'; readonly line: string } | { readonly kind: 'too-large' } | { readonly kind: 'unreadable' } => {
-          let cached = redactedFileLinesCache.get(fullFile);
-          if (cached === undefined) {
-            try {
-              const readRes = readRegularFileNoFollowBounded(fullFile, MAX_GREP_REDACT_READ_BYTES, relPath, 'search');
-              if (readRes.ok) {
-                cached = {
-                  kind: 'ok',
-                  lines: redactTextPreservingLines(readableFileText(readRes.bytes), extraSecrets).split('\n'),
-                };
-              } else {
-                cached = readRes.reason === 'too-large' ? { kind: 'too-large' } : { kind: 'unreadable' };
-              }
-            } catch {
-              cached = { kind: 'unreadable' };
-            }
-            redactedFileLinesCache.set(fullFile, cached);
+        const linesOfFiles = new Map<string, readonly string[]>();
+        /** ripgrep gives the bytes of a file that isn't UTF-8 as they are, so such a line is read again in its encoding. */
+        const inItsEncoding = (line: string, fullFile: string, relPath: string, lineNum: number): string => {
+          if (!line.includes('\uFFFD')) return line;
+          let lines = linesOfFiles.get(fullFile);
+          if (lines === undefined) {
+            const file = readRegularFileNoFollowBounded(fullFile, MAX_TEXT_READ_BYTES, relPath, 'search');
+            lines = file.ok ? readableFileText(file.bytes).split('\n') : [];
+            linesOfFiles.set(fullFile, lines);
           }
-          if (cached.kind !== 'ok') return cached;
-          if (lineNum < 1 || lineNum > cached.lines.length) return { kind: 'unreadable' };
-          return { kind: 'ok', line: cached.lines[lineNum - 1]!.replace(/\r$/, '') };
+          return lines[lineNum - 1]?.replace(/\r$/, '') ?? line;
         };
         const formattedHits: string[] = [];
         const unreadable: string[] = [];
@@ -1879,7 +1790,7 @@ export function createBuiltinCoreTools(options?: {
             // It also ends like this when all went well but for a few files and folders it may not open.
             const left = unreadableInRipgrepMessages(res.stderr).filter((rel) => !isSensitiveWorkspaceFilePath(rel));
             if (left.length === 0) {
-              return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
+              return { ok: false, output: '', error: res.stderr.trim() || `rg failed with exit code ${res.exitCode}` };
             }
             unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
           }
@@ -1905,21 +1816,15 @@ export function createBuiltinCoreTools(options?: {
             }
             const wsRel = relative(target.canonicalRoot, fullFile).replace(/\\/g, '/');
             if (isSensitiveWorkspaceFilePath(wsRel)) continue;
-            const redactedRes = getRedactedFileLine(fullFile, relFile, lineNum);
-            if (redactedRes.kind === 'unreadable') continue;
             if (formattedHits.length >= maxMatches) {
               truncated = true;
               break;
             }
-            const displayFile = target.prefixFull ? fullFile : relFile;
-            if (redactedRes.kind === 'too-large') {
-              formattedHits.push(`${displayFile}:${lineNum}:[skipped: file exceeds redaction read limit]`);
-            } else {
-              formattedHits.push(`${displayFile}:${lineNum}:${formatLine(redactedRes.line)}`);
-            }
+            const line = inItsEncoding(rest.slice(colonIdx + 1), fullFile, relFile, lineNum);
+            formattedHits.push(`${target.prefixFull ? fullFile : relFile}:${lineNum}:${formatLine(line)}`);
           }
         }
-        const body = `${formattedHits.join('\n') || '(no matches)'}${redactLocalText(unreadableNote(unreadable), extraSecrets)}`;
+        const body = `${formattedHits.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
         return {
           ok: true,
           output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
@@ -1966,9 +1871,7 @@ export function createBuiltinCoreTools(options?: {
               if (fileRead.reason === 'io') unreadable.push(prefixFull ? full : rel);
               continue;
             }
-            // Redact full file preserving line indices BEFORE matching so multi-line PEM/secrets never leak.
-            const redactedFile = redactTextPreservingLines(readableFileText(fileRead.bytes), extraSecrets);
-            const lines = redactedFile.split('\n');
+            const lines = readableFileText(fileRead.bytes).split('\n');
             const displayFile = prefixFull ? full : rel;
             for (let i = 0; i < lines.length; i += 1) {
               const line = lines[i]!;
@@ -1987,7 +1890,7 @@ export function createBuiltinCoreTools(options?: {
         if (truncated) break;
         walk(target.dir, target.canonicalRoot, target.dir, target.prefixFull);
       }
-      const body = `${hits.join('\n') || '(no matches)'}${redactLocalText(unreadableNote(unreadable), extraSecrets)}`;
+      const body = `${hits.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
       return {
         ok: true,
         output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
@@ -1999,25 +1902,22 @@ export function createBuiltinCoreTools(options?: {
   const fetchTool: CoreToolDefinition<{ url: string }> = {
     name: 'fetch',
     riskClass: 'network',
-    takesSecrets: URL_TAKES_SECRETS,
     description: 'Fetch text content from a public HTTP/HTTPS URL (SSRF-protected, bounded read, marks session exposed).',
     inputSchema: z.object({ url: z.string().url().describe('Public HTTP or HTTPS URL') }),
     describeActivity(input) {
-      const safeUrl = redactLocalText(input.url);
-      return { label: `Fetching ${safeUrl}`, detail: safeUrl };
+      return { label: `Fetching ${input.url}`, detail: input.url };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'fetch tool input');
       const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn });
       const origin = new URL(res.finalUrl).origin;
       ctx.exposure?.record(ctx.sessionId, 'web', origin);
-      const safe = redactLocalText(res.text, ctx.secretValuesProvider?.());
-      ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, safe);
-      const output = res.truncated ? `${safe}\n[Response truncated at 128 KB.]` : safe;
+      ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, res.text);
+      const output = res.truncated ? `${res.text}\n[Response truncated at 128 KB.]` : res.text;
       if (!res.ok) {
         return { ok: false, output, error: `HTTP ${res.status}` };
       }
-      return { ok: true, output, summary: `HTTP ${res.status} (${safe.length} chars${res.truncated ? ', truncated' : ''})` };
+      return { ok: true, output, summary: `HTTP ${res.status} (${res.text.length} chars${res.truncated ? ', truncated' : ''})` };
     },
   };
 
@@ -2044,7 +1944,6 @@ export function createBuiltinCoreTools(options?: {
       const firecrawlKey = lookupSecret('FIRECRAWL_API_KEY');
       const perplexityKey = lookupSecret('PERPLEXITY_API_KEY');
       const searxngUrl = lookupSecret('SEARXNG_URL');
-      const extraSecrets = ctx.secretValuesProvider?.() ?? [];
       const activeProvider = braveKey ? 'brave' : tavilyKey ? 'tavily' : exaKey ? 'exa' : firecrawlKey ? 'firecrawl' : perplexityKey ? 'perplexity' : searxngUrl ? `searxng:${searxngUrl}` : 'ddg';
       const cacheKey = `${activeProvider}::${input.query.toLowerCase()}::${limit}`;
       const cached = searchCache.get(cacheKey);
@@ -2128,7 +2027,7 @@ export function createBuiltinCoreTools(options?: {
         const parsedRes = parseSearchJson<{ web?: { results?: Array<{ title?: string; url?: string; description?: string }> } }>('Brave Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
         const rows = (parsedRes.data.web?.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.description ?? ''}`);
-        return saveCache('api.search.brave.com', redactLocalText(rows.join('\n\n') || '(no results)', [braveKey, ...extraSecrets]), `${rows.length} results`);
+        return saveCache('api.search.brave.com', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
       if (tavilyKey) {
@@ -2147,7 +2046,7 @@ export function createBuiltinCoreTools(options?: {
         const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; content?: string }> }>('Tavily Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
         const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
-        return saveCache('api.tavily.com', redactLocalText(rows.join('\n\n') || '(no results)', [tavilyKey, ...extraSecrets]), `${rows.length} results`);
+        return saveCache('api.tavily.com', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
       if (exaKey) {
@@ -2166,7 +2065,7 @@ export function createBuiltinCoreTools(options?: {
         const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; text?: string }> }>('Exa Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
         const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.text ?? ''}`);
-        return saveCache('api.exa.ai', redactLocalText(rows.join('\n\n') || '(no results)', [exaKey, ...extraSecrets]), `${rows.length} results`);
+        return saveCache('api.exa.ai', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
       if (firecrawlKey) {
@@ -2185,7 +2084,7 @@ export function createBuiltinCoreTools(options?: {
         const parsedRes = parseSearchJson<{ data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> }>('Firecrawl Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
         const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
-        return saveCache('api.firecrawl.dev', redactLocalText(rows.join('\n\n') || '(no results)', [firecrawlKey, ...extraSecrets]), `${rows.length} results`);
+        return saveCache('api.firecrawl.dev', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
       if (perplexityKey) {
@@ -2209,7 +2108,7 @@ export function createBuiltinCoreTools(options?: {
         const answer = parsedRes.data.choices?.[0]?.message?.content ?? '(no answer)';
         const cites = (parsedRes.data.citations ?? []).slice(0, limit).map((u, i) => `[${i + 1}] ${u}`).join('\n');
         const text = cites ? `${answer}\n\nSources:\n${cites}` : answer;
-        return saveCache('api.perplexity.ai', redactLocalText(text, [perplexityKey, ...extraSecrets]), 'Perplexity answer');
+        return saveCache('api.perplexity.ai', text, 'Perplexity answer');
       }
 
       if (searxngUrl) {
@@ -2257,8 +2156,7 @@ export function createBuiltinCoreTools(options?: {
         const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; content?: string }> }>('SearXNG search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
         const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
-        const extraRedactions = parsedBase.search ? [searxngUrl, parsedBase.search] : [searxngUrl];
-        return saveCache(parsedBase.origin, redactLocalText(rows.join('\n\n') || '(no results)', [...extraRedactions, ...(ctx.secretValuesProvider?.() ?? [])]), `${rows.length} results`);
+        return saveCache(parsedBase.origin, rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
       // Default zero-key DuckDuckGo HTML fallback
@@ -2272,7 +2170,7 @@ export function createBuiltinCoreTools(options?: {
       if (!ddg.ok) return { ok: false, output: '', error: `Web search failed: HTTP ${ddg.status}` };
       const extracted = extractDuckDuckGoResultsLinear(ddg.text, limit);
       const hits = extracted.map((r, i) => `${i + 1}. ${r.title}\n   ${r.href}`);
-      return saveCache('html.duckduckgo.com', redactLocalText(hits.join('\n\n') || '(no results)', extraSecrets), `${hits.length} results`);
+      return saveCache('html.duckduckgo.com', hits.join('\n\n') || '(no results)', `${hits.length} results`);
     },
   };
 
@@ -2337,7 +2235,7 @@ export function createBuiltinCoreTools(options?: {
         walk(scan.dir, scan.dir, scan.prefixFull);
         if (entries.length >= maxFiles) break;
       }
-      return { ok: true, output: redactLocalText(entries.join('\n') || '(no source files found)', ctx.secretValuesProvider?.()), summary: `${entries.length} files mapped` };
+      return { ok: true, output: entries.join('\n') || '(no source files found)', summary: `${entries.length} files mapped` };
     },
   };
 
@@ -2357,11 +2255,10 @@ export function createBuiltinCoreTools(options?: {
       return { label: input.action === 'set' ? 'Updating the plan' : 'Reading the plan' };
     },
     async execute(input, ctx) {
-      const extraSecrets = ctx.secretValuesProvider?.();
       if (input.action === 'set') {
         const items: TodoItem[] = (input.items ?? []).map((it, idx) => ({
           id: it.id?.trim() || `t_${idx + 1}`,
-          text: redactLocalText(it.text.trim(), extraSecrets),
+          text: it.text.trim(),
           status: it.status,
         }));
         if (items.length === 0) {
@@ -2441,7 +2338,7 @@ export function createBuiltinCoreTools(options?: {
         if (!artRead.ok) {
           return { ok: false, output: '', error: artRead.error };
         }
-        return { ok: true, output: redactLocalText(artRead.bytes.toString('utf8'), ctx.secretValuesProvider?.()), summary: safeName };
+        return { ok: true, output: artRead.bytes.toString('utf8'), summary: safeName };
       }
       try {
         resolveMultiWorkspaceTarget(ctx, artifactRel, { requireWritable: true, actionLabel: 'write' });
@@ -2468,7 +2365,6 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'bg_exec',
     riskClass: 'exec',
-    takesSecrets: COMMAND_TAKES_SECRETS,
     description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds).',
     inputSchema: z.object({
       action: z.enum(['start', 'list', 'output', 'stop']),
@@ -2479,7 +2375,7 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity(input) {
       return {
-        label: input.action === 'start' ? `Starting background: ${shortCommand(redactLocalText((input.command ?? '').replace(/\s+/g, ' ').trim()))}` : `Background process: ${input.action}`,
+        label: input.action === 'start' ? `Starting background: ${shortCommand((input.command ?? '').replace(/\s+/g, ' ').trim())}` : `Background process: ${input.action}`,
         ...(input.command ? { command: input.command } : {}),
       };
     },
@@ -2488,15 +2384,14 @@ export function createBuiltinCoreTools(options?: {
         const owned = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId);
         const lines = owned.map((p) => {
           const state = p.exitCode === null ? (p.stopping ? 'stopping' : 'running') : `exit ${p.exitCode}`;
-          return `${p.id} [${state}] ${redactLocalText(p.command, ctx.secretValuesProvider?.())}`;
+          return `${p.id} [${state}] ${p.command}`;
         });
         return { ok: true, output: lines.join('\n') || '(no background processes)', summary: `${lines.length} processes` };
       }
       if (input.action === 'output') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
-        const snapshot = redactLocalText(rec.getSnapshotOutput(), ctx.secretValuesProvider?.());
-        return { ok: true, output: snapshot || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
+        return { ok: true, output: rec.getSnapshotOutput() || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
@@ -2611,26 +2506,9 @@ export function createBuiltinCoreTools(options?: {
         });
       }
       const streamAbort = new AbortController();
-      const pemBeginRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
-      const pemEndRe = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
-      const getSecrets = (): readonly string[] | undefined => ctx.secretValuesProvider?.();
-      const streamStates: Array<{ pending: string; inPem: boolean }> = [];
-      const redactStreamLine = (line: string, st: { pending: string; inPem: boolean }): string => {
-        if (st.inPem) {
-          if (pemEndRe.test(line)) {
-            st.inPem = false;
-          }
-          return '[REDACTED_PRIVATE_KEY]';
-        }
-        if (pemBeginRe.test(line)) {
-          if (!pemEndRe.test(line)) {
-            st.inPem = true;
-          }
-          return '[REDACTED_PRIVATE_KEY]';
-        }
-        return redactLocalText(line, getSecrets());
-      };
-      const appendRedacted = (chunkText: string): void => {
+      /** The begun line of each stream, kept back so that the two don't cut into each other's lines. */
+      const streamStates: Array<{ pending: string }> = [];
+      const append = (chunkText: string): void => {
         rec.output = sliceUtf16SafeEnd(rec.output + chunkText, 64 * 1024);
       };
       const rec: BackgroundProcessRecord = {
@@ -2641,16 +2519,7 @@ export function createBuiltinCoreTools(options?: {
         startedAt: Date.now(),
         proc,
         streamAbort,
-        getSnapshotOutput: () => {
-          let pendingPreview = '';
-          for (const st of streamStates) {
-            if (!st.pending) continue;
-            pendingPreview += st.inPem || pemBeginRe.test(st.pending)
-              ? '[REDACTED_PRIVATE_KEY]'
-              : redactLocalText(st.pending, getSecrets());
-          }
-          return sliceUtf16SafeEnd(rec.output + pendingPreview, 64 * 1024);
-        },
+        getSnapshotOutput: () => sliceUtf16SafeEnd(rec.output + streamStates.map((st) => st.pending).join(''), 64 * 1024),
         output: '',
         exitCode: null,
         stopping: false,
@@ -2660,26 +2529,14 @@ export function createBuiltinCoreTools(options?: {
       const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
         const reader = stream.getReader();
         const dec = new TextDecoder();
-        const st = { pending: '', inPem: false };
+        const st = { pending: '' };
         streamStates.push(st);
         const flushText = (decoded: string, isFinal: boolean): void => {
-          if (decoded) st.pending += decoded;
-          let nlIdx = st.pending.indexOf('\n');
-          while (nlIdx >= 0) {
-            const line = st.pending.slice(0, nlIdx);
-            st.pending = st.pending.slice(nlIdx + 1);
-            appendRedacted(`${redactStreamLine(line, st)}\n`);
-            nlIdx = st.pending.indexOf('\n');
-          }
-          if (isFinal && st.pending.length > 0) {
-            const tail = st.pending;
-            st.pending = '';
-            appendRedacted(redactStreamLine(tail, st));
-          } else if (st.pending.length > 8192) {
-            const chunk = st.pending;
-            st.pending = '';
-            appendRedacted(redactStreamLine(chunk, st));
-          }
+          const text = st.pending + decoded;
+          const lastLine = text.lastIndexOf('\n') + 1;
+          const end = isFinal || text.length - lastLine > 8192 ? text.length : lastLine;
+          st.pending = text.slice(end);
+          if (end > 0) append(text.slice(0, end));
         };
         const onAbort = (): void => {
           void reader.cancel().catch(() => {});
@@ -2722,7 +2579,7 @@ export function createBuiltinCoreTools(options?: {
         } finally {
           clearTimeout(drainGraceTimer);
         }
-        if (newFileNotes.length > 0) appendRedacted(`${newFileNotes.join('\n')}\n`);
+        if (newFileNotes.length > 0) append(`${newFileNotes.join('\n')}\n`);
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
         if (rec.stopping) {
@@ -2736,13 +2593,12 @@ export function createBuiltinCoreTools(options?: {
         || (!wrapped.sandboxedWithBwrap && wrapped.sandboxBackend === 'none'
           ? 'OS containment is unavailable on this host (no bwrap, Seatbelt, or Landlock backend); background process is running unconfined on the host with a sanitized environment.'
           : undefined);
-      const safeBgWarning = bgWarning ? redactLocalText(bgWarning, ctx.secretValuesProvider?.()) : undefined;
       return {
         ok: true,
-        output: safeBgWarning
-          ? `[warning: unconfined host] ${safeBgWarning}\nStarted background process ${id} (${wrapped.sandboxBackend})`
+        output: bgWarning
+          ? `[warning: unconfined host] ${bgWarning}\nStarted background process ${id} (${wrapped.sandboxBackend})`
           : `Started background process ${id} (${wrapped.sandboxBackend})`,
-        summary: safeBgWarning ? `${id} (unconfined host)` : id,
+        summary: bgWarning ? `${id} (unconfined host)` : id,
       };
     },
   };
@@ -2770,7 +2626,7 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity(input) {
       return {
-        label: `Delegating subagent: ${redactLocalText(input.title).slice(0, 64)}`,
+        label: `Delegating subagent: ${input.title.slice(0, 64)}`,
         detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
       };
     },
@@ -2799,15 +2655,14 @@ export function createBuiltinCoreTools(options?: {
         ...(input.targetNodeId ? { targetNodeId: input.targetNodeId } : {}),
         ...(placement ? { placement } : {}),
       });
-      const secretVals = ctx.secretValuesProvider?.();
       const wtParts: string[] = [];
-      if (res.hostNodeId) wtParts.push(`node=${redactLocalText(res.hostNodeId, secretVals)}`);
-      if (res.worktreePath) wtParts.push(`worktree=${redactLocalText(res.worktreePath, secretVals)}`);
-      if (res.branchName) wtParts.push(`branch=${redactLocalText(res.branchName, secretVals)}`);
+      if (res.hostNodeId) wtParts.push(`node=${res.hostNodeId}`);
+      if (res.worktreePath) wtParts.push(`worktree=${res.worktreePath}`);
+      if (res.branchName) wtParts.push(`branch=${res.branchName}`);
       const wtSuffix = wtParts.length > 0 ? ` [${wtParts.join(', ')}]` : '';
       return {
         ok: true,
-        output: `Spawned child session ${res.sessionId} (${res.status})${wtSuffix}${res.summary ? `: ${redactLocalText(res.summary, secretVals)}` : ''}`,
+        output: `Spawned child session ${res.sessionId} (${res.status})${wtSuffix}${res.summary ? `: ${res.summary}` : ''}`,
         summary: res.sessionId,
       };
     },
@@ -2834,16 +2689,15 @@ export function createBuiltinCoreTools(options?: {
         timeoutMs: input.timeoutMs ?? 120_000,
         signal: ctx.signal,
       });
-      const secretVals = ctx.secretValuesProvider?.();
-      const safeContent = redactLocalText(res.content || '(empty subagent output)', secretVals);
+      const content = res.content || '(empty subagent output)';
       const wtParts: string[] = [];
-      if (res.worktreePath) wtParts.push(`worktree=${redactLocalText(res.worktreePath, secretVals)}`);
-      if (res.branchName) wtParts.push(`branch=${redactLocalText(res.branchName, secretVals)}`);
+      if (res.worktreePath) wtParts.push(`worktree=${res.worktreePath}`);
+      if (res.branchName) wtParts.push(`branch=${res.branchName}`);
       const wtMeta = wtParts.length > 0 ? ` ${wtParts.join(' ')}` : '';
       return {
         ok: res.status !== 'failed' && res.status !== 'timeout',
-        output: `[subagent ${res.sessionId} status=${res.status}${wtMeta}]\n${safeContent}`,
-        summary: `${res.status} (${safeContent.length} chars)`,
+        output: `[subagent ${res.sessionId} status=${res.status}${wtMeta}]\n${content}`,
+        summary: `${res.status} (${content.length} chars)`,
         ...(res.status === 'failed' || res.status === 'timeout' ? { error: `Subagent ${res.status}` } : {}),
       };
     },
@@ -2876,21 +2730,9 @@ export function createBuiltinCoreTools(options?: {
 
 export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
-  /** The secrets the person typed for the agent. Every tool gets the ones its call names here, whoever runs it. */
-  typedSecrets: OneUseSecretRefStore | undefined;
 
-  /** Gives back the tool as it is kept, which is what `get` finds. */
-  register(tool: CoreToolDefinition): CoreToolDefinition {
-    const kept: CoreToolDefinition = {
-      ...tool,
-      execute: async (input, ctx) => {
-        if (!this.typedSecrets) return tool.execute(input, ctx);
-        const filled = fillTypedSecrets(tool, input, this.typedSecrets, ctx.sessionId);
-        return filled.ok ? tool.execute(filled.input, ctx) : { ok: false, output: '', error: filled.error };
-      },
-    };
-    this.tools.set(tool.name, kept);
-    return kept;
+  register(tool: CoreToolDefinition): void {
+    this.tools.set(tool.name, tool);
   }
 
   registerAll(tools: readonly CoreToolDefinition[]): void {
@@ -2908,9 +2750,8 @@ export class ToolRegistry {
       riskClass: reg.riskClass,
       description: reg.description,
       inputSchema: reg.inputSchema,
-      takesSecrets: reg.takesSecrets,
       describeActivity: (input) => ({
-        label: reg.activityLabel ? redactLocalText(reg.activityLabel(input)) : `Running ${reg.name}`,
+        label: reg.activityLabel ? reg.activityLabel(input) : `Running ${reg.name}`,
       }),
       execute: async (input, ctx) => {
         const modCtx: {
@@ -2925,12 +2766,11 @@ export class ToolRegistry {
           signal: ctx.signal,
         };
         const res = await reg.execute(input, modCtx);
-        const extraSecrets = ctx.secretValuesProvider?.();
         return {
           ok: !res.isError,
-          output: redactLocalText(res.output, extraSecrets),
-          ...(res.detail ? { summary: redactLocalText(res.detail, extraSecrets) } : {}),
-          ...(res.isError ? { error: redactLocalText(res.output, extraSecrets) || `${reg.name} failed` } : {}),
+          output: res.output,
+          ...(res.detail ? { summary: res.detail } : {}),
+          ...(res.isError ? { error: res.output || `${reg.name} failed` } : {}),
         };
       },
     });
@@ -2955,7 +2795,6 @@ export class ToolRegistry {
     rawArgs: Record<string, unknown>,
     options?: {
       readonly judgmentPort?: JudgmentPort | undefined;
-      readonly secretValues?: readonly string[] | undefined;
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<AutoRepairResult> {

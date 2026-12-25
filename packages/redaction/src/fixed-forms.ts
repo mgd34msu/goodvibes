@@ -66,12 +66,6 @@ const TOKEN_BY_HEAD: ReadonlyMap<string, IssuedToken> = new Map(ISSUED_TOKENS.fl
 const HEAD_RE = new RegExp([...TOKEN_BY_HEAD.keys()].map((head) => head.replaceAll('.', '\\.')).join('|'), 'g');
 const TOKEN_CHARS_RE = /[A-Za-z0-9_-]*/y;
 
-/** Whether the start of such a token stands anywhere in a text, so that a closer look is worth it. */
-export function mentionsIssuedToken(text: string): boolean {
-  HEAD_RE.lastIndex = 0;
-  return HEAD_RE.test(text);
-}
-
 /** Where the number in front of `:AA` starts, or -1 when it is not as long as a bot's. */
 function botNumberStart(text: string, colon: number): number {
   let start = colon;
@@ -156,13 +150,12 @@ function wordStart(text: string, at: number, most: number, joins: boolean): numb
 }
 
 /** The digits behind `cvv:`, `card-security-code=`, `"cardCvv": ` and the like. */
-export function collectSecurityCodeSpans(text: string, taken: readonly Interval[], outSpans: RedactionSpan[], lineBound: boolean): void {
+export function collectSecurityCodeSpans(text: string, taken: readonly Interval[], outSpans: RedactionSpan[]): void {
   const lastEnd = { joined: 0, camel: 0 };
   SECURITY_CODE_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = SECURITY_CODE_RE.exec(text)) !== null) {
     const at = match.index;
-    if (lineBound && match[1]!.includes('\n')) continue;
     let kind: keyof typeof lastEnd = 'joined';
     let nameStart = at;
     if (isWordJoin(text.charCodeAt(at - 1))) {

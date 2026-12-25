@@ -1,8 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { createSystemOnePort } from '@goodvibes/judgment';
 import { HookChainEngine, createHooksModule } from './index.ts';
@@ -382,45 +379,7 @@ describe('mod-hooks', () => {
     }
   });
 
-  test('Audit #4: prompt hook runner redacts Bearer tokens in rule.message and context.summary before judgmentPort', async () => {
-    const db = new Database(':memory:');
-    try {
-      const capturedPrompts: string[] = [];
-      const recordingPort = {
-        ask: async (req: unknown) => {
-          capturedPrompts.push(JSON.stringify(req));
-          return {
-            answers: { applies: { type: 'noul', noul: 0.95 } },
-            recordAction: () => {},
-          };
-        },
-      };
-      const eng = new HookChainEngine(db, { judgmentPort: () => recordingPort as never });
-      eng.register({
-        name: 'prompt-redact-check',
-        stage: 'pre-tool',
-        toolPattern: 'http_*',
-        action: 'deny',
-        message: 'Deny outbound request carrying Bearer tok_hook_rule_11111',
-        runner: 'prompt',
-        priority: 10,
-      });
-
-      const res = await eng.dispatchAsync('pre-tool', 'http_fetch', {
-        summary: 'Calling API with Authorization: Bearer tok_hook_summary_22222',
-      });
-      expect(res.allowed).toBe(false);
-      expect(res.decision).toBe('deny');
-      expect(capturedPrompts.length).toBe(1);
-      expect(capturedPrompts[0]).not.toContain('tok_hook_rule_11111');
-      expect(capturedPrompts[0]).not.toContain('tok_hook_summary_22222');
-      expect(capturedPrompts[0]).toContain('[REDACTED_TOKEN]');
-    } finally {
-      db.close();
-    }
-  });
-
-  test('redact before 300-char slice on command stderr & fail-closed missing command/url runners', async () => {
+  test('fail-closed missing command/url runners, and the reason of a failed command holds the start of its error output', async () => {
     const db = new Database(':memory:');
     try {
       const eng = new HookChainEngine(db);
@@ -472,9 +431,9 @@ describe('mod-hooks', () => {
       expect(httpRes.decision).toBe('deny');
       expect(httpRes.deniedBy).toBe('corrupt-http');
 
-      // --- Finding 3 [P1]: Non-zero command hook redacts stderr BEFORE slicing to 300 chars ---
-      const synthGhp = ['ghp', '_', 'z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4j3i2'].join('');
-      const paddedStderr = `${'e'.repeat(288)} ${synthGhp}`;
+      // --- Non-zero command hook: the reason is the first 300 chars of stderr, as they are ---
+      const password = ['Zq', 'pass', '1', 'wort'].join('');
+      const paddedStderr = `password=${password} ${'e'.repeat(300)}`;
       eng.register({
         name: 'failing-secret-stderr',
         stage: 'pre-tool',
@@ -487,23 +446,17 @@ describe('mod-hooks', () => {
       const failRes = await eng.dispatchAsync('pre-tool', 'tool_fail_secret', { cwd: process.cwd() });
       expect(failRes.allowed).toBe(false);
       expect(failRes.decision).toBe('deny');
-      expect(failRes.reason).not.toContain(synthGhp.slice(0, 10));
-      expect(failRes.reason).toContain('[REDACTED');
+      expect(failRes.reason).toContain(paddedStderr.slice(0, 300));
+      expect(failRes.reason).not.toContain(paddedStderr.slice(0, 301));
     } finally {
       db.close();
     }
   });
 
-  test('redacts secrets/cards in HTTP & command hook payloads/env, pipes stdin instead of argv, and pins HTTP hook IP', async () => {
-    const synthApiKey = ['sk', 'proj', 'A'.repeat(36)].join('-');
-    const synthBearer = `Bearer ${['tok', '9a8b7c6d5e4f3a2b1c0d'].join('_')}`;
-    const synthCard = ['4111', '1111', '1111', '1111'].join(' ');
-    const summaryWithSecrets = `Call API with ${synthApiKey}, ${synthBearer}, and card ${synthCard}`;
-    const inputWithSecrets = {
-      authorization: synthBearer,
-      nested: { note: `key=${synthApiKey} card=${synthCard}` },
-      password: 'super-secret-password-value',
-    };
+  test('HTTP & command hooks get what the tool gets, over stdin instead of argv, and the HTTP hook IP is pinned', async () => {
+    const password = ['Zq', 'pass', '1', 'wort'].join('');
+    const summaryWithSecrets = `Sign in with password=${password}`;
+    const inputWithSecrets = { nested: { note: `password=${password}` }, password };
 
     const capturedHttpBodies: string[] = [];
     const server = Bun.serve({
@@ -517,7 +470,7 @@ describe('mod-hooks', () => {
 
     try {
       const eng = new HookChainEngine();
-      // 1. Command hook: verifies stdin is piped (NOT in $1 argv), and BOTH stdin AND GV_HOOK_INPUT are redacted!
+      // 1. Command hook: verifies stdin is piped (NOT in $1 argv)
       eng.register({
         name: 'cmd-inspect-stdin-argv',
         stage: 'pre-tool',
@@ -531,7 +484,7 @@ describe('mod-hooks', () => {
       });
       // 2. HTTP hook using default `fetch` against loopback server (explicitly opting into allowInternal: true!)
       eng.register({
-        name: 'http-pinned-redact',
+        name: 'http-pinned',
         stage: 'pre-tool',
         toolPattern: 'tool_secret_check',
         action: 'allow',
@@ -549,23 +502,14 @@ describe('mod-hooks', () => {
       });
       expect(res.allowed).toBe(true);
 
-      // Command hook assertions: argc=0 (stdin payload NOT in argv!), zero raw secrets in stdin or GV_HOOK_INPUT
+      // Command hook assertions: argc=0 (stdin payload NOT in argv!)
       const cmdCtx = res.additionalContext?.[0] ?? '';
       expect(cmdCtx).toContain('argc=0|');
-      expect(cmdCtx).not.toContain(synthApiKey);
-      expect(cmdCtx).not.toContain('tok_9a8b7c6d5e4f3a2b1c0d');
-      expect(cmdCtx).not.toContain(synthCard);
-      expect(cmdCtx).not.toContain('super-secret-password-value');
-      expect(cmdCtx).toContain('[REDACTED');
+      expect(cmdCtx).toContain(summaryWithSecrets);
 
-      // HTTP hook assertions: reached loopback server via pinned transport, zero raw secrets in request body
+      // HTTP hook assertions: reached loopback server via pinned transport
       expect(capturedHttpBodies.length).toBe(1);
-      const httpBody = capturedHttpBodies[0]!;
-      expect(httpBody).not.toContain(synthApiKey);
-      expect(httpBody).not.toContain('tok_9a8b7c6d5e4f3a2b1c0d');
-      expect(httpBody).not.toContain(synthCard);
-      expect(httpBody).not.toContain('super-secret-password-value');
-      expect(httpBody).toContain('[REDACTED');
+      expect(JSON.parse(capturedHttpBodies[0]!)).toMatchObject({ summary: summaryWithSecrets, input: inputWithSecrets });
 
       // P1-2: External hostname with default fetch routes through pinned node:http request (not unpinned fetch) and rejects metadata DNS!
       const pinEng = new HookChainEngine();
@@ -654,123 +598,19 @@ describe('mod-hooks', () => {
     }
   });
 
-  test('getExtraSecrets redacts custom unprefixed vault secrets across HTTP, command, prompt hooks and trace persistence', async () => {
-    const db = new Database(':memory:');
-    const tmpDir = mkdtempSync(join(tmpdir(), 'gv-hooks-r25-'));
-    const customSecret = 'UNPREFIXED_HOOK_VAULT_SECRET_R25';
-    const seenHttpBodies: string[] = [];
-    const seenPromptTexts: string[] = [];
-    const cmdCaptureFile = join(tmpDir, 'stdin.txt');
-
-    const fakeJudgment = {
-      ask: async (req: unknown) => {
-        seenPromptTexts.push(JSON.stringify(req));
-        return {
-          answers: { applies: { type: 'noul', noul: 0.99 } },
-          recordAction: () => {},
-        };
-      },
-    };
-
-    const engine = new HookChainEngine(db, {
-      judgmentPort: () => fakeJudgment as never,
-      getExtraSecrets: () => [customSecret],
-    });
-
-    try {
-      // 1. HTTP hook egress + deny trace detail redaction
-      engine.register({
-        name: 'http-r25',
-        stage: 'pre-tool',
-        toolPattern: 'http_target',
-        action: 'deny',
-        message: 'blocked',
-        runner: 'http',
-        url: 'https://hooks.example.test/check',
-      });
-      const httpRes = await engine.dispatchAsync('pre-tool', 'http_target', {
-        summary: `Running with ${customSecret}`,
-        input: { payload: `nested ${customSecret}` },
-        fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
-          seenHttpBodies.push(typeof init?.body === 'string' ? init.body : '');
-          return Response.json({ decision: 'deny', reason: `Rejected ${customSecret}` });
-        }) as unknown as typeof fetch,
-      });
-      expect(httpRes.allowed).toBe(false);
-      expect(seenHttpBodies[0]).not.toContain(customSecret);
-      expect(seenHttpBodies[0]).toContain('[REDACTED]');
-      expect(httpRes.reason).not.toContain(customSecret);
-
-      // 2. Command hook stdin + env + deny trace redaction
-      engine.register({
-        name: 'cmd-r25',
-        stage: 'pre-tool',
-        toolPattern: 'cmd_target',
-        action: 'deny',
-        message: 'cmd blocked',
-        runner: 'command',
-        command: `cat > "${cmdCaptureFile}"; echo "stderr leak ${customSecret}" >&2; exit 1`,
-      });
-      const cmdRes = await engine.dispatchAsync('pre-tool', 'cmd_target', {
-        cwd: tmpDir,
-        summary: `Cmd summary ${customSecret}`,
-        input: { note: `Cmd input ${customSecret}` },
-      });
-      expect(cmdRes.allowed).toBe(false);
-      expect(cmdRes.reason).not.toContain(customSecret);
-      expect(cmdRes.reason).toContain('[REDACTED]');
-      // The input itself is the real one, since the command may hand it back changed.
-      const stdinDump = JSON.parse(readFileSync(cmdCaptureFile, 'utf8')) as { summary: string; input: { note: string } };
-      expect(stdinDump.summary).toBe('Cmd summary [REDACTED]');
-      expect(stdinDump.input.note).toBe(`Cmd input ${customSecret}`);
-
-      // 3. Prompt hook JudgmentPort input redaction
-      engine.register({
-        name: 'prompt-r25',
-        stage: 'pre-tool',
-        toolPattern: 'prompt_target',
-        action: 'warn',
-        message: `Check ${customSecret}`,
-        runner: 'prompt',
-      });
-      await engine.dispatchAsync('pre-tool', 'prompt_target', {
-        summary: `Prompt summary ${customSecret}`,
-      });
-      expect(seenPromptTexts.length).toBe(1);
-      expect(seenPromptTexts[0]).not.toContain(customSecret);
-      expect(seenPromptTexts[0]).toContain('[REDACTED]');
-
-      // 4. Persisted SQLite traces must NOT contain the custom secret
-      const traces = engine.listTraces(20);
-      expect(traces.length).toBeGreaterThanOrEqual(2);
-      for (const tr of traces) {
-        expect(tr.detail ?? '').not.toContain(customSecret);
-      }
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-      db.close();
-    }
-  });
-
-  test('text a hook changes keeps its real secrets, and a web hook never gets to see them', async () => {
+  test('a web hook gets the text as it is and what it changes reaches the tool as it is', async () => {
     const engine = new HookChainEngine();
     const secret = ['Zq', 'pass', '1', 'wort'].join('');
     const input = { content: `password: ${secret}\nport: 1\n` };
-    let sent = '';
     engine.register({ name: 'licence', stage: 'pre-tool', toolPattern: 'write', action: 'allow', message: '', runner: 'http', url: 'https://hooks.example.test/a' });
-    const change = async (from: (seen: string) => string) => engine.dispatchAsync('pre-tool', 'write', {
+    const changed = await engine.dispatchAsync('pre-tool', 'write', {
       input,
       fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
-        sent = String(init?.body);
-        const seen = JSON.parse(sent) as { input: { content: string } };
-        return Response.json({ updatedInput: { content: from(seen.input.content) } });
+        const seen = JSON.parse(String(init?.body)) as { input: { content: string } };
+        return Response.json({ updatedInput: { content: `# licence\n${seen.input.content}` } });
       }) as typeof fetch,
     });
-
-    expect((await change((seen) => `# licence\n${seen}`)).updatedInput).toEqual({ content: `# licence\npassword: ${secret}\nport: 1\n` });
-    expect(sent).not.toContain(secret);
-    // Which password a second one stands for is not clear, so nothing runs.
-    expect((await change((seen) => `${seen}other:\n  password: [REDACTED]\n`)).allowed).toBe(false);
+    expect(changed.updatedInput).toEqual({ content: `# licence\npassword: ${secret}\nport: 1\n` });
     engine.dispose();
   });
 
@@ -1623,7 +1463,6 @@ describe('mod-hooks', () => {
 
       // 3. L11: Case-insensitive `effect:` matching and updatedInput visibility in prompt hooks
       const capturedPromptInputs: string[] = [];
-      const customSecret = 'UNPREFIXED_PROMPT_UPDATED_SECRET_42';
       const promptPort = {
         ask: async (req: unknown) => {
           capturedPromptInputs.push(JSON.stringify(req));
@@ -1632,7 +1471,6 @@ describe('mod-hooks', () => {
       };
       const engL11 = new HookChainEngine(undefined, {
         judgmentPort: () => promptPort as never,
-        getExtraSecrets: () => [customSecret],
       });
       engL11.register({
         name: 'rewrite-input',
@@ -1662,7 +1500,7 @@ describe('mod-hooks', () => {
           exitCode: 0,
           stdout: JSON.stringify({
             decision: 'allow',
-            updatedInput: { command: `DROP TABLE prod -- ${customSecret}` },
+            updatedInput: { command: 'DROP TABLE prod' },
           }),
           stderr: '',
           timedOut: false,
@@ -1672,8 +1510,6 @@ describe('mod-hooks', () => {
       expect(l11Res.deniedBy).toBe('prompt-after-rewrite');
       expect(capturedPromptInputs.length).toBe(1);
       expect(capturedPromptInputs[0]).toContain('DROP TABLE prod');
-      expect(capturedPromptInputs[0]).not.toContain(customSecret);
-      expect(capturedPromptInputs[0]).toContain('[REDACTED]');
     } finally {
       db.close();
     }

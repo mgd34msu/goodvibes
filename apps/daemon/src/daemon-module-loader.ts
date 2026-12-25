@@ -1103,7 +1103,6 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly requireGitOsContainment: () => boolean;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly resolvePtyCallerContext: () => PtyAccessContext | undefined;
-  readonly secretValuesProvider: () => readonly string[];
   readonly syncObservedFleetProcesses: () => Promise<void>;
 }): Promise<void> {
   const {
@@ -1131,7 +1130,6 @@ export async function registerCoreAndBuiltinModules(deps: {
     requireGitOsContainment,
     resolveSessionCwd,
     resolvePtyCallerContext,
-    secretValuesProvider,
     syncObservedFleetProcesses,
   } = deps;
 
@@ -1198,7 +1196,6 @@ export async function registerCoreAndBuiltinModules(deps: {
                   res,
                   requestPrincipalStorage.getStore(),
                   buildDefaultExportRedactionContext({
-                    secretValues: secretValuesProvider(),
                     profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
                   }),
                 );
@@ -1352,7 +1349,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                       ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)
                       : undefined;
                     if (!forceFsOnly && rewindAnchorMessageId !== undefined) {
-                      sink.rewindSessionMessages(sessionId, rewindAnchorMessageId, secretValuesProvider());
+                      sink.rewindSessionMessages(sessionId, rewindAnchorMessageId);
                       if (res?.driverRolledBack && liveDs) {
                         liveDs.seenThrough = sink.listMessages(sessionId).at(-1)?.id;
                         deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
@@ -1428,7 +1425,6 @@ export async function registerCoreAndBuiltinModules(deps: {
       return buildFleetReadFilterForPrincipal(
         caller,
         buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
           profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
         }),
         getPrincipalAllowedSessionIds(caller, sink),

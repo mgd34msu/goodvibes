@@ -11,11 +11,10 @@ import {
   sanitizeDriverErrorText,
   type AgentDriver,
   type DriverAuthStatus,
-  type DriverModelInfo,
   type DriverUsageLimits,
   type OpenSignInTerminal,
 } from './index.ts';
-import { mergeSessionModels, ProgramSignInNeededError, SavedModelLists } from './program-models.ts';
+import { mergeSessionList, mergeSessionModels, ProgramSignInNeededError, SavedModelLists, type DriverModelList } from './program-models.ts';
 import { ProgramSignIns } from './program-sign-ins.ts';
 
 /**
@@ -263,6 +262,7 @@ export class HarnessProviderService {
     return {
       driverId,
       models: list?.models ?? [],
+      ...(list?.options ? { options: list.options } : {}),
       ...(list ? { checkedAt: list.checkedAt } : {}),
       stale: failure !== undefined || age >= PROGRAM_MODELS_TTL_MS,
       ...(failure ? { problem: failure.problem } : {}),
@@ -296,17 +296,13 @@ export class HarnessProviderService {
   }
 
   /** Keeps what a running session says its program offers. */
-  noteModels(driverId: DriverId, models: readonly DriverModelInfo[], account?: ProgramAccount): void {
+  noteModels(driverId: DriverId, reported: DriverModelList, account?: ProgramAccount): void {
     const key = this.accountKey(driverId, account);
     const saved = this.savedLists.get(key);
-    // An agent can name only the model in use while it is still reading its list.
-    if (models.length === 0 || (models.length === 1 && (saved?.models.length ?? 0) > 1)) return;
-    this.savedLists.set(key, {
-      driverId,
-      models: mergeSessionModels(saved?.models ?? [], models),
-      checkedAt: this.now(),
-      account: saved?.account,
-    });
+    if (reported.models.length === 0 && !reported.options?.length) return;
+    // An agent can name only the model in use, or none, while it is still reading its list.
+    if (reported.models.length < 2 && (saved?.models.length ?? 0) > reported.models.length) return;
+    this.savedLists.set(key, { ...mergeSessionList(saved, reported), driverId, checkedAt: this.now() });
     this.askedModels.add(key);
     this.modelFailures.delete(key);
   }
@@ -325,10 +321,13 @@ export class HarnessProviderService {
         acpAgentId: account?.acpAgentId,
         forceRefresh,
       });
-      if (list.models.length > 0) {
+      if (list.models.length > 0 || list.options?.length) {
         // The account changed while the program answered: this list may be the earlier account's.
         if ((this.modelGenerations.get(key) ?? 0) !== generation) return this.getModels(driver.id, account);
-        this.savedLists.set(key, { ...list, driverId: driver.id, checkedAt: this.now() });
+        // What conversations have shown of the account's other models stays known.
+        const saved = this.savedLists.get(key);
+        const models = saved && saved.account === list.account ? mergeSessionModels(saved.models, list.models) : list.models;
+        this.savedLists.set(key, { ...list, models, driverId: driver.id, checkedAt: this.now() });
         this.askedModels.add(key);
         this.modelFailures.delete(key);
         return this.savedModels(driver.id, account);

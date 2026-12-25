@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 
 const MOD_STEPUP_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_stepup_credentials (
@@ -242,7 +241,6 @@ export class StepUpService {
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
     private readonly isStepUpRequired?: (() => boolean) | undefined,
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
     runSchemaMigrations(this.db, 'mod-remote-access-stepup', MOD_STEPUP_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -331,8 +329,7 @@ export class StepUpService {
     for (const [k, rec] of this.registrationChallenges.entries()) {
       if (rec.expiresAt <= now) this.registrationChallenges.delete(k);
     }
-    const extraSecrets = this.getExtraSecrets?.();
-    const principalId = redactLocalText(input.principalId.trim(), extraSecrets) || 'owner';
+    const principalId = input.principalId.trim() || 'owner';
     let owned = 0;
     for (const rec of this.registrationChallenges.values()) {
       if (rec.principalId === principalId) owned += 1;
@@ -349,7 +346,7 @@ export class StepUpService {
       challenge,
       principalId,
       rpId: input.rpId.trim(),
-      label: redactLocalText(input.label.trim(), extraSecrets) || 'Passkey',
+      label: input.label.trim() || 'Passkey',
       ...(offeredTo ? { offeredTo } : {}),
       issuedAt: now,
       expiresAt: now + ttl,
@@ -441,8 +438,7 @@ export class StepUpService {
     }
     const credentialId = input.credentialId.trim();
     if (!credentialId) throw new Error('credentialId cannot be empty');
-    const extraSecrets = this.getExtraSecrets?.();
-    const label = redactLocalText(input.label.trim(), extraSecrets) || 'Passkey';
+    const label = input.label.trim() || 'Passkey';
     const signCount = Math.max(0, Math.floor(input.initialSignCount ?? 0));
     const algorithm = decoded.key.algorithm;
     const offeredTo = input.offeredTo?.trim();
@@ -450,7 +446,7 @@ export class StepUpService {
     const effectiveDeviceId = offeredTo !== undefined ? (offeredTo || undefined) : explicitDeviceId;
     const effectivePrincipalId = effectiveDeviceId !== undefined
       ? effectiveDeviceId
-      : (redactLocalText(input.principalId?.trim() || '', extraSecrets) || 'owner');
+      : (input.principalId?.trim() || 'owner');
     return this.db.transaction(() => {
       if (input.offeredTo !== undefined) {
         if (!offeredTo || !this.consumeRegistrationOffer(offeredTo)) {

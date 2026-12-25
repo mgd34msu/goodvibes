@@ -1,6 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 
 /**
  * Durable Telegram update offset store + delegated third-party message review queue
@@ -11,58 +10,16 @@ import { redactLocalText } from '@goodvibes/redaction';
  */
 
 const INVISIBLE_FORMAT_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
-const RAW_PAN_GLOBAL_RE = /\d(?:[\s\u00A0.\-\u2010-\u2015\u2212_+/]{0,3}\d){11,18}/g;
-const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-const STANDALONE_CVV_RE = /^\d{3,4}[.!?]*$/;
-// Use non-letter boundaries so `cvv123`, `cvv_123`, `card_cvv 742` cannot bypass `\b`.
-const CVV_LABEL_RE = /(?:^|[^a-zA-Z])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?=$|[^a-zA-Z])/i;
-const CVV_LABEL_GLOBAL_RE = /(^|[^a-zA-Z])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?=$|[^a-zA-Z])/gi;
-const CVV_DIGITS_RE = /(?<!\d)\d{3,4}(?!\d)/;
-const CVV_DIGITS_GLOBAL_RE = /(?<!\d)\d{3,4}(?!\d)/g;
 
-function stripInvisibleFormatChars(text: string): string {
-  return text.replace(INVISIBLE_FORMAT_CHARS_RE, '');
-}
-
-function hasLabeledCvv(text: string): boolean {
-  const cleaned = stripInvisibleFormatChars(text);
-  return CVV_LABEL_RE.test(cleaned) && CVV_DIGITS_RE.test(cleaned);
-}
-
-function hasRawPan(text: string): boolean {
-  const cleaned = stripInvisibleFormatChars(text);
-  for (const m of cleaned.matchAll(RAW_PAN_GLOBAL_RE)) {
-    if (!IPV4_QUAD_RE.test(m[0])) return true;
-  }
-  return false;
-}
-
-/** Detect raw 12–19 digit PANs (excluding IPv4 dotted quads), standalone 3–4 digit security codes, or labeled CVV/CVC/CSC/CID patterns. */
-export function containsSensitivePaymentMaterial(text: string): boolean {
-  const trimmed = stripInvisibleFormatChars(text).trim();
-  return STANDALONE_CVV_RE.test(trimmed) || hasLabeledCvv(trimmed) || hasRawPan(trimmed);
-}
-
-/**
- * Scrub raw 12–19 digit PANs (excluding IPv4 dotted quads) and labeled CVV/CVC/CSC/CID/security-code
- * patterns across general remote messaging channels, while preserving benign standalone 3–4 digit
- * numbers (e.g. years, ports) that carry no CVV label.
- */
-export function scrubLabeledPaymentMaterial(text: string): string {
-  let out = stripInvisibleFormatChars(text).replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
-  if (hasLabeledCvv(out)) {
-    out = out
-      .replace(CVV_LABEL_GLOBAL_RE, '$1[REDACTED_CODE]')
-      .replace(CVV_DIGITS_GLOBAL_RE, '[REDACTED_CODE]');
-  }
-  return out;
-}
-
-/** Scrub raw 12–19 digit PANs (excluding IPv4 dotted quads) and standalone/labeled CVV patterns before SQLite persistence. */
-export function scrubSensitivePaymentMaterial(text: string): string {
-  const trimmed = stripInvisibleFormatChars(text).trim();
-  if (STANDALONE_CVV_RE.test(trimmed)) return '[REDACTED_CODE]';
-  return scrubLabeledPaymentMaterial(text);
+/** The name of a sender as one short line, without characters that show nothing or turn the line around. */
+export function senderLine(rawSender: string, maxChars: number): string {
+  return rawSender
+    .replace(INVISIBLE_FORMAT_CHARS_RE, '')
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxChars)
+    .trim() || 'unknown-sender';
 }
 
 export type DelegatedReviewState = 'pending' | 'approved' | 'denied';
@@ -115,10 +72,7 @@ const MAX_DELEGATED_SENDER_CHARS = 128;
 const MAX_DELEGATED_CONTENT_CHARS = 32_768;
 
 export class DelegatedTelegramReviewQueue {
-  constructor(
-    private readonly db: Database,
-    private readonly getExtraSecrets?: () => readonly string[],
-  ) {
+  constructor(private readonly db: Database) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_channel_delegated_reviews (
         id TEXT PRIMARY KEY,
@@ -135,9 +89,8 @@ export class DelegatedTelegramReviewQueue {
 
   enqueue(input: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
     const id = `drev_${randomUUID().slice(0, 10)}`;
-    const extra = this.getExtraSecrets?.();
-    const sender = redactLocalText(input.sender.trim(), extra).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').slice(0, MAX_DELEGATED_SENDER_CHARS).trim() || 'unknown-sender';
-    const content = scrubSensitivePaymentMaterial(redactLocalText(input.content, extra)).slice(0, MAX_DELEGATED_CONTENT_CHARS);
+    const sender = senderLine(input.sender, MAX_DELEGATED_SENDER_CHARS);
+    const content = input.content.slice(0, MAX_DELEGATED_CONTENT_CHARS);
     const createdAt = Date.now();
     this.db.query(
       "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",

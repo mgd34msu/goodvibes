@@ -181,7 +181,6 @@ export class VoiceService {
           ...(signal ? { signal } : {}),
         });
       },
-      extraSecrets,
       {
         assertActive: () => this.assertNotDisposed(),
         validateProvider: validateSpokenProvider,
@@ -424,8 +423,6 @@ export class VoiceService {
     const opSignal = input.signal
       ? AbortSignal.any([this.disposeController.signal, input.signal])
       : this.disposeController.signal;
-    // ALWAYS redact local secrets/PANs before forwarding text to any cloud or local TTS endpoint
-    const safeText = redactLocalText(input.text, this.extraSecrets?.());
     if (input.voice !== undefined) {
       const trimmedVoice = input.voice.trim();
       if (!trimmedVoice || trimmedVoice.length > 128 || !SAFE_VOICE_NAME_RE.test(trimmedVoice)) {
@@ -451,11 +448,10 @@ export class VoiceService {
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey) throw new Error('ELEVENLABS_API_KEY is required for ElevenLabs TTS');
-      const providerSafeText = this.scrub(safeText, apiKey);
       try {
         return await synthesizeElevenLabs({
           apiKey,
-          text: providerSafeText,
+          text: input.text,
           ...(input.voice ? { voiceId: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -471,11 +467,10 @@ export class VoiceService {
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey) throw new Error('GOOGLE_CLOUD_SPEECH_API_KEY or GOOGLE_API_KEY is required for Google Cloud TTS');
-      const providerSafeText = this.scrub(safeText, apiKey);
       try {
         return await synthesizeGoogleCloud({
           apiKey,
-          text: providerSafeText,
+          text: input.text,
           ...(input.voice ? { voiceName: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -492,12 +487,11 @@ export class VoiceService {
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey || !region) throw new Error('AZURE_SPEECH_KEY and AZURE_SPEECH_REGION are required for Azure Speech TTS');
-      const providerSafeText = this.scrub(safeText, apiKey);
       try {
         return await synthesizeAzureSpeech({
           apiKey,
           region,
-          text: providerSafeText,
+          text: input.text,
           ...(input.voice ? { voiceName: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -520,7 +514,7 @@ export class VoiceService {
         const resp = await this.postServiceEndpoint(dest, '', {
           headers: { 'content-type': 'application/json' },
           signal: this.requestSignal(input.signal),
-          body: JSON.stringify({ text: safeText, voice: input.voice ?? 'default' }),
+          body: JSON.stringify({ text: input.text, voice: input.voice ?? 'default' }),
         });
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
@@ -542,12 +536,11 @@ export class VoiceService {
     const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
     this.assertNotDisposed();
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
-    const openaiSafeText = this.scrub(safeText, apiKey);
     try {
       const resp = await this.postServiceEndpoint(openaiDest, '/audio/speech', {
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
         signal: this.requestSignal(input.signal),
-        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: openaiSafeText }),
+        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: input.text }),
       });
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
@@ -601,7 +594,7 @@ export class VoiceService {
           dnsLookupFn: this.dnsLookupFn,
           signal: this.disposeController.signal,
         });
-        return { text: this.scrub(res.text, apiKey) };
+        return { text: res.text };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -622,7 +615,7 @@ export class VoiceService {
           dnsLookupFn: this.dnsLookupFn,
           signal: this.disposeController.signal,
         });
-        return { text: this.scrub(res.text, apiKey) };
+        return { text: res.text };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -641,7 +634,7 @@ export class VoiceService {
           dnsLookupFn: this.dnsLookupFn,
           signal: this.disposeController.signal,
         });
-        return { text: this.scrub(res.text, apiKey) };
+        return { text: res.text };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -669,7 +662,7 @@ export class VoiceService {
           && typeof (parsed as { text?: unknown }).text === 'string'
           ? (parsed as { text: string }).text
           : '';
-        return { text: this.scrub(text) };
+        return { text };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err)));
       }
@@ -704,7 +697,7 @@ export class VoiceService {
           && typeof (parsed as { text?: unknown }).text === 'string'
           ? (parsed as { text: string }).text
           : '';
-        return { text: this.scrub(text, apiKey) };
+        return { text };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -764,7 +757,6 @@ export class VoiceService {
     const sessionOpts: ConstructorParameters<typeof PushToTalkSession>[0] = {
       enableNoiseSuppression: options?.enableNoiseSuppression,
       maxDurationMs: options?.maxDurationMs,
-      ...(this.extraSecrets ? { extraSecrets: this.extraSecrets } : {}),
       onTimeout: () => {
         if (this.disposed || !ptt || this.captureSessions.get(captureId) !== ptt) return;
         this.clearAbandonedCaptureTimer(captureId);
@@ -934,7 +926,7 @@ export function createVoiceModule(
       ctx.registerRpc({
         method: 'voice.synthesize',
         riskClass: 'write',
-        description: 'Synthesize speech audio from redacted text (OpenAI, ElevenLabs, Google, Azure, or local Piper)',
+        description: 'Synthesize speech audio from text (OpenAI, ElevenLabs, Google, Azure, or local Piper)',
         inputSchema: z.object({
           text: z.string().trim().min(1).max(4096),
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),

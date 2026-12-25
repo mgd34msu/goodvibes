@@ -83,7 +83,7 @@ function signSlackBody(secret: string, body: string, tsSec = String(Math.floor(D
 }
 
 describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, relay step-up, and catalog hardening', () => {
-  test('H8: GitLab webhook verifies vault-stored GITLAB_WEBHOOK_SECRET while module routes strip daemon headers and plugin webhooks still redact vault secrets', async () => {
+  test('H8: GitLab webhook verifies vault-stored GITLAB_WEBHOOK_SECRET while module routes strip daemon headers and plugin webhooks strip authorization', async () => {
     const dir = makeTmp('gv-c10-h8-');
     const daemon = await startDaemon({
       port: 0,
@@ -169,7 +169,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
       expect(seenHeaders['cf-access-authenticated-user-email']).toBeUndefined();
       expect(seenHeaders['x-webhook-token']).toBe(vaultSecret);
 
-      // 3. Direct unit check: module route sanitizer preserves public webhook auth while plugin channel sanitizer redacts vault secrets
+      // 3. Direct unit check: module route sanitizer preserves public webhook auth, plugin channel sanitizer drops authorization and API keys
       const modSanitized = sanitizeModuleHttpRouteHeaders(
         {
           'X-Gitlab-Token': vaultSecret,
@@ -192,9 +192,8 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
           Authorization: 'Bearer custom-webhook',
           'X-Api-Key': 'plugin-api-key',
         },
-        [vaultSecret],
       );
-      expect(pluginSanitized['x-gitlab-token']).toBe('[REDACTED]');
+      expect(pluginSanitized['x-gitlab-token']).toBe(vaultSecret);
       expect(pluginSanitized['authorization']).toBeUndefined();
       expect(pluginSanitized['x-api-key']).toBeUndefined();
     } finally {

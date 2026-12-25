@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse as parsePath, relative, resolve, sep } from 'node:path';
-import { sanitizeHistoryTitle, sanitizeHistoryUrl } from '@goodvibes/redaction';
+import { readHistoryUrl } from '@goodvibes/redaction';
 
 export type BrowserHistoryFamily = 'chromium' | 'firefox' | 'safari';
 
@@ -433,13 +433,11 @@ export function readLocalBrowserHistory(
     readonly sinceMs?: number | undefined;
     readonly domain?: string | undefined;
     readonly includeBookmarks?: boolean | undefined;
-    readonly extraSecrets?: readonly string[] | undefined;
   },
 ): BrowserHistoryItem[] {
   const limit = Math.max(1, Math.min(options?.limit ?? 100, 500));
   const sinceMs = options?.sinceMs ?? 0;
   const domainFilter = options?.domain?.trim().toLowerCase();
-  const extraSecrets = options?.extraSecrets;
   const domainLikePattern = domainFilter ? `%${escapeSqlLikePattern(domainFilter)}%` : undefined;
   const maxScanRows = Math.max(limit * 20, 5_000);
   const batchSize = Math.max(limit * 2, 100);
@@ -487,7 +485,7 @@ export function readLocalBrowserHistory(
             scanned += rows.length;
             offset += rows.length;
             for (const r of rows) {
-              const safe = sanitizeHistoryUrl(r.url, extraSecrets);
+              const safe = readHistoryUrl(r.url);
               if (!safe) continue;
               if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
               const lastVisitAt = Math.max(0, Math.floor(r.last_visit_time / 1000) - CHROME_EPOCH_OFFSET_MS);
@@ -495,7 +493,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: sanitizeHistoryTitle(r.title, safe.domain, extraSecrets).slice(0, MAX_TITLE_CHARS),
+                title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
                 visitCount: Math.max(1, r.visit_count),
                 lastVisitAt,
                 ...(r.transition !== null ? { transition: decodeChromiumTransition(r.transition) } : {}),
@@ -528,7 +526,7 @@ export function readLocalBrowserHistory(
             scanned += rows.length;
             offset += rows.length;
             for (const r of rows) {
-              const safe = sanitizeHistoryUrl(r.url, extraSecrets);
+              const safe = readHistoryUrl(r.url);
               if (!safe) continue;
               if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
               const lastVisitAt = Math.max(0, Math.floor((r.last_visit_date ?? 0) / 1000));
@@ -536,7 +534,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: sanitizeHistoryTitle(r.title, safe.domain, extraSecrets).slice(0, MAX_TITLE_CHARS),
+                title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
                 visitCount: Math.max(1, r.visit_count),
                 lastVisitAt,
                 source: 'history',
@@ -577,7 +575,7 @@ export function readLocalBrowserHistory(
                 bScanned += bRows.length;
                 bOffset += bRows.length;
                 for (const r of bRows) {
-                  const safe = sanitizeHistoryUrl(r.url, extraSecrets);
+                  const safe = readHistoryUrl(r.url);
                   if (!safe) continue;
                   if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
                   const addedAt = Math.max(0, Math.floor((r.dateAdded ?? 0) / 1000));
@@ -585,7 +583,7 @@ export function readLocalBrowserHistory(
                   out.push({
                     url: safe.url,
                     domain: safe.domain,
-                    title: sanitizeHistoryTitle(r.title, safe.domain, extraSecrets).slice(0, MAX_TITLE_CHARS),
+                    title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
                     visitCount: 1,
                     lastVisitAt: addedAt,
                     source: 'bookmark',
@@ -624,7 +622,7 @@ export function readLocalBrowserHistory(
             scanned += rows.length;
             offset += rows.length;
             for (const r of rows) {
-              const safe = sanitizeHistoryUrl(r.url, extraSecrets);
+              const safe = readHistoryUrl(r.url);
               if (!safe) continue;
               if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
               const lastVisitAt = Math.max(0, Math.floor(r.visit_time * 1000) + SAFARI_EPOCH_OFFSET_MS);
@@ -632,7 +630,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: sanitizeHistoryTitle(r.title, safe.domain, extraSecrets).slice(0, MAX_TITLE_CHARS),
+                title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
                 visitCount: Math.max(1, r.visit_count),
                 lastVisitAt,
                 source: 'history',
@@ -659,7 +657,7 @@ export function readLocalBrowserHistory(
           const urlMatches = rawBookmarks.matchAll(/<key>URLString<\/key>\s*<string>([^<]+)<\/string>/g);
           for (const m of urlMatches) {
             if (out.length >= limit) break;
-            const safe = sanitizeHistoryUrl(decodeXmlEntities(m[1] ?? ''), extraSecrets);
+            const safe = readHistoryUrl(decodeXmlEntities(m[1] ?? ''));
             if (!safe) continue;
             if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
             out.push({
@@ -679,14 +677,14 @@ export function readLocalBrowserHistory(
           if (!node || typeof node !== 'object' || out.length >= limit) return;
           const rec = node as { type?: string; url?: string; name?: string; date_added?: string | number; date_last_used?: string | number; children?: unknown[] };
           if (rec.type === 'url' && typeof rec.url === 'string') {
-            const safe = sanitizeHistoryUrl(rec.url, extraSecrets);
+            const safe = readHistoryUrl(rec.url);
             if (safe && (!domainFilter || safe.domain === domainFilter || safe.domain.endsWith(`.${domainFilter}`))) {
               const lastVisitAt = parseChromeBookmarkTimestampMs(rec.date_last_used) || parseChromeBookmarkTimestampMs(rec.date_added);
               if (sinceMs > 0 && lastVisitAt < sinceMs) return;
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: sanitizeHistoryTitle(rec.name, safe.domain, extraSecrets).slice(0, MAX_TITLE_CHARS),
+                title: (rec.name?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
                 visitCount: 1,
                 lastVisitAt,
                 source: 'bookmark',

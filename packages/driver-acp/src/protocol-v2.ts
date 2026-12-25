@@ -64,7 +64,7 @@ export function requestToVersion2(
 ): { readonly method: string; readonly params: Json } {
   if (method === 'authenticate') return { method: 'auth/login', params };
   if (method === 'logout') return { method: 'auth/logout', params };
-  if (method === 'session/set_config_option') return { method, params: { ...params, type: 'id' } };
+  if (method === 'session/set_config_option') return { method, params: { type: 'id', ...params } };
   if (!Array.isArray(params['mcpServers'])) return { method, params };
   return {
     method,

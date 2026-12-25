@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl, assertSafePublicHttpsUrl, assertSafeServiceBaseUrl, isCloudMetadataHost, isRestrictedHost,
   pinnedHttpRequestAnyAddress, readBoundedJsonStrict, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn,
@@ -17,7 +17,7 @@ import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hash
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, accountId, holdsAccountCode, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
-import { containsSensitivePaymentMaterial, DelegatedTelegramReviewQueue, DurableChannelOffsetStore, scrubLabeledPaymentMaterial, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
+import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
 
 import { isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
@@ -155,13 +155,6 @@ function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   return isUrlKey ? EXTERNAL_URL_SECRET_REF_RE.test(value) : UNRESOLVED_SECRET_REF_RE.test(value);
 }
 
-function sanitizeInboundSender(rawSender: string, extraSecrets?: readonly string[]): string {
-  const scrubbed = scrubLabeledPaymentMaterial(redactLocalText(rawSender, extraSecrets));
-  const singleLine = scrubbed.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const bounded = singleLine.slice(0, MAX_CHANNEL_SENDER_CHARS).trim();
-  return bounded || 'unknown-sender';
-}
-
 function assertValidTelegramToken(token: string): string {
   const clean = token.trim();
   if (!TELEGRAM_TOKEN_RE.test(clean)) {
@@ -237,17 +230,16 @@ function extractTargetSecrets(target: string): string[] {
   return secrets;
 }
 
-function maskChannelTarget(target: string, extraSecrets?: readonly string[]): string {
+/** Hides what GoodVibes itself sends a channel's messages with: the address and `ownSecrets`. */
+function maskChannelTarget(target: string, ownSecrets: readonly string[] = []): string {
   const trimmed = target.trim();
-  if (/^(?:https?|wss?):\/\/\S+$/i.test(trimmed)) {
-    return redactLocalText(maskSingleChannelUrl(trimmed), extraSecrets);
-  }
+  if (/^(?:https?|wss?):\/\/\S+$/i.test(trimmed)) return maskSingleChannelUrl(trimmed);
   const maskedUrls = target.replace(/(?:https?|wss?):\/\/[^\s"'<>)\]}]+/gi, (match) => {
     const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
     const candidate = trailing ? match.slice(0, -trailing.length) : match;
     return `${maskSingleChannelUrl(candidate)}${trailing}`;
   });
-  return redactLocalText(maskedUrls, extraSecrets)
+  return redactKnownValues(maskedUrls, ownSecrets)
     .replace(/(https?:\/\/hooks\.slack\.com\/services\/)[^\s]+/gi, '$1[REDACTED_WEBHOOK]')
     .replace(/(https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/)[^\s]+/gi, '$1[REDACTED_WEBHOOK]')
     .replace(/(\/bot|\bbot)\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}/gi, '$1[REDACTED_BOT_TOKEN]')
@@ -266,10 +258,10 @@ function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
   return kind === 'slack' || kind === 'discord' || kind === 'telegram' || kind === 'teams';
 }
 
-function validateChannelTarget(kind: ChannelKind, raw: string, extraSecrets?: readonly string[]): string {
+function validateChannelTarget(kind: ChannelKind, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error('Channel target cannot be empty');
-  if (isExtendedChannelKind(kind)) return validateExtendedChannelTarget(kind, trimmed, extraSecrets);
+  if (isExtendedChannelKind(kind)) return validateExtendedChannelTarget(kind, trimmed);
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
   if (kind === 'whatsapp') {
     if (hasScheme) {
@@ -298,7 +290,7 @@ function validateChannelTarget(kind: ChannelKind, raw: string, extraSecrets?: re
     try {
       parsed = new URL(trimmed);
     } catch (err) {
-      throw new Error(`Invalid channel URL: ${maskChannelTarget(err instanceof Error ? err.message : String(err), extraSecrets)}`);
+      throw new Error(`Invalid channel URL: ${maskChannelTarget(err instanceof Error ? err.message : String(err))}`);
     }
     if (requiresHttpsUrlTarget(kind)) {
       if (parsed.protocol !== 'https:') {
@@ -360,7 +352,6 @@ export class ChannelManager {
        */
       readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly secretStore?: ChannelSecretStorePort | undefined;
-      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly ircTransport?: IrcTransportFn | undefined;
@@ -379,12 +370,11 @@ export class ChannelManager {
       allowBaselineChecksumAdoption: true,
     });
     this.offsets = new DurableChannelOffsetStore(this.db);
-    this.delegatedReviews = new DelegatedTelegramReviewQueue(this.db, this.options?.getExtraSecrets);
-    this.dlq = new ChannelDeadLetterStore(this.db, this.options?.getExtraSecrets);
+    this.delegatedReviews = new DelegatedTelegramReviewQueue(this.db);
+    this.dlq = new ChannelDeadLetterStore(this.db);
     this.dedup = new InboundMessageDedup(24 * 60 * 60_000, 2_000, this.db);
-    this.health = new ChannelHealthWatcher(this.db, this.options?.getExtraSecrets);
+    this.health = new ChannelHealthWatcher(this.db);
     this.haChat = new HomeAssistantChatRuntime({
-      getExtraSecrets: this.options?.getExtraSecrets,
       onTurn: this.options?.onHomeAssistantTurn,
     });
   }
@@ -540,10 +530,6 @@ export class ChannelManager {
       .map((p) => p.id);
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
   upsertProfile(input: {
     readonly id?: string | undefined;
     readonly kind: ChannelKind;
@@ -554,9 +540,8 @@ export class ChannelManager {
     readonly allowedSenderIds?: readonly string[] | null | undefined;
     readonly quarantineNonOwner?: boolean | undefined;
   }): ChannelProfile {
-    const extra = this.extraSecrets();
     const id = input.id !== undefined ? validateChannelId(input.id) : `ch_${randomUUID().slice(0, 10)}`;
-    const label = redactLocalText(input.label.trim(), extra);
+    const label = input.label.trim();
     if (!label) throw new Error('Channel label cannot be empty');
     const enabled = input.enabled ?? true;
     let existing: ChannelProfile | undefined;
@@ -584,18 +569,18 @@ export class ChannelManager {
       }
       validatedTarget = existing.kind === input.kind
         ? existing.target
-        : validateChannelTarget(input.kind, existing.target, extra);
+        : validateChannelTarget(input.kind, existing.target);
     } else {
-      validatedTarget = validateChannelTarget(input.kind, rawInputTarget, extra);
+      validatedTarget = validateChannelTarget(input.kind, rawInputTarget);
     }
 
-    const maskedTarget = maskChannelTarget(validatedTarget, extra);
+    const maskedTarget = maskChannelTarget(validatedTarget);
     const nextProjectId: string | null =
       input.projectId === undefined
         ? (existing?.projectId ?? null)
         : (input.projectId === null || input.projectId.trim().length === 0
             ? null
-            : redactLocalText(input.projectId.trim(), extra).slice(0, 128));
+            : input.projectId.trim().slice(0, 128));
     const nextAllowedSenderIds =
       input.allowedSenderIds === undefined
         ? (existing?.allowedSenderIds ? [...existing.allowedSenderIds] : undefined)
@@ -744,15 +729,14 @@ export class ChannelManager {
 
   getProfile(id: string): ChannelProfile | undefined {
     const r = this.readProfileRow(id);
-    return r ? this.toProfile(r, maskChannelTarget(r.target, this.extraSecrets())) : undefined;
+    return r ? this.toProfile(r, maskChannelTarget(r.target)) : undefined;
   }
 
   listProfiles(): ChannelProfile[] {
-    const extra = this.extraSecrets();
     return this.db
       .query<ProfileRow, []>(`SELECT ${PROFILE_COLUMNS} FROM mod_channel_profiles ORDER BY created_at DESC`)
       .all()
-      .map((r) => this.toProfile(r, maskChannelTarget(r.target, extra)));
+      .map((r) => this.toProfile(r, maskChannelTarget(r.target)));
   }
 
   /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */
@@ -930,10 +914,9 @@ export class ChannelManager {
     }
 
     try {
-      const extra = this.extraSecrets();
       const id = `chm_${randomUUID().slice(0, 10)}`;
-      const sender = sanitizeInboundSender(input.sender, extra);
-      const content = scrubLabeledPaymentMaterial(redactLocalText(input.content, extra)).slice(0, MAX_CHANNEL_CONTENT_CHARS);
+      const sender = senderLine(input.sender, MAX_CHANNEL_SENDER_CHARS);
+      const content = input.content.slice(0, MAX_CHANNEL_CONTENT_CHARS);
       const receivedAt = Date.now();
       this.db.query(
         'INSERT INTO mod_channel_messages (id, channel_id, sender, content, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -985,7 +968,7 @@ export class ChannelManager {
     if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return [];
     if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is not configured');
     const token = assertValidTelegramToken(rawToken);
-    const pollErrorSecrets = [...(this.extraSecrets() ?? []), rawToken, token];
+    const pollErrorSecrets = [rawToken, token];
     if (this.telegramPollInFlight.has(channelId)) return [];
     this.telegramPollInFlight.add(channelId);
     const pollAc = new AbortController();
@@ -1105,27 +1088,23 @@ export class ChannelManager {
           && msg.chat?.type === 'private'
           && fromId === chatId;
 
-        // NEVER accept, persist, or forward standalone/labeled CVV security codes or raw 12-19 digit PAN sequences over Telegram
-        let containsSensitivePaymentCode = containsSensitivePaymentMaterial(msg.text);
-
         if (!isConfiguredTargetChat || !isSenderAllowed) {
-          if (effectiveQuarantineNonOwner && !containsSensitivePaymentCode) {
+          if (effectiveQuarantineNonOwner) {
             this.delegatedReviews.enqueue({ channelId, sender, content: msg.text });
           }
         } else {
-          let handledByPayments = false;
-          if (isPrivateOwnerDm && !containsSensitivePaymentCode && this.options?.onPaymentReplyOffer) {
+          let takenByPayments = false;
+          if (isPrivateOwnerDm && this.options?.onPaymentReplyOffer) {
             try {
-              const offer = await this.options.onPaymentReplyOffer(msg.text);
-              handledByPayments = offer.handled;
+              takenByPayments = (await this.options.onPaymentReplyOffer(msg.text)).handled;
             } catch {
-              // Fail-closed: if onPaymentReplyOffer rejects/refuses card or CVV material,
-              // NEVER persist into mod_channel_messages or dispatch to onInboundMessage.
-              containsSensitivePaymentCode = true;
+              // An open purchase refused it: a card number or security code for it is not taken over a channel
+              // and doesn't become a message either.
+              takenByPayments = true;
             }
           }
           if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) break;
-          if (!handledByPayments && !containsSensitivePaymentCode) {
+          if (!takenByPayments) {
             try {
               ingested.push(this.receiveInbound({
                 channelId,
@@ -1336,7 +1315,7 @@ export class ChannelManager {
           (err) => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             consecutiveFailures += 1;
-            const safeMsg = maskChannelTarget(err instanceof Error ? err.message : String(err), this.extraSecrets());
+            const safeMsg = maskChannelTarget(err instanceof Error ? err.message : String(err));
             const alert = this.health.recordFailure(channelId, safeMsg, this.healthyPeerChannelIds(channelId));
             if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             if (err instanceof TelegramPollHttpError && (err.status === 401 || err.status === 403)) {
@@ -1591,7 +1570,6 @@ export class ChannelManager {
       }
       await Promise.resolve(client.stop()).catch(() => {});
       const errorSecrets = [
-        ...(this.extraSecrets() ?? []),
         ...extractTargetSecrets(profile.target),
         ...(appToken.length >= 4 ? [appToken] : []),
       ];
@@ -1676,7 +1654,6 @@ export class ChannelManager {
       }
       await Promise.resolve(gw.stop()).catch(() => {});
       const errorSecrets = [
-        ...(this.extraSecrets() ?? []),
         ...extractTargetSecrets(profile.target),
         ...(botToken.length >= 4 ? [botToken] : []),
       ];
@@ -1804,7 +1781,6 @@ export class ChannelManager {
       }
       await Promise.resolve(sub.stop()).catch(() => {});
       const errorSecrets = [
-        ...(this.extraSecrets() ?? []),
         ...extractTargetSecrets(profile.target),
         ...(accessToken && accessToken.length >= 4 ? [accessToken] : []),
       ];
@@ -1846,14 +1822,11 @@ export class ChannelManager {
     const profile = this.getRawProfile(channelId);
     if (!profile) throw new Error(`Unknown channel profile: ${channelId}`);
     if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
-    const extra = this.extraSecrets();
-    const targetSecrets = extractTargetSecrets(profile.target);
-    const errorSecrets: string[] = extra ? [...extra, ...targetSecrets] : [...targetSecrets];
+    const errorSecrets = extractTargetSecrets(profile.target);
     const addErrorSecret = (secret: string | undefined): void => {
       const trimmed = secret?.trim();
       if (trimmed && trimmed.length >= 4) errorSecrets.push(trimmed);
     };
-    const safeText = redactLocalText(text, extra);
 
     const recordOk = (delivered: boolean, errDetail?: string): { readonly delivered: boolean; readonly error?: string | undefined } => {
       if (delivered) {
@@ -1874,7 +1847,7 @@ export class ChannelManager {
           channelId: profile.id,
           maskedTarget: maskChannelTarget(profile.target, errorSecrets),
           rawTarget: profile.target,
-          text: redactLocalText(safeText, errorSecrets),
+          text,
           errorReason: reason,
         });
       }
@@ -1895,7 +1868,7 @@ export class ChannelManager {
     if (this.outbound) {
       let outboundRes: { readonly delivered: boolean; readonly error?: string | undefined };
       try {
-        const r = await this.outbound(profile, safeText);
+        const r = await this.outbound(profile, text);
         outboundRes = recordOk(r.delivered);
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : String(err);
@@ -1953,7 +1926,7 @@ export class ChannelManager {
         const resp = await postPinnedPublic(
           `https://api.telegram.org/bot${token}/sendMessage`,
           { 'content-type': 'application/json' },
-          JSON.stringify({ chat_id: telegramChatId, text: safeText }),
+          JSON.stringify({ chat_id: telegramChatId, text }),
           true,
         );
         await resp.body?.cancel().catch(() => {});
@@ -1965,7 +1938,7 @@ export class ChannelManager {
         const resp = await postPinnedPublic(
           'https://slack.com/api/chat.postMessage',
           { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          JSON.stringify({ channel: profile.target, text: safeText }),
+          JSON.stringify({ channel: profile.target, text }),
           true,
         );
         if (!resp.ok) {
@@ -1992,7 +1965,7 @@ export class ChannelManager {
         const resp = await postPinnedPublic(
           `https://discord.com/api/v10/channels/${safeChan}/messages`,
           { 'content-type': 'application/json', authorization: `Bot ${token}` },
-          JSON.stringify({ content: safeText }),
+          JSON.stringify({ content: text }),
           true,
         );
         await resp.body?.cancel().catch(() => {});
@@ -2010,7 +1983,7 @@ export class ChannelManager {
         const res = await sendWhatsAppMessage({
           phoneNumberId,
           to,
-          text: safeText,
+          text,
           accessToken,
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
@@ -2021,7 +1994,7 @@ export class ChannelManager {
         addErrorSecret(accessToken);
         const res = await publishNtfy({
           topicUrl: profile.target,
-          message: safeText,
+          message: text,
           ...(accessToken ? { accessToken } : {}),
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
@@ -2132,7 +2105,7 @@ export class ChannelManager {
           endpoint = `${safeHaBase}/api/services/notify/${serviceName}`;
         }
         const headers = { authorization: `Bearer ${haToken}`, 'content-type': 'application/json' };
-        const body = JSON.stringify(isPersistent ? { title: profile.label, message: safeText } : { message: safeText });
+        const body = JSON.stringify(isPersistent ? { title: profile.label, message: text } : { message: text });
         const signal = AbortSignal.timeout(15_000);
         let resp: Response;
         if (fetchImpl === fetch && haDest.addresses.length > 0) {
@@ -2162,7 +2135,7 @@ export class ChannelManager {
         const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
           ? async (k: string): Promise<string | undefined> => { const r = (await this.options!.secretResolverAsync!(k))?.trim(); return r ? this.resolveExternalRefOrThrow(k, r) : undefined; }
           : undefined;
-        const res = await sendExtendedChannelMessage({ kind: profile.kind, target: profile.target, text: safeText, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? { lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k) } : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport });
+        const res = await sendExtendedChannelMessage({ kind: profile.kind, target: profile.target, text, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? { lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k) } : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport });
         deliveryResult = recordOk(res.delivered, res.error);
       } else {
         // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
@@ -2172,10 +2145,10 @@ export class ChannelManager {
           : assertSafePublicHttpUrl(profile.target);
         const payload =
           profile.kind === 'discord'
-            ? { content: safeText }
+            ? { content: text }
             : profile.kind === 'telegram'
-              ? { chat_id: parsed.searchParams.get('chat_id') ?? undefined, text: safeText }
-              : { text: safeText, content: safeText };
+              ? { chat_id: parsed.searchParams.get('chat_id') ?? undefined, text }
+              : { text, content: text };
         const resp = await postPinnedPublic(
           parsed.toString(),
           { 'content-type': 'application/json' },
@@ -2274,7 +2247,6 @@ export function createChannelsModule(
     readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly secretStore?: ChannelSecretStorePort | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly ircTransport?: IrcTransportFn | undefined;

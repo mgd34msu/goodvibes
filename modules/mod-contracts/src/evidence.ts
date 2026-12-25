@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Candidate, JsonValue } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
 
 export type ContractStakes = 'high' | 'critical';
@@ -129,13 +128,12 @@ export function packSelectionCandidates(
   const omittedByAttempt: Record<string, string[]> = {};
 
   for (const att of attempts) {
-    const answerRaw = redactLocalText(att.answer || att.summary);
-    const answerPacked = headAndTail(answerRaw, answerCap);
+    const answerPacked = headAndTail(att.answer || att.summary, answerCap);
     const omittedFiles: string[] = [];
 
     let diffPacked = '';
     if (att.unifiedDiff) {
-      const fileBlocks = redactLocalText(att.unifiedDiff).split(/(?=^diff --git )/m).filter(Boolean);
+      const fileBlocks = att.unifiedDiff.split(/(?=^diff --git )/m).filter(Boolean);
       let used = 0;
       const kept: string[] = [];
       for (const block of fileBlocks) {
@@ -156,12 +154,12 @@ export function packSelectionCandidates(
     if (omittedFiles.length > 0) omittedByAttempt[att.id] = omittedFiles;
 
     const payload: Record<string, JsonValue> = {
-      label: redactLocalText(att.label),
-      driverId: redactLocalText(att.driverId),
+      label: att.label,
+      driverId: att.driverId,
       verificationStatus: att.verificationStatus,
       summary: answerPacked.text,
-      ...(att.model ? { model: redactLocalText(att.model) } : {}),
-      ...(att.diffStat ? { diffStat: headAndTail(redactLocalText(att.diffStat), 400).text } : {}),
+      ...(att.model ? { model: att.model } : {}),
+      ...(att.diffStat ? { diffStat: headAndTail(att.diffStat, 400).text } : {}),
       ...(diffPacked ? { diff: diffPacked } : {}),
       ...(omittedFiles.length > 0 ? { omittedDiffFiles: omittedFiles } : {}),
     };

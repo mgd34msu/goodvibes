@@ -6,7 +6,6 @@ import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   unrefTimer,
   type PermissionMode,
-  type ProgramModel,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AcpAccounts, AcpAgentDriver, type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
@@ -20,6 +19,7 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   type AgentDriver,
+  type DriverModelList,
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
@@ -37,7 +37,6 @@ import {
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
@@ -1001,7 +1000,7 @@ export function createDaemonDrivers(deps: {
         const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId, profileId: sessionOpts.profileId };
         const forAccount = {
           extraEnv: { ...acpAccounts.driver(account).ownVariables() },
-          onModels: (models: readonly ProgramModel[]) => harnessProviderService.noteModels('acp', models, account),
+          onModels: (list: DriverModelList) => harnessProviderService.noteModels('acp', list, account),
           onSignInSeen: (isSignedIn: boolean) => acpAccounts.noteSignIn(account, isSignedIn),
           onInitialized: (answer: Readonly<Record<string, unknown>>) => acpAccounts.noteOpening(account, answer),
         };
@@ -1062,7 +1061,7 @@ export function createDaemonDrivers(deps: {
       requireOsContainment: requireOsContainmentFn,
       readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
       onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', { profileId }),
-      onModels: (models, profileId) => harnessProviderService.noteModels('antigravity', models, { profileId }),
+      onModels: (list, profileId) => harnessProviderService.noteModels('antigravity', list, { profileId }),
     }));
   }
 
@@ -1115,7 +1114,6 @@ export function createDaemonFleetCoordinator(deps: {
   readonly programActivities: ProgramActivities;
   readonly delegatedChildSessions: Set<string>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
-  readonly secretValuesProvider: () => readonly string[];
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly assertSessionTurnDriverAllowed: DaemonContext['assertSessionTurnDriverAllowed'];
@@ -1140,7 +1138,6 @@ export function createDaemonFleetCoordinator(deps: {
     programActivities,
     delegatedChildSessions,
     sessionMutationLocks,
-    secretValuesProvider,
     releaseDelegatedChild,
     resolveSessionCwd,
     assertSessionTurnDriverAllowed,
@@ -1149,7 +1146,6 @@ export function createDaemonFleetCoordinator(deps: {
   } = deps;
 
   const fleet = new FleetCoordinator(sink, {
-    redactText: (t) => redactLocalText(t, secretValuesProvider()),
     ...(onRemoteControl ? { onRemoteControl } : {}),
     onStopNode: (node) => {
       if (node.sessionId) {
@@ -1228,10 +1224,9 @@ export function createDaemonFleetCoordinator(deps: {
         await assertSessionTurnDriverAllowed(sess, message);
         assertNotStopped();
         const steerOpts = { explicitOwnerTurn: true };
-        const safeMessage = redactLocalText(message, secretValuesProvider());
         if (pausedFleetSessions.has(targetSessionId)) {
           // Priority-enqueue at position 0 (rather than tail) while paused
-          engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+          engine.steerMessage(targetSessionId, message, undefined, steerOpts);
           return true;
         }
         const ds = activeDriverSessions.get(targetSessionId);
@@ -1256,13 +1251,13 @@ export function createDaemonFleetCoordinator(deps: {
             if (live.daemonStopped || sink.isClosed()) return false;
             const liveAfterStop = sink.getSession(targetSessionId);
             if (!liveAfterStop || liveAfterStop.status === 'closed') return false;
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
             return true;
           }
           // Mirror rpc-sessions.ts: commit steerMessage (priority enqueue + cancel) BEFORE awaiting slow stop()
           // so lower-priority queued turns cannot drain ahead of this steer while the drifted driver exits.
           try {
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
           } catch (err) {
             await ds.session.stop().catch(() => {});
             throw err;
@@ -1275,17 +1270,17 @@ export function createDaemonFleetCoordinator(deps: {
           const hookRes = await runPreTurnHooksForSteer({
             sessionId: targetSessionId,
             cwd: resolveSessionCwd(targetSessionId),
-            prompt: safeMessage,
+            prompt: message,
           });
           if (!hookRes.allowed) {
             throw new Error(hookRes.reason ?? 'Steer blocked by pre-turn hook');
           }
-          const hookedMessage = redactLocalText(hookRes.prompt, secretValuesProvider());
+          const hookedMessage = hookRes.prompt;
           if (live.daemonStopped || sink.isClosed()) return false;
           const liveSess = sink.getSession(targetSessionId);
           if (!liveSess || liveSess.status === 'closed') return false;
           if (pausedFleetSessions.has(targetSessionId)) {
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
             return true;
           }
           assertNotStopped();
@@ -1308,7 +1303,7 @@ export function createDaemonFleetCoordinator(deps: {
             }
             if (liveSess.status !== 'idle') {
               try {
-                engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+                engine.steerMessage(targetSessionId, message, undefined, steerOpts);
               } catch (err) {
                 await liveDs.session.stop().catch(() => {});
                 throw err;
@@ -1352,14 +1347,14 @@ export function createDaemonFleetCoordinator(deps: {
           }
           if (!live.daemonStopped && !sink.isClosed() && sink.getSession(targetSessionId)) {
             assertNotStopped();
-            // Pass unhooked `safeMessage` on fallback because SessionEngine runs `onPreTurn` hooks
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            // Pass unhooked `message` on fallback because SessionEngine runs `onPreTurn` hooks
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
             return true;
           }
           return false;
         }
         // Interrupt running/waiting_approval turns at priority position 0, or start turn if idle
-        engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+        engine.steerMessage(targetSessionId, message, undefined, steerOpts);
         return true;
       });
     },
@@ -1400,11 +1395,7 @@ export function createDaemonFleetCoordinator(deps: {
           for (const member of chain) own.add(member);
         }
       }
-      const observed = detectObservedExternalProcesses(
-        lines.join('\n'),
-        own,
-        (text) => redactLocalText(text, secretValuesProvider()),
-      );
+      const observed = detectObservedExternalProcesses(lines.join('\n'), own);
       fleet.syncObservedExternalProcesses(observed);
     } catch {
       // Best-effort process observation

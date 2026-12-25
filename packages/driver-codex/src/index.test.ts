@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { answerCodex, noModels } from './codex-stand-in.ts';
 import { CodexAgentDriver, type CodexSubprocessLike } from './index.ts';
 
 function fakeCodexProcess(
@@ -14,7 +15,7 @@ function fakeCodexProcess(
         const txt = typeof data === 'string' ? data : new TextDecoder().decode(data);
         for (const line of txt.split('\n')) {
           if (!line.trim()) continue;
-          onWrite(JSON.parse(line) as Record<string, unknown>, emit);
+          answerCodex(JSON.parse(line) as Record<string, unknown>, emit, onWrite);
         }
         return txt.length;
       },
@@ -60,6 +61,63 @@ describe('driver-codex', () => {
     await session.stop();
   });
 
+  test('sends what is set for the model with every message, and the message all the same when Codex refuses it', async () => {
+    const turns: Array<Record<string, unknown>> = [];
+    let isRefusing = false;
+    const driver = new CodexAgentDriver({
+      spawnImpl: () => fakeCodexProcess(({ id, method, params }, emit) => {
+        if (method === 'initialize') emit({ id, result: {} });
+        if (method === 'config/read') emit({ id, result: { config: { model_reasoning_effort: 'ultra' } } });
+        if (method === 'model/list') {
+          emit({ id, result: { data: [{
+            id: 'gpt-5.4',
+            supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }],
+            defaultReasoningEffort: 'medium',
+            serviceTiers: [{ id: 'priority', name: 'Fast' }],
+            availableAccessPrograms: { cyber: ['standard', 'daybreakBlue'] },
+          }] } });
+        }
+        if (method === 'thread/start') emit({ id, result: { thread: { id: 'th-1' } } });
+        if (method !== 'turn/start') return;
+        const { effort, serviceTier, cyberAccessProgram } = params as Record<string, unknown>;
+        turns.push({ effort, serviceTier, cyberAccessProgram });
+        if (isRefusing && serviceTier === 'priority') {
+          emit({ id, error: { code: -32600, message: 'service tier not available' } });
+          return;
+        }
+        emit({ id, result: { turn: { id: `tn-${turns.length}` } } });
+        emit({ method: 'turn/completed', params: { turn: { id: `tn-${turns.length}`, status: 'completed' } } });
+      }),
+    });
+    const refused: unknown[] = [];
+    const session = await driver.startSession({ sessionId: 's-options', cwd: '/tmp', model: 'gpt-5.4' });
+    const send = (): Promise<unknown> => session.sendTurn('go', {
+      onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true,
+      onOptionsRefused: (values) => { refused.push(...values); },
+    }, new AbortController().signal);
+    await send();
+    const fast = [{ id: 'speed', value: 'priority' }];
+    await session.setOptions?.({ reasoningEffort: 'low', options: fast });
+    await send();
+    await session.setOptions?.({ options: [] });
+    await send();
+    isRefusing = true;
+    await session.setOptions?.({ options: fast });
+    await send();
+    await session.stop();
+
+    expect(turns).toEqual([
+      // Without a level Codex would take the one in the user's settings, which this model does not have.
+      { effort: 'medium', cyberAccessProgram: 'standard', serviceTier: undefined },
+      { effort: 'low', cyberAccessProgram: 'standard', serviceTier: 'priority' },
+      // The thread keeps the speed until it is told another.
+      { effort: 'medium', cyberAccessProgram: 'standard', serviceTier: 'default' },
+      { effort: 'medium', cyberAccessProgram: 'standard', serviceTier: 'priority' },
+      { effort: 'medium', cyberAccessProgram: undefined, serviceTier: undefined },
+    ]);
+    expect(refused).toEqual(fast);
+  });
+
   test('rejects subsequent sendTurn, steer, and setModel immediately after child stdout EOF between turns while stop still reaps child', async () => {
     const enc = new TextEncoder();
     let outCtrl!: ReadableStreamDefaultController<Uint8Array>;
@@ -98,7 +156,9 @@ describe('driver-codex', () => {
             for (const line of txt.split('\n')) {
               if (!line.trim()) continue;
               const msg = JSON.parse(line) as Record<string, unknown>;
-              if (msg['method'] === 'initialize') emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
+              const refusal = noModels(msg);
+              if (refusal) emit(refusal);
+              else if (msg['method'] === 'initialize') emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
               else if (msg['method'] === 'thread/start') emit({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 'th-eof' } } });
               else if (msg['method'] === 'turn/start') {
                 emit({ jsonrpc: '2.0', id: msg['id'], result: { turn: { id: 'tn-eof-1' } } });
@@ -166,6 +226,8 @@ describe('driver-codex', () => {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: { account: { type: 'apiKey' } } });
                 } else if (msg['method'] === 'model/list') {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: { data: [{ id: 'gpt-5-probe-ok', displayName: 'GPT-5 Probe OK' }] } });
+                } else if (msg['method'] === 'config/read') {
+                  emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
                 } else if (msg['method'] === 'thread/start') {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 'th-nonobj' } } });
                 } else if (msg['method'] === 'turn/start') {
@@ -241,6 +303,8 @@ describe('driver-codex', () => {
                       questions: [{ id: '__proto__', question: 'Stale?' }],
                     },
                   });
+                } else if (noModels(msg)) {
+                  emit({ ...noModels(msg) });
                 } else if (msg['id'] === 88 || msg['id'] === 89) {
                   rawUserInputReplies.push(line);
                   if (rawUserInputReplies.length === 2) {
@@ -420,6 +484,8 @@ describe('driver-codex', () => {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
                 } else if (msg['method'] === 'thread/start') {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 'th-mt' } } });
+                } else if (noModels(msg)) {
+                  emit({ ...noModels(msg) });
                 } else if (msg['method'] === 'turn/start') {
                   turnNum += 1;
                   const tid = `tn-${turnNum}`;
@@ -486,6 +552,8 @@ describe('driver-codex', () => {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
                 } else if (method === 'thread/start') {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 'th-own' } } });
+                } else if (noModels(msg)) {
+                  emit({ ...noModels(msg) });
                 } else if (method === 'turn/start') {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: { turn: { id: 'turn-own' } } });
                   // Foreign notifications (both params.threadId and params.thread.id) must be ignored

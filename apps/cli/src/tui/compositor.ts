@@ -1,7 +1,6 @@
 import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
-import { redactLocalText } from '@goodvibes/redaction';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -1304,8 +1303,7 @@ export function buildScreenFrame(
   const wrapApprovalText = (raw: string, width: number): string[] => {
     const safeW = Math.max(6, width);
     const out: string[] = [];
-    const normalized = redactLocalText(raw).replace(/\r\n?/g, '\n');
-    for (const part of normalized.split('\n')) {
+    for (const part of raw.split(/\r\n?|\n/)) {
       const clean = sanitizeDisplayText(part);
       if (!clean) continue;
       for (const seg of wrapAnsiLine(clean, safeW)) {

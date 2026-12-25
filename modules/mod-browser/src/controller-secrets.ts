@@ -1,4 +1,3 @@
-import { redactLocalText } from '@goodvibes/redaction';
 import { browserCredentialPageBattery } from './batteries.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import {
@@ -547,13 +546,7 @@ export function readHistoryImpl(
     const profiles = discoverLocalBrowserProfiles(options?.homeDir, options?.platform);
     const profile = profiles.find((p) => p.id === profileId);
     if (!profile) throw new Error(`Unknown browser history profile: "${profileId}"`);
-    const extraSecrets = host.secretValuesProvider?.();
-    const rawItems = readLocalBrowserHistory(profile, { ...options, extraSecrets });
-    const items = rawItems.map((it) => ({
-      ...it,
-      url: host.guard.redact(redactLocalText(it.url, extraSecrets), normalizedSessionId),
-      title: host.guard.redact(redactLocalText(it.title, extraSecrets), normalizedSessionId),
-    }));
+    const items = readLocalBrowserHistory(profile, options);
     // Reading browser history exposes the session to untrusted external webpage titles/URLs
     if (normalizedSessionId && items.length > 0) {
       const allHistory = items.map((it) => `${it.title} ${it.url}`).join('\n');

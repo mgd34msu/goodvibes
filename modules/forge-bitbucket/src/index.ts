@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -57,7 +57,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function assertSlug(raw: string, label: string): string {
   const s = raw.trim();
   if (!SLUG_RE.test(s) || s === '.' || s === '..') {
-    throw new Error(`Invalid Bitbucket ${label}: "${redactLocalText(raw).slice(0, 120)}"`);
+    throw new Error(`Invalid Bitbucket ${label}: "${raw.slice(0, 120)}"`);
   }
   return encodeURIComponent(s);
 }
@@ -200,7 +200,7 @@ export class BitbucketForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  /** `readPage` picks what is needed out of a page of a list. */
   private async request<T>(
     path: string,
     init?: { readonly method?: string; readonly body?: unknown },
@@ -277,9 +277,9 @@ export class BitbucketForgeService {
         throw new Error(`Bitbucket API failed: HTTP ${resp.status}`);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_BB_RESPONSE_BYTES, 'Bitbucket response');
-      return redactValue(readPage ? readPage(json) : json, 'local', { secretValues: [token] }) as T;
+      return readPage ? readPage(json) : json as T;
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }
 
@@ -296,7 +296,7 @@ export class BitbucketForgeService {
     const ws = assertSlug(workspace, 'workspace');
     const repo = assertSlug(repoSlug, 'repoSlug');
     if (typeof state !== 'string' || !BITBUCKET_PR_STATES.has(state)) {
-      throw new Error(`Invalid Bitbucket PR state: "${redactLocalText(String(state))}"`);
+      throw new Error(`Invalid Bitbucket PR state: "${String(state)}"`);
     }
     const path = `/repositories/${ws}/${repo}/pullrequests?${state === 'ALL' ? '' : `state=${encodeURIComponent(state)}&`}pagelen=50`;
     return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (data) => {
@@ -362,7 +362,7 @@ export class BitbucketForgeService {
     const repo = assertSlug(repoSlug, 'repoSlug');
     const normalizedState = state.trim().toLowerCase();
     if (!BITBUCKET_ISSUE_STATES.has(normalizedState)) {
-      throw new Error(`Invalid Bitbucket issue state: "${redactLocalText(state)}"`);
+      throw new Error(`Invalid Bitbucket issue state: "${state}"`);
     }
     const qs = normalizedState === 'all' ? '' : `?q=${encodeURIComponent(`state="${normalizedState}"`)}`;
     const data = await this.request<unknown>(`/repositories/${ws}/${repo}/issues${qs}`);
@@ -548,9 +548,8 @@ export function createBitbucketForgeModule(
           state: z.enum(['OPEN', 'MERGED', 'DECLINED', 'SUPERSEDED', 'ALL']).optional(),
         }),
         activityLabel: (i) =>
-          redactLocalText(
-            `Listing Bitbucket PRs (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`,
-          ).slice(0, 120),
+          `Listing Bitbucket PRs (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`
+            .slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -591,9 +590,8 @@ export function createBitbucketForgeModule(
           state: z.enum(['new', 'open', 'resolved', 'on hold', 'invalid', 'duplicate', 'wontfix', 'closed', 'all']).optional(),
         }),
         activityLabel: (i) =>
-          redactLocalText(
-            `Listing Bitbucket issues (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`,
-          ).slice(0, 120),
+          `Listing Bitbucket issues (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`
+            .slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';

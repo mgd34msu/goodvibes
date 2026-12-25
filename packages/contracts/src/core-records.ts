@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
-import { DRIVER_IDS, REASONING_EFFORTS, type ProgramServer, type ProgramServerRef } from './programs.ts';
+import { DRIVER_IDS, REASONING_EFFORTS, type ModelOption, type ProgramServer, type ProgramServerRef } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
 
@@ -210,6 +210,39 @@ export function projectAskedOrFrom(
   return resolveProject(askedProjectId ? { projectId: askedProjectId } : (from ?? {}));
 }
 
+/** An option of a model and what the user has set it to. */
+export const OptionValueSchema = z.object({
+  id: z.string().min(1).max(300),
+  value: z.union([z.string().max(300), z.boolean()]),
+});
+
+const OPTION_NAME = { id: z.string().min(1), name: z.string(), description: z.string().optional() };
+
+/** For the model lists that are kept in a file. */
+export const ModelOptionSchema: z.ZodType<ModelOption> = z.discriminatedUnion('kind', [
+  z.object({
+    ...OPTION_NAME,
+    kind: z.literal('choice'),
+    choices: z.array(z.object({
+      id: z.string(),
+      name: z.string(),
+      description: z.string().optional(),
+      isFast: z.boolean().optional(),
+      fromLevel: AutonomyLevelSchema.optional(),
+    })),
+    default: z.string().optional(),
+    current: z.string().optional(),
+    cap: z.string().optional(),
+  }),
+  z.object({
+    ...OPTION_NAME,
+    kind: z.literal('switch'),
+    default: z.boolean().optional(),
+    current: z.boolean().optional(),
+    thinksAt: z.string().optional(),
+  }),
+]);
+
 export const SessionRecordSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),
@@ -217,6 +250,8 @@ export const SessionRecordSchema = z.object({
   title: z.string().min(1),
   driverId: DriverIdSchema,
   model: z.string().optional(),
+  /** What the user has set for the model of an outside program, such as its thinking level. */
+  options: z.array(OptionValueSchema).optional(),
   worktreePath: z.string().optional(),
   branchName: z.string().optional(),
   workspaceRoots: z.array(SessionWorkspaceRootSchema).optional(),
@@ -306,6 +341,12 @@ export const QueuedMessageRecordSchema = z.object({
   sessionId: z.string().min(1),
   content: z.string().min(1),
   attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  /** The options it was written with. They count as long as the session keeps this program and model. */
+  writtenWith: z.object({
+    driverId: DriverIdSchema,
+    model: z.string().optional(),
+    options: z.array(OptionValueSchema),
+  }).optional(),
   position: z.number().int().nonnegative(),
   createdAt: z.number().int(),
 });

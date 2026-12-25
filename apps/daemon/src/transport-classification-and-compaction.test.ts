@@ -134,7 +134,7 @@ describe('regressions', () => {
     }
   });
 
-  test('compaction.restore emits session.rewound(clearAll) + redacted message.upserted + session.updated through EventSink and updates client-runtime cleanly', async () => {
+  test('compaction.restore emits session.rewound(clearAll) + message.upserted as it was + session.updated through EventSink and updates client-runtime cleanly', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r11-compaction-'));
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -256,19 +256,13 @@ describe('regressions', () => {
         expect(rewindEv.removedCount).toBe(2);
       }
 
-      // Verify redaction across BOTH emitted events AND persisted SQLite messages (content + tool detail)
-      const serializedEvents = JSON.stringify(captured);
-      expect(serializedEvents).not.toContain(customSecret);
+      // The messages come back as they were, with the secret in the text and in the tool's output
       const persisted = daemon.sink.listMessages(sess.id);
       expect(persisted).toHaveLength(2);
-      expect(persisted[0]!.content).not.toContain(customSecret);
-      expect(persisted[0]!.content).toContain('[REDACTED');
-      expect(persisted[1]!.content).not.toContain(customSecret);
-      expect(persisted[1]!.content).toContain('[REDACTED');
+      expect(persisted[0]!.content).toContain(customSecret);
+      expect(persisted[1]!.content).toContain(customSecret);
       expect(persisted[1]!.tools).toHaveLength(1);
-      expect(persisted[1]!.tools![0]!.detail).toBeDefined();
-      expect(persisted[1]!.tools![0]!.detail).not.toContain(customSecret);
-      expect(persisted[1]!.tools![0]!.detail).toContain('[REDACTED');
+      expect(persisted[1]!.tools![0]!.detail).toContain(customSecret);
 
       // Apply all envelopes to @goodvibes/client-runtime and confirm stale messages & thinking are cleared
       for (const env of captured) {
@@ -281,7 +275,6 @@ describe('regressions', () => {
         `restored_${snap.snapshotId}_1`,
       ]);
       expect(clientState.thinkingByMessage['stale_asst_1']).toBeUndefined();
-      expect(JSON.stringify(clientMsgs)).not.toContain(customSecret);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

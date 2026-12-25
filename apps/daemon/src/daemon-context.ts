@@ -4,6 +4,7 @@ import type {
   DriverId,
   GoodVibesModule,
   ModuleManifest,
+  OptionValue,
   PermissionMode,
   ProjectRecord,
   ReasoningEffort,
@@ -78,6 +79,7 @@ import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { CutOffWork } from './cut-off-work.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
+import type { ModelChoices } from './model-choices.ts';
 import type { NextMessages } from './next-message.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramServers } from './program-servers.ts';
@@ -234,6 +236,8 @@ export interface ActiveDriverSessionEntry {
   profileId?: string | undefined;
   cwd: string;
   reasoningEffort?: string | undefined;
+  /** What else is set for the model. */
+  options?: readonly OptionValue[] | undefined;
   systemPrompt?: string | undefined;
   permissionMode: PermissionMode;
   /** The level the program's own mode was set from. */
@@ -432,6 +436,7 @@ export interface DaemonContext {
   readonly programActivities: ProgramActivities;
   readonly cutOffWork: CutOffWork;
   readonly nextMessages: NextMessages;
+  readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;
   readonly cleanupSubscriptionFlow: (flowId: string, opts?: { readonly graceful?: boolean | undefined }) => void;
   readonly activeMcpToolCallStorage: AsyncLocalStorage<ActiveMcpToolCallContext>;

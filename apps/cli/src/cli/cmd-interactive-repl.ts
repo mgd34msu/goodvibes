@@ -49,7 +49,9 @@ import { signInOnCommandLine } from '../program-login.ts';
 import {
   effortItems,
   loadPrograms,
+  OPTIONS_ITEM,
   pickedProgramModel,
+  pickModelOptions,
   programModelItems,
   programOf,
   programTitle,
@@ -604,7 +606,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       });
       const picked = await invokePicker({
         title: `${programTitle(program)}: models of your account`,
-        items: programModelItems(program, answered.model, list, false, loadError),
+        items: programModelItems(program, answered, list, false, loadError),
         placeholder: 'Filter models...',
         theme: getEffectiveTheme(),
         out: writeInline,
@@ -616,13 +618,31 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline(`Sign in with /login ${sanitizeDisplayText(program.acpAgentId ?? program.driverId)}\n`);
         return;
       }
+      if (picked.id === OPTIONS_ITEM) {
+        await pickModelOptions({
+          client: activeClient,
+          session: answered,
+          autonomyLevel: getInlineAutonomyLevel(),
+          pick: (title, items) => invokePicker({
+            title,
+            items,
+            placeholder: 'Filter options...',
+            theme: getEffectiveTheme(),
+            out: writeInline,
+            accessible: inlineAccessible,
+          }),
+          say: (line) => writeInline(`${line}.\n`),
+        });
+        return;
+      }
       const choice = pickedProgramModel(picked);
       if (!choice) return;
-      await setSessionModel(activeClient, answered, choice.modelId);
+      const notice = await setSessionModel(activeClient, answered, choice.modelId);
       printStatus();
       writeInline(choice.modelId
         ? `Session model set to "${sanitizeDisplayText(choice.modelId)}".\n`
         : `${programTitle(program)} uses its own default model.\n`);
+      if (notice) writeInline(`${notice}\n`);
     };
 
     const openInlineWorkspaceSummary = async (

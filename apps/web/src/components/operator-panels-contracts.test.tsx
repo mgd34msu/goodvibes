@@ -131,7 +131,6 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     targetBearerToken: z.string().min(1).optional(),
     includeDiff: z.boolean().optional(),
     includeGit: z.boolean().optional(),
-    scrubOnSecretFallback: z.boolean().optional(),
     version: z.union([z.literal(1), z.literal(2)]).optional(),
   }).strict(),
   'session.handoff.init': z.object({
@@ -955,7 +954,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(win.document.body, 'Submit Once');
+      clickBtnByText(win.document.body, 'Submit');
       await flushMicrotasks();
     });
     expect(client.calls[0]).toEqual({

@@ -8,7 +8,6 @@ import {
   type SelectionSetNode,
 } from 'graphql';
 import { z } from 'zod';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertWithinWorkspace,
   ContainmentUnavailableError,
@@ -797,7 +796,6 @@ export interface ReplEvalRequest {
   readonly isolateNetwork?: boolean | undefined;
   readonly hasOsContainment?: (() => boolean) | undefined;
   readonly signal?: AbortSignal | undefined;
-  readonly secretValues?: readonly string[] | undefined;
 }
 
 export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: boolean; readonly output: string; readonly error?: string | undefined }> {
@@ -823,14 +821,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     if (exprBytes + schemaBytes > MAX_REPL_SCRIPT_BYTES) {
       return { ok: false, output: '', error: `REPL graphql input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
     }
-    const gqlRes = evalGraphqlInProcess(req.expression, bindings);
-    const out = redactLocalText(gqlRes.output, req.secretValues);
-    const err = gqlRes.error !== undefined ? redactLocalText(gqlRes.error, req.secretValues) : undefined;
-    return {
-      ok: gqlRes.ok,
-      output: out,
-      ...(err !== undefined ? { error: err } : {}),
-    };
+    return evalGraphqlInProcess(req.expression, bindings);
   }
 
   let cmd: string[];
@@ -845,8 +836,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     try {
       script = buildSqlReplScript(req.expression, bindings);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, output: '', error: redactLocalText(msg, req.secretValues) };
+      return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
     }
     cmd = ['bun', '--no-env-file', '-e', script];
   }
@@ -891,8 +881,8 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     throw err;
   }
 
-  const out = redactLocalText(res.stdout, req.secretValues).trimEnd();
-  const err = redactLocalText(res.stderr, req.secretValues).trimEnd();
+  const out = res.stdout.trimEnd();
+  const err = res.stderr.trimEnd();
   if (res.timedOut) {
     return { ok: false, output: out, error: `REPL ${req.runtime} timed out after ${timeoutMs}ms` };
   }
@@ -917,7 +907,6 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
   return {
     name: 'repl',
     riskClass: 'exec',
-    takesSecrets: { fields: ['bindings'] },
     description: 'Stateless contained REPL for javascript, typescript, python, sql (in-memory SQLite), and graphql (parse/validate), with 200-entry session history.',
     inputSchema: z.object({
       mode: z.enum(['eval', 'history']).describe('Evaluate an expression or inspect session REPL history'),
@@ -934,7 +923,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
       if (input.mode === 'history') return { label: 'Reading REPL history' };
       const rt = input.runtime ?? 'javascript';
       const expr = input.expression ?? '';
-      const preview = redactLocalText(expr.replace(/\s+/g, ' ').trim()).slice(0, 60);
+      const preview = expr.replace(/\s+/g, ' ').trim().slice(0, 60);
       let command: string | undefined;
       if (rt !== 'graphql' && expr.length > 0) {
         if (rt === 'python') {
@@ -953,22 +942,12 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
       };
     },
     async execute(input, ctx) {
-      const extraSecrets = ctx.secretValuesProvider?.();
       if (input.mode === 'history') {
         const page = historyStore.page(ctx.sessionId, input.offset, input.limit ?? REPL_HISTORY_PAGE);
-        const redactedPage = {
-          ...page,
-          entries: page.entries.map((entry) => ({
-            ...entry,
-            expression: redactLocalText(entry.expression, extraSecrets),
-            ...(entry.result !== undefined ? { result: redactLocalText(entry.result, extraSecrets) } : {}),
-            ...(entry.error !== undefined ? { error: redactLocalText(entry.error, extraSecrets) } : {}),
-          })),
-        };
         return {
           ok: true,
-          output: JSON.stringify(redactedPage, null, 2),
-          summary: `${redactedPage.entries.length}/${redactedPage.total} entries`,
+          output: JSON.stringify(page, null, 2),
+          summary: `${page.entries.length}/${page.total} entries`,
         };
       }
       if (!input.expression || input.expression.trim().length === 0) {
@@ -988,7 +967,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         historyStore.push(ctx.sessionId, {
           ts: new Date().toISOString(),
           runtime,
-          expression: redactLocalText(input.expression, extraSecrets),
+          expression: input.expression,
           error: containment.blockedError,
         });
         return {
@@ -1015,12 +994,11 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         isolateNetwork: containment.isolateNetwork,
         hasOsContainment: ctx.hasOsContainment,
         signal: ctx.signal,
-        secretValues: extraSecrets,
       });
       historyStore.push(ctx.sessionId, {
         ts: new Date().toISOString(),
         runtime,
-        expression: redactLocalText(input.expression, extraSecrets),
+        expression: input.expression,
         ...(res.ok ? { result: res.output } : { error: res.error ?? 'eval failed' }),
       });
       return {

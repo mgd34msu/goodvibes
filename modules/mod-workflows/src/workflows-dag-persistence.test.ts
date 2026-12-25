@@ -228,47 +228,39 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
     db.close();
   });
 
-  test('redacts persisted secrets, enforces skipped explicit deps despite unrelated when, normalizes file locks, interpolates inputs, and guards malformed results_json', async () => {
+  test('keeps a password in steps, inputs and results, enforces skipped explicit deps despite unrelated when, normalizes file locks, interpolates inputs, and guards malformed results_json', async () => {
     const db = new Database(':memory:');
     try {
       const engine = new WorkflowEngine(db);
       const syntheticSecret = ['pass', 'word', '=', 'wf_secret_9911'].join('');
 
-      // 1. Secrets in workflow name, prompts, inputs, outputs, and errors are redacted before SQLite persistence
+      // 1. A password in prompts, inputs, outputs, and errors is passed on and stored as it is
       const wfSec = engine.define({
-        id: 'wf_redact',
-        name: `Deploy with ${syntheticSecret}`,
+        id: 'wf_password',
+        name: 'Deploy',
         steps: [
           { id: 's_ok', name: 'Ok step', prompt: `Use {{inputs.target}} and ${syntheticSecret}` },
           { id: 's_err', name: 'Err step', prompt: 'Fail with secret', dependsOn: ['s_ok'] },
         ],
       });
-      const seenPrompts: string[] = [];
+      const seen: string[] = [];
       const secRun = await engine.run(
         wfSec.id,
-        async (step) => {
-          seenPrompts.push(step.prompt);
+        async (step, prior) => {
+          seen.push(`${step.prompt} | ${prior['s_ok'] ?? ''}`);
           if (step.id === 's_ok') return `done ${syntheticSecret}`;
           throw new Error(`failed ${syntheticSecret}`);
         },
         { inputs: { target: 'prod-cluster', secret: syntheticSecret } },
       );
-      expect(seenPrompts[0]).toContain('prod-cluster');
-      expect(seenPrompts[0]).not.toContain('wf_secret_9911');
-
-      const wfRow = db.query<{ name: string; steps_json: string }, [string]>('SELECT name, steps_json FROM mod_workflows WHERE id = ?').get(wfSec.id)!;
-      expect(wfRow.name).not.toContain('wf_secret_9911');
-      expect(wfRow.steps_json).not.toContain('wf_secret_9911');
-
-      const runRow = db.query<{ results_json: string; context_json: string }, [string]>('SELECT results_json, context_json FROM mod_workflow_runs WHERE run_id = ?').get(secRun.runId)!;
-      expect(runRow.results_json).not.toContain('wf_secret_9911');
-      expect(runRow.context_json).not.toContain('wf_secret_9911');
+      expect(seen).toEqual([
+        `Use prod-cluster and ${syntheticSecret} | `,
+        `Fail with secret | done ${syntheticSecret}`,
+      ]);
+      expect(secRun.inputs?.secret).toBe(syntheticSecret);
 
       const stepRows = db.query<{ output: string | null; error: string | null }, [string]>('SELECT output, error FROM mod_workflow_step_runs WHERE run_id = ?').all(secRun.runId);
-      for (const sr of stepRows) {
-        expect(sr.output ?? '').not.toContain('wf_secret_9911');
-        expect(sr.error ?? '').not.toContain('wf_secret_9911');
-      }
+      expect(stepRows.map((sr) => sr.output ?? sr.error).sort()).toEqual([`done ${syntheticSecret}`, `failed ${syntheticSecret}`]);
 
       // 2. Skipped explicit dependency skips downstream even if step has an unrelated `when` condition (Finding #15)
       const wfSkip = engine.define({
@@ -337,38 +329,12 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
     }
   });
 
-  test('Round-2 audit regressions: listRuns() hydrates live & crash-recovered step runs and in-memory redaction covers step.when.value and record.inputs', async () => {
+  test('Round-2 audit regressions: listRuns() hydrates live & crash-recovered step runs', async () => {
     const db = new Database(':memory:');
     try {
       const engine = new WorkflowEngine(db);
 
-      // 1. In-memory redaction covers step.when.value AND returned/in-memory record.inputs
-      const fakeSecret = ['wf', 'live', 'tok', '8844'].join('_');
-      const memOnly = new WorkflowEngine();
-      const memDef = memOnly.define({
-        id: 'wf_mem_redact',
-        name: `Check password=${fakeSecret}`,
-        steps: [
-          { id: 's1', name: 'S1', prompt: 'Emit output' },
-          {
-            id: 's2',
-            name: 'S2',
-            prompt: 'Match value',
-            dependsOn: ['s1'],
-            when: { stepId: 's1', op: 'contains', value: `password=${fakeSecret}` },
-          },
-        ],
-      });
-      expect(memDef.steps[1]!.when?.value).not.toContain(fakeSecret);
-      const memRun = await memOnly.run(
-        memDef.id,
-        async () => 'ok',
-        { inputs: { password: fakeSecret, safe: 'hello' } },
-      );
-      expect(memRun.inputs?.password).not.toContain(fakeSecret);
-      expect(memOnly.listRuns(memDef.id)[0]!.inputs?.password).not.toContain(fakeSecret);
-
-      // 2. Live listRuns() reflects real-time mod_workflow_step_runs progress (not stale initial 'pending')
+      // 1. Live listRuns() reflects real-time mod_workflow_step_runs progress (not stale initial 'pending')
       engine.define({
         id: 'wf_live_hydrate',
         name: 'Live hydration test',
@@ -570,22 +536,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       ).toThrow(/maximum size/i);
       expect(engine.list().some((w) => w.id === 'wf_too_big_raw')).toBe(false);
 
-      // 2. Direct define() rejects prompt that crosses cap after redaction expansion
-      const secretToken = ['pw', 'r11', 'tok', '1'].join('');
-      const secretAssign = `password=${secretToken}`;
-      const padLen = 262_144 - secretAssign.length;
-      const expandedPrompt = `${'a'.repeat(padLen)}${secretAssign}`;
-      expect(expandedPrompt.length).toBe(262_144);
-      expect(() =>
-        engine.define({
-          id: 'wf_too_big_redacted',
-          name: 'Oversized Redacted Prompt',
-          steps: [{ id: 's1', name: 'S1', prompt: expandedPrompt }],
-        }),
-      ).toThrow(/maximum size/i);
-      expect(engine.list().some((w) => w.id === 'wf_too_big_redacted')).toBe(false);
-
-      // 3. Direct define() accepts exact 262,144-char prompt
+      // 2. Direct define() accepts exact 262,144-char prompt
       const okDef = engine.define({
         id: 'wf_exact_cap',
         name: 'Exact Cap Prompt',
@@ -1815,76 +1766,6 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       expect(parentFinal.status).toBe('cancelled');
       expect(childFinal.status).toBe('cancelled');
       expect(childSawAbort).toBe(true);
-    } finally {
-      db.close();
-    }
-  });
-
-  test('threads getExtraSecrets across all persisted/read workflow surfaces and redacts live inputs and outputs between steps', async () => {
-    const db = new Database(':memory:');
-    const opaqueVaultSecret = ['opaque', 'vault', 'tok', 'wf', '774411', 'xyz'].join('_');
-    const lateAddedSecret = ['late', 'vault', 'secret', 'wf', '992288', 'abc'].join('_');
-    const extraSecrets = [opaqueVaultSecret];
-    try {
-      const eng = new WorkflowEngine(db, {
-        getExtraSecrets: () => extraSecrets,
-      });
-
-      eng.define({
-        id: 'wf_secret_scrub',
-        name: `Deploy with ${opaqueVaultSecret}`,
-        steps: [
-          { id: 's1', name: 'Step 1', prompt: `Use {{token}} and ${opaqueVaultSecret}` },
-          { id: 's2', name: 'Step 2', prompt: 'Consume step 1 output with {{token}}', dependsOn: ['s1'] },
-        ],
-      });
-
-      // 1. Definition persisted & listed must never contain the opaque vault secret
-      const listedDefs = eng.list();
-      expect(JSON.stringify(listedDefs)).not.toContain(opaqueVaultSecret);
-      const rawDefRow = db.query<{ name: string; steps_json: string }, [string]>(
-        'SELECT name, steps_json FROM mod_workflows WHERE id = ?',
-      ).get('wf_secret_scrub')!;
-      expect(rawDefRow.name).not.toContain(opaqueVaultSecret);
-      expect(rawDefRow.steps_json).not.toContain(opaqueVaultSecret);
-
-      // 2. Live execution must scrub inputs AND step 1 outputs before propagating to step 2 AND before persisting
-      const observedPrompts: string[] = [];
-      const observedPriorOutputs: Array<Record<string, string>> = [];
-      const observedInputs: Array<Record<string, string> | undefined> = [];
-      const run = await eng.run(
-        'wf_secret_scrub',
-        async (step, prior, _sig, ctx) => {
-          observedPrompts.push(step.prompt);
-          observedPriorOutputs.push({ ...prior });
-          observedInputs.push(ctx?.inputs ? { ...ctx.inputs } : undefined);
-          if (step.id === 's1') {
-            return `Step1 produced ${opaqueVaultSecret} and ${lateAddedSecret}`;
-          }
-          return 'Step2 done';
-        },
-        { inputs: { token: opaqueVaultSecret } },
-      );
-
-      expect(run.status).toBe('completed');
-      expect(JSON.stringify(observedPrompts)).not.toContain(opaqueVaultSecret);
-      expect(JSON.stringify(observedPriorOutputs)).not.toContain(opaqueVaultSecret);
-      expect(JSON.stringify(observedInputs)).not.toContain(opaqueVaultSecret);
-      expect(JSON.stringify(run)).not.toContain(opaqueVaultSecret);
-
-      // Raw SQLite tables must not contain opaqueVaultSecret
-      const runRow = db.query<{ results_json: string; context_json: string }, [string]>(
-        'SELECT results_json, context_json FROM mod_workflow_runs WHERE run_id = ?',
-      ).get(run.runId)!;
-      expect(runRow.results_json).not.toContain(opaqueVaultSecret);
-      expect(runRow.context_json).not.toContain(opaqueVaultSecret);
-
-      // 3. Even a secret added to the vault AFTER persistence is scrubbed on read surfaces (listRuns / getRunDetail)
-      extraSecrets.push(lateAddedSecret);
-      const detail = eng.getRunDetail(run.runId);
-      const runs = eng.listRuns('wf_secret_scrub');
-      expect(JSON.stringify(detail)).not.toContain(lateAddedSecret);
-      expect(JSON.stringify(runs)).not.toContain(lateAddedSecret);
     } finally {
       db.close();
     }

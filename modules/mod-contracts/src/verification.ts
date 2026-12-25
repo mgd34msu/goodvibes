@@ -1,6 +1,5 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 import { settleContract } from './budget.ts';
 import {
   MAX_PROOF_PATHS,
@@ -55,7 +54,6 @@ export interface ContractVerificationHost {
   getAttemptBySession(sessionId: string): ContractAttemptRecord | null;
   updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean;
   isExpectedLaunchSession(sessionId: string, now?: number): boolean;
-  sanitizePostTurnForBuffer(input: ContractPostTurnInput): ContractPostTurnInput;
   isOsContainmentRequired(): boolean;
   getAttemptEpoch(attemptId: string): number;
   bumpAttemptEpoch(attemptId: string): number;
@@ -399,9 +397,7 @@ export function verifyAttemptImpl(
       }
     }
 
-    const evidenceSummary = opts?.evidence !== undefined && opts.evidence.trim().length > 0
-      ? redactLocalText(opts.evidence.trim())
-      : undefined;
+    const evidenceSummary = opts?.evidence?.trim() || undefined;
 
     if (opts?.workspaceRoot !== undefined && (!pathsToVerify || pathsToVerify.length === 0)) {
       host.resolveAuthoritativeWorkspaceRoot(detail.contract.projectId, attempt, opts.workspaceRoot);
@@ -419,7 +415,7 @@ export function verifyAttemptImpl(
           verified: false,
           artifacts: proof.artifacts,
           failureCode: 'unknown-decision-id',
-          reason: `Referenced judgment decisionId not found in local decision log: ${redactLocalText(unknownDecisionId)}`,
+          reason: `Referenced judgment decisionId not found in local decision log: ${unknownDecisionId}`,
         };
       }
       if (explicitFailed && proof.verified) {
@@ -436,8 +432,6 @@ export function verifyAttemptImpl(
         : undefined;
       const proofId = `prf_${randomUUID().slice(0, 10)}`;
       const now = Date.now();
-      const safeWorkspaceRoot = redactLocalText(workspaceRoot);
-      const safeDecisionIds = decisionIds.map((d) => redactLocalText(d));
       host.db.transaction(() => {
         host.assertContractVerificationSnapshotUnchanged(attempt.contractId, opts?.expectedContractSnapshot);
         if (opts?.expectedAttemptEpoch !== undefined && host.getAttemptEpoch(attempt.id) !== opts.expectedAttemptEpoch) {
@@ -455,10 +449,10 @@ export function verifyAttemptImpl(
           proofId,
           attempt.contractId,
           attempt.id,
-          safeWorkspaceRoot,
+          workspaceRoot,
           normalizedVerifiedHeadSha ?? null,
           JSON.stringify(proof.artifacts),
-          JSON.stringify(safeDecisionIds),
+          JSON.stringify(decisionIds),
           nextStatus === 'passed' && proof.verified ? 1 : 0,
           proof.failureCode ?? null,
           now,
@@ -481,10 +475,10 @@ export function verifyAttemptImpl(
           id: proofId,
           contractId: attempt.contractId,
           attemptId: attempt.id,
-          workspaceRoot: safeWorkspaceRoot,
+          workspaceRoot,
           ...(normalizedVerifiedHeadSha ? { verifiedHeadSha: normalizedVerifiedHeadSha } : {}),
           proof,
-          decisionIds: safeDecisionIds,
+          decisionIds,
           createdAt: now,
         },
       };
@@ -494,7 +488,7 @@ export function verifyAttemptImpl(
       ? 'failed'
       : (opts?.status ?? 'passed');
     const effectiveSummary = unknownDecisionId !== undefined
-      ? `Referenced judgment decisionId not found in local decision log: ${redactLocalText(unknownDecisionId)}`
+      ? `Referenced judgment decisionId not found in local decision log: ${unknownDecisionId}`
       : evidenceSummary;
     host.db.transaction(() => {
       host.assertContractVerificationSnapshotUnchanged(attempt.contractId, opts?.expectedContractSnapshot);
@@ -539,7 +533,7 @@ export async function onPostTurnImpl(
       }
       host.pendingPostTurns.delete(input.sessionId);
       host.pendingPostTurns.set(input.sessionId, {
-        input: host.sanitizePostTurnForBuffer(input),
+        input,
         bufferedAt: now,
       });
       while (host.pendingPostTurns.size > MAX_PENDING_LAUNCH_BUFFERS) {
@@ -629,7 +623,7 @@ export async function onPostTurnImpl(
         try {
           canonWtPathForCommit = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
         } catch (err) {
-          const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
+          const safeReason = err instanceof Error ? err.message : String(err);
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
             attempt.id,
@@ -645,11 +639,10 @@ export async function onPostTurnImpl(
         );
         if (!isStillCurrent()) return null;
         if (!autoCommitRes.ok) {
-          const safeReason = redactLocalText(autoCommitRes.reason);
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
             attempt.id,
-            { summary: `${summaryText}\n[worktree auto-commit failed: ${safeReason}]`.slice(0, 600) },
+            { summary: `${summaryText}\n[worktree auto-commit failed: ${autoCommitRes.reason}]`.slice(0, 600) },
             guardOpts,
           );
         }
@@ -663,11 +656,10 @@ export async function onPostTurnImpl(
         if (!isStillCurrent()) return null;
         if (isContractOver()) return null;
         if (!wtCheck.ok) {
-          const safeReason = redactLocalText(wtCheck.reason);
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
             attempt.id,
-            { summary: `${summaryText}\n[worktree verification failed: ${safeReason}]`.slice(0, 600) },
+            { summary: `${summaryText}\n[worktree verification failed: ${wtCheck.reason}]`.slice(0, 600) },
             guardOpts,
           );
         }
@@ -682,7 +674,7 @@ export async function onPostTurnImpl(
           });
         } catch (err) {
           if (!isStillCurrent() || isContractOver()) return null;
-          const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
+          const safeReason = err instanceof Error ? err.message : String(err);
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
             attempt.id,
@@ -741,7 +733,7 @@ export async function onPostTurnImpl(
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
             attempt.id,
-            { summary: `${summaryText}\n[It made a link that leads out of the project: ${redactLocalText(linkLeadingOut)}]`.slice(0, 600) },
+            { summary: `${summaryText}\n[It made a link that leads out of the project: ${linkLeadingOut}]`.slice(0, 600) },
             guardOpts,
           );
         }
@@ -809,7 +801,7 @@ export async function onPostTurnImpl(
             || postHashState.headSha !== verifiedHeadSha
             || postHashState.branch !== attempt.branchName
           ) {
-            const safeReason = redactLocalText(postHashState.reason ?? 'Worktree state changed during verification (TOCTOU)');
+            const safeReason = postHashState.reason ?? 'Worktree state changed during verification (TOCTOU)';
             return host.failAttemptAndConsumeFixRound(
               attempt.contractId,
               attempt.id,
@@ -834,7 +826,7 @@ export async function onPostTurnImpl(
           if (err instanceof StaleVerificationError) {
             return null;
           }
-          const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
+          const safeReason = err instanceof Error ? err.message : String(err);
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
             attempt.id,
@@ -1091,7 +1083,7 @@ export async function pickWinnerWithMergeImpl(
             merged: false,
             conflicted: Boolean(merge.conflicted),
             ...(merge.conflictFiles ? { conflictFiles: merge.conflictFiles } : {}),
-            error: redactLocalText(merge.error ?? (merge.conflicted ? 'Worktree merge failed due to conflicts' : 'Worktree merge failed')),
+            error: merge.error ?? (merge.conflicted ? 'Worktree merge failed due to conflicts' : 'Worktree merge failed'),
           };
         }
         if (host.getGeneration() !== gen) {
@@ -1207,10 +1199,10 @@ export function verifyExecutionProofImpl(
     }
 
     if (input.attemptId !== undefined && !attempt) {
-      throw new Error(`Attempt not found: ${redactLocalText(input.attemptId)}`);
+      throw new Error(`Attempt not found: ${input.attemptId}`);
     }
     if (attempt && attempt.contractId !== input.contractId) {
-      throw new Error(`Forbidden: attempt "${redactLocalText(input.attemptId ?? attempt.id)}" does not belong to contract "${input.contractId}"`);
+      throw new Error(`Forbidden: attempt "${input.attemptId ?? attempt.id}" does not belong to contract "${input.contractId}"`);
     }
     const attemptHasWorktree = Boolean(attempt && (attempt.worktreePath !== undefined || attempt.branchName !== undefined));
     if (attempt && attemptHasWorktree) {
@@ -1249,7 +1241,7 @@ export function verifyExecutionProofImpl(
             verified: false,
             artifacts: proof.artifacts,
             failureCode: 'unknown-decision-id',
-            reason: `Referenced judgment decisionId not found in local decision log: ${redactLocalText(did)}`,
+            reason: `Referenced judgment decisionId not found in local decision log: ${did}`,
           };
           break;
         }
@@ -1261,9 +1253,6 @@ export function verifyExecutionProofImpl(
       : undefined;
     const id = `prf_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const safeWorkspaceRoot = redactLocalText(authoritativeWorkspaceRoot);
-    const safeAttemptId = input.attemptId !== undefined ? redactLocalText(input.attemptId) : undefined;
-    const safeDecisionIds = decisionIds.map((d) => redactLocalText(d));
     const committed = host.db.transaction(() => {
       host.assertContractVerificationSnapshotUnchanged(input.contractId, input.expectedContractSnapshot);
       if (
@@ -1297,11 +1286,11 @@ export function verifyExecutionProofImpl(
       `).run(
         id,
         input.contractId,
-        safeAttemptId ?? null,
-        safeWorkspaceRoot,
+        input.attemptId ?? null,
+        authoritativeWorkspaceRoot,
         normalizedVerifiedHeadSha ?? null,
         JSON.stringify(proof.artifacts),
-        JSON.stringify(safeDecisionIds),
+        JSON.stringify(decisionIds),
         proof.verified ? 1 : 0,
         proof.failureCode ?? null,
         now,
@@ -1321,11 +1310,11 @@ export function verifyExecutionProofImpl(
       record: {
         id,
         contractId: input.contractId,
-        ...(safeAttemptId ? { attemptId: safeAttemptId } : {}),
-        workspaceRoot: safeWorkspaceRoot,
+        ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+        workspaceRoot: authoritativeWorkspaceRoot,
         ...(normalizedVerifiedHeadSha ? { verifiedHeadSha: normalizedVerifiedHeadSha } : {}),
         proof,
-        decisionIds: safeDecisionIds,
+        decisionIds,
         createdAt: now,
       },
       fixRounds: committed.fixRounds,

@@ -10,7 +10,6 @@ import {
   realpathSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafeWorkspaceDir,
@@ -40,7 +39,6 @@ import {
   type PluginHostExecResult,
   type PluginHostFetchInit,
   type PluginHostFetchResponse,
-  type PluginStructuredPanelContent,
 } from './sandbox-worker.ts';
 import type { PluginRuntimeHostCallbacks } from './schema-zod.ts';
 import type { PluginTrustTier } from './trust.ts';
@@ -315,99 +313,6 @@ export function stripCrossOriginFetchHeaders(headers: Record<string, string>): R
   return out;
 }
 
-export function redactStructuredPanelContent(
-  structured: PluginStructuredPanelContent,
-  secretValues?: readonly string[],
-): PluginStructuredPanelContent {
-  return {
-    ...(structured.title !== undefined ? { title: redactLocalText(structured.title, secretValues) } : {}),
-    ...(structured.text !== undefined ? { text: redactLocalText(structured.text, secretValues) } : {}),
-    ...(structured.sections !== undefined
-      ? {
-          sections: structured.sections.map((sec) => ({
-            ...(sec.heading !== undefined ? { heading: redactLocalText(sec.heading, secretValues) } : {}),
-            body: redactLocalText(sec.body, secretValues),
-          })),
-        }
-      : {}),
-    ...(structured.actions !== undefined
-      ? {
-          actions: structured.actions.map((act) => ({
-            id: act.id,
-            label: redactLocalText(act.label, secretValues),
-            ...(act.style !== undefined ? { style: act.style } : {}),
-          })),
-        }
-      : {}),
-    ...(structured.metrics !== undefined
-      ? {
-          metrics: structured.metrics.map((metric) => ({
-            label: redactLocalText(metric.label, secretValues),
-            value: redactLocalText(metric.value, secretValues),
-            ...(metric.tone !== undefined ? { tone: metric.tone } : {}),
-          })),
-        }
-      : {}),
-    ...(structured.table !== undefined
-      ? {
-          table: {
-            columns: structured.table.columns.map((c) => redactLocalText(c, secretValues)),
-            rows: structured.table.rows.map((row) => row.map((cell) => redactLocalText(cell, secretValues))),
-          },
-        }
-      : {}),
-    ...(structured.markdown !== undefined ? { markdown: redactLocalText(structured.markdown, secretValues) } : {}),
-    ...(structured.progress !== undefined
-      ? {
-          progress: structured.progress.map((item) => ({
-            label: redactLocalText(item.label, secretValues),
-            value: item.value,
-            max: item.max,
-          })),
-        }
-      : {}),
-    ...(structured.form !== undefined
-      ? {
-          form: {
-            actionId: structured.form.actionId,
-            ...(structured.form.submitLabel !== undefined
-              ? { submitLabel: redactLocalText(structured.form.submitLabel, secretValues) }
-              : {}),
-            fields: structured.form.fields.map((field) => ({
-              name: field.name,
-              label: redactLocalText(field.label, secretValues),
-              kind: field.kind,
-              ...(field.placeholder !== undefined
-                ? { placeholder: redactLocalText(field.placeholder, secretValues) }
-                : {}),
-              ...(field.options !== undefined
-                ? { options: field.options.map((opt) => redactLocalText(opt, secretValues)) }
-                : {}),
-              ...(field.defaultValue !== undefined
-                ? {
-                    defaultValue:
-                      typeof field.defaultValue === 'string'
-                        ? redactLocalText(field.defaultValue, secretValues)
-                        : field.defaultValue,
-                  }
-                : {}),
-            })),
-          },
-        }
-      : {}),
-    ...(structured.tabs !== undefined
-      ? {
-          tabs: structured.tabs.map((tab) => ({
-            id: tab.id,
-            label: redactLocalText(tab.label, secretValues),
-            ...(tab.active !== undefined ? { active: tab.active } : {}),
-          })),
-        }
-      : {}),
-    ...(structured.uiHtml !== undefined ? { uiHtml: redactLocalText(structured.uiHtml, secretValues) } : {}),
-  };
-}
-
 export function escapesDir(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
   return !rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
@@ -656,8 +561,7 @@ export function defaultHostFsRead(ctx: HostConfinementContext, relPath: string):
         throw new Error(`File "${relPath}" exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte read limit.`);
       }
     }
-    const rawText = buf.subarray(0, total).toString('utf8');
-    return redactLocalText(rawText, ctx.callbacks.secretValuesProvider?.());
+    return buf.subarray(0, total).toString('utf8');
   } finally {
     closeSync(fd);
   }
@@ -788,25 +692,7 @@ export function normalizeAndValidatePluginFetchRequest(
   };
 }
 
-export function redactPluginFetchResponse(
-  ctx: HostConfinementContext,
-  resp: PluginHostFetchResponse,
-): PluginHostFetchResponse {
-  const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-  const safeHeaders: Record<string, string> = {};
-  for (const [k, v] of Object.entries(resp.headers)) {
-    safeHeaders[k] = redactLocalText(v, extraSecrets);
-  }
-  return {
-    status: resp.status,
-    ok: resp.ok,
-    headers: safeHeaders,
-    text: redactLocalText(resp.text, extraSecrets),
-  };
-}
-
 export async function defaultHostFetch(
-  ctx: HostConfinementContext,
   pluginId: string,
   url: string,
   init?: PluginHostFetchInit,
@@ -822,8 +708,6 @@ export async function defaultHostFetch(
   const visited = new Set<string>([current.url.toString()]);
   let activeHeaders: Record<string, string> = { ...normalized.headers };
 
-  const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-
   for (let hop = 0; hop <= 5; hop += 1) {
     const resp = await pinnedHttpRequestAnyAddress(current.url, current.addresses, {
       method,
@@ -836,11 +720,7 @@ export async function defaultHostFetch(
       const location = resp.headers.get('location');
       await resp.body?.cancel().catch(() => {});
       if (!location) {
-        const outHeaders: Record<string, string> = {};
-        resp.headers.forEach((v, k) => {
-          outHeaders[k] = redactLocalText(v, extraSecrets);
-        });
-        return { status: resp.status, ok: false, headers: outHeaders, text: '' };
+        return { status: resp.status, ok: false, headers: Object.fromEntries(resp.headers), text: '' };
       }
       const nextUrl = new URL(location, current.url).toString();
       assertPluginAllowedDomain(pluginId, nextUrl, normalized.allowedDomains);
@@ -869,15 +749,11 @@ export async function defaultHostFetch(
     }
 
     const bodyRes = await readBoundedTextStream(resp, MAX_PLUGIN_HOST_FETCH_BYTES);
-    const outHeaders: Record<string, string> = {};
-    resp.headers.forEach((v, k) => {
-      outHeaders[k] = redactLocalText(v, extraSecrets);
-    });
     return {
       status: resp.status,
       ok: resp.ok,
-      headers: outHeaders,
-      text: redactLocalText(bodyRes.text, extraSecrets),
+      headers: Object.fromEntries(resp.headers),
+      text: bodyRes.text,
     };
   }
   throw new Error('Plugin fetch exceeded maximum redirect limit (5)');
@@ -970,11 +846,10 @@ export async function defaultHostExec(
     ownFolderOnly: true,
     ...(normalizedOpts.readOnlyCwd ? { readOnlyCwd: true } : {}),
   });
-  const extraSecrets = ctx.callbacks.secretValuesProvider?.();
   return {
     exitCode: res.exitCode,
-    stdout: redactLocalText(res.stdout, extraSecrets),
-    stderr: redactLocalText(res.stderr, extraSecrets),
+    stdout: res.stdout,
+    stderr: res.stderr,
     timedOut: res.timedOut,
   };
 }

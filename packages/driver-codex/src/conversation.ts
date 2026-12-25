@@ -1,28 +1,32 @@
 /** A conversation with Codex: one thread of an app server that runs for this session alone. */
-import { canLeaveOutServer, unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
+import { canLeaveOutServer, SPEED_OPTION, unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   attachedImages,
   buildConciseHarnessAppendPrompt,
+  chosenValue,
   COMPACT_COMMAND,
   doneOrAborted,
+  findOption,
   formatHandoffPrefix,
   isCompactCommand,
   isFullAccessLevel,
-  offeredEffort,
   PROGRAM_STOP_GRACE_MS,
   readOnlyFoldersNote,
   sanitizeMcpServers,
   SteerNotPossibleError,
+  thinkingLevels,
+  usableChoice,
   type DriverBackgroundWork,
+  type DriverChoice,
   type DriverCommand,
-  type DriverModelInfo,
   type DriverResumeState,
   type DriverSession,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnPoint,
   type DriverTurnResult,
+  type OptionValue,
   type SignInRun,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
@@ -34,11 +38,20 @@ import {
   type CodexSubprocessLike,
 } from './app-server.ts';
 import { record, words, type Fields } from './fields.ts';
-import { listCodexModels, normalizeCodexModelId } from './models.ts';
+import {
+  CYBER_OPTION,
+  normalizeCodexModelId,
+  readCodexConfig,
+  readCodexModels,
+  STANDARD_TIER,
+  type CodexOffer,
+  type CodexRequest,
+} from './models.ts';
 import type { CodexPermissions } from './permissions.ts';
 import { answerCodexRequest } from './requests.ts';
 import { CodexRunningWork } from './running-work.ts';
 import { serverNeedingSignIn, ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
+import { canShortenInBackground, shorteningSettings } from './shortening.ts';
 import { CodexTurn, type CodexTurnEnd } from './turn.ts';
 import { CodexTurnUsage } from './turn-usage.ts';
 import { CodexAccountLimits } from './usage-limits.ts';
@@ -51,6 +64,7 @@ const STOP_RETRY_MS = 200;
 const FORCED_STOP_GRACE_MS = 10;
 const LAST_STOP_TIMEOUT_MS = 2_000;
 const MODEL_LIST_TIMEOUT_MS = 5_000;
+const STEER_SPEED_TIMEOUT_MS = 5_000;
 
 export interface CodexConversationInput {
   readonly program: CodexSubprocessLike;
@@ -74,8 +88,11 @@ export class CodexConversation implements DriverSession {
   /** The model the thread runs on, as Codex reported it. */
   private threadModel: string | undefined;
   private model: string | undefined;
-  /** Read when a thinking level is chosen: only the models say which levels there are. */
-  private models: readonly DriverModelInfo[] = [];
+  private chosen: DriverChoice;
+  /** What Codex has for each model; undefined when it did not say. Read while the thread opens. */
+  private offer: Promise<CodexOffer | undefined> = Promise.resolve(undefined);
+  /** The speed this session has set for the thread, which keeps it. */
+  private tier: string | undefined;
   /** The conversation before this session, as text for the first message. */
   private handoffPrefix = '';
   /** An earlier conversation could not be reopened, and the user was not told yet. */
@@ -115,6 +132,7 @@ export class CodexConversation implements DriverSession {
   private constructor(private readonly input: CodexConversationInput) {
     this.sessionId = input.sessionOpts.sessionId;
     this.model = input.sessionOpts.model;
+    this.chosen = input.sessionOpts;
     this.gone.promise.catch(() => {});
     this.server = new CodexAppServer(input.program, {
       onNotice: (method, params) => { this.onNotice(method, params); },
@@ -131,20 +149,24 @@ export class CodexConversation implements DriverSession {
 
   private async start(): Promise<void> {
     const { sessionOpts, startTimeoutMs } = this.input;
-    await this.server.initialize(startTimeoutMs);
+    const about = await this.server.initialize(startTimeoutMs);
+    const request: CodexRequest = (method, params, timeoutMs = MODEL_LIST_TIMEOUT_MS) => this.server.request(method, params, { timeoutMs });
+    const userConfig = readCodexConfig(request, sessionOpts.cwd);
+    this.offer = readCodexModels(request, userConfig).catch(() => undefined);
+    const shortening = canShortenInBackground(about?.['userAgent']) ? shorteningSettings(await userConfig) : {};
     const { resumeSessionId } = sessionOpts;
     let opened: Fields | undefined;
     let isReopened = false;
     if (resumeSessionId) {
       try {
-        opened = await this.openThread('thread/resume', { threadId: resumeSessionId });
+        opened = await this.openThread('thread/resume', { threadId: resumeSessionId }, shortening);
         isReopened = true;
       } catch (err) {
         // Codex no longer has the thread: a new one begins below, with the history as text.
         if (this.server.hasEnded) throw err;
       }
     }
-    if (!isReopened) opened = await this.openThread('thread/start', {});
+    if (!isReopened) opened = await this.openThread('thread/start', {}, shortening);
     const thread = record(opened?.['thread']);
     this.threadId = String(thread?.['id'] ?? opened?.['threadId'] ?? (isReopened ? resumeSessionId : sessionOpts.sessionId));
     this.threadModel = words(opened?.['model']) ?? words(thread?.['model'])
@@ -153,21 +175,18 @@ export class CodexConversation implements DriverSession {
     this.handoffPrefix = isReopened ? '' : formatHandoffPrefix(sessionOpts);
     this.hasStartedAnew = !isReopened && resumeSessionId !== undefined;
     if (isReopened) this.turnPoints.push(...(sessionOpts.resumeTurns ?? []).map((point) => ({ ...point, completedBefore: 0 })));
-    if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
-      this.models = await listCodexModels((method, params) => this.server.request(method, params, { timeoutMs: MODEL_LIST_TIMEOUT_MS })).catch(() => []);
-    }
   }
 
   /**
    * Codex refuses to leave out a server that is no longer in its settings. Which one that is it says in
    * its error, and otherwise it is asked again without any.
    */
-  private async openThread(method: 'thread/start' | 'thread/resume', which: Fields): Promise<Fields | undefined> {
+  private async openThread(method: 'thread/start' | 'thread/resume', which: Fields, shortening: Fields): Promise<Fields | undefined> {
     const { sessionOpts, startTimeoutMs } = this.input;
     let leftOut = (sessionOpts.leftOutServers ?? []).filter((name) => canLeaveOutServer({ driverId: 'codex', name }));
     for (;;) {
       try {
-        return record(await this.server.request(method, { ...which, ...this.threadSettings(leftOut) }, { timeoutMs: startTimeoutMs }));
+        return record(await this.server.request(method, { ...which, ...this.threadSettings(leftOut, shortening) }, { timeoutMs: startTimeoutMs }));
       } catch (err) {
         if (leftOut.length === 0 || !(err instanceof CodexRefusalError)) throw err;
         const others = leftOut.filter((name) => !err.message.includes(name));
@@ -176,12 +195,12 @@ export class CodexConversation implements DriverSession {
     }
   }
 
-  private threadSettings(leftOut: readonly string[]) {
+  private threadSettings(leftOut: readonly string[], shortening: Fields) {
     const { sessionOpts, level, isNonOwner, permissions } = this.input;
     const model = sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined;
     const mcpServers = isNonOwner ? {} : serverSettings(sessionOpts.mcpServers);
     const mcpServerIds = Object.keys(mcpServers);
-    const config = codexConfig(mcpServers, leftOut);
+    const config = { ...serverConfig(mcpServers, leftOut), ...shortening };
     return {
       cwd: sessionOpts.cwd,
       // All sent, so that the user's own Codex settings never give a thread more than the level does.
@@ -198,7 +217,7 @@ export class CodexConversation implements DriverSession {
           : readOnlyFoldersNote(sessionOpts.readOnlyWorkspaceRoots),
       }),
       ...(model ? { model } : {}),
-      ...(config ? { config } : {}),
+      ...(Object.keys(config).length > 0 ? { config } : {}),
     };
   }
 
@@ -275,23 +294,40 @@ export class CodexConversation implements DriverSession {
     const { completedTurns: completedBefore, handoffPrefix: earlier } = this;
     const { userMessageId } = callbacks;
     const isCompaction = isCompactCommand(prompt);
+    const request = (method: string, params: Fields): Promise<unknown> => this.server.request(method, params, {
+      onSent: () => {
+        if (!isCompaction) this.handoffPrefix = '';
+        turn.tell(() => { callbacks.onPromptSent?.(); });
+      },
+      onAnswer: (answer) => {
+        const id = words(record(record(answer)?.['turn'])?.['id']) ?? words(record(answer)?.['turnId']);
+        if (id && userMessageId) this.turnPoints.push({ messageId: userMessageId, nativeId: id, completedBefore });
+        // The turn that shortens the conversation gets its id only when it starts.
+        if (id || !isCompaction) turn.name(id);
+      },
+    });
     try {
-      await this.server.request(
-        isCompaction ? 'thread/compact/start' : 'turn/start',
-        isCompaction ? { threadId: this.threadId } : this.turnParams(prompt, callbacks.attachments),
-        {
-          onSent: () => {
-            if (!isCompaction) this.handoffPrefix = '';
-            turn.tell(() => { callbacks.onPromptSent?.(); });
-          },
-          onAnswer: (answer) => {
-            const id = words(record(record(answer)?.['turn'])?.['id']) ?? words(record(answer)?.['turnId']);
-            if (id && userMessageId) this.turnPoints.push({ messageId: userMessageId, nativeId: id, completedBefore });
-            // The turn that shortens the conversation gets its id only when it starts.
-            if (id || !isCompaction) turn.name(id);
-          },
-        },
-      );
+      if (isCompaction) {
+        await request('thread/compact/start', { threadId: this.threadId });
+        return;
+      }
+      await doneOrAborted(this.offer, turn.over.signal);
+      if (turn.stopping) {
+        this.settle(turn, turn.stopping.as);
+        return;
+      }
+      const { params, extras, refused } = this.turnParams(prompt, callbacks.attachments, await this.offer);
+      let left = refused;
+      try {
+        await request('turn/start', { ...params, ...extras });
+        this.tier = extras.serviceTier ?? this.tier;
+      } catch (err) {
+        // The account may have lost what the list still had: the message goes without it.
+        if (!(err instanceof CodexRefusalError) || Object.keys(extras).length === 0 || turn.stopping) throw err;
+        await request('turn/start', params);
+        left = [...refused, ...(this.chosen.options ?? []).filter((value) => !refused.includes(value))];
+      }
+      if (left.length > 0) turn.tell(() => { callbacks.onOptionsRefused?.(left); });
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       if (error instanceof CodexRefusalError) {
@@ -307,20 +343,38 @@ export class CodexConversation implements DriverSession {
     }
   }
 
-  private turnParams(prompt: string, attachments: readonly AttachmentRecord[] | undefined): Fields {
-    const { sessionOpts, level, permissions } = this.input;
+  private turnParams(prompt: string, attachments: readonly AttachmentRecord[] | undefined, offer: CodexOffer | undefined): {
+    readonly params: Fields;
+    /** What Codex can refuse although its list has it. */
+    readonly extras: { readonly serviceTier?: string; readonly cyberAccessProgram?: string };
+    readonly refused: readonly OptionValue[];
+  } {
+    const { level, permissions } = this.input;
     const chosenModel = this.model ? normalizeCodexModelId(this.model) : undefined;
     const model = chosenModel ?? this.threadModel;
-    const effort = offeredEffort(
-      sessionOpts.reasoningEffort,
-      this.models.find(({ id }) => normalizeCodexModelId(id) === model)?.effortLevels,
-    );
+    const options = offer?.models.find(({ id }) => normalizeCodexModelId(id) === model)?.options;
+    const chosen = usableChoice(this.chosen, options);
+    // Without a level Codex takes the one in the user's settings, which this model may not have.
+    const effort = chosen.effort ?? thinkingLevels(options)?.default;
+    const byItself = (id: string): string | undefined => {
+      const option = findOption(options, id);
+      return option?.kind === 'choice' ? option.default : undefined;
+    };
+    const picked = (id: string): string | undefined => {
+      const value = chosenValue(chosen.values, id);
+      return typeof value === 'string' ? value : undefined;
+    };
+    const isTierKept = this.tier !== undefined && findOption(options, SPEED_OPTION) !== undefined;
+    const serviceTier = picked(SPEED_OPTION) ?? (isTierKept ? byItself(SPEED_OPTION) ?? STANDARD_TIER : undefined);
+    // Codex does not keep this one from message to message.
+    const cyberAccessProgram = picked(CYBER_OPTION) ?? byItself(CYBER_OPTION);
     const earlier = this.handoffPrefix.trimEnd();
-    return {
+    const params = {
       threadId: this.threadId,
       input: codexInput(earlier ? `${earlier}\n\n${prompt}` : prompt, attachments),
       ...(chosenModel ? { model: chosenModel } : {}),
       ...(effort ? { effort } : {}),
+      summary: offer?.summary ?? 'auto',
       ...permissions,
       // Codex keeps the mode on the thread: both are sent, so that leaving Off leaves plan.
       ...(model
@@ -331,6 +385,11 @@ export class CodexConversation implements DriverSession {
             },
           }
         : {}),
+    };
+    return {
+      params,
+      extras: { ...(serviceTier ? { serviceTier } : {}), ...(cyberAccessProgram ? { cyberAccessProgram } : {}) },
+      refused: chosen.refused,
     };
   }
 
@@ -421,24 +480,47 @@ export class CodexConversation implements DriverSession {
 
   // --- Between and beside messages ---------------------------------------------------------------
 
-  async steer(prompt: string, attachments?: readonly AttachmentRecord[]): Promise<void> {
+  async steer(
+    prompt: string,
+    attachments?: readonly AttachmentRecord[],
+    _isTyped?: boolean,
+    options?: readonly OptionValue[],
+  ): Promise<void> {
     this.assertOpen();
     const { turn } = this;
-    if (!turn?.id || turn.stopping) {
+    const assertSteerable = (): void => {
+      if (this.turn === turn && turn?.id && !turn.stopping) return;
       throw new SteerNotPossibleError(`Cannot steer Codex session "${this.sessionId}": no active turn in flight`);
+    };
+    assertSteerable();
+    const serviceTier = chosenValue(options, SPEED_OPTION);
+    if (typeof serviceTier === 'string' && serviceTier !== this.tier) {
+      try {
+        await this.server.request('thread/settings/update', { threadId: this.threadId, serviceTier }, { timeoutMs: STEER_SPEED_TIMEOUT_MS });
+        this.tier = serviceTier;
+      } catch (err) {
+        console.warn(`[goodvibes] Codex did not change its speed within a reply: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      assertSteerable();
     }
     await this.server.request('turn/steer', {
       threadId: this.threadId,
-      expectedTurnId: turn.id,
+      expectedTurnId: turn?.id,
       input: codexInput(prompt, attachments),
     });
   }
 
-  async setModel(model: string): Promise<void> {
+  // Codex takes the model and all that is set for it with the next `turn/start`.
+  async setModel(model: string, chosen: DriverChoice = this.chosen): Promise<void> {
     this.assertOpen();
     assertDriverModelCompatible('codex', model);
-    // Codex takes the model with the next `turn/start`.
     this.model = model;
+    this.chosen = chosen;
+  }
+
+  async setOptions(chosen: DriverChoice): Promise<void> {
+    this.assertOpen();
+    this.chosen = chosen;
   }
 
   /** Only a name in Codex's own lists: the session does without it. */
@@ -575,14 +657,14 @@ function serverSettings(servers: DriverSessionOptions['mcpServers']): Fields {
 }
 
 /**
- * What a thread has of Codex's settings beside the user's own. Codex applies the keys in no order, so
- * servers of GoodVibes and the ones left out go under one key: of two, one could undo the other.
+ * What a thread is told about servers, beside the user's own settings of Codex. Codex applies the keys in no
+ * order, so servers of GoodVibes and the ones left out go under one key: of two, one could undo the other.
  */
-function codexConfig(servers: Fields, leftOut: readonly string[]): Fields | undefined {
+function serverConfig(servers: Fields, leftOut: readonly string[]): Fields {
   if (Object.keys(servers).length > 0) {
     return { mcp_servers: { ...Object.fromEntries(leftOut.map((name) => [name, { enabled: false }])), ...servers } };
   }
-  return leftOut.length > 0 ? Object.fromEntries(leftOut.map((name) => [`mcp_servers.${name}.enabled`, false])) : undefined;
+  return Object.fromEntries(leftOut.map((name) => [`mcp_servers.${name}.enabled`, false]));
 }
 
 /** The thread a message of Codex is about, wherever it names it. */

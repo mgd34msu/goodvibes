@@ -185,6 +185,53 @@ describe('ACP runner ceiling patch/command traversal and read-only MCP suppressi
     }
   });
 
+  test('sets the model, then what it offers, then the mode, and never a mode that allows more than the level', async () => {
+    const sent: unknown[] = [];
+    const current: Record<string, unknown> = { model: 'swift', effort: 'low', web: false, mode: 'default' };
+    const choices = (...values: string[]): unknown[] => values.map((value) => ({ value, name: value }));
+    // Only the model `deep` can think at `max`.
+    const configOptions = (): unknown[] => [
+      { id: 'mode', category: 'mode', type: 'select', currentValue: current['mode'], options: choices('default', 'plan', 'acceptEdits', 'bypassPermissions') },
+      { id: 'web', name: 'Web search', type: 'boolean', currentValue: current['web'] },
+      { id: 'effort', category: 'thought_level', type: 'select', currentValue: current['effort'], options: choices(...(current['model'] === 'deep' ? ['low', 'max'] : ['low'])) },
+      { id: 'model', category: 'model', type: 'select', currentValue: current['model'], options: choices('swift', 'deep') },
+    ];
+    const driver = makeStubAcpDriver((msg, emit) => {
+      const { id, method, params } = msg as { id?: unknown; method?: unknown; params?: Record<string, unknown> };
+      const answer = (result: unknown): void => emit({ jsonrpc: '2.0', id, result });
+      if (method === 'initialize') answer({ protocolVersion: 1 });
+      if (method === 'session/new') answer({ sessionId: 'acp-1', configOptions: configOptions() });
+      if (method === 'session/set_config_option') {
+        const { configId, value, type } = params ?? {};
+        sent.push(type === undefined ? [configId, value] : [configId, value, type]);
+        current[String(configId)] = value;
+        answer({ configOptions: configOptions() });
+      }
+      if (method === 'session/prompt') answer({ stopReason: 'end_turn' });
+    });
+    const refused: unknown[] = [];
+    const session = await driver.startSession({
+      sessionId: 's-acp-options',
+      cwd: '/tmp',
+      model: 'deep',
+      reasoningEffort: 'max',
+      autonomyLevel: 'medium',
+      options: [{ id: 'mode', value: 'bypassPermissions' }, { id: 'web', value: true }, { id: 'region', value: 'eu' }],
+    });
+    const callbacks = {
+      onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true,
+      onOptionsRefused: (values: readonly unknown[]) => { refused.push(...values); },
+    };
+    await session.sendTurn('one', callbacks, new AbortController().signal);
+    expect(sent).toEqual([['model', 'deep'], ['web', true, 'boolean'], ['effort', 'max']]);
+    expect(refused).toEqual([{ id: 'region', value: 'eu' }]);
+
+    await session.setOptions?.({ reasoningEffort: 'max', options: [{ id: 'mode', value: 'acceptEdits' }] });
+    await session.sendTurn('two', callbacks, new AbortController().signal);
+    expect(sent.slice(3)).toEqual([['web', false, 'boolean'], ['mode', 'acceptEdits']]);
+    await session.stop();
+  });
+
   test('omits MCP servers on ACP session/new and session/resume only in non-owner sessions', async () => {
     const sentMcpByCall: Array<{ readonly method: string; readonly mcpServers: unknown }> = [];
     const driver = makeStubAcpDriver((msg, emit) => {

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -180,15 +180,15 @@ export class LinearTrackerService {
               .filter(Boolean)
               .join('; ') || `HTTP ${resp.status}`
           : `HTTP ${resp.status}`;
-        const safeRawMsg = redactLocalText(rawMsg, [apiKey]);
+        const safeRawMsg = redactKnownValues(rawMsg, [apiKey]);
         const msg = safeRawMsg.length > MAX_LINEAR_ERROR_CHARS
           ? `${safeRawMsg.slice(0, MAX_LINEAR_ERROR_CHARS)}…`
           : safeRawMsg;
         throw new Error(`Linear API error: ${msg}`);
       }
-      return redactValue(parsed.data ?? {}, 'local', { secretValues: [apiKey] }) as T;
+      return (parsed.data ?? {}) as T;
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [apiKey]));
     }
   }
 
@@ -197,7 +197,7 @@ export class LinearTrackerService {
     let filter: Record<string, unknown> | undefined;
     if (input.teamKey !== undefined) {
       const key = input.teamKey.trim().toUpperCase();
-      if (!TEAM_KEY_RE.test(key)) throw new Error(`Invalid Linear teamKey: "${redactLocalText(input.teamKey)}"`);
+      if (!TEAM_KEY_RE.test(key)) throw new Error(`Invalid Linear teamKey: "${input.teamKey}"`);
       filter = { team: { key: { eq: key } } };
     }
     const query = `query ListIssues($first: Int!, $filter: IssueFilter) {

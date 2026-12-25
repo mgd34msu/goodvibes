@@ -134,6 +134,44 @@ describe('a conversation with Claude Code', () => {
     await session.stop();
   });
 
+  test('takes other options of the model while it runs, starts again to think or not, and says once why a reply was not fast', async () => {
+    const { session, starts } = await conversation(
+      { model: 'claude-opus-5-6', reasoningEffort: 'high', options: [{ id: 'speed', value: true }] },
+      (message, claude) => {
+        if (message.type !== 'user') return;
+        claude.send(result('ok', { fast_mode_state: 'off', fast_mode_disabled_reason: 'free', usage: { speed: 'standard' } }));
+      },
+      { set_model: {}, apply_flag_settings: {} },
+    );
+    const notes: string[] = [];
+    const send = (): Promise<unknown> => session.sendTurn('go', {
+      ...quiet,
+      onToolCall: ({ toolName, label }) => { if (toolName === 'sandbox_warning') notes.push(label); },
+    }, never);
+    const settings = (start: number): unknown => {
+      const args = starts[start]?.args ?? [];
+      return JSON.parse(args[args.indexOf('--settings') + 1] ?? '');
+    };
+    await send();
+    await send();
+    expect(starts[0]?.args).toContain('--effort=high');
+    expect(settings(0)).toMatchObject({ fastMode: true });
+    expect(notes).toHaveLength(1);
+
+    await session.setOptions?.({ options: [{ id: 'contextWindow', value: '1m' }, { id: 'ultracode', value: true }] });
+    await send();
+    expect(starts).toHaveLength(1);
+    expect(asked(starts[0]?.claude, 'set_model').at(-1)?.['model']).toBe('claude-opus-5-6[1m]');
+    expect(asked(starts[0]?.claude, 'apply_flag_settings').at(-1)?.['settings']).toEqual({ effortLevel: 'xhigh', fastMode: false, ultracode: true });
+
+    await session.setOptions?.({ options: [{ id: 'thinks', value: false }] });
+    await send();
+    expect(starts).toHaveLength(2);
+    expect(starts[1]?.args.join(' ')).not.toContain('--thinking');
+    expect(settings(1)).toMatchObject({ alwaysThinkingEnabled: false });
+    await session.stop();
+  });
+
   test('Stop between two replies ends the work Claude left running, and pressed again it does not wait for the program', async () => {
     const signals: unknown[] = [];
     const { session, starts } = await conversation({}, (message, claude) => {

@@ -41,11 +41,11 @@ import {
 } from '@goodvibes/tools-core';
 import {
   bindDualStackLoopbackCallbackServer, buildDefaultExportRedactionContext,
+  cleanRpcOutputForPrincipal,
   getPrincipalRedactionContext,
   isAdminPrincipal, isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
-  redactRpcOutputForPrincipal,
   requestPrincipalStorage,
   requestRpcTransportStorage,
   sanitizeDriverStatusesForPrincipal,
@@ -1156,7 +1156,7 @@ export function registerProviderRpcs(
     handler: async () => {
       const caller = assertPluginSurfaceCaller('list plugin panels');
       const redactionCtx = isRestrictedDevicePrincipal(caller)
-        ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ secretValues: daemon.secretValuesProvider(), profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
+        ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
         : undefined;
       const rawPanels = pluginHost.getSurfaces().panels;
       const panels = await Promise.all(
@@ -1250,7 +1250,7 @@ export function registerProviderRpcs(
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p) => {
       const caller = assertPluginSurfaceCaller('render plugin panels');
-      return redactRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
+      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
     },
   });
 

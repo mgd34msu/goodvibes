@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import { MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS } from './keep-awake-remote.ts';
 import { PowerManager, type PowerManagerOptions } from './manager.ts';
 import type { PowerSleepEdgeEvent } from './types.ts';
@@ -224,15 +223,12 @@ export function createPowerModule(
           riskClass: 'admin',
           description: 'Acquire or renew a bounded-TTL (max 24h) keep-awake lease',
           inputSchema: PowerKeepAwakeAcquireSchema,
-          handler: async (p) => {
-            const cleanReason = p?.reason ? redactLocalText(p.reason) : undefined;
-            return requireManager().acquireKeepAwake({
-              leaseId: p?.leaseId,
-              reason: cleanReason,
-              ttlMs: p?.ttlMs,
-              source: p?.source ?? 'rpc:keepAwake',
-            });
-          },
+          handler: async (p) => requireManager().acquireKeepAwake({
+            leaseId: p?.leaseId,
+            reason: p?.reason,
+            ttlMs: p?.ttlMs,
+            source: p?.source ?? 'rpc:keepAwake',
+          }),
         });
 
         ctx.registerRpc({
@@ -249,7 +245,7 @@ export function createPowerModule(
         ctx.registerRpc({
           method: 'power.keepAwake.list',
           riskClass: 'read',
-          description: 'List active keep-awake leases with redacted reasons and expiration timestamps',
+          description: 'List active keep-awake leases with their reasons and expiration timestamps',
           inputSchema: z.object({}).strict().optional(),
           handler: async () => ({
             leases: requireManager().listKeepAwakeLeases(),
@@ -300,7 +296,7 @@ export function createPowerModule(
             action: p.action,
             count: p.count,
             id: p.id,
-            reason: p.reason ? redactLocalText(p.reason) : undefined,
+            reason: p.reason,
           }),
         });
       } catch (err) {

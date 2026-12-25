@@ -4,7 +4,6 @@ import {
   MAX_SESSION_NOTES,
   addTextPart,
   addThinkingPart,
-  movePartsForCleaning,
   putPart,
   settleParts,
   type MessagePart,
@@ -147,18 +146,6 @@ export class TranscriptProjection {
       'DELETE FROM session_notes WHERE session_id = ? AND rowid NOT IN (SELECT rowid FROM session_notes WHERE session_id = ? ORDER BY rowid DESC LIMIT ?)',
     ).run(note.sessionId, note.sessionId, MAX_SESSION_NOTES);
   }
-}
-
-/** A message is about to lose the secrets in it, which moves what its parts point to. Returns the parts as stored. */
-export function cleanMessageParts(db: Database, messageId: string, clean: (text: string) => string): string | null {
-  const row = db.query<{ content: string; thinking: string | null; parts_json: string | null }, [string]>(
-    'SELECT content, thinking, parts_json FROM messages WHERE id = ?',
-  ).get(messageId);
-  const parts = parseParts(row?.parts_json);
-  if (!row || !parts) return null;
-  const moved = movePartsForCleaning(parts, row.content, row.thinking ?? '', clean);
-  writeParts(db, messageId, moved);
-  return JSON.stringify(moved);
 }
 
 interface BranchRow {

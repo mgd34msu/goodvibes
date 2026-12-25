@@ -1,4 +1,3 @@
-import { redactLocalText } from '@goodvibes/redaction';
 import { formatMcpToolName } from './tool-pinning.ts';
 
 // ---------------------------------------------------------------------------
@@ -44,7 +43,6 @@ export interface McpReadResourceOptions {
   readonly allowedSchemes?: readonly string[] | undefined;
   /** Maximum total payload bytes across all content items (default 2 MiB, hard cap 8 MiB). */
   readonly maxBytes?: number | undefined;
-  readonly secretValues?: readonly string[] | undefined;
 }
 
 export interface RawMcpToolMetaCandidate {
@@ -193,8 +191,8 @@ export function extractMcpToolUiResourceUri(meta: unknown): string | undefined {
 }
 
 /**
- * Parse and bound the JSON-RPC result of `resources/read`, enforcing payload byte limits,
- * item count limits, and secret redaction.
+ * Parse and bound the JSON-RPC result of `resources/read`, enforcing payload byte limits and
+ * item count limits.
  */
 export function parseMcpReadResourceResult(
   requestedUri: string,
@@ -255,7 +253,7 @@ export function parseMcpReadResourceResult(
     contents.push({
       uri: itemUri,
       ...(mimeType !== undefined ? { mimeType } : {}),
-      ...(typeof textRaw === 'string' ? { text: redactLocalText(textRaw, options?.secretValues) } : {}),
+      ...(typeof textRaw === 'string' ? { text: textRaw } : {}),
       ...(typeof blobRaw === 'string' ? { blob: blobRaw } : {}),
     });
   }

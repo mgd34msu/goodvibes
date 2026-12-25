@@ -1,5 +1,4 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 import {
   isPluginHookStage,
@@ -10,7 +9,6 @@ import {
   type PluginHookStage,
 } from './bundle-activation.ts';
 import {
-  redactStructuredPanelContent,
   sanitizeHookUpdatedInput,
 } from './confinement.ts';
 import {
@@ -125,33 +123,29 @@ export async function renderPluginPanel(
   }
   const safeW = Math.max(10, Math.min(400, Math.floor(Number.isFinite(width) ? width : 80)));
   const safeH = Math.max(4, Math.min(200, Math.floor(Number.isFinite(height) ? height : 24)));
-  const extraSecrets = ctx.callbacks.secretValuesProvider?.();
   const scopedRoot =
     normalizePluginWorkspaceRoot(invokeCtx?.workspaceRoot)
     ?? (invokeCtx?.sessionId
       ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(invokeCtx.sessionId))
       : undefined);
-  const rawRendered: PluginPanelRenderedOutput = await runWithPluginWorkspaceRoot(scopedRoot, () =>
+  const { content, structured }: PluginPanelRenderedOutput = await runWithPluginWorkspaceRoot(scopedRoot, () =>
     found.renderStructured
       ? found.renderStructured(safeW, safeH)
-      : found.render(safeW, safeH).then((content) => ({ content })),
+      : found.render(safeW, safeH).then((text) => ({ content: text })),
   );
-  const safeStructured = rawRendered.structured
-    ? redactStructuredPanelContent(rawRendered.structured, extraSecrets)
-    : undefined;
   return {
     pluginId: found.pluginId,
     id: found.id,
-    title: redactLocalText(found.title, extraSecrets),
+    title: found.title,
     ...(found.slot !== undefined ? { slot: found.slot } : {}),
-    ...(found.description !== undefined ? { description: redactLocalText(found.description, extraSecrets) } : {}),
-    content: redactLocalText(rawRendered.content, extraSecrets),
-    ...(safeStructured !== undefined ? { structured: safeStructured } : {}),
+    ...(found.description !== undefined ? { description: found.description } : {}),
+    content,
+    ...(structured !== undefined ? { structured } : {}),
     hasActions: Boolean(
       found.onAction
       || found.hasActions
-      || (safeStructured?.actions && safeStructured.actions.length > 0)
-      || safeStructured?.form !== undefined,
+      || (structured?.actions && structured.actions.length > 0)
+      || structured?.form !== undefined,
     ),
     width: safeW,
     height: safeH,
@@ -184,15 +178,11 @@ export async function invokePluginPanelAction(
     ?? (invokeCtx?.sessionId
       ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(invokeCtx.sessionId))
       : undefined);
-  const rawResult = await runWithPluginWorkspaceRoot(scopedRoot, () => found.onAction!(trimmedAction, payload));
-  const safeResult = redactValue(rawResult, 'local', {
-    secretValues: ctx.callbacks.secretValuesProvider?.(),
-  });
   return {
     pluginId: found.pluginId,
     panelId: found.id,
     actionId: trimmedAction,
-    result: safeResult,
+    result: await runWithPluginWorkspaceRoot(scopedRoot, () => found.onAction!(trimmedAction, payload)),
   };
 }
 
@@ -364,21 +354,9 @@ export async function runPluginHooks(
     ...(mergedUpdatedInput !== undefined ? { updatedInput: mergedUpdatedInput } : {}),
   });
 
-  const getRedactionCtx = (): { readonly secretValues?: readonly string[] } => {
-    const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-    return extraSecrets ? { secretValues: extraSecrets } : {};
-  };
-
-  const redactHookPayload = (raw: Readonly<Record<string, unknown>>): Record<string, unknown> => {
-    const redacted = redactValue(raw, 'local', getRedactionCtx());
-    return redacted && typeof redacted === 'object' && !Array.isArray(redacted)
-      ? (redacted as Record<string, unknown>)
-      : {};
-  };
-
   const buildEffectivePayload = (): Record<string, unknown> => {
     if (!isPreStage || mergedUpdatedInput === undefined) {
-      return redactHookPayload(payload);
+      return { ...payload };
     }
     const baseInput =
       payload['input'] && typeof payload['input'] === 'object' && !Array.isArray(payload['input'])
@@ -388,10 +366,10 @@ export async function runPluginHooks(
     // routing, identity, or workspace envelope key (`stage`, `target`, `toolName`, `sessionId`,
     // `cwd`, `workspaceRoot`, `turnId`, `principal`, etc.). Only update the tool argument
     // payload under `input`; downstream `matchesHookPackPredicate` and hooks inspect `input`.
-    return redactHookPayload({
+    return {
       ...payload,
       input: baseInput ? { ...baseInput, ...mergedUpdatedInput } : { ...mergedUpdatedInput },
-    });
+    };
   };
 
   const executePromptRule = (params: {
@@ -403,9 +381,7 @@ export async function runPluginHooks(
     readonly message?: string | undefined;
     readonly action?: 'allow' | 'deny' | 'warn' | 'log' | undefined;
   }): PluginHookRunResult | undefined => {
-    const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-    const rawPrompt = params.prompt ?? params.message;
-    const promptText = rawPrompt !== undefined ? redactLocalText(rawPrompt, extraSecrets) : undefined;
+    const promptText = params.prompt ?? params.message;
     if (promptText) {
       additionalContextParts.push(promptText);
     }
@@ -421,11 +397,10 @@ export async function runPluginHooks(
       },
     });
     if (isPreStage && params.action === 'deny') {
-      const safeMsg = params.message !== undefined ? redactLocalText(params.message, extraSecrets) : undefined;
       return {
         stage,
         allowed: false,
-        reason: safeMsg ?? promptText ?? `Blocked by ${params.source} "${params.sourceId}" prompt rule "${params.hookId}"`,
+        reason: params.message ?? promptText ?? `Blocked by ${params.source} "${params.sourceId}" prompt rule "${params.hookId}"`,
         invoked,
         results,
         ...buildExtras(),
@@ -518,10 +493,6 @@ export async function runPluginHooks(
       }
     }
     const cmdTimeoutMs = Math.max(500, Math.min(30_000, params.timeoutMs ?? ctx.timeoutMs ?? 5_000));
-    const preSecrets = ctx.callbacks.secretValuesProvider?.();
-    const safeCommandPayload = redactHookPayload(params.currentPayload);
-    const safeSerializedPayload = redactLocalText(JSON.stringify(safeCommandPayload), preSecrets).slice(0, 16_384);
-    const safeTargetEnv = redactLocalText(target, preSecrets);
     try {
       const requireContainment = ctx.isOsContainmentRequired();
       const cmdRes: PluginHookCommandResult = ctx.callbacks.runHookCommand
@@ -531,7 +502,7 @@ export async function runPluginHooks(
             stage,
             command: params.command,
             cwd,
-            payload: safeCommandPayload,
+            payload: params.currentPayload,
             timeoutMs: cmdTimeoutMs,
             ...(requireContainment ? { requireOsContainment: true } : {}),
             ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
@@ -548,31 +519,27 @@ export async function runPluginHooks(
             ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
             env: {
               GOODVIBES_HOOK_STAGE: stage,
-              GOODVIBES_HOOK_TARGET: safeTargetEnv,
+              GOODVIBES_HOOK_TARGET: target,
               GOODVIBES_HOOK_BUNDLE: params.sourceId,
               GOODVIBES_HOOK_ID: params.hookId,
-              GOODVIBES_HOOK_PAYLOAD: safeSerializedPayload,
+              GOODVIBES_HOOK_PAYLOAD: JSON.stringify(params.currentPayload).slice(0, 16_384),
             },
           });
-      const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-      const safeStdout = redactLocalText(cmdRes.stdout, extraSecrets);
-      const safeStderr = redactLocalText(cmdRes.stderr, extraSecrets);
-      const trimmedStdout = safeStdout.trim();
-      const readObject = (text: string): Record<string, unknown> | undefined => {
-        if (!text.startsWith('{') || !text.endsWith('}')) return undefined;
+      let parsedOut: Record<string, unknown> | undefined;
+      const trimmedStdout = cmdRes.stdout.trim();
+      if (trimmedStdout.startsWith('{') && trimmedStdout.endsWith('}')) {
         try {
-          const parsed: unknown = JSON.parse(text);
-          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+          const parsed: unknown = JSON.parse(trimmedStdout);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            parsedOut = parsed as Record<string, unknown>;
+          }
         } catch {
           // Non-JSON plain text stdout
-          return undefined;
         }
-      };
-      const parsedOut = readObject(trimmedStdout);
-      // Taken as the command returned it: what is hidden for display must not end up in the tool's input.
-      const updated = readObject(cmdRes.stdout.trim())?.['updatedInput'];
+      }
+      const updated = parsedOut?.['updatedInput'];
       if (parsedOut && typeof parsedOut['additionalContext'] === 'string' && parsedOut['additionalContext'].trim().length > 0) {
-        additionalContextParts.push(redactLocalText(parsedOut['additionalContext'].trim(), extraSecrets));
+        additionalContextParts.push(parsedOut['additionalContext'].trim());
       } else if (!parsedOut && cmdRes.exitCode === 0 && trimmedStdout.length > 0) {
         additionalContextParts.push(trimmedStdout);
       }
@@ -593,8 +560,8 @@ export async function runPluginHooks(
           id: params.hookId,
           type: 'command',
           exitCode: cmdRes.exitCode,
-          stdout: safeStdout,
-          stderr: safeStderr,
+          stdout: cmdRes.stdout,
+          stderr: cmdRes.stderr,
           ...(cmdRes.timedOut ? { timedOut: true } : {}),
           ...(parsedOut ? { parsed: parsedOut } : {}),
         },
@@ -606,15 +573,15 @@ export async function runPluginHooks(
       if (isPreStage && (jsonDenied || exitDenied)) {
         const reason =
           (parsedOut && typeof parsedOut['reason'] === 'string' && parsedOut['reason'].trim()
-            ? redactLocalText(parsedOut['reason'].trim(), extraSecrets)
+            ? parsedOut['reason'].trim()
             : undefined)
-          || safeStderr.trim()
+          || cmdRes.stderr.trim()
           || params.message
           || `Blocked by ${params.source} "${params.sourceId}" command rule "${params.hookId}" (exit ${cmdRes.exitCode})`;
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
       }
     } catch (err) {
-      const msg = redactLocalText(err instanceof Error ? err.message : String(err), ctx.callbacks.secretValuesProvider?.());
+      const msg = err instanceof Error ? err.message : String(err);
       ctx.callbacks.log?.(params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${msg}`);
       results.push({
         pluginId: params.sourceId,
@@ -704,16 +671,12 @@ export async function runPluginHooks(
       }
 
       try {
-        const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-        const safeTarget = target ? redactLocalText(target, extraSecrets) : '';
-        const safeToolName = trustedToolName !== undefined ? redactLocalText(trustedToolName, extraSecrets) : undefined;
-        const rawRes = await hook.invoke({
+        const res = await hook.invoke({
           ...currentPayload,
           stage,
-          ...(safeTarget ? { target: safeTarget } : {}),
-          ...(safeToolName !== undefined ? { toolName: safeToolName } : {}),
+          ...(target ? { target } : {}),
+          ...(trustedToolName !== undefined ? { toolName: trustedToolName } : {}),
         });
-        const res = redactValue(rawRes, 'local', getRedactionCtx());
         results.push({
           pluginId: active.id,
           pattern: hook.pattern,
@@ -724,7 +687,7 @@ export async function runPluginHooks(
           const rec = res as Record<string, unknown>;
           if (typeof rec['additionalContext'] === 'string' && rec['additionalContext'].trim().length > 0) {
             if (active.trustTier === 'trusted') {
-              additionalContextParts.push(redactLocalText(rec['additionalContext'].trim(), extraSecrets));
+              additionalContextParts.push(rec['additionalContext'].trim());
             } else {
               ctx.callbacks.log?.(
                 active.id,
@@ -733,8 +696,7 @@ export async function runPluginHooks(
               );
             }
           }
-          // Taken as the plugin returned it: what is hidden for display must not end up in the tool's input.
-          const updated = (rawRes as Readonly<Record<string, unknown>>)['updatedInput'];
+          const updated = rec['updatedInput'];
           if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
             if (active.trustTier === 'trusted') {
               const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
@@ -752,13 +714,13 @@ export async function runPluginHooks(
           if (isPreStage && (rec['allow'] === false || rec['decision'] === 'deny' || rec['blocked'] === true)) {
             const reason =
               typeof rec['reason'] === 'string' && rec['reason'].trim()
-                ? redactLocalText(rec['reason'].trim(), extraSecrets)
+                ? rec['reason'].trim()
                 : `Blocked by plugin "${active.id}" hook "${hook.pattern}"`;
             return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
           }
         }
       } catch (err) {
-        const msg = redactLocalText(err instanceof Error ? err.message : String(err), ctx.callbacks.secretValuesProvider?.());
+        const msg = err instanceof Error ? err.message : String(err);
         ctx.callbacks.log?.(active.id, 'error', `Hook "${hook.pattern}" failed on ${stage}: ${msg}`);
         results.push({
           pluginId: active.id,
@@ -1074,8 +1036,6 @@ export async function emitPluginEvent(
       }
 
       const orderedPlugins = [...ctx.activePlugins.values()].sort((a, b) => a.id.localeCompare(b.id));
-      const eventSecrets = ctx.callbacks.secretValuesProvider?.();
-      const safePluginEventPayload = redactValue(payload, 'local', eventSecrets ? { secretValues: eventSecrets } : {});
       for (const active of orderedPlugins) {
         if (active.unloadState.unloaded || active.instance.disposed) continue;
         // Never re-deliver a plugin's own emitted event back into the emitting plugin
@@ -1089,10 +1049,10 @@ export async function emitPluginEvent(
         );
         if (!subscribed) continue;
         try {
-          await active.instance.emitEvent(trimmed, safePluginEventPayload);
+          await active.instance.emitEvent(trimmed, payload);
           delivered += 1;
         } catch (err) {
-          const msg = redactLocalText(err instanceof Error ? err.message : String(err), eventSecrets);
+          const msg = err instanceof Error ? err.message : String(err);
           ctx.callbacks.log?.(active.id, 'error', `Event "${trimmed}" listener error: ${msg}`);
           errors.push(msg);
         }

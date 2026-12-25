@@ -129,13 +129,12 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     sink.close();
   });
 
-  test('persists thinking blocks and lastUsage across EventSink reload and masks stored secrets via secretValuesProvider', () => {
+  test('persists thinking blocks and lastUsage across EventSink reload and keeps a password in a reply as it was said', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-persist-'));
     const dbPath = join(dir, 'goodvibes.db');
     try {
-      const sink1 = new EventSink(dbPath);
+      const sink1 = new EventSink(dbPath, { secretValuesProvider: () => ['my-custom-nonprefixed-smtp-pass-999'] });
       const engine1 = new SessionEngine(sink1);
-      engine1.setSecretValuesProvider(() => ['my-custom-nonprefixed-smtp-pass-999']);
       const proj = engine1.upsertProject({ name: 'p', path: dir });
       const sess = engine1.createSession({ projectId: proj.id, title: 'Persist Test' });
       const started = engine1.sendMessage(sess.id, 'Hello');
@@ -148,13 +147,12 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       engine1.settleTurnCompleted(sess.id, turnId, assistantMsg.id, 'Final reply with my-custom-nonprefixed-smtp-pass-999');
       sink1.close();
 
-      // Reopen fresh EventSink from disk and confirm thinking + usage survived AND secret is masked
+      // Reopen fresh EventSink from disk and confirm thinking, reply and usage survived
       const sink2 = new EventSink(dbPath);
       const detail = sink2.getSessionDetail(sess.id)!;
       const persistedAssistant = detail.messages.find((m) => m.role === 'assistant')!;
-      expect(persistedAssistant.thinking).toContain('[REDACTED]');
-      expect(persistedAssistant.thinking).not.toContain('my-custom-nonprefixed-smtp-pass-999');
-      expect(persistedAssistant.content).not.toContain('my-custom-nonprefixed-smtp-pass-999');
+      expect(persistedAssistant.thinking).toBe('Let me check my-custom-nonprefixed-smtp-pass-999 first');
+      expect(persistedAssistant.content).toBe('Final reply with my-custom-nonprefixed-smtp-pass-999');
       expect(detail.session.lastUsage?.inputTokens).toBe(120);
       expect(detail.session.lastUsage?.costUsd).toBe(0.0042);
       sink2.close();
@@ -426,30 +424,6 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       expect(hookApprovedRes.allowed).toBe(true);
       expect(hookApprovedRes.updatedInput?.['command']).toBe('echo safe-rewritten');
       expect(hookApprovedRes.additionalContext).toBe('hook-ctx-survives-owner-approval');
-
-      // 7. A-R4 #2: settleTurnFailed emits message.upserted when split-chunk secret is scrubbed so live clients overwrite leaked buffer
-      const splitSecret = ['split', 'fail', 'secret', '987654'].join('-');
-      softEngine.setSecretValuesProvider(() => [splitSecret]);
-      const scrubbedEvents: string[] = [];
-      const unsubScrub = sink.subscribe((env) => {
-        if (env.event.type === 'message.upserted') scrubbedEvents.push(env.event.message.content);
-      });
-      const failSess = softEngine.createSession({ projectId: proj.id, title: 'Fail Scrub' });
-      const { assistantMessageId, turnId } = (() => {
-        const msgId = 'a_scrub_1';
-        const tId = 't_scrub_1';
-        sink.commit([{
-          event: { type: 'turn.started', sessionId: failSess.id, turnId: tId, userMessageId: 'u_scrub_1', assistantMessageId: msgId, driverId: 'native' },
-          sessionId: failSess.id,
-        }]);
-        return { assistantMessageId: msgId, turnId: tId };
-      })();
-      softEngine.emitDelta(failSess.id, turnId, assistantMessageId, splitSecret.slice(0, 10));
-      softEngine.emitDelta(failSess.id, turnId, assistantMessageId, splitSecret.slice(10));
-      softEngine.settleTurnFailed(failSess.id, turnId, assistantMessageId, 'boom');
-      unsubScrub();
-      expect(scrubbedEvents.length).toBeGreaterThanOrEqual(1);
-      expect(scrubbedEvents.at(-1)).not.toContain(splitSecret);
 
       sink.close();
     } finally {
@@ -1348,7 +1322,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('forkSession flushes & redacts mid-stream split-chunk secrets, normalizes streaming deliveryState, and throws on unknown upToMessageId', () => {
+  test('forkSession flushes mid-stream text, normalizes streaming deliveryState, and throws on unknown upToMessageId', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r16-'));
     try {
       const sink = new EventSink(join(dir, 'r16-fork.db'));
@@ -1357,10 +1331,6 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         const proj = engine.upsertProject({ path: dir, name: 'r16-fork' });
         const sess = engine.createSession({ projectId: proj.id, title: 'Mid-stream Origin' });
 
-        const secretContent = ['r16', 'fork', 'content', 'secret', '774411'].join('-');
-        const secretThinking = ['r16', 'fork', 'thinking', 'secret', '885522'].join('-');
-        engine.setSecretValuesProvider(() => [secretContent, secretThinking]);
-
         const started = engine.sendMessage(sess.id, 'Please inspect state');
         const turnId = started.turnId!;
         const srcMessagesBefore = sink.listMessages(sess.id);
@@ -1368,18 +1338,18 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         const assistantMsg = srcMessagesBefore.find((m) => m.role === 'assistant')!;
         expect(assistantMsg.deliveryState).toBe('streaming');
 
-        // Emit vault secrets split across two chunks in both content and thinking WITHOUT settling the turn
-        engine.emitDelta(sess.id, turnId, assistantMsg.id, `Prefix ${secretContent.slice(0, 12)}`);
-        engine.emitDelta(sess.id, turnId, assistantMsg.id, `${secretContent.slice(12)} suffix`);
-        engine.emitThinkingDelta(sess.id, turnId, assistantMsg.id, `Plan ${secretThinking.slice(0, 14)}`);
-        engine.emitThinkingDelta(sess.id, turnId, assistantMsg.id, `${secretThinking.slice(14)} done`);
+        // Emit content and thinking in two chunks each WITHOUT settling the turn
+        engine.emitDelta(sess.id, turnId, assistantMsg.id, 'Prefix ');
+        engine.emitDelta(sess.id, turnId, assistantMsg.id, 'suffix');
+        engine.emitThinkingDelta(sess.id, turnId, assistantMsg.id, 'Plan ');
+        engine.emitThinkingDelta(sess.id, turnId, assistantMsg.id, 'done');
 
         // Unknown upToMessageId MUST throw and MUST NOT leave an orphaned session behind
         const sessionsBeforeErr = sink.listSessions().length;
         expect(() => engine.forkSession(sess.id, { upToMessageId: 'nonexistent-anchor-id' })).toThrow(/Anchor message not found/i);
         expect(sink.listSessions().length).toBe(sessionsBeforeErr);
 
-        // Fork mid-stream: must flush deltas, redact split secrets, and normalize deliveryState
+        // Fork mid-stream: must flush deltas and normalize deliveryState
         const forked = engine.forkSession(sess.id, { title: 'Mid-stream Fork' });
         expect(forked.status).toBe('idle');
 
@@ -1388,16 +1358,8 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         expect(forkedMessages.some((m) => m.deliveryState === 'streaming')).toBe(false);
         const forkedAssistant = forkedMessages.find((m) => m.role === 'assistant')!;
         expect(forkedAssistant.deliveryState).toBe('cancelled');
-        expect(forkedAssistant.content).toContain('Prefix');
-        expect(forkedAssistant.content).toContain('suffix');
-        expect(forkedAssistant.content).not.toContain(secretContent);
-        expect(forkedAssistant.thinking ?? '').toContain('Plan');
-        expect(forkedAssistant.thinking ?? '').not.toContain(secretThinking);
-
-        // WAL events for forked session must ALSO contain zero plaintext secret
-        const forkedEvents = JSON.stringify(sink.readEventsSince(0, forked.id).events);
-        expect(forkedEvents).not.toContain(secretContent);
-        expect(forkedEvents).not.toContain(secretThinking);
+        expect(forkedAssistant.content).toContain('Prefix suffix');
+        expect(forkedAssistant.thinking ?? '').toBe('Plan done');
 
         // Valid upToMessageId anchor copies up to and including only that message
         const anchoredFork = engine.forkSession(sess.id, { upToMessageId: userMsg.id });

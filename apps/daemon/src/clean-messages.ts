@@ -1,20 +1,15 @@
 import { movePartsForCleaning, type AgentRunRecord, type MessagePart, type MessageRecord } from '@goodvibes/contracts';
-import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { redactExportText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 
 /**
- * Cleans what a session holds before it leaves the daemon: of secrets (`local`), or of this machine's
- * paths and the owner's details as well (`export`). Message by message, call by call and part by part,
- * because `redactValue` leaves out what is nested too deep or goes beyond the size it reads at once.
+ * Takes this machine's paths and the owner's details out of what a session holds, before it goes to somebody
+ * else. Message by message, call by call and part by part, because `redactValue` leaves out what is nested
+ * too deep or goes beyond the size it reads at once.
  */
-export interface Cleaning {
-  readonly tier: 'local' | 'export';
-  readonly ctx: ExportRedactionContext;
-}
-
-export const cleanValue = <T>(value: T, { tier, ctx }: Cleaning): T => redactValue(value, tier, ctx) as T;
+export const cleanValue = <T>(value: T, ctx: ExportRedactionContext): T => redactValue(value, 'export', ctx) as T;
 
 /** The parts of a message whose text and thinking were cleaned, pointing to where theirs begin now. */
-export function moveParts(
+function moveParts(
   before: MessageRecord,
   after: Pick<MessageRecord, 'content' | 'thinking'>,
   cleaned: readonly MessagePart[],
@@ -40,24 +35,21 @@ export function moveParts(
   });
 }
 
-export function cleanMessage(message: MessageRecord, cleaning: Cleaning): MessageRecord {
-  const { tier, ctx } = cleaning;
+export function cleanMessage(message: MessageRecord, ctx: ExportRedactionContext): MessageRecord {
   const { tools, parts, ...rest } = message;
-  const safe: MessageRecord = cleanValue(rest, cleaning);
-  const safeParts = parts?.map((part) => cleanValue(part, cleaning));
+  const safe: MessageRecord = cleanValue(rest, ctx);
+  const safeParts = parts?.map((part) => cleanValue(part, ctx));
   const isSameText = safe.content === message.content && safe.thinking === message.thinking;
   return {
     ...safe,
-    ...(tools ? { tools: tools.map((call) => cleanValue(call, cleaning)) } : {}),
+    ...(tools ? { tools: tools.map((call) => cleanValue(call, ctx)) } : {}),
     ...(safeParts ? {
-      parts: isSameText ? safeParts : moveParts(message, safe, safeParts, (text) => (
-        tier === 'export' ? redactExportText(text, ctx) : redactLocalText(text, ctx.secretValues)
-      )),
+      parts: isSameText ? safeParts : moveParts(message, safe, safeParts, (text) => redactExportText(text, ctx)),
     } : {}),
   };
 }
 
-export function cleanAgentRun(run: AgentRunRecord, cleaning: Cleaning): AgentRunRecord {
+export function cleanAgentRun(run: AgentRunRecord, ctx: ExportRedactionContext): AgentRunRecord {
   const { message, ...rest } = run;
-  return { ...cleanValue(rest, cleaning), ...(message ? { message: cleanMessage(message, cleaning) } : {}) };
+  return { ...cleanValue(rest, ctx), ...(message ? { message: cleanMessage(message, ctx) } : {}) };
 }

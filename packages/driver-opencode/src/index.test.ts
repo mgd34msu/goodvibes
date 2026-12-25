@@ -101,7 +101,7 @@ describe('driver-opencode', () => {
       password: 'opencode-test-password-16',
       fetchImpl: async () => Response.json({ providers: 'abc' }),
     });
-    expect(await probeDriver.probeModels()).toEqual({ models: [] });
+    expect(await probeDriver.probeModels()).toEqual({ models: [], options: [] });
 
     const mixedProbeDriver = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:41234',
@@ -111,7 +111,8 @@ describe('driver-opencode', () => {
       }),
     });
     expect(await mixedProbeDriver.probeModels()).toEqual({
-      models: [{ id: 'p2/m1', displayName: 'Model 1', providerId: 'p2', providerName: 'Provider 2' }],
+      models: [{ id: 'p2/m1', displayName: 'Model 1', providerId: 'p2', providerName: 'Provider 2', options: [] }],
+      options: [],
     });
   });
 

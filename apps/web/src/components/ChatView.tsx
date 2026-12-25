@@ -19,7 +19,6 @@ import {
   approvalDetailLabel,
   approvedText,
   backgroundWorkLine,
-  chooseProgramEffort,
   chooseProgramModel,
   createInitialClientState,
   isStopping,
@@ -62,6 +61,7 @@ import {
   useIsStopping,
   useOlderMessageCount,
   usePendingApprovals,
+  usePermissionState,
   useProjectList,
   useSessionLastUsage,
   useSessionList,
@@ -100,6 +100,7 @@ import {
   reconcileTurnFailures,
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
+import { useModelOptions } from '../lib/use-model-options.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
@@ -123,6 +124,9 @@ const BranchCompareDrawer = lazy(() =>
 );
 const ModelPicker = lazy(() =>
   import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })),
+);
+const ModelOptionsMenu = lazy(() =>
+  import('./ModelOptionsMenu.tsx').then((m) => ({ default: m.ModelOptionsMenu })),
 );
 const ProgramModelPicker = lazy(() =>
   import('./ProgramModelPicker.tsx').then((m) => ({ default: m.ProgramModelPicker })),
@@ -271,6 +275,7 @@ export function ChatView(props: {
   const storeSessions = useSessionList(effectiveStore);
   const storeProjects = useProjectList(effectiveStore);
   const storeDrivers = useDriverState(effectiveStore);
+  const { autonomyLevel: storeAutonomyLevel } = usePermissionState(effectiveStore);
   const storeApprovals = usePendingApprovals(effectiveStore);
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
@@ -285,6 +290,7 @@ export function ChatView(props: {
   const connection = stateProp ? stateProp.connection : storeConnection;
   const sessions = stateProp ? stateProp.sessions : storeSessions;
   const projects = stateProp ? stateProp.projects : storeProjects;
+  const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
   const approvals = stateProp ? stateProp.approvals : storeApprovals;
@@ -337,6 +343,8 @@ export function ChatView(props: {
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [signInAccount, setSignInAccount] = useState<ProgramAccountRef>();
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const optionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const [acpAgents, setAcpAgents] = useState<readonly { readonly id: string; readonly displayName: string }[]>([]);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
@@ -1377,7 +1385,7 @@ export function ChatView(props: {
       a.download = `goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onNotify(`Exported redacted ${format.toUpperCase()} transcript`, 'success');
+      onNotify(`Exported ${format.toUpperCase()} transcript`, 'success');
     } catch (err) {
       notifyRpcErr(err);
     }
@@ -1396,6 +1404,22 @@ export function ChatView(props: {
   const programName = selectedAcpAgentId
     ? acpAgents.find((agent) => agent.id === selectedAcpAgentId)?.displayName ?? selectedAcpAgentId
     : PROGRAM_NAMES[activeDriverId];
+  const modelOptions = useModelOptions({
+    client,
+    session: activeSession,
+    program: { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined },
+    programName,
+    autonomyLevel,
+    message: composer,
+    moment: `${connection}:${isTurnActive}:${modelPickerOpen}`,
+    call: callWithStepUp,
+    onError: notifyRpcErr,
+  });
+  const { view: optionsView, onKey: onThinkingKey } = modelOptions;
+  useEffect(() => {
+    window.addEventListener('keydown', onThinkingKey);
+    return () => window.removeEventListener('keydown', onThinkingKey);
+  }, [onThinkingKey]);
 
   useEffect(() => {
     if (!client || activeDriverId !== 'acp') {
@@ -2398,8 +2422,28 @@ export function ChatView(props: {
                 onClick={() => setModelPickerOpen(true)}
               >
                 <span className="gv-truncate" style={{ maxWidth: 165 }}>{shortModelLabel}</span>
+                {optionsView && (optionsView.summary || optionsView.isFast) && (
+                  <span className="gv-model-options-inline">
+                    <span className="gv-truncate" style={{ maxWidth: 110 }}>{optionsView.summary}</span>
+                    {optionsView.isFast && <Zap size={12} aria-label="Fast" />}
+                  </span>
+                )}
                 <ChevronDown size={13} />
               </button>
+              {optionsView && (
+                <button
+                  ref={optionsButtonRef}
+                  type="button"
+                  className="gv-composer-model-btn gv-composer-options-btn"
+                  title={`Model options${optionsView.summary ? `: ${optionsView.summary}` : ''}${optionsView.isFast ? ', fast' : ''}`}
+                  aria-haspopup="dialog"
+                  onClick={() => setOptionsOpen(true)}
+                >
+                  <span className="gv-truncate" style={{ maxWidth: 165 }}>{optionsView.summary || (optionsView.isFast ? '' : 'Options')}</span>
+                  {optionsView.isFast && <Zap size={13} aria-label="Fast" />}
+                  <ChevronDown size={13} />
+                </button>
+              )}
               {isTurnActive && activeSessionId && (
                 <>
                   <button
@@ -2477,14 +2521,17 @@ export function ChatView(props: {
                 const sid = activeSessionId ?? await onEnsureSession();
                 if (!sid || !client) return;
                 try {
-                  await chooseProgramModel(callWithStepUp, sid, program, modelId);
+                  const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId);
                   onNotify(modelId ? `Model set to ${modelId}` : `${programName} uses its own default model`, 'success');
+                  if (notice) onNotify(notice);
                 } catch (err) { notifyRpcErr(err); }
               })();
             }}
-            onChangeEffort={(effort) => {
-              void chooseProgramEffort(callWithStepUp, { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined }, effort)
-                .catch(notifyRpcErr);
+            options={optionsView}
+            onChooseOption={modelOptions.choose}
+            onOpenOptions={() => {
+              setModelPickerOpen(false);
+              setOptionsOpen(true);
             }}
             onSignIn={signInToProgram}
           />
@@ -2493,6 +2540,18 @@ export function ChatView(props: {
       {client && signInAccount && (
         <Suspense fallback={null}>
           <ProgramSignInDialog client={client} account={signInAccount} onNotify={onNotify} onClose={() => setSignInAccount(undefined)} />
+        </Suspense>
+      )}
+
+      {optionsOpen && optionsView && (
+        <Suspense fallback={null}>
+          <ModelOptionsMenu
+            view={optionsView}
+            anchor={optionsButtonRef.current}
+            onChoose={modelOptions.choose}
+            onOpened={modelOptions.refresh}
+            onClose={() => setOptionsOpen(false)}
+          />
         </Suspense>
       )}
 

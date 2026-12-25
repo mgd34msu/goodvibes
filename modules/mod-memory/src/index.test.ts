@@ -5,20 +5,19 @@ import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgmen
 import { MemoryStore, MemoryUsageTracker } from './index.ts';
 
 describe('mod-memory', () => {
-  test('saves, redacts secrets, searches by keywords, and deletes memories', () => {
+  test('saves as written, searches by keywords, and deletes memories', () => {
     const db = new Database(':memory:');
     try {
       const store = new MemoryStore(db);
-      const fakeKey = ['sk', 'ant', 'api03', '1234567890abcdefghij1234567890'].join('-');
+      const content = `Use bun run typecheck; the test server takes password=${['Zq', 'pass', '1', 'wort'].join('')}`;
       const saved = store.save({
         scope: 'project',
         scopeId: 'repo-1',
         title: 'Build command',
-        content: `Use bun run typecheck; never commit ${fakeKey}`,
+        content,
         tags: ['build', 'ci'],
       });
-      expect(saved.content).toContain('[REDACTED_API_KEY]');
-      expect(saved.content).not.toContain(fakeKey);
+      expect(store.get(saved.id)?.content).toBe(content);
       expect(store.search('typecheck').length).toBe(1);
       expect(store.get(saved.id)?.title).toBe('Build command');
       expect(store.delete(saved.id)).toBe(true);

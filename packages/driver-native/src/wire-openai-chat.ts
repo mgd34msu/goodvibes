@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import type { DriverTurnUsage } from '@goodvibes/driver-core';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
@@ -261,9 +261,9 @@ export async function callOpenAiCompatible(
           const errRec = asRecord(json.error);
           const code = nonEmptyString(errRec?.['code']) ?? nonEmptyString(errRec?.['type']);
           const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactLocalText(JSON.stringify(json.error) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(json.error) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
-          const safeMsg = rawMsg !== undefined ? redactLocalText(rawMsg, allSecrets) : safeBody;
+          const safeMsg = rawMsg !== undefined ? redactKnownValues(rawMsg, allSecrets) : safeBody;
           throw new ProviderHttpError(`Provider ${endpoint.kind} error: ${safeMsg}`, {
             statusCode: status,
             errorCode: code,
@@ -386,9 +386,9 @@ export async function callOpenAiCompatible(
           const errType = nonEmptyString(errRec?.['type']);
           const errCode = nonEmptyString(errRec?.['code']) ?? errType;
           const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactLocalText(JSON.stringify(chunk.error) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(chunk.error) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(chunk.error);
-          const safeMsg = rawMsg !== undefined ? redactLocalText(rawMsg, allSecrets) : safeBody;
+          const safeMsg = rawMsg !== undefined ? redactKnownValues(rawMsg, allSecrets) : safeBody;
           throw new ProviderHttpError(`Provider ${endpoint.kind} stream error: ${safeMsg}`, {
             statusCode: status,
             errorCode: errCode,

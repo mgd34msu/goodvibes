@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { answerCodex } from './codex-stand-in.ts';
 import { CodexAgentDriver, type CodexSubprocessLike } from './index.ts';
 
 function fakeCodexProcess(
@@ -14,7 +15,7 @@ function fakeCodexProcess(
         const txt = typeof data === 'string' ? data : new TextDecoder().decode(data);
         for (const line of txt.split('\n')) {
           if (!line.trim()) continue;
-          onWrite(JSON.parse(line) as Record<string, unknown>, emit);
+          answerCodex(JSON.parse(line) as Record<string, unknown>, emit, onWrite);
         }
         return txt.length;
       },

@@ -1,4 +1,3 @@
-import { redactLocalText } from '@goodvibes/redaction';
 import type { CardFieldGuard } from './secret-fill.ts';
 
 export interface BrowserControlSnapshot {
@@ -492,8 +491,8 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
 })()`;
 
 /**
- * Build a scrubbed, ref-indexed `BrowserPageControlSnapshot` from raw DOM control records.
- * Applies both `redactLocalText` and `CardFieldGuard.redact`, and blanks values of sensitive controls.
+ * Build a ref-indexed `BrowserPageControlSnapshot` from raw DOM control records. Hides stored keys and
+ * card data that GoodVibes itself filled into the page, and nothing else.
  */
 export function buildControlSnapshot(params: {
   readonly pageId: string;
@@ -503,19 +502,17 @@ export function buildControlSnapshot(params: {
   readonly textExcerpt: string;
   readonly rawControls: readonly RawDomControl[];
   readonly guard: CardFieldGuard;
-  readonly extraSecrets?: readonly string[] | undefined;
   readonly secretContained?: boolean | undefined;
   readonly extraSensitiveSelectors?: ReadonlySet<string> | undefined;
 }): BrowserPageControlSnapshot {
   const scrub = (raw: string): string =>
-    params.guard.redact(redactLocalText(raw, params.extraSecrets), params.sessionId, params.pageId);
+    params.guard.redact(raw, params.sessionId, params.pageId);
 
   const controls: BrowserControlSnapshot[] = params.rawControls.map((raw, idx) => {
     const cardField = isCardFieldControl(raw);
-    const sensitive = isSensitiveControl(raw)
-      || cardField
-      || Boolean(params.extraSensitiveSelectors?.has(raw.selector));
-    const redactValue = sensitive || Boolean(params.secretContained);
+    const filledSecret = Boolean(params.extraSensitiveSelectors?.has(raw.selector));
+    const sensitive = isSensitiveControl(raw) || cardField || filledSecret;
+    const redactValue = filledSecret || Boolean(params.secretContained);
     const safeName = scrub(raw.name || '');
     const scrubbedTagRaw = scrub(raw.tag);
     const safeTag = scrubbedTagRaw !== raw.tag ? scrubbedTagRaw : scrub(raw.tag.toLowerCase());
@@ -525,7 +522,7 @@ export function buildControlSnapshot(params: {
     const safeInputType = raw.inputType ? scrub(raw.inputType) : undefined;
     const safeAutocomplete = raw.autocomplete ? scrub(raw.autocomplete) : undefined;
     const safeVal = redactValue
-      ? (raw.value ? '[REDACTED_SENSITIVE_INPUT]' : (sensitive ? '' : (raw.value !== undefined ? '' : undefined)))
+      ? (raw.value ? '[REDACTED_SENSITIVE_INPUT]' : (filledSecret || raw.value !== undefined ? '' : undefined))
       : (raw.value !== undefined ? scrub(raw.value) : undefined);
     return {
       ref: `e${idx + 1}`,

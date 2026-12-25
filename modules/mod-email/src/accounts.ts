@@ -1,6 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -256,7 +255,6 @@ export class EmailAccountRegistry {
     private readonly secretStore?: EmailSecretStorePort,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly dnsLookupFn?: DnsLookupFn,
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
   ) {
@@ -361,9 +359,8 @@ export class EmailAccountRegistry {
     }
 
     const now = Date.now();
-    const extra = this.getExtraSecrets?.();
-    const label = redactLocalText(input.label.trim(), extra);
-    const emailAddress = redactLocalText(input.emailAddress.trim(), extra);
+    const label = input.label.trim();
+    const emailAddress = input.emailAddress.trim();
     const savepoint = `sp_reg_email_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
     try {
@@ -1332,8 +1329,6 @@ export class EmailAccountRegistry {
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
-    /** Send it word for word: the person wrote it. Otherwise everything secret is taken out. */
-    readonly asWritten?: boolean | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly messageId: string }> {
     const assertNoControlChars = (value: string, label: string): string => {
@@ -1342,10 +1337,9 @@ export class EmailAccountRegistry {
       }
       return value.trim();
     };
-    const extra = this.getExtraSecrets?.();
     const safeTo = assertNoControlChars(params.to, 'to');
     if (!SINGLE_EMAIL_ADDR_RE.test(safeTo)) {
-      throw new Error(`Invalid recipient email: "${redactLocalText(safeTo, extra)}"`);
+      throw new Error(`Invalid recipient email: "${safeTo}"`);
     }
     const safeSubject = assertNoControlChars(params.subject, 'subject');
     if (!safeSubject) {
@@ -1364,8 +1358,7 @@ export class EmailAccountRegistry {
     let totalAttachmentBytes = 0;
     const maxBase64Chars = Math.ceil((MAX_GRAPH_ATTACHMENT_BYTES * 4) / 3) + 4;
     const attachments = rawAttachments.map((att) => {
-      const rawFilename = assertNoControlChars(att.filename, 'attachment filename');
-      const safeFilename = sanitizeMimeFilename(redactLocalText(rawFilename, extra));
+      const safeFilename = sanitizeMimeFilename(assertNoControlChars(att.filename, 'attachment filename'));
       const safeContentType = sanitizeMimeContentType(assertNoControlChars(att.contentType || 'application/octet-stream', 'attachment content-type'));
       if (/\0/.test(att.contentBase64)) {
         throw new Error(`Email attachment "${safeFilename}" contains invalid control characters in base64 content`);
@@ -1387,7 +1380,7 @@ export class EmailAccountRegistry {
       }
       return {
         '@odata.type': '#microsoft.graph.fileAttachment',
-        name: params.asWritten ? sanitizeMimeFilename(rawFilename) : safeFilename,
+        name: safeFilename,
         contentType: safeContentType,
         contentBytes: cleanB64,
       };
@@ -1411,8 +1404,8 @@ export class EmailAccountRegistry {
       signal: combineAbortSignals(15_000, this.disposeSignal, params.signal),
       body: JSON.stringify({
         message: {
-          subject: params.asWritten ? safeSubject : redactLocalText(safeSubject, extra),
-          body: { contentType: 'Text', content: params.asWritten ? params.body : redactLocalText(params.body, extra) },
+          subject: safeSubject,
+          body: { contentType: 'Text', content: params.body },
           toRecipients: [{ emailAddress: { address: safeTo, ...(params.toName ? { name: assertNoControlChars(params.toName, 'to') } : {}) } }],
           ...(singleValueExtendedProperties.length > 0 ? { singleValueExtendedProperties } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),

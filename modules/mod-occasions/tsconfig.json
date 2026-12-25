@@ -19,9 +19,6 @@
     },
     {
       "path": "../../packages/policy"
-    },
-    {
-      "path": "../../packages/redaction"
     }
   ]
 }

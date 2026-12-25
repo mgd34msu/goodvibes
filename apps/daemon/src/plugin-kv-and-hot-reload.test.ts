@@ -104,7 +104,7 @@ function installLocalLimitedPlugin(
 }
 
 describe('Daemon plugin SQLite KV persistence & opt-in live dev hot reload', () => {
-  test('persists plugin api.storage across daemon restarts, isolates plugins, redacts secrets, clears on uninstall, and enforces quotas', async () => {
+  test('persists plugin api.storage across daemon restarts, isolates plugins, keeps values as they are, clears on uninstall, and enforces quotas', async () => {
     const dataDir = makeTmp('gv-daemon-kv-');
     const token = 'test-kv-token';
 
@@ -130,7 +130,7 @@ describe('Daemon plugin SQLite KV persistence & opt-in live dev hot reload', () 
     installLocalLimitedPlugin(dataDir, 'kv-alpha', kvCode('alpha'));
     installLocalLimitedPlugin(dataDir, 'kv-beta', kvCode('beta'));
 
-    // Boot 1: write values from alpha, verify secret redaction and beta isolation
+    // Boot 1: write values from alpha, read them back whole, verify beta isolation
     const daemon1 = await startDaemon({
       dataDir,
       host: '127.0.0.1',
@@ -154,8 +154,7 @@ describe('Daemon plugin SQLite KV persistence & opt-in live dev hot reload', () 
         { name: 'alpha-get', args: 'profile' },
       );
       expect(getAlpha.ok).toBe(true);
-      expect(getAlpha.result?.result.count).toBe(7);
-      expect(getAlpha.result?.result.note).not.toContain(secretCanary);
+      expect(getAlpha.result?.result).toEqual({ count: 7, note: `token=${secretCanary}` });
 
       // Cross-plugin isolation: beta cannot read, list, or delete alpha's keys
       const getBeta = await callRpc<{ readonly result: unknown }>(daemon1.url, token, 'plugins.invokeCommand', {

@@ -95,6 +95,34 @@ describe('OpenCodeAgentDriver steer and rewind', () => {
     await session.stop();
   });
 
+  test('answers with the agent the user picked, but at Off always with the plan agent', async () => {
+    const agents: unknown[] = [];
+    const driver = new OpenCodeAgentDriver({
+      baseUrl: 'http://127.0.0.1:41903',
+      password: 'test-opencode-password-16chars',
+      fetchImpl: async (input, init) => {
+        const { pathname } = new URL(String(input));
+        if (pathname === '/session') return Response.json({ id: 'oc_1' });
+        if (pathname === '/agent') return Response.json(['build', 'plan', 'reviewer'].map((name) => ({ name, mode: 'primary' })));
+        if (pathname !== '/session/oc_1/message') return new Response(null, { status: 404 });
+        agents.push((JSON.parse(String(init?.body)) as { readonly agent?: unknown }).agent);
+        return Response.json({ text: 'ok' });
+      },
+    });
+    for (const autonomyLevel of ['low', 'off'] as const) {
+      const session = await driver.startSession({
+        sessionId: `gv_oc_${autonomyLevel}`, cwd: '/tmp', autonomyLevel, options: [{ id: 'agent', value: 'reviewer' }],
+      });
+      await session.sendTurn(
+        'go',
+        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+        new AbortController().signal,
+      );
+      await session.stop();
+    }
+    expect(agents).toEqual(['reviewer', 'plan']);
+  });
+
   test('reports a server that cannot take a steer', async () => {
     let releaseMessage!: () => void;
     const messageHeld = new Promise<void>((r) => {

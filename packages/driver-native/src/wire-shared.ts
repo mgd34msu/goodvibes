@@ -6,7 +6,7 @@ import {
   type DriverSession,
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
@@ -1061,7 +1061,7 @@ export async function buildHttpError(
   const rawBody = await readBoundedTextStream(resp, MAX_HTTP_ERROR_BODY_BYTES)
     .then((r) => r.text)
     .catch(() => '');
-  const safeBody = redactLocalText(rawBody, secretValues);
+  const safeBody = redactKnownValues(rawBody, secretValues);
   const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
   const errorCode = extractErrorCodeFromBody(safeBody);
   return new ProviderHttpError(`${label} HTTP ${resp.status}: ${safeBody.slice(0, 400)}`, {

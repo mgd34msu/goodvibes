@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Cpu, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import { Check, Cpu, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import {
   groupProgramModels,
   loadProgramModels,
-  programEffort,
-  programEffortLevels,
   unlistedProgramModel,
   type GoodVibesClient,
+  type ModelOptionsView,
   type ProgramChoice,
 } from '@goodvibes/client-runtime';
-import { acpSelection, effortLevelLabel, findProgramModel, type ProgramModels } from '@goodvibes/contracts';
+import { acpSelection, findProgramModel, THINKING_OPTION, type ProgramModels } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 
@@ -22,17 +21,19 @@ export function ProgramModelPicker(props: {
   readonly onClose: () => void;
   /** Without a model, the program's own default runs. */
   readonly onSelectModel: (modelId: string | undefined) => void;
-  readonly onChangeEffort: (effort: string) => void;
+  /** What can be set for the model of the conversation. */
+  readonly options: ModelOptionsView | undefined;
+  readonly onChooseOption: (id: string, value: string | null) => void;
+  readonly onOpenOptions: () => void;
   readonly onSignIn: () => void;
 }) {
-  const { client, programName, currentModel, onClose, onSelectModel, onChangeEffort, onSignIn } = props;
+  const { client, programName, currentModel, onClose, onSelectModel, options, onChooseOption, onOpenOptions, onSignIn } = props;
   const { driverId, acpAgentId } = props.program;
   const [list, setList] = useState<ProgramModels | undefined>(undefined);
   const [isAsking, setIsAsking] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [search, setSearch] = useState('');
   const [typedModel, setTypedModel] = useState(acpSelection(currentModel).model ?? '');
-  const [pickedEffort, setPickedEffort] = useState<string | undefined>(undefined);
   const loadRef = useRef(0);
 
   const load = useCallback((forceRefresh: boolean): void => {
@@ -73,8 +74,7 @@ export function ProgramModelPicker(props: {
   const current = list ? findProgramModel(list.models, currentModel) : undefined;
   const unlisted = unlistedProgramModel(list, currentModel);
   const problem = loadError || list?.problem?.message;
-  const effortLevels = programEffortLevels(list, currentModel);
-  const effort = programEffort(current, pickedEffort ?? list?.effort);
+  const thinking = options?.groups.find(({ id }) => id === THINKING_OPTION);
 
   const select = (modelId: string | undefined): void => {
     onSelectModel(modelId);
@@ -186,27 +186,33 @@ export function ProgramModelPicker(props: {
           </form>
         </div>
 
-        {effortLevels.length > 0 && (
+        {options && (
           <div className="gv-model-picker-footer">
-            <div className="gv-row">
-              <Sparkles size={14} />
-              <strong>Thinking:</strong>
-            </div>
-            <div className="gv-row-wrap">
-              {effortLevels.map((level) => (
-                <button
-                  key={level}
-                  type="button"
-                  className={`gv-btn ${effort === level ? 'gv-btn-accent' : ''}`}
-                  onClick={() => {
-                    setPickedEffort(level);
-                    onChangeEffort(level);
-                  }}
-                >
-                  {effortLevelLabel(current, level)}
-                </button>
-              ))}
-            </div>
+            {thinking && (
+              <>
+                <div className="gv-row">
+                  <Sparkles size={14} />
+                  <strong>Thinking:</strong>
+                </div>
+                <div className="gv-row-wrap">
+                  {thinking.rows.map((row) => (
+                    <button
+                      key={row.value ?? ''}
+                      type="button"
+                      className={`gv-btn ${row.isOn ? 'gv-btn-accent' : ''}`}
+                      disabled={thinking.blocked !== undefined}
+                      title={thinking.blocked ?? row.detail}
+                      onClick={() => onChooseOption(thinking.id, row.value)}
+                    >
+                      {row.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+            <button type="button" className="gv-btn" onClick={onOpenOptions}>
+              <SlidersHorizontal size={12} /> All options
+            </button>
           </div>
         )}
       </div>

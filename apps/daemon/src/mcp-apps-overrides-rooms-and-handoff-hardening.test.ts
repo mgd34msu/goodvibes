@@ -214,7 +214,7 @@ function waitForEvent(
   });
 }
 
-describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOverrides, MCP Apps gateToolAction, rooms posture, handoff fencing, and session.tree redaction', () => {
+describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOverrides, MCP Apps gateToolAction, rooms posture, handoff fencing, and session.tree', () => {
   test('codemode invokeTool reclamps live global ceiling before gating and never forwards isolateNetwork: false', async () => {
     const root = makeTmpDir('gv-cm-iso-');
     const dataDir = join(root, 'data');
@@ -845,7 +845,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(suspPostRes.body.message ?? '').toMatch(/suspended/i);
   });
 
-  test('session.receiveHandoff keeps the user level and what the session had read, and session.tree redacts daemon secrets for owner', async () => {
+  test('session.receiveHandoff keeps the user level and what the session had read, and session.tree gives the messages as they are', async () => {
     const root = makeTmpDir('gv-ho-tree-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -921,7 +921,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(daemon.engine.policy.exposure.get(ownerHoSid).map((e) => e.origin)).toEqual(['handoff-v2-prior:https://example.com/page']);
     expect(daemon.engine.getSessionOverrides(ownerHoSid)).toMatchObject({ permissionMode: 'jev-decides', autonomyLevel: 'high' });
 
-    // 3. session.tree MUST redact daemon vault secrets even for owner callers
+    // 3. session.tree gives the messages as they are
     const secretVal = ['gv', 'tree', 'sentinel', '99887766'].join('_');
     daemon.secrets.set('custom.tree.test.key', secretVal, 'daemon-needed');
     const treeSess = daemon.engine.createSession({ projectId: proj.id, title: 'TreeSecretSess', driverId: 'native' });
@@ -944,7 +944,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
 
     const treeRes = await callRpc(daemon.url, daemon.token, 'session.tree', { sessionId: treeSess.id });
     expect(treeRes.body.ok).toBe(true);
-    expect(JSON.stringify(treeRes.body.result)).not.toContain(secretVal);
+    expect(JSON.stringify(treeRes.body.result)).toContain(secretVal);
   });
 
   test('external SSE streams (/v1/chat/completions stream:true and /a2a tasks/sendSubscribe) abort immediately when OIDC user loses live turn/workspace scope', async () => {

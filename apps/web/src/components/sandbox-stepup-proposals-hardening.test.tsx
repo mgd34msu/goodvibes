@@ -921,7 +921,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(win.document.body, 'Submit Once');
+      clickBtnByText(win.document.body, 'Submit');
       await flushMicrotasks();
     });
     // Input cleared immediately while step-up modal is open

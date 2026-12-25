@@ -99,13 +99,14 @@ describe('mod-voice', () => {
     const stt = await svc.transcribe({ audioBase64: Buffer.from('RIFF').toString('base64'), provider: 'deepgram' });
     expect(stt.text).toBe('hello from deepgram');
 
-    // Spoken turn markdown + code fence filtering + secret scrubbing
+    // Spoken turn markdown + code fence filtering
     expect(stripMarkdownForSpeech('**Bold** [link](https://example.test) `code`')).toBe('Bold link code');
-    const chunker = new TtsTextChunker(() => ['MY_SUPER_SECRET_VALUE']);
-    const c1 = chunker.push('First sentence with MY_SUPER_SECRET_VALUE.\n```ts\nconst x = 1;\n```\nSecond sentence!');
+    const password = ['Zq', 'pass', '1', 'wort'].join('');
+    const chunker = new TtsTextChunker();
+    const c1 = chunker.push(`Your password is ${password}.\n\`\`\`ts\nconst x = 1;\n\`\`\`\nSecond sentence!`);
     const c2 = chunker.flush();
     const combined = [...c1, ...c2].join(' ');
-    expect(combined).not.toContain('MY_SUPER_SECRET_VALUE');
+    expect(combined).toContain(`Your password is ${password}.`);
     expect(combined).toContain('code omitted');
 
     // Streaming session + barge-in interrupt
@@ -119,11 +120,11 @@ describe('mod-voice', () => {
     mgr.dispose();
   });
 
-  test('5//direct synthesize redacts secrets, Google & Azure providers work, and pushDelta racing finish is safely blocked', async () => {
+  test('5//direct synthesize speaks the text as it is, Google & Azure providers work, and pushDelta racing finish is safely blocked', async () => {
     const sentPayloads: string[] = [];
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      if (typeof init?.body === 'string') sentPayloads.push(init.body);
+      if (typeof init?.body === 'string' && !url.includes('/speech:recognize')) sentPayloads.push(init.body);
       if (url.includes('api.openai.com/v1/audio/speech')) {
         return new Response(new Uint8Array([9, 8]), { status: 200 });
       }
@@ -150,24 +151,22 @@ describe('mod-voice', () => {
         AZURE_SPEECH_KEY: 'az-test-key',
         AZURE_SPEECH_REGION: 'eastus',
       },
-      () => ['TOP_SECRET_TOKEN_9999'],
     );
 
-    // P1-5 #1: Direct voice.synthesize MUST redact secret values before forwarding to cloud TTS!
-    await svc.synthesize({ text: 'Your token is TOP_SECRET_TOKEN_9999 please keep it safe.', provider: 'openai' });
-    expect(sentPayloads[0]).not.toContain('TOP_SECRET_TOKEN_9999');
-    expect(sentPayloads[0]).toContain('[REDACTED]');
+    // What is spoken is what was asked for, with OpenAI, Google Cloud & Azure
+    const spoken = `Your password is ${['Zq', 'pass', '1', 'wort'].join('')}.`;
+    await svc.synthesize({ text: spoken, provider: 'openai' });
+    expect(sentPayloads[0]).toContain(spoken);
 
-    // P2-4: Google Cloud & Azure Speech TTS/STT work cleanly and redact secrets
-    const gTts = await svc.synthesize({ text: 'Hello Google with TOP_SECRET_TOKEN_9999', provider: 'google' });
+    const gTts = await svc.synthesize({ text: spoken, provider: 'google' });
     expect(gTts.mimeType).toBe('audio/mpeg');
-    expect(sentPayloads[1]).not.toContain('TOP_SECRET_TOKEN_9999');
+    expect(sentPayloads[1]).toContain(spoken);
     const gStt = await svc.transcribe({ audioBase64: Buffer.from('RIFF').toString('base64'), provider: 'google' });
     expect(gStt.text).toBe('google stt ok');
 
-    const aTts = await svc.synthesize({ text: 'Hello Azure with TOP_SECRET_TOKEN_9999', provider: 'azure' });
+    const aTts = await svc.synthesize({ text: spoken, provider: 'azure' });
     expect(aTts.mimeType).toBe('audio/mpeg');
-    expect(sentPayloads[2]).not.toContain('TOP_SECRET_TOKEN_9999');
+    expect(sentPayloads[2]).toContain(spoken);
     const aStt = await svc.transcribe({ audioBase64: Buffer.from('RIFF').toString('base64'), provider: 'azure' });
     expect(aStt.text).toBe('azure stt ok');
 
@@ -195,7 +194,7 @@ describe('mod-voice', () => {
     mgr.dispose();
   });
 
-  test('5.5M audio cap, GOOGLE_API_KEY TTS & google/azure STT auto-selection, extraSecrets redaction in catches, sox device arg, PushToTalk stderr redaction, and Azure xml:lang derivation', async () => {
+  test('5.5M audio cap, GOOGLE_API_KEY TTS & google/azure STT auto-selection, extraSecrets redaction in catches, sox device arg, and Azure xml:lang derivation', async () => {
     const seenUrls: string[] = [];
     let azureSsml = '';
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -217,15 +216,14 @@ describe('mod-voice', () => {
       throw new Error('Upstream failed leaking EXTRA_SECRET_XYZ');
     }) as typeof fetch;
 
-    // 1. Auto-select Google TTS & STT using GOOGLE_API_KEY (matching listProviders()) AND redact extraSecrets
+    // 1. Auto-select Google TTS & STT using GOOGLE_API_KEY (matching listProviders()); what was said is given back as it was
     const googleSvc = new VoiceService(fakeFetch, { GOOGLE_API_KEY: 'goog-only-key' }, () => ['EXTRA_SECRET_XYZ']);
     expect(googleSvc.listProviders().find((p) => p.id === 'google')?.available).toBe(true);
     await googleSvc.synthesize({ text: 'Bonjour' });
     expect(seenUrls[0]).toContain('texttospeech.googleapis.com');
     const gStt = await googleSvc.transcribe({ audioBase64: Buffer.from('RIFF').toString('base64') });
     expect(seenUrls[1]).toContain('speech.googleapis.com');
-    expect(gStt.text).not.toContain('EXTRA_SECRET_XYZ');
-    expect(gStt.text).toContain('[REDACTED]');
+    expect(gStt.text).toBe('hello with EXTRA_SECRET_XYZ');
 
     // 2. Auto-select Azure STT & derive xml:lang from voiceName prefix (`fr-FR-DeniseNeural` -> `fr-FR`)
     const azureSvc = new VoiceService(fakeFetch, { AZURE_SPEECH_KEY: 'az-k', AZURE_SPEECH_REGION: 'westeurope' });
@@ -248,13 +246,6 @@ describe('mod-voice', () => {
     const soxDev = buildRecorderCommand('sox', { device: 'hw:1,0', platform: 'linux' });
     expect(soxDev.command).toContain('hw:1,0');
     expect(soxDev.command).not.toContain('-d');
-
-    // 6. PushToTalkSession.finish redacts secrets from stderr
-    const ptt = new PushToTalkSession({ enableNoiseSuppression: false, extraSecrets: () => ['SECRET_MIC_TOKEN'] });
-    (ptt as unknown as { stderrText: string }).stderrText = 'device failed with SECRET_MIC_TOKEN';
-    const res = await ptt.finish();
-    expect(res.stderr).toContain('[REDACTED]');
-    expect(res.stderr).not.toContain('SECRET_MIC_TOKEN');
 
     googleSvc.dispose();
     azureSvc.dispose();
@@ -431,32 +422,17 @@ describe('mod-voice', () => {
     }
   });
 
-  test('P1/P2: TtsTextChunker redacts before cutting split credentials & StreamingCodeFenceFilter tracks atLineStart', () => {
-    // --- Finding 3 [P1]: Built-in & extraSecrets tokens straddling the 200-char chunk boundary never leak ---
-    const synthGhp = ['ghp', '_', 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8'].join('');
-    const chunker1 = new TtsTextChunker();
-    const out1: string[] = [];
-    out1.push(...chunker1.push(`${'hello '.repeat(32)}token `));
-    out1.push(...chunker1.push(synthGhp.slice(0, 16)));
-    out1.push(...chunker1.push(`${synthGhp.slice(16)} trailing words to exceed two hundred twenty characters easily`));
-    out1.push(...chunker1.flush());
-    const joined1 = out1.join(' ');
-    expect(joined1).not.toContain(synthGhp.slice(0, 16));
-    expect(joined1).not.toContain(synthGhp.slice(16));
-    expect(joined1).toContain('[REDACTED');
-
-    // Long non-whitespace extraSecret straddling index 200 (cut <= 40) waits until complete & redacts intact
-    const longSecret = ['EXT', 'RA_LONG_SECRET_', 'z'.repeat(210)].join('');
-    const chunker2 = new TtsTextChunker(() => [longSecret]);
-    const out2: string[] = [];
-    out2.push(...chunker2.push(`Key: ${longSecret.slice(0, 215)}`));
-    expect(out2).toEqual([]); // Must wait rather than chopping mid-token at index 200
-    out2.push(...chunker2.push(`${longSecret.slice(215)} done.`));
-    out2.push(...chunker2.flush());
-    const joined2 = out2.join(' ');
-    expect(joined2).not.toContain('EXTRA_LONG_SECRET_');
-    expect(joined2).toContain('[REDACTED]');
-    expect(joined2).toContain('done.');
+  test('P1/P2: TtsTextChunker keeps words whole & StreamingCodeFenceFilter tracks atLineStart', () => {
+    // A word that arrives in two pieces at the 200-char chunk boundary is not cut in the middle
+    const word = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8';
+    const chunker = new TtsTextChunker();
+    const out = [
+      ...chunker.push(`${'hello '.repeat(32)}token `),
+      ...chunker.push(word.slice(0, 16)),
+      ...chunker.push(`${word.slice(16)} trailing words to exceed two hundred twenty characters easily`),
+      ...chunker.flush(),
+    ];
+    expect(out.some((chunk) => chunk.includes(word))).toBe(true);
 
     // --- Finding 9 [P2]: StreamingCodeFenceFilter tracks atLineStart so inline triple backticks do not swallow prose ---
     const f = new StreamingCodeFenceFilter();

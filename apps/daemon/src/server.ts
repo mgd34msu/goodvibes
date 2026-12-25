@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  acpSelection,
   isSwitchOn,
   LOOK_FOR_UPDATES,
   unrefTimer,
@@ -39,7 +40,7 @@ import {
 } from '@goodvibes/policy';
 import { PreviewRegistry } from '@goodvibes/preview';
 import { PtyManager, type PtyAccessContext } from '@goodvibes/pty';
-import { CardMaterialRedactor, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { CardMaterialRedactor, hideInLogs, redactLocalText } from '@goodvibes/redaction';
 import {
   chmodPrivateFile,
   createContainedKeychainRunner,
@@ -126,6 +127,7 @@ import {
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
+import { ModelChoices } from './model-choices.ts';
 import { NextMessages } from './next-message.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramServers } from './program-servers.ts';
@@ -315,8 +317,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const sink = new EventSink(dbPath, { dataDir });
     cleanupRefs.sink = sink;
     runDaemonMigrations(sink);
-    // Recover any sessions/outbox rows left stuck from an unclean prior crash (scrubbing split-chunk secrets)
-    const { cutOffTurns } = sink.recoverInterruptedWork(secrets.allSecretValuesForRedaction());
+    // Recover any sessions/outbox rows left stuck from an unclean prior crash
+    const { cutOffTurns } = sink.recoverInterruptedWork();
     const sharedCardRedactor = new CardMaterialRedactor();
     const secretValuesProvider = (): readonly string[] => [
       ...secrets.allSecretValuesForRedaction(),
@@ -327,6 +329,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ...(daemonCtxRef?.execution?.getAllSecretValues() ?? []),
     ];
     sink.setSecretValuesProvider(secretValuesProvider);
+    hideInLogs(secretValuesProvider);
     applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),
@@ -469,7 +472,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       skipUnregisteredOutboxKinds: true,
     });
     cleanupRefs.engine = engine;
-    engine.setSecretValuesProvider(secretValuesProvider);
     engine.setApprovalTruthCallback(({ decisionId, approved }) => {
       if (!decisionId) return;
       decisionLog.attach(decisionId, {
@@ -622,7 +624,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       isUserPrincipalActive: (uid, ep, opts) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep, opts) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
           profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
         }),
     });
@@ -790,9 +791,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         auth.broadcastCustomEvent({ type: 'plugin.prompt', ...prompt }, { adminOnly: true });
       },
       onPluginEvent: (eventName, payload, sourcePluginId) => {
-        const safePayload = redactValue(payload, 'local', { secretValues: secretValuesProvider() });
         auth.broadcastCustomEvent(
-          { type: 'plugin.event', eventName, sourcePluginId, payload: safePayload },
+          { type: 'plugin.event', eventName, sourcePluginId, payload },
           { adminOnly: true },
         );
       },
@@ -990,6 +990,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
     harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
+    const modelChoices = new ModelChoices(sink, engine, harnessProviderService);
+    engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
+      modelChoices.forNewSession({ driverId, acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined) }, model));
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1070,7 +1073,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       programActivities,
       delegatedChildSessions: provenance.delegatedChildSessions,
       sessionMutationLocks,
-      secretValuesProvider,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       resolveSessionCwd,
       assertSessionTurnDriverAllowed,
@@ -1249,6 +1251,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       programActivities,
       cutOffWork,
       nextMessages,
+      modelChoices,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
       cleanupSubscriptionFlow: subscriptionFlows.cleanupSubscriptionFlow,
       activeMcpToolCallStorage,
@@ -1448,7 +1451,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       requireGitOsContainment,
       resolveSessionCwd,
       resolvePtyCallerContext,
-      secretValuesProvider,
       syncObservedFleetProcesses,
     });
 

@@ -15,6 +15,9 @@ import {
   holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
+  sameValues,
+  THINKING_OPTION,
+  withValue,
   type AttachmentRecord,
   type DriverId,
   type MessageRecord,
@@ -45,7 +48,7 @@ import {
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
-import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactKnownValues, redactValue } from '@goodvibes/redaction';
 import {
   assertWithinWorkspace,
   pinnedHttpRequestAnyAddress,
@@ -74,7 +77,7 @@ import {
   isRestrictedDevicePrincipal,
   linkSessionLimit,
   reclampSessionCeilingForLiveGlobal,
-  redactRpcOutputForPrincipal,
+  cleanRpcOutputForPrincipal,
   requestPrincipalStorage,
   sanitizeAgentRunsForPrincipal,
   sanitizeSessionDetailForPrincipal,
@@ -109,6 +112,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     programActivities,
     programServers,
     nextMessages,
+    modelChoices,
     getTurnInjectionHistory,
     sessionCwdCache,
     pausedFleetSessions,
@@ -117,7 +121,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     delegationDepth,
     triggerOriginSessions,
     sessionMutationLocks,
-    secretValuesProvider,
     assertDriverAllowedByManagedPolicy,
     assertSessionTurnDriverAllowed,
     resolveTargetProject,
@@ -131,7 +134,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   const buildExportRedactionContext = () =>
     buildDefaultExportRedactionContext({
-      secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
 
@@ -146,18 +148,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   const evictCachedDriver = async (sessionId: string): Promise<void> => {
     await idleDriverSessions.closeOf(sessionId);
     await nativeDriver?.evictSession(sessionId).catch(() => {});
-  };
-
-  const redactAttachments = (
-    attachments: readonly AttachmentRecord[] | undefined,
-  ): AttachmentRecord[] | undefined => {
-    if (!attachments || attachments.length === 0) return undefined;
-    const secretVals = secretValuesProvider();
-    return attachments.map((att) => ({
-      ...att,
-      name: redactLocalText(att.name, secretVals),
-      ...(att.path !== undefined ? { path: redactLocalText(att.path, secretVals) } : {}),
-    }));
   };
 
   const extractValidAttachments = (raw: readonly unknown[] | undefined): AttachmentRecord[] | undefined => {
@@ -238,12 +228,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const safeWorktreePath = p.worktreePath !== undefined
         ? resolveSessionWorktreePath(p.projectId, p.worktreePath)
         : undefined;
-      const safeTitle = p.title !== undefined
-        ? redactLocalText(p.title, secretValuesProvider())
-        : undefined;
       await runPreSessionHooks({
         projectId: p.projectId,
-        title: safeTitle ?? 'New session',
+        title: p.title ?? 'New session',
         cwd: safeWorktreePath ?? project.path,
         ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
         ...(p.model !== undefined ? { model: p.model } : {}),
@@ -252,7 +239,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const created = engine.createSession({
         projectId: p.projectId,
         ...(p.parentSessionId !== undefined ? { parentSessionId: p.parentSessionId } : {}),
-        ...(safeTitle !== undefined ? { title: safeTitle } : {}),
+        ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
         ...(p.model !== undefined ? { model: p.model } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
@@ -266,10 +253,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           markTriggerOrigin(created.id, p.parentSessionId);
         }
       }
+      const isOutside = created.driverId !== 'native';
+      if (isOutside && p.reasoningEffort !== undefined) {
+        engine.updateSession(created.id, { options: withValue(created.options, THINKING_OPTION, p.reasoningEffort) });
+      }
       daemon.narrowSessionCeiling(created.id, p.parentSessionId, {
         ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
         ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
-        ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+        ...(p.reasoningEffort !== undefined && !isOutside ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
       daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(live.peerLinksStore, caller));
@@ -277,7 +268,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const curOv = engine.getSessionOverrides(created.id) ?? {};
         engine.setSessionOverrides(created.id, { ...curOv, acpAgentId: p.acpAgentId });
       }
-      return sanitizeSessionRecordForPrincipal(created, caller, buildExportRedactionContext());
+      return sanitizeSessionRecordForPrincipal(sink.getSession(created.id) ?? created, caller, buildExportRedactionContext());
     },
   });
 
@@ -329,12 +320,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             }
           : null;
         const caller = requestPrincipalStorage.getStore();
-        const redactedOverrides = safeOverrides
-          ? (isRestrictedDevicePrincipal(caller)
-              ? redactValue(safeOverrides, 'export', buildExportRedactionContext())
-              : redactValue(safeOverrides, 'local', { secretValues: secretValuesProvider() }))
-          : null;
-        return { ok: true, overrides: redactedOverrides };
+        return { ok: true, overrides: cleanRpcOutputForPrincipal(safeOverrides, caller, buildExportRedactionContext()) };
       });
       if (evictedDriver) {
         await evictedDriver.session.stop().catch(() => {});
@@ -457,12 +443,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.update',
     riskClass: 'write',
-    description: 'Update session title, driver, model, or worktree',
+    description: 'Update session title, driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       title: z.string().optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
+      /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
+      options: z.array(z.object({
+        id: z.string().min(1).max(300),
+        value: z.union([z.string().max(300), z.boolean(), z.null()]),
+      })).max(32).optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
@@ -499,21 +490,26 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.worktreePath !== undefined) {
         safeWorktreePath = resolveSessionWorktreePath(existing.projectId, p.worktreePath);
       }
-      const safeTitle = p.title !== undefined
-        ? redactLocalText(p.title, secretValuesProvider())
-        : undefined;
       // Another program or ACP agent has models of its own: it starts with the one last picked for it.
       const nextDriverId = p.driverId ?? existing.driverId;
       const programChanges = nextDriverId !== existing.driverId || (nextDriverId === 'acp' && p.acpAgentId !== undefined);
+      const nextModel = programChanges && p.model === undefined
+        ? engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined) ?? null
+        : p.model;
+      const moved = programChanges || nextModel !== undefined
+        ? modelChoices.move(existing, {
+            driverId: nextDriverId,
+            model: (nextModel === undefined ? existing.model : nextModel) ?? undefined,
+            acpAgentId: p.acpAgentId ?? (programChanges ? undefined : modelChoices.programOf(existing).acpAgentId),
+          })
+        : undefined;
       const updated = engine.updateSession(p.sessionId, {
         ...p,
-        ...(programChanges && p.model === undefined
-          ? { model: engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined) ?? null }
-          : {}),
-        ...(safeTitle !== undefined ? { title: safeTitle } : {}),
+        options: moved && !sameValues(moved.options, existing.options) ? moved.options : undefined,
+        ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
-      if (safeTitle !== undefined && updated.title !== existing.title) {
+      if (p.title !== undefined && updated.title !== existing.title) {
         // One that does not run, or cannot be told, gets the title with its next start or message.
         void activeDriverSessions.get(p.sessionId)?.session.setTitle?.(updated.title).catch(() => {});
       }
@@ -531,7 +527,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       ) {
         await idleDriverSessions.closeOf(p.sessionId);
       }
-      return sanitizeSessionRecordForPrincipal(updated, caller, buildExportRedactionContext());
+      let result = updated;
+      if (p.options) {
+        result = engine.updateSession(p.sessionId, { options: modelChoices.choose(updated, p.options) });
+        const { reasoningEffort, ...restOv } = engine.getSessionOverrides(p.sessionId) ?? {};
+        if (reasoningEffort !== undefined && p.options.some(({ id }) => id === THINKING_OPTION)) {
+          engine.setSessionOverrides(p.sessionId, Object.keys(restOv).length > 0 ? restOv : undefined);
+        }
+      }
+      return {
+        ...sanitizeSessionRecordForPrincipal(result, caller, buildExportRedactionContext()),
+        ...(moved?.notice ? { notice: moved.notice } : {}),
+      };
     }),
   });
 
@@ -553,7 +560,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         messages: rawResults.messages.filter((m) => allowedSids.has(m.sessionId)),
       };
       if (isRestrictedDevicePrincipal(caller)) {
-        const redacted = redactValue(scopedResults, 'export', buildExportRedactionContext()) as typeof scopedResults;
+        const redacted = redactValue(scopedResults, 'export', exportCtx) as typeof scopedResults;
         const tokens = p.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
         if (tokens.length === 0) return redacted;
         const matchesAllTokens = (text: string): boolean => {
@@ -570,7 +577,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ),
         };
       }
-      return redactValue(scopedResults, 'local', { secretValues: secretValuesProvider() }) as typeof scopedResults;
+      return scopedResults;
     },
   });
 
@@ -587,19 +594,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
       if (!source) throw new Error(`Session not found: ${p.sessionId}`);
-      const safeForkTitle = p.title !== undefined
-        ? redactLocalText(p.title, secretValuesProvider())
-        : undefined;
       await runPreSessionHooks({
         projectId: source.projectId,
-        title: safeForkTitle ?? redactLocalText(`${source.title} (fork)`, secretValuesProvider()),
+        title: p.title ?? `${source.title} (fork)`,
         cwd: resolveSessionCwd(p.sessionId),
         driverId: source.driverId,
         ...(source.model !== undefined ? { model: source.model } : {}),
         source: 'fork',
       });
       const forked = engine.forkSession(p.sessionId, {
-        ...(safeForkTitle !== undefined ? { title: safeForkTitle } : {}),
+        ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
       });
       exposure.inherit(p.sessionId, forked.id);
@@ -680,7 +684,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const removed = sink.rewindSessionMessages(
         p.sessionId,
         p.clearAll === true ? null : p.upToMessageId!,
-        secretValuesProvider(),
       );
       pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.onSessionRewind(p.sessionId);
@@ -697,7 +700,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.export',
     riskClass: 'read',
-    description: 'Export a session as Markdown or export-tier redacted JSON',
+    description: "Export a session as Markdown or JSON, without the owner's home folder, user name and profile unless redactForExport is false",
     inputSchema: z.object({
       sessionId: z.string().min(1),
       format: z.enum(['markdown', 'json']).optional(),
@@ -710,15 +713,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
-      const secretVals = exportCtx.secretValues;
       if ((p.format ?? 'markdown') === 'json') {
         return {
           format: 'json',
           content: JSON.stringify(sanitizeSessionDetailForPrincipal(detail, principal, exportCtx, forceExportRedaction), null, 2),
         };
       }
-      const sanitize = (text: string): string =>
-        forceExportRedaction ? redactExportText(text, exportCtx) : redactLocalText(text, secretVals);
+      const sanitize = (text: string): string => (forceExportRedaction ? redactExportText(text, exportCtx) : text);
       const lines = [`# ${sanitize(detail.session.title)}`, ''];
       for (const m of detail.messages) {
         if (holdsOnlyStarted(m)) continue;
@@ -902,7 +903,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      return redactRpcOutputForPrincipal(
+      return cleanRpcOutputForPrincipal(
         { outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds) },
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
@@ -1023,7 +1024,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             effectiveContent = expandWorkspaceAtFileMentions(
               p.content,
               sessionCwd,
-              secretValuesProvider(),
               64 * 1024,
               8,
               (relPath) => allowedAtPaths.has(relPath),
@@ -1031,25 +1031,23 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
         }
       }
-      const safeEffectiveContent = redactLocalText(effectiveContent, secretValuesProvider());
-      const safeAttachments = redactAttachments(p.attachments);
       if (pausedFleetSessions.has(p.sessionId)) {
         const now = Date.now();
         const existingQueue = sink.listQueued(p.sessionId);
         const item: QueuedMessageRecord = {
           id: `q_${randomUUID().slice(0, 12)}`,
           sessionId: p.sessionId,
-          content: safeEffectiveContent,
+          content: effectiveContent,
           position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
-          ...(safeAttachments && safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+          ...(p.attachments && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
           createdAt: now,
         };
-        sink.enqueueQueuedMessage(item, safeAttachments);
+        sink.enqueueQueuedMessage(item, p.attachments);
         return { queued: true as const, paused: true as const, messageId: item.id, queuedItem: item };
       }
       fleet.clearSessionTerminated(p.sessionId);
-      return nextMessages.typedBy(engine.sendMessage(p.sessionId, safeEffectiveContent, {
-        attachments: safeAttachments,
+      return nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
+        attachments: p.attachments,
         explicitOwnerTurn: true,
       }));
     }),
@@ -1100,15 +1098,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
       );
       const nowNonOwner = sessionOv?.turnInputParty?.party === 'other';
-      const safeContent = redactLocalText(p.content, secretValuesProvider());
-      const safeAttachments = redactAttachments(p.attachments);
       const steerOpts = { explicitOwnerTurn: true };
       // One of a program's own commands needs a turn to itself, so it comes after this one.
-      const typed = ds && ds.session.driverId !== 'native' ? programCommand(safeContent) : undefined;
+      const typed = ds && ds.session.driverId !== 'native' ? programCommand(p.content) : undefined;
       if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {
-        const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, safeContent, {
+        const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, p.content, {
           ...steerOpts,
-          ...(safeAttachments ? { attachments: safeAttachments } : {}),
+          ...(p.attachments ? { attachments: p.attachments } : {}),
         }));
         return { steeredInPlace: false, steered: false, messageId };
       }
@@ -1134,13 +1130,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
           }
           fleet.clearSessionTerminated(p.sessionId);
-          const res = engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts);
+          const res = engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts);
           return { steeredInPlace: false, ...res };
         }
         let res: ReturnType<typeof engine.steerMessage>;
         try {
           fleet.clearSessionTerminated(p.sessionId);
-          res = engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts);
+          res = engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts);
         } catch (err) {
           await ds.session.stop().catch(() => {});
           throw err;
@@ -1149,18 +1145,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         return { steeredInPlace: false, ...res };
       }
       const takesAttachments = ds !== undefined && ds.session.driverId !== 'native';
-      if (session?.status === 'running' && ds?.session.steer && (takesAttachments || !safeAttachments || safeAttachments.length === 0)) {
-        const files = safeAttachments ? await saveAttachmentFiles(dataDir, p.sessionId, safeAttachments) : [];
+      if (session?.status === 'running' && ds?.session.steer && (takesAttachments || !p.attachments?.length)) {
+        const files = p.attachments ? await saveAttachmentFiles(dataDir, p.sessionId, p.attachments) : [];
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
-          prompt: safeContent,
+          prompt: p.content,
         });
         if (!preSteerHook.allowed) {
           throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
         }
         assertNotStopped();
-        const hookedContent = redactLocalText(preSteerHook.prompt, secretValuesProvider());
+        const hookedContent = preSteerHook.prompt;
         const liveSessAfterHook = sink.getSession(p.sessionId);
         if (!liveSessAfterHook) {
           throw new Error(`Session not found: ${p.sessionId}`);
@@ -1194,7 +1190,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           await liveDsAfterHook.session.stop().catch(() => {});
         } else if (liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
           try {
-            await liveDsAfterHook.session.steer(withAttachmentPaths(hookedContent, files), files, true);
+            await liveDsAfterHook.session.steer(
+              withAttachmentPaths(hookedContent, files),
+              files,
+              true,
+              // What is set for another model waits for the message that runs on it.
+              liveSessAfterHook.model === liveDsAfterHook.model ? liveSessAfterHook.options : undefined,
+            );
             inPlaceSteerDelivered = true;
           } catch (err) {
             // Only a steer that cannot join the running turn becomes a message of its own.
@@ -1218,7 +1220,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                   ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
                   role: 'user',
                   content: hookedContent,
-                  ...(safeAttachments && safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+                  ...(p.attachments?.length ? { attachments: p.attachments } : {}),
                   driverId: freshSess.driverId,
                   deliveryState: 'sent',
                   createdAt: now,
@@ -1244,15 +1246,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (pausedFleetSessions.has(p.sessionId)) {
           throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
         }
-        // Pass unhooked `safeContent` on fallback because SessionEngine runs `onPreTurn` hooks
+        // Pass the message itself on fallback because SessionEngine runs `onPreTurn` hooks
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
         assertNotStopped();
         fleet.clearSessionTerminated(p.sessionId);
-        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts));
+        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts));
         return { steeredInPlace: false, ...res };
       }
       fleet.clearSessionTerminated(p.sessionId);
-      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts));
+      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts));
       return { steeredInPlace: false, ...res };
      });
     },
@@ -1271,8 +1273,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
       const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
       if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
-      const safeQueuedContent = redactLocalText(p.content, secretValuesProvider());
-      engine.editQueuedMessage(p.sessionId, p.itemId, safeQueuedContent);
+      engine.editQueuedMessage(p.sessionId, p.itemId, p.content);
       return { ok: true };
     }),
   });
@@ -1371,10 +1372,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         sessionId: p.sessionId,
         injections: all.slice(-cap),
       };
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
-      }
-      return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+      return cleanRpcOutputForPrincipal(payload, caller, buildExportRedactionContext());
     },
   });
 
@@ -1395,10 +1393,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         sessionId: p.sessionId,
         injections: all.slice(-cap),
       };
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
-      }
-      return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+      return cleanRpcOutputForPrincipal(payload, caller, buildExportRedactionContext());
     },
   });
 
@@ -1572,7 +1567,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const liveDs = activeDriverSessions.get(p.sessionId);
       const closing = shouldEvictDriverSession ? idleDriverSessions.closeOf(p.sessionId) : undefined;
       if (p.forceFilesystemOnly !== true && rewindAnchorMessageId !== undefined) {
-        sink.rewindSessionMessages(p.sessionId, rewindAnchorMessageId, secretValuesProvider());
+        sink.rewindSessionMessages(p.sessionId, rewindAnchorMessageId);
         if (driverRolledBack && liveDs) {
           liveDs.seenThrough = sink.listMessages(p.sessionId).at(-1)?.id;
           idleDriverSessions.remember(p.sessionId, liveDs);
@@ -1679,7 +1674,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
         }
         const focus = p.focus?.trim();
-        const content = redactLocalText(`/${COMPACT_COMMAND.name}${focus ? ` ${focus}` : ''}`, secretValuesProvider());
+        const content = `/${COMPACT_COMMAND.name}${focus ? ` ${focus}` : ''}`;
         await assertSessionTurnDriverAllowed(sess, content);
         const count = sink.listMessages(p.sessionId).length;
         engine.sendMessage(p.sessionId, content, { explicitOwnerTurn: true });
@@ -1842,7 +1837,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           sessionId: p.sessionId,
           contextWindow: targetWindow,
           snapshotStore: nativeDriver.compactionSnapshots,
-          secretValuesProvider,
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);
@@ -1947,7 +1941,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           });
           snapshotId = snap.snapshotId;
         }
-        const secretVals = secretValuesProvider();
         const storedToolsByCallId = new Map<string, ToolActivitySummary>();
         for (const orig of stored) {
           for (const t of orig.tools ?? []) {
@@ -1959,7 +1952,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         let msgSeq = 0;
         for (const m of compacted) {
           if (m.role === 'tool') {
-            const safeToolText = redactLocalText(m.content, secretVals);
             const matchedOrig = m.toolCallId ? storedToolsByCallId.get(m.toolCallId) : undefined;
             const summary: ToolActivitySummary = matchedOrig
               ? (() => {
@@ -1974,15 +1966,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                     ...(matchedOrig.finishedAt !== undefined ? { finishedAt: matchedOrig.finishedAt } : {}),
                   };
                   return isErr
-                    ? { ...base, error: safeToolText }
-                    : { ...base, detail: safeToolText };
+                    ? { ...base, error: m.content }
+                    : { ...base, detail: m.content };
                 })()
               : {
                   callId: m.toolCallId ?? `cmp_tool_${now}_${msgSeq}`,
                   toolName: m.toolName ?? 'tool',
                   status: m.isError ? 'error' : 'done',
                   label: m.toolName ?? 'tool',
-                  ...(m.isError ? { error: safeToolText } : { detail: safeToolText }),
+                  ...(m.isError ? { error: m.content } : { detail: m.content }),
                   startedAt: now + msgSeq,
                   finishedAt: now + msgSeq,
                 };
@@ -1994,7 +1986,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                 id: `cmp_${now}_${msgSeq}`,
                 sessionId: p.sessionId,
                 role: 'system',
-                content: `[Tool result (${summary.toolName})]: ${safeToolText}`,
+                content: `[Tool result (${summary.toolName})]: ${m.content}`,
                 deliveryState: 'sent',
                 createdAt: now + msgSeq,
                 updatedAt: now + msgSeq,
@@ -2011,7 +2003,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             id: `cmp_${now}_${msgSeq}`,
             sessionId: p.sessionId,
             role: recRole,
-            content: redactLocalText(m.content, secretVals),
+            content: m.content,
             ...(preservedAttachments ? { attachments: preservedAttachments } : {}),
             ...(toolsArr ? { tools: toolsArr } : {}),
             deliveryState: 'sent',
@@ -2135,10 +2127,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (mode === 'list') {
         const edits = activeNative?.getContextEdits?.() ?? pendingContextEdits.get(p.sessionId) ?? [];
         const payload = { ok: true, sessionId: p.sessionId, edits };
-        if (isRestrictedDevicePrincipal(caller)) {
-          return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
-        }
-        return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+        return cleanRpcOutputForPrincipal(payload, caller, buildExportRedactionContext());
       }
       if (sess.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot accept context edits`);
@@ -2197,18 +2186,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           resolvedTargetIndex = undefined;
         }
       }
-      const safeReplacement = p.replacementContent !== undefined
-        ? redactLocalText(p.replacementContent, secretValuesProvider())
-        : undefined;
-      const safeReason = p.reason !== undefined
-        ? redactLocalText(p.reason, secretValuesProvider())
-        : undefined;
       const editInput = {
         operation: p.operation,
         ...(resolvedTargetMessageId !== undefined ? { targetMessageId: resolvedTargetMessageId } : {}),
         ...(resolvedTargetIndex !== undefined ? { targetIndex: resolvedTargetIndex } : {}),
-        ...(safeReplacement !== undefined ? { replacementContent: safeReplacement } : {}),
-        ...(safeReason !== undefined ? { reason: safeReason } : {}),
+        ...(p.replacementContent !== undefined ? { replacementContent: p.replacementContent } : {}),
+        ...(p.reason !== undefined ? { reason: p.reason } : {}),
       };
       let entry: ContextEditEntry;
       if (liveNative?.addContextEdit) {
@@ -2235,10 +2218,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       pendingContextEdits.set(p.sessionId, existing);
       const edits = liveNative?.getContextEdits?.() ?? existing;
       const addPayload = { ok: true, sessionId: p.sessionId, edit: entry, edits };
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(addPayload, 'export', buildExportRedactionContext()) as typeof addPayload;
-      }
-      return redactValue(addPayload, 'local', { secretValues: secretValuesProvider() }) as typeof addPayload;
+      return cleanRpcOutputForPrincipal(addPayload, caller, buildExportRedactionContext());
     }),
   });
 
@@ -2256,7 +2236,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       targetProjectId: z.string().min(1).optional(),
       includeDiff: z.boolean().optional(),
       includeGit: z.boolean().optional(),
-      scrubOnSecretFallback: z.boolean().optional(),
       markReadOnly: z.boolean().optional(),
       version: z.union([z.literal(1), z.literal(2)]).optional(),
     }).refine(
@@ -2368,18 +2347,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           bearerToken: resolvedToken!,
           ...(p.targetProjectId ? { targetProjectId: p.targetProjectId } : {}),
           includeGit: effectiveIncludeGit,
-          ...(p.scrubOnSecretFallback !== undefined ? { scrubOnSecretFallback: p.scrubOnSecretFallback } : {}),
         });
         await lockdownSourceSession();
         return { ok: true, version: 2, sourceSessionId: detail.session.id, ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}), handedOff: true, readOnly: p.markReadOnly !== false, ...v2Res };
       }
       const proj = sink.listProjects().find((pr) => pr.id === detail.session.projectId);
-      const secretVals = secretValuesProvider();
-      const handoffSecrets = resolvedToken ? [...secretVals, resolvedToken] : secretVals;
       let currentUser: string | undefined;
       try { currentUser = userInfo().username; } catch { /* ignore */ }
       const handoffExportCtx = {
-        secretValues: handoffSecrets,
         profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
         homeDirectory: homedir(),
         ...(currentUser ? { userName: currentUser } : {}),
@@ -2428,10 +2403,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         security: collectSecurityStateForSession(daemon, detail.session.id),
       };
 
-      let rawRemoteResult: unknown;
+      let remoteResult: unknown;
       try {
         if (resolvedLinkId) {
-          rawRemoteResult = await live.peerLinksStore!.forwardRpc({
+          remoteResult = await live.peerLinksStore!.forwardRpc({
             linkId: resolvedLinkId,
             method: 'session.receiveHandoff',
             params: bundle,
@@ -2454,13 +2429,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           if (!resp.ok) {
             throw new Error(`Peer RPC "session.receiveHandoff" failed: HTTP ${resp.status}`);
           }
-          rawRemoteResult = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff response');
+          remoteResult = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff response');
         }
       } catch (err) {
-        const safeErrMsg = redactLocalText(err instanceof Error ? err.message : String(err), handoffSecrets);
-        throw new Error(safeErrMsg);
+        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [resolvedToken]));
       }
-      const remoteResult = redactValue(rawRemoteResult, 'local', { secretValues: handoffSecrets });
       let preserveManagedWorktree = false;
       let preservedDirtyFilesCount: number | undefined;
       let preservedUnmergedCommitsCount: number | undefined;
@@ -2538,11 +2511,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const requestedDriver = p.driverId;
       const effectiveDriver = requestedDriver ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(effectiveDriver);
-      const secretVals = secretValuesProvider();
-      const safeHandoffTitle = redactLocalText(`${p.title} (handoff)`, secretVals);
+      const title = `${p.title} (handoff)`;
       await runPreSessionHooks({
         projectId: project.id,
-        title: safeHandoffTitle,
+        title,
         cwd: project.path,
         ...(requestedDriver ? { driverId: requestedDriver } : {}),
         ...(p.model ? { model: p.model } : {}),
@@ -2550,7 +2522,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       });
       const created = engine.createSession({
         projectId: project.id,
-        title: safeHandoffTitle,
+        title,
         ...(requestedDriver ? { driverId: requestedDriver } : {}),
         ...(p.model ? { model: p.model } : {}),
         ...(p.branchName ? { branchName: p.branchName } : {}),
@@ -2561,7 +2533,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       for (const m of p.messages) {
         // Never allow remote handoff payloads to plant `role: 'system'` transcript messages
         const safeRole: 'user' | 'assistant' = m.role === 'assistant' ? 'assistant' : 'user';
-        const rawContent = m.role === 'system' ? `[Transferred system note] ${m.content}` : m.content;
         batch.push({
           sessionId: created.id,
           event: {
@@ -2570,7 +2541,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               id: `ho_${now}_${idx}`,
               sessionId: created.id,
               role: safeRole,
-              content: redactLocalText(rawContent, secretVals),
+              content: m.role === 'system' ? `[Transferred system note] ${m.content}` : m.content,
               deliveryState: 'sent',
               createdAt: m.createdAt ?? (now + idx),
               updatedAt: m.createdAt ?? (now + idx),
@@ -2612,7 +2583,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               sessionId: created.id,
               // Never plant `role: 'system'` from remote handoff metadata (blocks non-peer device prompt injection too)
               role: 'user',
-              content: redactLocalText(diffSummary, secretVals),
+              content: diffSummary,
               deliveryState: 'sent',
               createdAt: now + idx + persistedCheckpointCount,
               updatedAt: now + idx + persistedCheckpointCount,
@@ -2664,10 +2635,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           lineage: s.lineage,
         })),
       };
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
-      }
-      return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+      return cleanRpcOutputForPrincipal(payload, caller, buildExportRedactionContext());
     },
   });
 
@@ -2718,7 +2686,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         return 'done';
       };
-      const secretVals = secretValuesProvider();
       const now = Date.now();
       let restoredCount = 0;
       // Index tool results by toolCallId so assistant toolCalls reconstruct tools faithfully (including `isError`)
@@ -2754,24 +2721,23 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
           // Standalone `role: 'tool'` message with no matching assistant `toolCalls`: preserve it!
           const ts = now + restoredCount;
-          const safeToolContent = redactLocalText(m.content, secretVals);
           const callId = m.toolCallId ?? `tool_${restoredCount}`;
-          const restoredStatus = resolveRestoredToolStatus(callId, Boolean(m.isError), safeToolContent);
+          const restoredStatus = resolveRestoredToolStatus(callId, Boolean(m.isError), m.content);
           const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
           restoredMessages.push({
             id: `restored_${snap.snapshotId}_${restoredCount}`,
             sessionId: p.sessionId,
             role: 'system',
-            content: safeToolContent,
+            content: m.content,
             deliveryState: 'sent',
             tools: [{
               callId,
               toolName: m.toolName ?? 'tool_result',
               status: restoredStatus,
-              label: m.toolName ? redactLocalText(m.toolName, secretVals) : `Tool result (${callId})`,
+              label: m.toolName || `Tool result (${callId})`,
               ...(storeAsError
-                ? { error: safeToolContent.slice(0, 2000) }
-                : { detail: safeToolContent.slice(0, 2000) }),
+                ? { error: m.content.slice(0, 2000) }
+                : { detail: m.content.slice(0, 2000) }),
               startedAt: ts,
               finishedAt: ts,
             }],
@@ -2785,16 +2751,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
           ? m.toolCalls.map((tc) => {
               const out = toolResultsByCallId.get(tc.id);
-              const safeText = out !== undefined ? redactLocalText(out.content, secretVals).slice(0, 2000) : undefined;
-              const restoredStatus = resolveRestoredToolStatus(tc.id, Boolean(out?.isError), safeText);
+              const text = out?.content.slice(0, 2000);
+              const restoredStatus = resolveRestoredToolStatus(tc.id, Boolean(out?.isError), text);
               const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
               return {
                 callId: tc.id,
                 toolName: tc.name,
                 status: restoredStatus,
-                label: redactLocalText(tc.name, secretVals),
-                ...(safeText !== undefined
-                  ? (storeAsError ? { error: safeText } : { detail: safeText })
+                label: tc.name,
+                ...(text !== undefined
+                  ? (storeAsError ? { error: text } : { detail: text })
                   : {}),
                 startedAt: ts,
                 finishedAt: ts,
@@ -2806,7 +2772,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           id: `restored_${snap.snapshotId}_${restoredCount}`,
           sessionId: p.sessionId,
           role: m.role,
-          content: redactLocalText(m.content, secretVals),
+          content: m.content,
           deliveryState: 'sent',
           ...(preservedAttachments ? { attachments: preservedAttachments } : {}),
           ...(toolsList ? { tools: toolsList } : {}),

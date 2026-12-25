@@ -763,7 +763,9 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
             currentModel="claude-retired-1"
             onClose={noop}
             onSelectModel={(modelId) => { picked.push(modelId); }}
-            onChangeEffort={noop}
+            options={undefined}
+            onChooseOption={noop}
+            onOpenOptions={noop}
             onSignIn={noop}
           />,
         );

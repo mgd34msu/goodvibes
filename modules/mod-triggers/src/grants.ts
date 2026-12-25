@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, ContainmentUnavailableError, runContained } from '@goodvibes/sandbox';
 
 export interface TriggerApprovedAction {
@@ -48,13 +47,6 @@ export interface GrantExecutionResult {
 const GRANT_REVISION_RE = /^grant-revision-v1:[0-9a-f]{32}$/;
 const MAX_GRANT_ARGS = 128;
 const MAX_ARG_BYTES = 8192;
-
-const SENSITIVE_ARG_FLAG_RE =
-  /^--?(?:[a-z0-9_-]{0,48}[_-])?(?:password|passwd|passphrase|secret(?:[_-]?key)?|client[_-]?secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|bearer(?:[_-]?token)?|token|private[_-]?key|signing[_-]?key|credential(?:s)?|authorization|proxy[_-]?authorization|(?:set[_-])?cookie|master[_-]?key|encryption[_-]?key|session[_-]?key)$/i;
-const SENSITIVE_ARG_FLAG_CAMEL_RE =
-  /^--?(?:[a-z][a-z0-9]{0,24})?(?:Password|Passwd|Passphrase|Secret|SecretKey|ClientSecret|ApiKey|APIKey|AccessToken|RefreshToken|AuthToken|IdToken|IDToken|BearerToken|Token|PrivateKey|SigningKey|Credentials?|Authorization|ProxyAuthorization|Cookie|SetCookie)$/;
-const SENSITIVE_HEADER_NAME_RE =
-  /^(?:(?:proxy-)?authorization|(?:set-)?cookie|x-api-key|api-key|x-auth-token|private-token|x-access-token|x-secret(?:-key)?|x-token)$/i;
 
 const SHELL_INTERPRETER_BASENAMES = new Set([
   'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'csh', 'tcsh', 'mksh',
@@ -228,94 +220,6 @@ function splitEnvString(raw: string): string[] {
     tokens.push(current);
   }
   return tokens;
-}
-
-function isSensitiveArgFlag(flag: string): boolean {
-  return SENSITIVE_ARG_FLAG_RE.test(flag) || SENSITIVE_ARG_FLAG_CAMEL_RE.test(flag);
-}
-
-function redactHeaderArgValue(raw: string, extraSecrets?: readonly string[]): string {
-  const colonIdx = raw.indexOf(':');
-  if (colonIdx > 0) {
-    const headerName = raw.slice(0, colonIdx).trim();
-    if (SENSITIVE_HEADER_NAME_RE.test(headerName)) {
-      return `${raw.slice(0, colonIdx + 1)} [REDACTED]`;
-    }
-  }
-  return redactLocalText(raw, extraSecrets);
-}
-
-function redactUserColonPass(raw: string, extraSecrets?: readonly string[]): string {
-  const colonIdx = raw.indexOf(':');
-  if (colonIdx >= 0 && colonIdx < raw.length - 1) {
-    return `${redactLocalText(raw.slice(0, colonIdx), extraSecrets)}:[REDACTED]`;
-  }
-  return redactLocalText(raw, extraSecrets);
-}
-
-function redactArgvList(args: readonly string[], extraSecrets?: readonly string[]): readonly string[] {
-  const out: string[] = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
-    const eqIdx = arg.indexOf('=');
-    if (eqIdx > 0 && arg.startsWith('-')) {
-      const flagPart = arg.slice(0, eqIdx);
-      const valPart = arg.slice(eqIdx + 1);
-      if (isSensitiveArgFlag(flagPart)) {
-        out.push(`${flagPart}=[REDACTED]`);
-        continue;
-      }
-      if (/^(?:--user|--proxy-user|-u|-U)$/.test(flagPart)) {
-        out.push(`${flagPart}=${redactUserColonPass(valPart, extraSecrets)}`);
-        continue;
-      }
-      if (/^(?:--header|-H)$/.test(flagPart)) {
-        out.push(`${flagPart}=${redactHeaderArgValue(valPart, extraSecrets)}`);
-        continue;
-      }
-    }
-
-    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 2) {
-      const shortFlag = arg.slice(0, 2);
-      const attached = arg.slice(2);
-      if ((shortFlag === '-u' || shortFlag === '-U') && attached.includes(':')) {
-        out.push(`${shortFlag}${redactUserColonPass(attached, extraSecrets)}`);
-        continue;
-      }
-      if (shortFlag === '-H') {
-        const redactedHeader = redactHeaderArgValue(attached, extraSecrets);
-        if (redactedHeader !== attached) {
-          out.push(`${shortFlag}${redactedHeader}`);
-          continue;
-        }
-      }
-      if ((shortFlag === '-p' || shortFlag === '-P') && !/^\d{1,5}$/.test(attached)) {
-        out.push(`${shortFlag}[REDACTED]`);
-        continue;
-      }
-    }
-
-    out.push(redactLocalText(arg, extraSecrets));
-
-    if (i + 1 < args.length) {
-      if (isSensitiveArgFlag(arg)) {
-        out.push('[REDACTED]');
-        i += 1;
-        continue;
-      }
-      if (/^(?:--user|--proxy-user|-u|-U)$/.test(arg)) {
-        out.push(redactUserColonPass(args[i + 1]!, extraSecrets));
-        i += 1;
-        continue;
-      }
-      if (/^(?:--header|-H)$/.test(arg)) {
-        out.push(redactHeaderArgValue(args[i + 1]!, extraSecrets));
-        i += 1;
-        continue;
-      }
-    }
-  }
-  return Object.freeze(out);
 }
 
 function posixSingleQuote(token: string): string {
@@ -958,48 +862,20 @@ export function computeGrantDigest(id: string, action: TriggerApprovedAction): s
   return `grant-revision-v1:${hex}`;
 }
 
-export function redactApprovedAction(
-  action: TriggerApprovedAction,
-  extraSecrets?: readonly string[],
-): TriggerApprovedAction {
-  return Object.freeze({
-    version: action.version,
-    command: redactLocalText(action.command, extraSecrets),
-    args: redactArgvList(action.args, extraSecrets),
-    cwd: action.cwd !== null ? redactLocalText(action.cwd, extraSecrets) : null,
-  });
-}
-
-export function redactActionGrant(
-  grant: TriggerActionGrant,
-  extraSecrets?: readonly string[],
-): TriggerActionGrant {
-  return Object.freeze({
-    ...grant,
-    description: redactLocalText(grant.description, extraSecrets),
-    command: redactLocalText(grant.command, extraSecrets),
-    args: redactArgvList(grant.args, extraSecrets),
-    ...(grant.cwd !== undefined ? { cwd: redactLocalText(grant.cwd, extraSecrets) } : {}),
-    confirmedBy: redactLocalText(grant.confirmedBy, extraSecrets),
-    approvedAction: redactApprovedAction(grant.approvedAction, extraSecrets),
-  });
-}
-
 export function createActionGrant(
   input: RegisterGrantInput,
   previous?: TriggerActionGrant,
-  extraSecrets?: readonly string[],
 ): TriggerActionGrant {
   const id = input.id.trim();
   if (!id || !/^[a-zA-Z0-9._:-]{1,80}$/.test(id)) {
     throw new Error('Action grant id must be 1-80 safe identifier characters');
   }
   const { command, args } = validateGrantArgv(input.command, input.args);
-  const confirmedBy = redactLocalText(input.confirmedBy.trim(), extraSecrets);
+  const confirmedBy = input.confirmedBy.trim();
   if (!confirmedBy) {
     throw new Error('An action grant must record who confirmed it');
   }
-  const description = redactLocalText(input.description.trim(), extraSecrets);
+  const description = input.description.trim();
   if (!description) {
     throw new Error('An action grant must carry a description of what it does');
   }
@@ -1082,10 +958,8 @@ export async function executeActionGrant(
     readonly useBubblewrap?: boolean | undefined;
     readonly boundary?: 'required' | 'host-allowed' | undefined;
     readonly isolateNetwork?: boolean | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   },
 ): Promise<GrantExecutionResult> {
-  const extraSecrets = (): readonly string[] | undefined => options?.getExtraSecrets?.();
   if (options?.requirePinnedAction && options.pinnedAction === undefined) {
     return {
       ok: false,
@@ -1098,7 +972,7 @@ export async function executeActionGrant(
   }
   const verified = verifyActionGrant(grant, pinnedDigest, options?.pinnedAction);
   if (!verified.ok) {
-    return { ok: false, refused: true, exitCode: -1, stdout: '', stderr: '', error: redactLocalText(verified.reason, extraSecrets()) };
+    return { ok: false, refused: true, exitCode: -1, stdout: '', stderr: '', error: verified.reason };
   }
   const g = verified.grant;
   const resolvedDefaultCwd = typeof options?.defaultCwd === 'function' ? options.defaultCwd() : options?.defaultCwd;
@@ -1106,7 +980,7 @@ export async function executeActionGrant(
   try {
     cwd = assertSafeWorkspaceDir(cwd);
   } catch (err) {
-    return { ok: false, refused: true, exitCode: -1, stdout: '', stderr: '', error: redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets()) };
+    return { ok: false, refused: true, exitCode: -1, stdout: '', stderr: '', error: err instanceof Error ? err.message : String(err) };
   }
   const displayCmd = [g.command, ...g.args].map(posixSingleQuote).join(' ');
   let blockedReason = options?.isNeverRun?.(displayCmd, cwd);
@@ -1123,7 +997,7 @@ export async function executeActionGrant(
       exitCode: -1,
       stdout: '',
       stderr: '',
-      error: redactLocalText(`Blocked by never-run policy: ${blockedReason}`, extraSecrets()),
+      error: `Blocked by never-run policy: ${blockedReason}`,
     };
   }
   const rawTimeout = options?.timeoutMs ?? 30_000;
@@ -1147,18 +1021,17 @@ export async function executeActionGrant(
         exitCode: -1,
         stdout: '',
         stderr: '',
-        error: redactLocalText(err.message, extraSecrets()),
+        error: err.message,
       };
     }
     throw err;
   }
-  const extra = extraSecrets();
   return {
     ok: res.exitCode === 0 && !res.timedOut && !res.aborted,
     refused: false,
     exitCode: res.exitCode,
-    stdout: redactLocalText(res.stdout, extra),
-    stderr: redactLocalText(res.stderr, extra),
+    stdout: res.stdout,
+    stderr: res.stderr,
     ...(res.aborted
       ? { error: 'Action grant aborted' }
       : res.timedOut

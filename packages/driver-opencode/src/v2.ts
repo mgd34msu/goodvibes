@@ -14,6 +14,7 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   type DriverBackgroundWork,
+  type DriverChoice,
   type DriverCommand,
   type DriverModelInfo,
   type DriverResumeState,
@@ -29,6 +30,7 @@ import { openCodeCommandOf } from './commands.ts';
 import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
 import { openCodeFormCard } from './form-card.ts';
 import type { OpenCodeHelperSessions } from './helper-sessions.ts';
+import type { OpenCodeChoices } from './model-options.ts';
 import {
   addOpenCodeStepUsage,
   answerOpenCodeRequest,
@@ -45,7 +47,7 @@ import {
   sendOpenCodeReply,
   sortOpenCodeModels,
   splitOpenCodeModel,
-  thinkingLevelFor,
+  variantOption,
   type OpenCodePolicy,
   type OpenCodeServer,
 } from './session-controls.ts';
@@ -200,14 +202,13 @@ export async function listOpenCodeV2Models(server: OpenCodeServer, directory: st
     const providerId = words(model['providerID']);
     if (!id || !providerId || model['enabled'] === false) return [];
     const providerName = providerNames.get(providerId);
-    const levels = (Array.isArray(model['variants']) ? model['variants'] : [])
-      .flatMap((variant: unknown) => words(record(variant)['id']) ?? []);
     return [{
       id: `${providerId}/${id}`,
       displayName: words(model['name']) ?? id,
       providerId,
       ...(providerName ? { providerName } : {}),
-      ...(levels.length > 0 ? { effortLevels: levels } : {}),
+      options: variantOption((Array.isArray(model['variants']) ? model['variants'] : [])
+        .flatMap((variant: unknown) => words(record(variant)['id']) ?? [])),
     }];
   }));
 }
@@ -222,8 +223,7 @@ export interface OpenCodeV2SessionInput {
   readonly remoteSessionId: string;
   /** The conversation is an earlier one that the server still had. */
   readonly reopened: boolean;
-  /** For the thinking levels; empty when none was chosen. */
-  readonly models: readonly DriverModelInfo[];
+  readonly choices: OpenCodeChoices;
   readonly commands: () => readonly DriverCommand[] | undefined;
   readonly loadCommands: () => Promise<readonly DriverCommand[]>;
   readonly serverExited: AbortSignal;
@@ -389,7 +389,9 @@ class OpenCodeV2Conversation implements DriverSession {
   private async begin(turn: Turn, prompt: string): Promise<void> {
     const { callbacks, over } = turn;
     await this.follow(over.signal);
-    await this.useModel(over.signal);
+    const { variant, refused } = await this.input.choices.of(this.model);
+    await this.useModel(variant, over.signal);
+    if (refused.length > 0) isolated(() => { callbacks.onOptionsRefused?.(refused); });
     await this.giveInstructions(over.signal);
     const isCompaction = isCompactCommand(prompt);
     const command = isCompaction ? undefined : await openCodeCommandOf(prompt, this.input.loadCommands);
@@ -458,8 +460,7 @@ class OpenCodeV2Conversation implements DriverSession {
     turn.taken.resolve(true);
   }
 
-  private async useModel(signal: AbortSignal): Promise<void> {
-    const variant = thinkingLevelFor(this.input.sessionOpts.reasoningEffort, this.model, this.input.models);
+  private async useModel(variant: string | undefined, signal: AbortSignal): Promise<void> {
     const model = modelReference(this.model, variant);
     const wanted = JSON.stringify(model);
     if (!model || wanted === this.modelInSession) return;
@@ -645,9 +646,15 @@ class OpenCodeV2Conversation implements DriverSession {
     await tell(this.server, 'POST', sessionPath(this.ownId, '/background'), 'OpenCode went on waiting for its command').catch(() => {});
   }
 
-  async setModel(model: string): Promise<void> {
+  async setModel(model: string, chosen?: DriverChoice): Promise<void> {
     this.assertOpen();
     this.model = model;
+    if (chosen) this.input.choices.set(chosen);
+  }
+
+  async setOptions(chosen: DriverChoice): Promise<void> {
+    this.assertOpen();
+    this.input.choices.set(chosen);
   }
 
   async rollback(_turns: number, firstRemovedUserMessageId?: string): Promise<boolean> {

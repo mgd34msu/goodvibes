@@ -5733,7 +5733,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     }
 
     // ------------------------------------------------------------------
-    // 10. [P3-1] Denied tool calls preserve redacted additionalContext; failed tool executions do not pollute tracked files
+    // 10. [P3-1] Denied tool calls preserve additionalContext as the hook wrote it; failed tool executions do not pollute tracked files
     // ------------------------------------------------------------------
     {
       const p3Tools = new ToolRegistry();
@@ -5782,7 +5782,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         tools: p3Tools,
         maxRetries: 0,
         dnsLookupFn: publicDns,
-        secretValuesProvider: () => [secretNeedle],
         resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'test-oai-key' }),
         fetchImpl: async (_input, init) => {
           p3Step += 1;
@@ -5860,13 +5859,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         new AbortController().signal,
       );
       expect(p3Res.content).toContain('done-p3');
-      // Denied tool message MUST include redacted [Hook context]
+      // Denied tool message MUST include [Hook context]
       const deniedMsg = capturedToolMessages.find((m) => m.content.includes('Tool execution denied by policy or operator.'));
       expect(deniedMsg).toBeDefined();
       expect(deniedMsg?.content).toContain('[Hook context]');
-      expect(deniedMsg?.content).toContain('Blocked by policy;');
-      expect(deniedMsg?.content).toContain('use src/ok-write.ts instead.');
-      expect(deniedMsg?.content).not.toContain(secretNeedle);
+      expect(deniedMsg?.content).toContain(`Blocked by policy; secret=${secretNeedle}; use src/ok-write.ts instead.`);
 
       // Push conversation past proactive compaction threshold (85% of 16,000 tokens)
       await p3Sess.sendTurn(
@@ -6515,7 +6512,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(hfPricing).toMatchObject({ status: 'priced', source: 'user', rates: hfRates });
       expect(hfPricing.status === 'priced' ? hfPricing.provider : undefined).toBeUndefined();
 
-      // 8d. Denied tool call propagates redacted approvalOutcome.reason + additionalContext
+      // 8d. Denied tool call propagates approvalOutcome.reason + additionalContext as they are
       const denyTools = new ToolRegistry();
       denyTools.register({
         name: 'write',
@@ -6534,7 +6531,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         tools: denyTools,
         maxRetries: 0,
         dnsLookupFn: publicDns,
-        secretValuesProvider: () => [reasonSecret, ctxSecret],
         resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'oai-k' }),
         fetchImpl: async (_input, init) => {
           denyStep += 1;
@@ -6582,20 +6578,16 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       );
       expect(denyRes.content).toBe('deny-ack');
       expect(capturedDenyMsgs).toHaveLength(2);
-      expect(capturedDenyMsgs[0]).toContain('Tool execution denied: Rule R1 blocked');
-      expect(capturedDenyMsgs[0]).not.toContain(reasonSecret);
+      expect(capturedDenyMsgs[0]).toContain(`Tool execution denied: Rule R1 blocked (${reasonSecret})`);
       expect(capturedDenyMsgs[0]).not.toContain('[Hook context]');
-      expect(capturedDenyMsgs[1]).toContain('Tool execution denied: Rule R2 blocked');
-      expect(capturedDenyMsgs[1]).toContain('[Hook context]\nUse read-only mode');
-      expect(capturedDenyMsgs[1]).not.toContain(reasonSecret);
-      expect(capturedDenyMsgs[1]).not.toContain(ctxSecret);
-      expect(seenToolResults.find((r) => r.callId === 'd_reason_only')?.error).toContain('Denied: Rule R1 blocked');
-      expect(seenToolResults.find((r) => r.callId === 'd_reason_only')?.error).not.toContain(reasonSecret);
+      expect(capturedDenyMsgs[1]).toContain(`Tool execution denied: Rule R2 blocked (${reasonSecret})`);
+      expect(capturedDenyMsgs[1]).toContain(`[Hook context]\nUse read-only mode (${ctxSecret})`);
+      expect(seenToolResults.find((r) => r.callId === 'd_reason_only')?.error).toContain(`Denied: Rule R1 blocked (${reasonSecret})`);
       await denySess.stop();
       denyDriver.dispose();
     }
 
-    // I-R4 #10: onToolResult post-tool additionalContext is propagated into [Hook context] and redacted on both success and catch paths
+    // I-R4 #10: onToolResult post-tool additionalContext is propagated into [Hook context] as it is on both success and catch paths
     {
       const postTools = new ToolRegistry();
       postTools.register({
@@ -6623,7 +6615,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         tools: postTools,
         maxRetries: 0,
         dnsLookupFn: publicDns,
-        secretValuesProvider: () => [postSecret],
         resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'oai-k' }),
         fetchImpl: async (_input, init) => {
           postStep += 1;
@@ -6673,11 +6664,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const okMsg = capturedToolMsgs.find((m) => m.toolCallId === 'pt_ok')?.content ?? '';
       const errMsg = capturedToolMsgs.find((m) => m.toolCallId === 'pt_err')?.content ?? '';
       expect(okMsg).toContain('out:hello');
-      expect(okMsg).toContain('[Hook context]\npre-hook note\n\npost-hook note (done)');
-      expect(okMsg).not.toContain(postSecret);
+      expect(okMsg).toContain(`[Hook context]\npre-hook note\n\npost-hook note (done) leaked=${postSecret}`);
       expect(errMsg).toContain('Error: tool exploded');
-      expect(errMsg).toContain('[Hook context]\npost-hook recovery (error)');
-      expect(errMsg).not.toContain(postSecret);
+      expect(errMsg).toContain(`[Hook context]\npost-hook recovery (error) leaked=${postSecret}`);
       await postSess.stop();
       postDriver.dispose();
     }

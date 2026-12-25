@@ -4,13 +4,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace, compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition } from '../index.ts';
 import {
   isSensitiveWorkspaceFilePath,
-  redactTextPreservingLines,
   sliceUtf16SafeStart,
 } from '../sensitive-files.ts';
 import { chunkCodeFile, chunkedRevision, OLD_CHUNKING_SQL } from './chunking.ts';
@@ -401,7 +399,6 @@ export interface CodeIndexStoreOptions {
   readonly maxFileBytes?: number | undefined;
   readonly maxTotalBytes?: number | undefined;
   readonly keepCurrent?: boolean | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }
 
 export class CodeIndexStore {
@@ -411,7 +408,6 @@ export class CodeIndexStore {
   private readonly maxFiles: number;
   private readonly maxFileBytes: number;
   private readonly maxTotalBytes: number;
-  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   private db: Database | null = null;
   private vectorBackend: VectorBackend = 'pure-ts-cosine';
   private vectorDims: number = CODE_VECTOR_DIMS;
@@ -431,16 +427,7 @@ export class CodeIndexStore {
     this.maxFileBytes = opts.maxFileBytes ?? CODE_INDEX_MAX_FILE_BYTES;
     this.maxTotalBytes = opts.maxTotalBytes ?? CODE_INDEX_MAX_TOTAL_BYTES;
     this.keepCurrentFlag = opts.keepCurrent ?? false;
-    this.secretValuesProvider = opts.secretValuesProvider;
     this.open();
-  }
-
-  private mergeSecretValues(extra?: readonly string[]): readonly string[] | undefined {
-    const provided = this.secretValuesProvider?.();
-    if (!provided?.length && !extra?.length) return undefined;
-    if (!provided?.length) return extra;
-    if (!extra?.length) return provided;
-    return [...provided, ...extra];
   }
 
   private open(): void {
@@ -776,9 +763,7 @@ export class CodeIndexStore {
       if (existing?.file_revision === read.revision) return 'unchanged';
     }
 
-    const mergedSecrets = this.mergeSecretValues();
-    const redactedContent = redactTextPreservingLines(read.content, mergedSecrets);
-    const chunked = await chunkCodeFile(relPath, redactedContent);
+    const chunked = await chunkCodeFile(relPath, read.content);
     if (
       this.epoch !== startEpoch
       || this.mutationEpoch !== startMutationEpoch
@@ -792,8 +777,7 @@ export class CodeIndexStore {
       return 'removed';
     }
 
-    const redactedTexts = chunked.chunks.map((c) => redactTextPreservingLines(c.embedText, mergedSecrets));
-    const vectors = await this.embedTextsBatched(provider, redactedTexts, options?.signal);
+    const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), options?.signal);
     if (
       this.epoch !== startEpoch
       || this.mutationEpoch !== startMutationEpoch
@@ -882,25 +866,19 @@ export class CodeIndexStore {
 
   /**
    * Single-flight full workspace build respecting nested `.gitignore` files, byte/file caps,
-   * sensitive-file exclusions, secret redaction, SHA-256 skip of unchanged files, and monotonic
+   * sensitive-file exclusions, SHA-256 skip of unchanged files, and monotonic
    * close-epoch cancellation.
    */
-  buildFull(
-    signal?: AbortSignal,
-    options?: { readonly secretValues?: readonly string[] | undefined },
-  ): Promise<CodeIndexBuildReport> {
+  buildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
     if (this.activeBuild) return this.activeBuild;
-    const run = this.runBuildFull(signal, options?.secretValues).finally(() => {
+    const run = this.runBuildFull(signal).finally(() => {
       this.activeBuild = null;
     });
     this.activeBuild = run;
     return run;
   }
 
-  private async runBuildFull(
-    signal?: AbortSignal,
-    extraSecretValues?: readonly string[],
-  ): Promise<CodeIndexBuildReport> {
+  private async runBuildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
     const startedAt = Date.now();
     const startEpoch = this.epoch;
     const db = this.requireDb();
@@ -1022,16 +1000,13 @@ export class CodeIndexStore {
       }
 
       try {
-        const mergedSecrets = this.mergeSecretValues(extraSecretValues);
-        const redactedContent = redactTextPreservingLines(read.content, mergedSecrets);
-        const chunked = await chunkCodeFile(rel, redactedContent);
+        const chunked = await chunkCodeFile(rel, read.content);
         if (this.epoch !== startEpoch || this.mutationEpoch !== buildMutationEpoch || !this.db) { aborted = true; break; }
         if (chunked.mode === 'window') skipped.chunkedByWindow += 1;
         if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
           this.removeFileChunks(db, rel);
         } else {
-          const redactedTexts = chunked.chunks.map((c) => redactTextPreservingLines(c.embedText, mergedSecrets));
-          const vectors = await this.embedTextsBatched(provider, redactedTexts, signal);
+          const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), signal);
           if (
             this.epoch !== startEpoch
             || this.mutationEpoch !== buildMutationEpoch
@@ -1149,7 +1124,6 @@ export class CodeIndexStore {
       readonly limit?: number | undefined;
       readonly judgmentPort?: JudgmentPort | undefined;
       readonly signal?: AbortSignal | undefined;
-      readonly secretValues?: readonly string[] | undefined;
     },
   ): Promise<{
     readonly hits: readonly CodeIndexSearchHit[];
@@ -1166,9 +1140,8 @@ export class CodeIndexStore {
     const activeSpace = embeddingSpaceKey(provider);
     const storedSpace = this.readMeta(db, 'embedding_space');
 
-    const mergedSecrets = this.mergeSecretValues(options?.secretValues);
     if (storedSpace !== activeSpace || provider.dimensions !== this.vectorDims) {
-      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, mergedSecrets, options?.signal, startEpoch);
+      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.signal, startEpoch);
       return {
         hits: lexical,
         retrieval: 'lexical',
@@ -1181,8 +1154,7 @@ export class CodeIndexStore {
     }
 
     const boundedQuery = sliceUtf16SafeStart(query, MAX_EMBED_QUERY_CHARS);
-    const safeEmbedQuery = redactLocalText(boundedQuery, mergedSecrets);
-    const [queryVec] = await provider.embedBatch([safeEmbedQuery], options?.signal);
+    const [queryVec] = await provider.embedBatch([boundedQuery], options?.signal);
     if (this.epoch !== startEpoch || !this.db) {
       throw new Error('CodeIndexStore was closed during search.');
     }
@@ -1194,7 +1166,7 @@ export class CodeIndexStore {
       || postActiveSpace !== activeSpace
       || provider.dimensions !== this.vectorDims
     ) {
-      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, mergedSecrets, options?.signal, startEpoch);
+      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.signal, startEpoch);
       return {
         hits: lexical,
         retrieval: 'lexical',
@@ -1231,7 +1203,7 @@ export class CodeIndexStore {
         end_line: number;
       } | null;
       if (!row) continue;
-      const snippet = this.readChunkSnippet(row.path, row.start_line, row.end_line, undefined, 600, mergedSecrets);
+      const snippet = this.readChunkSnippet(row.path, row.start_line, row.end_line, undefined, 600);
       hits.push({
         chunkId: row.chunk_id,
         path: row.path,
@@ -1259,7 +1231,6 @@ export class CodeIndexStore {
     endLine: number,
     expectedMtime?: number,
     maxChars = 600,
-    secretValues?: readonly string[],
   ): string | undefined {
     if (isSensitiveWorkspaceFilePath(relPath)) {
       return '';
@@ -1280,8 +1251,7 @@ export class CodeIndexStore {
       if (expectedMtime !== undefined && Math.abs(Math.floor(st.mtimeMs) - expectedMtime) > STALE_MTIME_TOLERANCE_MS) {
         return undefined;
       }
-      const redactedContent = redactTextPreservingLines(readFileSync(fd, 'utf8'), secretValues);
-      const lines = redactedContent.split('\n');
+      const lines = readFileSync(fd, 'utf8').split('\n');
       const sliced = lines.slice(Math.max(0, startLine - 1), endLine).join('\n');
       return sliceUtf16SafeStart(sliced, maxChars);
     } catch {
@@ -1297,7 +1267,6 @@ export class CodeIndexStore {
     query: string,
     limit: number,
     judgmentPort?: JudgmentPort,
-    secretValues?: readonly string[],
     signal?: AbortSignal,
     startEpoch = this.epoch,
   ): Promise<CodeIndexSearchHit[]> {
@@ -1351,10 +1320,9 @@ export class CodeIndexStore {
         .all(maxCandidates) as typeof candidates;
     }
 
-    const redactedQuery = redactLocalText(boundedQuery, secretValues);
     const preScored: Array<{
       readonly candidate: (typeof candidates)[number];
-      readonly redactedFullSnippet: string;
+      readonly fullSnippet: string;
       readonly snippet: string;
       score: number;
     }> = [];
@@ -1365,12 +1333,10 @@ export class CodeIndexStore {
       if (this.epoch !== startEpoch || !this.db) {
         throw new Error('CodeIndexStore was closed during search.');
       }
-      const readSnippet = this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES, secretValues);
-      const redactedFullSnippet = readSnippet !== undefined
-        ? readSnippet
-        : redactLocalText(`${c.path}:${c.symbol}`, secretValues);
-      const snippet = sliceUtf16SafeStart(redactedFullSnippet, 600);
-      const hay = `${c.path} ${c.symbol} ${redactedFullSnippet}`.toLowerCase();
+      const fullSnippet = this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES)
+        ?? `${c.path}:${c.symbol}`;
+      const snippet = sliceUtf16SafeStart(fullSnippet, 600);
+      const hay = `${c.path} ${c.symbol} ${fullSnippet}`.toLowerCase();
       let overlap = 0;
       for (const t of terms) {
         if (hay.includes(t)) overlap += 1;
@@ -1378,7 +1344,7 @@ export class CodeIndexStore {
       const score = terms.length > 0 ? overlap / terms.length : 0.5;
       preScored.push({
         candidate: c,
-        redactedFullSnippet,
+        fullSnippet,
         snippet,
         score,
       });
@@ -1393,15 +1359,15 @@ export class CodeIndexStore {
       for (let idx = 0; idx < rerankCandidateCap && totalRerankCalls < MAX_RERANK_CALLS_PER_SEARCH; idx += 1) {
         const entry = preScored[idx]!;
         const c = entry.candidate;
-        // Split very large chunks with overlap so System One rerank sees bounded, REDACTED context
+        // Split very large chunks with overlap so System One rerank sees bounded context
         const slices: string[] = [];
         for (
           let off = 0;
-          off < entry.redactedFullSnippet.length && slices.length < MAX_RERANK_SLICES_PER_CHUNK;
+          off < entry.fullSnippet.length && slices.length < MAX_RERANK_SLICES_PER_CHUNK;
           off += MAX_RERANK_CHUNK_CHARS - RERANK_OVERLAP_CHARS
         ) {
-          slices.push(entry.redactedFullSnippet.slice(off, off + MAX_RERANK_CHUNK_CHARS));
-          if (off + MAX_RERANK_CHUNK_CHARS >= entry.redactedFullSnippet.length) break;
+          slices.push(entry.fullSnippet.slice(off, off + MAX_RERANK_CHUNK_CHARS));
+          if (off + MAX_RERANK_CHUNK_CHARS >= entry.fullSnippet.length) break;
         }
         let maxProb = 0;
         for (const sl of slices) {
@@ -1421,7 +1387,7 @@ export class CodeIndexStore {
                 codeSearchRerankBattery.run(
                   judgmentPort,
                   {
-                    query: redactedQuery,
+                    query: boundedQuery,
                     path: c.path,
                     snippet: sl,
                   },

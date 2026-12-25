@@ -4,7 +4,6 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
 import type { ManagedPolicy } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
@@ -233,7 +232,6 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     managedPolicy,
     sink,
     pluginHost,
-    secretValuesProvider,
   } = daemon;
 
   const getEcosystemDir = (): string => {
@@ -449,9 +447,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           try {
             fileText = readRegularFileNoFollow(absPath, MAX_MARKETPLACE_INDEX_BYTES).toString('utf8');
           } catch (err) {
-            throw new Error(
-              `Unable to read catalog file: ${redactLocalText(err instanceof Error ? err.message : String(err), secretValuesProvider())}`,
-            );
+            throw new Error(`Unable to read catalog file: ${err instanceof Error ? err.message : String(err)}`);
           }
           try {
             rawParsed = JSON.parse(fileText);
@@ -575,9 +571,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         try {
           st = lstatSync(absFile);
         } catch (err) {
-          throw new Error(
-            `Bundle file not accessible: ${redactLocalText(err instanceof Error ? err.message : String(err), secretValuesProvider())}`,
-          );
+          throw new Error(`Bundle file not accessible: ${err instanceof Error ? err.message : String(err)}`);
         }
         if (st.isSymbolicLink() || !st.isFile()) {
           throw new Error('Refused symlinked or non-regular local bundle file.');

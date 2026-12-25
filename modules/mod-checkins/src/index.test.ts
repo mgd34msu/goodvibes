@@ -16,13 +16,11 @@ describe('mod-checkins', () => {
     }
   });
 
-  test('redacts custom getExtraSecrets values and refuses forged/mismatched sessionIds', () => {
+  test('refuses forged/mismatched sessionIds', () => {
     const db = new Database(':memory:');
-    const customSecret = 'corp_opaque_checkin_secret_9876543210';
     let callerSid: string | undefined;
     try {
       const store = new CheckinStore(db, {
-        getExtraSecrets: () => [customSecret],
         isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-other',
         resolveCallerSessionId: () => callerSid,
       });
@@ -32,16 +30,8 @@ describe('mod-checkins', () => {
         store.record({ mood: 'fine', note: 'injected', sessionId: 'sess-forged-clean' }),
       ).toThrow(/unknown or closed sessionId/i);
 
-      // Verified session succeeds and redacts custom vault secrets from mood and note
-      const rec = store.record({
-        mood: `mood-${customSecret}`,
-        energy: 7,
-        note: `Journal with ${customSecret}`,
-        sessionId: 'sess-clean',
-      });
-      expect(rec.mood).not.toContain(customSecret);
-      expect(rec.note).not.toContain(customSecret);
-      expect(rec.note).toContain('[REDACTED]');
+      // Verified session succeeds
+      const rec = store.record({ mood: 'fine', energy: 7, note: 'Journal', sessionId: 'sess-clean' });
 
       // Caller-bound sessionId mismatch is refused
       callerSid = 'sess-other';

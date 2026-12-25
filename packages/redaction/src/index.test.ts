@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactLocalText, redactValue, StreamingSecretScrubber } from './index.ts';
+import { redactExportText, redactLocalText, redactLogText, redactValue } from './index.ts';
 
-describe('@goodvibes/redaction 3-tier policy', () => {
+describe('@goodvibes/redaction tiers', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
     const truncatedJson = JSON.stringify({
       exitCode: 0,
@@ -27,16 +27,20 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(masked).toContain('[REDACTED_CARD]');
   });
 
-  test('export tier anonymizes home directory, username, and owner-profile values', () => {
-    const input = 'Opened /home/alice/repo for alice (alice@example.com)';
-    const exported = redactExportText(input, {
+  test('export tier anonymizes home directory, username, and owner-profile values and keeps a password readable, log hides both', () => {
+    const password = ['Tr0ub', '}4dor'].join('');
+    const input = `Opened /home/alice/repo for alice (alice@example.com) with DB_PASSWORD=${password}`;
+    const context = {
       homeDirectory: '/home/alice',
       userName: 'alice',
       profileValues: ['alice@example.com'],
-    });
+    };
+    const exported = redactExportText(input, context);
     expect(exported).toContain('/home/[REDACTED]/repo');
     expect(exported).not.toContain('alice');
     expect(exported).toContain('[REDACTED_PROFILE]');
+    expect(exported).toEndWith(`DB_PASSWORD=${password}`);
+    expect(redactLogText(input, context)).toBe(exported.replace(password, '[REDACTED]'));
   });
 
   test('telemetry tier uses fail-closed allowlist and safely redacts non-plain objects, URL creds, and export boundaries', () => {
@@ -547,12 +551,12 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(orderedB.value.expiry).toBe('[REDACTED]');
     expect(orderedB.value.cardholderName).toBe('[REDACTED]');
 
-    const orderedExport = redactValue(
+    const orderedLog = redactValue(
       { name: 'display', field: 'ui', key: 'card', value: { expiry: '12/28', cardholderName: 'Alice' } },
-      'export',
+      'log',
     ) as { value: { expiry: string; cardholderName: string } };
-    expect(orderedExport.value.expiry).toBe('[REDACTED]');
-    expect(orderedExport.value.cardholderName).toBe('[REDACTED]');
+    expect(orderedLog.value.expiry).toBe('[REDACTED]');
+    expect(orderedLog.value.cardholderName).toBe('[REDACTED]');
   });
 
   test('ISSUER_PATTERNS redacts Stripe, Slack xapp/webhook, Telegram, and SendGrid credentials', () => {
@@ -588,9 +592,9 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(local).toContain('SG.short.token');
     expect(local).toContain('12345:notabot');
 
-    const exported = redactExportText(input, { homeDirectory: '/home/alice', userName: 'alice' });
+    const logged = redactLogText(input, { homeDirectory: '/home/alice', userName: 'alice' });
     for (const secret of [stripeLive, stripeRestricted, stripeTest, slackApp, slackWebhook, telegramBot, sendgridKey]) {
-      expect(exported).not.toContain(secret);
+      expect(logged).not.toContain(secret);
     }
   });
 
@@ -630,7 +634,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText(`using ${key16} ok`)).toBe('using [REDACTED_API_KEY] ok');
     expect(redactLocalText(`using ${key19} ok`)).toBe('using [REDACTED_API_KEY] ok');
     expect(redactLocalText(`using ${key15} ok`)).toBe(`using ${key15} ok`);
-    expect(redactExportText(`using ${key16}`, { homeDirectory: '/home/alice', userName: 'alice' })).not.toContain(key16);
+    expect(redactLogText(`using ${key16}`, { homeDirectory: '/home/alice', userName: 'alice' })).not.toContain(key16);
   });
 
   test('rejects oversized sparse arrays/objects before iteration, skips prototype lookups on holes, and fails closed on array index getters', () => {
@@ -1018,13 +1022,9 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText(`card=${realCard}`)).toBe('card=[REDACTED_CARD]');
   });
 
-  test('hides the whole value behind every usual name of a secret, streamed as well, and leaves other names alone', () => {
+  test('hides the whole value behind every usual name of a secret and leaves other names alone', () => {
     const password = ['Tr0ub', '}4dor', ',x;', 'end]9'].join('');
     const key = ['q8ZkP1mV7', 'tRw3Yx9L', 'n2Bc5Hd0aEw='].join('');
-    const streamed = (text: string): string => {
-      const scrubber = new StreamingSecretScrubber();
-      return [...text].map((ch) => scrubber.push(ch)).join('') + scrubber.flush();
-    };
     const lines = [
       ...['DB_PASSWORD', 'DB_PASS', 'SMTP_PASS', 'MYSQL_PWD', 'PASSWORD_OLD', 'JWT_SECRET_2'].map((name) => [`${name}=`, password]),
       ...['AWS_SECRET_ACCESS_KEY', 'SECRET_KEY_BASE', 'ENCRYPTION_KEY', 'APP_KEY'].map((name) => [`${name}=`, key]),
@@ -1032,7 +1032,6 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     ];
     for (const [name, value] of lines) {
       expect(redactLocalText(`${name}${value}\nPORT=1`)).toBe(`${name}[REDACTED]\nPORT=1`);
-      expect(streamed(`${name}${value}\nPORT=1`)).toBe(`${name}[REDACTED]\nPORT=1`);
     }
     expect(redactValue({ smtpPass: password, env: [{ name: 'APP_KEY', value: key }] }, 'local')).toEqual({
       smtpPass: '[REDACTED]',

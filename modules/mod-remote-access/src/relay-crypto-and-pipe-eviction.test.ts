@@ -16,7 +16,6 @@ import {
   createMemoryRelaySocketPair,
   createRemoteAccessModule,
   decodeCosePublicKey,
-  decodeRelayPairingPayload,
   ed25519Sign,
   ed25519Verify,
   encodeCoseEd25519PublicKey,
@@ -999,7 +998,7 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('inspectGuidedHttps & pairing.guidedHttps & QR label redaction, port 1..65535 bounds, & certDir shell quoting', async () => {
+  test('inspectGuidedHttps redaction, port 1..65535 bounds, & certDir shell quoting', async () => {
     const secretVal = 'ultra-secret-r9-marker-xyz';
     const getExtraSecrets = () => [secretVal];
 
@@ -1058,67 +1057,32 @@ describe('mod-remote-access', () => {
     expect(rejectedTs.tailscale.running).toBe(false);
     expect(rejectedTs.tailscale.detail).not.toContain(secretVal);
 
-    // 2. QR label redaction in createPairingHandoff AND relay.pairing.mint, plus pairing.guidedHttps Zod port bounds
+    // 2. relay.pairing.mint without a relay URL, and pairing.guidedHttps Zod port bounds
     const db = new Database(':memory:');
     try {
-      const svc = new RemoteAccessService(db, () => 10_000, undefined, { getExtraSecrets });
-      const handoff = await svc.createPairingHandoff({
-        baseUrl: 'https://goodvibes.example.com',
-        offers: ['relay'],
-        relayUrl: 'wss://relay.goodvibes.dev/ws',
-        label: `My Phone ${secretVal}`,
-      });
-      expect(handoff.relayPairing).toBeDefined();
-      const decodedHandoff = decodeRelayPairingPayload(handoff.relayPairing!);
-      expect(decodedHandoff.l).toBeDefined();
-      expect(decodedHandoff.l).not.toContain(secretVal);
-      svc.dispose();
+      const rpcs = new Map<string, { readonly inputSchema: { parse: (v: unknown) => unknown }; readonly handler: (p: unknown) => Promise<unknown> }>();
+      let modSvc: RemoteAccessService | null = null;
+      const mod = createRemoteAccessModule(db, undefined, (s) => { modSvc = s; });
+      mod.setup({
+        registerRpc: (def: { method: string; inputSchema: { parse: (v: unknown) => unknown }; handler: (p: unknown) => Promise<unknown> }) => {
+          rpcs.set(def.method, def);
+        },
+      } as unknown as Parameters<typeof mod.setup>[0]);
 
-      const dbMod = new Database(':memory:');
-      try {
-        const rpcs = new Map<string, { readonly inputSchema: { parse: (v: unknown) => unknown }; readonly handler: (p: unknown) => Promise<unknown> }>();
-        let modSvc: RemoteAccessService | null = null;
-        const mod = createRemoteAccessModule(
-          dbMod,
-          undefined,
-          (s) => { modSvc = s; },
-          undefined,
-          undefined,
-          { getExtraSecrets },
-        );
-        mod.setup({
-          registerRpc: (def: { method: string; inputSchema: { parse: (v: unknown) => unknown }; handler: (p: unknown) => Promise<unknown> }) => {
-            rpcs.set(def.method, def);
-          },
-        } as unknown as Parameters<typeof mod.setup>[0]);
+      const guidedRpc = rpcs.get('pairing.guidedHttps')!;
+      expect(() => guidedRpc.inputSchema.parse({ port: 0, inspect: true })).toThrow();
+      expect(() => guidedRpc.inputSchema.parse({ port: 65536, inspect: true })).toThrow();
+      expect(() => guidedRpc.inputSchema.parse({ port: 65535, inspect: true })).not.toThrow();
 
-        const guidedRpc = rpcs.get('pairing.guidedHttps')!;
-        expect(() => guidedRpc.inputSchema.parse({ port: 0, inspect: true })).toThrow();
-        expect(() => guidedRpc.inputSchema.parse({ port: 65536, inspect: true })).toThrow();
-        expect(() => guidedRpc.inputSchema.parse({ port: 65535, inspect: true })).not.toThrow();
-
-        const offer = modSvc!.createPairingCode();
-        const { device } = modSvc!.redeemPairingCode({ code: offer.code, deviceName: 'Laptop', principalId: 'p1' });
-        const mintRpc = rpcs.get('relay.pairing.mint')!;
-        // Fails closed when neither relayUrl nor defaultRelayUrl is configured
-        await expect(mintRpc.handler({
-          deviceId: device.id,
-          name: 'Missing Relay URL',
-        })).rejects.toThrow(/Relay URL is not configured; set remote\.relayUrl or pass relayUrl explicitly/);
-        const minted = await mintRpc.handler({
-          deviceId: device.id,
-          name: `Device ${secretVal}`,
-          relayUrl: 'wss://relay.example.test/ws',
-          label: `Label ${secretVal}`,
-        }) as { readonly payload: string; readonly record: { readonly name: string } };
-        expect(minted.record.name).not.toContain(secretVal);
-        const decodedMint = decodeRelayPairingPayload(minted.payload);
-        expect(decodedMint.l).toBeDefined();
-        expect(decodedMint.l).not.toContain(secretVal);
-        mod.dispose?.();
-      } finally {
-        dbMod.close();
-      }
+      const offer = modSvc!.createPairingCode();
+      const { device } = modSvc!.redeemPairingCode({ code: offer.code, deviceName: 'Laptop', principalId: 'p1' });
+      const mintRpc = rpcs.get('relay.pairing.mint')!;
+      // Fails closed when neither relayUrl nor defaultRelayUrl is configured
+      await expect(mintRpc.handler({
+        deviceId: device.id,
+        name: 'Missing Relay URL',
+      })).rejects.toThrow(/Relay URL is not configured; set remote\.relayUrl or pass relayUrl explicitly/);
+      mod.dispose?.();
     } finally {
       db.close();
     }

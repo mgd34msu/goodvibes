@@ -12,7 +12,6 @@ import {
   type ProgramSignIn,
 } from '@goodvibes/contracts';
 import type { ProgramAccount } from '@goodvibes/driver-core';
-import { redactLocalText } from '@goodvibes/redaction';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { toPrincipalKey } from './principal-isolation.ts';
@@ -60,9 +59,6 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
     return { acpAgentId: asked.acpAgentId, profileId: asked.profileId ?? programProfileId(sink, asked.driverId) };
   };
 
-  const shown = (signIn: ProgramSignIn): ProgramSignIn =>
-    signIn.error ? { ...signIn, error: redactLocalText(signIn.error, daemon.secretValuesProvider()) } : signIn;
-
   ctx.registerRpc({
     method: 'drivers.auth.status',
     riskClass: 'read',
@@ -72,11 +68,7 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
       const account = accountOf(p);
       const status = await harnessProviderService.accountStatus(p.driverId, account, askingDevice());
       const leftOutServers = programServers.leftOut(p.driverId, account.profileId);
-      return {
-        ...status,
-        ...(leftOutServers.length > 0 ? { leftOutServers } : {}),
-        ...(status.signIn ? { signIn: shown(status.signIn) } : {}),
-      };
+      return { ...status, ...(leftOutServers.length > 0 ? { leftOutServers } : {}) };
     },
   });
 
@@ -87,7 +79,7 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
     inputSchema: ServerSchema.extend({ sessionId: z.string().min(1).max(256), remote: z.boolean().optional() }),
     handler: async (p): Promise<ProgramSignIn> => {
       assertDriverAllowedByManagedPolicy(p.driverId);
-      return shown(await programServers.signIn(p.sessionId, serverOf(p), { remote: p.remote === true, device: askingDevice() }));
+      return programServers.signIn(p.sessionId, serverOf(p), { remote: p.remote === true, device: askingDevice() });
     },
   });
 
@@ -108,12 +100,12 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
       /** The user is not at the machine GoodVibes runs on. */
       remote: z.boolean().optional(),
     }),
-    handler: async (p): Promise<ProgramSignIn> => shown(await harnessProviderService.startSignIn(p.driverId, {
+    handler: async (p): Promise<ProgramSignIn> => harnessProviderService.startSignIn(p.driverId, {
       ...accountOf(p),
       method: p.method,
       remote: p.remote,
       device: askingDevice(),
-    })),
+    }),
   });
 
   ctx.registerRpc({
@@ -121,10 +113,7 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
     riskClass: 'admin',
     description: 'How far a sign-in to an outside program is, and what the user has to do now',
     inputSchema: SignInIdSchema,
-    handler: async (p) => {
-      const signIn = harnessProviderService.signIns.find(p.id, askingDevice());
-      return { signIn: signIn ? shown(signIn) : null };
-    },
+    handler: async (p) => ({ signIn: harnessProviderService.signIns.find(p.id, askingDevice()) ?? null }),
   });
 
   ctx.registerRpc({
@@ -132,8 +121,7 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
     riskClass: 'admin',
     description: "Hand on what the user pasted, filled in or agreed to in a sign-in to an outside program",
     inputSchema: SignInIdSchema.extend({ answer: AnswerSchema }),
-    handler: async (p): Promise<ProgramSignIn> =>
-      shown(await harnessProviderService.signIns.answer(p.id, p.answer, askingDevice())),
+    handler: async (p): Promise<ProgramSignIn> => harnessProviderService.signIns.answer(p.id, p.answer, askingDevice()),
   });
 
   ctx.registerRpc({

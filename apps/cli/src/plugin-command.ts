@@ -462,8 +462,8 @@ export async function handlePluginSubcommand(input: {
     throw new Error('Daemon RPC connection is unavailable.');
   };
 
-  /** Tell that trust was changed, once a running service goes by it. */
-  const emitTrustChange = async (value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
+  /** Tell what was changed with the installed plugins, once a running service goes by it. */
+  const emitPluginChange = async (value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
     let warning = '';
     try {
       await input.reloadRunningService?.();
@@ -767,7 +767,7 @@ export async function handlePluginSubcommand(input: {
         if (!removed) {
           return emitError(`Bundle "${sanitizeDisplayText(id)}" is not installed.`, 1, 'not_found');
         }
-        emit({ ok: true, removed: id }, `Uninstalled bundle "${sanitizeDisplayText(id)}".\n`);
+        await emitPluginChange({ ok: true, removed: id }, `Uninstalled bundle "${sanitizeDisplayText(id)}".`);
         return 0;
       } catch (err) {
         return emitError(`Failed to uninstall bundle: ${err instanceof Error ? err.message : String(err)}`, 1, 'uninstall_failed');
@@ -921,8 +921,8 @@ export async function handlePluginSubcommand(input: {
           ecosystemDir,
           trustTier,
         });
-        const text = `Installed bundle "${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" to ${sanitizeDisplayText(receipt.installDir)}${receipt.quarantined ? ' [QUARANTINED]' : ''}.\n`;
-        emit({ ok: true, installed: true, receipt }, text);
+        const text = `Installed bundle "${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" to ${sanitizeDisplayText(receipt.installDir)}${receipt.quarantined ? ' [QUARANTINED]' : ''}.`;
+        await emitPluginChange({ ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1436,7 +1436,7 @@ export async function handlePluginSubcommand(input: {
         if (!removed) {
           return emitError(`No trust record for "${sanitizeDisplayText(pos[1])}".`, 1, 'not_found');
         }
-        await emitTrustChange({ ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
+        await emitPluginChange({ ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
         return 0;
       } catch (err) {
         return emitError(`Failed to revoke trust: ${err instanceof Error ? err.message : String(err)}`, 1, 'trust_revoke_failed');
@@ -1639,7 +1639,7 @@ export async function handlePluginSubcommand(input: {
         ...(codeVerified !== undefined ? { codeVerified } : {}),
         ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
-      await emitTrustChange(
+      await emitPluginChange(
         { ok: true, record },
         `Set trust for "${sanitizeDisplayText(id)}" to "${tier}"${record.contentDigest ? ` (bound ${sanitizeDisplayText(record.contentDigest.slice(0, 19))})` : ''}.`,
       );

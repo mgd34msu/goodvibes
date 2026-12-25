@@ -114,6 +114,22 @@ export function evaluateChatSearchKeydown(input: ChatSearchKeyInput): ChatSearch
   return 'ignore';
 }
 
+/** Which way a key steps the thinking level of the conversation's model. */
+export function evaluateThinkingKeydown(
+  e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'defaultPrevented' | 'target'>,
+  modalOpen: boolean,
+  doc: Pick<Document, 'querySelector' | 'activeElement'>,
+): 'up' | 'down' | undefined {
+  if (e.defaultPrevented || modalOpen || hasOpenModalInDom(doc)) return undefined;
+  const matched = findMatchingShortcut(e, {
+    scope: 'chat',
+    inEditable: isEditableKeyTarget(e.target),
+    inTerminal: isTerminalKeyTarget(e.target, doc.activeElement),
+  });
+  if (matched?.id !== 'thinking_level') return undefined;
+  return e.key === 'ArrowUp' ? 'up' : 'down';
+}
+
 export type AppGlobalShortcutAction =
   | 'palette'
   | 'inspector'

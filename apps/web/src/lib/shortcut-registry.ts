@@ -125,6 +125,19 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     allowInTerminal: false,
   },
   {
+    id: 'thinking_level',
+    scope: 'chat',
+    chords: [
+      { key: 'arrowup', alt: true },
+      { key: 'arrowdown', alt: true },
+    ],
+    displayKeys: 'Alt + ↑ / ↓',
+    description: 'More or less thinking, for an outside program',
+    category: 'Conversation',
+    allowInEditable: true,
+    allowInTerminal: false,
+  },
+  {
     id: 'approval_resolve',
     scope: 'approval',
     chords: [

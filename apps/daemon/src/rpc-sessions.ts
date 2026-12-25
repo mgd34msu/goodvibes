@@ -31,6 +31,7 @@ import {
   type SessionRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
+import { drawPdfPart, pdfPageSizes, pdfWords } from '@goodvibes/documents/pdf';
 import {
   COMPACT_COMMAND,
   programCommand,
@@ -89,7 +90,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { pictureToShow, withAttachedFiles } from './attachment-files.ts';
+import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
@@ -932,22 +933,71 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     },
   });
 
+  const attachmentInput = z.object({
+    sessionId: z.string().min(1),
+    messageId: z.string().min(1),
+    attachmentId: z.string().min(1),
+  });
+  const attachmentOf = (p: z.infer<typeof attachmentInput>): AttachmentRecord => {
+    const message = sink.getMessage(p.messageId);
+    const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
+    if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
+    return file;
+  };
+  const attachedFile = (p: z.infer<typeof attachmentInput>): Promise<string> =>
+    shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p));
+
   ctx.registerRpc({
     method: 'session.attachedPicture',
     riskClass: 'read',
     description: 'Fetch one page of a picture attached to a message as PNG or JPEG, for clients that cannot show its kind',
-    inputSchema: z.object({
-      sessionId: z.string().min(1),
-      messageId: z.string().min(1),
-      attachmentId: z.string().min(1),
-      page: z.number().int().positive().optional(),
+    inputSchema: attachmentInput.extend({ page: z.number().int().positive().optional() }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      return pictureToShow(dataDir, p.sessionId, attachmentOf(p), p.page ?? 1);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPdf',
+    riskClass: 'read',
+    description: 'Say how many pages a PDF attached to a message has, and how large each is in points',
+    inputSchema: attachmentInput,
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      return { pages: await pdfPageSizes(await attachedFile(p)) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPdfPage',
+    riskClass: 'read',
+    description: 'Fetch a page of a PDF attached to a message as a picture, drawn that many pixels wide, or a part of it',
+    inputSchema: attachmentInput.extend({
+      page: z.number().int().positive(),
+      width: z.number().int().positive(),
+      part: z.object({
+        x: z.number().int().nonnegative(),
+        y: z.number().int().nonnegative(),
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+      }).optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      const message = sink.getMessage(p.messageId);
-      const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
-      if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
-      return pictureToShow(dataDir, p.sessionId, file, p.page ?? 1);
+      const { mimeType, bytes } = await drawPdfPart(await attachedFile(p), p);
+      return { mimeType, dataBase64: Buffer.from(bytes).toString('base64') };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPdfWords',
+    riskClass: 'read',
+    description: 'Fetch the words on some pages of a PDF attached to a message with their places, or on fewer pages when they hold very much',
+    inputSchema: attachmentInput.extend({ first: z.number().int().positive(), last: z.number().int().positive() }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      return { pages: await pdfWords(await attachedFile(p), p.first, p.last) };
     },
   });
 

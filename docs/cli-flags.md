@@ -43,9 +43,9 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc` |
 | `goodvibes config` | Read or update daemon settings |
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
-| `goodvibes remote [discover\|pair]` / `goodvibes pair` | Discover remote daemons and generate single-use QR pairing codes |
+| `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
-| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI |
+| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI. `goodvibes ssh exec <hostId> <command>` sends everything after the host to the other computer as it is, so GoodVibes' own flags go before `ssh` |
 | `goodvibes db <salvage\|...>` / `goodvibes backup` | Offline WAL SQLite salvage and encrypted portable `~/.goodvibes/v4/` backup/restore |
 | `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
@@ -89,7 +89,7 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Flag | Description |
 | --- | --- |
-| `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory |
+| `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory (exit `2` if it doesn't exist) |
 | `--continue` | Continue the most recent daemon session (cannot be combined with `--resume`/`--session`) |
 | `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |

@@ -325,6 +325,12 @@ export function formatHostForUrl(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
+/** Options that only one command knows and reads itself. */
+const OWN_FLAGS: Readonly<Record<string, Readonly<Record<string, 'value' | 'switch'>>>> = {
+  pair: { '--origin': 'value' },
+  'mcp oauth': { '--allow-http': 'switch', '--allow-private-host': 'switch', '--code': 'value', '--state': 'value', '--iss': 'value' },
+};
+
 export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {
   const args = [...argv];
   let command: CliCommand = 'tui';
@@ -415,6 +421,11 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
       positional.push(raw);
       continue;
     }
+    // From the first word of the command on, everything belongs to the other computer.
+    if (positional[0] === 'ssh' && positional[1] === 'exec' && positional.length > 3) {
+      positional.push(raw);
+      continue;
+    }
     if (raw === '--') {
       stopFlags = true;
       if (positional[0] === 'plugin' || positional[0] === 'plugins') {
@@ -466,6 +477,12 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     const eqIdx = raw.indexOf('=');
     const flag = eqIdx >= 0 ? raw.slice(0, eqIdx) : raw;
     const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
+    const ownFlag = (OWN_FLAGS[positional.slice(0, 2).join(' ')] ?? OWN_FLAGS[positional[0] ?? ''])?.[flag];
+    if (ownFlag) {
+      positional.push(raw);
+      if (ownFlag === 'value' && inlineVal === undefined && i + 1 < args.length) positional.push(args[++i]!);
+      continue;
+    }
     const assertNoValue = (): void => {
       if (inlineVal !== undefined) throw new Error(`Flag "${flag}" does not accept a value`);
     };

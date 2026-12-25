@@ -18,6 +18,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
+import { CLI_VERSION } from './cli/version.ts';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
@@ -2083,7 +2084,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
       async run(_args, ctx) {
         const st = ctx.client.getState();
-        ctx.write(`GoodVibes v4 (4.1.0) · Daemon: ${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+        const daemon = await ctx.client.call<{ version?: string }>('daemon.status', {}).catch(() => null);
+        ctx.write(`GoodVibes ${CLI_VERSION} · Daemon: ${daemon?.version ? `${sanitizeDisplayText(daemon.version)}, ` : ''}${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
       },
     }),
     defineCommand({

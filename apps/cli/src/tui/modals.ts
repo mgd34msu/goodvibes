@@ -61,6 +61,7 @@ export {
   filterProviderModalEntries,
   buildProvidersModal,
   type DriverModalEntry,
+  driverSetupKeys,
   buildDriversModal,
   type PermissionsTab,
   type PermissionRuleEntry,

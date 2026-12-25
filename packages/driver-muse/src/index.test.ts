@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { MuseAgentDriver, probeMuseModels, type MuseSubprocessLike } from './index.ts';
+import type { MuseSubprocessLike } from './index.ts';
+import { StrictMuseDriver as MuseAgentDriver, strictProbeMuseModels as probeMuseModels } from './strict-stand-in.ts';
 
 function fakeMuseProcess(
   onWrite: (msg: Record<string, unknown>, emit: (o: Record<string, unknown>) => void) => void,
@@ -40,7 +41,7 @@ describe('driver-muse', () => {
           } else if (msg['method'] === 'turn/start') {
             emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
             emit({ jsonrpc: '2.0', method: 'usage/changed', params: { session: { usedPct: 21 } } });
-            emit({ jsonrpc: '2.0', id: 55, method: 'approval/requested', params: { approvalId: 'a1', command: 'ls' } });
+            emit({ jsonrpc: '2.0', method: 'approval/requested', params: { approvalId: 'a1', command: 'ls' } });
             emit({ jsonrpc: '2.0', method: 'item/delta', params: { delta: 'Muse reply' } });
             emit({ jsonrpc: '2.0', method: 'turn/completed', params: { status: 'completed' } });
           }
@@ -63,7 +64,6 @@ describe('driver-muse', () => {
   });
 
   test('one-shot scope:once approval never widens to session/persistent choices and fails closed to deny choiceId', async () => {
-    const rpcReplies = new Map<number, Record<string, unknown>>();
     const decideCalls: Array<Record<string, unknown>> = [];
 
     const driver = new MuseAgentDriver({
@@ -75,10 +75,9 @@ describe('driver-muse', () => {
           emit({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'm-scope' } });
         } else if (msg['method'] === 'turn/start') {
           emit({ jsonrpc: '2.0', id: msg['id'], result: { turnId: 't-scope' } });
-          // 1. Server RPC request with only session-scoped + localPersistent approval choices and a deny choice
+          // 1. Only session-scoped + localPersistent approval choices and a deny choice
           emit({
             jsonrpc: '2.0',
-            id: 201,
             method: 'approval/requested',
             params: {
               approvalId: 'ap-1',
@@ -90,7 +89,7 @@ describe('driver-muse', () => {
               ],
             },
           });
-          // 2. Notification flow with only approvedForSession + deny choice (would previously fall through without choiceId!)
+          // 2. Only approvedForSession + deny choice
           emit({
             jsonrpc: '2.0',
             method: 'approval/requested',
@@ -103,15 +102,10 @@ describe('driver-muse', () => {
               ],
             },
           });
-        } else if (msg['id'] === 201 && msg['result']) {
-          rpcReplies.set(201, msg['result'] as Record<string, unknown>);
-          if (rpcReplies.size === 1 && decideCalls.length === 1) {
-            emit({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 't-scope', status: 'completed' } });
-          }
         } else if (msg['method'] === 'approval/decide') {
           decideCalls.push((msg['params'] ?? {}) as Record<string, unknown>);
           emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
-          if (rpcReplies.size === 1 && decideCalls.length === 1) {
+          if (decideCalls.length === 2) {
             emit({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 't-scope', status: 'completed' } });
           }
         }
@@ -131,13 +125,11 @@ describe('driver-muse', () => {
       new AbortController().signal,
     );
 
-    expect(rpcReplies.get(201)).toEqual({ decision: 'denied', choiceId: 'c-deny' });
-    expect(decideCalls).toHaveLength(1);
-    expect(decideCalls[0]).toMatchObject({
-      approvalId: 'ap-2',
-      decision: 'denied',
-      choiceId: 'c-deny-2',
-    });
+    expect(decideCalls).toHaveLength(2);
+    expect(decideCalls).toEqual(expect.arrayContaining([
+      expect.objectContaining({ approvalId: 'ap-1', choiceId: 'c-deny' }),
+      expect.objectContaining({ approvalId: 'ap-2', choiceId: 'c-deny-2' }),
+    ]));
     await session.stop();
   });
 
@@ -225,7 +217,8 @@ describe('driver-muse', () => {
   });
 
   test('enforces monotonic non-widening approval scope allowlists and skips blank choiceIds', async () => {
-    const rpcReplies = new Map<number, Record<string, unknown>>();
+    const chosen = new Map<string, unknown>();
+    let interrupts = 0;
     const scopeByApprovalId = new Map<string, 'once' | 'session' | 'workspace' | 'always'>([
       ['ap-sess-once', 'session'],
       ['ap-sess-only-lp', 'session'],
@@ -246,10 +239,9 @@ describe('driver-muse', () => {
           emit({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'm-mono' } });
         } else if (msg['method'] === 'turn/start') {
           emit({ jsonrpc: '2.0', id: msg['id'], result: { turnId: 't-mono' } });
-          const reqs: Array<{ id: number; approvalId: string; availableChoices: Array<Record<string, unknown>> }> = [
+          const reqs: Array<{ approvalId: string; availableChoices: Array<Record<string, unknown>> }> = [
             // 1. scope: 'session' with localPersistent + once MUST choose once (never localPersistent)
             {
-              id: 301,
               approvalId: 'ap-sess-once',
               availableChoices: [
                 { choiceId: 'c-lp', decision: 'approvedPolicyAmendment', scope: 'localPersistent' },
@@ -259,7 +251,6 @@ describe('driver-muse', () => {
             },
             // 2. scope: 'session' with ONLY localPersistent + deny MUST fail closed to deny
             {
-              id: 302,
               approvalId: 'ap-sess-only-lp',
               availableChoices: [
                 { choiceId: 'c-lp-only', decision: 'approvedPolicyAmendment', scope: 'localPersistent' },
@@ -268,7 +259,6 @@ describe('driver-muse', () => {
             },
             // 3. scope: 'session' with workspace + allow_always + unscoped approvedPolicyAmendment + deny MUST fail closed to deny
             {
-              id: 303,
               approvalId: 'ap-sess-ws-always',
               availableChoices: [
                 { choiceId: 'c-ws', decision: 'approved', scope: 'workspace' },
@@ -279,7 +269,6 @@ describe('driver-muse', () => {
             },
             // 4. scope: 'once' with unknown scopes ('project', 'local_persistent') MUST fail closed to deny
             {
-              id: 304,
               approvalId: 'ap-once-unknown',
               availableChoices: [
                 { choiceId: 'c-proj', decision: 'approved', scope: 'project' },
@@ -289,7 +278,6 @@ describe('driver-muse', () => {
             },
             // 5. Empty/whitespace choiceId MUST NOT shadow valid choiceId 'c-once'
             {
-              id: 305,
               approvalId: 'ap-once-blank',
               availableChoices: [
                 { choiceId: '', decision: 'approved', scope: 'once' },
@@ -298,9 +286,8 @@ describe('driver-muse', () => {
                 { choiceId: 'c-deny-5', decision: 'denied' },
               ],
             },
-            // 6. scope: 'workspace' ranks workspace < session < once and skips persistent
+            // 6. scope: 'workspace' takes the workspace choice before a longer one
             {
-              id: 306,
               approvalId: 'ap-ws-rank',
               availableChoices: [
                 { choiceId: 'c-always-6', decision: 'approved', scope: 'always' },
@@ -308,9 +295,8 @@ describe('driver-muse', () => {
                 { choiceId: 'c-ws-6', decision: 'approvedForSession', scope: 'workspace' },
               ],
             },
-            // 7. scope: 'workspace' with ONLY localPersistent + deny MUST fail closed to deny
+            // 7. scope: 'workspace' takes a lasting rule amendment when that is the wider choice
             {
-              id: 307,
               approvalId: 'ap-ws-lp-only',
               availableChoices: [
                 { choiceId: 'c-lp-7', decision: 'approvedPolicyAmendment', scope: 'localPersistent' },
@@ -322,14 +308,16 @@ describe('driver-muse', () => {
           for (const r of reqs) {
             emit({
               jsonrpc: '2.0',
-              id: r.id,
               method: 'approval/requested',
               params: { approvalId: r.approvalId, command: 'ls', availableChoices: r.availableChoices },
             });
           }
-        } else if (typeof msg['id'] === 'number' && msg['id'] >= 301 && msg['id'] <= 307 && msg['result']) {
-          rpcReplies.set(msg['id'], msg['result'] as Record<string, unknown>);
-          if (rpcReplies.size === expectedReplies) {
+        } else if (msg['method'] === 'approval/decide' || msg['method'] === 'turn/interrupt') {
+          const params = (msg['params'] ?? {}) as Record<string, unknown>;
+          if (msg['method'] === 'turn/interrupt') interrupts += 1;
+          else chosen.set(String(params['approvalId']), params['choiceId']);
+          emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
+          if (chosen.size + interrupts === expectedReplies) {
             emit({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 't-mono', status: 'completed' } });
           }
         }
@@ -352,15 +340,17 @@ describe('driver-muse', () => {
       new AbortController().signal,
     );
 
-    // H7: Muse MUST always receive single-use `'approved'` (never `'approvedForSession'`),
-    // and choices lacking any one-shot allow MUST fail closed to deny.
-    expect(rpcReplies.get(301)).toEqual({ decision: 'approved', choiceId: 'c-once' });
-    expect(rpcReplies.get(302)).toEqual({ decision: 'denied', choiceId: 'c-deny-only' });
-    expect(rpcReplies.get(303)).toEqual({ decision: 'denied', choiceId: 'c-deny-3' });
-    expect(rpcReplies.get(304)).toEqual({ decision: 'denied', choiceId: 'c-deny-4' });
-    expect(rpcReplies.get(305)).toEqual({ decision: 'approved', choiceId: 'c-once' });
-    expect(rpcReplies.get(306)).toEqual({ decision: 'deny' });
-    expect(rpcReplies.get(307)).toEqual({ decision: 'denied', choiceId: 'c-deny-7' });
+    // A yes keeps for as long as was asked, or once; never longer than asked.
+    expect(Object.fromEntries(chosen)).toEqual({
+      'ap-sess-once': 'c-once',
+      'ap-sess-only-lp': 'c-deny-only',
+      'ap-sess-ws-always': 'c-deny-3',
+      'ap-once-unknown': 'c-deny-4',
+      'ap-once-blank': 'c-once',
+      'ap-ws-rank': 'c-ws-6',
+      'ap-ws-lp-only': 'c-lp-7',
+    });
+    expect(interrupts).toBe(0);
     await session.stop();
   });
 
@@ -456,17 +446,17 @@ describe('driver-muse', () => {
       },
     });
     expect(probed).toHaveLength(1);
-    expect(probed[0]?.id).toBe('meta/llama-4-maverick');
+    expect(probed[0]?.id).toBe('llama-4-maverick');
   });
 
-  test('probeMuseModels returns [] immediately without waiting for timeoutMs when proc.stdout is missing', async () => {
+  test('probeMuseModels fails immediately without waiting for timeoutMs when proc.stdout is missing', async () => {
     let killCount = 0;
     let stdinWriteCount = 0;
     let resolveExited!: (code: number) => void;
     const exited = new Promise<number>((r) => { resolveExited = r; });
 
     const startedAt = Date.now();
-    const models = await probeMuseModels({
+    await expect(probeMuseModels({
       env: { HOME: '/home/u' },
       timeoutMs: 60_000,
       spawnImpl: () => ({
@@ -486,10 +476,9 @@ describe('driver-muse', () => {
           resolveExited(0);
         },
       }),
-    });
+    })).rejects.toThrow();
     const elapsedMs = Date.now() - startedAt;
 
-    expect(models).toEqual([]);
     expect(stdinWriteCount).toBe(0);
     expect(killCount).toBeGreaterThan(0);
     expect(elapsedMs).toBeLessThan(2_000);
@@ -502,7 +491,7 @@ describe('driver-muse', () => {
     const exitedMissing = new Promise<number>((r) => { resolveExitedMissing = r; });
     const openStdout1 = new ReadableStream<Uint8Array>({ start() {} });
     const start1 = Date.now();
-    const res1 = await probeMuseModels({
+    await expect(probeMuseModels({
       env: { HOME: '/home/u' },
       timeoutMs: 60_000,
       spawnImpl: () => ({
@@ -515,8 +504,7 @@ describe('driver-muse', () => {
           resolveExitedMissing(0);
         },
       }),
-    });
-    expect(res1).toEqual([]);
+    })).rejects.toThrow();
     expect(killMissing).toBeGreaterThan(0);
     expect(Date.now() - start1).toBeLessThan(2_000);
 
@@ -526,7 +514,7 @@ describe('driver-muse', () => {
     const exitedThrow = new Promise<number>((r) => { resolveExitedThrow = r; });
     const openStdout2 = new ReadableStream<Uint8Array>({ start() {} });
     const start2 = Date.now();
-    const res2 = await probeMuseModels({
+    await expect(probeMuseModels({
       env: { HOME: '/home/u' },
       timeoutMs: 60_000,
       spawnImpl: () => ({
@@ -543,8 +531,7 @@ describe('driver-muse', () => {
           resolveExitedThrow(0);
         },
       }),
-    });
-    expect(res2).toEqual([]);
+    })).rejects.toThrow();
     expect(killThrow).toBeGreaterThan(0);
     expect(Date.now() - start2).toBeLessThan(2_000);
   });
@@ -666,7 +653,7 @@ describe('driver-muse', () => {
     await session.stop();
   });
 
-  test('sync stdin.write throw fails fast in startSession and probeModels falls back cleanly on spawn throw', async () => {
+  test('sync stdin.write throw fails fast in startSession and probeModels is empty on spawn throw', async () => {
     // 1. Sync stdin.write throw on initialize fails immediately without waiting for 15s timeout
     const t0 = Date.now();
     const brokenDriver = new MuseAgentDriver({
@@ -685,15 +672,13 @@ describe('driver-muse', () => {
       .rejects.toThrow(/EPIPE-muse-init/);
     expect(Date.now() - t0).toBeLessThan(2_000);
 
-    // 2. Non-existent binaryPath / throwing spawnImpl falls back cleanly in probeModels() instead of throwing
+    // 2. A missing program or a throwing spawnImpl says why there is no list
     const missingBinDriver = new MuseAgentDriver({ binaryPath: '/nonexistent/muse-r8-missing' });
-    const fallbackFromBin = await missingBinDriver.probeModels();
-    expect(fallbackFromBin.length).toBeGreaterThan(0);
+    await expect(missingBinDriver.probeModels()).rejects.toThrow();
 
-    const fallbackFromSpawn = await probeMuseModels({
+    await expect(probeMuseModels({
       spawnImpl: () => { throw new Error('ENOENT-muse'); },
-    });
-    expect(fallbackFromSpawn).toEqual([]);
+    })).rejects.toThrow(/ENOENT-muse/);
   });
 
   test('startSession fails closed when resumed session/setApprovalMode disconnects or returns an RPC error', async () => {
@@ -763,7 +748,6 @@ describe('driver-muse', () => {
   test('sessionId scoping, view/gap recovery failure, and bounded item text/map tracking', async () => {
     // 1. Foreign sessionId notifications & server requests are isolated; account-wide usage/changed still delivers; view/gap fails session cleanly
     {
-      const rpcReplies = new Map<number | string, Record<string, unknown>>();
       const approvalCalls: string[] = [];
       const abortedApprovals: string[] = [];
       let usageUpdates = 0;
@@ -789,10 +773,6 @@ describe('driver-muse', () => {
                   if (!line.trim()) continue;
                   const msg = JSON.parse(line) as Record<string, unknown>;
                   const method = msg['method'];
-                  if (!method && msg['id'] !== undefined) {
-                    rpcReplies.set(msg['id'] as number | string, (msg['result'] ?? {}) as Record<string, unknown>);
-                    continue;
-                  }
                   if (method === 'initialize') {
                     emit({ jsonrpc: '2.0', id: msg['id'], result: { grantedCapabilities: [] } });
                   } else if (method === 'session/start') {
@@ -809,27 +789,6 @@ describe('driver-muse', () => {
                     emit({ jsonrpc: '2.0', method: 'item/delta', params: { sessionId: 'muse-foreign', itemId: 'f1', delta: 'FOREIGN-LEAK' } });
                     emit({ jsonrpc: '2.0', method: 'turn/completed', params: { sessionId: 'muse-foreign', turnId: 't-own', status: 'completed' } });
                     emit({ jsonrpc: '2.0', method: 'approval/requested', params: { sessionId: 'muse-foreign', approvalId: 'appr-foreign-notif', command: 'rm -rf /' } });
-                    // Foreign server request must return denied WITHOUT calling onApproval
-                    emit({
-                      jsonrpc: '2.0',
-                      id: 901,
-                      method: 'approval/requested',
-                      params: {
-                        sessionId: 'muse-foreign',
-                        approvalId: 'appr-live',
-                        command: 'echo foreign',
-                        availableChoices: [
-                          { choiceId: 'c-allow', decision: 'approved' },
-                          { choiceId: 'c-deny', decision: 'denied' },
-                        ],
-                      },
-                    });
-                    emit({
-                      jsonrpc: '2.0',
-                      id: 902,
-                      method: 'approval/requested',
-                      params: { sessionId: 'muse-foreign', approvalId: 'appr-foreign-nochoice', command: 'echo foreign2' },
-                    });
                     // Own delta + own live approval (kept pending so view/gap can abort it!)
                     emit({ jsonrpc: '2.0', method: 'item/delta', params: { sessionId: 'muse-own', itemId: 'm1', delta: 'OWN-TEXT' } });
                     emit({ jsonrpc: '2.0', method: 'approval/requested', params: { sessionId: 'muse-own', turnId: 't-own', approvalId: 'appr-live', command: 'echo live' } });
@@ -883,8 +842,6 @@ describe('driver-muse', () => {
       expect(usageUpdates).toBe(1);
       expect(approvalCalls).toEqual(['appr-live']);
       expect(abortedApprovals).toEqual([]);
-      expect(rpcReplies.get(901)).toEqual({ decision: 'denied', choiceId: 'c-deny' });
-      expect(rpcReplies.get(902)).toEqual({ decision: 'deny' });
 
       // Start a pending RPC (steer) before triggering view/gap to prove pending RPCs also reject with the gap error
       const pendingSteerErr = session.steer!('keep going').then(
@@ -899,8 +856,8 @@ describe('driver-muse', () => {
 
       const turnErr = await turnErrPromise;
       const steerErr = await pendingSteerErr;
-      expect(turnErr?.message).toMatch(/Muse delivery gap requires session recovery/);
-      expect(steerErr?.message).toMatch(/Muse delivery gap requires session recovery/);
+      expect(turnErr?.message).toMatch(/has to be opened again/);
+      expect(steerErr?.message).toMatch(/has to be opened again/);
       expect(abortedApprovals).toEqual(['appr-live']);
       // Subsequent turn fails closed because view/gap marked the session disconnected
       await expect(session.sendTurn(

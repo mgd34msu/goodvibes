@@ -2,6 +2,7 @@ import { createHash, createHmac, createSign, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
@@ -1476,8 +1477,8 @@ export class GitHubCopilotSessionManager {
     const commonHeaders = {
       Authorization: `Bearer ${sourceToken}`,
       Accept: 'application/json',
-      'Editor-Version': 'GoodVibes/4.1.0',
-      'User-Agent': 'GoodVibes/4.1.0',
+      'Editor-Version': `GoodVibes/${GOODVIBES_VERSION}`,
+      'User-Agent': `GoodVibes/${GOODVIBES_VERSION}`,
       'X-Github-Api-Version': '2025-04-01',
     };
 

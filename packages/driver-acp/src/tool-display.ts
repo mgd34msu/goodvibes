@@ -1,63 +1,159 @@
-import { readFileSync, statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
 import { diffOutput, diffText, MAX_TOOL_OUTPUT_KEPT_CHARS, type ToolOutput } from '@goodvibes/contracts';
-import { displayPath, redactLocalText } from '@goodvibes/driver-core';
-import { extractAcpPlainText } from './protocol.ts';
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
-}
+import { displayPath } from '@goodvibes/driver-core';
+import { linesOfEdits, type Edit } from './edit-lines.ts';
+import { asRecord, extractAcpPlainText } from './protocol.ts';
+import { joinWriteTargets, writeTargets, type WriteTargets } from './write-targets.ts';
 
 /** What is known of a tool call so far. An ACP update only repeats the fields that changed. */
 export interface AcpToolCallState {
-  readonly title: string;
-  readonly kind: string;
+  /** As the agent sent it; `undefined` while no report has given it. */
+  readonly title: string | undefined;
+  /** The title as the step list shows it, made when the title arrived. */
+  readonly label: string;
+  readonly kind: string | undefined;
   readonly startedAt: number;
+  readonly rawInput: unknown;
+  readonly locations: unknown;
   readonly content: unknown;
   readonly rawOutput: unknown;
+  readonly status: string;
+  /** Every file the reports of the call say it writes to. */
+  readonly writes: WriteTargets;
+  /** Whether it stands in the step list; an update that names nothing has nothing true to show. */
+  readonly shown: boolean;
+}
+
+function saysNothing(input: unknown): boolean {
+  const record = asRecord(input);
+  return input === undefined || input === null || (record !== null && Object.keys(record).length === 0);
+}
+
+/**
+ * The tool call of a permission request. ACP lets a request name its call by id only: what it leaves
+ * out is taken from the earlier reports of that call.
+ */
+export function acpRequestToolCall(
+  request: Readonly<Record<string, unknown>> | null,
+  runsCommand: boolean,
+  reported: AcpToolCallState | undefined,
+): Readonly<Record<string, unknown>> | null {
+  if (!request || !reported) return request;
+  const filled: Record<string, unknown> = { ...request };
+  if (request['title'] === undefined && reported.title !== undefined) filled['title'] = reported.title;
+  // A request to run a command takes no other kind from the report.
+  if ((request['kind'] ?? undefined) === undefined && (!runsCommand || reported.kind === 'execute')) filled['kind'] = reported.kind;
+  if (saysNothing(request['rawInput']) && !saysNothing(reported.rawInput)) filled['rawInput'] = reported.rawInput;
+  if (request['locations'] === undefined && Array.isArray(reported.locations) && reported.locations.length > 0) {
+    filled['locations'] = reported.locations;
+  }
+  if (request['content'] === undefined && Array.isArray(reported.content)) filled['content'] = reported.content;
+  return filled;
+}
+
+/** The first of these fields of an input that says something. */
+function field(input: Readonly<Record<string, unknown>> | null, names: readonly string[]): string | undefined {
+  return names.map((name) => input?.[name]).find((value): value is string => typeof value === 'string' && value.trim() !== '');
+}
+
+/** What Antigravity's own tools call the command, the folder it runs in and the file they are about. */
+export function antigravityInput(rawInput: unknown): {
+  readonly command: string | undefined;
+  readonly folder: string | undefined;
+  readonly file: string | undefined;
+} {
+  const input = asRecord(rawInput);
+  return {
+    command: field(input, ['CommandLine', 'command_line', 'commandLine', 'command']),
+    folder: field(input, ['Cwd', 'cwd', 'WorkingDirectory', 'working_dir', 'workingDir']),
+    file: field(input, ['TargetFile', 'target_file', 'AbsolutePath', 'absolute_path', 'Path', 'File', 'DirectoryPath']),
+  };
+}
+
+/** A title may hold the command an execute tool runs, in backticks. */
+export function commandInTitle(title: string, kind: string | undefined): string | undefined {
+  const command = kind === 'execute' ? /`([^`]+)`/.exec(title)?.[1] : undefined;
+  return command?.trim() ? command : undefined;
+}
+
+/** How a finished step went; `undefined` while it is still running. */
+export function acpFinalStatus(status: string): 'done' | 'error' | 'cancelled' | undefined {
+  if (status === 'completed') return 'done';
+  if (status === 'failed' || status === 'error') return 'error';
+  if (status === 'cancelled' || status === 'canceled' || status === 'declined' || status === 'aborted') return 'cancelled';
+  return undefined;
+}
+
+export function acpToolResultChanged(prev: AcpToolCallState, next: AcpToolCallState): boolean {
+  return JSON.stringify([prev.content, prev.rawOutput]) !== JSON.stringify([next.content, next.rawOutput]);
 }
 
 export function mergeAcpToolCall(prev: AcpToolCallState | undefined, update: Record<string, unknown>): AcpToolCallState {
   const title = typeof update['title'] === 'string' ? update['title'].trim() : '';
+  const sent = typeof update['status'] === 'string' ? update['status'].trim().toLowerCase() : '';
+  // A finished step stays finished.
+  const reopens = prev !== undefined && acpFinalStatus(prev.status) !== undefined && acpFinalStatus(sent) === undefined;
+  const kind = typeof update['kind'] === 'string' && update['kind'] ? update['kind'] : prev?.kind;
   return {
-    title: title ? redactLocalText(title).slice(0, 200) : prev?.title ?? 'Tool activity',
-    kind: typeof update['kind'] === 'string' && update['kind'] ? update['kind'] : prev?.kind ?? 'tool',
+    status: reopens ? prev.status : sent || (prev?.status ?? 'in_progress'),
+    title: title || prev?.title,
+    label: title && title !== prev?.title ? title.slice(0, 200) : prev?.label ?? 'Tool activity',
+    kind,
     startedAt: prev?.startedAt ?? Date.now(),
+    rawInput: saysNothing(update['rawInput']) ? prev?.rawInput : update['rawInput'],
+    locations: update['locations'] ?? prev?.locations,
     content: update['content'] ?? prev?.content,
     rawOutput: update['rawOutput'] ?? prev?.rawOutput,
+    writes: joinWriteTargets(prev?.writes, writeTargets(update)),
+    shown: prev?.shown === true || (update['sessionUpdate'] ?? update['type']) === 'tool_call' || title !== '' || kind !== undefined,
   };
 }
 
-const MAX_LOCATE_BYTES = 2 * 1024 * 1024;
-
-/** Some agents send only the part of the file they changed: the line it starts at, once written. */
-function startLine(path: string, text: string, cwd: string): number {
-  const full = resolve(cwd, path);
-  if (!text || isAbsolute(displayPath(full, cwd))) return 1;
-  try {
-    const stat = statSync(full);
-    if (!stat.isFile() || stat.size > MAX_LOCATE_BYTES) return 1;
-    const written = readFileSync(full, 'utf8');
-    const at = written.indexOf(text);
-    return at > 0 ? written.slice(0, at).split('\n').length : 1;
-  } catch {
-    return 1;
-  }
+/** The files a step that has not run yet is about to change. */
+export function filesToEdit(call: AcpToolCallState): ReadonlySet<string> {
+  const { file } = antigravityInput(call.rawInput);
+  return new Set(call.kind === 'edit' ? [...call.writes.paths, ...(file ? [file] : [])] : []);
 }
 
-/** What a finished call gave back: the lines its edits changed, or its text. */
-export function acpToolOutput(call: AcpToolCallState, cwd: string): ToolOutput | undefined {
-  const files = (Array.isArray(call.content) ? call.content : []).flatMap((entry) => {
-    const c = asRecord(entry);
-    if (c?.['type'] !== 'diff' || typeof c['path'] !== 'string' || typeof c['newText'] !== 'string') return [];
-    const before = typeof c['oldText'] === 'string' ? c['oldText'] : '';
-    return [{
-      path: displayPath(c['path'], cwd),
-      hunks: diffText(before, c['newText'], before ? startLine(c['path'], c['newText'], cwd) : 1),
-    }];
+/** The changes of version 2 of the protocol come as the text `git diff` writes, with full paths. */
+function filesOfPatch(patch: string, cwd: string): readonly { readonly path: string; readonly hunks: string }[] {
+  return patch.split(/^(?=diff --git )/m).flatMap((section) => {
+    const [, removed, added] = /^--- (.+?)\t?\n\+\+\+ (.+?)\t?$/m.exec(section) ?? [];
+    const path = added === '/dev/null' ? removed : added;
+    return path ? [{ path: displayPath(path.replace(/^"(.*)"$/, '$1'), cwd), hunks: section.trimEnd() }] : [];
   });
-  const changed = diffOutput(files);
-  if (changed) return changed;
+}
+
+/**
+ * What is shown under a finished call: what has changed in the files, or else what it answered. Of a
+ * failed one only the answer is shown. `textBefore` looks up what was in a file before the call.
+ */
+export function acpToolOutput(
+  call: AcpToolCallState,
+  cwd: string,
+  textBefore: (path: string) => string | undefined = () => undefined,
+): ToolOutput | undefined {
   const text = extractAcpPlainText(call.content, MAX_TOOL_OUTPUT_KEPT_CHARS) || extractAcpPlainText(call.rawOutput, MAX_TOOL_OUTPUT_KEPT_CHARS);
-  return text ? { kind: 'text', text } : undefined;
+  if (acpFinalStatus(call.status) === 'error') return text ? { kind: 'text', text } : undefined;
+  const diffs = (Array.isArray(call.content) ? call.content : []).map(asRecord).filter((entry) => entry?.['type'] === 'diff');
+  const edits = diffs.flatMap((diff): Edit[] => {
+    const { path, oldText, newText } = diff ?? {};
+    if (typeof path !== 'string' || typeof newText !== 'string') return [];
+    return [{ path, before: typeof oldText === 'string' ? oldText : '', after: newText }];
+  });
+  const lines = linesOfEdits(edits, cwd, call.rawInput, textBefore);
+  const changed = diffOutput([
+    ...edits.map(({ path, before, after }, i) => ({
+      path: displayPath(path, cwd),
+      hunks: (lines[i]!.length > 0 ? lines[i]! : [0]).map((line) => diffText(before, after, line)).join('\n'),
+    })),
+    ...diffs.flatMap((diff) => {
+      const patch = asRecord(diff?.['patch'])?.['text'];
+      return typeof patch === 'string' ? filesOfPatch(patch, cwd) : [];
+    }),
+  ]);
+  if (changed) return changed;
+  if (text) return { kind: 'text', text };
+  return call.kind === 'edit' && acpFinalStatus(call.status) === 'done'
+    ? { kind: 'text', text: 'The agent did not say what it changed.' }
+    : undefined;
 }

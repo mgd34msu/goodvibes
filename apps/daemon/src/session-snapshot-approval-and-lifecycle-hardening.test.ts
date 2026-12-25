@@ -972,7 +972,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(agyStatus).toBeDefined();
     expect(agyStatus?.e2eTestingPaused).toBe(false);
     expect(agyStatus?.capabilities?.steer).toBe(true);
-    expect(agyStatus?.capabilities?.rollback).toBe(true);
+    expect(agyStatus?.capabilities?.rollback).toBe(false);
 
     // acp.agents.list exposes built-in discovered ACP presets alongside registered agents
     const acpList = await rpc<{

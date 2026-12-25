@@ -18,6 +18,7 @@ import {
   type SessionWorkspaceRoot,
   type TurnUsage,
 } from '@goodvibes/contracts';
+import { readApprovalExtra } from './approval-extra.ts';
 import {
   listAllSessionWorkspacesBySessionInDb,
   listSessionWorkspacesInDb,
@@ -377,6 +378,7 @@ function executeShellSnapshot(db: Database, timeoutMs: number): WorkerShellSnaps
       decision_reason: string | null;
       created_at: number;
       resolved_at: number | null;
+      extra_json: string | null;
     }>(db, "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC").map((r) => ({
       id: r.id,
       sessionId: r.session_id,
@@ -386,6 +388,7 @@ function executeShellSnapshot(db: Database, timeoutMs: number): WorkerShellSnaps
       riskClass: r.risk_class as ApprovalRecord['riskClass'],
       summary: r.summary,
       ...(r.detail ? { detail: r.detail } : {}),
+      ...readApprovalExtra(r.extra_json),
       status: r.status as ApprovalRecord['status'],
       ...(r.decision_reason ? { decisionReason: r.decision_reason } : {}),
       createdAt: r.created_at,

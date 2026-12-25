@@ -1,7 +1,9 @@
 import { join } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramChoice } from '@goodvibes/client-runtime';
 import {
+  type ApprovalRecord,
+  type ApprovalScope,
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
@@ -12,6 +14,7 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type PermissionMode,
+  type ProgramModels,
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
@@ -32,11 +35,28 @@ import {
 import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
+  formatQuestionLines,
+  isCommandWhileAsked,
   parsePluginNotifyEvent,
   parsePluginPromptAnswer,
   parsePluginPromptEvent,
+  QUESTION_HINT,
+  takeQuestionLine,
   type ParsedPluginPromptEvent,
+  type QuestionProgress,
 } from '../plugin-ui-events.ts';
+import {
+  effortItems,
+  loadPrograms,
+  pickedProgramModel,
+  programModelItems,
+  programOf,
+  programTitle,
+  REFRESH_ITEM,
+  setSessionEffort,
+  setSessionModel,
+  SIGN_IN_ITEM,
+} from '../program-models.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
@@ -64,7 +84,7 @@ import type { CliRunOptions } from './cmd-mcp.ts';
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
-  readonly scope: 'session' | 'workspace';
+  readonly scope: 'session' | 'workspace' | 'always';
   readonly armedAt: number;
   readonly expiresAt: number;
 }
@@ -118,6 +138,11 @@ export interface InlineReplSessionInput {
   readonly persistedHistory: readonly string[];
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+}
+
+/** Readline's own method for all it shows, which its types leave out. */
+function hasOutputMethod(rl: object): rl is { _writeToOutput: (text: string) => void } {
+  return '_writeToOutput' in rl && typeof rl._writeToOutput === 'function';
 }
 
 export async function runInlineReplSession(input: InlineReplSessionInput): Promise<number> {
@@ -267,6 +292,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   };
   const pendingPluginPrompts: ParsedPluginPromptEvent[] = [];
   const approvalShownAtById = new Map<string, number>();
+  const questionProgress: QuestionProgress = new Map();
+  /** The card being answered, when an external program asks a question with it. */
+  const openQuestionCard = (): ApprovalRecord | undefined => {
+    const shown = activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
+    return shown?.questions?.length ? shown : undefined;
+  };
   const renderPendingApprovalsForActiveSession = (): void => {
     const pending = activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId);
     if (pending.length === 0) return;
@@ -447,7 +478,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const queuedAccessibleLines: string[] = [];
     let processingAccessibleLine = false;
 
-    const completer = createInlineLineCompleter({ cwd, commands, slashMap, sshActive: Boolean(parsed.sshTarget) });
+    const completer = createInlineLineCompleter({
+      cwd,
+      commands,
+      slashMap,
+      sshActive: Boolean(parsed.sshTarget),
+      getApprovals: () => activeClient.getState().approvals,
+    });
 
     // In `--accessible` or `TERM=dumb` mode, disable Node readline terminal/ANSI output so screen readers
     // and dumb terminals never receive cursor-left/clear-line escape sequences.
@@ -466,6 +503,24 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
     repaintPromptFn = safePrompt;
+
+    const secretAsked = (): boolean => {
+      const card = openQuestionCard();
+      return Boolean(card?.questions?.[questionProgress.get(card.id)?.length ?? 0]?.secret);
+    };
+    // A secret answer is typed hidden; readline writes everything it shows through this one method.
+    if (hasOutputMethod(rl)) {
+      const writeEcho = rl._writeToOutput.bind(rl);
+      rl._writeToOutput = (text: string): void => {
+        if (!secretAsked() || rl.line.startsWith('/') || text === '\n' || text === '\r\n') {
+          writeEcho(text);
+          return;
+        }
+        const prompt = rl.getPrompt();
+        const typed = text.startsWith(prompt) ? text.slice(prompt.length) : text;
+        writeEcho(`${text.startsWith(prompt) ? prompt : ''}${'•'.repeat(typed.length)}`);
+      };
+    }
 
     const readAccessibleLine = (): Promise<string | null> => {
       if (queuedAccessibleLines.length > 0) {
@@ -530,6 +585,45 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     const liveHistory: string[] = [...persistedHistory];
 
+    const activeSession = (): SessionRecord => activeClient.getState().sessions.find((s) => s.id === state.activeSessionId) ?? session;
+
+    /** Offers the models an outside program lists: the last list when there is one, or else the one it gives now. */
+    const pickProgramModel = async (program: ProgramChoice, forceRefresh = false): Promise<void> => {
+      const answered = activeSession();
+      let list: ProgramModels | undefined;
+      let loadError: string | undefined;
+      await new Promise<void>((resolve) => {
+        void loadPrograms(activeClient, program, (next, isAsking) => {
+          list = next;
+          if (!isAsking || (!forceRefresh && next.models.length > 0)) resolve();
+        }, forceRefresh).catch((err: unknown) => {
+          loadError = err instanceof Error ? err.message : String(err);
+          resolve();
+        });
+      });
+      const picked = await invokePicker({
+        title: `${programTitle(program)}: models of your account`,
+        items: programModelItems(program, answered.model, list, false, loadError),
+        placeholder: 'Filter models...',
+        theme: getEffectiveTheme(),
+        out: writeInline,
+        accessible: inlineAccessible,
+      });
+      if (!picked) return;
+      if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
+      if (picked.id === SIGN_IN_ITEM) {
+        writeInline(`Sign in with /login ${program.driverId}\n`);
+        return;
+      }
+      const choice = pickedProgramModel(picked);
+      if (!choice) return;
+      await setSessionModel(activeClient, answered, choice.modelId);
+      printStatus();
+      writeInline(choice.modelId
+        ? `Session model set to "${sanitizeDisplayText(choice.modelId)}".\n`
+        : `${programTitle(program)} uses its own default model.\n`);
+    };
+
     const openInlineWorkspaceSummary = async (
       kind: WorkspaceModalKind,
       opts?: WorkspaceModalOptions,
@@ -580,6 +674,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             }).join('\n')}\n`);
       } else if (kind === 'model') {
         await runWithModalPaused(async () => {
+          const program = programOf(activeSession());
+          if (program) {
+            await pickProgramModel(program);
+            return;
+          }
           const catRes = await activeClient.call<{
             models: Array<{ id: string; provider: string; displayName?: string; available: boolean }>;
           }>('models.catalog', {}).catch(() => null);
@@ -612,8 +711,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             accessible: inlineAccessible,
           });
           if (picked) {
-            await activeClient.call('session.update', { sessionId: state.activeSessionId, model: picked.id });
-            await activeClient.call('settings.set', { key: 'model.default', value: picked.id }).catch(() => {});
+            await setSessionModel(activeClient, activeSession(), picked.id);
             printStatus();
             writeInline(`Session model set to "${sanitizeDisplayText(picked.id)}".\n`);
           }
@@ -837,7 +935,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (picked.id === '__modal:mcp') { await openInlineWorkspaceSummary('mcp'); return null; }
         if (picked.id === '__modal:setup') { await openInlineWorkspaceSummary('setup'); return null; }
         if (picked.id === '__modal:shortcuts') {
-          writeInline('Shortcuts: Ctrl+K Palette · Ctrl+R History · Shift+Tab Autonomy · Ctrl+O/F2 Fleet · y/a/w/n Approvals\n');
+          writeInline('Shortcuts: Ctrl+K Palette · Ctrl+R History · Shift+Tab Autonomy · Ctrl+O/F2 Fleet · y/a/w/A/n Approvals\n');
           return null;
         }
         if (picked.id === '__modal:autonomy') {
@@ -988,13 +1086,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (picked.id === '__modal:effort') {
           const effPicked = await invokePicker({
             title: 'Set Reasoning Effort',
-            items: REASONING_EFFORTS.map((e) => ({ id: e, label: e, category: 'Effort' })),
+            items: await effortItems(activeClient, activeSession()),
             theme: getEffectiveTheme(),
             out: writeInline,
             accessible: inlineAccessible,
           });
           if (effPicked) {
-            await activeClient.call('settings.set', { key: 'model.reasoningEffort', value: effPicked.id });
+            await setSessionEffort(activeClient, activeSession(), effPicked.id);
             writeInline(`Reasoning effort set to "${effPicked.id}".\n`);
           }
           return null;
@@ -1163,7 +1261,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let inlineKeypressSeq = 0;
     let pendingInlineScopeConfirm: {
       readonly approvalId: string;
-      readonly scope: 'session' | 'workspace';
+      readonly scope: 'session' | 'workspace' | 'always';
       readonly armedAt: number;
       readonly expiresAt: number;
     } | null = null;
@@ -1175,7 +1273,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const now = Date.now();
       const pasteRes = ch ? trackPasteFloodGuard(inlineKeyPasteGuard, now) : { dispatch: !inlineKeyPasteGuard.suspended, showHintNow: false };
       // Case-sensitive, grace-windowed, paste-burst-protected single-key approval resolution when
-      // composer line is empty and no plugin prompt is awaiting input. Persistent scopes (`a`/`w`) require 2-step confirm.
+      // composer line is empty and no plugin prompt is awaiting input. Persistent scopes (`a`/`w`/`A`) require 2-step confirm.
       const pendingApproval = activeClient.getState().approvals.find(
         (a) => a.sessionId === state.activeSessionId && !resolvingApprovalIds.has(a.id),
       );
@@ -1192,12 +1290,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         && pendingPluginPrompts.length === 0
         && !key.ctrl
         && !key.meta
-        && !key.shift
+        // A capital A is an answer only where the card offers always; otherwise it is text.
+        && (!key.shift || exactCh === 'A')
         && (rl.line === '' || rl.line === exactCh)
-        && (exactCh === 'y' || exactCh === 'a' || exactCh === 'w' || exactCh === 'n')
+        && !pendingApproval.questions?.length
+        && (exactCh === 'y' || exactCh === 'a' || exactCh === 'w' || exactCh === 'n'
+          || (exactCh === 'A' && approvalChoices(pendingApproval).includes('always')))
       ) {
         // Defer resolution to a microtask so synchronous multi-character paste chunks starting with
-        // `y`/`a`/`w`/`n` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
+        // `y`/`a`/`w`/`A`/`n` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
         const candidateApproval = pendingApproval;
         queueMicrotask(() => {
           if (
@@ -1211,8 +1312,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           ) {
             return;
           }
-          if (exactCh === 'a' || exactCh === 'w') {
-            const targetScope: 'session' | 'workspace' = exactCh === 'a' ? 'session' : 'workspace';
+          const wanted = exactCh === 'y' ? 'once' : exactCh === 'a' ? 'session' : exactCh === 'w' ? 'workspace' : exactCh === 'A' ? 'always' : undefined;
+          if (wanted && !approvalChoices(candidateApproval).includes(wanted)) {
+            rl.write(null, { ctrl: true, name: 'u' });
+            writeInline(`\n${unofferedApprovalText(candidateApproval, wanted)}\n`);
+            safePrompt();
+            return;
+          }
+          if (wanted && wanted !== 'once') {
+            const targetScope = wanted;
+            const lasting = targetScope === 'always' ? 'lasting' : `persistent ${targetScope}`;
             const confirmNow = Date.now();
             const curConfirm = pendingInlineScopeConfirm;
             const sameArmed =
@@ -1228,7 +1337,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
                 expiresAt: confirmNow + 5_000,
               };
               rl.write(null, { ctrl: true, name: 'u' });
-              writeInline(`\nPress "${exactCh}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(candidateApproval.toolName)}" (n to deny).\n`);
+              writeInline(`\nPress "${exactCh}" again within 5s to confirm ${lasting} approval for "${sanitizeDisplayText(candidateApproval.toolName)}" (n to deny).\n`);
               safePrompt();
               return;
             }
@@ -1240,12 +1349,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           pendingInlineScopeConfirm = null;
           resolvingApprovalIds.add(candidateApproval.id);
           rl.write(null, { ctrl: true, name: 'u' });
-          void activeClient.call('approval.resolve', {
+          void activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
             approvalId: candidateApproval.id,
             approved: exactCh !== 'n',
-            ...(exactCh === 'a' ? { scope: 'session' } : exactCh === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
-          }).then(() => {
-            writeInline(`\nResolved approval ${candidateApproval.id} (${exactCh === 'n' ? 'denied' : 'approved'}).\n`);
+            scope: wanted ?? 'once',
+          }).then((res) => {
+            writeInline(`\nResolved approval ${candidateApproval.id} (${exactCh === 'n' ? 'denied' : approvedText(res?.scope).toLowerCase()}).\n`);
             safePrompt();
           }).catch((err) => {
             writeInlineErr(`\nApproval error: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -1335,6 +1444,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     // Redact sensitive slash command args immediately in readline history and persist
     rl.on('history', (history) => {
+      if (history[0] && secretAsked() && !isCommandWhileAsked(history[0])) {
+        history.shift();
+        return;
+      }
       if (history[0]) {
         const clean = redactCommandLineForHistory(history[0], slashMap);
         history[0] = clean;
@@ -1357,7 +1470,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
       if (cur?.status === 'running' || cur?.status === 'waiting_approval' || Boolean(cur?.activeTurnId)) {
         void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch(() => {});
-        writeInline('\n[Interrupted active turn]\n');
+        writeInline(cur?.driverId === 'native'
+          ? '\n[Interrupted active turn]\n'
+          : '\n[Stopping. Press Ctrl+C again to end the program at once.]\n');
         safePrompt();
       } else {
         rl.close();
@@ -1392,6 +1507,30 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         }
         if (pendingPluginPrompts.length > 0) {
           writeInline(`\n${formatPluginPromptLines(pendingPluginPrompts[0]!)}\n`);
+        }
+        safePrompt();
+        return;
+      }
+      const card = openQuestionCard();
+      if (card && !isCommandWhileAsked(line)) {
+        const step = takeQuestionLine(card, questionProgress, line);
+        if (step.kind === 'invalid') {
+          writeInline(`${step.reason}\n`);
+        } else if (step.kind === 'next') {
+          const index = questionProgress.get(card.id)?.length ?? 0;
+          writeInline(`\n${formatQuestionLines(card.questions![index]!, index, card.questions!.length).join('\n')}\n${QUESTION_HINT}\n`);
+        } else {
+          try {
+            await activeClient.call('approval.resolve', {
+              approvalId: card.id,
+              approved: step.approved,
+              ...(step.answers ? { answers: step.answers } : {}),
+            });
+            approvalShownAtById.delete(card.id);
+            writeInline(step.approved ? '[Answer sent]\n' : '[Question declined]\n');
+          } catch (err) {
+            writeInlineErr(`Answer failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          }
         }
         safePrompt();
         return;

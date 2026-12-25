@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexAgentDriver, type CodexSubprocessLike } from './index.ts';
 
-describe('driver-codex rollback & clean EOF reaping guards', () => {
-  test('rollback() decrements completedTurns and clean stdout EOF reaps child', async () => {
+describe('driver-codex maxTurns & clean EOF reaping guards', () => {
+  test('maxTurns refuses a further turn and clean stdout EOF reaps child', async () => {
     const work = mkdtempSync(join(tmpdir(), 'gv-codex-rb-'));
     const enc = new TextEncoder();
     let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -27,7 +27,6 @@ describe('driver-codex rollback & clean EOF reaping guards', () => {
                 const msg = JSON.parse(line) as { id?: number; method?: string };
                 if (msg.method === 'initialize') emit({ jsonrpc: '2.0', id: msg.id, result: {} });
                 else if (msg.method === 'thread/start') emit({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_1' } } });
-                else if (msg.method === 'thread/rollback') emit({ jsonrpc: '2.0', id: msg.id, result: {} });
                 else if (msg.method === 'turn/start') {
                   turnCounter += 1;
                   const tid = `turn_${turnCounter}`;
@@ -52,13 +51,12 @@ describe('driver-codex rollback & clean EOF reaping guards', () => {
     });
 
     try {
-      const sess = await driver.startSession({ sessionId: 's-cx-rb', cwd: work, maxTurns: 1 });
+      const sess = await driver.startSession({ sessionId: 's-cx-rb', cwd: work, maxTurns: 2 });
       const cb = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
 
-      // Complete 1 turn -> maxTurns(1) reached -> rollback(1) decrements completedTurns -> next turn succeeds!
+      // Two turns complete -> maxTurns(2) reached -> the third is refused
       await sess.sendTurn('turn 1', cb, new AbortController().signal);
-      expect(await sess.rollback?.(1)).toBe(true);
-      await sess.sendTurn('turn 2 after rollback', cb, new AbortController().signal);
+      await sess.sendTurn('turn 2', cb, new AbortController().signal);
       await expect(sess.sendTurn('turn 3 exceeds maxTurns', cb, new AbortController().signal)).rejects.toThrow(/maxTurns/i);
 
       // Clean stdout EOF without process exit MUST reap child gracefully

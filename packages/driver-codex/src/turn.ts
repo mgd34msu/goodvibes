@@ -1,0 +1,164 @@
+/** One reply of Codex, from the message to its end, put together from the notices about it. */
+import { randomUUID } from 'node:crypto';
+import {
+  isRateLimitOrQuotaError,
+  readTaskList,
+  showTaskList,
+  type DriverTurnCallbacks,
+  type DriverTurnResult,
+  type DriverTurnUsage,
+} from '@goodvibes/driver-core';
+import { codexErrorText } from './app-server.ts';
+import { codexChangedFiles } from './approval-card.ts';
+import { record, words, type Fields } from './fields.ts';
+import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } from './tool-display.ts';
+import { isCodexLimitError, type CodexAccountLimits } from './usage-limits.ts';
+
+const MAX_REPLY_CHARS = 4 * 1024 * 1024;
+
+/** With its reply, stopped by the user, or with an error. */
+export type CodexTurnEnd = 'done' | 'cancelled' | Error;
+
+export class CodexTurn {
+  /** Aborted when the turn ends or is being stopped: its cards close. */
+  readonly over = new AbortController();
+  /** The files of each change by its item: the request to make it does not name them. */
+  readonly changedFiles = new Map<string, string>();
+  readonly result: Promise<DriverTurnResult>;
+  /** Resolves when Codex has given the turn its id, without which it cannot be stopped. */
+  readonly named: Promise<void>;
+  /** Set while the turn is being stopped, and what it then ends as. */
+  stopping: { readonly as: 'cancelled' | Error; readonly finished: Promise<void> } | undefined;
+
+  private givenId: string | undefined;
+  private readonly naming = Promise.withResolvers<void>();
+  private readonly settling = Promise.withResolvers<DriverTurnResult>();
+  private content = '';
+  private usage: DriverTurnUsage | undefined;
+  /** The last error Codex does not get over by itself; the end of the turn can say less. */
+  private lastError: { readonly reason: string | undefined; readonly isLimit: boolean } | undefined;
+
+  constructor(
+    readonly callbacks: DriverTurnCallbacks,
+    private readonly cwd: string,
+  ) {
+    this.result = this.settling.promise;
+    this.named = this.naming.promise;
+  }
+
+  get id(): string | undefined {
+    return this.givenId;
+  }
+
+  name(id: string | undefined): void {
+    this.givenId ??= id;
+    this.naming.resolve();
+  }
+
+  /** What the user's side does with a report must not end the reply. */
+  tell(report: (callbacks: DriverTurnCallbacks) => void): void {
+    try {
+      report(this.callbacks);
+    } catch {
+      // Its own affair.
+    }
+  }
+
+  settle(end: CodexTurnEnd): void {
+    this.over.abort();
+    this.naming.resolve();
+    if (end instanceof Error) this.settling.reject(end);
+    else this.settling.resolve({ content: this.content, cancelled: end === 'cancelled', ...(this.usage ? { usage: this.usage } : {}) });
+  }
+
+  noteUsage(usage: DriverTurnUsage): void {
+    this.usage = usage;
+    this.tell((callbacks) => { callbacks.onUsage?.(usage); });
+  }
+
+  /** The files of a change that has begun, in this thread or a helper's. */
+  noteChangedFiles(item: Fields): void {
+    const files = item['type'] === 'fileChange' ? codexChangedFiles(item) : undefined;
+    if (files) this.changedFiles.set(String(item['id']), files);
+  }
+
+  note(method: string, params: Fields): void {
+    switch (method) {
+      case 'item/agentMessage/delta': {
+        const { delta } = params;
+        if (typeof delta !== 'string' || !delta) return;
+        this.content += delta.slice(0, MAX_REPLY_CHARS - this.content.length);
+        this.tell((callbacks) => { callbacks.onDelta(delta); });
+        return;
+      }
+      case 'item/started':
+        this.onItemStart(record(params['item']) ?? params);
+        return;
+      case 'item/completed':
+        this.onItemEnd(record(params['item']) ?? params);
+        return;
+      case 'turn/plan/updated':
+        this.tell((callbacks) => { showTaskList(callbacks, 'tasks', readTaskList(params['plan']) ?? []); });
+        return;
+      case 'error':
+        this.onError(record(params['error']), params['willRetry'] === true);
+    }
+  }
+
+  /** How the turn has ended, as Codex says it. */
+  endOf(params: Fields, limits: CodexAccountLimits): CodexTurnEnd {
+    const ended = record(params['turn']) ?? params;
+    const status = ended['status'] ?? params['status'];
+    if (status === 'interrupted' || status === 'cancelled') return 'cancelled';
+    if (status !== 'failed') return 'done';
+    const error = ended['error'] ?? params['error'];
+    const reason = this.lastError?.reason ?? words(error) ?? words(record(error)?.['message']) ?? 'Codex could not answer and did not say why.';
+    const isLimit = this.lastError?.isLimit || isCodexLimitError(record(error)) || isRateLimitOrQuotaError(reason);
+    return isLimit ? limits.reachedError(codexErrorText(reason)) : new Error(codexErrorText(reason));
+  }
+
+  private onItemStart(item: Fields): void {
+    const type = String(item['type'] ?? 'tool');
+    if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('running'); });
+    this.noteChangedFiles(item);
+    if (!isCodexWorkItem(type)) return;
+    this.tell((callbacks) => {
+      callbacks.onToolCall({
+        callId: String(item['id'] ?? randomUUID()),
+        toolName: type,
+        label: codexItemLabel(item, this.cwd),
+        status: 'running',
+        startedAt: Date.now(),
+      });
+    });
+  }
+
+  private onItemEnd(item: Fields): void {
+    const type = String(item['type'] ?? 'tool');
+    if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('done'); });
+    const callId = String(item['id'] ?? '');
+    if (!callId || !isCodexWorkItem(type)) return;
+    const status = item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done';
+    const { detail, error } = codexItemOutcome(item);
+    this.tell((callbacks) => {
+      void callbacks.onToolResult(callId, status, detail, error, codexItemOutput(item, this.cwd));
+    });
+  }
+
+  private onError(error: Fields | undefined, willRetry: boolean): void {
+    const message = words(error?.['message']);
+    const reason = words(error?.['additionalDetails']) ?? message;
+    if (!willRetry) {
+      this.lastError = { reason, isLimit: isCodexLimitError(error) };
+      return;
+    }
+    // Codex counts at the end of its text: "Reconnecting... 2/5".
+    const [attempt, maxAttempts] = (message?.split(' ').at(-1)?.split('/') ?? []).map(Number);
+    this.tell((callbacks) => {
+      callbacks.onRetry?.({
+        ...(attempt && maxAttempts ? { attempt, maxAttempts } : {}),
+        reason: reason ?? 'no reason given',
+      });
+    });
+  }
+}

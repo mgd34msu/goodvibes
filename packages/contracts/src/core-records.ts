@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
+import { DRIVER_IDS, REASONING_EFFORTS } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
 
@@ -7,18 +8,7 @@ import { MessagePartSchema } from './transcript.ts';
 // Core Enumerations
 // ---------------------------------------------------------------------------
 
-export const DRIVER_IDS = [
-  'native',
-  'claude-code',
-  'codex',
-  'opencode',
-  'muse',
-  'acp',
-  'antigravity',
-] as const;
-
 export const DriverIdSchema = z.enum(DRIVER_IDS);
-export type DriverId = z.infer<typeof DriverIdSchema>;
 
 export const PERMISSION_MODES = ['ask', 'jev-decides', 'plan', 'just-vibes', 'yolo'] as const;
 export const PermissionModeSchema = z.enum(PERMISSION_MODES);
@@ -151,7 +141,6 @@ export const APPROVAL_SCOPES = ['once', 'session', 'workspace', 'always'] as con
 export const ApprovalScopeSchema = z.enum(APPROVAL_SCOPES);
 export type ApprovalScope = z.infer<typeof ApprovalScopeSchema>;
 
-export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'max'] as const;
 export const ReasoningEffortSchema = z.enum(REASONING_EFFORTS);
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
@@ -165,8 +154,10 @@ export const AttachmentRecordSchema = z.object({
   sizeBytes: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES),
   dataBase64: z.string().max(MAX_ATTACHMENT_BASE64_CHARS).optional(),
   path: z.string().max(4096).optional(),
+  /** A file with the text of an Office document. */
+  textPath: z.string().max(4096).optional(),
 });
-export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
+export type AttachmentRecord= z.infer<typeof AttachmentRecordSchema>;
 
 export const TurnUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative(),
@@ -306,6 +297,51 @@ export const QueuedMessageRecordSchema = z.object({
 });
 export type QueuedMessageRecord = z.infer<typeof QueuedMessageRecordSchema>;
 
+export const APPROVAL_DETAIL_KINDS = ['command', 'files', 'input', 'permissions'] as const;
+export const ApprovalDetailKindSchema = z.enum(APPROVAL_DETAIL_KINDS);
+export type ApprovalDetailKind = z.infer<typeof ApprovalDetailKindSchema>;
+
+/** A question an external program asks the user. */
+export const ApprovalQuestionSchema = z.object({
+  header: z.string().optional(),
+  question: z.string(),
+  options: z.array(z.object({ label: z.string(), description: z.string().optional() })),
+  multiSelect: z.boolean().optional(),
+  allowText: z.boolean().optional(),
+  secret: z.boolean().optional(),
+  required: z.boolean().optional(),
+  /** The least and greatest number of choices of an answer that is given. */
+  minSelections: z.number().int().positive().optional(),
+  maxSelections: z.number().int().positive().optional(),
+});
+export type ApprovalQuestion = z.infer<typeof ApprovalQuestionSchema>;
+
+/** How many choices a question takes, when it says. */
+export function choiceLimitText({ minSelections: min, maxSelections: max }: ApprovalQuestion): string | undefined {
+  if (min !== undefined && max !== undefined) return min === max ? `Choose ${min}.` : `Choose ${min} to ${max}.`;
+  if (min !== undefined) return `Choose at least ${min}.`;
+  return max !== undefined ? `Choose at most ${max}.` : undefined;
+}
+
+/** Why an answer cannot be sent; nothing when it can. A typed answer counts as one choice. */
+export function answerProblem(
+  question: ApprovalQuestion,
+  answer: { readonly options: readonly number[]; readonly text?: string | undefined },
+): string | undefined {
+  const count = answer.options.length + (answer.text ? 1 : 0);
+  if (count === 0) return question.required === false ? undefined : 'Answer every question or decline.';
+  return count < (question.minSelections ?? 0) || count > (question.maxSelections ?? count)
+    ? choiceLimitText(question)
+    : undefined;
+}
+
+/** The answer to one question: the positions of the chosen options, and typed text. */
+export const ApprovalAnswerSchema = z.object({
+  options: z.array(z.number().int().nonnegative()),
+  text: z.string().optional(),
+});
+export type ApprovalAnswer = z.infer<typeof ApprovalAnswerSchema>;
+
 export const ApprovalRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
@@ -320,6 +356,18 @@ export const ApprovalRecordSchema = z.object({
   detectedDestinations: z.array(z.string()).optional(),
   /** What an answer for the session, the workspace or always covers, in a few words. */
   covers: z.string().optional(),
+  /** The program that asks, and its subagent if known. */
+  askedBy: z.string().optional(),
+  /** The program's own reason. */
+  reason: z.string().optional(),
+  folder: z.string().optional(),
+  /** What `detail` holds. */
+  detailKind: ApprovalDetailKindSchema.optional(),
+  /** The answers that work for this card. */
+  scopes: z.array(ApprovalScopeSchema).optional(),
+  /** On a resolved record, the scope that was applied. */
+  scope: ApprovalScopeSchema.optional(),
+  questions: z.array(ApprovalQuestionSchema).optional(),
   status: z.enum(['pending', 'approved', 'denied']),
   decisionReason: z.string().optional(),
   createdAt: z.number().int(),

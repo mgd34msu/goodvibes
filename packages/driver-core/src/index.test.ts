@@ -5,7 +5,7 @@ import {
   DriverRegistry,
   inferProviderFamily,
   NdjsonLineBuffer,
-  sanitizeSubscriptionCliEnv,
+  buildProgramEnv,
   type AgentDriver,
   type DriverSession,
 } from './index.ts';
@@ -49,32 +49,30 @@ describe('driver-core routing and anti-ban guards', () => {
   test('refuses cross-vendor subscription routing to protect accounts from bans', () => {
     expect(() => assertDriverModelCompatible('claude-code', 'google/gemini-2.5-pro')).toThrow(/Refused to route/);
     expect(() => assertDriverModelCompatible('codex', 'anthropic/claude-sonnet-4')).toThrow(/Refused to route/);
-    expect(() => assertDriverModelCompatible('antigravity', 'openai/gpt-4.1')).toThrow(/Refused to route/);
+    expect(() => assertDriverModelCompatible('antigravity', 'openai/gpt-4.1')).not.toThrow();
     expect(() => assertDriverModelCompatible('muse', 'anthropic/claude-opus-4')).toThrow(/Refused to route/);
     expect(() => assertDriverModelCompatible('native', 'anthropic/claude-sonnet-4')).not.toThrow();
   });
 
-  test('sanitizes ambient API keys and proxy URLs while preserving HOME', () => {
-    const clean = sanitizeSubscriptionCliEnv(
+  test('keeps the user\'s API keys, addresses and HOME in a program\'s environment', () => {
+    const env = buildProgramEnv(
       {
         HOME: '/home/operator',
         PATH: '/usr/bin',
-        ANTHROPIC_API_KEY: 'sk-ant-bad',
+        ANTHROPIC_API_KEY: 'anthropic-key-placeholder',
         ANTHROPIC_BASE_URL: 'https://proxy.example',
-        OPENAI_API_KEY: 'sk-openai-bad',
-        GEMINI_API_KEY: 'gem-bad',
+        META_API_KEY: 'meta-key-placeholder',
         CLAUDECODE: '1',
       },
       ['META_API_KEY'],
       { CLAUDE_CODE_ENTRYPOINT: 'goodvibes' },
     );
-    expect(clean['HOME']).toBe('/home/operator');
-    expect(clean['CLAUDE_CODE_ENTRYPOINT']).toBe('goodvibes');
-    expect(clean['ANTHROPIC_API_KEY']).toBeUndefined();
-    expect(clean['ANTHROPIC_BASE_URL']).toBeUndefined();
-    expect(clean['OPENAI_API_KEY']).toBeUndefined();
-    expect(clean['GEMINI_API_KEY']).toBeUndefined();
-    expect(clean['CLAUDECODE']).toBeUndefined();
+    expect(env['HOME']).toBe('/home/operator');
+    expect(env['CLAUDE_CODE_ENTRYPOINT']).toBe('goodvibes');
+    expect(env['ANTHROPIC_API_KEY']).toBe('anthropic-key-placeholder');
+    expect(env['ANTHROPIC_BASE_URL']).toBe('https://proxy.example');
+    expect(env['META_API_KEY']).toBeUndefined();
+    expect(env['CLAUDECODE']).toBeUndefined();
   });
 
   test('buffers chunked NDJSON lines cleanly', () => {

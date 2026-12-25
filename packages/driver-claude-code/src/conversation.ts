@@ -1,0 +1,1650 @@
+/** One conversation with Claude Code: its program, the turns, and what is needed to go on with it later. */
+import { randomUUID, type UUID } from 'node:crypto';
+import type { EffortLevel, HookCallback, McpServerStatus, Options } from '@anthropic-ai/claude-agent-sdk';
+import { unrefTimer, type AttachmentRecord } from '@goodvibes/contracts';
+import {
+  assertDriverModelCompatible,
+  buildConciseHarnessAppendPrompt,
+  createStderrRingBuffer,
+  doneOrAborted,
+  drainStream,
+  formatHandoffPrefix,
+  isListedModel,
+  isRateLimitOrQuotaError,
+  limitResetText,
+  lostWorkNote,
+  MAX_KEPT_TURNS,
+  offeredEffort,
+  PROGRAM_STOP_GRACE_MS,
+  programCommand,
+  programIdentity,
+  readOnlyFoldersNote,
+  readTaskList,
+  sanitizeDriverErrorText,
+  sanitizeMcpServers,
+  sessionAutonomyLevel,
+  showTaskList,
+  SteerNotPossibleError,
+  SteerNotSentError,
+  STOPPED_ON_FAILURE_NOTE,
+  type DriverAttachedSize,
+  type DriverBackgroundWork,
+  type DriverCommand,
+  type DriverResumeState,
+  type DriverSession,
+  type DriverSessionOptions,
+  type DriverTurnCallbacks,
+  type DriverTurnResult,
+  type DriverTurnUsage,
+  type DriverUsageLimits,
+  type StderrRingBuffer,
+} from '@goodvibes/driver-core';
+import { stopChildGracefully } from '@goodvibes/sandbox';
+import { asPlainRecord, plainRecords } from './approval-guard.ts';
+import { ClaudeBackgroundWork } from './background-work.ts';
+import { claudeCommands, claudeLimitName, EFFORT_LEVELS, listedClaudeModel, normalizeClaudeResetsAt } from './capabilities.ts';
+import { openClaudeQuery, type ClaudeQuery, type ClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
+import { claudeResumePoint, hasUnseenMessages, readClaudeHistory, type ClaudeResumePoint } from './history.ts';
+import {
+  adoptClaudeTaskList,
+  answeredWithin,
+  claudeMcpServers,
+  startClaude,
+  takesServersAtStart,
+  taskListOf,
+  timedOutConnecting,
+  waitsForMcpAsTheUserSays,
+  type ClaudeMcpServers,
+  type SlowMcpServers,
+} from './launch.ts';
+import { claudeProjectsDir, findClaudeTranscript, undoRemovedNotes } from './memory-notes.ts';
+import { claudeModeForLevel, forbiddenClaudeModes, type ClaudePermissionMode } from './mode-limits.ts';
+import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
+import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
+import { claudeSettingsVariables } from './claude-settings.ts';
+import { SteerMoves } from './steer-moves.ts';
+import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
+import { claudeToolLabel, claudeToolOutput } from './tool-display.ts';
+
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+/** How long Claude has to end a stopped reply before its program is closed anyway. */
+const STOP_WAIT_MS = 10_000;
+/** How long a request may go without any answer. */
+const SILENCE_MS = 10 * 60_000;
+const SWITCH_TIMEOUT_MS = 10_000;
+const RENAME_TIMEOUT_MS = 10_000;
+const MCP_STATUS_TIMEOUT_MS = 2_000;
+const STDERR_TIMEOUT_MS = 1_000;
+const NOTHING_ATTACHED: DriverAttachedSize = { bytes: 0, pages: 0 };
+const NO_CONVERSATION = 'No conversation found with session ID:';
+const NO_MESSAGE = 'No message found with message.uuid of:';
+
+type Frame = Readonly<Record<string, unknown>>;
+
+export interface ClaudeConversationSetup {
+  readonly sdk: ClaudeSdk;
+  readonly bin: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly spawn: ClaudeSpawnFn;
+  readonly session: DriverSessionOptions;
+  readonly resumeSessionId: string | undefined;
+  readonly isNonOwnerSession: boolean;
+  /** The session's other folders. */
+  readonly extraRoots: readonly string[];
+  readonly slowServers: SlowMcpServers;
+  /** MCP servers the user was already told about, so that a program that starts again does not repeat it. */
+  readonly toldAboutServers: Set<string>;
+  /**
+   * Work the user has stopped, by session, until Claude has a message that says so. The stored state of
+   * the conversation does not have it: what is listed there GoodVibes takes up again by itself.
+   */
+  readonly stoppedWork: Map<string, readonly DriverBackgroundWork[]>;
+  /** Keeps a limit Claude reports; the answer is all that is known of them now. */
+  readonly noteLimit: (info: Frame) => DriverUsageLimits | undefined;
+}
+
+/** A started `claude`, from before it runs until it has ended. */
+interface Running {
+  claude: ClaudeQuery | undefined;
+  readonly abort: AbortController;
+  readonly stderr: StderrRingBuffer;
+  stderrRead: Promise<void>;
+  readonly isResumed: boolean;
+  /** Whether it can take messages; `false` when it ended first. */
+  readonly ready: Promise<boolean>;
+  settleReady: (isReady: boolean) => void;
+  isReady: boolean;
+  /** It answers, so that what is written to it is with it. A Stop before that ends it. */
+  heard: boolean;
+  /** It has sent something of the conversation. */
+  hasAnswered: boolean;
+  isInitSeen: boolean;
+  version: string | undefined;
+  /** The model it started with, and which program file it is. */
+  model: string | undefined;
+  identity: Promise<string | undefined>;
+  /** Whether it suggests what to say next, which it is told when it starts. */
+  readonly suggests: boolean;
+  openedMode: ClaudePermissionMode;
+  mode: string;
+  servers: ClaudeMcpServers;
+  serversInBackground: readonly string[];
+  mustCheckServers: boolean;
+  /** It was given the earlier conversation. */
+  hasHandoff: boolean;
+  readonly sentUuids: Set<string>;
+  /** Messages of the conversation this program wrote or was given. */
+  readonly knownUuids: Set<string>;
+  transcript: string | undefined;
+  /** What it has shown about the ids of the messages sent to it. */
+  repeatsIds: boolean;
+  repeatsIdsBeforeResult: boolean;
+  /** Work of its own: what it left running, and a turn it began by itself. */
+  readonly work: ClaudeBackgroundWork;
+  ownTurn: boolean;
+  isStoppedByUser: boolean;
+}
+
+interface Steer extends ClaudePrompt {
+  readonly isTyped: boolean;
+  readonly size: DriverAttachedSize;
+}
+
+interface TokenCounts {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number | undefined;
+}
+
+/** A turn that is being stopped. It is over only once its program is gone. */
+interface Stopping {
+  /** Why GoodVibes gives the reply up; without one the user stopped it. */
+  readonly failure: Error | undefined;
+  /** Ends the wait for the end of the reply. */
+  timer: ReturnType<typeof setTimeout> | undefined;
+  usage: DriverTurnUsage | undefined;
+}
+
+interface Turn extends TokenCounts {
+  readonly callbacks: DriverTurnCallbacks;
+  readonly signal: AbortSignal;
+  /** Aborted only when the turn is stopped, not when its reply ends. */
+  readonly stopped: AbortController;
+  stopping: Stopping | undefined;
+  /** Resolved when the turn has its result. */
+  readonly over: Promise<void>;
+  running: Running | null;
+  promptWritten: boolean;
+  output: string;
+  outputTruncated: boolean;
+  sawStreamDelta: boolean;
+  costUsd?: number | undefined;
+  lastAssistantError?: string | undefined;
+  readonly prompt: string;
+  promptUuid: UUID;
+  /** Set once a frame says it answers this turn's prompt or a steer. */
+  promptSeen: boolean;
+  /** Frames that may belong to another turn, until the prompt's id is seen. */
+  heldFrames: Frame[];
+  readonly steerUuids: Set<string>;
+  /** Steers Claude has not read yet, by id. */
+  readonly pendingSteers: Map<string, Steer>;
+  readonly resentSteers: Set<string>;
+  /** Token counts of earlier results of this turn, when it went on to answer a steer. */
+  heldUsage: TokenCounts | undefined;
+  separatorDue: boolean;
+  segmentHasText: boolean;
+  /** When each tool call started, by its id. */
+  readonly toolCallStarts: Map<string, number>;
+  /** Calls that change Claude's task list, until they have ended. */
+  readonly taskCalls: Map<string, { readonly name: string; readonly input: unknown }>;
+  readonly moves: SteerMoves;
+  /** What Claude Code has said besides the reply. */
+  readonly notices: Set<string>;
+  silence: ReturnType<typeof setTimeout> | undefined;
+  /** This turn in the conversation, and the last message in it that is not only thinking. */
+  readonly point: { readonly messageId: string; nativeId: string };
+  resumableId: string;
+  readonly onAbort: () => void;
+  readonly settle: (result: DriverTurnResult | Error) => void;
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined;
+}
+
+/** Why Claude Code sends a request again. */
+function retryReason(frame: Frame): string {
+  const { error, error_status: status } = frame;
+  const kind = typeof error === 'string' && error !== 'unknown' ? error.replaceAll('_', ' ') : 'request failed';
+  return typeof status === 'number' ? `${kind} (HTTP ${status})` : kind;
+}
+
+function isolated(tell: () => void): void {
+  try {
+    tell();
+  } catch {
+    // What GoodVibes does with an update must not end the conversation.
+  }
+}
+
+/** The model as Claude Code takes it: an id of its own list unchanged, any other one without the model provider's name. */
+export function normalizeClaudeModelId(raw: string): string | undefined {
+  if (isListedModel('claude-code', raw)) return raw;
+  const cleaned = raw.trim().replace(/^anthropic[/:]/i, '').trim();
+  if (cleaned.startsWith('-')) {
+    throw new Error(`Invalid Claude model ID "${raw}": model ID must not start with "-"`);
+  }
+  return cleaned || undefined;
+}
+
+/** The messages a frame belongs to, by the ids they were sent with: a single one, or several Claude read together. */
+function answeredMessages({ user_message_uuids: several, user_message_uuid: one }: Frame): readonly string[] {
+  const ids: readonly unknown[] = Array.isArray(several) ? several : [one];
+  return ids.filter((id) => typeof id === 'string');
+}
+
+function claudeEffort(level: string | undefined): EffortLevel | undefined {
+  const offered = offeredEffort(level, EFFORT_LEVELS);
+  return EFFORT_LEVELS.find((known) => known === offered);
+}
+
+/** `/home/me/x` is no command, though it begins like one. Taken for one, the message would wait for the next turn. */
+const STARTS_WITH_PATH = /^\/[^\s/]*\//u;
+
+export class ClaudeConversation implements DriverSession {
+  readonly driverId = 'claude-code' as const;
+  readonly hasInstructions = true;
+  readonly sessionId: string;
+
+  private running: Running | null = null;
+  private turn: Turn | null = null;
+  private closed = false;
+  private closing: Promise<void> | undefined;
+  /** Set while a program that was closed is still ending. It holds the conversation until it is gone. */
+  private ending: Promise<void> | null = null;
+  /** The programs `ending` waits for. */
+  private readonly endingPrograms = new Set<ClaudeQuery['child']>();
+  private readonly sessionAbort = new AbortController();
+
+  private claudeSessionId: string | undefined;
+  /** The turns of the conversation, oldest first; `nativeId` is the last message of the turn's reply, empty without one. */
+  private turnPoints: ReadonlyArray<Turn['point']>;
+  /** Turns before the first of these are no longer known. */
+  private readonly hasForgottenTurns: boolean;
+  /** Where a rewound conversation goes on, until Claude has answered there. */
+  private resumeAt: string | undefined;
+  /** Claude reports the cost of the whole conversation with each result; a turn cost the difference. */
+  private lastTotalCostUsd: number | undefined;
+  private budget: ClaudeAttachmentBudget;
+  private title: string | undefined;
+  /** The title Claude Code has for the conversation. */
+  private appliedTitle: string | undefined;
+  /** What a new conversation is told, should this one turn out to be gone. */
+  private readonly history: NonNullable<DriverSessionOptions['history']>[number][] = [];
+  private handoffPrefix: string;
+
+  private model: string | undefined;
+  private effort: EffortLevel | undefined;
+  private knownCommands: readonly DriverCommand[] | undefined;
+  /** The models of the account, as the program said them when it started. */
+  private accountModels: unknown;
+  private tasks: ClaudeTasks | undefined;
+  /** Claude Code's own work asks after the reply has ended: the last turn's callbacks take it. */
+  private lastCallbacks: DriverTurnCallbacks | null = null;
+  /** The prompt Claude Code has once it answers. */
+  private awaitingRead: DriverTurnCallbacks | null = null;
+  private heardAt = 0;
+  /** Why the program does not have the level's own mode, until a turn has said so. */
+  private modeWarning: string | undefined;
+  private saidModeWarning: string | undefined;
+  /** Plans already added to a reply, by tool use. */
+  private readonly shownPlans = new Set<string>();
+  /** Questions of MCP servers with a yes for the whole conversation. */
+  private readonly sessionAnswers = new Set<string>();
+  /** Work that ended with a program, until Claude has a message that says so. */
+  private lostWork: readonly DriverBackgroundWork[];
+  /** What the message that is being read says of it. */
+  private toldLostWork: readonly DriverBackgroundWork[] = [];
+  /** GoodVibes ended the last reply because it could not go on, which Claude takes for the user's Stop. */
+  private stoppedOnFailure: boolean;
+  /** Limits Claude has said are reached, with the time they reset. */
+  private readonly reachedLimits = new Map<string, string | undefined>();
+
+  constructor(private readonly setup: ClaudeConversationSetup) {
+    const { session, resumeSessionId } = setup;
+    const isReopened = resumeSessionId !== undefined;
+    this.sessionId = session.sessionId;
+    this.claudeSessionId = resumeSessionId;
+    this.turnPoints = isReopened ? (session.resumeTurns ?? []).map((turn) => ({ ...turn })) : [];
+    this.hasForgottenTurns = this.turnPoints.length >= MAX_KEPT_TURNS;
+    this.resumeAt = isReopened ? session.resumeHeadId : undefined;
+    this.lastTotalCostUsd = isReopened ? session.resumeTotalCostUsd : 0;
+    this.budget = new ClaudeAttachmentBudget(isReopened ? session.resumeAttached : undefined);
+    this.appliedTitle = isReopened ? session.resumeTitle : undefined;
+    this.lostWork = isReopened ? session.resumeBackgroundWork ?? [] : [];
+    this.stoppedOnFailure = isReopened && session.resumeStoppedOnFailure === true;
+    if (!isReopened) setup.stoppedWork.delete(this.sessionId);
+    this.model = session.model;
+    this.effort = claudeEffort(session.reasoningEffort);
+    this.history.push(...(session.history ?? []));
+    // A reopened conversation already holds the history.
+    this.handoffPrefix = isReopened ? '' : formatHandoffPrefix({ history: session.history });
+  }
+
+  // A program that ends is started again for the next turn, so the session stays usable until stopped.
+  isAlive(): boolean {
+    return !this.closed;
+  }
+
+  hasBackgroundWork(): boolean {
+    return this.running !== null && this.hasWork(this.running);
+  }
+
+  private hasWork(running: Running): boolean {
+    return running.ownTurn || running.work.list.length > 0;
+  }
+
+  backgroundWork(): readonly DriverBackgroundWork[] {
+    const { running } = this;
+    if (!running) return [];
+    const { shown } = running.work;
+    // A wake-up or the end of a task makes Claude write without a prompt.
+    return running.ownTurn && shown.length === 0 ? [{ id: 'own-reply', kind: 'task', label: 'a reply it began by itself' }] : shown;
+  }
+
+  private noteOwnTurn(running: Running, isOwn: boolean): void {
+    if (running.ownTurn === isOwn) return;
+    running.ownTurn = isOwn;
+    this.tellWork();
+  }
+
+  private tellWork(): void {
+    isolated(() => { this.setup.session.onBackgroundWork?.(); });
+  }
+
+  lastHeardAt(): number {
+    return this.heardAt;
+  }
+
+  commands(): readonly DriverCommand[] | undefined {
+    return this.knownCommands;
+  }
+
+  resumeState(): DriverResumeState | undefined {
+    if (this.claudeSessionId === undefined) return undefined;
+    return {
+      sessionId: this.claudeSessionId,
+      ...(this.lastTotalCostUsd !== undefined ? { totalCostUsd: this.lastTotalCostUsd } : {}),
+      turns: this.turnPoints,
+      ...(this.resumeAt !== undefined ? { headId: this.resumeAt } : {}),
+      ...(this.appliedTitle !== undefined ? { title: this.appliedTitle } : {}),
+      attached: this.budget.used,
+      backgroundWork: [...this.lostWork, ...(this.running?.work.list ?? [])],
+      ...(this.stoppedOnFailure ? { stoppedOnFailure: true } : {}),
+    };
+  }
+
+  // --- The program -----------------------------------------------------------------------------
+
+  private ensureRunning({ continuesCutOff = false, promptSuggestions = false }: DriverTurnCallbacks): Running {
+    if (this.running) return this.running;
+    if (this.claudeSessionId === undefined) this.lastTotalCostUsd = 0;
+    let settleReady!: (isReady: boolean) => void;
+    const running: Running = {
+      claude: undefined,
+      abort: new AbortController(),
+      stderr: createStderrRingBuffer(),
+      stderrRead: Promise.resolve(),
+      isResumed: this.claudeSessionId !== undefined,
+      ready: new Promise<boolean>((resolve) => { settleReady = resolve; }),
+      settleReady: (isReady) => settleReady(isReady),
+      isReady: false,
+      heard: false,
+      hasAnswered: false,
+      isInitSeen: false,
+      version: undefined,
+      model: this.model,
+      identity: programIdentity(this.setup.bin),
+      suggests: promptSuggestions,
+      openedMode: 'default',
+      mode: 'default',
+      servers: {},
+      serversInBackground: [],
+      mustCheckServers: false,
+      hasHandoff: false,
+      sentUuids: new Set(),
+      knownUuids: new Set(),
+      transcript: undefined,
+      repeatsIds: false,
+      repeatsIdsBeforeResult: false,
+      work: new ClaudeBackgroundWork(() => {
+        if (this.running === running) this.tellWork();
+      }),
+      ownTurn: false,
+      isStoppedByUser: false,
+    };
+    this.running = running;
+    void this.start(running, this.claudeSessionId, continuesCutOff).then(
+      () => this.read(running),
+      (err: unknown) => this.ended(running, err instanceof Error ? err : new Error(String(err)), true),
+    );
+    return running;
+  }
+
+  private async start(running: Running, resume: string | undefined, continuesCutOff: boolean): Promise<void> {
+    const { session, env, isNonOwnerSession, slowServers, bin } = this.setup;
+    const { cwd } = session;
+    if (resume !== undefined) adoptClaudeTaskList(env, cwd, this.sessionId, resume);
+    const goesOn = continuesCutOff && resume !== undefined;
+    const point: ClaudeResumePoint = goesOn
+      ? claudeResumePoint(await readClaudeHistory({ sessionId: resume, cwd }, env), this.resumeAt)
+      : { at: this.resumeAt, endsOnFailedRequest: false };
+    const level = sessionAutonomyLevel(session);
+    // A message from a channel stays in plan mode, whatever the level.
+    const { mode, warning } = isNonOwnerSession
+      ? { mode: 'plan' as const, warning: undefined }
+      : claudeModeForLevel(level, await forbiddenClaudeModes(level, { env, cwd }));
+    if (running.abort.signal.aborted) return;
+    running.openedMode = mode;
+    running.mode = mode;
+    this.modeWarning = warning;
+    if (this.turn) this.sayModeWarning(this.turn.callbacks);
+
+    // Plan mode asks before using a server; a message from a channel goes without them.
+    const specs = isNonOwnerSession ? [] : sanitizeMcpServers(session.mcpServers);
+    running.servers = claudeMcpServers(specs);
+    const { title } = this;
+    const options = this.queryOptions(running, mode, specs.map((spec) => spec.id));
+    const childEnv: Record<string, string> = {
+      ...env,
+      // Claude Code keeps a list per conversation, so `/clear` would begin an empty one.
+      CLAUDE_CODE_TASK_LIST_ID: taskListOf(env, this.sessionId),
+      // A reopened conversation sends its first request before its servers connect, and Claude is told they are gone.
+      ...(resume !== undefined && env['MCP_CONNECTION_NONBLOCKING'] === undefined ? { MCP_CONNECTION_NONBLOCKING: '0' } : {}),
+      ...(goesOn && !point.endsOnFailedRequest
+        ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '1', CLAUDE_CODE_RESUME_REASON: 'user_resume' }
+        : {}),
+    };
+    const waitsAsUserSays = waitsForMcpAsTheUserSays(env, claudeSettingsVariables(env, cwd));
+    const program = Object.keys(running.servers).length > 0 && !waitsAsUserSays ? await running.identity : undefined;
+    const started = await startClaude({
+      resume,
+      servers: running.servers,
+      slow: waitsAsUserSays ? undefined : {
+        isSlow: (name) => slowServers.has(slowServers.key(program, cwd, name, running.servers[name])),
+        forget: () => slowServers.clear(),
+      },
+      signal: running.abort.signal,
+      open: (id, extraEnv) => {
+        if (running.abort.signal.aborted) throw new Error('Claude Code was stopped while it started');
+        const claude = openClaudeQuery(this.setup.sdk, {
+          bin,
+          cwd,
+          env: { ...extraEnv, ...childEnv },
+          spawn: this.setup.spawn,
+          options: { ...options, ...id, ...(resume !== undefined && point.at !== undefined ? { resumeSessionAt: point.at } : {}) },
+        });
+        running.claude = claude;
+        running.stderrRead = drainStream(claude.child.stderr, running.stderr, running.abort.signal);
+        claude.query.initializationResult().then((answer) => {
+          this.knownCommands = claudeCommands(answer.commands);
+          this.accountModels = answer.models;
+          if (this.running === running && running.claude === claude) this.hear(running);
+        }, () => {});
+        return claude;
+      },
+    });
+    if (running.abort.signal.aborted) return;
+    running.serversInBackground = started.inBackground;
+    if (resume === undefined) this.appliedTitle = title;
+    if (started.leftOut.length > 0 && this.turn) {
+      this.sayNotice(
+        this.turn.callbacks,
+        `Claude Code did not get past its MCP servers while it started, so it works without them for now: ${started.leftOut.join(', ')}.`,
+      );
+    }
+    running.isReady = true;
+    running.settleReady(true);
+  }
+
+  private queryOptions(running: Running, mode: ClaudePermissionMode, serverIds: readonly string[]): Options {
+    const { session, extraRoots, isNonOwnerSession } = this.setup;
+    const model = this.model === undefined ? undefined : normalizeClaudeModelId(this.model);
+    const append = [
+      session.systemPrompt?.trim(),
+      buildConciseHarnessAppendPrompt({
+        cwd: session.cwd,
+        mcpServerIds: serverIds,
+        extraNote: [
+          readOnlyFoldersNote(session.readOnlyWorkspaceRoots),
+          'When a result says "manually backgrounded by user", the user did not ask for that: GoodVibes let the command or helper go on in the background so that you can read a new message.',
+        ].filter(Boolean).join('\n'),
+      }),
+    ].filter(Boolean).join('\n\n');
+    const onStop: HookCallback = async (input) => {
+      if (input.hook_event_name === 'Stop' && input.session_crons !== undefined) {
+        running.work.noteWakeUps(input.session_crons);
+      }
+      return {};
+    };
+    return {
+      ...(model !== undefined ? { model } : {}),
+      // With a name given, Claude Code does not ask a model for one.
+      ...(this.title !== undefined ? { title: this.title } : {}),
+      tools: { type: 'preset', preset: 'claude_code' },
+      permissionMode: mode,
+      // Claude Code takes this mode only from a caller that says so.
+      ...(mode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
+      includePartialMessages: true,
+      promptSuggestions: running.suggests,
+      ...(this.effort !== undefined ? { effort: this.effort } : {}),
+      ...(session.maxTurns !== undefined && session.maxTurns > 0 ? { maxTurns: Math.floor(session.maxTurns) } : {}),
+      thinking: { type: 'adaptive', display: 'summarized' },
+      settings: { showThinkingSummaries: true },
+      systemPrompt: { type: 'preset', preset: 'claude_code', append },
+      ...claudeRequestHandlers({
+        isNonOwnerSession,
+        isFullAccess: () => running.mode === 'bypassPermissions',
+        sessionAnswers: this.sessionAnswers,
+        open: (withdrawn) => this.openRequest(running, withdrawn),
+        showPlan: (id, plan, asker) => this.showPlan(id, plan, asker),
+      }),
+      supportedDialogKinds: ['resume_return'],
+      hooks: { Stop: [{ hooks: [onStop] }] },
+      // Claude Code would ask before it reads what the user attached.
+      additionalDirectories: [session.cwd, ...extraRoots, ...(session.attachmentsDir ? [session.attachmentsDir] : [])],
+    };
+  }
+
+  /** Reads what Claude sends until its program ends. */
+  private async read(running: Running): Promise<void> {
+    const claude = running.claude;
+    if (!claude || running.abort.signal.aborted) return;
+    let failure: Error | undefined;
+    try {
+      for await (const message of claude.query) {
+        if (this.closed || running.abort.signal.aborted) break;
+        const frame = asPlainRecord(message);
+        if (!frame) continue;
+        if (frame['type'] === 'result' && running.mustCheckServers && this.turn?.running === running) {
+          await this.checkServers(running, this.turn.callbacks);
+        }
+        this.handle(running, frame);
+      }
+    } catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err));
+    }
+    await this.ended(running, failure, false);
+  }
+
+  /** Ends a program. The next one starts once it is gone. */
+  private end(running: Running): Promise<void> {
+    if (!running.abort.signal.aborted && running.work.list.length > 0) {
+      if (running.isStoppedByUser) this.setup.stoppedWork.set(this.sessionId, [...this.stoppedWork, ...running.work.list]);
+      else this.lostWork = [...this.lostWork, ...running.work.list];
+    }
+    running.abort.abort();
+    running.settleReady(false);
+    const { claude } = running;
+    claude?.close();
+    const gone = async (): Promise<void> => {
+      if (!claude) return;
+      this.endingPrograms.add(claude.child);
+      await stopChildGracefully(claude.child, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
+      this.endingPrograms.delete(claude.child);
+    };
+    const all: Promise<void> = Promise.all([this.ending, gone()]).then(() => {
+      if (this.ending === all) this.ending = null;
+    });
+    this.ending = all;
+    return all;
+  }
+
+  /** Ends the program; the conversation goes on with a new one. */
+  private recycle(running: Running): void {
+    if (this.running === running) this.running = null;
+    void this.end(running);
+  }
+
+  /** Does not let the programs that are ending finish what they do before that. */
+  private killEnding(): void {
+    for (const child of this.endingPrograms) {
+      try { child.kill('SIGKILL'); } catch { /* It is gone already. */ }
+    }
+  }
+
+  private async ended(running: Running, failure: Error | undefined, isStartFailure: boolean): Promise<void> {
+    const wasCurrent = this.running === running;
+    if (wasCurrent) this.running = null;
+    // What a program says before it gives up can arrive after it is gone.
+    if (wasCurrent && !running.hasAnswered && !isStartFailure) await answeredWithin(STDERR_TIMEOUT_MS, running.stderrRead);
+    if (!this.closed) void this.end(running);
+    const turn = this.turn;
+    if (wasCurrent && !turn && !this.closed) isolated(() => { this.setup.session.onProgramGone?.(); });
+    if (!turn || turn.running !== running) return;
+    if (turn.stopping) {
+      await this.closeStopped(turn);
+      return;
+    }
+    const said = running.stderr.tail();
+    if (running.isResumed && !running.hasAnswered && said.includes(NO_CONVERSATION)) {
+      this.restartWithoutResume(turn);
+      return;
+    }
+    // A steer the program never read is sent to a new one, once.
+    const unread = [...turn.pendingSteers.keys()];
+    if (!this.closed && !isStartFailure && unread.length > 0 && !unread.some((uuid) => turn.resentSteers.has(uuid))) {
+      this.resendSteers(turn, unread);
+      return;
+    }
+    if (isStartFailure && failure) {
+      this.settle(turn, failure);
+      return;
+    }
+    const why = said ? ` (stderr: ${said})` : failure ? ` (${sanitizeDriverErrorText(failure.message)})` : '';
+    this.settle(turn, new Error(`Claude Code CLI exited before completing turn${why}`));
+  }
+
+  private hear(running: Running): void {
+    running.heard = true;
+    this.heardAt = Date.now();
+    this.tellPromptRead();
+  }
+
+  // --- Requests ----------------------------------------------------------------------------------
+
+  /**
+   * Who answers a request, and when it stops waiting: the program ended, the session or the turn was
+   * stopped, or Claude withdrew it. A reply that ends does not end the request.
+   */
+  private async openRequest(running: Running, withdrawn: AbortSignal): Promise<ClaudeAsker> {
+    // The SDK hands over a request ahead of the messages that came before it.
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    const isCurrent = !this.closed && this.running === running;
+    const turn = isCurrent && this.turn?.running === running ? this.turn : null;
+    const callbacks = turn?.callbacks
+      ?? (isCurrent && !this.turn && !this.setup.isNonOwnerSession ? this.lastCallbacks : null);
+    return {
+      callbacks,
+      signal: AbortSignal.any([
+        withdrawn,
+        running.abort.signal,
+        this.sessionAbort.signal,
+        ...(turn ? [turn.stopped.signal] : []),
+      ]),
+    };
+  }
+
+  private showPlan(id: string, plan: string, asker: ClaudeAsker): boolean {
+    if (this.shownPlans.has(id)) return true;
+    const turn = this.turn?.callbacks === asker.callbacks ? this.turn : null;
+    if (turn) {
+      this.emitText(turn, `\n\n${plan}\n\n`);
+    } else if (asker.callbacks?.onLateReply) {
+      // Handed over by work that goes on after the reply: it goes into the conversation by itself.
+      isolated(() => asker.callbacks?.onLateReply?.(plan));
+    } else {
+      return false;
+    }
+    this.shownPlans.add(id);
+    return true;
+  }
+
+  // --- What the user is told ---------------------------------------------------------------------
+
+  private sayNotice(callbacks: DriverTurnCallbacks, said: string): void {
+    const callId = `sandbox-warning-claude-${randomUUID()}`;
+    const at = Date.now();
+    isolated(() => {
+      callbacks.onToolCall({ callId, toolName: 'sandbox_warning', status: 'done', label: said, detail: said, startedAt: at, finishedAt: at });
+      void callbacks.onToolResult(callId, 'done', said);
+    });
+  }
+
+  private sayModeWarning(callbacks: DriverTurnCallbacks): void {
+    const warning = this.modeWarning;
+    if (!warning || warning === this.saidModeWarning) return;
+    this.saidModeWarning = warning;
+    this.sayNotice(callbacks, warning);
+  }
+
+  /** Which servers Claude Code did not get to work. It says so only in its status, some time after the start. */
+  private async checkServers(running: Running, callbacks: DriverTurnCallbacks): Promise<void> {
+    let statuses: readonly McpServerStatus[] = [];
+    const asked = running.claude?.query.mcpServerStatus().then((answer) => { statuses = answer; }) ?? Promise.resolve();
+    await answeredWithin(MCP_STATUS_TIMEOUT_MS, asked);
+    running.mustCheckServers = statuses.some((status) => status.status === 'pending');
+    const { slowServers, session, toldAboutServers } = this.setup;
+    const program = await running.identity;
+    const mayStartWithoutWaiting = takesServersAtStart(running.version)
+      && !waitsForMcpAsTheUserSays(this.setup.env, claudeSettingsVariables(this.setup.env, session.cwd));
+    for (const status of statuses) {
+      const { name } = status;
+      // Connectors of the user's claude.ai account, which they may never have connected.
+      if (status.scope === 'claudeai') continue;
+      const config = running.servers[name];
+      if (config) {
+        const key = slowServers.key(program, session.cwd, name, config);
+        if (status.status === 'connected') slowServers.connected(key);
+        else if (mayStartWithoutWaiting && timedOutConnecting(status) && !running.serversInBackground.includes(name)) slowServers.timedOut(key);
+      }
+      const about = JSON.stringify([this.sessionId, name]);
+      if (status.status === 'connected') toldAboutServers.delete(about);
+      if ((status.status !== 'needs-auth' && status.status !== 'failed') || toldAboutServers.has(about)) continue;
+      toldAboutServers.add(about);
+      this.sayNotice(callbacks, status.status === 'needs-auth'
+        ? `The MCP server "${name}" needs a sign-in, so Claude Code works without it.`
+        : `The MCP server "${name}" did not start, so Claude Code works without it.`);
+    }
+  }
+
+  private emitText(turn: Turn, said: string): void {
+    // A blank line between the answer to the prompt and the answer to a steer.
+    const delta = turn.separatorDue && turn.output.length > 0 ? `\n\n${said}` : said;
+    turn.separatorDue = false;
+    turn.segmentHasText = true;
+    const room = MAX_OUTPUT_BYTES - turn.output.length;
+    if (!turn.outputTruncated) turn.output += delta.slice(0, Math.max(0, room));
+    if (delta.length > room) turn.outputTruncated = true;
+    isolated(() => { turn.callbacks.onDelta(delta); });
+  }
+
+  private tellPromptRead(): void {
+    const callbacks = this.awaitingRead;
+    this.awaitingRead = null;
+    if (callbacks) this.stoppedOnFailure = false;
+    if (callbacks && this.toldLostWork.length > 0) {
+      const isUntold = (work: DriverBackgroundWork): boolean => !this.toldLostWork.includes(work);
+      this.lostWork = this.lostWork.filter(isUntold);
+      this.setup.stoppedWork.set(this.sessionId, this.stoppedWork.filter(isUntold));
+      this.toldLostWork = [];
+    }
+    if (callbacks) isolated(() => { callbacks.onPromptSent?.(); });
+  }
+
+  // --- Messages to Claude ------------------------------------------------------------------------
+
+  private get stoppedWork(): readonly DriverBackgroundWork[] {
+    return this.setup.stoppedWork.get(this.sessionId) ?? [];
+  }
+
+  /** Sends a prompt or a steer, with the earlier conversation in front for a program that has not had it. */
+  private write(running: Running, prompt: ClaudePrompt, uuid: UUID, isSteer: boolean): DriverAttachedSize {
+    // One of Claude's own commands goes alone, and the earlier conversation with the message after it.
+    const withHandoff = Boolean(this.handoffPrefix && !running.hasHandoff && !programCommand(prompt.text));
+    running.sentUuids.add(uuid);
+    running.knownUuids.add(uuid);
+    const takesNotes = !isSteer && !programCommand(prompt.text);
+    const lost = takesNotes ? [...this.lostWork, ...this.stoppedWork] : [];
+    if (lost.length > 0) this.toldLostWork = lost;
+    const notes = [
+      ...(takesNotes && this.stoppedOnFailure ? [STOPPED_ON_FAILURE_NOTE] : []),
+      ...(lost.length > 0 ? [lostWorkNote(lost)] : []),
+    ];
+    const before = this.budget.used;
+    const content = claudePromptContent({
+      ...prompt,
+      text: `${withHandoff ? this.handoffPrefix : ''}${notes.map((note) => `${note}\n\n`).join('')}${prompt.text}`,
+    }, this.budget);
+    const after = this.budget.used;
+    running.claude?.send({
+      type: 'user',
+      message: { role: 'user', content },
+      parent_tool_use_id: null,
+      uuid,
+      ...(isSteer ? { priority: 'next' as const } : {}),
+      ...(isSteer && STARTS_WITH_PATH.test(prompt.text) ? { client_composed: true as const } : {}),
+    });
+    if (withHandoff) running.hasHandoff = true;
+    return { bytes: after.bytes - before.bytes, pages: after.pages - before.pages };
+  }
+
+  /** Tells Claude Code what the conversation is called now; `claude --resume` lists it by that name. */
+  private applyTitle(running: Running): void {
+    const { title } = this;
+    const { claude } = running;
+    if (title === undefined || title === this.appliedTitle || !claude) return;
+    this.appliedTitle = title;
+    // The SDK has no method for this request.
+    const request: unknown = Reflect.get(claude.query, 'request');
+    if (typeof request !== 'function') return;
+    const renamed: unknown = Reflect.apply(request, claude.query, [{ subtype: 'rename_session', title, source: 'host' }]);
+    const failed = (): void => {
+      if (this.appliedTitle === title) this.appliedTitle = undefined;
+    };
+    const answer = Promise.resolve(renamed);
+    answer.catch(failed);
+    void answeredWithin(RENAME_TIMEOUT_MS, answer).then((isAnswered) => { if (!isAnswered) failed(); });
+  }
+
+  /** The program for this turn, once it can take a message; undefined when the turn is over before that. */
+  private async runningFor(turn: Turn): Promise<Running | undefined> {
+    // The new program takes the conversation only once the one before is gone.
+    while (this.ending) await this.ending;
+    if (!this.goesOn(turn)) return undefined;
+    const running = this.ensureRunning(turn.callbacks);
+    turn.running = running;
+    const isReady = running.isReady || await running.ready;
+    return isReady && this.goesOn(turn) && this.running === running ? running : undefined;
+  }
+
+  private goesOn(turn: Turn): boolean {
+    return this.turn === turn && !turn.stopping && !this.closed;
+  }
+
+  private sendPrompt(turn: Turn): void {
+    const send = async (): Promise<void> => {
+      while (this.ending) await this.ending;
+      if (!this.goesOn(turn)) return;
+      await this.prepareIdle(turn.callbacks.promptSuggestions);
+      const running = await this.runningFor(turn);
+      if (!running || !this.goesOn(turn)) return;
+      this.applyTitle(running);
+      this.write(running, { text: turn.prompt, attachments: turn.callbacks.attachments }, turn.promptUuid, false);
+      turn.promptWritten = true;
+      // Going back to a command sent ahead of the earlier conversation would lose that conversation.
+      if (!this.handoffPrefix || running.hasHandoff) this.turnPoints = [...this.turnPoints, turn.point];
+      this.awaitingRead = turn.callbacks;
+      if (running.heard) this.tellPromptRead();
+      // Sent to a program that has ended since, before it read them.
+      this.resendSteers(turn, [...turn.pendingSteers.keys()]);
+    };
+    send().catch((err: unknown) => this.settle(turn, err instanceof Error ? err : new Error(String(err))));
+  }
+
+  /** Whether the program that has waited since the last turn can still take the next one. */
+  private async prepareIdle(suggests: boolean | undefined): Promise<void> {
+    const { running } = this;
+    if (!running?.isReady || !running.claude) return;
+    const isStartedOtherwise = suggests !== undefined && suggests !== running.suggests;
+    if ((isStartedOtherwise && !this.hasWork(running)) || await this.hasMissedMessages(running)) {
+      // Work of its own would end with it.
+      if (this.running === running && !this.hasWork(running)) this.recycle(running);
+      return;
+    }
+    // Claude goes on planning after its plan was shown. A mode other than that is one its own settings chose.
+    if (this.running !== running || running.mode !== 'plan' || running.openedMode === 'plan') return;
+    try {
+      await running.claude.query.setPermissionMode(running.openedMode);
+      running.mode = running.openedMode;
+    } catch (err) {
+      if (running.openedMode !== 'bypassPermissions') throw err;
+      await running.claude.query.setPermissionMode('default');
+      running.mode = 'default';
+    }
+  }
+
+  /** The user went on with this conversation in a terminal, which the waiting program does not know. */
+  private async hasMissedMessages(running: Running): Promise<boolean> {
+    const { env, session } = this.setup;
+    if (running.knownUuids.size === 0 || this.claudeSessionId === undefined) return false;
+    try {
+      running.transcript ??= await findClaudeTranscript(claudeProjectsDir(env, session.cwd), this.claudeSessionId);
+      return running.transcript !== undefined && await hasUnseenMessages(running.transcript, running.knownUuids);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Sends steers that Claude dropped, or never read before its program ended, as prompts of the same turn. */
+  private resendSteers(turn: Turn, uuids: readonly string[]): void {
+    if (turn.stopping) return;
+    const again = uuids.flatMap((uuid) => {
+      const steer = turn.pendingSteers.get(uuid);
+      if (!steer) return [];
+      turn.pendingSteers.delete(uuid);
+      this.budget.release(steer.size);
+      if (turn.resentSteers.has(uuid)) {
+        this.settle(turn, new Error('Claude Code did not read the message sent while it was replying'));
+        return [];
+      }
+      const next = randomUUID();
+      const waiting: Steer = { ...steer, size: NOTHING_ATTACHED };
+      turn.steerUuids.add(next);
+      turn.resentSteers.add(next);
+      turn.pendingSteers.set(next, waiting);
+      return [{ uuid: next, steer: waiting }];
+    });
+    if (again.length === 0 || !this.goesOn(turn)) return;
+    this.runningFor(turn).then((running) => {
+      if (!running || !this.goesOn(turn)) return;
+      for (const { uuid, steer } of again) {
+        turn.pendingSteers.set(uuid, { ...steer, size: this.write(running, steer, uuid, false) });
+      }
+    }).catch((err: unknown) => this.settle(turn, err instanceof Error ? err : new Error(String(err))));
+  }
+
+  // --- What Claude sends -------------------------------------------------------------------------
+
+  private handle(running: Running, frame: Frame): void {
+    if (this.running !== running) return;
+    const type = String(frame['type'] ?? '');
+    const isInit = type === 'system' && frame['subtype'] === 'init';
+    const isRoot = !frame['parent_tool_use_id'];
+    this.noteSession(running, frame);
+    this.noteMode(running, frame, isInit);
+    // An error result of a reopened conversation may say that there is none.
+    if (!(type === 'result' && running.isResumed && frame['is_error'] === true)) {
+      running.hasAnswered = true;
+      this.hear(running);
+    }
+    if (isInit) this.noteInit(running, frame);
+    if (isRoot && (type === 'assistant' || type === 'user') && typeof frame['uuid'] === 'string') running.knownUuids.add(frame['uuid']);
+    if (type === 'result') this.noteOwnTurn(running, false);
+    else if (!this.turn && isRoot && (type === 'assistant' || type === 'stream_event' || isInit)) this.noteOwnTurn(running, true);
+    if (type === 'rate_limit_event') {
+      this.noteLimit(asPlainRecord(frame['rate_limit_info']));
+      return;
+    }
+    if (type === 'prompt_suggestion') {
+      const suggestion = text(frame['suggestion']);
+      // It comes after the reply, and is of no use once the next one has begun.
+      if (suggestion && !this.turn && this.lastCallbacks?.promptSuggestions) {
+        isolated(() => this.lastCallbacks?.onPromptSuggestion?.(suggestion));
+      }
+      return;
+    }
+    // Background tasks report between turns too.
+    if (type === 'system') running.work.note(frame);
+    const compaction = type === 'system' ? this.noteCompaction(frame) : undefined;
+
+    const answered = answeredMessages(frame);
+    if (answered.some((id) => running.sentUuids.has(id))) {
+      running.repeatsIds = true;
+      if (type !== 'result') running.repeatsIdsBeforeResult = true;
+    }
+    const { turn } = this;
+    if (!turn || turn.running !== running) return;
+    this.watchSilence(turn, frame);
+    for (const id of answered) turn.pendingSteers.delete(id);
+    if (type === 'system' && frame['subtype'] === 'api_retry') {
+      this.tellRetry(turn, frame);
+      return;
+    }
+    if (type === 'system' && this.applyClaudeNotice(turn, frame)) return;
+    if (compaction) {
+      isolated(() => { turn.callbacks.onCompaction?.(compaction.state, compaction.error); });
+      return;
+    }
+    if (type === 'command_lifecycle') {
+      this.noteSentMessage(turn, frame);
+      return;
+    }
+
+    const answersTurn = answered.some((id) => id === turn.promptUuid || turn.steerUuids.has(id));
+    if (type === 'result') {
+      // A result for another turn does not end this one. Without ids, only its origin can say so.
+      const originKind = asPlainRecord(frame['origin'])?.['kind'];
+      const isOther = answered.length > 0
+        ? !answersTurn
+        : running.repeatsIds && typeof originKind === 'string' && originKind !== 'human';
+      if (isOther) {
+        if (frame['num_turns'] !== 0) {
+          turn.heldFrames = [];
+          turn.lastAssistantError = undefined;
+        }
+        return;
+      }
+    }
+    if (!turn.promptSeen && (answersTurn || type === 'result')) {
+      turn.promptSeen = true;
+      for (const held of turn.heldFrames.splice(0)) this.applyFrame(turn, held);
+    }
+    if (type === 'result') {
+      this.handleResult(turn, frame, answered.length > 0);
+      return;
+    }
+    if (isRoot && (type === 'assistant' || type === 'stream_event' || type === 'user') && running.repeatsIdsBeforeResult && !turn.promptSeen) {
+      turn.heldFrames.push(frame);
+      return;
+    }
+    this.applyFrame(turn, frame);
+  }
+
+  /** Claude Code says what becomes of each message it was sent. One it throws away has to be sent again. */
+  private noteSentMessage(turn: Turn, { command_uuid: id, state }: Frame): void {
+    if (typeof id !== 'string') return;
+    if (state === 'started') turn.pendingSteers.delete(id);
+    if (state === 'cancelled' || state === 'discarded' || state === 'refused') this.resendSteers(turn, [id]);
+  }
+
+  private noteSession(running: Running, frame: Frame): void {
+    const id = typeof frame['session_id'] === 'string' ? frame['session_id'].trim() : '';
+    if (!id || id.startsWith('-')) return;
+    // `/clear` begins a new conversation in the same program.
+    if (running.isInitSeen && this.claudeSessionId !== undefined && this.claudeSessionId !== id) {
+      this.turnPoints = this.turn ? [this.turn.point] : [];
+      this.resumeAt = undefined;
+      this.budget = new ClaudeAttachmentBudget();
+      this.history.length = 0;
+      this.sessionAnswers.clear();
+      running.knownUuids.clear();
+      running.transcript = undefined;
+    }
+    this.claudeSessionId = id;
+    // From now on the conversation itself carries what came before it.
+    if (running.hasHandoff) this.handoffPrefix = '';
+  }
+
+  private noteMode(running: Running, frame: Frame, isInit: boolean): void {
+    if (frame['type'] !== 'system' || (!isInit && frame['subtype'] !== 'status')) return;
+    const mode = frame['permissionMode'];
+    if (typeof mode !== 'string') return;
+    running.mode = mode;
+    // Not only the settings can rule Auto out, so what the started program says is what counts.
+    if (isInit && !running.isInitSeen && running.openedMode === 'auto' && mode !== 'auto') {
+      this.modeWarning ??= "Claude Code's Auto mode is not available here, so it asks about each action. Its settings turn it off, or the model has none.";
+      if (this.turn) this.sayModeWarning(this.turn.callbacks);
+    }
+  }
+
+  private noteInit(running: Running, frame: Frame): void {
+    running.version = text(frame['claude_code_version']) ?? running.version;
+    running.mustCheckServers = plainRecords(frame['mcp_servers']).some(({ name, status }) =>
+      (status === 'pending' || status === 'needs-auth' || status === 'failed') && !String(name).startsWith('claude.ai '));
+    running.isInitSeen = true;
+    if (!this.knownCommands && Array.isArray(frame['slash_commands'])) {
+      this.knownCommands = claudeCommands(frame['slash_commands'].map((name: unknown) => ({ name })));
+    }
+  }
+
+  private noteLimit(info: Frame | null): void {
+    if (!info) return;
+    const label = claudeLimitName(info['rateLimitType']);
+    const resetsAt = normalizeClaudeResetsAt(info['resetsAt']);
+    const goesOnPaid = info['overageStatus'] === 'allowed' || info['overageStatus'] === 'allowed_warning'
+      || info['isUsingOverage'] === true || info['overageInUse'] === true;
+    if (info['status'] === 'rejected' && !goesOnPaid) {
+      if (this.turn && !(this.reachedLimits.has(label) && this.reachedLimits.get(label) === resetsAt)) {
+        // Claude Code keeps the request and sends it again once the limit has reset.
+        this.sayNotice(this.turn.callbacks, `Claude's ${label} limit is reached, and this turn is paused.${limitResetText(resetsAt)}`);
+      }
+      this.reachedLimits.set(label, resetsAt);
+    } else if (info['status'] !== undefined) {
+      this.reachedLimits.delete(label);
+    }
+    const limits = this.setup.noteLimit(info);
+    if (limits) isolated(() => { this.turn?.callbacks.onUsageLimitsUpdate?.(limits); });
+  }
+
+  private noteCompaction(frame: Frame): { readonly state: 'running' | 'done' | 'failed'; readonly error: string | undefined } | undefined {
+    const { subtype, status, compact_result: result, compact_error: error } = frame;
+    if (subtype !== 'compact_boundary' && result === undefined && status !== 'compacting') return undefined;
+    const state = result === 'failed' ? 'failed' : status === 'compacting' ? 'running' : 'done';
+    if (state === 'running') this.budget.compactionStarted();
+    else if (state === 'failed') this.budget.compactionEnded(false);
+    else if (subtype === 'compact_boundary') {
+      const about = asPlainRecord(frame['compact_metadata']);
+      this.budget.compactionEnded(true, Boolean(about?.['preserved_segment'] ?? about?.['preserved_messages']));
+    }
+    return { state, error: typeof error === 'string' ? error : undefined };
+  }
+
+  private tellRetry(turn: Turn, frame: Frame): void {
+    isolated(() => {
+      turn.callbacks.onRetry?.({
+        attempt: count(frame['attempt']),
+        maxAttempts: count(frame['max_retries']),
+        delayMs: count(frame['retry_delay_ms']),
+        reason: retryReason(frame),
+      });
+    });
+  }
+
+  /**
+   * Ends a reply for which nothing comes back. Claude's first words normally take seconds. Behind a
+   * gateway that never closes the connection there would be no end to it, and Claude Code alone gives
+   * each of its attempts many minutes.
+   */
+  private watchSilence(turn: Turn, frame: Frame): void {
+    if (turn.stopping || frame['parent_tool_use_id']) return;
+    const subtype = frame['type'] === 'system' ? String(frame['subtype']) : '';
+    const isRetry = subtype === 'api_retry';
+    const isPromptTaken = frame['type'] === 'command_lifecycle' && frame['state'] === 'started' && frame['command_uuid'] === turn.promptUuid;
+    const isAsking = isRetry || isPromptTaken || (subtype === 'status' && frame['status'] === 'requesting');
+    // What runs in the background says nothing about the request, but a task that this reply starts does.
+    const isElsewhere = subtype.startsWith('task_') && !(subtype === 'task_started' && (count(frame['spawn_depth']) ?? 1) <= 1);
+    if (!isAsking && isElsewhere) return;
+    clearTimeout(turn.silence);
+    turn.silence = undefined;
+    if (!isAsking) return;
+    const failure = isRetry
+      ? `Claude did not answer: ${retryReason(frame)}.`
+      : `This reply was ended because no answer had come for ${SILENCE_MS / 60_000} minutes. The connection to Claude's API is stuck, or a gateway you use for it is. Send the message again, and check the gateway if you have one.`;
+    turn.silence = setTimeout(() => this.stopTurn(turn, new Error(failure)), SILENCE_MS);
+    unrefTimer(turn.silence);
+  }
+
+  /** What Claude Code itself has to say, such as another model that answers; true when there is no more to it. */
+  private applyClaudeNotice(turn: Turn, frame: Frame): boolean {
+    const { subtype, level } = frame;
+    const paneId = subtype === 'ui_panes' ? text(frame['focus_requested_id']) : undefined;
+    if (paneId !== undefined) {
+      const mod = text(plainRecords(frame['panes']).find(({ id }) => id === paneId)?.['plugin']) ?? paneId;
+      this.stopTurn(turn, new Error(`"${mod}", a mod of your Claude Code, opened a panel and waits for you to answer there. Such panels only exist in a terminal, so this reply was ended. Run this step with claude in a terminal, or switch the mod off and send the message again.`));
+      return true;
+    }
+    if (subtype !== 'model_refusal_fallback' && !(subtype === 'informational' && level !== 'info')) return false;
+    this.noteSwitchedModel(turn, frame);
+    const said = text(frame['content'])?.trim();
+    if (!said) return true;
+    turn.notices.add(said);
+    // Of a hook that runs at the end of each reply, only what makes Claude go on belongs in the conversation.
+    const isPassive = level === 'notice' && said.startsWith('Stop says: ') && frame['prevent_continuation'] !== true;
+    if (!isPassive) this.sayNotice(turn.callbacks, said);
+    return true;
+  }
+
+  /** Claude Code left the picked model for another one: the next message is sent to that one too. */
+  private noteSwitchedModel(turn: Turn, frame: Frame): void {
+    // `local`: only the request that was refused went to the other model.
+    if (frame['scope'] === 'local' || this.model === undefined) return;
+    const restriction = asPlainRecord(frame['model_restriction']);
+    const from = text(restriction ? restriction['requested_model'] : frame['original_model']);
+    const to = text(restriction ? restriction['effective_model'] : frame['fallback_model']);
+    if (!from || !to) return;
+    const listed = (name: string): string => listedClaudeModel(this.accountModels, name);
+    if (listed(from) === listed(to) || listed(from) !== listed(normalizeClaudeModelId(this.model) ?? '')) return;
+    isolated(() => { turn.callbacks.onModelSwitched?.(listed(to)); });
+  }
+
+  private showTasks(turn: Turn, entries: unknown): void {
+    isolated(() => { showTaskList(turn.callbacks, 'tasks', readTaskList(entries) ?? []); });
+  }
+
+  /** Notes the last message of the turn's reply. Claude cannot go back to one that is only thinking. */
+  private noteReplyEnd(turn: Turn, frame: Frame): void {
+    const { uuid } = frame;
+    if (typeof uuid !== 'string' || frame['parent_tool_use_id']) return;
+    const content = asPlainRecord(frame['message'])?.['content'];
+    const kinds = Array.isArray(content) ? content.map((block) => asPlainRecord(block)?.['type']) : [];
+    if (frame['type'] === 'user') {
+      if (kinds.includes('tool_result')) turn.resumableId = uuid;
+      return;
+    }
+    const isOnlyThinking = kinds.length > 0 && kinds.every((kind) => kind === 'thinking' || kind === 'redacted_thinking');
+    if (!isOnlyThinking) turn.resumableId = uuid;
+    turn.point.nativeId = turn.resumableId;
+    this.resumeAt = undefined;
+  }
+
+  private applyFrame(turn: Turn, frame: Frame): void {
+    if (frame['type'] === 'user' || frame['type'] === 'assistant') this.noteReplyEnd(turn, frame);
+    if (frame['type'] === 'stream_event') this.applyStreamEvent(turn, frame);
+    else if (frame['type'] === 'user') this.applyToolResults(turn, frame);
+    else if (frame['type'] === 'assistant') this.applyAssistantMessage(turn, frame);
+  }
+
+  private applyStreamEvent(turn: Turn, frame: Frame): void {
+    const event = asPlainRecord(frame['event']);
+    const kind = event?.['type'];
+    if ((kind === 'message_start' || kind === 'message_stop') && !frame['parent_tool_use_id']) {
+      const messageId = asPlainRecord(event?.['message'])?.['id'];
+      turn.moves.isWriting(kind === 'message_start' && typeof messageId === 'string' ? messageId : undefined);
+      return;
+    }
+    if (kind === 'content_block_start') {
+      const block = asPlainRecord(event?.['content_block']);
+      if (block?.['type'] !== 'tool_use') return;
+      const callId = String(block['id'] ?? randomUUID());
+      const name = String(block['name'] ?? 'tool');
+      if (!turn.toolCallStarts.has(callId) && !isClaudeTaskTool(name)) this.showCall(turn, callId, name, undefined);
+      return;
+    }
+    const delta = asPlainRecord(event?.['delta']);
+    if (delta?.['type'] === 'text_delta' && typeof delta['text'] === 'string') {
+      turn.sawStreamDelta = true;
+      this.emitText(turn, delta['text']);
+    } else if (delta?.['type'] === 'thinking_delta' && typeof delta['thinking'] === 'string') {
+      const thought = delta['thinking'];
+      isolated(() => { turn.callbacks.onThinkingDelta?.(thought); });
+    }
+  }
+
+  private showCall(turn: Turn, callId: string, name: string, label: string | undefined): void {
+    const startedAt = turn.toolCallStarts.get(callId) ?? Date.now();
+    turn.toolCallStarts.set(callId, startedAt);
+    isolated(() => {
+      turn.callbacks.onToolCall({
+        callId,
+        toolName: name,
+        label: label ?? `Claude running ${name}`,
+        status: 'running',
+        startedAt,
+      });
+    });
+  }
+
+  private applyToolResults(turn: Turn, frame: Frame): void {
+    turn.sawStreamDelta = false;
+    const content = asPlainRecord(frame['message'])?.['content'];
+    const blocks: readonly unknown[] = Array.isArray(content) ? content : [];
+    for (const entry of blocks) {
+      const block = asPlainRecord(entry);
+      if (block?.['type'] !== 'tool_result' || typeof block['tool_use_id'] !== 'string') continue;
+      const callId = block['tool_use_id'];
+      const isError = block['is_error'] === true;
+      const said = typeof block['content'] === 'string'
+        ? block['content']
+        : Array.isArray(block['content'])
+          ? block['content'].map((part) => text(asPlainRecord(part)?.['text'])).filter(Boolean).join('\n') || undefined
+          : undefined;
+      turn.moves.ended(callId);
+      // The structured result belongs to the whole message, so it only speaks for a call that came alone.
+      const structured = blocks.length === 1 ? frame['tool_use_result'] : undefined;
+      const taskCall = turn.taskCalls.get(callId);
+      if (taskCall) {
+        turn.taskCalls.delete(callId);
+        this.tasks ??= storedClaudeTasks(this.setup.env, this.setup.session.cwd, this.sessionId);
+        if (!isError && noteTaskCall(this.tasks, taskCall.name, taskCall.input, structured ?? said)) {
+          this.showTasks(turn, [...this.tasks.values()]);
+        }
+        continue;
+      }
+      const detail = said?.slice(0, 200);
+      const output = claudeToolOutput(structured, said, this.setup.session.cwd);
+      isolated(() => {
+        turn.callbacks.onToolResult(callId, isError ? 'error' : 'done', detail, isError ? detail ?? 'Tool error' : undefined, output);
+      });
+    }
+  }
+
+  private applyAssistantMessage(turn: Turn, frame: Frame): void {
+    const message = asPlainRecord(frame['message']);
+    const isRoot = !frame['parent_tool_use_id'];
+    turn.lastAssistantError = [frame['error'], message?.['error']].find((error) => typeof error === 'string');
+    let said = '';
+    for (const entry of Array.isArray(message?.['content']) ? message['content'] : []) {
+      const block = asPlainRecord(entry);
+      if (block?.['type'] === 'text' && typeof block['text'] === 'string') said += block['text'];
+      if (block?.['type'] !== 'tool_use') continue;
+      const callId = String(block['id'] ?? randomUUID());
+      const name = String(block['name'] ?? 'tool');
+      const input = block['input'];
+      if (isRoot) turn.moves.opened(callId, name, input, text(message?.['id']));
+      turn.running?.work.noteCall(callId, name);
+      if (isClaudeTaskTool(name)) {
+        turn.taskCalls.set(callId, { name, input });
+        // A helper's own list is not the conversation's.
+        if (name === 'TodoWrite' && isRoot) this.showTasks(turn, asPlainRecord(input)?.['todos']);
+        continue;
+      }
+      const label = claudeToolLabel(name, input, this.setup.session.cwd);
+      // The stream only names a call as it starts; what it was asked to do comes with this message.
+      if (label || !turn.toolCallStarts.has(callId)) this.showCall(turn, callId, name, label);
+    }
+    if (!said) return;
+    if (!turn.sawStreamDelta) this.emitText(turn, said);
+    turn.sawStreamDelta = false;
+  }
+
+  // --- The end of a turn -------------------------------------------------------------------------
+
+  private usageOf(turn: Turn): TokenCounts {
+    const { heldUsage: held } = turn;
+    const cached = turn.cacheReadTokens === undefined && held?.cacheReadTokens === undefined
+      ? undefined
+      : (held?.cacheReadTokens ?? 0) + (turn.cacheReadTokens ?? 0);
+    return {
+      inputTokens: (held?.inputTokens ?? 0) + turn.inputTokens,
+      outputTokens: (held?.outputTokens ?? 0) + turn.outputTokens,
+      ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
+    };
+  }
+
+  /** Keeps the turn open for the answer still to come, and what this result used. */
+  private holdResult(turn: Turn): void {
+    turn.heldUsage = this.usageOf(turn);
+    turn.inputTokens = 0;
+    turn.outputTokens = 0;
+    turn.cacheReadTokens = undefined;
+    turn.sawStreamDelta = false;
+    turn.segmentHasText = false;
+    turn.separatorDue = true;
+  }
+
+  /** The stored conversation is gone: start a new one from the history and ask again, in the same turn. */
+  private restartWithoutResume(turn: Turn): void {
+    this.claudeSessionId = undefined;
+    this.resumeAt = undefined;
+    this.turnPoints = [];
+    this.tasks = undefined;
+    this.lostWork = [];
+    this.setup.stoppedWork.delete(this.sessionId);
+    this.stoppedOnFailure = false;
+    this.budget = new ClaudeAttachmentBudget();
+    this.lastTotalCostUsd = 0;
+    isolated(() => { turn.callbacks.onStartedAnew?.(); });
+    this.handoffPrefix = formatHandoffPrefix({ history: this.history });
+    if (this.running) this.recycle(this.running);
+    turn.running = null;
+    turn.promptWritten = false;
+    turn.promptUuid = randomUUID();
+    turn.resumableId = turn.promptUuid;
+    turn.promptSeen = false;
+    turn.heldFrames = [];
+    this.sendPrompt(turn);
+  }
+
+  private handleResult(turn: Turn, frame: Frame, repeatsItsIds: boolean): void {
+    const errors: readonly unknown[] = Array.isArray(frame['errors']) ? frame['errors'] : [];
+    const isGone = [...errors, frame['result']].some((error) =>
+      typeof error === 'string' && (error.startsWith(NO_CONVERSATION) || error.startsWith(NO_MESSAGE)));
+    const { stopping } = turn;
+    if (!stopping && turn.running?.isResumed && frame['is_error'] === true && isGone) {
+      this.restartWithoutResume(turn);
+      return;
+    }
+    const usage = asPlainRecord(frame['usage']);
+    turn.inputTokens = count(usage?.['input_tokens']) ?? turn.inputTokens;
+    turn.outputTokens = count(usage?.['output_tokens']) ?? turn.outputTokens;
+    turn.cacheReadTokens = count(usage?.['cache_read_input_tokens']) ?? turn.cacheReadTokens;
+    // A steer that cuts the reply off ends Claude's turn, not this one.
+    const isCutOff = frame['terminal_reason'] === 'aborted_streaming' || frame['terminal_reason'] === 'aborted_tools';
+    if (!stopping && isCutOff && turn.pendingSteers.size > 0) {
+      this.holdResult(turn);
+      return;
+    }
+    const isTypedLimit = frame['api_error_status'] === 429 || frame['error'] === 'rate_limit' || turn.lastAssistantError === 'rate_limit';
+    const isFailed = frame['is_error'] === true || isTypedLimit;
+    const said = frame['result'];
+    if (!isFailed && typeof said === 'string' && !turn.segmentHasText && !turn.notices.has(said.trim())) this.emitText(turn, said);
+    // A steer that came too late for this reply gets one of its own, marked with the steer's id.
+    if (!stopping && !isFailed && repeatsItsIds && turn.pendingSteers.size > 0) {
+      this.holdResult(turn);
+      return;
+    }
+    const totalCost = count(frame['total_cost_usd']);
+    if (totalCost !== undefined) {
+      if (this.lastTotalCostUsd !== undefined && totalCost >= this.lastTotalCostUsd) turn.costUsd = totalCost - this.lastTotalCostUsd;
+      this.lastTotalCostUsd = totalCost;
+    }
+    const turnUsage: DriverTurnUsage = { ...this.usageOf(turn), ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}) };
+    // A turn that ends in an error cost money too.
+    isolated(() => { turn.callbacks.onUsage?.(turnUsage); });
+    if (stopping) {
+      stopping.usage = turnUsage;
+      void this.closeStopped(turn);
+      return;
+    }
+    if (!isFailed) {
+      this.settle(turn, { content: turn.output, cancelled: false, usage: turnUsage });
+      return;
+    }
+    const reported = errors.length > 0 ? errors.map(String).join('; ') : text(said) ?? (isTypedLimit ? 'rate_limit' : 'Claude turn error');
+    const reason = sanitizeDriverErrorText(reported);
+    const isLimit = isTypedLimit || isRateLimitOrQuotaError(reported);
+    // Claude's own words can name the time already.
+    const reset = isLimit && !/\breset/iu.test(reason)
+      ? limitResetText([...this.reachedLimits.values()].filter((at) => at !== undefined).sort().at(-1))
+      : '';
+    this.settle(turn, new Error(`${isLimit ? 'Claude rate/quota limit reached: ' : ''}${reset ? `${reason.replace(/\.$/u, '')}.${reset}` : reason}`));
+  }
+
+  private settle(turn: Turn, result: DriverTurnResult | Error): void {
+    if (this.turn !== turn) return;
+    this.turn = null;
+    clearTimeout(turn.silence);
+    clearTimeout(turn.stopping?.timer);
+    turn.signal.removeEventListener('abort', turn.onAbort);
+    // A stopped reply's message was still read, and is part of what a new conversation is told.
+    if (turn.running?.heard) {
+      this.history.push({ role: 'user', content: turn.prompt });
+      if (!(result instanceof Error) && result.content) this.history.push({ role: 'assistant', content: result.content });
+    }
+    // A steer still unread would be answered during the next prompt: that program ends first.
+    if (turn.pendingSteers.size > 0 && turn.running && this.running === turn.running && !this.closed) this.recycle(turn.running);
+    turn.settle(result);
+  }
+
+  // --- What GoodVibes asks of the session --------------------------------------------------------
+
+  async sendTurn(prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
+    // Never a second program on the conversation before the first has ended.
+    if (this.ending) await doneOrAborted(this.ending, signal);
+    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is already closed`);
+    if (this.turn) throw new Error(`Claude Code session "${this.sessionId}" already has a turn in flight`);
+    if (signal.aborted) return { content: '', cancelled: true };
+    if (callbacks.title !== undefined) this.title = callbacks.title;
+    this.lastCallbacks = callbacks;
+    if (this.running) this.sayModeWarning(callbacks);
+    return new Promise<DriverTurnResult>((resolve, reject) => {
+      const promptUuid = randomUUID();
+      const over = Promise.withResolvers<void>();
+      const turn: Turn = {
+        callbacks,
+        signal,
+        stopped: new AbortController(),
+        stopping: undefined,
+        over: over.promise,
+        running: null,
+        promptWritten: false,
+        output: '',
+        outputTruncated: false,
+        sawStreamDelta: false,
+        inputTokens: 0,
+        outputTokens: 0,
+        prompt,
+        promptUuid,
+        promptSeen: false,
+        heldFrames: [],
+        steerUuids: new Set(),
+        pendingSteers: new Map(),
+        resentSteers: new Set(),
+        heldUsage: undefined,
+        separatorDue: false,
+        segmentHasText: false,
+        toolCallStarts: new Map(),
+        taskCalls: new Map(),
+        moves: new SteerMoves(
+          (callId) => turn.running?.claude?.query.backgroundTasks(callId) ?? Promise.resolve(false),
+          () => {
+            if (!this.goesOn(turn) || turn.running !== this.running || turn.pendingSteers.size === 0) return 'none';
+            return [...turn.pendingSteers.values()].some((steer) => steer.isTyped) ? 'typed' : 'untyped';
+          },
+        ),
+        notices: new Set(),
+        silence: undefined,
+        point: { messageId: callbacks.userMessageId ?? promptUuid, nativeId: '' },
+        resumableId: promptUuid,
+        onAbort: () => this.stopTurn(turn),
+        settle: (result) => {
+          if (result instanceof Error) reject(result);
+          else resolve(result);
+          over.resolve();
+        },
+      };
+      this.turn = turn;
+      signal.addEventListener('abort', turn.onAbort, { once: true });
+      this.sendPrompt(turn);
+    });
+  }
+
+  /**
+   * Stops the reply; with a failure, because it cannot go on. Claude gets the time to end it, and then
+   * the program is closed. One Stop can arrive here twice, over the turn's signal and over `interrupt`.
+   */
+  private stopTurn(turn: Turn, failure?: Error): void {
+    if (this.turn !== turn || turn.stopping) return;
+    const stopping: Stopping = { failure, timer: undefined, usage: undefined };
+    turn.stopping = stopping;
+    clearTimeout(turn.silence);
+    turn.stopped.abort();
+    const { running } = turn;
+    if (!running || (running.isReady && running.heard && !turn.promptWritten)) {
+      // Claude has nothing of this turn. What it does of its own goes on.
+      queueMicrotask(() => this.settle(turn, this.stoppedResult(turn, stopping)));
+      return;
+    }
+    running.isStoppedByUser = failure === undefined;
+    if (!running.isReady || !running.heard) {
+      // Still starting: there is nothing to interrupt and it has read nothing.
+      this.awaitingRead = null;
+      this.turnPoints = this.turnPoints.filter((point) => point !== turn.point);
+      void this.closeStopped(turn);
+      return;
+    }
+    this.stoppedOnFailure = failure !== undefined;
+    stopping.timer = setTimeout(() => { void this.closeStopped(turn); }, STOP_WAIT_MS);
+    unrefTimer(stopping.timer);
+    // Without anything to interrupt no end of a reply follows either.
+    running.claude?.query.interrupt().catch(() => this.closeStopped(turn));
+  }
+
+  private stoppedResult(turn: Turn, { failure, usage }: Stopping): DriverTurnResult | Error {
+    return failure ?? { content: turn.output, cancelled: true, ...(usage ? { usage } : {}) };
+  }
+
+  /** Closes the program of a stopped turn, and ends the turn once it is gone. */
+  private async closeStopped(turn: Turn): Promise<void> {
+    const { stopping, running } = turn;
+    if (!stopping) return;
+    clearTimeout(stopping.timer);
+    if (running && this.running === running) this.recycle(running);
+    while (this.ending) await this.ending;
+    this.settle(turn, this.stoppedResult(turn, stopping));
+  }
+
+  async steer(prompt: string, attachments?: readonly AttachmentRecord[], isTyped = false): Promise<void> {
+    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is closed`);
+    const { turn, running } = this;
+    if (turn?.stopping) throw new SteerNotSentError();
+    if (!turn || !turn.promptWritten || !running || turn.running !== running) {
+      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": no active turn in flight`);
+    }
+    // Without repeated ids an answer could be lost, so the caller stops the turn and sends this next.
+    if (!running.repeatsIds) {
+      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": Claude Code has not said which message it is answering`);
+    }
+    const uuid = randomUUID();
+    turn.steerUuids.add(uuid);
+    turn.pendingSteers.set(uuid, { text: prompt, attachments, isTyped, size: this.write(running, { text: prompt, attachments }, uuid, true) });
+    turn.moves.move();
+  }
+
+  async setModel(model: string): Promise<void> {
+    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is closed`);
+    assertDriverModelCompatible('claude-code', model);
+    const wanted = normalizeClaudeModelId(model);
+    const before = this.model;
+    this.model = model;
+    const { running, effort } = this;
+    if (!running || (before !== undefined && normalizeClaudeModelId(before) === wanted)) return;
+    try {
+      await this.switchOver(running, async (claude) => {
+        // After an update, another model runs on the new program, which may be the only one that has it.
+        const startedAs = await running.identity;
+        const isUpdated = startedAs !== undefined && await programIdentity(this.setup.bin).then((now) => now !== undefined && now !== startedAs);
+        if (isUpdated && running.model !== model && !this.hasWork(running)) throw new Error('Claude Code was updated');
+        await claude.query.setModel(wanted);
+        // Another model starts at its own thinking level.
+        if (effort !== undefined) await claude.query.applyFlagSettings({ effortLevel: effort });
+      });
+    } catch (err) {
+      this.model = before;
+      throw err;
+    }
+  }
+
+  async setReasoningEffort(level: string | undefined): Promise<void> {
+    const wanted = claudeEffort(level);
+    const before = this.effort;
+    this.effort = wanted;
+    const { running } = this;
+    if (!running || wanted === before) return;
+    try {
+      await this.switchOver(running, async (claude) => {
+        // Only a new program goes back to the level of the user's settings.
+        if (wanted === undefined) throw new Error('Claude Code has to start again');
+        await claude.query.applyFlagSettings({ effortLevel: wanted });
+      });
+    } catch (err) {
+      this.effort = before;
+      throw err;
+    }
+  }
+
+  /** Changes the running program; one that cannot be changed is replaced, unless it works on something of its own. */
+  private async switchOver(running: Running, change: (claude: ClaudeQuery) => Promise<void>): Promise<void> {
+    let isDone = false;
+    if (running.isReady && running.claude) {
+      await answeredWithin(SWITCH_TIMEOUT_MS, change(running.claude).then(() => { isDone = true; }));
+    }
+    if (isDone || this.running !== running) return;
+    if (this.hasWork(running)) {
+      throw new Error('Claude Code has to start again for this change of model or thinking level, and that would end what it still does or has planned in the background. Wait until that is done or press Stop, and then send the message again. You can also go back to the model and level you had.');
+    }
+    this.recycle(running);
+  }
+
+  async setTitle(title: string): Promise<void> {
+    this.title = title;
+    // One that is still starting gets it with the prompt it starts for.
+    if (this.running?.isReady) this.applyTitle(this.running);
+  }
+
+  async interrupt({ isForced = false }: { readonly isForced?: boolean | undefined } = {}): Promise<void> {
+    const { turn, running } = this;
+    if (turn) {
+      this.stopTurn(turn);
+      if (isForced && turn.promptWritten) void this.closeStopped(turn);
+    } else if (running && this.hasWork(running)) {
+      running.isStoppedByUser = true;
+      this.recycle(running);
+      this.tellWork();
+    }
+    if (isForced) this.killEnding();
+    if (turn) await turn.over;
+    else while (this.ending) await this.ending;
+  }
+
+  async rollback(_turns: number, firstRemovedUserMessageId?: string): Promise<boolean> {
+    if (this.closed || this.turn || !this.claudeSessionId) return false;
+    const index = this.turnPoints.findIndex((point) => point.messageId === firstRemovedUserMessageId);
+    const headId = this.turnPoints[index - 1]?.nativeId;
+    const isStart = index === 0 && !this.hasForgottenTurns;
+    if (!headId && !isStart) return false;
+    // Claude goes back only as it opens the conversation, so the next message starts it again there.
+    if (this.running) this.recycle(this.running);
+    if (this.ending) await this.ending;
+    const { env, session } = this.setup;
+    await undoRemovedNotes({ env, cwd: session.cwd, sessionId: this.claudeSessionId, headId: this.resumeAt, cursorId: headId ?? null })
+      // The conversation is what the user wants back; its notes are kept when that fails.
+      .catch(() => {});
+    if (!headId) return false;
+    // What was started in the turns taken back is no longer part of the conversation.
+    this.lostWork = [];
+    this.setup.stoppedWork.delete(this.sessionId);
+    this.stoppedOnFailure = false;
+    // Before the first turn the history is already that of the rewound transcript.
+    let removed = this.lastCallbacks ? this.turnPoints.length - index : 0;
+    while (removed > 0 && this.history.length > 0) {
+      if (this.history.pop()?.role === 'user') removed -= 1;
+    }
+    this.turnPoints = this.turnPoints.slice(0, index);
+    this.resumeAt = headId;
+    return true;
+  }
+
+  stop(): Promise<void> {
+    this.closing ??= (async () => {
+      this.closed = true;
+      this.sessionAbort.abort();
+      const { turn, running } = this;
+      if (turn) {
+        this.settle(turn, turn.stopping
+          ? this.stoppedResult(turn, turn.stopping)
+          : new Error(`Claude Code session "${this.sessionId}" stopped`));
+      }
+      this.running = null;
+      if (running) void this.end(running);
+      while (this.ending) await this.ending;
+    })();
+    return this.closing;
+  }
+}

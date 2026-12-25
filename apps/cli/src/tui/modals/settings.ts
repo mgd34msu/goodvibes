@@ -1,4 +1,5 @@
 import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -762,7 +763,7 @@ export function buildThemePickerModal(input: {
     const p = inset(frame.canvas, listX1 + 3, frame.top, frame.r - (listX1 + 3) + 1, Math.max(8, frame.bottom - frame.top + 1), pt.backgroundPanel);
     let y = p.top;
     frame.canvas.gradFg(p.l, y, 'GoodVibes', pt.brand, pt.brandEnd, { bold: true, bg: pt.backgroundPanel });
-    frame.canvas.put(p.l + 10, y, '4.3.0', { fg: pt.textFaint, bg: pt.backgroundPanel });
+    frame.canvas.put(p.l + 10, y, GOODVIBES_VERSION, { fg: pt.textFaint, bg: pt.backgroundPanel });
     y += 2;
     if (y <= p.bottom) {
       const cardW = Math.max(8, p.r - p.l);

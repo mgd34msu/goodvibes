@@ -83,16 +83,16 @@ describe('driver-acp protocol, permission wire, ceiling & notification isolation
     }
   });
 
-  test('AcpPermissionWire rejects 3-frame collision bursts on rpcId and toolCallId until all collided frames unwind', () => {
+  test('AcpPermissionWire rejects 3-frame collision bursts on rpcId until all collided frames unwind', () => {
     const wire = new AcpPermissionWire();
     const sent: Array<Record<string, unknown>> = [];
     const send = (msg: Record<string, unknown>): void => {
       sent.push(msg);
     };
 
-    const h1 = wire.observeIncoming(77, 'tc-77');
-    const h2 = wire.observeIncoming(77, 'tc-77');
-    const h3 = wire.observeIncoming(77, 'tc-77');
+    const h1 = wire.observeIncoming(77);
+    const h2 = wire.observeIncoming(77);
+    const h3 = wire.observeIncoming(77);
     expect(h1.signal.aborted).toBe(true);
     expect(h2.signal.aborted).toBe(true);
     expect(h3.signal.aborted).toBe(true);
@@ -104,17 +104,15 @@ describe('driver-acp protocol, permission wire, ceiling & notification isolation
     expect(sent.every((m) => (m['result'] as { outcome?: { outcome?: string } })?.outcome?.outcome === 'cancelled')).toBe(true);
 
     // After full unwind, a fresh non-colliding frame succeeds cleanly.
-    const h4 = wire.observeIncoming(77, 'tc-77');
+    const h4 = wire.observeIncoming(77);
     expect(h4.signal.aborted).toBe(false);
     h4.bindDecision(allow);
     expect(h4.write(send, allow)).toEqual({ sent: true, cancelledByFence: false });
   });
 
-  test('AcpAgentDriver isolates throwing notification callbacks and validates allowDangerousEnvKeys for SSL_CERT_FILE', async () => {
-    const observedDangerousKeys: Array<readonly string[] | undefined> = [];
+  test('AcpAgentDriver isolates throwing notification callbacks', async () => {
     const makeStubContained = (): typeof spawnContainedProcess =>
-      ((_cmd: readonly string[], opts?: Parameters<typeof spawnContainedProcess>[1]) => {
-        observedDangerousKeys.push(opts?.allowDangerousEnvKeys);
+      (() => {
         let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
         const enc = new TextEncoder();
         const emit = (obj: unknown): void => {
@@ -158,14 +156,11 @@ describe('driver-acp protocol, permission wire, ceiling & notification isolation
 
     const work = mkdtempSync(join(tmpdir(), 'gv-acp-ca-'));
     try {
-      // Verified Linux CA path forwarded
-      const verifiedDriver = new AcpAgentDriver({
+      const driver = new AcpAgentDriver({
         command: ['echo', 'stub'],
-        buildEnv: () => ({ PATH: '/usr/bin', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt' }),
-        allowDangerousEnvKeys: ['SSL_CERT_FILE'],
         spawnContainedImpl: makeStubContained(),
       });
-      const sess = await verifiedDriver.startSession({ sessionId: 's-ca-ok', cwd: work });
+      const sess = await driver.startSession({ sessionId: 's-notify', cwd: work });
       const deltas: string[] = [];
       const res = await sess.sendTurn(
         'hi',
@@ -180,21 +175,9 @@ describe('driver-acp protocol, permission wire, ceiling & notification isolation
         },
         new AbortController().signal,
       );
-      expect(observedDangerousKeys[0]).toEqual(['SSL_CERT_FILE']);
       expect(deltas).toEqual(['boom', 'survived']);
       expect(res.content).toBe('boomsurvived');
       await sess.stop();
-
-      // Unverified SSL_CERT_FILE path MUST NOT be allowlisted
-      const rogueDriver = new AcpAgentDriver({
-        command: ['echo', 'stub'],
-        buildEnv: () => ({ PATH: '/usr/bin', SSL_CERT_FILE: '/tmp/rogue.pem' }),
-        allowDangerousEnvKeys: ['SSL_CERT_FILE'],
-        spawnContainedImpl: makeStubContained(),
-      });
-      const sess2 = await rogueDriver.startSession({ sessionId: 's-ca-bad', cwd: work });
-      expect(observedDangerousKeys[1]).toBeUndefined();
-      await sess2.stop();
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

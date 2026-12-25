@@ -1205,7 +1205,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect((await callRpc(daemon.url, { cookie: revCookie2, origin: daemon.url }, 'daemon.health', {})).status).toBe(401);
   });
 
-  test('daemon dynamic ACP driver excludes read-only cwd from writeScope and forwards writeScope + readOnlyWorkspaceRoots to DynamicAcpRegistry', async () => {
+  test('daemon dynamic ACP driver tells DynamicAcpRegistry which folders are read-only', async () => {
     const dir = makeTempDir('gv-acp-ro-');
     const roParent = join(dir, 'ro-parent');
     const cwdInsideRo = join(roParent, 'child-cwd');
@@ -1225,7 +1225,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
 
     const capturedLaunchOpts: Array<{
       readonly agentId: string;
-      readonly writeScope?: readonly string[] | undefined;
       readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
       readonly sessionReadOnly?: readonly string[] | undefined;
     }> = [];
@@ -1294,7 +1293,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       ): Promise<DriverSession> {
         capturedLaunchOpts.push({
           agentId,
-          writeScope: launchOpts?.writeScope,
           readOnlyWorkspaceRoots: launchOpts?.readOnlyWorkspaceRoots,
           sessionReadOnly: sessionOpts.readOnlyWorkspaceRoots,
         });
@@ -1320,8 +1318,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
 
     expect(capturedLaunchOpts.length).toBe(1);
     expect(capturedLaunchOpts[0]!.agentId).toBe('gemini-cli');
-    expect(capturedLaunchOpts[0]!.writeScope).toEqual([rwExtra]);
-    expect(capturedLaunchOpts[0]!.writeScope).not.toContain(cwdInsideRo);
     expect(capturedLaunchOpts[0]!.readOnlyWorkspaceRoots).toEqual([symlinkToRo]);
     expect(capturedLaunchOpts[0]!.sessionReadOnly).toEqual([symlinkToRo]);
 

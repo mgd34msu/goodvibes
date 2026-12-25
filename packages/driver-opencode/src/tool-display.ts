@@ -7,9 +7,12 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 
-/** A file's lines out of OpenCode's read result, which numbers each one: `<content>`, then `12: text`. */
+/**
+ * A file's lines out of OpenCode's read result, which numbers each one, `12: text`, after `<content>` in
+ * OpenCode 1 and after a line that names the file in OpenCode 2.
+ */
 function readLines(text: string, path: string): ToolOutput | undefined {
-  const [, body] = /<type>file<\/type>\s*<content>\n([\s\S]*)/.exec(text) ?? [];
+  const [, body] = /(?:<type>file<\/type>\s*<content>|^Read file [^\n]*)\n([\s\S]*)/.exec(text) ?? [];
   if (body === undefined) return undefined;
   const lines: string[] = [];
   let firstLine = 0;

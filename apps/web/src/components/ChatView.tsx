@@ -15,16 +15,29 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  approvalChoices,
+  approvalDetailLabel,
+  approvedText,
+  backgroundWorkLine,
+  chooseProgramEffort,
+  chooseProgramModel,
   createInitialClientState,
+  isStopping,
   newIdempotencyKey,
+  suggestedNextMessage,
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import {
+  acpSelection,
   DRIVER_IDS,
+  PROGRAM_NAMES,
   type ApprovalRecord,
+  type ApprovalAnswer,
+  type ApprovalScope,
   type DriverId,
   type MessageRecord,
+  type ProgramCommands,
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -41,9 +54,11 @@ import {
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import {
   ClientStore,
+  useBackgroundWorkLine,
   useConnectionState,
   useDriverState,
   useHasCursor,
+  useIsStopping,
   useOlderMessageCount,
   usePendingApprovals,
   useProjectList,
@@ -51,6 +66,7 @@ import {
   useSessionList,
   useSessionMessages,
   useSessionQueued,
+  useSuggestedNextMessage,
   useThinkingByMessage,
 } from '../lib/client-store.ts';
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
@@ -72,6 +88,7 @@ import {
   BUILTIN_SLASH_SUGGESTIONS,
   mergeSlashSuggestions,
   usePluginSlashSuggestions,
+  useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage } from '../lib/safe-browser.ts';
@@ -84,6 +101,7 @@ import {
 } from '../lib/turn-failure.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
+import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
 import {
@@ -104,6 +122,9 @@ const BranchCompareDrawer = lazy(() =>
 );
 const ModelPicker = lazy(() =>
   import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })),
+);
+const ProgramModelPicker = lazy(() =>
+  import('./ProgramModelPicker.tsx').then((m) => ({ default: m.ProgramModelPicker })),
 );
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
@@ -183,6 +204,24 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+function StopButton({ isStopping: isBeingStopped, title, onStop }: {
+  readonly isStopping: boolean;
+  readonly title: string;
+  readonly onStop: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="gv-btn gv-btn-danger"
+      style={{ padding: '4px 9px', fontSize: 12 }}
+      title={isBeingStopped ? 'Press again to end the program at once' : title}
+      onClick={onStop}
+    >
+      <Square size={12} /> {isBeingStopped ? 'Stopping…' : 'Stop'}
+    </button>
+  );
+}
+
 export function ChatView(props: {
   readonly client: GoodVibesClient | null;
   readonly state?: ClientRuntimeState | undefined;
@@ -235,6 +274,9 @@ export function ChatView(props: {
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
   const storeLastUsage = useSessionLastUsage(effectiveStore, activeSessionId);
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
+  const storeSuggestion = useSuggestedNextMessage(effectiveStore, activeSessionId);
+  const storeIsStopping = useIsStopping(effectiveStore, activeSessionId);
+  const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const sessions = stateProp ? stateProp.sessions : storeSessions;
@@ -257,6 +299,18 @@ export function ChatView(props: {
     ? (activeSessionId ? stateProp.lastUsageBySession[activeSessionId] : undefined)
     : storeLastUsage;
   const thinkingByMessage = stateProp ? stateProp.thinkingByMessage : storeThinkingByMessage;
+
+  const suggestion = stateProp
+    ? (activeSessionId ? suggestedNextMessage(stateProp, activeSessionId) : undefined)
+    : storeSuggestion;
+  const isBeingStopped = stateProp
+    ? activeSessionId !== undefined && isStopping(stateProp, activeSessionId)
+    : storeIsStopping;
+  const backgroundWork = stateProp
+    ? (activeSessionId ? backgroundWorkLine(stateProp, activeSessionId) : undefined)
+    : storeBackgroundWork;
+  /** The reply whose suggestion the user has put aside. */
+  const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
   const [composer, setComposer] = useState('');
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -282,6 +336,9 @@ export function ChatView(props: {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
+  const stopSession = (): void => {
+    void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch(notifyRpcErr);
   };
   const [compareOpen, setCompareOpen] = useState(false);
   const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>(loadPersistedTurnFailures);
@@ -451,6 +508,7 @@ export function ChatView(props: {
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const pinnedToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const autoScrollRafRef = useRef<number | null>(null);
   const windowScrollRafRef = useRef<number | null>(null);
   const rowHeightsRef = useRef<Map<string, number>>(new Map());
@@ -473,6 +531,11 @@ export function ChatView(props: {
   });
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
+  /** Shown in the empty box; one who types or attaches something has their own next message. */
+  const offeredText = !isTurnActive && !isNewChat && composer === '' && attachments.length === 0
+    && suggestion?.messageId !== dismissedSuggestion
+    ? suggestion?.text
+    : undefined;
 
   const completedAssistantTurnsKey = useMemo(
     () =>
@@ -619,7 +682,7 @@ export function ChatView(props: {
 
   // Coalesce streaming auto-scroll behind requestAnimationFrame
   const lastMsg = messages[messages.length - 1];
-  const streamTick = `${messages.length}:${typeof lastMsg?.content === 'string' ? lastMsg.content.length : 0}:${Array.isArray(lastMsg?.tools) ? lastMsg.tools.length : 0}:${typeof lastMsg?.thinking === 'string' ? lastMsg.thinking.length : 0}:${queued.length}`;
+  const streamTick = `${messages.length}:${typeof lastMsg?.content === 'string' ? lastMsg.content.length : 0}:${Array.isArray(lastMsg?.tools) ? lastMsg.tools.length : 0}:${typeof lastMsg?.thinking === 'string' ? lastMsg.thinking.length : 0}:${queued.length}:${backgroundWork !== undefined}`;
   useEffect(() => {
     if (searchOpen || !pinnedToBottomRef.current) return undefined;
     if (typeof requestAnimationFrame !== 'function') {
@@ -655,6 +718,7 @@ export function ChatView(props: {
     approved: boolean,
     scope?: 'once' | 'session' | 'workspace' | 'always',
     allowNetworkOnce?: boolean,
+    answers?: readonly ApprovalAnswer[],
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
@@ -662,12 +726,16 @@ export function ChatView(props: {
     const cleanSessionId = sessionId.trim() || undefined;
     inFlightApprovalIdsRef.current.add(approvalId);
     try {
-      await callWithStepUp('approval.resolve', {
+      const res = await callWithStepUp<{ scope?: ApprovalScope }>('approval.resolve', {
         approvalId,
         approved,
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         ...(allowNetworkOnce ? { scope: 'once', allowNetworkOnce: true } : scope ? { scope } : {}),
+        ...(answers ? { answers } : {}),
       });
+      if (approved && !unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+        onNotify(answers ? 'Answer sent' : approvedText(res?.scope), 'success');
+      }
     } catch (err) {
       if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
         notifyRpcErr(err);
@@ -807,7 +875,8 @@ export function ChatView(props: {
   // Single-key approval shortcuts (y/a/w/n) armed strictly when the docked approval card is
   // visible in the viewport past the arrival grace window and no modal/menu/inspector is blocking.
   useEffect(() => {
-    if (!client || !hotkeyApproval) return;
+    // A question is answered on its card, not with the approval keys.
+    if (!client || !hotkeyApproval || hotkeyApproval.questions) return;
     const onApprovalKey = (e: KeyboardEvent): void => {
       const target = e.target as Element | null;
       const doc = typeof document !== 'undefined' ? document : null;
@@ -839,6 +908,7 @@ export function ChatView(props: {
         shownAt: hotkeyApprovalShownAtRef.current,
         now: Date.now(),
         graceMs: APPROVAL_HOTKEY_GRACE_MS,
+        scopes: approvalChoices(hotkeyApproval),
       });
       if (!decision) return;
       e.preventDefault();
@@ -854,9 +924,10 @@ export function ChatView(props: {
   }, [client, hotkeyApproval, onNotify]);
 
   const pluginSlashSuggestions = usePluginSlashSuggestions(client, connection);
+  const programSlashSuggestions = useProgramSlashSuggestions(client, connection, activeSessionId, composer.trimStart().startsWith('/'));
   const allSlashSuggestions = useMemo(
-    () => mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions),
-    [pluginSlashSuggestions],
+    () => mergeSlashSuggestions(mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions), programSlashSuggestions),
+    [pluginSlashSuggestions, programSlashSuggestions],
   );
 
   const slashMatches = useMemo(() => {
@@ -997,8 +1068,16 @@ export function ChatView(props: {
           setComposer('');
           return;
         }
-        onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
-        return;
+        // An outside program has commands of its own, and answers itself when it does not know one.
+        const own = activeSessionId
+          ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: activeSessionId }).catch(() => undefined)
+          : undefined;
+        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+        if (activeSessionIdRef.current !== activeSessionId) return;
+        if (!own?.program) {
+          onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
+          return;
+        }
       } catch (err) {
         if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
           notifyRpcErr(err);
@@ -1307,12 +1386,11 @@ export function ChatView(props: {
 
   const activeDriverId: DriverId = activeSession?.driverId ?? defaultDriver;
   const selectedAcpAgentId = useMemo(() => {
-    if (activeDriverId !== 'acp') return '';
-    const raw = activeSession?.model?.trim();
-    if (!raw) return '';
-    const m = /^acp[:/]([^:/\s]+)/i.exec(raw);
-    return m?.[1]?.trim() ?? '';
+    return activeDriverId === 'acp' ? acpSelection(activeSession?.model).acpAgentId ?? '' : '';
   }, [activeDriverId, activeSession?.model]);
+  const programName = selectedAcpAgentId
+    ? acpAgents.find((agent) => agent.id === selectedAcpAgentId)?.displayName ?? selectedAcpAgentId
+    : PROGRAM_NAMES[activeDriverId];
 
   useEffect(() => {
     if (!client || activeDriverId !== 'acp') {
@@ -1353,11 +1431,11 @@ export function ChatView(props: {
   }, []);
 
   const shortModelLabel = useMemo(() => {
-    const raw = activeSession?.model?.trim();
-    if (!raw) return 'Select model';
+    const raw = acpSelection(activeSession?.model).model?.trim();
+    if (!raw) return activeDriverId === 'native' ? 'Select model' : 'Default model';
     const slashIdx = raw.lastIndexOf('/');
     return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
-  }, [activeSession?.model]);
+  }, [activeDriverId, activeSession?.model]);
 
   // Stable callbacks for memoized MessageRow so streaming tokens do not re-render earlier rows
   const handleRegisterMsgRef = useCallback((messageId: string, el: HTMLElement | null) => {
@@ -1413,7 +1491,10 @@ export function ChatView(props: {
   }, []);
 
   const handleChatScroll = (el: HTMLElement): void => {
-    pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const isNearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    // The end also moves away when a reply grows or a line above the message box appears.
+    if (isNearEnd || el.scrollTop < lastScrollTopRef.current) pinnedToBottomRef.current = isNearEnd;
+    lastScrollTopRef.current = el.scrollTop;
     history.loadNearTop();
     if (messages.length <= VIRTUALIZE_THRESHOLD) return;
     if (windowScrollRafRef.current !== null) return;
@@ -1758,6 +1839,7 @@ export function ChatView(props: {
             const appSession = sessions.find((s) => s.id === app.sessionId);
             const isOtherSession = app.sessionId !== activeSessionId;
             const isHotkeyTarget = hotkeyApproval?.id === app.id;
+            const choices = approvalChoices(app);
             return (
               <div
                 key={app.id}
@@ -1766,7 +1848,7 @@ export function ChatView(props: {
                 role="alert"
               >
                 <div className="gv-approval-head">
-                  <strong>Approval Required ({app.riskClass})</strong>
+                  <strong>{app.askedBy ? `${app.askedBy} asks` : 'Approval Required'} ({app.riskClass})</strong>
                   <span className="gv-row" style={{ gap: 6 }}>
                     {isOtherSession && (
                       <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
@@ -1776,8 +1858,13 @@ export function ChatView(props: {
                     <span className="gv-pill">{app.toolName}</span>
                   </span>
                 </div>
-                <div>{app.summary}</div>
+                {!app.questions && <div>{app.summary}</div>}
+                {app.detail && app.detailKind && (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
+                )}
                 {app.detail && <pre className="gv-code">{app.detail}</pre>}
+                {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
+                {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
                 {app.networkIsolated && (
                   <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
                     <strong>Network isolated by default</strong>
@@ -1800,6 +1887,13 @@ export function ChatView(props: {
                 {app.covers && (
                   <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
                 )}
+                {app.questions ? (
+                  <ApprovalQuestions
+                    questions={app.questions}
+                    onSend={(answers) => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once', false, answers)}
+                    onDecline={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
+                  />
+                ) : (
                 <div className="gv-row-wrap">
                   {app.networkIsolated && (
                     <button
@@ -1810,37 +1904,45 @@ export function ChatView(props: {
                       Approve Once (With Network)
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
-                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
-                  >
-                    {isHotkeyTarget
-                      ? (app.networkIsolated ? 'Approve Once Offline (y)' : 'Approve Once (y)')
-                      : (app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once')}
-                  </button>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
-                  >
-                    {isHotkeyTarget ? 'Approve Session (a)' : 'Approve Session'}
-                  </button>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
-                  >
-                    {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
-                  </button>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    title="Don't ask for this again, in any session"
-                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'always')}
-                  >
-                    Approve Always
-                  </button>
+                  {choices.includes('once') && (
+                    <button
+                      type="button"
+                      className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
+                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
+                    >
+                      {isHotkeyTarget
+                        ? (app.networkIsolated ? 'Approve Once Offline (y)' : 'Approve Once (y)')
+                        : (app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once')}
+                    </button>
+                  )}
+                  {choices.includes('session') && (
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
+                    >
+                      {isHotkeyTarget ? 'Approve Session (a)' : 'Approve Session'}
+                    </button>
+                  )}
+                  {choices.includes('workspace') && (
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
+                    >
+                      {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
+                    </button>
+                  )}
+                  {choices.includes('always') && (
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      title="Don't ask for this again, in any session"
+                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'always')}
+                    >
+                      Approve Always
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="gv-btn gv-btn-danger"
@@ -1849,6 +1951,7 @@ export function ChatView(props: {
                     {isHotkeyTarget ? 'Deny (n)' : 'Deny'}
                   </button>
                 </div>
+                )}
               </div>
             );
           })}
@@ -1943,6 +2046,12 @@ export function ChatView(props: {
           phrase={wakePhrase}
           onDisable={() => setWakeSettingsInStorage(false)}
         />
+        {backgroundWork !== undefined && !isTurnActive && (
+          <div className="gv-background-work" role="status">
+            <span className="gv-truncate" title={backgroundWork}>{backgroundWork}</span>
+            <StopButton isStopping={isBeingStopped} title="Stop this work" onStop={stopSession} />
+          </div>
+        )}
         <div className="gv-composer">
           {slashMatches.length > 0 && (
             <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
@@ -2007,18 +2116,45 @@ export function ChatView(props: {
             </div>
           )}
 
+          {offeredText !== undefined && (
+            <button
+              type="button"
+              className="gv-suggestion-use"
+              aria-label="Use the suggested message"
+              // The box keeps the focus, and a phone its keyboard.
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => setComposer((draft) => draft || offeredText)}
+            >
+              <kbd className="gv-kbd">Tab</kbd>
+              <span className="gv-suggestion-touch">Use</span>
+            </button>
+          )}
           <textarea
+            className={offeredText !== undefined ? 'gv-suggested' : undefined}
             placeholder={
               isTurnActive
                 ? 'Type a follow-up (Enter queues, Ctrl+Enter steers)...'
                 : isNewChat
                   ? 'Ask GoodVibes anything'
-                  : 'Reply to GoodVibes'
+                  : offeredText ?? 'Reply to GoodVibes'
             }
             value={composer}
             onPaste={handlePaste}
             onChange={(e) => setComposer(e.target.value)}
             onKeyDown={(e) => {
+              if (offeredText !== undefined && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
+                if (e.key === 'Tab' || e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  setComposer(offeredText);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDismissedSuggestion(suggestion?.messageId);
+                  return;
+                }
+              }
               if (e.key === 'Escape' && (slashMatches.length > 0 || mentionFiles.length > 0)) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -2187,13 +2323,7 @@ export function ChatView(props: {
                     const sid = activeSessionId ?? await onEnsureSession();
                     if (!sid || !client) return;
                     try {
-                      const clearStaleAcp =
-                        nextDriver !== 'acp' && Boolean(activeSession?.model && /^acp[:/]/i.test(activeSession.model.trim()));
-                      await callWithStepUp('session.update', {
-                        sessionId: sid,
-                        driverId: nextDriver,
-                        ...(clearStaleAcp ? { model: null, acpAgentId: null } : {}),
-                      });
+                      await callWithStepUp('session.update', { sessionId: sid, driverId: nextDriver });
                       await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
                     } catch (err) {
                       notifyRpcErr(err);
@@ -2227,7 +2357,6 @@ export function ChatView(props: {
                         await callWithStepUp('session.update', {
                           sessionId: sid,
                           acpAgentId: nextAgentId || null,
-                          model: nextAgentId ? `acp:${nextAgentId}` : null,
                         });
                         onNotify(
                           nextAgentId ? `ACP agent set to ${nextAgentId}` : 'ACP agent reset to default command',
@@ -2253,7 +2382,9 @@ export function ChatView(props: {
               <button
                 type="button"
                 className="gv-composer-model-btn"
-                title={`Model: ${activeSession?.model || 'Select model'} · Reasoning: ${reasoningEffort}`}
+                title={activeDriverId === 'native'
+                  ? `Model: ${activeSession?.model || 'Select model'} · Reasoning: ${reasoningEffort}`
+                  : `Model: ${acpSelection(activeSession?.model).model || `${programName}'s own default`}`}
                 onClick={() => setModelPickerOpen(true)}
               >
                 <span className="gv-truncate" style={{ maxWidth: 165 }}>{shortModelLabel}</span>
@@ -2271,15 +2402,7 @@ export function ChatView(props: {
                   >
                     <Zap size={13} /> Steer
                   </button>
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-danger"
-                    style={{ padding: '4px 9px', fontSize: 12 }}
-                    title="Stop active turn (Esc)"
-                    onClick={() => void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch(notifyRpcErr)}
-                  >
-                    <Square size={12} /> Stop
-                  </button>
+                  <StopButton isStopping={isBeingStopped} title="Stop active turn (Esc)" onStop={stopSession} />
                 </>
               )}
               <button
@@ -2330,7 +2453,35 @@ export function ChatView(props: {
         )}
       </footer>
 
-      {modelPickerOpen && (
+      {modelPickerOpen && activeDriverId !== 'native' && (
+        <Suspense fallback={null}>
+          <ProgramModelPicker
+            client={client}
+            program={{ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined }}
+            programName={programName}
+            currentModel={activeSession?.model}
+            onClose={() => setModelPickerOpen(false)}
+            onSelectModel={(modelId) => {
+              const program = { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined };
+              void (async () => {
+                const sid = activeSessionId ?? await onEnsureSession();
+                if (!sid || !client) return;
+                try {
+                  await chooseProgramModel(callWithStepUp, sid, program, modelId);
+                  onNotify(modelId ? `Model set to ${modelId}` : `${programName} uses its own default model`, 'success');
+                } catch (err) { notifyRpcErr(err); }
+              })();
+            }}
+            onChangeEffort={(effort) => {
+              void chooseProgramEffort(callWithStepUp, { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined }, effort)
+                .catch(notifyRpcErr);
+            }}
+            onSignIn={() => onOpenSettings('providers')}
+          />
+        </Suspense>
+      )}
+
+      {modelPickerOpen && activeDriverId === 'native' && (
         <Suspense fallback={null}>
           <ModelPicker
             open={modelPickerOpen}
@@ -2350,6 +2501,7 @@ export function ChatView(props: {
               })();
             }}
             onChangeReasoningEffort={onChangeReasoningEffort}
+            onSignIn={() => onOpenSettings('providers')}
           />
         </Suspense>
       )}

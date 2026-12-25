@@ -1,392 +1,597 @@
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+/** Antigravity's `agy acp`, each account in a profile of its own. */
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, rmSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
-import { AcpAgentDriver, type AcpDriverOptions, type AcpSpawnFn } from '@goodvibes/driver-acp';
 import {
-  assertDriverModelCompatible,
+  AcpAgentDriver,
+  AcpRequestError,
+  type AcpAgentTraits,
+  type AcpDriverOptions,
+  type AcpSpawnFn,
+  type AcpSubprocessLike,
+} from '@goodvibes/driver-acp';
+import {
+  isListedModel,
+  mergeSessionModels,
+  ProgramSignInNeededError,
   resolveIsolatedHarnessProfileDir,
-  sanitizeSubscriptionCliEnv,
+  spawnExternalProgram,
   type AgentDriver,
+  type DriverAuthFlowSnapshot,
+  type DriverAuthStatus,
+  type DriverModelInfo,
+  type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
   type DriverUsageLimits,
-  type DriverUsageWindow,
+  type FoundProgram,
+  type ProgramInstaller,
 } from '@goodvibes/driver-core';
+import {
+  ANTIGRAVITY_SIGN_IN_FIRST,
+  readAntigravitySettings,
+  readAntigravityState,
+  removeAntigravityState,
+  resolveAntigravityAuth,
+  usesGoogleAccount,
+  writeAntigravitySettings,
+  writeAntigravityState,
+  type AntigravityAccount,
+  type AntigravityAuthConfig,
+  type AntigravityAuthMethod,
+  type AntigravityKeyReader,
+} from './auth.ts';
+import { antigravityEnvironment, antigravitySetupEnvironment, temporaryFolder } from './environment.ts';
+import { AntigravityError, innerError } from './error.ts';
+import { AntigravityHelpers } from './helpers.ts';
+import { AntigravityInstaller } from './installer.ts';
+import { profileMcpServerNames, profileMcpServersSettled } from './mcp-servers.ts';
+import {
+  ANTIGRAVITY_APP_DATA_NAME,
+  bringProfileUpToDate,
+  userConfigReadBinds,
+  type AntigravityProfilePaths,
+} from './profile.ts';
+import { AntigravityReports } from './reports.ts';
+import { AntigravityRunFolder, removeLeftRuns } from './run-folder.ts';
+import { antigravitySessionIsElsewhere, removeAntigravitySession } from './session-files.ts';
+import { AntigravityAuthFlowManager, type AntigravityAccountCheck } from './sign-in.ts';
+import { antigravitySignInLine, checkAntigravityBrowserHelper } from './sign-in-link.ts';
+import { antigravityDiskFull, watchAntigravityPrompt } from './turn-outcome.ts';
+import { AntigravityUsage } from './usage.ts';
+import { isAntigravityAtLeast, MIN_ANTIGRAVITY_ACP_VERSION, parseAntigravityVersion, type AntigravityVersion } from './version.ts';
 
 export const ANTIGRAVITY_TESTING_NOTE =
   'Antigravity (agy) runtime is enabled; automated unit tests remain isolated behind local spawnImpl stubs.';
 
-export const MIN_ANTIGRAVITY_ACP_VERSION = [1, 5, 1] as const;
+/** It unpacks itself when it starts, which takes some machines more than a minute. */
+const START_LIMIT_MS = 90_000;
+const SILENCE_LIMIT_MS = 15 * 60_000;
+/** `agy` can need this long to end a reply it was told to stop, and is stuck in it after that. */
+const STOP_LIMIT_MS = 15_000;
+const FIRST_WITH_EAGER_SERVERS: AntigravityVersion = [1, 5, 26];
 
-/** Parse an Antigravity CLI semver tuple `[major, minor, patch]` without executing any binary. */
-export function parseAntigravityCliVersion(raw: string): readonly [number, number, number] | null {
-  const m = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(raw);
-  if (!m?.[1] || !m[2] || !m[3]) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3])] as const;
-}
-
-export function isAntigravityVersionSupported(ver: readonly [number, number, number] | null): boolean {
-  if (!ver) return false;
-  const [maj, min, pat] = ver;
-  const [reqMaj, reqMin, reqPat] = MIN_ANTIGRAVITY_ACP_VERSION;
-  if (maj !== reqMaj) return maj > reqMaj;
-  if (min !== reqMin) return min > reqMin;
-  return pat >= reqPat;
-}
-
-/** Normalize an Antigravity model ID by stripping known provider prefixes (`google-gemini`, `google-ai`, `google`, `gemini`, `antigravity`). */
+/** The model's id without the names of Google in front; nothing for "default". */
 export function normalizeAntigravityModelSlug(modelId: string): string | undefined {
-  const trimmed = modelId.trim();
-  if (!trimmed || trimmed.toLowerCase() === 'default') return undefined;
-  const stripped = trimmed.replace(/^(?:google-gemini|google-ai|google|gemini|antigravity)[/:]/i, '').trim();
-  if (!stripped || stripped.toLowerCase() === 'default') return undefined;
-  return stripped;
+  const id = modelId.trim().replace(/^(?:google-gemini|google-ai|google|gemini|antigravity)[/:]/i, '').trim();
+  return !id || id.toLowerCase() === 'default' ? undefined : id;
 }
 
-/** Allow only Gemini models through Antigravity, rejecting Orchestrator or non-Gemini model IDs. */
-export function isAntigravityGeminiModel(modelId: string): boolean {
-  const slug = normalizeAntigravityModelSlug(modelId);
-  if (!slug || /[:/]/.test(slug)) return false;
-  const lower = slug.toLowerCase();
-  if (/(?:orchestrator|claude|sonnet|opus|haiku|gpt|codex)/.test(lower)) return false;
-  return /^gemini(?:[-._\s]|$)/.test(lower);
+/** The model a session is to be told, or nothing for the account's default. An id `agy` listed goes back as it is. */
+function modelName(model: string | undefined, listed: readonly string[]): string | undefined {
+  const wanted = model?.trim();
+  if (!wanted) return undefined;
+  if (listed.includes(wanted) || isListedModel('antigravity', wanted)) return wanted;
+  const id = normalizeAntigravityModelSlug(wanted);
+  if (id && /[/:]/.test(id)) throw new Error(`Refused to route "${wanted}" to Antigravity: it is a model of another service.`);
+  return id;
 }
 
-function isAntigravityDefaultModelAlias(raw: string): boolean {
-  const lower = raw.trim().toLowerCase();
-  return lower === 'default' || /^(?:google-gemini|google-ai|google|gemini|antigravity)[/:]default$/.test(lower);
+/** The account's default among the models a session lists, where it may have something more at its end. */
+function defaultAmong(listed: readonly string[], defaultModel: string | undefined): string | undefined {
+  if (!defaultModel || listed.includes(defaultModel)) return defaultModel;
+  return listed.filter((id) => id.startsWith(`${defaultModel}-`)).sort((a, b) => b.length - a.length)[0];
 }
 
-function assertAndNormalizeAntigravityModel(model?: string): string | undefined {
-  if (!model) return undefined;
-  const trimmed = model.trim();
-  if (!trimmed || isAntigravityDefaultModelAlias(trimmed)) return undefined;
-  const normalized = normalizeAntigravityModelSlug(trimmed);
-  if (!normalized || !isAntigravityGeminiModel(trimmed)) {
-    assertDriverModelCompatible('antigravity', trimmed);
-    throw new Error(`Model "${model}" is not a supported Gemini model for Antigravity (orchestrator and non-Gemini models are rejected)`);
-  }
-  assertDriverModelCompatible('antigravity', normalized);
-  return normalized;
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-export const FORBIDDEN_ANTIGRAVITY_ENV_VARS: readonly string[] = [
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'GOOGLE_APPLICATION_CREDENTIALS',
-  'GOOGLE_GENAI_USE_VERTEXAI',
-  'GOOGLE_GEMINI_BASE_URL',
-  'GEMINI_BASE_URL',
-  'GOOGLE_VERTEX_BASE_URL',
-  'GOOGLE_CLOUD_PROJECT',
-  'GOOGLE_CLOUD_PROJECT_ID',
-  'GOOGLE_CLOUD_LOCATION',
-  'GOOGLE_CLOUD_QUOTA_PROJECT',
-  'GCLOUD_PROJECT',
-  'CLOUDSDK_CORE_PROJECT',
-  'AGY_ACP_CCPA_PROJECT',
-  'AGY_ACP_ENABLE_OAUTH',
-  'AGY_ACP_FORCE_FILE_STORAGE',
-  'GEMINI_HOME',
-  'BROWSER',
-  'CHROME_CRASHPAD_PIPE_NAME',
-];
-
-const LINUX_CA_BUNDLE_CANDIDATES = [
-  '/etc/ssl/certs/ca-certificates.crt',
-  '/etc/pki/tls/certs/ca-bundle.crt',
-  '/etc/ssl/ca-bundle.pem',
-];
-
-function hasEnvKeyCaseInsensitive(env: Readonly<Record<string, string | undefined>>, keys: readonly string[]): boolean {
-  const lowerSet = new Set(keys.map((k) => k.toLowerCase()));
-  for (const [k, v] of Object.entries(env)) {
-    if (lowerSet.has(k.toLowerCase()) && typeof v === 'string' && v.trim().length > 0) {
-      return true;
-    }
-  }
-  return false;
+function versionOf(answer: Readonly<Record<string, unknown>>): AntigravityVersion | undefined {
+  return parseAntigravityVersion(asRecord(answer['agentInfo'])?.['version']);
 }
 
-/** Pure host-env sanitizer for Antigravity ACP spawns (never strips HOME; strips ambient API/proxy/GCP/nested vars). */
-export function sanitizeAntigravityHostEnvironment(
-  baseEnv: Readonly<Record<string, string | undefined>>,
-  extraOverrides?: Readonly<Record<string, string | undefined>>,
-): Record<string, string> {
-  const sanitized = sanitizeSubscriptionCliEnv(
-    baseEnv,
-    FORBIDDEN_ANTIGRAVITY_ENV_VARS,
-    extraOverrides ?? {},
-  );
-  const internalOverrides: Record<string, string> = {
-    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
-    AGY_CLI_HIDE_ACCOUNT_INFO: 'true',
-    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
-    PYTHONUNBUFFERED: '1',
-  };
-  const hasCustomCaEnv = hasEnvKeyCaseInsensitive(sanitized, ['SSL_CERT_FILE', 'SSL_CERT_DIR', 'NIX_SSL_CERT_FILE']);
-  // Strip non-canonical case variants of SSL_CERT_FILE (e.g. `ssl_cert_file`) so they can never
-  // shadow canonical `SSL_CERT_FILE` through case-insensitive dangerous-env allowlisting.
-  for (const existing of Object.keys(sanitized)) {
-    if (existing !== 'SSL_CERT_FILE' && existing.toUpperCase() === 'SSL_CERT_FILE') {
-      delete sanitized[existing];
-    }
-  }
-  if (process.platform === 'linux' && !hasCustomCaEnv) {
-    const caBundle = LINUX_CA_BUNDLE_CANDIDATES.find((p) => existsSync(p));
-    if (caBundle) internalOverrides['SSL_CERT_FILE'] = caBundle;
-  }
-  for (const [k, v] of Object.entries(internalOverrides)) {
-    const ku = k.toUpperCase();
-    for (const existing of Object.keys(sanitized)) {
-      if (existing.toUpperCase() === ku) delete sanitized[existing];
-    }
-    sanitized[k] = v;
-  }
-  return sanitized;
-}
-
-export interface AntigravityProfilePaths {
-  readonly profileDir: string;
-  readonly appDataDir: string;
-  readonly geminiDir: string;
-}
-
-export function resolveAntigravityProfilePaths(
-  profileId = 'default',
-  baseHome = process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4'),
-): AntigravityProfilePaths {
-  const normalized = profileId.trim() || 'default';
-  const safeId = normalized === 'default'
-    ? 'default'
-    : `p-${createHash('sha256').update(normalized).digest('hex').slice(0, 16)}`;
-  // Place Antigravity profile state outside ~/.goodvibes when baseHome resolves inside a GoodVibes
-  // product home so OS sandboxes (bwrap/Seatbelt) can RW-bind only this profile dir without touching ~/.goodvibes.
-  const profileDir = resolveIsolatedHarnessProfileDir('antigravity', baseHome, safeId);
-  return {
-    profileDir,
-    appDataDir: join(profileDir, 'app-data'),
-    geminiDir: join(profileDir, 'gemini'),
-  };
-}
-
-export function buildAntigravityAcpArgs(paths: AntigravityProfilePaths): readonly string[] {
-  return ['acp', '--app-data-dir', paths.appDataDir, '--gemini-dir', paths.geminiDir];
-}
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
-function firstString(...values: readonly unknown[]): string | undefined {
-  for (const v of values) {
-    if (typeof v === 'string' && v.length > 0) return v;
-  }
-  return undefined;
-}
-
-export function parseAntigravityUsageJson(raw: string): DriverUsageLimits {
-  try {
-    const parsed = asRecord(JSON.parse(raw));
-    if (!parsed) {
-      return {
-        driverId: 'antigravity',
-        available: false,
-        summary: 'Could not parse Antigravity usage output',
-        windows: [],
-      };
-    }
-    const cmdRec = asRecord(parsed['command']);
-    const cmdDataRec = asRecord(cmdRec?.['data']);
-    const dataRec = asRecord(parsed['data']);
-    const rawGroups = cmdDataRec?.['groups'] ?? cmdRec?.['groups'] ?? dataRec?.['groups'] ?? parsed['groups'];
-    const groups = Array.isArray(rawGroups) ? rawGroups : [];
-    const rawQuotas = cmdDataRec?.['quotas'] ?? cmdRec?.['quotas'] ?? dataRec?.['quotas'] ?? parsed['quotas'];
-    const quotas = Array.isArray(rawQuotas) ? rawQuotas : [];
-    const toUsedPct = (w: Record<string, unknown>): number | null => {
-      if (typeof w['usedPct'] === 'number' && Number.isFinite(w['usedPct'])) return Math.max(0, Math.min(100, w['usedPct']));
-      if (typeof w['usedPercent'] === 'number' && Number.isFinite(w['usedPercent'])) return Math.max(0, Math.min(100, w['usedPercent']));
-      if (typeof w['remainingPct'] === 'number' && Number.isFinite(w['remainingPct'])) return Math.max(0, Math.min(100, 100 - w['remainingPct']));
-      const remFrac = typeof w['remaining_fraction'] === 'number' && Number.isFinite(w['remaining_fraction'])
-        ? w['remaining_fraction']
-        : typeof w['remainingFraction'] === 'number' && Number.isFinite(w['remainingFraction'])
-          ? w['remainingFraction']
-          : undefined;
-      if (remFrac !== undefined) return Math.max(0, Math.min(100, (1 - remFrac) * 100));
-      return null;
-    };
-    const windows: DriverUsageWindow[] = [];
-    for (const rawGroup of groups) {
-      const group = asRecord(rawGroup);
-      if (!group) continue;
-      const groupWindows = Array.isArray(group['windows']) ? group['windows'] : [];
-      const groupBuckets = Array.isArray(group['buckets']) ? group['buckets'] : [];
-      const items = [...groupWindows, ...groupBuckets];
-      for (const rawItem of items) {
-        const w = asRecord(rawItem);
-        if (!w) continue;
-        const usedPct = toUsedPct(w);
-        if (usedPct === null) continue;
-        const resetsAt = firstString(w['resetsAt'], w['reset_time'], w['resetTime']);
-        windows.push({
-          label: firstString(w['label'], w['name'], w['window'], group['label'], group['name']) ?? 'quota',
-          usedPct: Math.round(usedPct),
-          ...(resetsAt ? { resetsAt } : {}),
-        });
-      }
-    }
-    for (const rawQ of quotas) {
-      const q = asRecord(rawQ);
-      if (!q) continue;
-      const usedPct = toUsedPct(q);
-      if (usedPct === null) continue;
-      const resetsAt = firstString(q['resetsAt'], q['reset_time'], q['resetTime']);
-      windows.push({
-        label: firstString(q['label'], q['name'], q['model'], q['window']) ?? 'quota',
-        usedPct: Math.round(usedPct),
-        ...(resetsAt ? { resetsAt } : {}),
-      });
-    }
-    return {
-      driverId: 'antigravity',
-      available: windows.length > 0,
-      summary: windows.length > 0 ? windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ') : 'No quota windows reported',
-      windows,
-    };
-  } catch {
-    return {
-      driverId: 'antigravity',
-      available: false,
-      summary: 'Could not parse Antigravity usage output',
-      windows: [],
-    };
-  }
-}
-
-export function parseGeminiThoughtLevels(
-  configOptions: ReadonlyArray<{ readonly id?: string; readonly options?: ReadonlyArray<{ readonly value?: string }> }>,
-): readonly string[] {
-  const opt = configOptions.find((c) => c.id === 'thought_level');
-  if (!opt?.options) return [];
-  return opt.options.map((o) => o.value).filter((v): v is string => typeof v === 'string' && v.length > 0);
+function isSignInNeeded(err: unknown): boolean {
+  const inner = innerError(err);
+  if (inner instanceof ProgramSignInNeededError) return true;
+  return inner instanceof AcpRequestError
+    && (inner.code === -32000 || (inner.code === -32603 && inner.message.startsWith('No browser is available here')));
 }
 
 export interface AntigravityDriverOptions {
   readonly binaryPath?: string | undefined;
   readonly profileId?: string | undefined;
   readonly baseHome?: string | undefined;
-  readonly sandboxPolicy?: AcpDriverOptions['sandboxPolicy'];
-  /** Enforce fail-closed OS containment (`boundary: 'required'` and upgrading `'host'` -> `'contain'`). */
+  /** A managed policy that requires OS containment: the program is contained, or it does not start. */
   readonly requireOsContainment?: AcpDriverOptions['requireOsContainment'];
+  readonly stateDir?: string | undefined;
   readonly spawnContainedImpl?: AcpDriverOptions['spawnContainedImpl'];
-  readonly onContainmentFallback?: AcpDriverOptions['onContainmentFallback'];
   readonly spawnImpl?: AcpSpawnFn | undefined;
-  /** Injectable usage JSON probe for unit testing without spawning real `agy`. */
-  readonly usageJsonProvider?: (() => Promise<string>) | undefined;
+  readonly readKey?: AntigravityKeyReader | undefined;
+  /** The profile was signed in or out, or it turned out that it is not signed in. */
+  readonly onAuthChanged?: ((profileId: string) => void) | undefined;
+  readonly onModels?: ((models: readonly DriverModelInfo[], profileId: string) => void) | undefined;
 }
 
-/**
- * Antigravity (`agy acp`) AgentDriver built on `@goodvibes/driver-acp`.
- *
- * Automated tests remain isolated behind local `spawnImpl` stubs (`architecture:check`).
- */
 export class AntigravityAgentDriver implements AgentDriver {
   readonly id = 'antigravity' as const;
   readonly displayName = 'Antigravity (agy)';
   readonly e2eTestingPaused = false;
   readonly testingNote = ANTIGRAVITY_TESTING_NOTE;
-  readonly capabilities = {
-    streaming: true,
-    tools: true,
-    steer: true,
-    rollback: true,
-    usageProbe: true,
-  } as const;
+  readonly capabilities = { streaming: true, tools: true, steer: true, rollback: false, usageProbe: true } as const;
+  /** Absent with a stand-in, and where nothing may look for a real one. */
+  readonly installer: ProgramInstaller | undefined;
 
-  private readonly driverOptions: AntigravityDriverOptions;
-  private readonly acp: AcpAgentDriver;
-  private readonly usageJsonProvider?: (() => Promise<string>) | undefined;
+  private readonly baseHome: string;
+  private readonly flows: AntigravityAuthFlowManager;
+  private readonly usages = new Map<string, AntigravityUsage>();
+  /** The `agy` found last, for the runs that belong to a start. */
+  private program: FoundProgram;
+  private lastVersion: AntigravityVersion | undefined;
 
-  constructor(options: AntigravityDriverOptions = {}) {
-    this.driverOptions = options;
-    this.usageJsonProvider = options.usageJsonProvider;
-    const defaultPaths = resolveAntigravityProfilePaths(options.profileId, options.baseHome);
-    this.acp = this.createAcpDriverForPaths(defaultPaths);
-  }
-
-  private createAcpDriverForPaths(paths: AntigravityProfilePaths): AcpAgentDriver {
-    const bin = this.driverOptions.binaryPath ?? 'agy';
-    return new AcpAgentDriver({
-      id: 'antigravity',
-      displayName: this.displayName,
-      command: [bin, ...buildAntigravityAcpArgs(paths)],
-      buildEnv: (hostEnv, partyEnv) => sanitizeAntigravityHostEnvironment(hostEnv, partyEnv),
-      extraStripEnv: FORBIDDEN_ANTIGRAVITY_ENV_VARS,
-      extraRwBinds: [paths.appDataDir, paths.geminiDir],
-      allowDangerousEnvKeys: ['SSL_CERT_FILE'],
-      sandboxPolicy: this.driverOptions.sandboxPolicy,
-      requireOsContainment: this.driverOptions.requireOsContainment,
-      spawnContainedImpl: this.driverOptions.spawnContainedImpl,
-      onContainmentFallback: this.driverOptions.onContainmentFallback,
-      spawnImpl: this.driverOptions.spawnImpl,
-      e2eTestingPaused: false,
-      testingNote: ANTIGRAVITY_TESTING_NOTE,
-      beforeStart: (sessionOpts) => {
-        assertAndNormalizeAntigravityModel(sessionOpts.model);
-        mkdirSync(paths.profileDir, { recursive: true, mode: 0o700 });
-        mkdirSync(paths.appDataDir, { recursive: true, mode: 0o700 });
-        mkdirSync(paths.geminiDir, { recursive: true, mode: 0o700 });
-        try { chmodSync(paths.profileDir, 0o700); } catch { /* ignore */ }
-        try { chmodSync(paths.appDataDir, 0o700); } catch { /* ignore */ }
-        try { chmodSync(paths.geminiDir, 0o700); } catch { /* ignore */ }
+  constructor(private readonly options: AntigravityDriverOptions = {}) {
+    this.baseHome = options.baseHome ?? process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4');
+    this.program = { path: options.binaryPath ?? 'agy' };
+    if (!options.spawnImpl && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
+      this.installer = new AntigravityInstaller({
+        binary: this.program.path,
+        copyDir: this.copyDir(),
+        start: (argv, { cwd, env }) => this.run(argv, cwd, env),
+      });
+    }
+    this.flows = new AntigravityAuthFlowManager({
+      prepare: (profileId, auth) => this.prepare(profileId, auth),
+      paths: (profileId) => this.paths(profileId),
+      readKey: options.readKey,
+      spawn: (paths, auth, cwd, isLogin) => {
+        const env = { ...antigravityEnvironment(process.env, paths, auth), ...temporaryFolder(cwd) };
+        // With a display it opens a browser instead of asking for the code.
+        if (isLogin) {
+          delete env['DISPLAY'];
+          delete env['WAYLAND_DISPLAY'];
+        }
+        return this.run([this.program.path, ...this.acpArgs(paths), ...(isLogin ? ['--login'] : [])], cwd, env, [paths.geminiDir]);
       },
+      readAccount: (check) => this.readAccount(check),
+      onChanged: (profileId) => options.onAuthChanged?.(profileId),
     });
   }
 
-  async probeStatus(): Promise<DriverStatusRecord> {
-    const status = await this.acp.probeStatus();
-    const parsedVersion = status.version ? parseAntigravityCliVersion(status.version) : null;
-    const unsupportedVersion = Boolean(status.installed && parsedVersion && !isAntigravityVersionSupported(parsedVersion));
-    const minVerLabel = MIN_ANTIGRAVITY_ACP_VERSION.join('.');
+  private profileId(given: string | undefined): string {
+    return given?.trim() || this.options.profileId?.trim() || 'default';
+  }
+
+  private profileFolder(name: string): string {
+    // Outside `~/.goodvibes`, which a contained program may not see.
+    return resolveIsolatedHarnessProfileDir('antigravity', this.baseHome, name);
+  }
+
+  private copyDir(): string {
+    return this.profileFolder('program');
+  }
+
+  private paths(profileId: string): AntigravityProfilePaths {
+    const profileDir = this.profileFolder(profileId === 'default'
+      ? 'default'
+      : `p-${createHash('sha256').update(profileId).digest('hex').slice(0, 16)}`);
+    const geminiDir = join(profileDir, 'gemini');
+    return { profileDir, geminiDir, appDataDir: join(geminiDir, ANTIGRAVITY_APP_DATA_NAME) };
+  }
+
+  private acpArgs(paths: AntigravityProfilePaths): readonly string[] {
+    return ['acp', '--gemini-dir', paths.geminiDir, '--app-data-dir', ANTIGRAVITY_APP_DATA_NAME];
+  }
+
+  private readableFolders(): readonly string[] {
+    return [...userConfigReadBinds(join(homedir(), '.gemini')), ...(this.program.isOwnCopy ? [this.copyDir()] : [])];
+  }
+
+  /** One run of `agy` beside the conversations. */
+  private run(argv: readonly string[], cwd: string, env: Record<string, string>, writable: readonly string[] = []): AcpSubprocessLike {
+    const { spawnImpl, requireOsContainment, stateDir, spawnContainedImpl } = this.options;
+    if (spawnImpl) return spawnImpl(argv, { cwd, env });
+    const handle = spawnExternalProgram(argv, {
+      cwd,
+      env,
+      driverId: this.id,
+      requireOsContainment,
+      stateDir,
+      spawnContainedImpl,
+      stdin: 'pipe',
+      extraRoBinds: this.readableFolders(),
+      extraRwBinds: writable,
+    });
+    const { pid, stdin, stdout, stderr, exited } = handle;
+    if (!stdin || !stdout) {
+      handle.kill();
+      throw new Error('Antigravity was started without its input or output.');
+    }
+    return { pid, stdin, stdout, stderr, exited, kill: (signal) => handle.kill(signal) };
+  }
+
+  private async findProgram(): Promise<FoundProgram | undefined> {
+    const found = this.installer ? await this.installer.find() : this.program;
+    if (found) this.program = found;
+    return found;
+  }
+
+  /** Before each start: the program, the user's rules, skills and servers in the profile, and its method. */
+  private async prepare(profileId: string, auth: AntigravityAuthConfig): Promise<AntigravityProfilePaths> {
+    const found = await this.findProgram();
+    if (!found) {
+      throw new AntigravityError('Antigravity is not installed. Install it in the web app under Settings → Harnesses & Routing, or with /drivers in the terminal.');
+    }
+    if (found.problem) throw new AntigravityError(`The Antigravity at ${found.path} cannot be used. ${found.problem}`);
+    const paths = this.paths(profileId);
+    bringProfileUpToDate(paths, join(homedir(), '.gemini'));
+    writeAntigravitySettings(paths, auth);
+    removeLeftRuns(paths);
+    if (!this.options.spawnImpl) await checkAntigravityBrowserHelper(antigravitySetupEnvironment(process.env), paths.profileDir);
+    return paths;
+  }
+
+  /** The method the profile is set to, with the key or project it needs now. */
+  private authOf(paths: AntigravityProfilePaths): Promise<AntigravityAuthConfig> {
+    const { method = 'oauth-personal', project, location } = readAntigravitySettings(paths) ?? {};
+    return resolveAntigravityAuth(method, this.options.readKey, {
+      GOOGLE_CLOUD_PROJECT: process.env['GOOGLE_CLOUD_PROJECT'] || project,
+      GOOGLE_CLOUD_LOCATION: process.env['GOOGLE_CLOUD_LOCATION'] || location,
+    });
+  }
+
+  private traits(paths: AntigravityProfilePaths): AcpAgentTraits {
     return {
-      ...status,
-      ...(unsupportedVersion ? { installed: false, authenticated: false } : {}),
+      readsFilesThroughUs: true,
+      decidesOnModels: true,
+      onlyResumes: true,
+      countsCachedApart: true,
+      stopLimitMs: STOP_LIMIT_MS,
+      signInLink: antigravitySignInLine,
+      program: () => {
+        const reports = new AntigravityReports();
+        const helpers = new AntigravityHelpers(paths);
+        return {
+          reports,
+          longWork: {
+            watchPrompt: (sessionId, turnStart) => watchAntigravityPrompt(paths, sessionId, turnStart),
+            outlivesPrompt: ({ title, kind, rawInput }) => {
+              if (/^Run(?:ning)? schedule$/.test(title ?? '')) return 'wake';
+              if (kind !== 'execute') return undefined;
+              return asRecord(rawInput)?.['IsDaemon'] === true ? 'daemon' : 'command';
+            },
+            helperCall: (callId) => reports.helperCall(callId),
+            helpers: (sessionId, calls) => helpers.helpers(sessionId, calls),
+            hasPendingReply: (sessionId) => helpers.hasPendingReply(sessionId),
+            unseenWork: (sessionId, startedAt) => helpers.unseenWork(sessionId, startedAt),
+            usedModel: (sessionId) => helpers.usedModel(sessionId),
+          },
+        };
+      },
+      sessionExtras: (answer, { instructions, mcpServers }) => {
+        const own = asRecord(asRecord(asRecord(answer['agentCapabilities'])?.['_meta'])?.['antigravity']);
+        const takesInstructions = asRecord(own?.['systemPrompt'])?.['append'] === true;
+        const antigravity = {
+          ...(takesInstructions && instructions ? { systemPrompt: { append: instructions } } : {}),
+          // Otherwise the model has to search for a server's tools before it knows them.
+          ...(mcpServers.length > 0 && isAntigravityAtLeast(versionOf(answer), FIRST_WITH_EAGER_SERVERS) ? { eagerMcpServers: mcpServers } : {}),
+        };
+        return { takesInstructions, ...(Object.keys(antigravity).length > 0 ? { meta: { antigravity } } : {}) };
+      },
+    };
+  }
+
+  /** Starts `agy acp` with a log file and a temporary folder of its own, which go when it does. */
+  private async start(
+    paths: AntigravityProfilePaths,
+    auth: AntigravityAuthConfig,
+    session: DriverSessionOptions,
+    extra: AcpDriverOptions,
+  ): Promise<DriverSession> {
+    const { requireOsContainment, stateDir, spawnImpl, spawnContainedImpl } = this.options;
+    const logs = join(paths.appDataDir, 'log');
+    const logFile = join(logs, `acp-server-goodvibes-${randomUUID()}.log`);
+    mkdirSync(logs, { recursive: true, mode: 0o700 });
+    const isContained = typeof requireOsContainment === 'function' ? requireOsContainment() : requireOsContainment === true;
+    // A contained program has a temporary folder that goes with its container.
+    const folder = spawnImpl || isContained ? undefined : new AntigravityRunFolder(paths);
+    const removeFiles = (): void => {
+      folder?.end();
+      rmSync(logFile, { force: true });
+    };
+    const acp = new AcpAgentDriver({
+      id: this.id,
+      displayName: this.displayName,
       e2eTestingPaused: false,
-      testingNote: unsupportedVersion
-        ? `Antigravity CLI version ${status.version} is below minimum supported ${minVerLabel}; upgrade agy to >= ${minVerLabel}.`
-        : ANTIGRAVITY_TESTING_NOTE,
-      models: ['google/gemini-2.5-pro', 'google/gemini-2.5-flash'],
+      testingNote: ANTIGRAVITY_TESTING_NOTE,
+      command: [this.program.path, ...this.acpArgs(paths), '--log-file', logFile],
+      buildEnv: (env, sessionEnv) => ({
+        ...antigravityEnvironment(env, paths, auth, sessionEnv),
+        ...(folder ? temporaryFolder(folder.path) : {}),
+      }),
+      requireOsContainment,
+      stateDir,
+      spawnImpl,
+      spawnContainedImpl,
+      extraRoBinds: this.readableFolders(),
+      extraRwBinds: [paths.geminiDir],
+      handshakeTimeoutMs: START_LIMIT_MS,
+      signInFirst: auth.method,
+      beforeFirstPrompt: (stopped) => profileMcpServersSettled(paths.geminiDir, logFile, stopped),
+      exitError: (code) => antigravityDiskFull(code, logFile),
+      ...extra,
+      traits: this.traits(paths),
+      onStarted: (program) => {
+        folder?.programStarted(program);
+        extra.onStarted?.(program);
+      },
+      onInitialized: (answer) => {
+        folder?.programAnswered();
+        const version = versionOf(answer);
+        this.lastVersion = version ?? this.lastVersion;
+        if (version && !isAntigravityAtLeast(version, MIN_ANTIGRAVITY_ACP_VERSION)) {
+          throw new AntigravityError(`Antigravity ${version.join('.')} serves only the editors on Google's list. Update it to ${MIN_ANTIGRAVITY_ACP_VERSION.join('.')} or newer.`);
+        }
+        extra.onInitialized?.(answer);
+      },
+    });
+    try {
+      const started = await acp.startSession(session);
+      return {
+        ...started,
+        stop: async () => {
+          try {
+            await started.stop();
+          } finally {
+            removeFiles();
+          }
+        },
+      };
+    } catch (err) {
+      removeFiles();
+      throw err;
+    }
+  }
+
+  /** What an error of `agy` means for the profile, and what the user is told. */
+  private explain(err: unknown, profileId: string): unknown {
+    if (isSignInNeeded(err)) {
+      removeAntigravityState(this.paths(profileId));
+      this.options.onAuthChanged?.(profileId);
+      return new ProgramSignInNeededError(ANTIGRAVITY_SIGN_IN_FIRST);
+    }
+    const inner = innerError(err);
+    return inner instanceof AntigravityError ? inner : err;
+  }
+
+  /** Opens a session in an empty folder and puts it on every model once: `agy` names only the thinking levels of the one in use. */
+  private async readAccount(check: AntigravityAccountCheck): Promise<AntigravityAccount> {
+    const paths = this.paths(check.profileId);
+    const cwd = await mkdtemp(join(tmpdir(), 'gv-agy-account-'));
+    let models: readonly DriverModelInfo[] = [];
+    let defaultModel: string | undefined;
+    let hasModels = false;
+    let conversation: string | undefined;
+    try {
+      const session = await this.start(paths, check.auth, { sessionId: 'account', cwd, startSignal: check.signal }, {
+        onlyListsModels: true,
+        onSignInLink: check.onSignInLink,
+        onStarted: () => check.onStarted?.(),
+        onInitialized: () => check.onInitialized?.(),
+        ...(check.exitError ? { exitError: check.exitError } : {}),
+        onModels: (offered, current) => {
+          if (!hasModels) defaultModel = current;
+          hasModels = true;
+          models = mergeSessionModels(models, offered);
+        },
+      });
+      conversation = session.resumeState?.()?.sessionId;
+      const stop = (): void => { void session.stop(); };
+      check.signal.addEventListener('abort', stop, { once: true });
+      try {
+        const others = models.map(({ id }) => id).filter((id) => id !== defaultModel);
+        for (const id of defaultModel && others.length > 0 ? [...others, defaultModel] : others) {
+          if (check.signal.aborted) break;
+          // One it does not take now keeps its place in the list, without thinking levels.
+          await session.setModel?.(id).catch(() => {});
+        }
+      } finally {
+        check.signal.removeEventListener('abort', stop);
+        await session.stop();
+      }
+      check.signal.throwIfAborted();
+      return { models, ...(defaultModel ? { defaultModel } : {}) };
+    } finally {
+      removeAntigravitySession(paths, conversation, cwd);
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+
+  private usage(profileId: string): AntigravityUsage {
+    let usage = this.usages.get(profileId);
+    if (!usage) {
+      usage = new AntigravityUsage(this.paths(profileId), (args, { cwd, env }) => this.run([this.program.path, ...args], cwd, env));
+      this.usages.set(profileId, usage);
+    }
+    return usage;
+  }
+
+  private methodOf(profileId: string): AntigravityAuthMethod {
+    const paths = this.paths(profileId);
+    return readAntigravitySettings(paths)?.method ?? readAntigravityState(paths)?.method ?? 'oauth-personal';
+  }
+
+  private emailOf(profileId: string): string | undefined {
+    return usesGoogleAccount(this.methodOf(profileId)) ? this.usage(profileId).accountEmail() : undefined;
+  }
+
+  async authStatus(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus> {
+    const profileId = this.profileId(options?.profileId);
+    const loggedIn = readAntigravityState(this.paths(profileId)) !== undefined;
+    const email = loggedIn ? this.emailOf(profileId) : undefined;
+    return { driverId: this.id, supported: true, loggedIn, ...(email ? { email } : {}) };
+  }
+
+  startAuthLogin(options?: Parameters<NonNullable<AgentDriver['startAuthLogin']>>[0]): Promise<DriverAuthFlowSnapshot> {
+    return this.flows.startLogin({
+      method: options?.method,
+      profileId: this.profileId(options?.profileId),
+      stopSessions: options?.stopSessions,
+    });
+  }
+
+  getAuthFlow(flowId: string): DriverAuthFlowSnapshot | undefined {
+    return this.flows.getFlow(flowId);
+  }
+
+  submitAuthCode(flowId: string, code: string): Promise<DriverAuthFlowSnapshot> {
+    return this.flows.submitCode(flowId, code);
+  }
+
+  cancelAuthLogin(flowId: string): Promise<boolean> {
+    return this.flows.cancel(flowId);
+  }
+
+  async logoutAuth(options?: Parameters<NonNullable<AgentDriver['logoutAuth']>>[0]): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
+    try {
+      await this.flows.logout(this.profileId(options?.profileId), options?.stopSessions);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  dispose(): void {
+    void this.flows.dispose();
+  }
+
+  async probeStatus(): Promise<DriverStatusRecord> {
+    const found = await this.findProgram();
+    const state = readAntigravityState(this.paths(this.profileId(undefined)));
+    return {
+      id: this.id,
+      displayName: this.displayName,
+      installed: found !== undefined,
+      authenticated: found !== undefined && state !== undefined,
+      ...(found ? { binaryPath: found.path } : {}),
+      ...(found?.version ? { version: found.version } : {}),
+      e2eTestingPaused: false,
+      testingNote: ANTIGRAVITY_TESTING_NOTE,
+      models: state?.models.map(({ id }) => id) ?? [],
       capabilities: this.capabilities,
     };
   }
 
-  async probeUsage(): Promise<DriverUsageLimits> {
-    if (this.usageJsonProvider) {
-      const raw = await this.usageJsonProvider();
-      return parseAntigravityUsageJson(raw);
+  async probeUsage(options?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits> {
+    const profileId = this.profileId(options?.profileId);
+    const found = await this.findProgram();
+    if (!found) return { driverId: this.id, available: false, summary: 'Antigravity is not installed.', windows: [] };
+    return this.usage(profileId).read(this.methodOf(profileId), parseAntigravityVersion(found.version) ?? this.lastVersion);
+  }
+
+  /** The models of the account. Only a wish to refresh starts the program for them. */
+  async probeModels(options?: { readonly profileId?: string | undefined; readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList> {
+    const profileId = this.profileId(options?.profileId);
+    const paths = this.paths(profileId);
+    if (options?.forceRefresh) {
+      const late = AbortSignal.timeout(START_LIMIT_MS);
+      try {
+        await this.flows.withProfile(profileId, async (signal) => {
+          const auth = await this.authOf(paths);
+          await this.prepare(profileId, auth);
+          const account = await this.readAccount({ profileId, auth, signal: AbortSignal.any([signal, late]) });
+          writeAntigravityState(paths, { signedIn: true, method: auth.method, ...account });
+        });
+      } catch (err) {
+        if (late.aborted) throw new AntigravityError(`Antigravity did not list its models within ${START_LIMIT_MS / 1_000} seconds.`);
+        const inner = innerError(err);
+        if (inner instanceof AcpRequestError && inner.details && !isSignInNeeded(err)) throw new AntigravityError(inner.details);
+        throw this.explain(err, profileId);
+      }
     }
-    return this.acp.probeUsage();
+    const state = readAntigravityState(paths);
+    if (!state) {
+      if (!await this.findProgram()) throw new AntigravityError('Antigravity is not installed.');
+      throw new ProgramSignInNeededError(ANTIGRAVITY_SIGN_IN_FIRST);
+    }
+    return { models: state.models, account: this.emailOf(profileId) };
   }
 
   async startSession(options: DriverSessionOptions): Promise<DriverSession> {
-    const normalizedModel = assertAndNormalizeAntigravityModel(options.model);
-    const effectiveProfileId = options.profileId ?? this.driverOptions.profileId;
-    const sessionPaths = resolveAntigravityProfilePaths(effectiveProfileId, this.driverOptions.baseHome);
-    const acpForSession = this.createAcpDriverForPaths(sessionPaths);
-    const inner = await acpForSession.startSession({
-      ...options,
-      model: normalizedModel,
-    });
+    const profileId = this.profileId(options.profileId);
+    const paths = this.paths(profileId);
+    let models = readAntigravityState(paths)?.models ?? [];
+    /** What this session itself lists. */
+    let listed: readonly string[] = [];
+    const defaultModel = (): string | undefined => defaultAmong(listed, readAntigravityState(paths)?.defaultModel);
+    const chosen = modelName(options.model, models.map(({ id }) => id));
+
+    const start = async (signal: AbortSignal): Promise<DriverSession> => {
+      const auth = await this.authOf(paths);
+      await this.prepare(profileId, auth);
+      const ownServers = profileMcpServerNames(paths.geminiDir);
+      const started = await this.start(paths, auth, {
+        ...options,
+        model: chosen,
+        mcpServers: options.mcpServers?.filter(({ id }) => !ownServers.has(id)),
+        startSignal: options.startSignal ? AbortSignal.any([options.startSignal, signal]) : signal,
+      }, {
+        autoMode: 'auto',
+        cancelOtherSessions: true,
+        lateRequests: true,
+        silenceLimitMs: SILENCE_LIMIT_MS,
+        canReopen: (sessionId) => !antigravitySessionIsElsewhere(paths, sessionId, options.cwd),
+        // It does not reliably begin on the account's default, and a reopened conversation keeps its model.
+        defaultModel: (isReopened) => (isReopened ? undefined : defaultModel()),
+        onModels: (offered) => {
+          listed = offered.map(({ id }) => id);
+          models = mergeSessionModels(models, offered);
+          const state = readAntigravityState(paths);
+          if (state && JSON.stringify(state.models) !== JSON.stringify(models)) writeAntigravityState(paths, { ...state, models });
+          this.options.onModels?.(models, profileId);
+        },
+      });
+      if (signal.aborted) {
+        await started.stop();
+        throw signal.reason;
+      }
+      if (!readAntigravityState(paths)) {
+        writeAntigravityState(paths, { signedIn: true, method: auth.method, models });
+        this.options.onAuthChanged?.(profileId);
+      }
+      return started;
+    };
+
+    let session: DriverSession;
+    try {
+      session = await this.flows.withProfile(profileId, start);
+    } catch (err) {
+      throw this.explain(err, profileId);
+    }
     return {
-      ...inner,
-      setModel: async (model: string) => {
-        const nextNormalized = assertAndNormalizeAntigravityModel(model);
-        if (!nextNormalized) {
-          throw new Error(`Model "${model}" is not a supported Gemini model for Antigravity (orchestrator and non-Gemini models are rejected)`);
+      ...session,
+      sendTurn: async (...turn) => {
+        try {
+          return await session.sendTurn(...turn);
+        } catch (err) {
+          throw this.explain(err, profileId);
         }
-        await inner.setModel?.(nextNormalized);
+      },
+      setModel: async (model) => {
+        const name = modelName(model, listed) ?? defaultModel();
+        if (name) await session.setModel?.(name);
       },
     };
   }

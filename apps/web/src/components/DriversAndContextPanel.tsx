@@ -28,6 +28,14 @@ function previewJson(val: unknown): string {
   }
 }
 
+async function refreshDrivers(client: GoodVibesClient): Promise<void> {
+  try {
+    await client.refreshDrivers();
+  } catch {
+    // The list already shown stays.
+  }
+}
+
 export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
   const { client, connected, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
@@ -62,6 +70,8 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
       setResultTitle(label);
       setResultJson(previewJson(res));
       if (okMsg) onNotify?.(okMsg, 'success');
+      // A sign-in or sign-out changes what the driver list should say.
+      if (label.startsWith('drivers.auth.')) void refreshDrivers(client);
       return res;
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {

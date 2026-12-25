@@ -1,0 +1,372 @@
+/**
+ * The helpers an Antigravity conversation has started. `agy` reports a helper's call as finished once the
+ * helper runs, and nothing after that. What it goes by itself is in files: every agent, the conversation
+ * included, has a folder `brain/<id>/.system_generated` with the messages it got, the helpers it
+ * started and a transcript. A helper counts as at work until these files prove that it is not.
+ */
+import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { basename } from 'node:path';
+import type { AcpHelper, AcpUnseenWork } from '@goodvibes/driver-acp';
+import type { AntigravityProfilePaths } from './profile.ts';
+import { profileEntry } from './session-files.ts';
+
+type Json = Readonly<Record<string, unknown>>;
+
+const AGENT_ID = /^[A-Za-z0-9-]{1,64}$/;
+const MAX_FILE_BYTES = 1024 * 1024;
+const MAX_HELPERS = 1_024;
+const MAX_MESSAGES = 8_192;
+const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+/** Helpers of helpers of helpers are looked at, no deeper. */
+const MAX_DEPTH = 4;
+const READS_AT_ONCE = 32;
+
+function asRecord(value: unknown): Json | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : null;
+}
+
+const words = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+/** Throws for a file that is too large or is not a JSON object. */
+async function readJson(path: string): Promise<Json> {
+  if ((await stat(path)).size > MAX_FILE_BYTES) throw new Error('Too large');
+  const value = asRecord(JSON.parse(await readFile(path, 'utf8')));
+  if (!value) throw new Error('Not an object');
+  return value;
+}
+
+/** A message in an agent's inbox. One without a time counts as newer than every other. */
+interface Message {
+  readonly file: string;
+  readonly id: string;
+  /** The agent it is from or about; `system` for `agy` itself. */
+  readonly from: string;
+  readonly at: number;
+  readonly priority: string;
+  readonly text: string;
+  /** The call that started the agent whose inbox this is. */
+  readonly startedBy: { readonly agent: string | undefined; readonly callId: string } | undefined;
+}
+
+function toMessage(file: string, json: Json): Message {
+  const about = asRecord(json['sourceMetadata']);
+  const tool = asRecord(about?.['tool']);
+  const call = asRecord(tool?.['toolCall']);
+  const sender = words(json['sender']);
+  const at = Date.parse(words(json['timestamp']));
+  const isStart = call?.['name'] === 'invoke_subagent' || call?.['name'] === 'swarm';
+  return {
+    file,
+    id: words(json['id']),
+    from: (sender === 'system' && words(about?.['conversationId'])) || sender,
+    at: Number.isNaN(at) ? Number.POSITIVE_INFINITY : at,
+    priority: words(json['priority']),
+    text: words(json['content']),
+    startedBy: isStart && words(call['id']) ? { agent: words(tool?.['conversationId']) || undefined, callId: words(call['id']) } : undefined,
+  };
+}
+
+/** `agy` tells an agent that all its helpers were stopped, by the user or because `agy` was started anew. */
+function saysAllStopped({ from, text }: Message): boolean {
+  return from === 'system' && text.startsWith('[Notice]') && /stopped due to (?:server restart|user force cancellation)/.test(text);
+}
+
+interface TranscriptLine {
+  readonly index: number;
+  readonly type: string;
+  readonly status: string;
+  readonly at: number;
+  readonly text: string | undefined;
+  readonly model: string | undefined;
+  readonly calls: ReadonlyArray<{ readonly name: string }>;
+}
+
+/** The lines that say something but answer no tool call. */
+const NO_RESULT: ReadonlySet<string> = new Set(['PLANNER_RESPONSE', 'SYSTEM_MESSAGE', 'USER_INPUT', 'CHECKPOINT', 'ERROR_MESSAGE']);
+
+interface Transcript {
+  readonly bytes: number;
+  readonly lines: readonly TranscriptLine[];
+}
+
+interface Started {
+  readonly id: string;
+  readonly role: string;
+  readonly isKilled: boolean;
+}
+
+/** What the swarm's list says of a worker: parked ones wait to be woken and hold nobody up. */
+type WorkerState = 'working' | 'parked' | 'ended';
+
+/** The files of one agent. Messages never change once they are written, so each is read once. */
+class AgentFiles {
+  private readonly messages = new Map<string, Message>();
+
+  constructor(private readonly paths: Pick<AntigravityProfilePaths, 'geminiDir'>, readonly id: string) {}
+
+  private find(kind: 'file' | 'directory', ...segments: readonly string[]): string | undefined {
+    return AGENT_ID.test(this.id) ? profileEntry(this.paths, ['brain', this.id, '.system_generated', ...segments], kind)?.path : undefined;
+  }
+
+  private async list(folder: string, limit: number): Promise<readonly string[]> {
+    const path = this.find('directory', folder);
+    if (!path) return [];
+    const files = (await readdir(path)).filter((name) => name.endsWith('.json'));
+    if (files.length > limit) throw new Error(`Too many files in ${folder}`);
+    return files;
+  }
+
+  /** Throws when a message cannot be read: then nothing about the helpers is certain. */
+  async inbox(): Promise<readonly Message[]> {
+    const files = (await this.list('messages', MAX_MESSAGES)).filter((name) => name !== 'read.json');
+    const unread = files.filter((name) => !this.messages.has(name));
+    let failure: unknown;
+    for (let i = 0; i < unread.length; i += READS_AT_ONCE) {
+      const read = await Promise.allSettled(unread.slice(i, i + READS_AT_ONCE).map(async (name) => {
+        const path = this.find('file', 'messages', name);
+        if (path) this.messages.set(name, toMessage(name, await readJson(path)));
+      }));
+      failure ??= read.find((result) => result.status === 'rejected')?.reason;
+    }
+    if (failure !== undefined) throw failure;
+    return files.flatMap((name) => this.messages.get(name) ?? []);
+  }
+
+  /** The messages that could be read, whatever is wrong with the others. */
+  async readableInbox(): Promise<readonly Message[]> {
+    return this.inbox().catch(() => [...this.messages.values()]);
+  }
+
+  /** The messages the agent has not taken in yet that make it go on. */
+  async urgentUnread(): Promise<readonly Message[]> {
+    const urgent = (await this.inbox()).filter(({ priority }) => priority === 'MESSAGE_PRIORITY_HIGH');
+    if (urgent.length === 0) return [];
+    const receipts = this.find('file', 'messages', 'read.json');
+    const read = receipts ? await readJson(receipts) : {};
+    return urgent.filter(({ file, id }) => ![file, basename(file, '.json'), id].some((name) => name && read[name] === true));
+  }
+
+  async started(): Promise<readonly Started[]> {
+    const files = await this.list('subagents', MAX_HELPERS);
+    const found = await Promise.all(files.map(async (name): Promise<Started | undefined> => {
+      const id = basename(name, '.json');
+      const path = AGENT_ID.test(id) ? this.find('file', 'subagents', name) : undefined;
+      if (!path) return undefined;
+      const { conversationId, state, subagentDescriptor } = await readJson(path);
+      if (conversationId !== undefined && conversationId !== id) return undefined;
+      return { id, role: words(asRecord(subagentDescriptor)?.['role']).trim(), isKilled: state === 'SUBAGENT_STATE_KILLED' };
+    }));
+    return found.filter((helper) => helper !== undefined);
+  }
+
+  async workers(): Promise<ReadonlyMap<string, WorkerState>> {
+    const path = this.find('file', 'swarm', 'members.json');
+    const members = Object.values(asRecord(path ? (await readJson(path))['members'] : undefined) ?? {});
+    return new Map(members.flatMap((entry) => {
+      const member = asRecord(entry);
+      const id = words(member?.['conversation_id']);
+      if (!member || !id || member['role'] === 'coordinator') return [];
+      const wanted = words(member['desired_state']);
+      const phase = words(member['phase']);
+      const isOver = member['killed'] === true || [wanted, phase].some((is) => is === 'KILLED' || is === 'STOPPED');
+      const runs = [wanted, phase].every((is) => is === '' || is === 'RUNNING');
+      return [[id, isOver ? 'ended' : member['wake_mode'] !== 'working' ? 'parked' : runs ? 'working' : 'ended'] as const];
+    }));
+  }
+
+  /** The end of the transcript, oldest line first. */
+  async transcript(): Promise<Transcript> {
+    const path = this.find('file', 'logs', 'transcript.jsonl');
+    if (!path) return { bytes: 0, lines: [] };
+    const file = await open(path, 'r');
+    try {
+      const { size } = await file.stat();
+      const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
+      const tail = Buffer.alloc(size - start);
+      await file.read(tail, 0, tail.length, start);
+      const lines = tail.toString('utf8').split('\n');
+      // The tail can begin in the middle of a line.
+      if (start > 0) lines.shift();
+      return { bytes: size, lines: lines.flatMap(toTranscriptLine) };
+    } finally {
+      await file.close();
+    }
+  }
+}
+
+function toTranscriptLine(line: string): readonly TranscriptLine[] {
+  if (!line.trim()) return [];
+  let json: Json | null;
+  try {
+    json = asRecord(JSON.parse(line));
+  } catch {
+    return [];
+  }
+  const { step_index: index, type, status, created_at: at, content, model, tool_calls: calls } = json ?? {};
+  if (typeof type !== 'string') return [];
+  return [{
+    index: typeof index === 'number' ? index : -1,
+    type,
+    status: words(status),
+    at: Date.parse(words(at)),
+    text: typeof content === 'string' ? content : undefined,
+    model: words(model) || undefined,
+    calls: (Array.isArray(calls) ? calls : []).map((call) => ({ name: words(asRecord(call)?.['name']) })),
+  }];
+}
+
+const isRunning = (status: string): boolean => ['RUNNING', 'PENDING', 'IN_PROGRESS'].includes(status);
+
+/**
+ * What a worker of the swarm still has open, by its transcript. The results follow in the order of
+ * the calls. A command that `agy` puts into the background gets a task id, and a message once it is done.
+ */
+function openWork(lines: readonly TranscriptLine[], startedAt: number): { readonly runsCommand: boolean; readonly awaitsTool: boolean } {
+  let awaited: Array<{ readonly name: string; readonly at: number }> = [];
+  const tasks = new Set<string>();
+  let runningCommands = 0;
+  for (const { type, status, at, text = '', calls } of lines) {
+    if (type === 'PLANNER_RESPONSE') {
+      awaited = calls.map(({ name }) => ({ name, at }));
+      continue;
+    }
+    for (const [, id] of text.matchAll(/^Task "([^"]+)" cancelled\.\s*$/gmu)) tasks.delete(id!);
+    for (const [, id] of text.matchAll(/\bTask id "([^"]+)" finished with result:/gu)) tasks.delete(id!);
+    if (NO_RESULT.has(type)) continue;
+    const call = awaited.shift();
+    // A command from before this `agy` was started has ended with the one before.
+    if (call?.name !== 'run_command' || call.at < startedAt) continue;
+    const task = /^Tool is running as a background task with task id: (\S+)$/mu.exec(text)?.[1];
+    if (task) tasks.add(task);
+    else if (isRunning(status)) runningCommands += 1;
+  }
+  return {
+    runsCommand: tasks.size > 0 || runningCommands > 0,
+    awaitsTool: awaited.some(({ name, at }) => name !== 'swarm_wait' && !(at < startedAt)),
+  };
+}
+
+/** Everything `agy` has on file about the agents of the conversations of one run of it. */
+export class AntigravityHelpers {
+  private readonly agents = new Map<string, AgentFiles>();
+  /** The call each helper was started by. It never changes. */
+  private readonly startedBy = new Map<string, string>();
+
+  constructor(private readonly paths: Pick<AntigravityProfilePaths, 'geminiDir'>) {}
+
+  private agent(id: string): AgentFiles {
+    let agent = this.agents.get(id);
+    if (!agent) this.agents.set(id, agent = new AgentFiles(this.paths, id));
+    return agent;
+  }
+
+  private async callOf(helper: string, sessionId: string): Promise<string | undefined> {
+    const known = this.startedBy.get(helper);
+    if (known) return known;
+    const start = (await this.agent(helper).readableInbox())
+      .find((m) => m.from === sessionId && m.startedBy && (m.startedBy.agent ?? sessionId) === sessionId)?.startedBy;
+    if (start) this.startedBy.set(helper, start.callId);
+    return start?.callId;
+  }
+
+  /** The helpers at work, and those of `calls` that are not any more. One call can start several. */
+  async helpers(sessionId: string, calls: ReadonlySet<string>): Promise<readonly AcpHelper[]> {
+    const session = this.agent(sessionId);
+    const [started, workers] = await Promise.all([session.started(), session.workers()]);
+    const byCall = new Map<string, Array<{ role: string; isWorking: boolean; report: string }>>();
+    await Promise.all(started.map(async (helper) => {
+      const callId = await this.callOf(helper.id, sessionId);
+      if (!callId) return;
+      const isWorking = await this.isAtWork(helper, session, workers, [sessionId]);
+      if (!isWorking && !calls.has(callId)) return;
+      const reports = (await session.readableInbox()).filter((m) => m.from === helper.id);
+      const group = byCall.get(callId) ?? [];
+      group.push({ role: helper.role, isWorking, report: reports.sort((a, b) => a.at - b.at).at(-1)?.text.trim() ?? '' });
+      byCall.set(callId, group);
+    }));
+    return [...byCall].map(([callId, group]) => {
+      const reports = group.filter(({ report }) => report);
+      return {
+        callId,
+        title: group.map(({ role }) => role).filter(Boolean).join(', '),
+        isWorking: group.some(({ isWorking }) => isWorking),
+        report: reports.map(({ role, report }) => (reports.length > 1 && role ? `${role}: ${report}` : report)).join('\n\n') || undefined,
+      };
+    });
+  }
+
+  /** `line` holds the agents above the helper, the conversation first. */
+  private async isAtWork(
+    helper: Started,
+    parent: AgentFiles,
+    workers: ReadonlyMap<string, WorkerState>,
+    line: readonly string[],
+  ): Promise<boolean> {
+    if (helper.isKilled) return false;
+    const own = this.agent(helper.id);
+    const worker = workers.get(helper.id);
+    if (worker && worker !== 'working') return false;
+    try {
+      const received = await parent.inbox();
+      const stoppedAt = Math.max(...received.filter(saysAllStopped).map(({ at }) => at), Number.NEGATIVE_INFINITY);
+      if (stoppedAt > Number.NEGATIVE_INFINITY && await this.stayedStopped(own, stoppedAt, worker !== undefined)) return false;
+      if (worker) return true;
+      // It has reported, was told nothing since, and has no helper of its own that still works for it.
+      const reportedAt = Math.max(...received.filter(({ from }) => from === helper.id).map(({ at }) => at), Number.NEGATIVE_INFINITY);
+      if (reportedAt === Number.NEGATIVE_INFINITY) return true;
+      if ((await own.inbox()).some(({ from, at }) => line.includes(from) && at > reportedAt)) return true;
+      if (line.length >= MAX_DEPTH) return false;
+      const [below, workersBelow] = await Promise.all([own.started(), own.workers()]);
+      const atWork = await Promise.all(below.map((child) => this.isAtWork(child, own, workersBelow, [...line, helper.id])));
+      return atWork.includes(true);
+    } catch {
+      return true;
+    }
+  }
+
+  /** Whether an agent has done nothing since `agy` stopped it, and has nothing that wakes it. */
+  private async stayedStopped(agent: AgentFiles, stoppedAt: number, isWorker: boolean): Promise<boolean> {
+    // Times are written to the second.
+    const second = Math.floor(stoppedAt / 1_000) * 1_000;
+    const before = (await agent.transcript()).lines.at(-1);
+    if (!before || !(before.at < second)) return false;
+    if (isWorker && before.type !== 'PLANNER_RESPONSE' && before.status !== 'CANCELED') return false;
+    if ((await agent.inbox()).some(({ at, priority }) => at >= second && priority !== 'MESSAGE_PRIORITY_LOW')) return false;
+    if ((await agent.urgentUnread()).length > 0) return false;
+    // It may have gone on while the rest was read.
+    return (await agent.transcript()).lines.at(-1)?.index === before.index;
+  }
+
+  /** Whether the conversation replies once more: a message is there that it has not answered. */
+  async hasPendingReply(sessionId: string): Promise<boolean> {
+    const session = this.agent(sessionId);
+    if ((await session.urgentUnread()).length > 0) return true;
+    const last = (await session.transcript()).lines.at(-1);
+    if (last?.type !== 'SYSTEM_MESSAGE') return false;
+    return last.text === undefined || last.text.includes('priority=MESSAGE_PRIORITY_HIGH') || !last.text.includes('priority=MESSAGE_PRIORITY_LOW');
+  }
+
+  /** The work of the swarm, which `agy` reports nowhere. */
+  async unseenWork(sessionId: string, startedAt: number): Promise<AcpUnseenWork | undefined> {
+    const workers = [...await this.agent(sessionId).workers()].filter(([, state]) => state !== 'ended');
+    const found = await Promise.all(workers.map(async ([id, state]) => {
+      const { bytes, lines } = await this.agent(id).transcript();
+      const { runsCommand, awaitsTool } = openWork(lines, startedAt);
+      const isWorking = state === 'working';
+      // A parked worker only counts for a command it has left running.
+      return isWorking || runsCommand
+        ? { isBusy: runsCommand || (isWorking && awaitsTool), mark: `${id}:${bytes}:${lines.at(-1)?.index ?? -1}` }
+        : undefined;
+    }));
+    const atWork = found.filter((worker) => worker !== undefined);
+    return atWork.length > 0
+      ? { isBusy: atWork.some(({ isBusy }) => isBusy), marks: atWork.map(({ mark }) => mark) }
+      : undefined;
+  }
+
+  async usedModel(sessionId: string): Promise<string | undefined> {
+    const { lines } = await this.agent(sessionId).transcript();
+    const asked = lines.findLastIndex(({ type }) => type === 'USER_INPUT');
+    return lines.slice(asked + 1).findLast(({ type, model }) => type === 'PLANNER_RESPONSE' && model !== undefined)?.model;
+  }
+}

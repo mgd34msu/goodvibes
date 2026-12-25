@@ -689,6 +689,7 @@ describe('#6 (Cycle 8): Approval card ordering and single hotkey target labeling
           toolName: 'exec',
           riskClass: 'exec',
           summary: 'Active high-risk shell command',
+          scopes: ['once', 'session', 'workspace', 'always'],
           createdAt: 200,
         },
         {

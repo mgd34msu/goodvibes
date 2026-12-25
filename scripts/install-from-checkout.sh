@@ -27,7 +27,7 @@ install_shim() {
   local quoted_target
   printf -v quoted_target '%q' "${REPO_DIR}/${target}"
   rm -f -- "${tmp_shim}"
-  printf '#!/usr/bin/env bash\nexec bun %s "$@"\n' "${quoted_target}" > "${tmp_shim}"
+  printf '#!/usr/bin/env bash\nexec bun --no-env-file %s "$@"\n' "${quoted_target}" > "${tmp_shim}"
   chmod 0755 -- "${tmp_shim}"
   mv -f -- "${tmp_shim}" "${shim}"
 }

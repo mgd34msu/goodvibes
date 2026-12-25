@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -649,7 +650,7 @@ export class GitHubForgeService {
     const h: Record<string, string> = {
       accept: 'application/vnd.github+json',
       'content-type': 'application/json',
-      'user-agent': 'GoodVibes/4.1.0',
+      'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       'x-github-api-version': '2022-11-28',
     };
     if (token) h['authorization'] = `Bearer ${token}`;

@@ -7575,12 +7575,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           throw new Error('should not make outbound HTTP call when unauthenticated');
         },
       });
-      const discovered = await copilotDiscDriver.discoverProviderModels('github-copilot');
+      await expect(copilotDiscDriver.discoverProviderModels('github-copilot')).rejects.toThrow('Not signed in.');
       expect(copilotFetches).toBe(0);
       expect(copilotDns).toBe(0);
-      const spec = BUILTIN_PROVIDER_MAP.get('github-copilot');
-      expect(spec).toBeDefined();
-      expect(discovered).toEqual([...spec!.defaultModels]);
       copilotDiscDriver.dispose();
     }
   });
@@ -7627,10 +7624,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(offlineFetchCalls).toBe(0);
 
     // 2. discoverProviderModels('openai-codex') with env: {} makes 0 DNS queries and 0 HTTP calls
-    const codexModels = await offlineDriver.discoverProviderModels('openai-codex');
-    const codexSpec = BUILTIN_PROVIDER_MAP.get('openai-codex');
-    expect(codexSpec).toBeDefined();
-    expect(codexModels).toEqual([...codexSpec!.defaultModels]);
+    await expect(offlineDriver.discoverProviderModels('openai-codex')).rejects.toThrow('Not signed in.');
     expect(offlineDnsCalls).toBe(0);
     expect(offlineFetchCalls).toBe(0);
     offlineDriver.dispose();

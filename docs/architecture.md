@@ -33,12 +33,12 @@ Spine packages form the foundational core and **must never import upward** from 
 All engines implement the single `AgentDriver` contract in `@goodvibes/driver-core`:
 
 - `@goodvibes/driver-native` — GoodVibes Native engine (default for unmapped providers), 54 built-in providers plus custom `~/.goodvibes/v4/providers.json`, `ModelCatalogService` (`models.dev` + live `/models` + local runtimes + same-tier `multi/<slug>` failover pools), resilient SSE stream sniffing across all 4 wire protocols (`openai`, `openai-responses`, `anthropic`, `google`), prompt caching, multi-strategy compaction, cloud/subscription OAuth, and parallel tool execution.
-- `@goodvibes/driver-claude-code` — Sandboxed Claude Code CLI harness.
-- `@goodvibes/driver-codex` — Sandboxed OpenAI Codex CLI harness.
-- `@goodvibes/driver-opencode` — Sandboxed OpenCode CLI harness.
-- `@goodvibes/driver-muse` — Sandboxed Muse CLI harness.
+- `@goodvibes/driver-claude-code` — Claude Code CLI harness.
+- `@goodvibes/driver-codex` — OpenAI Codex CLI harness.
+- `@goodvibes/driver-opencode` — OpenCode CLI harness.
+- `@goodvibes/driver-muse` — Muse CLI harness.
 - `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver, stdio host, and first-class presets (`claude-code-acp`, `cursor-agent`, `kiro-cli`, `pi-acp`).
-- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver built behind `AgentDriver` with steer/rollback support via ACP; unit-tested strictly against local `spawnImpl` stubs.
+- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver with steer support and its own sign-in, via ACP; tested only against local `spawnImpl` stubs.
 
 ### 3. Shared Services, Protocols & SDK (`packages/`)
 
@@ -77,7 +77,7 @@ flowchart LR
 
 - Every state mutation commits atomically in SQLite (`events`, materialized projections, idempotency receipts, outbox effects).
 - Clients reconnect with their last seen `cursor` and receive exact missed deltas without full-state polling.
-- New sessions inherit persisted defaults (`model.default`, `drivers.default`, `autonomy.level`, `model.reasoningEffort`) directly inside `SessionEngine.createSession`.
+- New sessions inherit persisted defaults (`drivers.default`, `autonomy.level`, and the model kept for that driver: `model.default` for `native`, `drivers.<program>.model` for the others) directly inside `SessionEngine.createSession`.
 
 ---
 
@@ -88,7 +88,7 @@ GoodVibes intentionally executes the **native driver (`@goodvibes/driver-native`
 - **Low RAM footprint**: Running native turns in the shared Bun daemon avoids duplicating a full JS runtime, provider catalog, and HTTP/SQLite connection state per open session or worktree.
 - **Direct shared platform access**: Native turns read and write the shared WAL `bun:sqlite` store (`SessionEngine`, `EventSink`, memory, knowledge, receipts) and invoke `@goodvibes/policy`, `@goodvibes/tools-core`, and QuickJS-WASM worker-isolated plugins directly without IPC serialization overhead. Shell commands and tool subprocesses still execute inside `@goodvibes/sandbox` OS containment (`bwrap`/Landlock on Linux, Seatbelt on macOS).
 - **Transactional outbox & crash recovery**: Every turn transition, tool call, approval request, and outbox effect is durably journaled in SQLite before dispatch. If the daemon restarts or crashes mid-turn, restart recovery reconciles interrupted runs from the WAL journal and replays uncommitted outbox effects cleanly.
-- **Process isolation for external drivers**: Third-party CLI/ACP harnesses spawn as separate OS child processes wrapped by `@goodvibes/sandbox`, preserving clean signal/cancellation boundaries and environment isolation per session.
+- **Separate processes for external drivers**: Third-party CLI/ACP programs run as their own OS processes with your own environment, files and settings, as they do in your terminal, which keeps clean signal and cancellation boundaries per session. They are contained by `@goodvibes/sandbox` only when a managed policy requires OS containment.
 
 ---
 

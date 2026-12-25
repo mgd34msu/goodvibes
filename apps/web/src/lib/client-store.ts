@@ -1,6 +1,9 @@
 import { createContext, useContext, useRef, useSyncExternalStore } from 'react';
 import {
+  backgroundWorkLine,
   createInitialClientState,
+  isStopping,
+  suggestedNextMessage,
   type ClientRuntimeState,
   type ConnectionState,
   type GoodVibesClient,
@@ -12,6 +15,7 @@ import type {
   DriverStatusRecord,
   FleetNodeRecord,
   MessageRecord,
+  NextMessageSuggestion,
   OneUseSecretPromptRecord,
   PermissionMode,
   PreviewTargetRecord,
@@ -294,6 +298,18 @@ export function useSessionLastUsage(
   sessionId: string | undefined,
 ): TurnUsage | undefined {
   return useClientStore(store, (s) => (sessionId ? s.lastUsageBySession[sessionId] : undefined));
+}
+
+export function useSuggestedNextMessage(store: ClientStore, sessionId: string | undefined): NextMessageSuggestion | undefined {
+  return useClientStore(store, (s) => (sessionId ? suggestedNextMessage(s, sessionId) : undefined));
+}
+
+export function useIsStopping(store: ClientStore, sessionId: string | undefined): boolean {
+  return useClientStore(store, (s) => sessionId !== undefined && isStopping(s, sessionId));
+}
+
+export function useBackgroundWorkLine(store: ClientStore, sessionId: string | undefined): string | undefined {
+  return useClientStore(store, (s) => (sessionId ? backgroundWorkLine(s, sessionId) : undefined));
 }
 
 export function useThinkingByMessage(store: ClientStore): Readonly<Record<string, string>> {

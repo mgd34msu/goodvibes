@@ -1,3 +1,4 @@
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { centerDisplay, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
 
@@ -93,7 +94,7 @@ export function buildSplashLines(
   opts: SplashOptions = {},
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): SplashLineSpec[] {
-  const version = opts.version ?? '4.3.0';
+  const version = opts.version ?? GOODVIBES_VERSION;
   const useCompact = columns < ART_WIDTH;
   const compactBorder = '━'.repeat(Math.max(16, Math.min(columns - 2, 48)));
   const rows: SplashLineSpec[] = useCompact

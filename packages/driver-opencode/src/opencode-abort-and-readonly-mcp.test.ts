@@ -109,7 +109,7 @@ describe('OpenCode abort serialization and read-only MCP prompt suppression', ()
     await session.stop();
   });
 
-  test('omits mcpServerIds from OpenCode append system prompt in plan and non-owner sessions', async () => {
+  test('omits mcpServerIds from OpenCode append system prompt only in non-owner sessions', async () => {
     const capturedSystems: string[] = [];
     const driver = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:14097',
@@ -169,7 +169,7 @@ describe('OpenCode abort serialization and read-only MCP prompt suppression', ()
     await ownerSess.stop();
 
     expect(capturedSystems).toHaveLength(3);
-    expect(capturedSystems[0]).not.toContain('owner-http');
+    expect(capturedSystems[0]).toContain('owner-http');
     expect(capturedSystems[1]).not.toContain('owner-http');
     expect(capturedSystems[2]).toContain('owner-http');
   });

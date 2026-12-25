@@ -746,6 +746,10 @@ export class GoodVibesClient {
         this.ptyBuffers.clear();
         this.sessionResyncInFlight.clear();
         this.setState(applyShellSnapshot(t.state, frame.snapshot, clearCaches));
+        // A daemon that just started has not read the drivers' status yet.
+        if (Array.isArray(frame.snapshot.drivers) && frame.snapshot.drivers.length === 0) {
+          void this.refreshDrivers().catch(() => {});
+        }
         break;
       }
       case 'event': {
@@ -1117,6 +1121,15 @@ export class GoodVibesClient {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  /** Ask the daemon for the drivers' current state and put it in `state.drivers`. */
+  async refreshDrivers(): Promise<void> {
+    const t = this.transport;
+    const startGen = t.connectGen;
+    const res = await this.call<{ drivers?: ClientRuntimeState['drivers'] }>('drivers.status', {});
+    if (t.closed || t.connectGen !== startGen || !Array.isArray(res?.drivers)) return;
+    this.setState({ ...t.state, drivers: res.drivers });
   }
 
   /** Whether the daemon runs on the same computer as this client. */

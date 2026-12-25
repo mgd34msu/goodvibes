@@ -10,21 +10,17 @@ import {
   resolvePathThroughSymlinks,
   stripDynamicLinkerEnv,
 } from '@goodvibes/sandbox';
+import { harnessSearchPath } from './discovery.ts';
 
 /**
- * Anti-ban & production hygiene environment sanitization for external CLI harnesses,
- * lifted directly from `main@0793f5bee:harnesses/env.ts`:
- * - Case-insensitive stripping across all harnesses (handles Windows/mixed-case keys)
- * - Strips all 13 nested host-session vars + `ANTHROPIC_BASE_URL` proxy/MITM var
- * - Strips Claude subscription auth & compaction overrides while preserving default `~/.claude` macOS Keychain lookup
- * - Applies Claude production hygiene switches (no auto-memory worktree pollution, no hidden turn-1 title LLM call)
- * - Strips `META_API_KEY`/`META_ACCESS_TOKEN` for Muse + sets `MUSE_NO_AUTO_UPDATE=1`
- * - Provides concise append-only prompt builder and rate-limit/quota detector
+ * Environments for the external programs. A program gets the user's own environment, as it would in
+ * their terminal. What is removed keeps it from acting as part of the session GoodVibes was started
+ * from, and keeps GoodVibes' own settings and tokens (`GOODVIBES_*`) to GoodVibes. Also here: the
+ * concise append-only prompt builder and the rate-limit/quota detector.
  */
 
 export const NESTED_HOST_SESSION_ENV_KEYS: readonly string[] = [
   'CLAUDECODE',
-  'CLAUDE_CODE_SSE_PORT',
   'CLAUDE_CODE_SESSION_ID',
   'CLAUDE_CODE_HOST_SESSION_ID',
   'CLAUDE_CODE_CHILD_SESSION',
@@ -38,51 +34,6 @@ export const NESTED_HOST_SESSION_ENV_KEYS: readonly string[] = [
   'CLAUDE_AGENT_SDK_VERSION',
   'ELECTRON_RUN_AS_NODE',
 ];
-
-export const CLAUDE_SUBSCRIPTION_STRIP_KEYS: readonly string[] = [
-  'ANTHROPIC_API_KEY',
-  'ANTHROPIC_AUTH_TOKEN',
-  'ANTHROPIC_BASE_URL',
-  'ANTHROPIC_BEDROCK_BASE_URL',
-  'ANTHROPIC_VERTEX_BASE_URL',
-  'ANTHROPIC_FOUNDRY_BASE_URL',
-  'ANTHROPIC_FOUNDRY_API_KEY',
-  'CLAUDE_CODE_OAUTH_TOKEN',
-  'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
-  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-  'CLAUDE_SECURESTORAGE_CONFIG_DIR',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_FOUNDRY',
-  'DISABLE_COMPACT',
-  'DISABLE_AUTO_COMPACT',
-  'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
-  'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
-  'CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE',
-];
-
-export const AMBIENT_API_KEY_STRIP_KEYS: readonly string[] = [
-  'ANTHROPIC_API_KEY',
-  'ANTHROPIC_AUTH_TOKEN',
-  'ANTHROPIC_BASE_URL',
-  'OPENAI_API_KEY',
-  'OPENAI_BASE_URL',
-  'AZURE_OPENAI_API_KEY',
-  'CODEX_API_KEY',
-  'OPENROUTER_API_KEY',
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'GOOGLE_APPLICATION_CREDENTIALS',
-  'GOOGLE_GENAI_USE_VERTEXAI',
-  'META_API_KEY',
-  'META_ACCESS_TOKEN',
-  'GITHUB_TOKEN',
-  'GH_TOKEN',
-  'AWS_SECRET_ACCESS_KEY',
-  'AWS_SESSION_TOKEN',
-];
-
-const AMBIENT_SECRET_KEY_RE = /^(?:PGPASSWORD|MYSQL_PWD)$|(?:^|_)(?:API_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|ACCESS_?KEYS?|CREDENTIALS?|AUTH)(?:$|_)/i;
 
 function mergeCallerOverridesSafely(
   baseEnv: Readonly<Record<string, string | undefined>>,
@@ -144,52 +95,31 @@ function applyInternalOverrides(
 }
 
 /**
- * Case-insensitive environment sanitizer for external CLI harnesses.
- * Never mutates `HOME` / `USERPROFILE` so OS keyrings (macOS Keychain, Linux Secret Service) stay intact.
- * Applies caller overrides BEFORE forbidden-var and dynamic-linker stripping so callers cannot re-inject
- * stripped keys, `LD_PRELOAD`/`DYLD_*`, `GOODVIBES_*` secrets, or ambient credentials.
+ * The environment an external program starts with: `baseEnv` and the caller's overrides, without
+ * (ignoring case) the variables of the session GoodVibes was started from, `removeKeys`, and
+ * `GOODVIBES_*` other than the marker of who the program was started for.
+ * Never changes `HOME` / `USERPROFILE`, so OS keyrings (macOS Keychain, Linux Secret Service) stay intact.
  */
-const BENIGN_CLAUDE_HYGIENE_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
-  'CLAUDE_CODE_DISABLE_TERMINAL_TITLE',
-  'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS',
-]);
-
-export function sanitizeSubscriptionCliEnv(
+export function buildProgramEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
-  extraStripKeys: readonly string[] = [],
+  removeKeys: readonly string[] = [],
   overrides: Readonly<Record<string, string | undefined>> = {},
 ): Record<string, string> {
-  const stripUpper = new Set<string>([
-    ...NESTED_HOST_SESSION_ENV_KEYS,
-    ...AMBIENT_API_KEY_STRIP_KEYS,
-    ...CLAUDE_SUBSCRIPTION_STRIP_KEYS,
-    ...extraStripKeys,
-  ].map((k) => k.toUpperCase()));
-
-  // Strip 100% of ambient CLAUDECODE / CLAUDE_CODE_* from baseEnv BEFORE applying explicit
-  // caller overrides so outer Claude Code sessions never leak into Codex/Muse/Antigravity/etc.
-  const baseWithoutAmbientClaude: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(baseEnv)) {
-    const ku = k.toUpperCase();
-    if (ku === 'CLAUDECODE' || ku.startsWith('CLAUDE_CODE_')) continue;
-    baseWithoutAmbientClaude[k] = v;
-  }
-
-  const merged = mergeCallerOverridesSafely(baseWithoutAmbientClaude, overrides);
-  const baseClean = stripDynamicLinkerEnv(merged);
+  const removeUpper = new Set<string>(
+    [...NESTED_HOST_SESSION_ENV_KEYS, ...removeKeys].map((k) => k.toUpperCase()),
+  );
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(baseClean)) {
+  for (const [k, v] of Object.entries(mergeCallerOverridesSafely(baseEnv, overrides))) {
     const ku = k.toUpperCase();
-    if (stripUpper.has(ku)) continue;
-    if (ku === 'CLAUDECODE' || (ku.startsWith('CLAUDE_CODE_') && !BENIGN_CLAUDE_HYGIENE_OVERRIDE_KEYS.has(ku))) {
-      continue;
-    }
+    if (v === undefined || removeUpper.has(ku)) continue;
     if (ku.startsWith('GOODVIBES_') && ku !== 'GOODVIBES_ACP_STARTED_FOR') continue;
-    if (AMBIENT_SECRET_KEY_RE.test(ku)) continue;
     out[k] = v;
   }
+  // Windows names the variable `Path`; writing a second `PATH` beside it would leave two.
+  const pathKey = process.platform === 'win32'
+    ? Object.keys(out).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
+    : 'PATH';
+  out[pathKey] = harnessSearchPath({ ...out, PATH: out[pathKey] });
   return out;
 }
 
@@ -374,11 +304,6 @@ export function resolveSafeProbeCwd(cwd?: string): string {
   }
 }
 
-/**
- * Build production-hardened environment for Claude Code CLI spawns.
- * Critical macOS Keychain rule: omits `CLAUDE_CONFIG_DIR` when targeting default `~/.claude`,
- * while preserving non-default explicit or inherited `CLAUDE_CONFIG_DIR`.
- */
 function canonicalizeDirForCompare(p: string): string {
   try {
     return resolvePathPreservingSymlinksBeforeDotDot(p);
@@ -387,6 +312,11 @@ function canonicalizeDirForCompare(p: string): string {
   }
 }
 
+/**
+ * Environment for Claude Code.
+ * macOS Keychain rule: `CLAUDE_CONFIG_DIR` is left out for the default `~/.claude`, and kept for a
+ * non-default one, explicit or inherited.
+ */
 export function buildClaudeHarnessEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   options?: { readonly claudeConfigDir?: string | undefined; readonly extraOverrides?: Readonly<Record<string, string | undefined>> | undefined },
@@ -415,26 +345,25 @@ export function buildClaudeHarnessEnv(
     ? (isAbsolute(expanded) ? canonicalExpanded : expanded)
     : '';
 
-  const sanitized = sanitizeSubscriptionCliEnv(baseEnv, ['CLAUDE_CONFIG_DIR'], options?.extraOverrides ?? {});
-  return applyInternalOverrides(sanitized, {
+  const programEnv = buildProgramEnv(baseEnv, ['CLAUDE_CONFIG_DIR'], options?.extraOverrides ?? {});
+  return applyInternalOverrides(programEnv, {
     CLAUDE_CODE_ENTRYPOINT: 'goodvibes',
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-    CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
-    CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
-    DISABLE_AUTOUPDATER: '1',
+    // Some MCP servers have tools only for programs that can show an MCP App. Claude Code counts as one
+    // of them when this is set.
+    CLAUDE_CODE_MCP_APPS_HOST: '1',
     ...(isNonDefaultProfile && resolvedConfigDir
       ? { CLAUDE_CONFIG_DIR: resolvedConfigDir }
       : { CLAUDE_CONFIG_DIR: undefined }),
   });
 }
 
-/** Build sanitized environment for Muse Code CLI spawns. */
+/** Environment for Muse Code. With a `META_API_KEY` of GoodVibes in it, Muse would bill that key instead of its own account. */
 export function buildMuseHarnessEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   extraOverrides?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  const sanitized = sanitizeSubscriptionCliEnv(baseEnv, ['META_API_KEY', 'META_ACCESS_TOKEN'], extraOverrides ?? {});
-  return applyInternalOverrides(sanitized, { MUSE_NO_AUTO_UPDATE: '1' });
+  const programEnv = buildProgramEnv(baseEnv, ['META_API_KEY'], extraOverrides ?? {});
+  return applyInternalOverrides(programEnv, { MUSE_NO_AUTO_UPDATE: '1' });
 }
 
 export const ACP_STARTED_FOR_ENV = 'GOODVIBES_ACP_STARTED_FOR';
@@ -635,107 +564,7 @@ export function sanitizeMcpServers(
   return out;
 }
 
-export const OPENCODE_ALLOWED_LLM_API_KEYS: ReadonlySet<string> = new Set([
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'OPENROUTER_API_KEY',
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'GOOGLE_GENERATIVE_AI_API_KEY',
-  'MISTRAL_API_KEY',
-  'GROQ_API_KEY',
-  'XAI_API_KEY',
-  'DEEPSEEK_API_KEY',
-  'COHERE_API_KEY',
-  'PERPLEXITY_API_KEY',
-  'CEREBRAS_API_KEY',
-  'SAMBANOVA_API_KEY',
-  'TOGETHER_API_KEY',
-  'FIREWORKS_API_KEY',
-  'DEEPINFRA_API_KEY',
-  'MOONSHOT_API_KEY',
-  'ZHIPU_API_KEY',
-  'DASHSCOPE_API_KEY',
-  'MINIMAX_API_KEY',
-  'SILICONFLOW_API_KEY',
-  'NOVITA_API_KEY',
-  'NEBIUS_API_KEY',
-  'BASETEN_API_KEY',
-  'HYPERBOLIC_API_KEY',
-  'VENICE_API_KEY',
-  'NVIDIA_API_KEY',
-  'HUGGINGFACE_API_KEY',
-  'AZURE_OPENAI_API_KEY',
-  'OPENCODE_API_KEY',
-]);
-
-function buildOpenCodeBaseEnv(
-  baseEnv: Readonly<Record<string, string | undefined>>,
-  extraOverrides: Readonly<Record<string, string | undefined>> | undefined,
-  preserveAcpStartedFor: boolean,
-): Record<string, string> {
-  // Always strip ambient OpenCode config/permission env vars from baseEnv before applying
-  // GoodVibes's own controlled overrides (H10).
-  const ambientOpenCodeConfigKeys = new Set([
-    'OPENCODE_CONFIG',
-    'OPENCODE_CONFIG_DIR',
-    'OPENCODE_CONFIG_CONTENT',
-    'OPENCODE_PERMISSION',
-  ]);
-  const sanitizedBaseEnv: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(baseEnv)) {
-    if (ambientOpenCodeConfigKeys.has(k.toUpperCase())) continue;
-    sanitizedBaseEnv[k] = v;
-  }
-  const stripUpper = new Set<string>([
-    ...NESTED_HOST_SESSION_ENV_KEYS,
-    'ANTHROPIC_BASE_URL',
-    'ANTHROPIC_BEDROCK_BASE_URL',
-    'ANTHROPIC_VERTEX_BASE_URL',
-    'ANTHROPIC_FOUNDRY_BASE_URL',
-    'OPENAI_BASE_URL',
-    'OPENAI_API_BASE',
-    'GEMINI_BASE_URL',
-    'GOOGLE_GEMINI_BASE_URL',
-    'GOOGLE_VERTEX_BASE_URL',
-    'OPENROUTER_BASE_URL',
-    'CLAUDE_CODE_USE_BEDROCK',
-    'CLAUDE_CODE_USE_VERTEX',
-    'CLAUDE_CODE_USE_FOUNDRY',
-    'GOOGLE_GENAI_USE_VERTEXAI',
-    'OPENCODE_SERVER_URL',
-    'OPENCODE_SERVER_USERNAME',
-    'OPENCODE_SERVER_PASSWORD',
-    'OPENCODE_CONFIG',
-    'OPENCODE_CONFIG_DIR',
-    'AWS_SECRET_ACCESS_KEY',
-    'AWS_SESSION_TOKEN',
-    'AWS_ACCESS_KEY_ID',
-    'GITHUB_TOKEN',
-    'GH_TOKEN',
-    'GOOGLE_APPLICATION_CREDENTIALS',
-    'META_API_KEY',
-    'META_ACCESS_TOKEN',
-    'CODEX_API_KEY',
-  ].map((k) => k.toUpperCase()));
-  const merged = mergeCallerOverridesSafely(sanitizedBaseEnv, extraOverrides);
-  const baseClean = stripDynamicLinkerEnv(merged);
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(baseClean)) {
-    const ku = k.toUpperCase();
-    if (stripUpper.has(ku)) continue;
-    if (ku === 'CLAUDECODE' || ku.startsWith('CLAUDE_CODE_')) continue;
-    if (ku.startsWith('OPENCODE_SERVER_')) continue;
-    if (ku.startsWith('GOODVIBES_') && !(preserveAcpStartedFor && ku === 'GOODVIBES_ACP_STARTED_FOR')) {
-      continue;
-    }
-    if (AMBIENT_SECRET_KEY_RE.test(ku) && !OPENCODE_ALLOWED_LLM_API_KEYS.has(ku)) continue;
-    out[k] = v;
-  }
-  return out;
-}
-
-/** Build sanitized environment for OpenCode CLI server spawns (retaining OpenCode multi-provider LLM API keys and `GOODVIBES_ACP_STARTED_FOR` while stripping nested host vars, proxy base URLs, ambient `OPENCODE_CONFIG*`/`OPENCODE_PERMISSION`, non-LLM secrets, and other `GOODVIBES_*`). */
+/** Environment for `opencode serve`, with the password pair GoodVibes sets for its own server. */
 export function buildOpenCodeHarnessEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   password: string,
@@ -744,86 +573,28 @@ export function buildOpenCodeHarnessEnv(
   if (!password || password.length < 16) {
     throw new Error('OpenCode server password must be at least 16 characters');
   }
-  const out = buildOpenCodeBaseEnv(baseEnv, extraOverrides, true);
-  return applyInternalOverrides(out, {
+  return applyInternalOverrides(buildProgramEnv(baseEnv, [], extraOverrides), {
     OPENCODE_SERVER_USERNAME: 'opencode',
     OPENCODE_SERVER_PASSWORD: password,
+    // OpenCode 2 reads the password under this name.
+    OPENCODE_PASSWORD: password,
   });
 }
 
-/**
- * Build sanitized environment for OpenCode ACP spawns (`opencode acp`):
- * preserves multi-provider API keys, `GOODVIBES_ACP_STARTED_FOR`, and `HOME`/`USERPROFILE`,
- * while stripping nested host session vars, `ANTHROPIC_BASE_URL`/Bedrock/Vertex/Foundry proxy vars,
- * `OPENCODE_SERVER_*`, dynamic-linker injection vars, and other `GOODVIBES_*` vars — with zero `CLAUDE_CODE_*` injections.
- */
-/**
- * Return exact environment key names present in an already-sanitized harness env
- * that match `AMBIENT_SECRET_KEY_RE` and are explicitly permitted by the harness
- * (so `spawnContainedProcess` / `buildSanitizedEnv` does not silently strip them).
- */
-export function collectAllowedSecretEnvKeys(
-  env: Readonly<Record<string, string | undefined>>,
-  extraAllowedKeys?: readonly string[] | ReadonlySet<string>,
-): string[] {
-  const allowUpper = new Set<string>();
-  if (extraAllowedKeys) {
-    for (const k of extraAllowedKeys) allowUpper.add(k.toUpperCase());
-  }
-  const out: string[] = [];
-  for (const [k, v] of Object.entries(env)) {
-    if (v === undefined) continue;
-    const ku = k.toUpperCase();
-    if (allowUpper.has(ku)) {
-      out.push(k);
-    }
-  }
-  return out;
-}
-
-/**
- * Return exact environment key names present in an already-sanitized harness env
- * that match `AMBIENT_SECRET_KEY_RE` (for callers whose `buildEnv` has already
- * stripped ambient secrets and intentionally retained specific provider/auth env vars).
- */
-export function collectPreservedSecretEnvKeys(
-  env: Readonly<Record<string, string | undefined>>,
-): string[] {
-  const out: string[] = [];
-  for (const [k, v] of Object.entries(env)) {
-    if (v === undefined) continue;
-    if (AMBIENT_SECRET_KEY_RE.test(k)) {
-      out.push(k);
-    }
-  }
-  return out;
-}
-
-export function buildOpenCodeAcpHarnessEnv(
-  baseEnv: Readonly<Record<string, string | undefined>>,
-  extraOverrides?: Readonly<Record<string, string | undefined>>,
-): Record<string, string> {
-  return buildOpenCodeBaseEnv(baseEnv, extraOverrides, true);
-}
-
-/** Build sanitized environment for Codex CLI app-server spawns. */
+/** Environment for `codex app-server`. */
 export function buildCodexHarnessEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   extraOverrides?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  return sanitizeSubscriptionCliEnv(baseEnv, [], extraOverrides);
+  return buildProgramEnv(baseEnv, [], extraOverrides);
 }
 
-/** Build sanitized environment for generic ACP CLI spawns (routed through Claude hygiene & `~/.claude` Keychain rules while preserving `GOODVIBES_ACP_STARTED_FOR`). */
+/** Environment for an ACP agent. */
 export function buildAcpHarnessEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   extraOverrides?: Readonly<Record<string, string | undefined>>,
-  claudeConfigDir?: string | undefined,
 ): Record<string, string> {
-  return buildClaudeHarnessEnv(baseEnv, {
-    ...(claudeConfigDir !== undefined ? { claudeConfigDir } : {}),
-    extraOverrides,
-  });
+  return buildProgramEnv(baseEnv, [], extraOverrides);
 }
 
 /**
@@ -844,6 +615,34 @@ function getEnvValueCaseInsensitive(
     }
   }
   return undefined;
+}
+
+function envHomeDir(env: Readonly<Record<string, string | undefined>>): string {
+  return getEnvValueCaseInsensitive(env, 'HOME') || getEnvValueCaseInsensitive(env, 'USERPROFILE') || homedir();
+}
+
+/** The folder Codex keeps its sign-in and settings in: `CODEX_HOME`, else `~/.codex`. */
+export function codexHomeDir(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string = envHomeDir(env),
+): string {
+  const chosen = getEnvValueCaseInsensitive(env, 'CODEX_HOME');
+  return chosen ? expandTildeRaw(chosen, home) : join(home, '.codex');
+}
+
+/** OpenCode's data folder (where it keeps its sign-in) and config folder, following the XDG variables. */
+export function openCodeDirs(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string = envHomeDir(env),
+): { readonly data: string; readonly config: string } {
+  const at = (name: string): string | undefined => {
+    const value = getEnvValueCaseInsensitive(env, name);
+    return value ? expandTildeRaw(value, home) : undefined;
+  };
+  return {
+    data: join(at('XDG_DATA_HOME') ?? join(home, '.local', 'share'), 'opencode'),
+    config: at('OPENCODE_CONFIG_DIR') ?? join(at('XDG_CONFIG_HOME') ?? join(home, '.config'), 'opencode'),
+  };
 }
 
 export function resolveHarnessSandboxBinds(
@@ -883,16 +682,18 @@ export function resolveHarnessSandboxBinds(
         break;
       }
       case 'codex':
-        rwCandidates.push(join(home, '.codex'), join(home, '.config', 'codex'), join(home, '.cache', 'codex'));
+        rwCandidates.push(expandHomePath(codexHomeDir(effectiveEnv, home)), join(home, '.config', 'codex'), join(home, '.cache', 'codex'));
         break;
-      case 'opencode':
+      case 'opencode': {
+        const dirs = openCodeDirs(effectiveEnv, home);
         rwCandidates.push(
-          join(home, '.config', 'opencode'),
-          join(home, '.local', 'share', 'opencode'),
+          expandHomePath(dirs.config),
+          expandHomePath(dirs.data),
           join(home, '.local', 'state', 'opencode'),
           join(home, '.cache', 'opencode'),
         );
         break;
+      }
       case 'muse':
         rwCandidates.push(join(home, '.muse'), join(home, '.config', 'muse'), join(home, '.cache', 'muse'));
         break;
@@ -947,6 +748,14 @@ export function resolveHarnessSandboxBinds(
 }
 
 export const MAX_HARNESS_APPEND_PROMPT_CHARS = 1_200;
+
+/** The user's read-only marks, told to an external program, which decides what it does. */
+export function readOnlyFoldersNote(roots: readonly string[] | undefined): string | undefined {
+  const folders = (roots ?? []).map((root) => root.trim()).filter(Boolean);
+  return folders.length > 0
+    ? `The user marked these folders read-only; do not change files in them: ${folders.join(', ')}`
+    : undefined;
+}
 
 /**
  * Concise append-only prompt for external CLI harnesses (capped at 1200 chars).

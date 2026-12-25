@@ -4,6 +4,8 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
+import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
+import { CLAUDE_COST_MIGRATIONS,CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import {
   CORE_MIGRATIONS,
@@ -107,6 +109,50 @@ export interface OutboxRow {
   readonly nextAttemptAt: number;
   readonly lastError?: string | undefined;
   readonly deadLetteredAt?: number | undefined;
+}
+
+/** A turn that goes on with work that was cut off. */
+export interface TurnContinuation {
+  /** It goes on with a reply, not only with work left in the background. */
+  readonly continuesReply: boolean;
+  /** How often in a row this work was cut off without GoodVibes having been stopped. */
+  readonly crashes: number;
+}
+
+/** A turn that was running when GoodVibes ended. */
+export interface CutOffTurn {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly assistantMessageId: string;
+  readonly explicitOwnerTurn: boolean;
+  /** GoodVibes was stopped, by an update for example, and did not crash. */
+  readonly isStopped: boolean;
+  /** It waited for an answer. */
+  readonly isAsking: boolean;
+  readonly continuation?: TurnContinuation | undefined;
+}
+
+export function readTurnContinuation(value: unknown): TurnContinuation | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { continuesReply, crashes } = value as Record<string, unknown>;
+  return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
+}
+
+function parseRunTurn(json: string): Omit<CutOffTurn, 'isAsking'> | undefined {
+  try {
+    const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = JSON.parse(json) as Record<string, unknown>;
+    if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
+    return {
+      sessionId,
+      turnId,
+      assistantMessageId,
+      explicitOwnerTurn: explicitOwnerTurn === true,
+      isStopped: isStopped === true,
+      continuation: readTurnContinuation(continuation),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export interface EventSinkOptions {
@@ -378,6 +424,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private initSchema(): void {
     runSchemaMigrations(this.db, 'core', CORE_MIGRATIONS);
+    runSchemaMigrations(this.db, CLAUDE_COST_MIGRATIONS_NAMESPACE, CLAUDE_COST_MIGRATIONS);
   }
 
   /**
@@ -389,11 +436,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    * - Fencing: transitions prior-epoch `running` outbox rows marked `'process_bound'` to `'unknown'`
    *   (never blindly replaying side-effecting work whose external outcome is ambiguous).
    */
+  /** Marks the turns that run now: they end because GoodVibes is stopped, not because it was cut off. */
+  markTurnsStopped(): void {
+    this.db.query("UPDATE outbox SET payload_json = json_set(payload_json, '$.isStopped', json('true')) WHERE kind = 'run_turn' AND status = 'running'").run();
+  }
+
   recoverInterruptedWork(secretValues?: readonly string[]): {
     readonly recoveredSessions: number;
     readonly recoveredOutbox: number;
     readonly requeuedOutbox: number;
     readonly unknownOutbox: number;
+    /** The turns that were running and will not run again by themselves. */
+    readonly cutOffTurns: readonly CutOffTurn[];
   } {
     const now = Date.now();
     // Prune any legacy completed outbox rows left from earlier daemon versions.
@@ -411,9 +465,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         summary: string;
         detail: string | null;
         created_at: number;
+        extra_json: string | null;
       },
       []
-    >("SELECT id, session_id, turn_id, call_id, tool_name, risk_class, summary, detail, created_at FROM approvals WHERE status = 'pending'").all();
+    >("SELECT id, session_id, turn_id, call_id, tool_name, risk_class, summary, detail, created_at, extra_json FROM approvals WHERE status = 'pending'").all();
     for (const a of pendingApprovals) {
       eventsToCommit.push({
         sessionId: a.session_id,
@@ -428,6 +483,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             riskClass: a.risk_class as ApprovalRecord['riskClass'],
             summary: a.summary,
             ...(a.detail !== null ? { detail: a.detail } : {}),
+            ...readApprovalExtra(a.extra_json),
             status: 'denied',
             decisionReason: 'Interrupted by daemon restart',
             createdAt: a.created_at,
@@ -486,6 +542,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       (s) => s.status === 'suspended' && s.activeTurnId !== null && !preservedSessionIds.has(s.id),
     );
     const activeTurnBySession = new Map<string, string | null>(stuckSessions.map((s) => [s.id, s.activeTurnId]));
+    const cutOffTurns = this.db.query<{ payload_json: string }, []>(
+      "SELECT payload_json FROM outbox WHERE kind = 'run_turn' AND status = 'running'",
+    ).all().flatMap((row): CutOffTurn[] => {
+      const payload = parseRunTurn(row.payload_json);
+      if (!payload || activeTurnBySession.get(payload.sessionId) !== payload.turnId) return [];
+      return [{ ...payload, isAsking: sessionsWithPendingApproval.has(payload.sessionId) }];
+    });
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string; thinking: string | null },
       []
@@ -620,6 +683,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       recoveredOutbox: outboxRecovery.requeued + outboxRecovery.unknown,
       requeuedOutbox: outboxRecovery.requeued,
       unknownOutbox: outboxRecovery.unknown,
+      cutOffTurns,
     };
   }
 
@@ -1445,24 +1509,29 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'approval.resolved': {
         const a = event.approval;
         this.db.query(`
-          INSERT INTO approvals (id, session_id, turn_id, call_id, tool_name, risk_class, summary, detail, status, decision_reason, created_at, resolved_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO approvals (id, session_id, turn_id, call_id, tool_name, risk_class, summary, detail, status, decision_reason, created_at, resolved_at, extra_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             status = excluded.status,
             decision_reason = excluded.decision_reason,
-            resolved_at = excluded.resolved_at
+            resolved_at = excluded.resolved_at,
+            extra_json = excluded.extra_json
         `).run(
           a.id, a.sessionId, a.turnId, a.callId, a.toolName, a.riskClass, a.summary,
           a.detail ?? null, a.status, a.decisionReason ?? null, a.createdAt, a.resolvedAt ?? null,
+          approvalExtraJson(a),
         );
+        // Only a card of the running turn holds the session: one asked outside it (after the
+        // reply, or from a button) stands beside it, and new messages are not queued behind it.
         if (event.type === 'approval.requested') {
-          this.db.query("UPDATE sessions SET status = 'waiting_approval', updated_at = ? WHERE id = ? AND status NOT IN ('closed', 'suspended')").run(now, a.sessionId);
+          this.db.query("UPDATE sessions SET status = 'waiting_approval', updated_at = ? WHERE id = ? AND active_turn_id = ? AND status NOT IN ('closed', 'suspended')")
+            .run(now, a.sessionId, a.turnId);
         } else {
-          const stillPending = this.db.query<{ cnt: number }, [string]>(
-            "SELECT COUNT(*) AS cnt FROM approvals WHERE session_id = ? AND status = 'pending'",
-          ).get(a.sessionId)?.cnt ?? 0;
+          const stillPending = this.db.query<{ cnt: number }, [string, string]>(
+            "SELECT COUNT(*) AS cnt FROM approvals WHERE session_id = ? AND status = 'pending' AND turn_id = (SELECT active_turn_id FROM sessions WHERE id = ?)",
+          ).get(a.sessionId, a.sessionId)?.cnt ?? 0;
           if (stillPending === 0) {
-            this.db.query("UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN 'running' ELSE 'idle' END, updated_at = ? WHERE id = ? AND status NOT IN ('closed', 'suspended')")
+            this.db.query("UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN 'running' ELSE 'idle' END, updated_at = ? WHERE id = ? AND status = 'waiting_approval'")
               .run(now, a.sessionId);
           }
         }
@@ -1899,6 +1968,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         decision_reason: string | null;
         created_at: number;
         resolved_at: number | null;
+        extra_json: string | null;
       },
       [string]
     >('SELECT * FROM approvals WHERE id = ?').get(approvalId);
@@ -1912,6 +1982,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       riskClass: r.risk_class as ApprovalRecord['riskClass'],
       summary: r.summary,
       ...(r.detail !== null ? { detail: r.detail } : {}),
+      ...readApprovalExtra(r.extra_json),
       status: r.status as ApprovalRecord['status'],
       ...(r.decision_reason !== null ? { decisionReason: r.decision_reason } : {}),
       createdAt: r.created_at,
@@ -2121,6 +2192,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return rowToSession(row, roots.length > 0 ? roots : undefined);
   }
 
+  /** Whether an agent or a workflow step works in this session, for a reply of another one. */
+  isAgentSession(sessionId: string): boolean {
+    return this.db.query<{ is_agent: number }, [string]>(
+      "SELECT json_extract(payload_json, '$.agent') = 1 AS is_agent FROM events WHERE session_id = ? AND type = 'session.created' LIMIT 1",
+    ).get(sessionId)?.is_agent === 1;
+  }
+
   listMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas();
     return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
@@ -2241,7 +2319,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       {
         id: string; session_id: string; turn_id: string; call_id: string; tool_name: string;
         risk_class: string; summary: string; detail: string | null; status: string;
-        decision_reason: string | null; created_at: number; resolved_at: number | null;
+        decision_reason: string | null; created_at: number; resolved_at: number | null; extra_json: string | null;
       },
       []
     >(sql).all().map((r) => ({
@@ -2253,6 +2331,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       riskClass: r.risk_class as ApprovalRecord['riskClass'],
       summary: r.summary,
       ...(r.detail ? { detail: r.detail } : {}),
+      ...readApprovalExtra(r.extra_json),
       status: r.status as ApprovalRecord['status'],
       ...(r.decision_reason ? { decisionReason: r.decision_reason } : {}),
       createdAt: r.created_at,

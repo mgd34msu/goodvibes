@@ -1,3 +1,4 @@
+import type { ApprovalRecord } from '@goodvibes/contracts';
 import {
   CORE_SLASH_COMMANDS,
   type SlashCommandDef,
@@ -21,8 +22,10 @@ export function createInlineLineCompleter(options: {
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   readonly sshActive?: boolean | undefined;
+  /** The open approval cards, so `/approve` completes only the answers a card offers. */
+  readonly getApprovals?: (() => readonly ApprovalRecord[]) | undefined;
 }): (line: string) => [string[], string] {
-  const { cwd, commands, slashMap, sshActive } = options;
+  const { cwd, commands, slashMap, sshActive, getApprovals } = options;
   return (line: string): [string[], string] => {
     const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(line);
     if (atMatch) {
@@ -48,7 +51,7 @@ export function createInlineLineCompleter(options: {
     const afterSpace = line.slice(spaceIdx + 1);
     const partialArgs = afterSpace.split(/\s+/);
     const currentArg = partialArgs[partialArgs.length - 1] ?? '';
-    const suggestions = cmd.complete(partialArgs);
+    const suggestions = cmd.complete(partialArgs, getApprovals?.());
     const prefix = line.slice(0, line.length - currentArg.length);
     const hits = suggestions
       .filter((s) => s.startsWith(currentArg) && !UNSAFE_COMPLETION_CHARS_RE.test(s))

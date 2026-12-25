@@ -1,5 +1,8 @@
 import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
 import { redactLocalText } from '@goodvibes/redaction';
+import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
   clampTerminalDimension,
@@ -949,6 +952,8 @@ export interface CompositorHeaderState {
   readonly fallbackActive?: boolean | undefined;
   readonly throbberText?: string | undefined;
   readonly throbberElapsedMs?: number | undefined;
+  /** Shown at the end of that line, where there is room. */
+  readonly throbberKey?: { readonly key: string; readonly does: string } | undefined;
   readonly failoverNote?: string | undefined;
   readonly pluginStatuses?: ReadonlyArray<{ readonly key: string; readonly text: string }> | undefined;
 }
@@ -1013,7 +1018,11 @@ export interface CompositorRenderState {
   readonly splash: SplashOptions;
   readonly transcriptLines: readonly TranscriptRow[];
   readonly composer: ComposerBuffer;
+  /** Shown in the empty message box, where Tab takes it over. */
+  readonly nextMessage?: string | undefined;
   readonly pendingApproval?: ApprovalRecord | undefined;
+  /** Which question of the card is being asked. */
+  readonly questionIndex?: number | undefined;
   readonly secretPrompt?: SecretPromptRow | undefined;
   readonly queued: readonly QueuedMessageRecord[];
   readonly fleetPaneOpen: boolean;
@@ -1250,7 +1259,7 @@ export function buildScreenFrame(
 
   // 1. Build 1-Row Gradient Header + 1 Blank Gap Row (NO horizontal rule — matches main-tui-cockpit.png)
   const brandWord = paintGradientText('GoodVibes', tokens.brand, tokens.brandEnd, { bold: true, noColor });
-  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.3.0');
+  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? GOODVIBES_VERSION);
   const safeTitle = state.header.sessionTitle ? sanitizeDisplayText(state.header.sessionTitle) : '';
   const whereText = state.header.failoverNote
     ? sanitizeDisplayText(state.header.failoverNote)
@@ -1320,7 +1329,8 @@ export function buildScreenFrame(
 
     // Place `[riskClass]` BEFORE `toolName` so long tool/MCP names can never push riskClass off-screen.
     const riskBadge = `[${safeRisk}]`;
-    const fullHeaderPrefixPlain = colorOn ? `▲ Approval ${riskBadge}: ` : `Approval ${riskBadge}: `;
+    const cardTitle = a.askedBy ? `${singleLine(a.askedBy)} asks` : 'Approval';
+    const fullHeaderPrefixPlain = colorOn ? `▲ ${cardTitle} ${riskBadge}: ` : `${cardTitle} ${riskBadge}: `;
     const compactHeaderPrefixPlain = `${riskBadge} `;
     const minToolCols = Math.min(getDisplayWidth(safeTool), 4);
     const useCompactHeader = availW < getDisplayWidth(fullHeaderPrefixPlain) + minToolCols;
@@ -1329,11 +1339,11 @@ export function buildScreenFrame(
     const shownTool = toolBudget > 0 ? truncateDisplay(safeTool, toolBudget) : '';
     const row1Styled = useCompactHeader
       ? `${riskFg}${riskBadge}${rst} ${fg(tokens.text, { bold: true })}${shownTool}${rst}`
-      : `${riskFg}▲ Approval ${riskBadge}:${rst} ${fg(tokens.text, { bold: true })}${shownTool}${rst}`;
+      : `${riskFg}▲ ${cardTitle} ${riskBadge}:${rst} ${fg(tokens.text, { bold: true })}${shownTool}${rst}`;
     const row1Inner = fitDisplayWidth(row1Styled, innerW);
     const row1PlainLine = useCompactHeader
       ? fitDisplayWidth(`  ┃  ${riskBadge} ${shownTool}`, cols)
-      : fitDisplayWidth(`  ┃  Approval ${riskBadge}: ${shownTool}`, cols);
+      : fitDisplayWidth(`  ┃  ${cardTitle} ${riskBadge}: ${shownTool}`, cols);
     const renderedHeaderPlain = stripAnsi(colorOn ? row1Inner : row1PlainLine);
     const approvalHeaderVisible =
       renderedHeaderPlain.includes(riskBadge)
@@ -1343,8 +1353,13 @@ export function buildScreenFrame(
       ? 2
       : Math.min(8, Math.max(3, Math.floor((height - headerRows.length - composerChromeRows - 7) / 2)));
     const summaryWrapped = wrapApprovalText(a.summary, availW);
-    const hasDetail = Boolean(a.detail && a.detail.trim().length > 0);
-    const detailWrapped = hasDetail ? wrapApprovalText(`Command: ${a.detail!}`, availW) : [];
+    const detailText = [
+      a.detail?.trim() ? `${approvalDetailLabel(a.detailKind)}: ${a.detail}` : '',
+      a.folder ? `Folder: ${a.folder}` : '',
+      a.reason ? `Reason: ${a.reason}` : '',
+    ].filter(Boolean).join('\n');
+    const hasDetail = detailText.length > 0;
+    const detailWrapped = hasDetail ? wrapApprovalText(detailText, availW) : [];
     const destSuffix = a.detectedDestinations && a.detectedDestinations.length > 0
       ? ` · Destinations: ${a.detectedDestinations.join(', ')}`
       : '';
@@ -1374,11 +1389,17 @@ export function buildScreenFrame(
       : Math.min(summaryWrapped.length, remainingAfterNetwork);
     const detailBudget = Math.max(0, remainingAfterNetwork - summaryBudget);
 
-    const shownSummary = summaryWrapped.slice(0, summaryBudget);
+    // A question card lists the question and its options where the summary would be.
+    const questionIndex = state.questionIndex ?? 0;
+    const question = a.questions?.[questionIndex];
+    const questionWrapped = question
+      ? wrapApprovalText(formatQuestionLines(question, questionIndex, a.questions!.length).join('\n'), availW)
+      : undefined;
+    const shownSummary = (questionWrapped ?? summaryWrapped).slice(0, questionWrapped ? remainingAfterNetwork : summaryBudget);
     const shownDetail = detailWrapped.slice(0, detailBudget);
     const shownNetwork = networkWrapped.slice(0, reservedForNetwork);
     const truncatedAny =
-      summaryWrapped.length > shownSummary.length
+      (questionWrapped ?? summaryWrapped).length > shownSummary.length
       || detailWrapped.length > shownDetail.length
       || networkWrapped.length > shownNetwork.length
       || coversWrapped.length > shownCovers.length;
@@ -1405,16 +1426,33 @@ export function buildScreenFrame(
     }
     bodyEntries.push(...shownCovers.map((text) => ({ text, kind: 'summary' as const })));
 
-    const singleActionStyled =
-      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}  ${renderKeycapPill('d', tokens, colorOn)} ${fg(tokens.textMuted)}details${rst}`;
-    const wrappedActionRow1Styled =
-      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}  ${renderKeycapPill('d', tokens, colorOn)} ${fg(tokens.textMuted)}details${rst}`;
-    const wrappedActionRow2Styled =
-      `${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}`;
+    if (question) {
+      bodyEntries.push(...wrapApprovalText(QUESTION_HINT, availW).map((text) => ({ text, kind: 'summary' as const })));
+    }
 
-    const singleActionPlain = '[y] once  [a] session  [w] workspace  [n] deny  [d] details';
-    const wrappedActionRow1Plain = '[y] once  [n] deny  [d] details';
-    const wrappedActionRow2Plain = '[a] session  [w] workspace';
+    // Only the answers the card offers get a button; a question is answered by typing.
+    const choices = question ? [] : approvalChoices(a);
+    const onceAction = choices.includes('once')
+      ? [{ key: 'y', label: 'once', color: tokens.success }]
+      : [];
+    const lastingActions = [
+      ...(choices.includes('session') ? [{ key: 'a', label: 'session', color: tokens.primary }] : []),
+      ...(choices.includes('workspace') ? [{ key: 'w', label: 'workspace', color: tokens.primary }] : []),
+      ...(choices.includes('always') ? [{ key: 'A', label: 'always', color: tokens.primary }] : []),
+    ];
+    const denyAndDetails = [
+      ...(question ? [] : [{ key: 'n', label: 'deny', color: tokens.error }]),
+      // A typed answer may begin with any letter, so its card names a key that types nothing.
+      { key: question?.allowText ? 'Alt+D' : 'd', label: 'details', color: tokens.textMuted },
+    ];
+    const allActions = [...onceAction, ...lastingActions, ...denyAndDetails];
+    const styledActions = (actions: typeof allActions): string =>
+      actions.map((act) => `${renderKeycapPill(act.key, tokens, colorOn)} ${fg(act.color)}${act.label}${rst}`).join('  ');
+    const plainActions = (actions: typeof allActions): string =>
+      actions.map((act) => `[${act.key}] ${act.label}`).join('  ');
+    const singleActionStyled = styledActions(allActions);
+    const wrappedActionRows = [[...onceAction, ...denyAndDetails], lastingActions].filter((row) => row.length > 0);
+    const singleActionPlain = plainActions(allActions);
 
     const renderedActionLines: string[] = [];
     if (colorOn) {
@@ -1433,7 +1471,7 @@ export function buildScreenFrame(
       }
       const actionInners = getDisplayWidth(stripAnsi(singleActionStyled)) <= innerW
         ? [fitDisplayWidth(singleActionStyled, innerW)]
-        : [fitDisplayWidth(wrappedActionRow1Styled, innerW), fitDisplayWidth(wrappedActionRow2Styled, innerW)];
+        : wrappedActionRows.map((row) => fitDisplayWidth(styledActions(row), innerW));
       for (const actInner of actionInners) {
         const line = fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${actInner}  ${rst}`, cols);
         approvalBarRows.push(line);
@@ -1447,7 +1485,7 @@ export function buildScreenFrame(
       }
       const actionPlains = getDisplayWidth(singleActionPlain) <= availW
         ? [singleActionPlain]
-        : [wrappedActionRow1Plain, wrappedActionRow2Plain];
+        : wrappedActionRows.map(plainActions);
       for (const actPlain of actionPlains) {
         const line = fitDisplayWidth(`  ┃  ${actPlain}`, cols);
         approvalBarRows.push(line);
@@ -1460,9 +1498,7 @@ export function buildScreenFrame(
     const hasActionButton = (key: string, label: string): boolean =>
       joinedActionsPlain.includes(`${key}  ${label}`) || joinedActionsPlain.includes(`[${key}] ${label}`);
     const approvalActionsVisible =
-      hasActionButton('y', 'once')
-      && hasActionButton('n', 'deny')
-      && hasActionButton('d', 'details');
+      [...onceAction, ...denyAndDetails].every((act) => hasActionButton(act.key, act.label));
     approvalHorizontallyComplete =
       approvalHeaderVisible && approvalTruncationVisible && approvalActionsVisible;
   }
@@ -1545,19 +1581,24 @@ export function buildScreenFrame(
     }
   }
 
-  // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`)
+  // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`), or work goes on after it
   if ((state.header.turnRunning || state.header.throbberText) && !state.pendingApproval) {
-    const glyph = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]!;
+    // The spinner only moves while a reply runs.
+    const glyph = state.header.turnRunning ? SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]! : '▸';
     const phrase = sanitizeDisplayText(state.header.throbberText ?? 'Thinking…');
     const elapsed = typeof state.header.throbberElapsedMs === 'number' && state.header.throbberElapsedMs >= 100
       ? ` · ${formatElapsed(state.header.throbberElapsedMs)}`
       : '';
-    const escHint = `${renderKeycapPill('esc', tokens, colorOn)} ${fg(tokens.textFaint)}interrupt${rst}`;
+    const { throbberKey } = state.header;
+    const keyHint = throbberKey
+      ? `${renderKeycapPill(throbberKey.key, tokens, colorOn)} ${fg(tokens.textFaint)}${throbberKey.does}${rst}`
+      : '';
     const leftThrob = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${phrase}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;
-    const throbGap = cols - getDisplayWidth(stripAnsi(leftThrob)) - getDisplayWidth(stripAnsi(escHint)) - 3;
+    // A long text gives way to the key.
+    const leftWidth = cols - getDisplayWidth(stripAnsi(keyHint)) - 5;
     footerPreRows.push(
-      throbGap >= 2
-        ? fitDisplayWidth(`${leftThrob}${' '.repeat(throbGap)}${escHint}   `, cols)
+      keyHint && leftWidth >= 20
+        ? fitDisplayWidth(`${fitDisplayWidth(leftThrob, leftWidth)}  ${keyHint}   `, cols)
         : fitDisplayWidth(leftThrob, cols),
     );
   }
@@ -1602,14 +1643,20 @@ export function buildScreenFrame(
   if (wrappedComposer.cursorRow >= maxComposerLines) {
     visibleStart = wrappedComposer.cursorRow - maxComposerLines + 1;
   }
-  const visibleComposerLines = wrappedComposer.lines.slice(visibleStart, visibleStart + maxComposerLines);
+  const asked = state.pendingApproval?.questions?.[state.questionIndex ?? 0];
+  const visibleComposerLines = wrappedComposer.lines
+    .slice(visibleStart, visibleStart + maxComposerLines)
+    // A secret answer is typed hidden; a slash command stays readable.
+    .map((line) => (asked?.secret && !state.composer.getDisplayText().startsWith('/') ? '•'.repeat(stripAllAnsi(line).length) : line));
   const modeBarHex = autonomyBarColor(state.header.autonomyLevel, tokens, spinnerTick);
   const barFg = fg(modeBarHex);
   const fillBg = bg(tokens.backgroundElement);
   const capFillFg = fg(tokens.backgroundElement);
   const placeholderText = state.header.turnRunning
     ? 'Type a follow-up (queued) or press Esc to cancel'
-    : 'Ask anything, or type / for commands and @ for files';
+    : state.nextMessage
+      ? `Tab: ${state.nextMessage}`
+      : 'Ask anything, or type / for commands and @ for files';
 
   const composerBoxRows: string[] = [];
   if (colorOn) {
@@ -2038,7 +2085,7 @@ export function buildScreenFrame(
         - trimmedBottomCount
         - trimmedTopCount;
       const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
-      for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['n', 'deny'], ['d', 'details']] as const) {
+      for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['A', 'always'], ['n', 'deny'], ['Alt+D', 'details'], ['d', 'details']] as const) {
         const needle = `${key}  ${label}`;
         const altNeedle = `[${key}] ${label}`;
         const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;
@@ -2049,7 +2096,7 @@ export function buildScreenFrame(
           const x = isStyledPill ? Math.max(0, displayX - 1) : displayX;
           const span = isStyledPill ? getDisplayWidth(needle) + 1 : getDisplayWidth(altNeedle);
           modalHitTargets.push({
-            id: `approval:${key}:${state.pendingApproval.id}`,
+            id: `approval:${label === 'details' ? 'd' : key}:${state.pendingApproval.id}`,
             x,
             y: targetRowY,
             width: span,

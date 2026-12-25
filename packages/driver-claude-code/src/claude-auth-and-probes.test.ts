@@ -1,87 +1,59 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  buildClaudeCodeArgs,
   buildClaudeCodeEnv,
   checkClaudeAuthStatus,
   ClaudeAuthFlowManager,
   ClaudeCodeAgentDriver,
-  claudeSignInUrl,
+  claudeSignInLink,
   logoutClaudeAuth,
+  normalizeClaudeModelId,
   normalizeClaudeResumeSessionId,
-  normalizeClaudeUsageLimits,
-  probeClaudeCapabilities,
   resolveClaudeProfileDir,
   type ClaudeSubprocessLike,
 } from './index.ts';
+import { ProgramSignInNeededError } from '@goodvibes/driver-core';
+import { claudeStandIn } from './claude-stand-in.ts';
 import { normalizeClaudeResetsAt } from './capabilities.ts';
 
 function makeStubClaudeProc(onLine: (line: string, send: (obj: Record<string, unknown>) => void) => void): ClaudeSubprocessLike {
-  let ctrl!: ReadableStreamDefaultController<Uint8Array>;
-  const enc = new TextEncoder();
-  const stdout = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
-  let resolveExit!: (code: number) => void;
-  const exited = new Promise<number>((r) => { resolveExit = r; });
-  let closed = false;
-  const send = (obj: Record<string, unknown>): void => {
-    if (!closed) {
-      try { ctrl.enqueue(enc.encode(`${JSON.stringify(obj)}\n`)); } catch { /* closed */ }
-    }
-  };
-  return {
-    stdin: {
-      write(data: string | Uint8Array) {
-        const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
-        for (const line of text.split('\n')) {
-          if (line.trim()) onLine(line, send);
-        }
-        return text.length;
-      },
-      end() {
-        if (!closed) { closed = true; try { ctrl.close(); } catch { /* ignore */ } resolveExit(0); }
-      },
-    },
-    stdout,
-    exited,
-    kill() {
-      if (!closed) { closed = true; try { ctrl.close(); } catch { /* ignore */ } resolveExit(0); }
-    },
-  };
+  return claudeStandIn({ onMessage: (message, claude) => onLine(JSON.stringify(message), claude.send) });
 }
 
 describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', () => {
-  test('buildClaudeCodeEnv strips nested/proxy/compaction vars case-insensitively and preserves default ~/.claude Keychain', () => {
+  test('buildClaudeCodeEnv keeps the user\'s variables, strips the host session\'s case-insensitively and preserves default ~/.claude Keychain', () => {
     const env = buildClaudeCodeEnv({
       PATH: '/usr/bin',
       HOME: homedir(),
-      anthropic_api_key: 'sk-ant-test',
-      ANTHROPIC_BASE_URL: 'https://evil-proxy.example',
+      anthropic_api_key: 'anthropic-key-placeholder',
+      ANTHROPIC_BASE_URL: 'https://proxy.example',
       ClaudeCode: '1',
       CLAUDE_CODE_SESSION_ID: 'nested-1',
       DISABLE_AUTO_COMPACT: '1',
-      LD_PRELOAD: '/tmp/evil.so',
+      LD_PRELOAD: '/tmp/preload.so',
       CLAUDE_CONFIG_DIR: join(homedir(), '.claude'),
     }, join(homedir(), '.claude'));
 
-    expect(env['anthropic_api_key']).toBeUndefined();
-    expect(env['ANTHROPIC_BASE_URL']).toBeUndefined();
+    expect(env['anthropic_api_key']).toBe('anthropic-key-placeholder');
+    expect(env['ANTHROPIC_BASE_URL']).toBe('https://proxy.example');
     expect(env['ClaudeCode']).toBeUndefined();
     expect(env['CLAUDE_CODE_SESSION_ID']).toBeUndefined();
-    expect(env['DISABLE_AUTO_COMPACT']).toBeUndefined();
-    expect(env['LD_PRELOAD']).toBeUndefined();
+    expect(env['DISABLE_AUTO_COMPACT']).toBe('1');
+    expect(env['LD_PRELOAD']).toBe('/tmp/preload.so');
     // Default ~/.claude MUST NOT set CLAUDE_CONFIG_DIR so macOS Keychain lookup remains intact
     expect(env['CLAUDE_CONFIG_DIR']).toBeUndefined();
     expect(env['CLAUDE_CODE_ENTRYPOINT']).toBe('goodvibes');
-    expect(env['CLAUDE_CODE_DISABLE_AUTO_MEMORY']).toBe('1');
-    expect(env['CLAUDE_CODE_DISABLE_TERMINAL_TITLE']).toBe('1');
-    expect(env['CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS']).toBe('1');
-    expect(env['DISABLE_AUTOUPDATER']).toBe('1');
 
     // Non-default profile dir IS isolated with mode 0o700
     const tmp = mkdtempSync(join(tmpdir(), 'gv-claude-prof-'));
     try {
+      // An entrypoint named in the user's settings replaces GoodVibes' own
+      mkdirSync(join(tmp, '.claude'));
+      writeFileSync(join(tmp, '.claude', 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_ENTRYPOINT: 'mine' } }));
+      expect(buildClaudeCodeEnv({ HOME: tmp })['CLAUDE_CODE_ENTRYPOINT']).toBe('mine');
+
       expect(resolveClaudeProfileDir(tmp, 'default')).toBeUndefined();
       const profDir = resolveClaudeProfileDir(tmp, 'work-account');
       expect(profDir).toBeDefined();
@@ -103,12 +75,12 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     }
   });
 
-  test('claudeSignInUrl, checkClaudeAuthStatus, logoutClaudeAuth & ClaudeAuthFlowManager remote code-paste flow', async () => {
-    expect(claudeSignInUrl('https://claude.ai/oauth/authorize?client_id=1')).toBe('https://claude.ai/oauth/authorize?client_id=1');
-    expect(claudeSignInUrl('https://console.anthropic.com/login')).toBe('https://console.anthropic.com/login');
-    expect(claudeSignInUrl('http://claude.ai/login')).toBeNull();
-    expect(claudeSignInUrl('https://user:pass@claude.ai/login')).toBeNull();
-    expect(claudeSignInUrl('https://claude.ai.evil.example/login')).toBeNull();
+  test('claudeSignInLink, checkClaudeAuthStatus, logoutClaudeAuth & ClaudeAuthFlowManager remote code-paste flow', async () => {
+    expect(claudeSignInLink('https://claude.ai/oauth/authorize?client_id=1')).toBe('https://claude.ai/oauth/authorize?client_id=1');
+    expect(claudeSignInLink('https://console.anthropic.com/login')).toBe('https://console.anthropic.com/login');
+    expect(claudeSignInLink('http://claude.ai/login')).toBeNull();
+    expect(claudeSignInLink('https://user:pass@claude.ai/login')).toBeNull();
+    expect(claudeSignInLink('https://claude.ai.evil.example/login')).toBeNull();
 
     const status = await checkClaudeAuthStatus({
       binaryPath: 'claude',
@@ -131,7 +103,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       binaryPath: 'claude',
       runImpl: async () => ({ exitCode: 0, stdout: 'Logged out', stderr: '', timedOut: false }),
     });
-    expect(outRes).toEqual({ ok: true, detail: 'Logged out' });
+    expect(outRes).toEqual({ ok: true, detail: 'Claude Code is signed out.' });
 
     // Remote auth login flow extracts URL, accepts code once, rejects duplicate submitCode
     const submittedLines: string[] = [];
@@ -165,10 +137,10 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       },
     });
     const flow = await authMgr.startLogin({ method: 'claudeai', remote: true });
-    expect(flow.acceptsCode).toBe(true);
     await Promise.resolve();
     await Promise.resolve();
     const updated = authMgr.getFlow(flow.flowId);
+    expect(updated?.acceptsCode).toBe(true);
     expect(updated?.authUrl).toBe('https://claude.ai/oauth/authorize?state=xyz');
     expect(updated?.status).toBe('awaiting_code');
 
@@ -176,21 +148,23 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     expect(submittedLines).toEqual(['CODE-12345\n']);
     await expect(authMgr.submitCode(flow.flowId, 'CODE-AGAIN')).rejects.toThrow(/already/i);
 
-    // Oversized auth code (>4096 chars) rejected
+    // Something that cannot be the page's code is not sent.
     const flow2 = await authMgr.startLogin({ method: 'claudeai', remote: true });
-    await expect(authMgr.submitCode(flow2.flowId, 'x'.repeat(5000))).rejects.toThrow(/maximum length/i);
+    await Promise.resolve();
+    await Promise.resolve();
+    await expect(authMgr.submitCode(flow2.flowId, 'x'.repeat(5000))).rejects.toThrow(/Paste the code/);
     await authMgr.dispose();
 
     // POSIX same-machine BROWSER helper script captures URL via fs.watch before spawn race
     if (process.platform !== 'win32') {
-      let capturedBrowserScript = '';
+      const changed: Array<string | undefined> = [];
       const localMgr = new ClaudeAuthFlowManager({
         binaryPath: 'claude',
+        onChanged: (profileId) => { changed.push(profileId); },
         runImpl: async () => ({ exitCode: 0, stdout: JSON.stringify({ loggedIn: true }), stderr: '', timedOut: false }),
         spawnImpl: (_argv, opts) => {
-          capturedBrowserScript = opts.env['BROWSER'] ?? '';
           // Synchronously execute the generated BROWSER helper script as the claude CLI would
-          Bun.spawnSync([capturedBrowserScript, 'https://claude.ai/oauth/authorize?state=posix_watch']);
+          Bun.spawnSync([opts.env['BROWSER'] ?? '', 'https://claude.ai/oauth/authorize?state=posix_watch']);
           const stdout = new ReadableStream<Uint8Array>({ start() {} });
           let resExit!: (c: number) => void;
           return {
@@ -201,57 +175,95 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
           };
         },
       });
-      const localFlow = await localMgr.startLogin({ method: 'claudeai', remote: false });
-      expect(capturedBrowserScript).toContain('browser-capture.sh');
-      expect(localMgr.getFlow(localFlow.flowId)?.authUrl).toBe('https://claude.ai/oauth/authorize?state=posix_watch');
+      const localFlow = await localMgr.startLogin({ method: 'claudeai', profileId: 'work', remote: false });
+      // The link Claude Code opened leads to a page with a code, so a code is taken.
+      expect(localMgr.getFlow(localFlow.flowId)).toMatchObject({
+        authUrl: 'https://claude.ai/oauth/authorize?state=posix_watch',
+        acceptsCode: true,
+        status: 'awaiting_code',
+      });
+      // Claude Code can have saved an account although the sign-in was cancelled.
+      expect(changed).toEqual([]);
+      await localMgr.cancel(localFlow.flowId);
+      expect(changed).toEqual(['work']);
       await localMgr.dispose();
     }
   });
 
-  test('probeClaudeCapabilities, normalizeClaudeUsageLimits & ClaudeCodeAgentDriver maxTurns/tool_use/rate_limit_event', async () => {
-    const caps = await probeClaudeCapabilities({
+  test('Claude Code answers for its models, thinking levels, commands and limits without being sent a message', async () => {
+    const efforts = ['low', 'medium', 'high', 'max'];
+    const claude = claudeStandIn({
+      answers: {
+        initialize: {
+          commands: [
+            { name: 'compact', description: 'Shorten the conversation', argumentHint: '<what to keep>' },
+            { name: 'review', description: '', argumentHint: ['[pr]'] },
+          ],
+          agents: [],
+          account: { email: 'u@example.com', subscriptionType: 'Claude Max Subscription', tokenSource: 'claude.ai', apiProvider: 'firstParty' },
+          models: [
+            { value: 'default', displayName: 'Default (recommended)', description: 'Opus' },
+            { value: 'opus[1m]', resolvedModel: 'claude-opus-5-6[1m]', displayName: 'Opus (1M context)', description: '', supportsEffort: true, supportedEffortLevels: efforts },
+            { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Sonnet', description: '', supportsEffort: true, supportedEffortLevels: efforts },
+            { value: 'haiku', displayName: 'Haiku', description: '' },
+          ],
+        },
+        get_settings: {
+          effective: {},
+          sources: [
+            { source: 'user', settings: { maxEffortLevel: 'high' } },
+            { source: 'project', settings: { modelSettings: { sonnet: { maxEffortLevel: 'medium' }, 'claude-opus-5-6-20260901': { maxEffortLevel: 'max' } } } },
+          ],
+        },
+        get_usage: {
+          rate_limits_available: true,
+          rate_limits: {
+            five_hour: { utilization: 0.6, resets_at: '2026-12-12T00:00:00Z' },
+            seven_day: { utilization: 18, resets_at: '2026-12-18T00:00:00Z' },
+            model_scoped: [{ display_name: 'Opus', utilization: 65, resets_at: null }],
+            extra_usage: { is_enabled: true, used_credits: 2500, monthly_limit: 10_000, utilization: null },
+          },
+        },
+      },
+    });
+    const driver = new ClaudeCodeAgentDriver({ binaryPath: 'claude', spawnImpl: () => claude });
+    const [list, usage] = await Promise.all([driver.probeModels(), driver.probeUsage()]);
+    expect(list).toEqual({
+      account: 'u@example.com',
+      models: [
+        { id: 'opus[1m]', displayName: 'Opus (1M context)', effortLevels: efforts, effortCap: 'high' },
+        { id: 'sonnet', displayName: 'Sonnet', effortLevels: efforts, effortCap: 'medium' },
+        { id: 'haiku', displayName: 'Haiku' },
+      ],
+    });
+    expect(usage.windows).toEqual([
+      { label: 'session', usedPct: 1, durationMinutes: 300, resetsAt: '2026-12-12T00:00:00.000Z' },
+      { label: 'weekly', usedPct: 18, durationMinutes: 10_080, resetsAt: '2026-12-18T00:00:00.000Z' },
+      { label: 'model:Opus', usedPct: 65, durationMinutes: 10_080 },
+      { label: 'extra-usage', usedPct: 25 },
+    ]);
+    expect(claude.received.filter((message) => message.type === 'user')).toEqual([]);
+    expect(claude.received.filter((message) => message.request?.subtype === 'initialize')).toHaveLength(1);
+    driver.dispose();
+
+    const signedOut = new ClaudeCodeAgentDriver({
       binaryPath: 'claude',
-      spawnImpl: () => makeStubClaudeProc((line, send) => {
-        const msg = JSON.parse(line) as { request_id?: string; request?: { subtype?: string } };
-        if (msg.request?.subtype === 'initialize') {
-          send({
-            type: 'control_response',
-            response: {
-              request_id: msg.request_id,
-              response: {
-                account: { email: 'u@example.com', subscriptionType: 'pro' },
-                models: [{ value: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', effortLevels: ['low', 'medium', 'high'], defaultEffort: 'medium' }],
-                commands: ['/compact', '/status'],
-              },
-            },
-          });
-        } else if (msg.request?.subtype === 'get_usage') {
-          send({
-            type: 'control_response',
-            response: {
-              request_id: msg.request_id,
-              response: {
-                five_hour: { utilization: 0.42, resets_at: '2026-12-12T00:00:00Z' },
-                seven_day: { utilization: 0.18, resets_at: '2026-12-18T00:00:00Z' },
-              },
-            },
-          });
-        }
+      spawnImpl: () => claudeStandIn({
+        answers: { initialize: { commands: [], agents: [], models: [{ value: 'sonnet', displayName: 'Sonnet' }], account: { tokenSource: 'none' } } },
       }),
     });
-    expect(caps.account?.email).toBe('u@example.com');
-    expect(caps.models[0]).toMatchObject({ id: 'anthropic/claude-sonnet-4-6', effortLevels: ['low', 'medium', 'high'] });
-    expect(caps.slashCommands).toEqual(['/compact', '/status']);
-    expect(caps.usage.available).toBe(true);
-    expect(caps.usage.windows.map((w) => [w.label, w.usedPct, w.durationMinutes])).toEqual([
-      ['session', 42, 300],
-      ['weekly', 18, 10_080],
-    ]);
+    await expect(signedOut.probeModels()).rejects.toBeInstanceOf(ProgramSignInNeededError);
+    signedOut.dispose();
 
-    expect(normalizeClaudeUsageLimits(null).available).toBe(false);
-    expect(buildClaudeCodeArgs({ maxTurns: 5, permissionMode: 'default' })).toContain('--max-turns');
-    expect(buildClaudeCodeArgs({ maxTurns: 5, permissionMode: 'default' })).not.toContain('bypassPermissions');
+    const ended = new ClaudeCodeAgentDriver({
+      binaryPath: 'claude',
+      spawnImpl: () => claudeStandIn({ answers: { initialize: undefined }, onMessage: (_message, broken) => broken.end(1) }),
+    });
+    await expect(ended.probeModels()).rejects.toThrow();
+    ended.dispose();
+  });
 
+  test('ClaudeCodeAgentDriver maxTurns/tool_use/rate_limit_event', async () => {
     let capturedApprovalRaw: Record<string, unknown> | undefined;
     let capturedUnverifiable: string | undefined;
     let toolCallCount = 0;
@@ -260,7 +272,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       spawnImpl: () => makeStubClaudeProc((line, send) => {
         const msg = JSON.parse(line) as { type?: string };
         if (msg.type === 'user') {
-          send({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'session', utilization: 0.55 } });
+          send({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', utilization: 0.55 } });
           send({
             type: 'control_request',
             request_id: 'cr_1',
@@ -347,130 +359,6 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await throwSess.stop();
     throwDriver.dispose();
 
-    // F6: Real SDKControlGetUsageResponse wraps windows under `rate_limits` and reports 0..100 percentages (`1` = 1%, not 100%)
-    const realUsage = normalizeClaudeUsageLimits({
-      rate_limits_available: true,
-      rate_limits: {
-        five_hour: { utilization: 1, resets_at: '2026-12-12T12:00:00Z' },
-        seven_day: { utilization_precise: 42.4 },
-      },
-    });
-    expect(realUsage.available).toBe(true);
-    expect(realUsage.windows.find((w) => w.label === 'session')?.usedPct).toBe(1);
-    expect(realUsage.windows.find((w) => w.label === 'weekly')?.usedPct).toBe(42);
-
-    // Regression and security verification tests
-    const arrayUsage = normalizeClaudeUsageLimits({
-      rate_limits: {
-        extra_usage: { is_enabled: false, used_credits: 50, monthly_limit: 100 },
-        model_scoped: [{ display_name: 'Opus 4.5', utilization: 65 }],
-      },
-      spend: { is_enabled: true, used: { amount_minor: 2500 }, limit: { amount_minor: 10000 } },
-    });
-    expect(arrayUsage.windows.find((w) => w.label === 'extra-usage')?.usedPct).toBe(25);
-    expect(arrayUsage.windows.find((w) => w.label === 'model:Opus 4.5')?.usedPct).toBe(65);
-    const disabledOnlyUsage = normalizeClaudeUsageLimits({
-      rate_limits: { extra_usage: { enabled: false, used_credits: 50, monthly_limit: 100 } },
-    });
-    expect(disabledOnlyUsage.windows.find((w) => w.label === 'extra-usage')).toBeUndefined();
-
-    const { toClaudeFractionPct, normalizeClaudeRateLimitLabel, normalizeClaudeResetsAt } = await import('./capabilities.ts');
-    expect(toClaudeFractionPct(1.0)).toBe(100);
-    expect(toClaudeFractionPct(1.05)).toBe(100);
-    expect(toClaudeFractionPct(0.42)).toBe(42);
-    expect(normalizeClaudeRateLimitLabel('five_hour')).toBe('session');
-    expect(normalizeClaudeRateLimitLabel('seven_day')).toBe('weekly');
-    expect(normalizeClaudeResetsAt(1700000000)).toBe(new Date(1700000000 * 1000).toISOString());
-
-    // Regression and security verification tests
-    let lateApproveBehavior: string | undefined;
-    let resolveLateApproval!: (v: boolean) => void;
-    const lateAbortDriver = new ClaudeCodeAgentDriver({
-      spawnImpl: () => makeStubClaudeProc((line, send) => {
-        const msg = JSON.parse(line) as { type?: string; response?: { response?: { behavior?: string } } };
-        if (msg.type === 'user') {
-          send({
-            type: 'control_request',
-            request_id: 'cr_late',
-            request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf tmp' } },
-          });
-        } else if (msg.type === 'control_response') {
-          lateApproveBehavior = msg.response?.response?.behavior;
-        }
-      }),
-    });
-    const lateSess = await lateAbortDriver.startSession({ sessionId: 's_late', cwd: '/tmp', model: 'anthropic/claude-sonnet-4' });
-    const abortCtrl = new AbortController();
-    const lateTurnPromise = lateSess.sendTurn(
-      'run',
-      {
-        onDelta: () => {},
-        onToolCall: () => {},
-        onToolResult: () => {},
-        onApproval: () => new Promise<boolean>((r) => { resolveLateApproval = r; }),
-      },
-      abortCtrl.signal,
-    );
-    await Promise.resolve();
-    await Promise.resolve();
-    abortCtrl.abort();
-    const lateRes = await lateTurnPromise;
-    expect(lateRes.cancelled).toBe(true);
-    resolveLateApproval(true);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(lateApproveBehavior).toBe('deny');
-    await lateSess.stop();
-    lateAbortDriver.dispose();
-
-    // Stale `can_use_tool` arriving while `pendingAbortedResults > 0` MUST be immediately denied without invoking Turn 2's onApproval
-    let staleBehavior: string | undefined;
-    let turn2ApprovalCalled = 0;
-    let sendFromStub!: (o: Record<string, unknown>) => void;
-    const staleDriver = new ClaudeCodeAgentDriver({
-      spawnImpl: () => makeStubClaudeProc((line, send) => {
-        sendFromStub = send;
-        const msg = JSON.parse(line) as { type?: string; request?: { subtype?: string }; response?: { request_id?: string; response?: { behavior?: string } } };
-        if (msg.type === 'control_response' && msg.response?.request_id === 'cr_stale_aborted') {
-          staleBehavior = msg.response?.response?.behavior;
-        }
-      }),
-    });
-    const staleSess = await staleDriver.startSession({ sessionId: 's_stale_c', cwd: '/tmp', model: 'anthropic/claude-sonnet-4' });
-    const ac1 = new AbortController();
-    const t1P = staleSess.sendTurn('turn 1', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, ac1.signal);
-    await Promise.resolve();
-    ac1.abort();
-    expect((await t1P).cancelled).toBe(true);
-    // Start turn 2 BEFORE turn 1's result frame arrives (`pendingAbortedResults === 1`)
-    const t2P = staleSess.sendTurn(
-      'turn 2',
-      {
-        onDelta: () => {},
-        onToolCall: () => {},
-        onToolResult: () => {},
-        onApproval: async () => { turn2ApprovalCalled += 1; return true; },
-      },
-      new AbortController().signal,
-    );
-    await Promise.resolve();
-    sendFromStub({
-      type: 'control_request',
-      request_id: 'cr_stale_aborted',
-      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo stale' } },
-    });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(staleBehavior).toBe('deny');
-    expect(turn2ApprovalCalled).toBe(0);
-    // Drain stale turn 1 result, then complete turn 2
-    sendFromStub({ type: 'result', subtype: 'interrupted', result: '' });
-    sendFromStub({ type: 'result', subtype: 'success', result: 'turn-2-ok' });
-    const t2Res = await t2P;
-    expect(t2Res.content).toBe('turn-2-ok');
-    await staleSess.stop();
-    staleDriver.dispose();
-
     // Read tool with path has kind:'tool' (not 'file-change') and onApprovalDetailed updatedInput is forwarded in control_response
     let capturedKind: string | undefined;
     let capturedUpdatedInput: Record<string, unknown> | undefined;
@@ -510,7 +398,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await hookSess.stop();
     hookDriver.dispose();
 
-    // WebSearch/WebFetch classified as 'network' (never 'read'), and deny reason + additionalContext propagate redacted into control_response.message
+    // WebSearch/WebFetch classified as 'network' (never 'read'), and deny reason + additionalContext go into control_response.message
     const seenRisks: Record<string, string> = {};
     const seenDenyMessages: string[] = [];
     const netDenyDriver = new ClaudeCodeAgentDriver({
@@ -591,14 +479,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
         binaryPath: 'claude',
         stateDir: roStateDir,
         authRunImpl: async () => ({ exitCode: 0, stdout: JSON.stringify({ loggedIn: false }), stderr: '', timedOut: false }),
-        spawnImpl: () => makeStubClaudeProc((line, send) => {
-          const msg = JSON.parse(line) as { request_id?: string; request?: { subtype?: string } };
-          if (msg.request?.subtype === 'initialize') {
-            send({ type: 'control_response', response: { request_id: msg.request_id, response: { models: [], commands: [] } } });
-          } else if (msg.request?.subtype === 'get_usage') {
-            send({ type: 'control_response', response: { request_id: msg.request_id, response: {} } });
-          }
-        }),
+        spawnImpl: () => claudeStandIn(),
       });
       await roDriver.authStatus({ profileId: 'unseen_ro' });
       expect(existsSync(expectedUnseenDir!)).toBe(false);
@@ -613,50 +494,12 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       rmSync(roStateDir, { recursive: true, force: true });
     }
 
-    // Strip both `anthropic/` and `anthropic:`, reject leading `-` flag injection, and preserve `--effort max`
-    const colonArgs = buildClaudeCodeArgs({ model: 'anthropic:claude-opus-4-6', reasoningEffort: 'max' });
-    expect(colonArgs.slice(colonArgs.indexOf('--model'), colonArgs.indexOf('--model') + 2)).toEqual(['--model', 'claude-opus-4-6']);
-    expect(colonArgs.slice(colonArgs.indexOf('--effort'), colonArgs.indexOf('--effort') + 2)).toEqual(['--effort', 'max']);
-    const slashArgs = buildClaudeCodeArgs({ model: 'anthropic/claude-sonnet-4' });
-    expect(slashArgs.slice(slashArgs.indexOf('--model'), slashArgs.indexOf('--model') + 2)).toEqual(['--model', 'claude-sonnet-4']);
-    expect(() => buildClaudeCodeArgs({ model: '--dangerously-skip-permissions' })).toThrow(/must not start with "-"/i);
-    expect(() => buildClaudeCodeArgs({ model: 'anthropic/--dangerously-skip-permissions' })).toThrow(/must not start with "-"/i);
-    expect(() => buildClaudeCodeArgs({ model: 'anthropic:-x' })).toThrow(/must not start with "-"/i);
-
-    // `--print` present in BOTH buildClaudeCodeArgs and probeClaudeCapabilities, and `--resume` rejects leading `-`
-    const defaultArgs = buildClaudeCodeArgs({});
-    expect(defaultArgs[0]).toBe('--print');
-    expect(defaultArgs).toContain('--print');
-    expect(defaultArgs).toContain('--input-format');
-    const trimmedResumeArgs = buildClaudeCodeArgs({ resumeSessionId: '  sess_resume_42  ' });
-    expect(trimmedResumeArgs[0]).toBe('--print');
-    expect(trimmedResumeArgs.slice(trimmedResumeArgs.indexOf('--resume'), trimmedResumeArgs.indexOf('--resume') + 2)).toEqual([
-      '--resume',
-      'sess_resume_42',
-    ]);
+    // Neither a model nor a conversation id can pass for an option of `claude`
+    expect(normalizeClaudeModelId('anthropic:claude-opus-4-6')).toBe('claude-opus-4-6');
+    expect(normalizeClaudeModelId('anthropic/claude-sonnet-4')).toBe('claude-sonnet-4');
+    expect(() => normalizeClaudeModelId('anthropic/--dangerously-skip-permissions')).toThrow(/must not start with "-"/i);
     expect(normalizeClaudeResumeSessionId('  sess_123  ')).toBe('sess_123');
     expect(normalizeClaudeResumeSessionId('   ')).toBeUndefined();
-    expect(() => buildClaudeCodeArgs({ resumeSessionId: '--dangerously-skip-permissions' })).toThrow(/must not start with "-"/i);
-    expect(() => buildClaudeCodeArgs({ resumeSessionId: '  -p' })).toThrow(/must not start with "-"/i);
-
-    let capturedProbeCmd: readonly string[] = [];
-    await probeClaudeCapabilities({
-      binaryPath: 'claude',
-      spawnImpl: (cmd) => {
-        capturedProbeCmd = cmd;
-        return makeStubClaudeProc((line, send) => {
-          const msg = JSON.parse(line) as { request_id?: string; request?: { subtype?: string } };
-          if (msg.request?.subtype === 'initialize') {
-            send({ type: 'control_response', response: { request_id: msg.request_id, response: { models: [], commands: [] } } });
-          } else if (msg.request?.subtype === 'get_usage') {
-            send({ type: 'control_response', response: { request_id: msg.request_id, response: {} } });
-          }
-        });
-      },
-    });
-    expect(capturedProbeCmd).toContain('--print');
-    expect(capturedProbeCmd.indexOf('--print')).toBe(1);
-    expect(capturedProbeCmd).toContain('--input-format');
 
     const badResumeDriver = new ClaudeCodeAgentDriver({
       spawnImpl: () => makeStubClaudeProc(() => {}),
@@ -666,21 +509,13 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     ).rejects.toThrow(/must not start with "-"/i);
     badResumeDriver.dispose();
 
-    // probeStatus reads lowercase `home` case-insensitively
-    const { writeFileSync } = await import('node:fs');
-    const fakeClaudeHome = mkdtempSync(join(tmpdir(), 'gv-claude-home-'));
-    try {
-      mkdirSync(join(fakeClaudeHome, '.claude'), { recursive: true });
-      writeFileSync(join(fakeClaudeHome, '.claude', '.credentials.json'), '{}', 'utf8');
-      const ciHomeClaude = new ClaudeCodeAgentDriver({
-        binaryPath: process.execPath,
-        env: { home: fakeClaudeHome },
-      });
-      expect((await ciHomeClaude.probeStatus()).authenticated).toBe(true);
-      ciHomeClaude.dispose();
-    } finally {
-      rmSync(fakeClaudeHome, { recursive: true, force: true });
-    }
+    // probeStatus reports what `claude auth status` answers
+    const signedInClaude = new ClaudeCodeAgentDriver({
+      binaryPath: process.execPath,
+      authRunImpl: async () => ({ exitCode: 0, stdout: JSON.stringify({ loggedIn: true }), stderr: '', timedOut: false }),
+    });
+    expect((await signedInClaude.probeStatus()).authenticated).toBe(true);
+    signedInClaude.dispose();
   });
 
   test('closure: cache_read_input_tokens propagation, typed 429/rate_limit rejection with is_error=false, and normalizeClaudeResetsAt bounds', async () => {

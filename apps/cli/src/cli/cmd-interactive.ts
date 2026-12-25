@@ -1,11 +1,13 @@
 import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   permissionModeToAutonomyLevel,
+  type ApprovalScope,
   type AttachmentRecord,
   type AutonomyLevel,
   type PermissionMode,
+  type ProgramCommands,
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
@@ -251,7 +253,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     const curSid = hooks.getSessionId();
 
     const pendingApproval = activeClient.getState().approvals.find((a) => a.sessionId === curSid);
-    if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n')) {
+    // A capital A is an answer only where the card offers always; otherwise it is text.
+    if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n'
+      || (trimmed === 'A' && approvalChoices(pendingApproval).includes('always')))) {
       const now = Date.now();
       if (hooks.getVisibleApprovalId) {
         const visibleId = hooks.getVisibleApprovalId();
@@ -284,8 +288,14 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         hooks.out(`Approval ${sanitizeDisplayText(pendingApproval.id)} just appeared — review and re-enter "${trimmed}" to confirm.\n`);
         return;
       }
-      if (trimmed === 'a' || trimmed === 'w') {
-        const targetScope: 'session' | 'workspace' = trimmed === 'a' ? 'session' : 'workspace';
+      const wanted = trimmed === 'y' ? 'once' : trimmed === 'a' ? 'session' : trimmed === 'w' ? 'workspace' : trimmed === 'A' ? 'always' : undefined;
+      if (wanted && !approvalChoices(pendingApproval).includes(wanted)) {
+        hooks.out(`${unofferedApprovalText(pendingApproval, wanted)}\n`);
+        return;
+      }
+      if (wanted && wanted !== 'once') {
+        const targetScope = wanted;
+        const lasting = targetScope === 'always' ? 'lasting' : `persistent ${targetScope}`;
         const curLineConfirm = state.pendingLineScopeConfirm;
         const sameArmed =
           curLineConfirm !== null
@@ -299,23 +309,23 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             armedAt: now,
             expiresAt: now + 5_000,
           };
-          hooks.out(`Submit "${trimmed}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (submit "n" to deny).\n`);
+          hooks.out(`Submit "${trimmed}" again within 5s to confirm ${lasting} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (submit "n" to deny).\n`);
           return;
         }
         if (now - curLineConfirm.armedAt < 250) {
-          hooks.out(`Pause briefly and submit "${trimmed}" again to confirm persistent ${targetScope} approval.\n`);
+          hooks.out(`Pause briefly and submit "${trimmed}" again to confirm ${lasting} approval.\n`);
           return;
         }
       }
       state.pendingLineScopeConfirm = null;
       lineApprovalFirstSeenAt.delete(pendingApproval.id);
-      await activeClient.call('approval.resolve', {
+      const res = await activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
         approvalId: pendingApproval.id,
         approved: trimmed !== 'n',
-        ...(trimmed === 'a' ? { scope: 'session' } : trimmed === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
+        scope: wanted ?? 'once',
       });
       hooks.onApprovalResolved?.(pendingApproval.id);
-      hooks.out(`Resolved approval ${pendingApproval.id} (${trimmed === 'n' ? 'denied' : 'approved'}).\n`);
+      hooks.out(`Resolved approval ${pendingApproval.id} (${trimmed === 'n' ? 'denied' : approvedText(res?.scope).toLowerCase()}).\n`);
       return;
     }
     state.pendingLineScopeConfirm = null;
@@ -427,21 +437,29 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               errOut: hooks.errOut,
             })
           : false;
-        if (!handledByPlugin) {
+        if (handledByPlugin) return;
+        // An outside program has commands of its own, and answers itself when it does not know one.
+        const own = cmdName
+          ? await activeClient.call<ProgramCommands>('session.commands', { sessionId: curSid }).catch(() => undefined)
+          : undefined;
+        if (!own?.program) {
           hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Press Ctrl+K (or /menu) for the Command Palette, or /help.\n`);
+          return;
         }
       } else {
         await cmd.run(rest, hooks.buildContext());
+        return;
       }
-      return;
     }
 
+    // A program takes a command only as it was typed; the shell output waits for the next message.
+    const isProgramCommand = trimmed.startsWith('/');
     let contentToSend = trimmed;
     if (parsed.sshTarget) {
-      if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(trimmed)) {
+      if (!isProgramCommand && /(?:^|\s)@[A-Za-z0-9._/-]+/.test(trimmed)) {
         hooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
       }
-    } else {
+    } else if (!isProgramCommand) {
       const expanded = expandAtFileMentions(trimmed, cwd);
       for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
       // With `onSend`, the message shown says which files it came with.
@@ -450,7 +468,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       contentToSend = expanded.expanded;
     }
-    const shellContext = [...pendingShellContext];
+    const shellContext = isProgramCommand ? [] : [...pendingShellContext];
     const prefix = shellContext.length > 0 ? `${shellContext.join('\n\n')}\n\n` : '';
     const content = `${prefix}${contentToSend}`;
     hooks.onSend?.(content);

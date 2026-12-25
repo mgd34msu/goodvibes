@@ -5,7 +5,8 @@ import type { AcpPermissionResponseResult } from './protocol.ts';
  * lifted directly from `main@0793f5bee:platform/acp/permission-wire.ts`:
  * - Intercepts raw incoming `session/request_permission` asks BEFORE handler dispatch.
  * - Enforces a hard capacity cap (`MAX_PENDING_PERMISSION_ASKS = 1024`).
- * - Reused JSON-RPC `id` or `toolCallId` while pending aborts & invalidates the prior incarnation.
+ * - A JSON-RPC `id` reused while pending aborts & invalidates the prior incarnation. Two requests
+ *   about one tool call are two requests, each answered by itself.
  * - Binds each ask to a single-incarnation `WireScope` (`assertCurrent()` + `AbortController`).
  * - On outgoing `write(message, send)`: synchronously verifies not invalid/finished, `result` identity
  *   & serialized JSON match the bound decision, `scope.assertCurrent()` succeeds, and if approved (`claim`),
@@ -43,14 +44,12 @@ export interface AcpPermissionHandle extends AcpWireScope {
 interface PendingPermissionAsk {
   readonly idKey: string;
   readonly rpcId: string | number;
-  readonly toolCallId?: string | undefined;
   readonly scope: AcpWireScope;
   readonly abortController: AbortController;
   readonly overCapacity: boolean;
   emitCancelledOnWrite?: boolean | undefined;
   invalidReason?: string | undefined;
   poisonTrackedId?: string | undefined;
-  poisonTrackedToolCallId?: string | undefined;
   finished: boolean;
   boundResponse?: AcpPermissionResponseResult | undefined;
   boundResponseText?: string | undefined;
@@ -68,9 +67,7 @@ function rpcIdKey(id: string | number): string {
 
 export class AcpPermissionWire {
   private readonly byId = new Map<string, PendingPermissionAsk>();
-  private readonly byToolCallId = new Map<string, PendingPermissionAsk>();
   private readonly poisonedIds = new Map<string, { count: number; reason: string }>();
-  private readonly poisonedToolCallIds = new Map<string, { count: number; reason: string }>();
   private readonly maxPending: number;
   private readonly onRefused?: ((reason: string, rpcId: string | number) => void) | undefined;
   private disposed = false;
@@ -84,30 +81,14 @@ export class AcpPermissionWire {
     return this.byId.size;
   }
 
-  private trackPoison(
-    ask: PendingPermissionAsk,
-    reason: string,
-    trackId: boolean,
-    trackToolCallId: boolean,
-  ): void {
-    if (ask.finished) return;
-    if (trackId && !ask.poisonTrackedId) {
-      ask.poisonTrackedId = ask.idKey;
-      const existing = this.poisonedIds.get(ask.idKey);
-      if (existing) {
-        existing.count += 1;
-      } else {
-        this.poisonedIds.set(ask.idKey, { count: 1, reason });
-      }
-    }
-    if (trackToolCallId && ask.toolCallId && !ask.poisonTrackedToolCallId) {
-      ask.poisonTrackedToolCallId = ask.toolCallId;
-      const existing = this.poisonedToolCallIds.get(ask.toolCallId);
-      if (existing) {
-        existing.count += 1;
-      } else {
-        this.poisonedToolCallIds.set(ask.toolCallId, { count: 1, reason });
-      }
+  private trackPoison(ask: PendingPermissionAsk, reason: string): void {
+    if (ask.finished || ask.poisonTrackedId) return;
+    ask.poisonTrackedId = ask.idKey;
+    const existing = this.poisonedIds.get(ask.idKey);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      this.poisonedIds.set(ask.idKey, { count: 1, reason });
     }
   }
 
@@ -119,14 +100,6 @@ export class AcpPermissionWire {
         if (entry.count <= 0) this.poisonedIds.delete(ask.poisonTrackedId);
       }
       ask.poisonTrackedId = undefined;
-    }
-    if (ask.poisonTrackedToolCallId) {
-      const entry = this.poisonedToolCallIds.get(ask.poisonTrackedToolCallId);
-      if (entry) {
-        entry.count -= 1;
-        if (entry.count <= 0) this.poisonedToolCallIds.delete(ask.poisonTrackedToolCallId);
-      }
-      ask.poisonTrackedToolCallId = undefined;
     }
   }
 
@@ -149,9 +122,6 @@ export class AcpPermissionWire {
     }
     if (this.byId.get(ask.idKey) === ask) {
       this.byId.delete(ask.idKey);
-    }
-    if (ask.toolCallId && this.byToolCallId.get(ask.toolCallId) === ask) {
-      this.byToolCallId.delete(ask.toolCallId);
     }
   }
 
@@ -220,9 +190,6 @@ export class AcpPermissionWire {
       if (this.byId.get(ask.idKey) === ask) {
         this.byId.delete(ask.idKey);
       }
-      if (ask.toolCallId && this.byToolCallId.get(ask.toolCallId) === ask) {
-        this.byToolCallId.delete(ask.toolCallId);
-      }
       this.onRefused?.(reason, ask.rpcId);
       send({
         jsonrpc: '2.0',
@@ -259,9 +226,6 @@ export class AcpPermissionWire {
 
     this.finishAsk(ask);
     this.byId.delete(ask.idKey);
-    if (ask.toolCallId && this.byToolCallId.get(ask.toolCallId) === ask) {
-      this.byToolCallId.delete(ask.toolCallId);
-    }
     send({
       jsonrpc: '2.0',
       id: ask.rpcId,
@@ -274,39 +238,19 @@ export class AcpPermissionWire {
    * Register an incoming `session/request_permission` ask synchronously BEFORE dispatching to async handlers.
    * Returns a single-incarnation `AcpPermissionHandle` (which also implements `AcpWireScope`).
    */
-  observeIncoming(rpcId: string | number, toolCallId?: string): AcpPermissionHandle {
+  observeIncoming(rpcId: string | number): AcpPermissionHandle {
     const idKey = rpcIdKey(rpcId);
     const ac = new AbortController();
 
     let collisionReason: string | undefined;
-    let collidedId = false;
-    let collidedToolCallId = false;
     const priorById = this.byId.get(idKey);
     const poisonedById = this.poisonedIds.get(idKey);
     if (priorById) {
       collisionReason = `Duplicate ACP permission JSON-RPC id ${String(rpcId)}`;
-      collidedId = true;
-      this.trackPoison(priorById, collisionReason, true, Boolean(priorById.toolCallId));
+      this.trackPoison(priorById, collisionReason);
       this.invalidateAsk(priorById, collisionReason);
     } else if (poisonedById) {
       collisionReason = poisonedById.reason;
-      collidedId = true;
-    }
-    if (toolCallId) {
-      const priorByTool = this.byToolCallId.get(toolCallId);
-      const poisonedByTool = this.poisonedToolCallIds.get(toolCallId);
-      if (priorByTool) {
-        const toolReason = `Duplicate ACP permission toolCallId ${toolCallId}`;
-        collisionReason ??= toolReason;
-        collidedToolCallId = true;
-        // If `priorByTool` has a distinct rpcId, keep it in `byId` so its write emits a single `cancelled` reply instead of hanging the peer
-        const distinctRpcId = priorByTool.idKey !== idKey;
-        this.trackPoison(priorByTool, toolReason, !distinctRpcId, true);
-        this.invalidateAsk(priorByTool, toolReason, distinctRpcId);
-      } else if (poisonedByTool) {
-        collisionReason ??= poisonedByTool.reason;
-        collidedToolCallId = true;
-      }
     }
 
     const overCapacity = !this.disposed && !collisionReason && this.byId.size >= this.maxPending;
@@ -314,7 +258,6 @@ export class AcpPermissionWire {
     const ask: PendingPermissionAsk = {
       idKey,
       rpcId,
-      toolCallId,
       abortController: ac,
       overCapacity: overCapacity || Boolean(collisionReason),
       finished: false,
@@ -325,9 +268,6 @@ export class AcpPermissionWire {
           if (ask.finished) throw new Error('ACP permission ask already finished');
           if (ask.invalidReason) throw new Error(ask.invalidReason);
           if (this.byId.get(idKey) !== ask) throw new Error('ACP permission ask superseded');
-          if (toolCallId && this.byToolCallId.get(toolCallId) !== ask) {
-            throw new Error('ACP permission toolCallId superseded');
-          }
           if (ac.signal.aborted) throw new Error('ACP permission ask aborted');
         },
       },
@@ -348,7 +288,7 @@ export class AcpPermissionWire {
 
     if (collisionReason) {
       ask.invalidReason = collisionReason;
-      this.trackPoison(ask, collisionReason, collidedId || true, Boolean(toolCallId && (collidedToolCallId || true)));
+      this.trackPoison(ask, collisionReason);
       ac.abort(new Error(collisionReason));
       return handle;
     }
@@ -360,9 +300,6 @@ export class AcpPermissionWire {
     }
 
     this.byId.set(idKey, ask);
-    if (toolCallId) {
-      this.byToolCallId.set(toolCallId, ask);
-    }
     return handle;
   }
 
@@ -399,7 +336,6 @@ export class AcpPermissionWire {
     for (const ask of [...this.byId.values()]) {
       this.invalidateAsk(ask, reason, true);
     }
-    this.byToolCallId.clear();
   }
 
   /** Abort and invalidate all pending asks when the ACP connection shuts down. */
@@ -409,8 +345,6 @@ export class AcpPermissionWire {
       this.invalidateAsk(ask, reason);
     }
     this.byId.clear();
-    this.byToolCallId.clear();
     this.poisonedIds.clear();
-    this.poisonedToolCallIds.clear();
   }
 }

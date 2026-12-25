@@ -1,33 +1,72 @@
 import { resolve } from 'node:path';
-import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId,DriverStatusRecord, PermissionMode,ProgramModel, RiskClass, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
-import type { SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { redactLocalText } from '@goodvibes/redaction';
+import type { DriverBackgroundWork } from './background-work.ts';
+import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
+import { isListedModel, type DriverModelList } from './program-models.ts';
+import type { ProgramInstaller } from './program-setup.ts';
+import type { ProgramAccount } from './provider-service.ts';
 export { redactLocalText };
+export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
+export {
+  ProgramSetups,
+  type FetchOptions,
+  type FoundProgram,
+  type ProgramInstaller,
+  type ProgramSetupHost,
+  type UpdateWay,
+} from './program-setup.ts';
+export { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
+export {
+  isListedModel,
+  mergeSessionModels,
+  noteListedModels,
+  ProgramSignInNeededError,
+  readStoredModels,
+  type DriverModelList,
+} from './program-models.ts';
+export { COMPACT_COMMAND, isCompactCommand, programCommand, type DriverCommand } from './commands.ts';
 export { displayPath } from './tool-display.ts';
+export { offeredEffort } from '@goodvibes/contracts';
+export { limitResetText, usedUpUntil } from './limits.ts';
+export { readTaskList, showTaskList } from './task-list.ts';
+export { attachedImages, withAttachmentPaths, type AttachedImage } from './attachments.ts';
+export {
+  backgroundWorkLabel,
+  bringsResult,
+  lostWorkNote,
+  STOPPED_ON_FAILURE_NOTE,
+  type DriverBackgroundWork,
+} from './background-work.ts';
+export { answerValues, askQuestions, questionRequest } from './questions.ts';
+export {
+  canShowMcpPrompt,
+  mcpPromptAnswer,
+  mcpPromptAppName,
+  mcpPromptRequest,
+  offersSessionAnswer,
+  type McpPrompt,
+  type McpPromptChoice,
+  type McpPromptReply,
+} from './mcp-prompts.ts';
 export {
   collectCandidateCwds,
-  evaluateReadOnlyWorkspaceRootDeny,
   isPathWithinAnyBindRoot,
   partitionWorkspaceBinds,
-  type ReadOnlyWorkspaceRootDenyInput,
 } from './read-only-guard.ts';
 
 export {
   ACP_STARTED_FOR_ENV,
-  AMBIENT_API_KEY_STRIP_KEYS,
   buildAcpHarnessEnv,
   buildClaudeHarnessEnv,
   buildCodexHarnessEnv,
   buildConciseHarnessAppendPrompt,
   buildMuseHarnessEnv,
   buildNonOwnerPartyEnv,
-  buildOpenCodeAcpHarnessEnv,
   buildOpenCodeHarnessEnv,
-  CLAUDE_SUBSCRIPTION_STRIP_KEYS,
-  collectAllowedSecretEnvKeys,
-  collectPreservedSecretEnvKeys,
+  buildProgramEnv,
   FORBIDDEN_MCP_ENV_KEYS_UPPER,
   FORBIDDEN_MCP_RECORD_KEYS,
   isForbiddenMcpEnvName,
@@ -35,25 +74,26 @@ export {
   isRateLimitOrQuotaError,
   MAX_HARNESS_APPEND_PROMPT_CHARS,
   NESTED_HOST_SESSION_ENV_KEYS,
-  OPENCODE_ALLOWED_LLM_API_KEYS,
+  readOnlyFoldersNote,
   resolveEffectiveTurnInputParty,
   resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
+  codexHomeDir,
+  openCodeDirs,
   resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
   sanitizeMcpServers,
-  sanitizeSubscriptionCliEnv,
   type DriverMcpServerSpec,
 } from './env.ts';
+export { remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
+export { stopLeftoverPrograms } from './program-ledger.ts';
+export { PROGRAM_STOP_GRACE_MS } from './program-remains.ts';
+export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
-  ANTIGRAVITY_HARNESS_PAUSED,
   discoverAcpPresets,
   discoverHostedHarnesses,
   getKnownBinarySearchDirs,
-  isAntigravityBinaryPath,
-  isHarnessPaused,
-  isPausedAntigravityArgv,
-  isPausedAntigravityCommand,
+  harnessSearchPath,
   KNOWN_ACP_CANDIDATES,
   resolveHarnessBinary,
   type DiscoveredAcpPreset,
@@ -61,26 +101,20 @@ export {
   type KnownAcpCandidate,
 } from './discovery.ts';
 export {
-  createHarnessApprovalRouter,
   detectUnverifiableCommand,
-  evaluateHostedHarnessPolicyDeny,
   extractHarnessApprovalTargets,
   hasHarnessWritePayload,
   hasRawInputCommandPayload,
   normalizeHarnessRawInputForPolicy,
   parsePatchTargetPaths,
   resolveEffectiveHarnessRiskClass,
-  type CreateHarnessApprovalRouterOptions,
-  type HarnessApprovalDecision,
-  type HarnessApprovalInput,
   type HarnessApprovalKind,
-  type HarnessApprovalMode,
   type HarnessApprovalTargets,
 } from './approval-router.ts';
 export {
-  HARNESS_MODELS_CACHE_TTL_MS,
   HARNESS_USAGE_CACHE_TTL_MS,
   HarnessProviderService,
+  type ProgramAccount,
 } from './provider-service.ts';
 
 export interface DriverApprovalRequest {
@@ -95,9 +129,20 @@ export interface DriverApprovalRequest {
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly unverifiableReason?: string | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** What an external program's card shows, and which answers it takes. */
+  readonly detail?: string | undefined;
+  readonly detailKind?: ApprovalDetailKind | undefined;
+  readonly folder?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly askedBy?: string | undefined;
+  /** Absent means only once. */
+  readonly scopes?: readonly ApprovalScope[] | undefined;
+  readonly questions?: readonly ApprovalQuestion[] | undefined;
+  readonly outlivesTurn?: boolean | undefined;
 }
 
 export interface DriverApprovalOutcome {
+  readonly answers?: readonly ApprovalAnswer[] | undefined;
   readonly approved: boolean;
   readonly scope?: 'once' | 'session' | 'workspace' | 'always' | undefined;
   readonly reason?: string | undefined;
@@ -111,6 +156,21 @@ export interface DriverTurnUsage {
   readonly outputTokens: number;
   readonly cacheReadTokens?: number | undefined;
   readonly costUsd?: number | undefined;
+  /** The model that did the work, when the program says which it was. */
+  readonly model?: string | undefined;
+}
+
+/** Waits until `work` is done, or until the user has stopped what it is for. A failure of the work is passed on. */
+export async function doneOrAborted(work: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  let abort!: () => void;
+  const aborted = new Promise<void>((resolve) => { abort = resolve; });
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }
 
 export interface DriverTurnCallbacks {
@@ -138,7 +198,48 @@ export interface DriverTurnCallbacks {
   readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
   /** The answer still comes in, though none of it can be shown yet. */
   readonly onSignOfLife?: (() => void) | undefined;
+  /** Text the program hands over for the conversation after the reply has ended. */
+  readonly onLateReply?: ((text: string) => void) | undefined;
+  /** What came with the prompt, for an outside program the prompt already names the file of each. */
   readonly attachments?: readonly AttachmentRecord[] | undefined;
+  /** The id the transcript stores this turn's prompt under; `DriverSession.rollback` names it. */
+  readonly userMessageId?: string | undefined;
+  /** What the user calls the conversation, for a program that shows its conversations by name. */
+  readonly title?: string | undefined;
+  /** The prompt asks the program to go on with a reply that was cut off when GoodVibes ended. */
+  readonly continuesCutOff?: boolean | undefined;
+  /**
+   * The program has the prompt. A driver says so once it has written the text to a program that answers;
+   * until then the program does not have it, however the turn ends.
+   */
+  readonly onPromptSent?: (() => void) | undefined;
+  /** The program refused the request that carried the prompt, so it does not have it after all. */
+  readonly onPromptRefused?: (() => void) | undefined;
+  /**
+   * The program could not reopen the conversation it was asked to and began a new one, with the
+   * history as text.
+   */
+  readonly onStartedAnew?: (() => void) | undefined;
+  /** The program sends a request again that its model service refused or lost, and waits until then. */
+  readonly onRetry?: ((retry: DriverRetry) => void) | undefined;
+  /** The program goes on with another model than the one picked; `model` is its name on the program's list. */
+  readonly onModelSwitched?: ((model: string) => void) | undefined;
+  /** The program shortens its conversation to a summary, because it is full or was told to. */
+  readonly onCompaction?: ((state: 'running' | 'done' | 'failed', reason?: string) => void) | undefined;
+  /**
+   * Whether the program should suggest what to say after this turn. Without a word on it, a program that
+   * already runs stays as it was started.
+   */
+  readonly promptSuggestions?: boolean | undefined;
+  /** What the user might want to say next, as the program sees it; empty takes the last one back. */
+  readonly onPromptSuggestion?: ((text: string) => void) | undefined;
+}
+
+export interface DriverRetry {
+  readonly attempt?: number | undefined;
+  readonly maxAttempts?: number | undefined;
+  readonly delayMs?: number | undefined;
+  readonly reason: string;
 }
 
 export interface DriverTurnResult {
@@ -160,20 +261,80 @@ export interface DriverSessionOptions {
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+  /** Where the user's attachments to this session are kept as files. */
+  readonly attachmentsDir?: string | undefined;
   readonly acpAgentId?: string | undefined;
   readonly model?: string | undefined;
   readonly permissionMode?: PermissionMode | undefined;
-  readonly reasoningEffort?: ReasoningEffort | undefined;
+  /** The level an external program gets as its own mode; absent means Low. */
+  readonly autonomyLevel?: AutonomyLevel | undefined;
+  /** One of GoodVibes' thinking levels, or one the program has for this model. */
+  readonly reasoningEffort?: string | undefined;
   readonly systemPrompt?: string | undefined;
   readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
   readonly resumeSessionId?: string | undefined;
+  /** The cost a reopened conversation had reached, for a program that reports running totals. */
+  readonly resumeTotalCostUsd?: number | undefined;
+  /** The turns of a reopened conversation, so that it can still be rewound. */
+  readonly resumeTurns?: readonly DriverTurnPoint[] | undefined;
+  /** Where a rewound conversation goes on. */
+  readonly resumeHeadId?: string | undefined;
+  /** The name a reopened conversation has in the program. */
+  readonly resumeTitle?: string | undefined;
+  /** What the attachments in a reopened conversation take of what the model accepts. */
+  readonly resumeAttached?: DriverAttachedSize | undefined;
+  /** Work that ended with the program that had the conversation before; the next prompt says so. */
+  readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
+  /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
+  readonly resumeStoppedOnFailure?: boolean | undefined;
+  /** Told when `resumeState().backgroundWork` has changed. */
+  readonly onBackgroundWork?: (() => void) | undefined;
+  /** Told when the program has ended by itself while no turn ran. */
+  readonly onProgramGone?: (() => void) | undefined;
+  /** For a program that is told once, when it starts, whether it may suggest what to say next. */
+  readonly promptSuggestions?: boolean | undefined;
   readonly profileId?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
-  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly maxTurns?: number | undefined;
   readonly approvalMode?: 'interactive' | 'autonomous' | undefined;
   readonly turnInputParty?: TurnInputParty | undefined;
+  /** Aborted when the turn that asked for this session ends before the session has started. */
+  readonly startSignal?: AbortSignal | undefined;
+}
+
+/** The level a session's program starts at: the given one, else Low (Off for a plan session). */
+export function sessionAutonomyLevel(
+  opts: Pick<DriverSessionOptions, 'autonomyLevel' | 'permissionMode'>,
+): AutonomyLevel {
+  return opts.autonomyLevel ?? (opts.permissionMode === 'plan' ? 'off' : 'low');
+}
+
+/** Max and YOLO: the user's level already says yes. */
+export function isFullAccessLevel(level: AutonomyLevel): boolean {
+  return level === 'max' || level === 'yolo';
+}
+
+/** Whether a program runs in the same mode at both levels, so that it need not start again. */
+export function sameProgramMode(a: AutonomyLevel, b: AutonomyLevel): boolean {
+  return a === b || (isFullAccessLevel(a) && isFullAccessLevel(b));
+}
+
+/**
+ * A driver cannot add a message to a running turn: there is none it could join, or the program has no
+ * way to. Only this answer makes the steer a message of its own.
+ */
+export class SteerNotPossibleError extends Error {
+  override readonly name = 'SteerNotPossibleError';
+}
+
+/** The turn a steer was meant for was stopped or failed first: the steer is not sent. */
+export class SteerNotSentError extends Error {
+  override readonly name = 'SteerNotSentError';
+
+  constructor() {
+    super('The steer was not sent: the reply it adds to was stopped or failed.');
+  }
 }
 
 export interface DriverSession {
@@ -184,13 +345,80 @@ export interface DriverSession {
     callbacks: DriverTurnCallbacks,
     signal: AbortSignal,
   ): Promise<DriverTurnResult>;
-  steer?(prompt: string): Promise<void>;
-  interrupt(): Promise<void>;
+  /**
+   * `attachments` go only to an outside program; the prompt already names the file of each. `isTyped`:
+   * the user wrote it just now, so it does not wait for a command that is running.
+   */
+  steer?(prompt: string, attachments?: readonly AttachmentRecord[], isTyped?: boolean): Promise<void>;
+  /**
+   * The user's Stop: ends the running reply or, when none runs, what the program works on by itself.
+   * The stopped turn settles once that has really ended. `isForced`: Stop was pressed again meanwhile,
+   * so the program is ended without waiting for it.
+   */
+  interrupt(options?: { readonly isForced?: boolean | undefined }): Promise<void>;
   setModel?(model: string): Promise<void>;
-  readonly setReasoningEffort?: ((effort: ReasoningEffort | undefined) => Promise<void> | void) | undefined;
-  rollback?(turns: number): Promise<boolean>;
+  /** The user renamed the session. */
+  setTitle?(title: string): Promise<void>;
+  readonly setReasoningEffort?:((effort: string | undefined) => Promise<void> | void) | undefined;
+  /**
+   * True: the conversation the driver holds now ends before the last `turns` turns, which begin with
+   * that message. False: the driver has to be started again from the transcript.
+   */
+  rollback?(turns: number, firstRemovedUserMessageId?: string): Promise<boolean>;
   replaceHistory?(messages: readonly DriverHistoryMessage[]): void | Promise<void>;
+  /** False once the program behind the session is gone and the session cannot take another turn. */
+  isAlive?(): boolean;
+  /** The program was started with `systemPrompt` as its instructions, also when it reopened a conversation. */
+  readonly hasInstructions?: boolean | undefined;
+  /** How to reopen this conversation in a new session; `undefined` if the program cannot. */
+  resumeState?(): DriverResumeState | undefined;
+  /** The program can no longer go on with this conversation: the next session begins from the transcript. */
+  hasLostConversation?(): boolean;
+  /** True while the program still works on something it started and has not reported finished. */
+  hasBackgroundWork?(): boolean | Promise<boolean>;
+  /** That work by name, for showing it to the user. */
+  backgroundWork?(): readonly DriverBackgroundWork[];
+  /** When the running program last sent anything. */
+  lastHeardAt?(): number;
+  /** The program's own commands; `undefined` while it has not said which it has. */
+  commands?(): readonly DriverCommand[] | undefined;
   stop(): Promise<void>;
+}
+
+export interface DriverResumeState {
+  /** Passed back as `resumeSessionId`. */
+  readonly sessionId: string;
+  /** Passed back as `resumeTotalCostUsd`. */
+  readonly totalCostUsd?: number | undefined;
+  /** Passed back as `resumeTurns`, oldest first. */
+  readonly turns?: readonly DriverTurnPoint[] | undefined;
+  /** Passed back as `resumeHeadId`. */
+  readonly headId?: string | undefined;
+  /** Passed back as `resumeTitle`. */
+  readonly title?: string | undefined;
+  /** Passed back as `resumeAttached`. */
+  readonly attached?: DriverAttachedSize | undefined;
+  /** Passed back as `resumeBackgroundWork`: what the program works on by itself, or was not yet told it lost. */
+  readonly backgroundWork?: readonly DriverBackgroundWork[] | undefined;
+  /** Passed back as `resumeStoppedOnFailure`. */
+  readonly stoppedOnFailure?: boolean | undefined;
+}
+
+/** Bytes and document pages; a request to a model carries those of the whole conversation. */
+export interface DriverAttachedSize {
+  readonly bytes: number;
+  readonly pages: number;
+}
+
+/** Turns of a conversation that are kept for a rewind. */
+export const MAX_KEPT_TURNS = 200;
+
+/** One turn of a program's conversation, for a rewind to before or after it. */
+export interface DriverTurnPoint {
+  /** The id the transcript stores the turn's prompt under. */
+  readonly messageId: string;
+  /** What the program calls the turn, or the message it begins or ends with. Only its driver reads it. */
+  readonly nativeId: string;
 }
 
 export interface DriverUsageWindow {
@@ -212,13 +440,7 @@ export interface DriverUsageLimits {
   readonly windows: readonly DriverUsageWindow[];
 }
 
-export interface DriverModelInfo {
-  readonly id: string;
-  readonly displayName: string;
-  readonly providerId?: string | undefined;
-  readonly effortLevels?: readonly string[] | undefined;
-  readonly defaultEffort?: string | undefined;
-}
+export type DriverModelInfo = ProgramModel;
 
 export interface DriverAuthStatus {
   readonly driverId: DriverId;
@@ -236,7 +458,10 @@ export interface DriverAuthFlowSnapshot {
   readonly method: string;
   readonly status: 'pending' | 'awaiting_url' | 'awaiting_code' | 'succeeded' | 'failed' | 'cancelled';
   readonly authUrl?: string | undefined;
+  /** The sign-in page shows a code, or a return address, to paste. */
   readonly acceptsCode?: boolean | undefined;
+  /** What to do or what the program is doing while the sign-in is under way. */
+  readonly message?: string | undefined;
   readonly error?: string | undefined;
   readonly startedAt: number;
 }
@@ -247,15 +472,30 @@ export interface AgentDriver {
   readonly e2eTestingPaused?: boolean | undefined;
   readonly testingNote?: string | undefined;
   readonly capabilities: DriverStatusRecord['capabilities'];
-  probeStatus(): Promise<DriverStatusRecord>;
+  /** For a program that GoodVibes can install and update. */
+  readonly installer?: ProgramInstaller | undefined;
+  probeStatus(options?: { readonly acpAgentId?: string | undefined }): Promise<DriverStatusRecord>;
   probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
-  probeModels?(options?: { readonly profileId?: string | undefined }): Promise<readonly DriverModelInfo[]>;
+  /**
+   * Asks the program for the models of its signed-in account. Throws when it does not answer. With
+   * `forceRefresh` the user asked for it.
+   */
+  probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
   authStatus?(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus>;
-  startAuthLogin?(options?: { readonly method?: string | undefined; readonly profileId?: string | undefined; readonly remote?: boolean | undefined }): Promise<DriverAuthFlowSnapshot>;
+  /** `stopSessions` ends the conversations that run on the account which is about to change. */
+  startAuthLogin?(options?: {
+    readonly method?: string | undefined;
+    readonly profileId?: string | undefined;
+    readonly remote?: boolean | undefined;
+    readonly stopSessions?: (() => Promise<void>) | undefined;
+  }): Promise<DriverAuthFlowSnapshot>;
   getAuthFlow?(flowId: string): DriverAuthFlowSnapshot | undefined;
   submitAuthCode?(flowId: string, code: string): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
-  logoutAuth?(options?: { readonly profileId?: string | undefined }): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  logoutAuth?(options?: {
+    readonly profileId?: string | undefined;
+    readonly stopSessions?: (() => Promise<void>) | undefined;
+  }): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
   rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;
@@ -432,18 +672,24 @@ export function inferProviderFamily(model?: string): string | undefined {
   return inferBareModelFamily(m);
 }
 
+/** The model providers whose models each program can run. */
 const DRIVER_ALLOWED_FAMILIES: Readonly<Partial<Record<DriverId, readonly string[]>>> = {
   'claude-code': ['anthropic'],
   codex: ['openai'],
-  antigravity: ['google'],
   muse: ['meta'],
+};
+
+/** The providers that may be sent to each program. Antigravity offers models of other providers too, but takes only Google's. */
+const PROVIDER_MAP_FAMILIES: Readonly<Partial<Record<DriverId, readonly string[]>>> = {
+  ...DRIVER_ALLOWED_FAMILIES,
+  antigravity: ['google'],
 };
 
 export function assertDriverModelCompatible(driverId: DriverId, model?: string): void {
   const allowed = Object.hasOwn(DRIVER_ALLOWED_FAMILIES, driverId)
     ? DRIVER_ALLOWED_FAMILIES[driverId]
     : undefined;
-  if (!allowed || !model) return;
+  if (!allowed || !model || isListedModel(driverId, model)) return;
   const family = inferProviderFamily(model);
   if (!family || !allowed.includes(family)) {
     throw new Error(
@@ -477,8 +723,8 @@ export function assertProviderDriverCompatible(provider: string, driverId: Drive
   const canonical = Object.hasOwn(PROVIDER_KEY_ALIASES, normalized)
     ? PROVIDER_KEY_ALIASES[normalized]!
     : normalized;
-  const allowed = Object.hasOwn(DRIVER_ALLOWED_FAMILIES, driverId)
-    ? DRIVER_ALLOWED_FAMILIES[driverId]
+  const allowed = Object.hasOwn(PROVIDER_MAP_FAMILIES, driverId)
+    ? PROVIDER_MAP_FAMILIES[driverId]
     : undefined;
   if (allowed) {
     const family = Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, canonical)
@@ -593,7 +839,7 @@ export class NdjsonLineBuffer {
   }
 }
 
-/** Bounded ring buffer capturing the last `maxBytes` of redacted child stderr for actionable CLI failure diagnostics. */
+/** The last `maxBytes` a program wrote to stderr, for saying why it failed. */
 export interface StderrRingBuffer {
   append(text: string): void;
   tail(): string;
@@ -610,7 +856,7 @@ export function createStderrRingBuffer(maxBytes = 2048): StderrRingBuffer {
       }
     },
     tail(): string {
-      return redactLocalText(buf.trim());
+      return buf.trim();
     },
   };
 }
@@ -668,12 +914,11 @@ export function normalizeAdditionalWorkspaceRoots(
   return out;
 }
 
-/** Redact local secrets and bound length on driver CLI / RPC / auth error messages before surfacing. */
+/** What a program, its connection or its sign-in says went wrong, at a length that fits in a message. */
 export function sanitizeDriverErrorText(raw: unknown, maxChars = MAX_DRIVER_ERROR_CHARS): string {
-  const str = raw instanceof Error ? raw.message : String(raw ?? '');
-  const redacted = redactLocalText(str).trim();
+  const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
   const limit = Math.max(16, maxChars);
-  return redacted.length <= limit ? redacted : `${redacted.slice(0, limit - 3)}...`;
+  return str.length <= limit ? str : `${str.slice(0, limit - 3)}...`;
 }
 
 /** Drain a child stderr/stdout stream quietly (optionally capturing a bounded tail into `ringBuffer`) so OS pipe buffers never deadlock. Cancels the reader immediately when `signal` aborts so inherited pipe FDs never leak locks/closures. */

@@ -111,8 +111,9 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'approval.once', label: 'Approve once', defaultBindings: ['y'] },
       { id: 'approval.session', label: 'Approve for session', defaultBindings: ['a'] },
       { id: 'approval.workspace', label: 'Approve for workspace', defaultBindings: ['w'] },
+      { id: 'approval.always', label: 'Approve always', defaultBindings: ['shift+a'] },
       { id: 'approval.deny', label: 'Deny action', defaultBindings: ['n'] },
-      { id: 'approval.detail', label: 'Inspect approval details', defaultBindings: ['d'] },
+      { id: 'approval.detail', label: 'Inspect approval details', defaultBindings: ['d', 'alt+d'] },
       { id: 'approval.close', label: 'Close approval detail', defaultBindings: ['escape'] },
     ],
   },
@@ -414,6 +415,7 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
   const kApprOnce = formatActionFirst(mgr, 'approval.once', 'y', lp).toLowerCase();
   const kApprSess = formatActionFirst(mgr, 'approval.session', 'a', lp).toLowerCase();
   const kApprWs = formatActionFirst(mgr, 'approval.workspace', 'w', lp).toLowerCase();
+  const kApprAlways = formatActionFirst(mgr, 'approval.always', 'Shift+A', lp);
   const kApprDeny = formatActionFirst(mgr, 'approval.deny', 'n', lp).toLowerCase();
   const kApprDetail = formatActionFirst(mgr, 'approval.detail', 'd', lp).toLowerCase();
 
@@ -431,7 +433,7 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
     pad(`${kYank} / ${kYankPop}`, 'Yank / Yank-pop from Kill Ring (or redo)'),
     pad('Shift+Enter', 'Insert newline in multiline composer (or Alt+Enter / Ctrl+J)'),
     pad('PageUp / PageDown', 'Scroll transcript (or mouse wheel · End = bottom)'),
-    pad(`${kApprOnce}/${kApprSess}/${kApprWs}/${kApprDeny} / ${kApprDetail}`, 'Approve once / session / workspace, deny, or inspect details (when pending)'),
+    pad(`${kApprOnce}/${kApprSess}/${kApprWs}/${kApprAlways}/${kApprDeny} / ${kApprDetail}`, 'Approve once / session / workspace / always, deny, or inspect details (when pending)'),
     pad(formatActionFirst(mgr, 'secret.field', 'Ctrl+S', lp), 'Type a secret the agent asks for, or go back to the message (when asked)'),
     pad(kPaste, 'Paste text or an image'),
     pad('Ctrl+Z', 'Undo in composer'),

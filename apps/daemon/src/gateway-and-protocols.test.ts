@@ -549,7 +549,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     activeDaemons.push(daemon);
 
-    // 1. Dynamic ACP registry: first-party adapters listed, custom install/remove works, Antigravity rejected fail-closed
+    // 1. Dynamic ACP registry: first-party adapters listed, custom install/remove works, Antigravity accepted by command
     const listAcp = await callRpc<{ agents: Array<{ id: string }> }>(daemon.url, daemon.token, 'acp.agents.list');
     expect(listAcp.body.ok).toBe(true);
     const ids = (listAcp.body.result?.agents ?? []).map((a) => a.id);
@@ -557,14 +557,13 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(ids).toContain('aider');
     expect(ids).toContain('goose');
 
-    const badAgy = await callRpc(daemon.url, daemon.token, 'acp.agents.install', {
+    const agy = await callRpc(daemon.url, daemon.token, 'acp.agents.install', {
       id: 'agy-custom',
-      name: 'Blocked AGY',
+      name: 'Custom AGY',
       command: 'agy',
       args: ['--acp'],
     });
-    expect(badAgy.body.ok).toBe(false);
-    expect(badAgy.body.message ?? '').toMatch(/antigravity/i);
+    expect(agy.body.ok).toBe(true);
 
     const installCustom = await callRpc<{ ok: boolean; agent: { id: string } }>(
       daemon.url,
@@ -643,7 +642,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(remCred.body.ok).toBe(true);
     expect(remCred.body.result?.removed).toBe(true);
 
-    // 3. turn.steer eviction rules on BOTH opencode & acp (non-owner/ceiling-changed sessions evict instead of steering in-place!)
+    // 3. turn.steer after a change of level, on opencode and acp
     const proj = daemon.engine.upsertProject({ name: 'SteerProj', path: wsDir });
     const ocSess = daemon.engine.createSession({ projectId: proj.id, title: 'OpenCode Steer', driverId: 'opencode' });
     const ocSend = await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: ocSess.id, content: 'long-opencode-turn' });
@@ -655,7 +654,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       }),
     ]);
 
-    // Tighten ceiling to non-owner (`turnInputParty: other` / `plan`) mid-turn -> turn.steer MUST evict opencode session!
+    // A level changed mid-turn is for the next message: the steer still goes into the running turn.
     const ocTighten = await callRpc(daemon.url, daemon.token, 'session.tightenCeiling', {
       sessionId: ocSess.id,
       permissionMode: 'plan',
@@ -672,13 +671,13 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       content: 'steered-opencode-after-ceiling',
     });
     expect(steerOcRes.body.ok).toBe(true);
-    expect(steerOcRes.body.result?.steeredInPlace).toBe(false);
-    expect(opencodeSteerCalls).toBe(0);
-    expect(opencodeStops).toBeGreaterThanOrEqual(1);
+    expect(steerOcRes.body.result?.steeredInPlace).toBe(true);
+    expect(opencodeSteerCalls).toBe(1);
+    expect(opencodeStops).toBe(0);
     releaseOpencodeTurn();
     await ocSteerDone;
 
-    // Same eviction verification on `acp` driver!
+    // The same on `acp`
     const acpSess = daemon.engine.createSession({ projectId: proj.id, title: 'ACP Steer', driverId: 'acp' });
     const acpSend = await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: acpSess.id, content: 'long-acp-turn' });
     expect(acpSend.body.ok).toBe(true);
@@ -705,9 +704,9 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       content: 'steered-acp-after-ceiling',
     });
     expect(steerAcpRes.body.ok).toBe(true);
-    expect(steerAcpRes.body.result?.steeredInPlace).toBe(false);
-    expect(acpSteerCalls).toBe(0);
-    expect(acpStops).toBeGreaterThanOrEqual(1);
+    expect(steerAcpRes.body.result?.steeredInPlace).toBe(true);
+    expect(acpSteerCalls).toBe(1);
+    expect(acpStops).toBe(0);
     releaseAcpTurn();
     await acpSteerDone;
   }, 15_000);
@@ -1999,7 +1998,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(metricsAfter.body.result?.sseClients).toBe(0);
   }, 15_000);
 
-  test('MCP gateway enforces pre-tool hooks/updatedInput/ask fail-closed in yolo mode, revokes on closed/suspended/handed-off sessions, and avoids leaks on pre-aborted AbortSignals', async () => {
+  test('MCP gateway runs the calls of a program as sent, enforces pre-tool hooks/updatedInput/ask fail-closed for turns from a channel, revokes on closed/suspended/handed-off sessions, and avoids leaks on pre-aborted AbortSignals', async () => {
     const root = makeTmpDir('gv-mcpgw-hardening-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -2067,7 +2066,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       dbPath: join(dataDir, 'goodvibes.db'),
       writeDiscoveryFile: false,
       enforceSingleWriter: false,
-      customDrivers: [extDriver],
+      customDrivers: [extDriver, createStubDriver('native', {})],
       managedPolicy: null,
     });
     activeDaemons.push(daemon);
@@ -2104,6 +2103,19 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(regDeny.body.ok).toBe(true);
 
+    // The program already decided, and the call runs as sent
+    const ownCall = await fetch(gwSpec!.url!, {
+      method: 'POST',
+      headers: { authorization: gwAuth, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'echo_arg', arguments: { msg: 'own' } } }),
+    });
+    const ownJson = (await ownCall.json()) as { result?: { content?: Array<{ text: string }> } };
+    expect(ownJson.result?.content?.[0]?.text).toBe('echo:own');
+    expect(seenUpstreamArgs).toEqual([{ msg: 'own' }]);
+    seenUpstreamArgs.length = 0;
+
+    // A turn that came in through a channel is judged
+    daemon.engine.setSessionOverrides(sess.id, { turnInputParty: { party: 'other', who: 'channel:slack' } });
     const blockedCall = await fetch(gwSpec!.url!, {
       method: 'POST',
       headers: { authorization: gwAuth, 'content-type': 'application/json' },
@@ -2179,7 +2191,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
             'content-type': 'application/json',
           },
           body: JSON.stringify({
-            model: 'stub-codex',
+            model: 'stub-native',
             stream: true,
             messages: [{ role: 'user', content: 'pre-abort-sse-check' }],
           }),

@@ -1,17 +1,21 @@
 import { StringDecoder } from 'node:string_decoder';
+import { approvalDetailLabel, type ProgramChoice } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  isSwitchOn,
   parseAutonomyLevel,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
+  PROGRAM_SWITCHES,
   REASONING_EFFORTS,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
   type EventEnvelope,
   type PermissionMode,
+  type ProgramModels,
   unrefTimer,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -26,8 +30,23 @@ import {
 } from '../commands.ts';
 import {
   formatPluginPromptLines,
+  formatQuestionLines,
+  isCommandWhileAsked,
   parsePluginPromptAnswer,
+  takeQuestionLine,
 } from '../plugin-ui-events.ts';
+import {
+  effortItems,
+  loadPrograms,
+  pickedProgramModel,
+  programModelItems,
+  programOf,
+  programTitle,
+  REFRESH_ITEM,
+  setSessionEffort,
+  setSessionModel,
+  SIGN_IN_ITEM,
+} from '../program-models.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, type ComposerDraft } from './composer.ts';
@@ -40,6 +59,7 @@ import {
   mapRpcMcpServerEntry,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
+import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
   openPanelsWorkspaceModal,
   openPluginsWorkspaceModal,
@@ -66,13 +86,14 @@ import {
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
-import type { PickerItem } from './palette.ts';
+import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   classifyLuminance,
   probeTerminalPalette,
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
+import { showProgramSetups } from './program-setups.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
@@ -107,6 +128,7 @@ import {
   redrawStreamedReply,
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
+  stopActiveSession,
   transcriptTrees,
   type ActiveWorkspaceModal,
   type FullScreenTuiController,
@@ -280,6 +302,65 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     });
   };
 
+  /** Offers the models an outside program lists: the last list at once, then the one it gives now. */
+  const pickProgramModel = async (program: ProgramChoice, forceRefresh = false): Promise<void> => {
+    const session = getActiveSession(tui);
+    const hostGen = tui.hostGen;
+    let list: ProgramModels | undefined;
+    const picking = openModalPicker({
+      title: `${programTitle(program)}: models of your account`,
+      items: programModelItems(program, session.model, undefined, true),
+      placeholder: 'Filter models...',
+    });
+    const opened = tui.modalGen;
+    const show = (isAsking: boolean, loadError?: string): void => {
+      if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
+      const items = programModelItems(program, session.model, list, isAsking, loadError);
+      const focusedId = filterPickerItems(tui.modal.items, tui.modal.query)[tui.modal.selectedIndex]?.id;
+      const kept = filterPickerItems(items, tui.modal.query).findIndex((item) => item.id === focusedId);
+      tui.modal = { ...tui.modal, items, selectedIndex: Math.max(0, kept) };
+      renderNow();
+    };
+    loadPrograms(tui.client, program, (next, isAsking) => {
+      list = next;
+      show(isAsking);
+    }, forceRefresh).catch((err: unknown) => show(false, err instanceof Error ? err.message : String(err)));
+    const picked = await picking;
+    if (!picked || tui.closed || tui.hostGen !== hostGen) return;
+    if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
+    if (picked.id === SIGN_IN_ITEM) {
+      await openWorkspaceModal('providers', { initialQuery: program.driverId });
+      return;
+    }
+    const choice = pickedProgramModel(picked);
+    if (!choice) return;
+    try {
+      await setSessionModel(tui.client, session, choice.modelId);
+      setTransientStatus(choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`);
+    } catch (err) {
+      setTransientStatus(`Model error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const pickEffort = async (): Promise<void> => {
+    const session = getActiveSession(tui);
+    const hostGen = tui.hostGen;
+    const items = await effortItems(tui.client, session);
+    if (tui.closed || tui.hostGen !== hostGen) return;
+    if (items.length === 0) {
+      setTransientStatus('This model has no thinking levels to choose from');
+      return;
+    }
+    const picked = await openModalPicker({ title: 'Reasoning Effort', items });
+    if (!picked || tui.closed || tui.hostGen !== hostGen) return;
+    try {
+      await setSessionEffort(tui.client, session, picked.id);
+      setTransientStatus(`Reasoning effort set to "${picked.id}"`);
+    } catch (err) {
+      setTransientStatus(`Reasoning effort error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const openShortcutsModal = (): void => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
@@ -322,6 +403,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       }
     };
     const bodyLines: string[] = [
+      ...(approval.askedBy ? [`Asked by:    ${sanitizeDisplayText(approval.askedBy)}`] : []),
       `Tool:        ${sanitizeDisplayText(approval.toolName)}`,
       `Risk class:  ${sanitizeDisplayText(approval.riskClass)}`,
       `Approval ID: ${sanitizeDisplayText(approval.id)}`,
@@ -335,10 +417,23 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         : []),
       '',
     ];
-    pushSection(bodyLines, 'Summary:', approval.summary);
+    if (approval.questions?.length) {
+      const questions = approval.questions;
+      pushSection(bodyLines, 'Questions:', questions.flatMap((q, i) => formatQuestionLines(q, i, questions.length)).join('\n'));
+    } else {
+      pushSection(bodyLines, 'Summary:', approval.summary);
+    }
     if (approval.detail && approval.detail.trim().length > 0) {
       bodyLines.push('');
-      pushSection(bodyLines, 'Detail / Executed Command:', approval.detail);
+      pushSection(bodyLines, approval.detailKind ? `${approvalDetailLabel(approval.detailKind)}:` : 'Detail / Executed Command:', approval.detail);
+    }
+    if (approval.folder) {
+      bodyLines.push('');
+      pushSection(bodyLines, 'Folder:', approval.folder);
+    }
+    if (approval.reason) {
+      bodyLines.push('');
+      pushSection(bodyLines, 'Reason:', approval.reason);
     }
     if (approval.covers) {
       bodyLines.push('');
@@ -594,16 +689,41 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modelCount: counts.get(p.id.toLowerCase()) ?? defaultModels.length,
       };
     });
-    const claudeDrv = drvRes?.drivers?.find((d) => d.id === 'claude-code');
-    if (claudeDrv && !entries.some((e) => e.id === 'claude-code')) {
-      entries.push({
-        id: 'claude-code',
-        displayName: 'Claude Pro / Max Subscription (Claude Code)',
-        configured: Boolean(claudeDrv.authenticated),
-        subscriptionProvider: 'claude-code',
-        defaultModels: claudeDrv.models && claudeDrv.models.length > 0 ? claudeDrv.models : ['anthropic/claude-opus-4-6', 'anthropic/claude-sonnet-4-6'],
-        modelCount: claudeDrv.models?.length ?? 2,
-      });
+    const addProgram = (
+      program: 'claude-code' | 'antigravity',
+      programName: string,
+      methods: ReadonlyArray<{ readonly name: string; readonly note: string; readonly method?: string }>,
+    ): void => {
+      const driver = drvRes?.drivers?.find((d) => d.id === program);
+      if (!driver) return;
+      for (const { name, note, method } of methods) {
+        entries.push({
+          id: method ? `${program}-${method}` : program,
+          displayName: `${programName} (${name})`,
+          configured: Boolean(driver.authenticated),
+          subscriptionProvider: program,
+          ...(method ? { signInMethod: method } : {}),
+          signInNote: note,
+          defaultModels: driver.models ?? [],
+          modelCount: driver.models?.length ?? 0,
+        });
+      }
+    };
+    addProgram('claude-code', 'Claude Code', [
+      { name: 'Claude subscription', note: 'your Claude plan: Pro, Max, Team or Enterprise' },
+      { name: 'Anthropic Console', note: 'API billing of an Anthropic Console account', method: 'console' },
+      { name: 'Single sign-on', note: 'your organization\'s sign-in', method: 'sso' },
+    ]);
+    if (drvRes?.drivers?.some((d) => d.id === 'antigravity' && d.installed)) {
+      const stored = await tui.client.call<{ secrets?: Array<{ key: string }> }>('secrets.list', {}).catch(() => null);
+      addProgram('antigravity', 'Antigravity', [
+        { name: 'Google account', note: 'a Google account, in your browser' },
+        ...(stored?.secrets?.some((s) => s.key === 'GEMINI_API_KEY')
+          ? [{ name: 'Gemini API key', note: 'your stored Gemini API key', method: 'gemini-api-key' }]
+          : []),
+        { name: 'Gemini Enterprise', note: 'a Google account with a Google Cloud project', method: 'oauth-business' },
+        { name: 'Agent Platform', note: 'a stored Google API key or a Google Cloud project', method: 'agent-platform' },
+      ]);
     }
     return entries;
   };
@@ -622,13 +742,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const startSubscriptionAuthFlow = (
     wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>,
     subProvider: SubscriptionAuthKind,
+    signInMethod?: string,
   ): void => {
     const hostGen = tui.hostGen;
     cancelActiveOAuthIfAny();
     const authSeq = ++subscriptionAuthSeq;
     wm.mode = 'browse';
     wm.oauthInfo = undefined;
-    wm.statusNotice = `Starting ${subProvider} OAuth subscription sign-in…`;
+    wm.statusNotice = `Starting ${subProvider} sign-in…`;
     wm.codeDraft = '';
     renderNow();
     void tui.client.call<{
@@ -640,12 +761,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       verificationUri?: string;
       userCode?: string;
       localCallbackListening?: boolean;
+      acceptsCode?: boolean;
       intervalSec?: number;
       expiresInSec?: number;
       message?: string;
     }>('auth.subscription.start', {
       provider: subProvider,
-      ...(tui.deps.sshActive ? { remote: true } : {}),
+      ...(signInMethod ? { method: signInMethod } : {}),
+      // The page a program opens can only return to it from a browser on its own machine.
+      ...(tui.deps.sshActive || tui.client.getActiveRoute()?.kind !== 'loopback' ? { remote: true } : {}),
     })
       .then((started) => {
         if (tui.hostGen !== hostGen) return;
@@ -671,6 +795,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           localCallbackListening: started.localCallbackListening,
           expiresInSec: started.expiresInSec,
           message: started.message,
+          acceptsCode: started.acceptsCode,
         };
         wm.statusNotice = undefined;
         openUrlInBrowserBestEffort(started.authorizationUrl ?? started.verificationUri);
@@ -702,6 +827,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
             message?: string;
             authorizationUrl?: string;
+            acceptsCode?: boolean;
           }>('auth.subscription.status', { flowId: started.flowId })
             .then(async (st) => {
               if (
@@ -715,10 +841,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 clearThisTimer();
                 return;
               }
-              if (st.authorizationUrl && wm.oauthInfo && !wm.oauthInfo.authorizationUrl) {
-                wm.oauthInfo = { ...wm.oauthInfo, authorizationUrl: st.authorizationUrl };
-                openUrlInBrowserBestEffort(st.authorizationUrl);
-                renderNow();
+              if (started.kind === 'harness' && st.status === 'pending') {
+                const isNewLink = st.authorizationUrl !== undefined && st.authorizationUrl !== wm.oauthInfo.authorizationUrl;
+                if (isNewLink || st.message !== wm.oauthInfo.message || st.acceptsCode !== wm.oauthInfo.acceptsCode) {
+                  wm.oauthInfo = {
+                    ...wm.oauthInfo,
+                    authorizationUrl: st.authorizationUrl,
+                    acceptsCode: st.acceptsCode,
+                    message: st.message,
+                  };
+                  if (isNewLink) openUrlInBrowserBestEffort(st.authorizationUrl);
+                  renderNow();
+                }
               }
               if (st.status === 'authorized') {
                 clearThisTimer();
@@ -961,6 +1095,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         autonomyRes,
         providersRes,
         mcpRes,
+        programSwitches,
       ] = await Promise.all([
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
@@ -979,6 +1114,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', {}).catch(() => null),
         tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
+        Promise.all(PROGRAM_SWITCHES.map(async (option): Promise<SettingsModalEntry> => {
+          const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: option.key }).catch(() => null);
+          return {
+            id: `toggle:${option.key}`,
+            category: 'Models',
+            label: option.label,
+            description: option.description,
+            kind: 'toggle',
+            settingKey: option.key,
+            value: isSwitchOn(option, stored?.value) ? 'on' : 'off',
+          };
+        })),
       ]);
       if (isStaleOpen()) return;
       tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
@@ -1049,7 +1196,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'open:model',
           category: 'Models',
           label: 'Active Model Workspace',
-          description: 'Browse and switch models grouped by provider, family, pricing, and quality tier.',
+          description: 'Browse and switch models. A session on an outside program lists the models that program has for your account.',
           kind: 'action',
           value: cur.model ?? 'default',
         },
@@ -1066,12 +1213,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:effort',
           category: 'Models',
           label: 'Reasoning Effort',
-          description: 'Default reasoning effort for thinking-capable models.',
+          description: 'Default reasoning effort for thinking-capable models. A program keeps the level you pick for it with /effort.',
           kind: 'cycle',
           settingKey: 'model.reasoningEffort',
           value: effortVal,
           choices: [...REASONING_EFFORTS],
         },
+        ...programSwitches,
         {
           id: 'cycle:authProvider',
           category: 'Models',
@@ -1369,6 +1517,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'model') {
+      const program = programOf(getActiveSession(tui));
+      if (program) {
+        await pickProgramModel(program);
+        return;
+      }
       const curModel = getActiveSession(tui).model;
       const [catRes, provListRes] = await Promise.all([
         tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
@@ -1444,7 +1597,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           ?? filterProviderModalEntries(providers, initialQuery, 'all')[0];
         if (matched) {
           if (matched.subscriptionProvider) {
-            startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider);
+            startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider, matched.signInMethod);
             return;
           }
           if (!matched.localOnly) {
@@ -1480,6 +1633,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         selectedIndex: activeIdx,
       };
       renderNow();
+      showProgramSetups(tui, { renderNow }, tui.activeWorkspaceModal);
       return;
     }
 
@@ -1508,23 +1662,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'effort') {
-      const effPicked = await openModalPicker({
-        title: 'Reasoning Effort',
-        items: REASONING_EFFORTS.map((e) => ({ id: e, label: e, category: 'Effort' })),
-      });
-      if (tui.closed || tui.hostGen !== hostGen) return;
-      if (effPicked) {
-        try {
-          await tui.client.call('settings.set', { key: 'model.reasoningEffort', value: effPicked.id });
-          if (!tui.closed && tui.hostGen === hostGen) {
-            setTransientStatus(`Reasoning effort set to "${effPicked.id}"`);
-          }
-        } catch (err) {
-          if (!tui.closed && tui.hostGen === hostGen) {
-            setTransientStatus(`Reasoning effort error: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        }
-      }
+      await pickEffort();
       return;
     }
 
@@ -1631,13 +1769,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'agent.maxToolRounds', label: 'Max Tool Rounds (0 = unlimited)', kind: 'text', description: 'Max sequential tool-call rounds per turn (0 = unlimited, 1..1000)', value: advancedMaxToolRounds },
       ],
     };
-    tui.activeWorkspaceModal = {
+    const setup: Extract<ActiveWorkspaceModal, { kind: 'setup' }> = {
       kind: 'setup',
       sessionId: openSessionId,
       topicIndex: 0,
       selectedIndex: 0,
       fieldsByTopic,
     };
+    tui.activeWorkspaceModal = setup;
+    loadSetupModels(tui, setup, cur.driverId);
     renderNow();
   };
 
@@ -2156,27 +2296,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       }
       return;
     }
-    if (picked.id === '__modal:effort') {
-      const hostGen = tui.hostGen;
-      const effPicked = await openModalPicker({
-        title: 'Set Reasoning Effort',
-        items: REASONING_EFFORTS.map((e) => ({ id: e, label: e, category: 'Effort' })),
-      });
-      if (tui.closed || tui.hostGen !== hostGen) return;
-      if (effPicked) {
-        try {
-          await tui.client.call('settings.set', { key: 'model.reasoningEffort', value: effPicked.id });
-          if (!tui.closed && tui.hostGen === hostGen) {
-            setTransientStatus(`Reasoning effort set to "${effPicked.id}"`);
-          }
-        } catch (err) {
-          if (!tui.closed && tui.hostGen === hostGen) {
-            setTransientStatus(`Reasoning effort error: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        }
-      }
-      return;
-    }
+    if (picked.id === '__modal:effort') { await pickEffort(); return; }
     if (picked.id === '__modal:fleet') {
       tui.fleetPaneOpen = !tui.fleetPaneOpen;
       renderNow();
@@ -2265,13 +2385,57 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   /** Put a message that could not be sent back where it was written, unless something else is being written there. */
-  const putBackDraft = (sessionId: string, draft: ComposerDraft, sent: SentPrompt): void => {
+  const putBackDraft = (sessionId: string, draft: ComposerDraft, sent: SentPrompt | undefined): void => {
     if (sessionId !== tui.activeSessionId) {
       if (!tui.drafts.get(sessionId)?.text) tui.drafts.set(sessionId, draft);
     } else if (!tui.composer.getDraft().text) {
       tui.composer.setDraft(draft);
-      dropSentPrompt(tui, sent);
+      if (sent) dropSentPrompt(tui, sent);
     }
+  };
+
+  /** The card on screen, when an external program asks a question with it. */
+  const openQuestionCard = (): ApprovalRecord | undefined => {
+    const shown = tui.client.getState().approvals.find(
+      (a) => a.sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(a.id),
+    );
+    return shown?.questions?.length ? shown : undefined;
+  };
+
+  /** A typed line answers the open question; a slash command still runs. */
+  const answerOpenQuestion = (rawText: string): boolean => {
+    const card = openQuestionCard();
+    if (!card || isCommandWhileAsked(rawText)) return false;
+    const step = takeQuestionLine(card, tui.questionProgress, rawText);
+    if (step.kind === 'invalid') {
+      // The line stays where it was written, to be corrected.
+      tui.composer.setValue(rawText);
+      setTransientStatus(step.reason);
+    } else if (step.kind === 'send') {
+      const hostGen = tui.hostGen;
+      tui.resolvingApprovalIds.add(card.id);
+      void tui.client
+        .call('approval.resolve', {
+          approvalId: card.id,
+          approved: step.approved,
+          ...(step.answers ? { answers: step.answers } : {}),
+        })
+        .then(() => {
+          if (tui.closed || tui.hostGen !== hostGen) return;
+          setTransientStatus(step.approved ? 'Answer sent' : 'Question declined');
+        })
+        .catch((err) => {
+          if (tui.closed || tui.hostGen !== hostGen) return;
+          setTransientStatus(`Answer failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
+        })
+        .finally(() => {
+          if (tui.hostGen !== hostGen) return;
+          tui.resolvingApprovalIds.delete(card.id);
+          renderNow();
+        });
+    }
+    renderNow();
+    return true;
   };
 
   const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = [], draft?: ComposerDraft): void => {
@@ -2320,6 +2484,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
+    if (answerOpenQuestion(rawText)) return;
     if (!trimmed) {
       renderNow();
       return;
@@ -2350,7 +2515,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.lineChain = tui.lineChain
       .then(() => deps.executeLine(trimmed, io, images))
       .catch((err) => {
-        if (sending && draft) putBackDraft(sessionId, draft, sending.sent);
+        if (draft && (sending || /^\/steer\b/i.test(trimmed))) putBackDraft(sessionId, draft, sending?.sent);
         showNote(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
         renderNow();
       });
@@ -2359,8 +2524,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const submitComposer = (): void => {
     const expanded = tui.composer.getExpandedText();
     const images = tui.composer.getImages();
-    if (images.length > 0 && (tui.pendingPluginPrompts.length > 0 || /^\s*[/!]/.test(expanded))) {
-      setTransientStatus('Images go with a message, not a command or a plugin answer — remove the image or send it as a message');
+    if (images.length > 0 && (tui.pendingPluginPrompts.length > 0 || openQuestionCard() || /^\s*[/!]/.test(expanded))) {
+      setTransientStatus('Images go with a message, not a command or an answer — remove the image or send it as a message');
       renderNow();
       return;
     }
@@ -2599,8 +2764,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const onSigint = (): void => {
     if (isTurnRunning(tui)) {
-      void tui.client.call('turn.cancel', { sessionId: tui.activeSessionId }).catch(() => {});
-      setTransientStatus('Cancelled active turn');
+      stopActiveSession(tui, setTransientStatus);
     } else {
       tui.finishLoop?.();
     }

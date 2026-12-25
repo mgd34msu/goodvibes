@@ -1,3 +1,5 @@
+import type { ApprovalScope } from '@goodvibes/contracts';
+
 export const APPROVAL_HOTKEY_GRACE_MS = 600;
 
 export type ApprovalHotkeyDecision =
@@ -21,14 +23,15 @@ export interface ApprovalHotkeyGuardInput {
   readonly shownAt: number;
   readonly now: number;
   readonly graceMs?: number | undefined;
+  /** The answers the card offers; a key for any other one does nothing. */
+  readonly scopes?: readonly ApprovalScope[] | undefined;
 }
 
-export function mapApprovalHotkey(key: string): ApprovalHotkeyDecision | null {
-  if (key === 'y') return { action: 'approve', scope: 'once' };
-  if (key === 'a') return { action: 'approve', scope: 'session' };
-  if (key === 'w') return { action: 'approve', scope: 'workspace' };
+export function mapApprovalHotkey(key: string, scopes?: readonly ApprovalScope[]): ApprovalHotkeyDecision | null {
   if (key === 'n') return { action: 'deny', scope: 'once' };
-  return null;
+  const scope = key === 'y' ? 'once' : key === 'a' ? 'session' : key === 'w' ? 'workspace' : undefined;
+  if (!scope || (scopes && !scopes.includes(scope))) return null;
+  return { action: 'approve', scope };
 }
 
 export function evaluateApprovalHotkey(input: ApprovalHotkeyGuardInput): ApprovalHotkeyDecision | null {
@@ -39,7 +42,7 @@ export function evaluateApprovalHotkey(input: ApprovalHotkeyGuardInput): Approva
   if (!input.documentVisible || !input.cardVisible) return null;
   const graceMs = input.graceMs ?? APPROVAL_HOTKEY_GRACE_MS;
   if (input.shownAt <= 0 || input.now - input.shownAt < graceMs) return null;
-  return mapApprovalHotkey(input.key);
+  return mapApprovalHotkey(input.key, input.scopes);
 }
 
 const BLOCKING_CONTAINER_SELECTOR =

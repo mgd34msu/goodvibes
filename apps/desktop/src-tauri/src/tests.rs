@@ -1105,7 +1105,7 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
         );
     }
 
-    // 3. Canonical @goodvibes/contracts defines all expected drivers, permission modes, and autonomy levels
+    // 3. Canonical @goodvibes/contracts defines all expected permission modes and autonomy levels
     let mut contracts_src = fs::read_to_string(repo_root.join("packages/contracts/src/index.ts"))
         .expect("read packages/contracts/src/index.ts");
     if let Ok(core_records) =
@@ -1113,9 +1113,6 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     {
         contracts_src.push('\n');
         contracts_src.push_str(&core_records);
-    }
-    for driver in ["'native'", "'claude-code'", "'codex'", "'opencode'", "'muse'", "'acp'", "'antigravity'"] {
-        assert!(contracts_src.contains(driver), "contracts missing driver {driver}");
     }
     for mode in ["'ask'", "'jev-decides'", "'plan'", "'just-vibes'", "'yolo'"] {
         assert!(contracts_src.contains(mode), "contracts missing permission mode {mode}");

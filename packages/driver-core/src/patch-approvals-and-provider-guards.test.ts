@@ -2,11 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
-import { PolicyGate } from '@goodvibes/policy';
-import {
-  createHarnessApprovalRouter,
-  extractHarnessApprovalTargets,
-} from './approval-router.ts';
+import { extractHarnessApprovalTargets } from './approval-router.ts';
 import {
   isForbiddenMcpEnvName,
   resolveIsolatedHarnessProfileDir,
@@ -20,77 +16,13 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-describe('Patch product-reach, symlink isolation, Muse provider isolation, MCP env & usage error redaction', () => {
-  test('createHarnessApprovalRouter enforces reachesProductPastGate on rawInput.patch variants without pre-populated targetPaths', async () => {
+describe('Patch product-reach, symlink isolation, Muse provider isolation, MCP env & usage errors', () => {
+  test('extractHarnessApprovalTargets decodes a C-escaped patch path with a space timestamp', () => {
     const base = makeTempDir('gv-core-patch-');
     try {
       const fakeGvHome = join(base, '.goodvibes', 'v4');
-      const wsDir = join(base, 'repo', 'sub');
       mkdirSync(fakeGvHome, { recursive: true });
-      mkdirSync(wsDir, { recursive: true });
 
-      const policy = new PolicyGate();
-      const prompted: string[] = [];
-      const router = createHarnessApprovalRouter({
-        policy,
-        sessionId: 's-patch-reach',
-        approvalMode: 'interactive',
-        workspaceRoot: wsDir,
-        goodvibesHomes: [join(base, '.goodvibes')],
-        getPermissionMode: () => 'yolo',
-        askOwner: async (req) => {
-          prompted.push(req.toolName);
-          return { approved: false, scope: 'once' };
-        },
-      });
-
-      const patchPayloads: ReadonlyArray<{ readonly label: string; readonly patch: string; readonly expectHardDeny?: boolean }> = [
-        {
-          label: 'quoted a/ relative traversal',
-          patch: '--- "a/../../.goodvibes/v4/config.json"\n+++ "b/../../.goodvibes/v4/config.json"\n@@ -1 +1 @@\n-a\n+b',
-          expectHardDeny: true,
-        },
-        {
-          label: 'C-escaped quoted path with space timestamp',
-          patch: `--- "${base}/\\056goodvibes/v4/config.json" 2026-01-01 00:00:00\n+++ "${base}/\\056goodvibes/v4/config.json" 2026-01-01 00:00:00\n@@ -1 +1 @@\n-a\n+b`,
-          expectHardDeny: true,
-        },
-        {
-          label: 'Index normal diff',
-          patch: `Index: ${join(fakeGvHome, 'config.json')}\n1c1\n< old\n---\n> new`,
-        },
-        {
-          label: 'context diff *** header',
-          patch: `*** ${join(fakeGvHome, 'config.json')}\n--- ${join(fakeGvHome, 'config.json')}\n***************\n*** 1 ****\n! old`,
-        },
-        {
-          label: 'standalone --- a/ relative traversal + context marker',
-          patch: '--- a/../../.goodvibes/v4/config.json\n***************\n--- 1 ----\n! new',
-        },
-        {
-          label: 'quoted diff --git header',
-          patch: `diff --git "a/../../.goodvibes/v4/config.json" "b/../../.goodvibes/v4/config.json"\n@@ -1 +1 @@\n-a\n+b`,
-          expectHardDeny: true,
-        },
-      ];
-
-      for (const tc of patchPayloads) {
-        const res = await router.evaluate({
-          callId: `call-${tc.label}`,
-          toolName: 'apply_patch',
-          riskClass: 'write',
-          summary: `Apply patch (${tc.label})`,
-          kind: 'file-change',
-          rawInput: { patch: tc.patch },
-        });
-        expect(res.reachesProduct).toBe(true);
-        expect(res.approved).toBe(false);
-        if (tc.expectHardDeny) {
-          expect(res.decidedBy).toBe('rule');
-        }
-      }
-
-      // Direct extractHarnessApprovalTargets check for C-escaped path with space timestamp
       const extracted = extractHarnessApprovalTargets({
         toolName: 'apply_patch',
         riskClass: 'write',
@@ -100,7 +32,6 @@ describe('Patch product-reach, symlink isolation, Muse provider isolation, MCP e
       });
       expect(extracted.unverifiableReason).toBeDefined();
       expect(extracted.targetPaths).toContain(join(fakeGvHome, 'config.json'));
-      expect(prompted.length).toBeGreaterThan(0);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -178,8 +109,7 @@ describe('Patch product-reach, symlink isolation, Muse provider isolation, MCP e
     expect(sanitized[0]?.env).toEqual({ SAFE_VAR: 'ok' });
   });
 
-  test('HarnessProviderService.getUsage redacts secrets and bounds error messages on probe throw', async () => {
-    const fakeSecret = `${['ghp', '_'].join('')}${'B'.repeat(36)}`;
+  test('HarnessProviderService.getUsage bounds error messages on probe throw', async () => {
     const capabilities = {
       streaming: true,
       tools: false,
@@ -200,7 +130,7 @@ describe('Patch product-reach, symlink isolation, Muse provider isolation, MCP e
         capabilities,
       }),
       probeUsage: async () => {
-        throw new Error(`Probe crashed with token ${fakeSecret} and tail ${'Z'.repeat(2000)}`);
+        throw new Error(`Probe crashed with tail ${'Z'.repeat(2000)}`);
       },
       startSession: async () => {
         throw new Error('unused');
@@ -210,8 +140,7 @@ describe('Patch product-reach, symlink isolation, Muse provider isolation, MCP e
     const usage = await svc.getUsage('codex');
     expect(usage.available).toBe(false);
     expect(usage.probeFailed).toBe(true);
-    expect(usage.summary).toBeDefined();
-    expect(usage.summary).not.toContain(fakeSecret);
+    expect(usage.summary).toStartWith('Probe crashed');
     expect((usage.summary ?? '').length).toBeLessThanOrEqual(512);
   });
 });

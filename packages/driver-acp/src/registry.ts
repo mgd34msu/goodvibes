@@ -1,9 +1,7 @@
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   isPathWithinAnyBindRoot,
-  isPausedAntigravityArgv,
-  isPausedAntigravityCommand,
   partitionWorkspaceBinds,
-  redactLocalText,
   type DriverSession,
   type DriverSessionOptions,
 } from '@goodvibes/driver-core';
@@ -26,11 +24,8 @@ import { AcpAgentDriver, type AcpDriverOptions, type AcpSpawnFn } from './index.
  *   `DriverIdSchema` invariant enforced by `contracts:check`).
  * - Fetches remote ACP registry manifests strictly over `@goodvibes/sandbox`'s `pinnedHttpsFetch`
  *   (zero duplicated SSRF/DNS validation).
- * - Enforces `isPausedAntigravityCommand` + `isPausedAntigravityArgv` blocklist unconditionally
- *   on every built-in, registered, fetched, and launched entry.
  * - Enforces `ManagedPolicy.allowedAcpAgents` via `isAcpAgentAllowed(policy, agentId)`.
- * - Requires `sandboxPolicy: 'contain'` and attaches `AcpRunnerCeilingTask` with
- *   `workingDirectories[]` on every spawned dynamic ACP agent.
+ * - Attaches `AcpRunnerCeilingTask` with `workingDirectories[]` on every spawned dynamic ACP agent.
  */
 
 export const MAX_ACP_REGISTRY_MANIFEST_BYTES = 2 * 1024 * 1024;
@@ -38,7 +33,6 @@ export const MAX_ACP_REGISTRY_ENTRIES = 256;
 
 const VALID_ACP_AGENT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const UNSAFE_ACP_AGENT_IDS = new Set(['__proto__', 'prototype', 'constructor']);
-const PAUSED_ANTIGRAVITY_ID_RE = /^(?:agy|antigravity)(?:$|[._:-])/i;
 
 export interface AcpAdapterCapabilitiesHint {
   readonly streaming?: boolean | undefined;
@@ -90,13 +84,13 @@ export interface AcpRegistryFetchResult {
 
 export interface DynamicAcpRegistryOptions {
   readonly policy?: ManagedPolicy | null | (() => ManagedPolicy | null) | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: PinnedHttpsFetchImpl | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
-  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
+  readonly stateDir?: string | undefined;
   readonly includeFirstPartyAdapters?: boolean | undefined;
   readonly initialEntries?: readonly AcpRegistryEntryInput[] | undefined;
 }
@@ -114,8 +108,8 @@ export interface DynamicAcpLaunchOptions {
   readonly handshakeTimeoutMs?: number | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
-  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  readonly onModels?: AcpDriverOptions['onModels'];
 }
 
 export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = Object.freeze([
@@ -130,7 +124,7 @@ export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = O
     description: 'Google Gemini CLI coding harness running over ACP stdio',
     homepage: 'https://github.com/google-gemini/gemini-cli',
     source: 'first-party',
-    capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: true, usageProbe: true }),
+    capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: false, usageProbe: true }),
   }),
   Object.freeze({
     id: 'aider',
@@ -143,7 +137,7 @@ export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = O
     description: 'Aider pair-programming harness running over ACP stdio',
     homepage: 'https://aider.chat',
     source: 'first-party',
-    capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: true, usageProbe: true }),
+    capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: false, usageProbe: true }),
   }),
   Object.freeze({
     id: 'goose',
@@ -156,7 +150,7 @@ export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = O
     description: 'Block Goose autonomous developer agent running over ACP stdio',
     homepage: 'https://block.github.io/goose',
     source: 'first-party',
-    capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: true, usageProbe: true }),
+    capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: false, usageProbe: true }),
   }),
 ]);
 
@@ -195,27 +189,6 @@ function extractCommandTuple(input: AcpRegistryEntryInput): { readonly binary: s
   }
   const args = (input.args ?? []).map((tok) => (typeof tok === 'string' ? tok : '')).filter((tok) => tok.length > 0);
   return { binary: bin, args };
-}
-
-function assertNotPausedAntigravity(
-  agentId: string,
-  binary: string,
-  args: readonly string[],
-  env: Readonly<Record<string, string | undefined>>,
-  cwd?: string,
-): void {
-  const argv = [binary, ...args];
-  if (
-    PAUSED_ANTIGRAVITY_ID_RE.test(agentId)
-    || isPausedAntigravityCommand(agentId, env, cwd)
-    || isPausedAntigravityCommand(binary, env, cwd)
-    || isPausedAntigravityArgv(argv, env, cwd)
-  ) {
-    throw new AcpHostError(
-      'spawn',
-      `Refused paused Antigravity ACP agent "${agentId}" (${redactLocalText(argv.join(' ')).slice(0, 120)}): Antigravity execution is disabled until Google clarifies its Terms of Service and Acceptable Use Policy.`,
-    );
-  }
 }
 
 function parseCapabilitiesHint(raw: unknown): AcpAdapterCapabilitiesHint | undefined {
@@ -285,10 +258,8 @@ function parseManifestEntry(raw: unknown): AcpRegistryEntryInput | { readonly in
 
 export class DynamicAcpRegistry {
   private readonly entries = new Map<string, AcpRegistryAgentDescriptor>();
-  private readonly env: Readonly<Record<string, string | undefined>>;
 
   constructor(private readonly options: DynamicAcpRegistryOptions = {}) {
-    this.env = options.env ?? process.env;
     if (options.includeFirstPartyAdapters !== false) {
       for (const adapter of FIRST_PARTY_ACP_ADAPTERS) {
         this.entries.set(adapter.id, adapter);
@@ -307,13 +278,9 @@ export class DynamicAcpRegistry {
     return p ?? null;
   }
 
-  private normalizeAndValidate(
-    input: AcpRegistryEntryInput,
-    cwd?: string,
-  ): AcpRegistryAgentDescriptor {
+  private normalizeAndValidate(input: AcpRegistryEntryInput): AcpRegistryAgentDescriptor {
     const id = normalizeAgentId(input.id);
     const { binary, args } = extractCommandTuple(input);
-    assertNotPausedAntigravity(id, binary, args, this.env, cwd);
     const policy = this.getEffectivePolicy();
     if (!isAcpAgentAllowed(policy, id)) {
       throw new AcpHostError(
@@ -339,7 +306,7 @@ export class DynamicAcpRegistry {
     };
   }
 
-  /** Register or update an ACP agent entry after enforcing Antigravity blocklist & ManagedPolicy allowlist. */
+  /** Register or update an ACP agent entry after enforcing the ManagedPolicy allowlist. */
   registerAgent(input: AcpRegistryEntryInput): AcpRegistryAgentDescriptor {
     const descriptor = this.normalizeAndValidate(input);
     this.entries.set(descriptor.id, descriptor);
@@ -352,40 +319,25 @@ export class DynamicAcpRegistry {
     return this.entries.delete(normalized);
   }
 
-  /** Look up an ACP agent descriptor if present and currently allowed by ManagedPolicy & Antigravity blocklist. */
+  /** Look up an ACP agent descriptor if present and currently allowed by ManagedPolicy. */
   getAgent(agentId: string): AcpRegistryAgentDescriptor | undefined {
     const normalized = agentId.trim().toLowerCase();
     const entry = this.entries.get(normalized);
     if (!entry) return undefined;
     if (!isAcpAgentAllowed(this.getEffectivePolicy(), entry.id)) return undefined;
-    try {
-      assertNotPausedAntigravity(entry.id, entry.binary, entry.args, this.env);
-    } catch {
-      return undefined;
-    }
     return entry;
   }
 
-  /** List all registered ACP agents currently allowed by ManagedPolicy & Antigravity blocklist. */
+  /** List all registered ACP agents currently allowed by ManagedPolicy. */
   listAgents(): readonly AcpRegistryAgentDescriptor[] {
     const policy = this.getEffectivePolicy();
-    const out: AcpRegistryAgentDescriptor[] = [];
-    for (const entry of this.entries.values()) {
-      if (!isAcpAgentAllowed(policy, entry.id)) continue;
-      try {
-        assertNotPausedAntigravity(entry.id, entry.binary, entry.args, this.env);
-        out.push(entry);
-      } catch {
-        // Skip paused Antigravity entries
-      }
-    }
-    return out;
+    return [...this.entries.values()].filter((entry) => isAcpAgentAllowed(policy, entry.id));
   }
 
   /**
    * Fetch and ingest a remote ACP registry manifest strictly over `@goodvibes/sandbox`'s
    * `pinnedHttpsFetch` (enforcing HTTPS-only, DNS-pinned SSRF protection, zero redirects,
-   * Antigravity command/argv blocklist, and `ManagedPolicy.allowedAcpAgents`).
+   * and `ManagedPolicy.allowedAcpAgents`).
    */
   async fetchRegistryManifest(
     manifestUrl: string,
@@ -395,7 +347,7 @@ export class DynamicAcpRegistry {
       method: 'GET',
       headers: {
         accept: 'application/json',
-        'user-agent': 'GoodVibes/4.1.0',
+        'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       },
       signal: options?.signal,
       ...(this.options.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
@@ -454,9 +406,8 @@ export class DynamicAcpRegistry {
 
   /**
    * Build hardened `AcpDriverOptions` for a registered dynamic ACP agent:
-   * - Re-validates Antigravity blocklist & `ManagedPolicy.allowedAcpAgents` fail-closed.
-   * - ALWAYS enforces `sandboxPolicy: 'contain'` (cannot be downgraded to `'host'`).
-   * - ALWAYS attaches `AcpRunnerCeilingTask` with `workingDirectory` + `workingDirectories[]`.
+   * - Re-validates `ManagedPolicy.allowedAcpAgents` fail-closed.
+   * - Attaches an `AcpRunnerCeilingTask` only when the launch names `tools` or a `writeScope`.
    */
   buildDriverOptions(agentId: string, launchOpts: DynamicAcpLaunchOptions): AcpDriverOptions {
     const normalizedId = normalizeAgentId(agentId);
@@ -468,8 +419,6 @@ export class DynamicAcpRegistry {
     if (!isAcpAgentAllowed(policy, entry.id)) {
       throw new AcpHostError('spawn', `ACP agent "${entry.id}" is blocked by ManagedPolicy.allowedAcpAgents`);
     }
-    assertNotPausedAntigravity(entry.id, entry.binary, entry.args, this.env, launchOpts.cwd);
-
     const workspaceBinds = partitionWorkspaceBinds(
       launchOpts.cwd,
       launchOpts.additionalWorkspaceRoots,
@@ -496,16 +445,19 @@ export class DynamicAcpRegistry {
         ...movedRoBinds,
       ]),
     ];
-    const runnerCeiling: AcpRunnerCeilingTask = {
-      workingDirectory: launchOpts.cwd,
-      workingDirectories,
-      ...(launchOpts.tools ? { tools: launchOpts.tools } : {}),
-      ...(filteredWriteScope !== undefined ? { writeScope: filteredWriteScope } : {}),
-      ...(launchOpts.readOnlyWorkspaceRoots && launchOpts.readOnlyWorkspaceRoots.length > 0
-        ? { readOnlyWorkspaceRoots: launchOpts.readOnlyWorkspaceRoots }
-        : {}),
-      ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
-    };
+    // A ceiling bounds a task that was given limits; a session without them is the agent's to ask about.
+    const runnerCeiling: AcpRunnerCeilingTask | undefined = launchOpts.tools || launchOpts.writeScope !== undefined
+      ? {
+          workingDirectory: launchOpts.cwd,
+          workingDirectories,
+          ...(launchOpts.tools ? { tools: launchOpts.tools } : {}),
+          ...(filteredWriteScope !== undefined ? { writeScope: filteredWriteScope } : {}),
+          ...(launchOpts.readOnlyWorkspaceRoots && launchOpts.readOnlyWorkspaceRoots.length > 0
+            ? { readOnlyWorkspaceRoots: launchOpts.readOnlyWorkspaceRoots }
+            : {}),
+          ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
+        }
+      : undefined;
 
     const parentReq = this.options.requireOsContainment;
     const childReq = launchOpts.requireOsContainment;
@@ -522,20 +474,18 @@ export class DynamicAcpRegistry {
       displayName: entry.displayName,
       command: [entry.binary, ...entry.args],
       ...(entry.addDirFlag !== undefined ? { addDirFlag: entry.addDirFlag } : {}),
-      sandboxPolicy: 'contain',
       ...(effectiveRequireOsContainment !== undefined ? { requireOsContainment: effectiveRequireOsContainment } : {}),
-      runnerCeiling,
+      ...(this.options.stateDir !== undefined ? { stateDir: this.options.stateDir } : {}),
+      ...(runnerCeiling ? { runnerCeiling } : {}),
       ...(launchOpts.extraEnv ? { extraEnv: launchOpts.extraEnv } : {}),
       ...(launchOpts.extraStripEnv ? { extraStripEnv: launchOpts.extraStripEnv } : {}),
       ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
       ...(filteredRwBinds.length > 0 ? { extraRwBinds: filteredRwBinds } : {}),
       ...(launchOpts.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: launchOpts.handshakeTimeoutMs } : {}),
+      ...(launchOpts.onModels ? { onModels: launchOpts.onModels } : {}),
       ...(launchOpts.spawnImpl ?? this.options.spawnImpl ? { spawnImpl: launchOpts.spawnImpl ?? this.options.spawnImpl } : {}),
       ...(launchOpts.spawnContainedImpl ?? this.options.spawnContainedImpl
         ? { spawnContainedImpl: launchOpts.spawnContainedImpl ?? this.options.spawnContainedImpl }
-        : {}),
-      ...(launchOpts.onContainmentFallback ?? this.options.onContainmentFallback
-        ? { onContainmentFallback: launchOpts.onContainmentFallback ?? this.options.onContainmentFallback }
         : {}),
     };
   }
@@ -545,7 +495,7 @@ export class DynamicAcpRegistry {
     return new AcpAgentDriver(this.buildDriverOptions(agentId, launchOpts));
   }
 
-  /** Launch a contained ACP session for `agentId` with `sandboxPolicy: 'contain'` and `AcpRunnerCeilingTask`. */
+  /** Launch an ACP session for `agentId` with an `AcpRunnerCeilingTask`. */
   async startSession(
     agentId: string,
     sessionOpts: DriverSessionOptions,
@@ -565,8 +515,6 @@ export class DynamicAcpRegistry {
       ...sessionOpts,
       ...(mergedReadOnlyRoots.length > 0 ? { readOnlyWorkspaceRoots: mergedReadOnlyRoots } : {}),
       acpAgentId: agentId.trim().toLowerCase(),
-      // Enforce mandatory containment even if caller passed sandboxPolicy: 'host'
-      sandboxPolicy: 'contain',
     });
   }
 }

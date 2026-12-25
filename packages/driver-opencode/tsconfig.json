@@ -7,7 +7,6 @@
   "include": ["src/**/*.ts"],
   "references": [
     { "path": "../contracts" },
-    { "path": "../driver-acp" },
     { "path": "../driver-core" },
     { "path": "../sandbox" }
   ]

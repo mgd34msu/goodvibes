@@ -80,7 +80,7 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       // A checkpoint of 4.3.0 names the whole repository; only the session's folder is put back.
       const folders = await resolveSessionGitFolders([folder]);
       expect(await resolveCheckpointFolders(repo, folders)).toEqual([realpathSync(folder)]);
-      await restoreHiddenCheckpoint({ cwd: folder, checkpoint: before, forceFilesystemOnly: true });
+      await restoreHiddenCheckpoint({ cwd: folder, checkpoint: before });
       expect(existsSync(join(folder, 'new.txt'))).toBe(false);
       expect(readFileSync(outside, 'utf8')).toBe('my work outside\n');
     } finally {

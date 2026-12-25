@@ -416,7 +416,8 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         h5Inst.dispose();
       }
 
-      // H-8 (part 1): Infinite microtask loop is interrupted and quarantined immediately
+      // H-8 (part 1): Infinite microtask loops are interrupted and quarantined immediately. There are two, because the
+      // time limit can end one just before it queues its next step, and then nothing is left to quarantine.
       const h8SpinDir = join(dir, 'h8-spin');
       mkdirSync(h8SpinDir, { recursive: true });
       writeFileSync(
@@ -425,6 +426,7 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         exports.activate = function(api) {
           api.registerTool('spin', { riskClass: 'read', type: 'object' }, function() {
             function loop() { Promise.resolve().then(loop); }
+            loop();
             loop();
             return 'ok';
           });

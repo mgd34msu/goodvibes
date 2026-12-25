@@ -8,6 +8,7 @@
   "references": [
     { "path": "../../packages/client-runtime" },
     { "path": "../../packages/contracts" },
+    { "path": "../../packages/documents" },
     { "path": "../../packages/redaction" },
     { "path": "../../packages/relay-protocol" },
     { "path": "../../packages/judgment" },

@@ -1,0 +1,526 @@
+/** A conversation with Codex: one thread of an app server that runs for this session alone. */
+import { unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
+import {
+  assertDriverModelCompatible,
+  attachedImages,
+  buildConciseHarnessAppendPrompt,
+  COMPACT_COMMAND,
+  doneOrAborted,
+  formatHandoffPrefix,
+  isCompactCommand,
+  isFullAccessLevel,
+  offeredEffort,
+  PROGRAM_STOP_GRACE_MS,
+  readOnlyFoldersNote,
+  sanitizeMcpServers,
+  SteerNotPossibleError,
+  type DriverBackgroundWork,
+  type DriverCommand,
+  type DriverModelInfo,
+  type DriverResumeState,
+  type DriverSession,
+  type DriverSessionOptions,
+  type DriverTurnCallbacks,
+  type DriverTurnPoint,
+  type DriverTurnResult,
+} from '@goodvibes/driver-core';
+import { stopChildGracefully } from '@goodvibes/sandbox';
+import {
+  CodexAppServer,
+  CodexNoAnswerError,
+  CodexRefusalError,
+  type CodexRequestId,
+  type CodexSubprocessLike,
+} from './app-server.ts';
+import { record, words, type Fields } from './fields.ts';
+import { listCodexModels, normalizeCodexModelId } from './models.ts';
+import type { CodexPermissions } from './permissions.ts';
+import { answerCodexRequest } from './requests.ts';
+import { CodexRunningWork } from './running-work.ts';
+import { CodexTurn, type CodexTurnEnd } from './turn.ts';
+import { CodexTurnUsage } from './turn-usage.ts';
+import { CodexAccountLimits } from './usage-limits.ts';
+
+/** How long Codex has to end a stopped reply; after that the program is ended. */
+const STOP_LIMIT_MS = 10_000;
+/** How long after a refusal it is asked again to stop: a reply can be too young for it. */
+const STOP_RETRY_MS = 200;
+/** A forced stop kills the program right after asking it to end. */
+const FORCED_STOP_GRACE_MS = 10;
+const LAST_STOP_TIMEOUT_MS = 2_000;
+const MODEL_LIST_TIMEOUT_MS = 5_000;
+
+export interface CodexConversationInput {
+  readonly program: CodexSubprocessLike;
+  readonly sessionOpts: DriverSessionOptions;
+  readonly level: AutonomyLevel;
+  /** Someone other than the user writes in this session. */
+  readonly isNonOwner: boolean;
+  readonly permissions: CodexPermissions;
+  readonly startTimeoutMs: number;
+}
+
+export class CodexConversation implements DriverSession {
+  readonly driverId = 'codex' as const;
+  readonly sessionId: string;
+
+  private readonly server: CodexAppServer;
+  private readonly work: CodexRunningWork;
+  private readonly limits = new CodexAccountLimits();
+  private readonly turnUsage = new CodexTurnUsage();
+  private threadId = '';
+  /** The model the thread runs on, as Codex reported it. */
+  private threadModel: string | undefined;
+  private model: string | undefined;
+  /** Read when a thinking level is chosen: only the models say which levels there are. */
+  private models: readonly DriverModelInfo[] = [];
+  /** The conversation before this session, as text for the first message. */
+  private handoffPrefix = '';
+  /** An earlier conversation could not be reopened, and the user was not told yet. */
+  private hasStartedAnew = false;
+  /** Which Codex turn answered which of our messages, oldest first; a rewind names a message. */
+  private readonly turnPoints: Array<DriverTurnPoint & { readonly completedBefore: number }> = [];
+  private completedTurns = 0;
+  private turn: CodexTurn | undefined;
+  /** GoodVibes has ended the program, or is about to. */
+  private isClosed = false;
+
+  /** Starts the thread, or reopens it. The program ends again when that fails. */
+  static async open(input: CodexConversationInput): Promise<CodexConversation> {
+    const conversation = new CodexConversation(input);
+    const { startSignal } = input.sessionOpts;
+    // The closed connection fails every request the start still waits for.
+    const onStop = (): void => { void conversation.server.close(); };
+    startSignal?.addEventListener('abort', onStop, { once: true });
+    try {
+      startSignal?.throwIfAborted();
+      await conversation.start();
+      return conversation;
+    } catch (err) {
+      await conversation.endProgram();
+      throw err;
+    } finally {
+      // The signal is the turn's: once started, the program outlives its Stop.
+      startSignal?.removeEventListener('abort', onStop);
+    }
+  }
+
+  private constructor(private readonly input: CodexConversationInput) {
+    this.sessionId = input.sessionOpts.sessionId;
+    this.model = input.sessionOpts.model;
+    this.server = new CodexAppServer(input.program, {
+      onNotice: (method, params) => { this.onNotice(method, params); },
+      onRequest: (id, method, params) => { void this.onRequest(id, method, params); },
+      onEnd: () => { this.onServerEnd(); },
+    });
+    this.work = new CodexRunningWork(
+      (params) => this.server.request('thread/backgroundTerminals/list', params),
+      () => { this.onWorkChanged(); },
+    );
+  }
+
+  // --- Start -------------------------------------------------------------------------------------
+
+  private async start(): Promise<void> {
+    const { sessionOpts, startTimeoutMs } = this.input;
+    await this.server.initialize(startTimeoutMs);
+    const settings = this.threadSettings();
+    const { resumeSessionId } = sessionOpts;
+    let opened: Fields | undefined;
+    let isReopened = false;
+    if (resumeSessionId) {
+      try {
+        opened = record(await this.server.request('thread/resume', { threadId: resumeSessionId, ...settings }, { timeoutMs: startTimeoutMs }));
+        isReopened = true;
+      } catch (err) {
+        // Codex no longer has the thread: a new one begins below, with the history as text.
+        if (this.server.hasEnded) throw err;
+      }
+    }
+    if (!isReopened) {
+      opened = record(await this.server.request('thread/start', settings, { timeoutMs: startTimeoutMs }));
+    }
+    const thread = record(opened?.['thread']);
+    this.threadId = String(thread?.['id'] ?? opened?.['threadId'] ?? (isReopened ? resumeSessionId : sessionOpts.sessionId));
+    this.threadModel = words(opened?.['model']) ?? words(thread?.['model']) ?? settings.model;
+    // A reopened thread has the history already.
+    this.handoffPrefix = isReopened ? '' : formatHandoffPrefix(sessionOpts);
+    this.hasStartedAnew = !isReopened && resumeSessionId !== undefined;
+    if (isReopened) this.turnPoints.push(...(sessionOpts.resumeTurns ?? []).map((point) => ({ ...point, completedBefore: 0 })));
+    if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
+      this.models = await listCodexModels((method, params) => this.server.request(method, params, { timeoutMs: MODEL_LIST_TIMEOUT_MS })).catch(() => []);
+    }
+  }
+
+  private threadSettings() {
+    const { sessionOpts, level, isNonOwner, permissions } = this.input;
+    const model = sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined;
+    const mcpServers = isNonOwner ? {} : serverSettings(sessionOpts.mcpServers);
+    const mcpServerIds = Object.keys(mcpServers);
+    return {
+      cwd: sessionOpts.cwd,
+      // All sent, so that the user's own Codex settings never give a thread more than the level does.
+      // Here a thread takes only the name of a sandbox; each turn sends the level's whole policy.
+      sandbox: isFullAccessLevel(level) && !isNonOwner ? 'danger-full-access' : 'read-only',
+      approvalPolicy: permissions.approvalPolicy,
+      approvalsReviewer: permissions.approvalsReviewer,
+      developerInstructions: buildConciseHarnessAppendPrompt({
+        cwd: sessionOpts.cwd,
+        mcpServerIds,
+        // At Off, Codex's own plan mode says what may be done; it can ask for more.
+        extraNote: isNonOwner
+          ? 'Read-only session: inspect files only; do not modify files or run mutating commands.'
+          : readOnlyFoldersNote(sessionOpts.readOnlyWorkspaceRoots),
+      }),
+      ...(model ? { model } : {}),
+      ...(mcpServerIds.length > 0 ? { config: { mcp_servers: mcpServers } } : {}),
+    };
+  }
+
+  // --- What the session is -----------------------------------------------------------------------
+
+  isAlive(): boolean {
+    return !this.isClosed && !this.server.hasEnded;
+  }
+
+  lastHeardAt(): number {
+    return this.server.heardAt;
+  }
+
+  commands(): readonly DriverCommand[] {
+    return [COMPACT_COMMAND];
+  }
+
+  resumeState(): DriverResumeState {
+    return { sessionId: this.threadId, turns: this.turnPoints };
+  }
+
+  /** Commands and helpers of Codex, which end with the program. */
+  backgroundWork(): readonly DriverBackgroundWork[] {
+    return this.isAlive() ? this.work.list() : [];
+  }
+
+  hasBackgroundWork(): boolean {
+    return this.backgroundWork().length > 0;
+  }
+
+  private onWorkChanged(): void {
+    if (this.turn) return;
+    try {
+      this.input.sessionOpts.onBackgroundWork?.();
+    } catch {
+      // Its own affair.
+    }
+  }
+
+  private assertOpen(): void {
+    if (this.isClosed) throw new Error(`Codex session "${this.sessionId}" is already closed`);
+    if (this.server.hasEnded) throw this.server.endedError();
+  }
+
+  // --- A turn ------------------------------------------------------------------------------------
+
+  async sendTurn(prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
+    this.assertOpen();
+    if (this.turn) throw new Error(`Codex session "${this.sessionId}" already has a turn in flight`);
+    if (signal.aborted) return { content: '', cancelled: true };
+    const { maxTurns } = this.input.sessionOpts;
+    if (maxTurns !== undefined && maxTurns > 0 && this.completedTurns >= maxTurns) {
+      throw new Error(`Codex session reached maxTurns limit (${maxTurns})`);
+    }
+    const turn = new CodexTurn(callbacks, this.input.sessionOpts.cwd);
+    this.turn = turn;
+    this.turnUsage.startTurn();
+    const onStop = (): void => { void this.stopTurn(turn, 'cancelled'); };
+    signal.addEventListener('abort', onStop, { once: true });
+    if (this.hasStartedAnew) {
+      this.hasStartedAnew = false;
+      turn.tell(() => { callbacks.onStartedAnew?.(); });
+    }
+    void this.send(turn, prompt, callbacks);
+    try {
+      return await turn.result;
+    } finally {
+      signal.removeEventListener('abort', onStop);
+    }
+  }
+
+  private async send(turn: CodexTurn, prompt: string, callbacks: DriverTurnCallbacks): Promise<void> {
+    const { completedTurns: completedBefore, handoffPrefix: earlier } = this;
+    const { userMessageId } = callbacks;
+    const isCompaction = isCompactCommand(prompt);
+    try {
+      await this.server.request(
+        isCompaction ? 'thread/compact/start' : 'turn/start',
+        isCompaction ? { threadId: this.threadId } : this.turnParams(prompt, callbacks.attachments),
+        {
+          onSent: () => {
+            if (!isCompaction) this.handoffPrefix = '';
+            turn.tell(() => { callbacks.onPromptSent?.(); });
+          },
+          onAnswer: (answer) => {
+            const id = words(record(record(answer)?.['turn'])?.['id']) ?? words(record(answer)?.['turnId']);
+            if (id && userMessageId) this.turnPoints.push({ messageId: userMessageId, nativeId: id, completedBefore });
+            // The turn that shortens the conversation gets its id only when it starts.
+            if (id || !isCompaction) turn.name(id);
+          },
+        },
+      );
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (error instanceof CodexRefusalError) {
+        this.handoffPrefix = earlier;
+        turn.tell(() => { callbacks.onPromptRefused?.(); });
+      }
+      if (error instanceof CodexNoAnswerError) {
+        // The reply can still begin, which only a stop prevents.
+        await this.stopTurn(turn, error);
+      } else if (!this.isClosed) {
+        this.settle(turn, turn.stopping?.as ?? error);
+      }
+    }
+  }
+
+  private turnParams(prompt: string, attachments: readonly AttachmentRecord[] | undefined): Fields {
+    const { sessionOpts, level, permissions } = this.input;
+    const chosenModel = this.model ? normalizeCodexModelId(this.model) : undefined;
+    const model = chosenModel ?? this.threadModel;
+    const effort = offeredEffort(
+      sessionOpts.reasoningEffort,
+      this.models.find(({ id }) => normalizeCodexModelId(id) === model)?.effortLevels,
+    );
+    const earlier = this.handoffPrefix.trimEnd();
+    return {
+      threadId: this.threadId,
+      input: codexInput(earlier ? `${earlier}\n\n${prompt}` : prompt, attachments),
+      ...(chosenModel ? { model: chosenModel } : {}),
+      ...(effort ? { effort } : {}),
+      ...permissions,
+      // Codex keeps the mode on the thread: both are sent, so that leaving Off leaves plan.
+      ...(model
+        ? {
+            collaborationMode: {
+              mode: level === 'off' ? 'plan' : 'default',
+              settings: { model, ...(effort ? { reasoning_effort: effort } : {}) },
+            },
+          }
+        : {}),
+    };
+  }
+
+  private settle(turn: CodexTurn, end: CodexTurnEnd): void {
+    if (this.turn !== turn) return;
+    this.turn = undefined;
+    if (end === 'done') this.completedTurns += 1;
+    turn.settle(end);
+    if (this.hasBackgroundWork()) this.onWorkChanged();
+  }
+
+  // --- Stop --------------------------------------------------------------------------------------
+
+  async interrupt({ isForced = false }: { readonly isForced?: boolean | undefined } = {}): Promise<void> {
+    const { turn } = this;
+    if (turn && !isForced) return this.stopTurn(turn, 'cancelled');
+    // Without a reply Stop is for what still runs. That ends with the program; the next message opens
+    // the conversation again.
+    if (!turn && !this.isClosed && !this.hasBackgroundWork()) return;
+    await this.endProgram({ isForced });
+  }
+
+  /** Stops the reply of a turn, which settles as `as` when Codex has ended it or is gone itself. */
+  private stopTurn(turn: CodexTurn, as: 'cancelled' | Error): Promise<void> {
+    if (this.turn !== turn) return Promise.resolve();
+    turn.stopping ??= { as, finished: this.stopReply(turn) };
+    return turn.stopping.finished;
+  }
+
+  private async stopReply(turn: CodexTurn): Promise<void> {
+    turn.over.abort();
+    // Not `AbortSignal.timeout`: in Bun it no longer fires once a listener was taken off it.
+    const limit = new AbortController();
+    const timer = setTimeout(() => { limit.abort(); }, STOP_LIMIT_MS);
+    unrefTimer(timer);
+    const settled = turn.result.then(() => {}, () => {});
+    await doneOrAborted(turn.named, limit.signal);
+    while (this.turn === turn && !limit.signal.aborted) {
+      let isTaken = false;
+      const asked = this.interruptTurn(turn, STOP_LIMIT_MS).then(() => { isTaken = true; }, () => {});
+      await doneOrAborted(asked, limit.signal);
+      await doneOrAborted(isTaken ? settled : pause(STOP_RETRY_MS), limit.signal);
+    }
+    clearTimeout(timer);
+    if (this.turn === turn) await this.endProgram();
+  }
+
+  private interruptTurn(turn: CodexTurn, timeoutMs: number): Promise<unknown> {
+    return this.server.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id }, { timeoutMs });
+  }
+
+  async stop(): Promise<void> {
+    const { turn } = this;
+    // Codex would first finish a reply that is running.
+    if (turn?.id && !turn.stopping && this.isAlive()) {
+      turn.over.abort();
+      await this.interruptTurn(turn, LAST_STOP_TIMEOUT_MS).catch(() => {});
+    }
+    await this.endProgram({ as: new Error('Codex was closed while it was replying.') });
+  }
+
+  /** Ends Codex with all it runs and waits until it is gone. A forced call shortens one that waits. */
+  private async endProgram({ isForced = false, as = 'cancelled' }: {
+    readonly isForced?: boolean;
+    /** What a running turn ends as that nobody has stopped before. */
+    readonly as?: 'cancelled' | Error;
+  } = {}): Promise<void> {
+    this.isClosed = true;
+    this.turn?.over.abort();
+    await stopChildGracefully(this.input.program, {
+      graceMs: isForced ? FORCED_STOP_GRACE_MS : PROGRAM_STOP_GRACE_MS,
+      forcedExitMs: 5_000,
+    });
+    await this.server.close();
+    this.work.clear();
+    if (this.turn) this.settle(this.turn, this.turn.stopping?.as ?? as);
+  }
+
+  private onServerEnd(): void {
+    if (this.isClosed) return;
+    this.work.clear();
+    const gone = stopChildGracefully(this.input.program, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
+    const { turn } = this;
+    if (turn?.stopping) void gone.then(() => { this.settle(turn, turn.stopping?.as ?? 'cancelled'); });
+    else if (turn) this.settle(turn, this.server.endedError('Codex ended while it was replying'));
+  }
+
+  // --- Between and beside messages ---------------------------------------------------------------
+
+  async steer(prompt: string, attachments?: readonly AttachmentRecord[]): Promise<void> {
+    this.assertOpen();
+    const { turn } = this;
+    if (!turn?.id || turn.stopping) {
+      throw new SteerNotPossibleError(`Cannot steer Codex session "${this.sessionId}": no active turn in flight`);
+    }
+    await this.server.request('turn/steer', {
+      threadId: this.threadId,
+      expectedTurnId: turn.id,
+      input: codexInput(prompt, attachments),
+    });
+  }
+
+  async setModel(model: string): Promise<void> {
+    this.assertOpen();
+    assertDriverModelCompatible('codex', model);
+    // Codex takes the model with the next `turn/start`.
+    this.model = model;
+  }
+
+  /** Only a name in Codex's own lists: the session does without it. */
+  async setTitle(title: string): Promise<void> {
+    if (!this.isAlive()) return;
+    await this.server.request('thread/name/set', { threadId: this.threadId, name: title }).catch(() => {});
+  }
+
+  async rollback(_turns: number, firstRemovedUserMessageId?: string): Promise<boolean> {
+    if (!this.isAlive() || this.turn) return false;
+    const index = this.turnPoints.findIndex(({ messageId }) => messageId === firstRemovedUserMessageId);
+    const first = this.turnPoints[index];
+    // The first turn can hold the history before it as text, which must stay.
+    if (!first || index === 0) return false;
+    try {
+      await this.server.request('thread/revert', { threadId: this.threadId, beforeTurnId: first.nativeId });
+    } catch {
+      // An older Codex, or a thread it stored in its old format: the caller starts again.
+      return false;
+    }
+    this.turnPoints.length = index;
+    this.completedTurns = first.completedBefore;
+    this.turnUsage.reset();
+    return true;
+  }
+
+  // --- What Codex sends --------------------------------------------------------------------------
+
+  private async onRequest(id: CodexRequestId, method: string, params: Fields): Promise<void> {
+    const { level, isNonOwner } = this.input;
+    const { turn } = this;
+    const inThread = threadOf(params) ?? this.threadId;
+    // A helper asks under the ids of its own thread and turn.
+    const isHelper = inThread !== this.threadId;
+    const turnId = turnOf(params);
+    const isOfTurn = turn !== undefined && !turn.stopping && (isHelper || !turnId || turnId === turn.id);
+    const result = await answerCodexRequest(method, params, isOfTurn && !isNonOwner
+      ? {
+          callbacks: turn.callbacks,
+          over: turn.over.signal,
+          level,
+          helperName: isHelper ? this.work.helperName(inThread) : undefined,
+          changedFiles: turn.changedFiles,
+        }
+      : undefined);
+    this.server.answer(id, method, result);
+  }
+
+  private onNotice(method: string, params: Fields): void {
+    const { turn } = this;
+    if (method === 'account/rateLimits/updated') {
+      const limits = this.limits.take(params['rateLimits']);
+      if (limits) turn?.tell((callbacks) => { callbacks.onUsageLimitsUpdate?.(limits); });
+      return;
+    }
+    const inThread = threadOf(params) ?? this.threadId;
+    const isHelper = inThread !== this.threadId;
+    this.work.note(method, params, inThread, isHelper);
+    if (isHelper) {
+      // The files a helper changes are named here, and not in its request.
+      if (method === 'item/started') turn?.noteChangedFiles(record(params['item']) ?? params);
+      return;
+    }
+    const turnId = turnOf(params);
+    if (method === 'turn/started' && turnId) turn?.name(turnId);
+    // Something an earlier turn left running can still report before the new one has its id.
+    const isOfTurn = turn !== undefined && (!turnId || turnId === turn.id);
+    if (method === 'thread/tokenUsage/updated') {
+      // A notice of another turn still moves the thread's total.
+      const usage = this.turnUsage.add(params, isOfTurn);
+      if (usage) turn?.noteUsage(usage);
+      return;
+    }
+    if (!isOfTurn) return;
+    if (method === 'turn/completed') this.settle(turn, turn.stopping?.as ?? turn.endOf(params, this.limits));
+    else turn.note(method, params);
+  }
+}
+
+/** What a turn or a steer hands Codex: the text and the attached pictures. */
+function codexInput(text: string, attachments: readonly AttachmentRecord[] | undefined): readonly Fields[] {
+  return [
+    { type: 'text', text },
+    ...attachedImages(attachments).map(({ mimeType, dataBase64 }) => ({ type: 'image', url: `data:${mimeType};base64,${dataBase64}` })),
+  ];
+}
+
+/** The session's MCP servers in the form of Codex's own settings. */
+function serverSettings(servers: DriverSessionOptions['mcpServers']): Fields {
+  return Object.fromEntries(sanitizeMcpServers(servers).flatMap(({ id, command, env, url, headers }): Array<[string, Fields]> => {
+    const [program, ...args] = command ?? [];
+    if (program) return [[id, { command: program, args, ...(env && Object.keys(env).length > 0 ? { env } : {}) }]];
+    if (url) return [[id, { url, ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}) }]];
+    return [];
+  }));
+}
+
+/** The thread a message of Codex is about, wherever it names it. */
+function threadOf(params: Fields): string | undefined {
+  return words(params['threadId'])
+    ?? words(record(params['thread'])?.['id'])
+    ?? words(record(params['turn'])?.['threadId'])
+    ?? words(record(params['item'])?.['threadId']);
+}
+
+function turnOf(params: Fields): string | undefined {
+  return words(record(params['turn'])?.['id']) ?? words(params['turnId']);
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => { unrefTimer(setTimeout(resolve, ms)); });
+}

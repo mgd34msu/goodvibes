@@ -1534,7 +1534,7 @@ async function prepareMergeCleanup(repoRoot: string, headBefore: string, c: VcsC
     const left = await git(repoRoot, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c);
     if (left.ok && !left.stdout) return;
     await restoreHiddenCheckpoint({
-      ...c, cwd: top, checkpoint: before, cleanUntracked: false, skipSafetyCheckpoint: true, forceFilesystemOnly: true,
+      ...c, cwd: top, checkpoint: before, cleanUntracked: false, skipSafetyCheckpoint: true,
     });
   };
 }
@@ -2265,7 +2265,6 @@ export async function restoreHiddenCheckpoint(input: {
   readonly cwd: string;
   readonly checkpoint: CheckpointRecord;
   readonly rollbackDriver?: (() => Promise<boolean>) | undefined;
-  readonly forceFilesystemOnly?: boolean | undefined;
   readonly cleanUntracked?: boolean | undefined;
   readonly skipSafetyCheckpoint?: boolean | undefined;
 } & VcsContainmentOptions): Promise<RollbackSyncResult> {
@@ -2422,7 +2421,7 @@ export async function restoreHiddenCheckpoint(input: {
     }
 
     // 2. Capture pre-restore safety checkpoint FIRST so every rewind is reversible ("restore-the-restore")
-    //    and file restoration can be rolled back if driver conversation rollback later refuses or fails.
+    //    and a file restore that fails partway can be undone.
     const safetyCheckpoint = input.skipSafetyCheckpoint
       ? undefined
       : {
@@ -2543,7 +2542,6 @@ export async function restoreHiddenCheckpoint(input: {
           checkpoint: safetyCheckpoint,
           cleanUntracked: input.cleanUntracked,
           skipSafetyCheckpoint: true,
-          forceFilesystemOnly: true,
         });
       } catch (rbErr) {
         const rollbackError = rbErr instanceof Error ? rbErr.message : String(rbErr);
@@ -2565,34 +2563,10 @@ export async function restoreHiddenCheckpoint(input: {
       });
     }
 
-    // 6. Invoke irreversible driver conversation rollback ONLY AFTER filesystem restoration succeeded.
-    //    If the driver refuses or throws, restore the pre-restore safety checkpoint so files and
-    //    conversation history never desynchronize.
-    let driverRolledBack = false;
-    if (input.rollbackDriver) {
-      try {
-        driverRolledBack = await input.rollbackDriver();
-        if (!driverRolledBack && !input.forceFilesystemOnly) {
-          throw new Error('Driver refused conversation rollback; pass forceFilesystemOnly to revert files alone.');
-        }
-      } catch (driverErr) {
-        if (safetyCheckpoint) {
-          try {
-            await restoreHiddenCheckpoint({
-              ...c,
-              cwd: safeCwd,
-              checkpoint: safetyCheckpoint,
-              cleanUntracked: input.cleanUntracked,
-              skipSafetyCheckpoint: true,
-              forceFilesystemOnly: true,
-            });
-          } catch {
-            // Best-effort filesystem rollback to pre-restore safety checkpoint
-          }
-        }
-        throw driverErr;
-      }
-    }
+    // 6. Ask the driver to rewind its own conversation ONLY AFTER the files are back. A driver that
+    //    cannot (`false` or an error) keeps the restore: the caller then starts it again with the
+    //    conversation kept up to the checkpoint.
+    const driverRolledBack = input.rollbackDriver ? await input.rollbackDriver().catch(() => false) : false;
 
     return {
       checkpointId: input.checkpoint.id,
@@ -2986,17 +2960,16 @@ export function createVcsGitModule(options?: {
         }),
         handler: async (input) => {
           const effectiveRollbackTurns = input.rollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS;
-          const forceFsOnly = input.forceFilesystemOnly ?? !options?.rollbackDriverForSession;
+          // `forceFilesystemOnly` asks for the files alone: the conversation is left as it is.
           const result = await restoreHiddenCheckpoint({
             ...containment,
             cwd: input.cwd,
             checkpoint: input.checkpoint,
-            ...(!forceFsOnly && options?.rollbackDriverForSession
+            ...(input.forceFilesystemOnly !== true && options?.rollbackDriverForSession
               ? {
                   rollbackDriver: () => options.rollbackDriverForSession!(input.checkpoint.sessionId, effectiveRollbackTurns),
                 }
               : {}),
-            forceFilesystemOnly: forceFsOnly,
           });
           if (result.safetyCheckpoint) {
             // Single canonical `checkpoint.created` commit for the safety checkpoint.

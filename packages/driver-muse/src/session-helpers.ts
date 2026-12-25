@@ -1,21 +1,13 @@
 import {
-  redactLocalText,
   sanitizeMcpServers,
   type DriverMcpServerSpec,
-  type DriverModelInfo,
 } from '@goodvibes/driver-core';
 
 const MAX_MUSE_ERROR_CHARS = 512;
 
-export const DEFAULT_MUSE_MODELS: readonly DriverModelInfo[] = [
-  { id: 'meta/llama-4-maverick', displayName: 'Llama 4 Maverick', providerId: 'meta' },
-  { id: 'meta/llama-4-scout', displayName: 'Llama 4 Scout', providerId: 'meta' },
-];
-
 export function sanitizeMuseErrorText(raw: unknown): string {
-  const str = raw instanceof Error ? raw.message : String(raw ?? '');
-  const redacted = redactLocalText(str).trim();
-  return redacted.length <= MAX_MUSE_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_MUSE_ERROR_CHARS - 3)}...`;
+  const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
+  return str.length <= MAX_MUSE_ERROR_CHARS ? str : `${str.slice(0, MAX_MUSE_ERROR_CHARS - 3)}...`;
 }
 
 export function getEnvCaseInsensitive(
@@ -42,10 +34,11 @@ export function buildMuseServeArgs(
   bin: string,
   isReadOnlySession: boolean,
   extraWorkspaceRoots: readonly string[],
+  fullAccess = false,
 ): string[] {
   const args = isReadOnlySession
     ? [bin, 'serve', '--trust-workspace', '--disable-shell', '--disable-write']
-    : [bin, 'serve', '--trust-workspace'];
+    : [bin, 'serve', '--trust-workspace', ...(fullAccess ? ['--disable-sandbox'] : [])];
   for (const root of extraWorkspaceRoots) {
     const cleaned = root.trim();
     if (!cleaned) continue;
@@ -92,41 +85,4 @@ export function buildMuseMcpServersConfig(
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
-}
-
-export function isMuseMethodUnsupportedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /method not found|-32601|not supported|unsupported|not implemented|unknown method/i.test(msg);
-}
-
-/**
- * Capability-negotiated Muse rollback:
- * tries `session/rollback` then `turn/rollback`, returning `true` if the server
- * accepted the rewind, or `false` cleanly if the server does not implement rollback
- * or explicitly returns `{ ok: false }`.
- */
-export async function executeMuseRollback(input: {
-  readonly sessionId: string;
-  readonly turns: number;
-  readonly request: (method: string, params: unknown, timeoutMs?: number) => Promise<unknown>;
-  readonly isDisconnected: () => boolean;
-}): Promise<boolean> {
-  const params = { sessionId: input.sessionId, turns: input.turns, numTurns: input.turns };
-  for (const method of ['session/rollback', 'turn/rollback'] as const) {
-    try {
-      const raw = await input.request(method, params, 5_000);
-      const rec = asRecord(raw);
-      if (rec && rec['ok'] === false) {
-        return false;
-      }
-      return true;
-    } catch (err) {
-      if (input.isDisconnected()) throw err;
-      if (isMuseMethodUnsupportedError(err)) {
-        continue;
-      }
-      throw err;
-    }
-  }
-  return false;
 }

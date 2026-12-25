@@ -640,18 +640,19 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
     }
   });
 
-  test('model.default and drivers.default persist across daemon restarts and apply automatically to new sessions', async () => {
+  test('the default program and the model kept for each program apply to new sessions, also after a restart', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-model-persist-'));
     let daemon1 = await startDaemon({ dataDir, port: 0, host: '127.0.0.1' });
     try {
       const proj = daemon1.engine.upsertProject({ name: 'persist-proj', path: dataDir });
-      // Persist model.default and drivers.default via settings.set
-      const setModelRes = await fetch(`${daemon1.url}/api/rpc`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
-        body: JSON.stringify({ method: 'settings.set', params: { key: 'model.default', value: 'openai-codex/gpt-6.2-sol' } }),
-      });
-      expect(((await setModelRes.json()) as { ok: boolean }).ok).toBe(true);
+      for (const [key, value] of [['model.default', 'anthropic/claude-sonnet-4-6'], ['drivers.codex.model', 'gpt-6.2-sol']]) {
+        const setModelRes = await fetch(`${daemon1.url}/api/rpc`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+          body: JSON.stringify({ method: 'settings.set', params: { key, value } }),
+        });
+        expect(((await setModelRes.json()) as { ok: boolean }).ok).toBe(true);
+      }
       const setDrvRes = await fetch(`${daemon1.url}/api/rpc`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
@@ -666,14 +667,14 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
         body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'Inherited' } }),
       });
       const s1 = ((await s1Res.json()) as { result: SessionRecord }).result;
-      expect(s1.model).toBe('openai-codex/gpt-6.2-sol');
+      expect(s1.model).toBe('gpt-6.2-sol');
       expect(s1.driverId).toBe('codex');
 
-      // Explicit per-session override wins without mutating defaults
+      // GoodVibes' own agent keeps its own default
       const s2Res = await fetch(`${daemon1.url}/api/rpc`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
-        body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'Override', model: 'anthropic/claude-sonnet-4-6', driverId: 'native' } }),
+        body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'Own agent', driverId: 'native' } }),
       });
       const s2 = ((await s2Res.json()) as { result: SessionRecord }).result;
       expect(s2.model).toBe('anthropic/claude-sonnet-4-6');
@@ -688,14 +689,14 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
         body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'After Restart' } }),
       });
       const s3 = ((await s3Res.json()) as { result: SessionRecord }).result;
-      expect(s3.model).toBe('openai-codex/gpt-6.2-sol');
+      expect(s3.model).toBe('gpt-6.2-sol');
       expect(s3.driverId).toBe('codex');
 
-      // Resetting model.default to null clears the default cleanly
+      // Without a model of its own the program runs its default, never GoodVibes' one
       await fetch(`${daemon1.url}/api/rpc`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
-        body: JSON.stringify({ method: 'settings.set', params: { key: 'model.default', value: null } }),
+        body: JSON.stringify({ method: 'settings.set', params: { key: 'drivers.codex.model', value: null } }),
       });
       const s4Res = await fetch(`${daemon1.url}/api/rpc`, {
         method: 'POST',

@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { DriverIdSchema, type DriverId, type ModuleContext, unrefTimer } from '@goodvibes/contracts';
+import { DriverIdSchema, effortSettingKey, type DriverId, type ModuleContext, type ProgramModels, unrefTimer } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -13,6 +13,8 @@ import {
   pollDeviceCodeOAuth,
   startCopilotDeviceAuth,
   startDeviceCodeOAuth,
+  SUBSCRIPTION_PROVIDERS,
+  type ModelCatalogRecord,
 } from '@goodvibes/driver-native';
 import { endpointKind } from '@goodvibes/judgment';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
@@ -49,7 +51,13 @@ import {
   sanitizeDriverStatusesForPrincipal,
   validateWorkspacePath,
 } from './auth-principals.ts';
-import type { ActiveSubscriptionFlow, DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
+import {
+  isProgramSignIn,
+  type ActiveSubscriptionFlow,
+  type DaemonContext,
+  type PendingMcpOAuthFlow,
+  type ProgramSignIn,
+} from './daemon-context.ts';
 import {
   findUntrustedMcpSecretRef,
   normalizeMcpUrlForComparison,
@@ -62,6 +70,7 @@ import {
   registerPluginAdminRpcs,
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
+import { programProfileId } from './turn-driver.ts';
 
 const mcpOAuthFlowMeta = new WeakMap<
   PendingMcpOAuthFlow,
@@ -119,6 +128,7 @@ export function registerProviderRpcs(
     drivers,
     nativeDriver,
     harnessProviderService,
+    programSetups,
     pluginHost,
     live,
     activeSubscriptionFlows,
@@ -139,7 +149,7 @@ export function registerProviderRpcs(
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const baseProviders = nativeDriver
-        ? await nativeDriver.listProvidersAsync()
+        ? (await nativeDriver.listProvidersAsync()).map(({ account: _account, ...p }) => p)
         : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false }));
       const seenIds = new Set([...baseProviders.map((p) => p.id.toLowerCase()), ...RESERVED_BUILTIN_PROVIDER_IDS]);
       const pluginProviders = pluginHost.listProviders()
@@ -167,8 +177,17 @@ export function registerProviderRpcs(
             pluginId: p.pluginId,
           };
         });
+      const programs = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
       return {
-        providers: [...baseProviders, ...pluginProviders],
+        // The models of a provider given to an outside program are the program's.
+        providers: [
+          ...baseProviders.map((p) => ({
+            ...p,
+            ...(SUBSCRIPTION_PROVIDERS.has(p.id) ? { accountModelsOnly: true } : {}),
+            ...((programs[p.id.toLowerCase()] ?? 'native') === 'native' ? {} : { defaultModels: [] }),
+          })),
+          ...pluginProviders,
+        ],
       };
     },
   });
@@ -206,23 +225,116 @@ export function registerProviderRpcs(
   });
 
   ctx.registerRpc({
-    method: 'drivers.models',
+    method: 'drivers.setup',
     riskClass: 'read',
-    description: 'Probe live model catalog and reasoning effort levels for a harness driver (generation-cached)',
-    inputSchema: z.object({
-      driverId: DriverIdSchema,
-      profileId: z.string().min(1).optional(),
-      forceRefresh: z.boolean().optional(),
-    }),
+    description: 'What is installed of the programs GoodVibes can install and update, whether there is a newer version, and what is being done about it',
+    inputSchema: z.object({ driverId: DriverIdSchema.optional() }).optional(),
     handler: async (p) => {
-      assertDriverAllowedByManagedPolicy(p.driverId);
-      const models = await harnessProviderService.getModels(p.driverId, {
-        profileId: p.profileId,
-        forceRefresh: p.forceRefresh,
-      });
-      return { driverId: p.driverId, models };
+      const ids = p?.driverId ? [p.driverId] : drivers.list().map((d) => d.id).filter(isDriverAllowedByManagedPolicy);
+      const programs = await Promise.all(ids.map((id) => programSetups.read(id)));
+      return { programs: programs.filter((program) => program !== undefined) };
     },
   });
+
+  ctx.registerRpc({
+    method: 'drivers.install',
+    riskClass: 'admin',
+    description: "Install an outside program with the model provider's own installer",
+    inputSchema: z.object({ driverId: DriverIdSchema }),
+    handler: async (p) => {
+      assertDriverAllowedByManagedPolicy(p.driverId);
+      return programSetups.install(p.driverId);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.update',
+    riskClass: 'admin',
+    description: 'Update an outside program by itself or with the package manager it was installed with',
+    inputSchema: z.object({ driverId: DriverIdSchema }),
+    handler: async (p) => {
+      assertDriverAllowedByManagedPolicy(p.driverId);
+      return programSetups.update(p.driverId);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.cancelInstall',
+    riskClass: 'admin',
+    description: 'Stop the installation of an outside program',
+    inputSchema: z.object({ driverId: DriverIdSchema }),
+    handler: async (p) => ({ cancelled: programSetups.cancel(p.driverId) }),
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.removeCopy',
+    riskClass: 'admin',
+    description: 'Remove the copy of an outside program that GoodVibes keeps for itself',
+    inputSchema: z.object({ driverId: DriverIdSchema }),
+    handler: async (p) => {
+      await programSetups.removeOwnCopy(p.driverId);
+      return { removed: true };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.models',
+    riskClass: 'read',
+    description: 'List the models an outside program has for its signed-in account, with their thinking levels',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      acpAgentId: z.string().trim().min(1).max(64).optional(),
+      profileId: z.string().min(1).optional(),
+      /** The last list, at once and without asking the program. */
+      saved: z.boolean().optional(),
+      forceRefresh: z.boolean().optional(),
+    }),
+    handler: async (p): Promise<ProgramModels> => {
+      assertDriverAllowedByManagedPolicy(p.driverId);
+      const account = { acpAgentId: p.acpAgentId, profileId: p.profileId ?? programProfileId(sink, p.driverId) };
+      const list = p.saved
+        ? harnessProviderService.savedModels(p.driverId, account)
+        : await harnessProviderService.getModels(p.driverId, { ...account, forceRefresh: p.forceRefresh });
+      const effort = sink.getSetting<string | null>(effortSettingKey(p.driverId, p.acpAgentId), null)
+        ?? sink.getSetting<string | null>('model.reasoningEffort', null);
+      return effort ? { ...list, effort } : list;
+    },
+  });
+
+  /**
+   * A provider given to an outside program offers that program's models. Its list replaces the
+   * provider's own, and a list that is due is asked for once more in the background.
+   */
+  const withProgramsModels = <T extends { readonly models: readonly ModelCatalogRecord[] }>(catalog: T, onlyProvider?: string): T => {
+    const programs = Object.entries(sink.getSetting<Record<string, DriverId>>('drivers.providers', {}))
+      .filter(([provider, driverId]) => driverId !== 'native' && (!onlyProvider || onlyProvider.toLowerCase() === provider));
+    if (programs.length === 0) return catalog;
+    const given = new Set(programs.map(([provider]) => provider));
+    return {
+      ...catalog,
+      models: [
+        ...catalog.models.filter((model) => !given.has(model.provider.toLowerCase())),
+        ...programs.flatMap(([provider, driverId]) => {
+          const account = { profileId: programProfileId(sink, driverId) };
+          const list = harnessProviderService.savedModels(driverId, account);
+          if (list.stale) void harnessProviderService.getModels(driverId, account).catch(() => {});
+          return list.models
+            .filter((model) => model.providerId === undefined || model.providerId === provider)
+            .map((model): ModelCatalogRecord => ({
+              id: model.id.startsWith(`${provider}/`) ? model.id : `${provider}/${model.id}`,
+              rawId: model.id,
+              bareModelName: model.id,
+              provider,
+              displayName: model.displayName,
+              pricingTier: 'subscription',
+              qualityTier: 'unknown',
+              source: 'live',
+              available: true,
+            }));
+        }),
+      ],
+    };
+  };
 
   ctx.registerRpc({
     method: 'drivers.auth.status',
@@ -596,6 +708,8 @@ export function registerProviderRpcs(
       if (!entry) return { removed: dbDeleted || secretsDeleted };
       mcpClients.delete(p.id);
       for (const name of entry.toolNames) tools.unregister(name);
+      // A removed server goes at once, also from a program whose turn is left running.
+      daemon.execution?.mcpGateway.revokeByServer(p.id);
       await daemon.evictExternalDriverSessionsForMcpChange();
       await entry.client.stop().catch(() => {});
       return { removed: true };
@@ -1420,11 +1534,8 @@ export function registerProviderRpcs(
           available: true,
         });
       }
-      if (extraModels.length === 0) return base;
-      return {
-        ...base,
-        models: [...base.models, ...extraModels],
-      };
+      const catalog = withProgramsModels(base, p?.providerId);
+      return extraModels.length === 0 ? catalog : { ...catalog, models: [...catalog.models, ...extraModels] };
     },
   });
 
@@ -1452,11 +1563,11 @@ export function registerProviderRpcs(
         };
       }
       await secrets.warmExternalRefsAsync().catch(() => {});
-      return nativeDriver.modelCatalog.refresh({
+      return withProgramsModels(await nativeDriver.modelCatalog.refresh({
         ...(p?.force !== undefined ? { force: p.force } : {}),
         ...(p?.providerId ? { providerId: p.providerId } : {}),
         ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
-      });
+      }), p?.providerId);
     },
   });
 
@@ -1596,7 +1707,7 @@ export function registerProviderRpcs(
     reason: string,
     deleteFromMap: boolean,
   ): Promise<void> => {
-    const harnessToCancel: Array<{ readonly provider: 'claude-code' | 'codex'; readonly harnessFlowId: string }> = [];
+    const harnessToCancel: Array<{ readonly provider: ProgramSignIn; readonly harnessFlowId: string }> = [];
     for (const [oldId, oldRec] of [...activeSubscriptionFlows.entries()]) {
       if (oldRec.provider !== provider) continue;
       if (oldRec.status === 'pending') {
@@ -1608,7 +1719,7 @@ export function registerProviderRpcs(
       if (
         oldRec.kind === 'harness'
         && oldRec.harnessFlowId
-        && (oldRec.provider === 'claude-code' || oldRec.provider === 'codex')
+        && isProgramSignIn(oldRec.provider)
       ) {
         harnessToCancel.push({ provider: oldRec.provider, harnessFlowId: oldRec.harnessFlowId });
       }
@@ -1712,7 +1823,7 @@ export function registerProviderRpcs(
       flow
       && flow.kind === 'harness'
       && flow.harnessFlowId
-      && (flow.provider === 'claude-code' || flow.provider === 'codex')
+      && isProgramSignIn(flow.provider)
     ) {
       void harnessProviderService.cancelAuthLogin(flow.provider, flow.harnessFlowId).catch(() => {});
     }
@@ -1789,14 +1900,16 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'auth.subscription.start',
     riskClass: 'admin',
-    description: 'Start a subscription OAuth sign-in flow (OpenAI ChatGPT/Codex PKCE + local callback, GitHub Copilot device flow, or Claude Code / Codex CLI harness)',
+    description: 'Start a subscription sign-in flow (OpenAI ChatGPT/Codex PKCE + local callback, GitHub Copilot device flow, or a Claude Code, Codex or Antigravity sign-in through the program itself)',
     inputSchema: z.object({
-      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
+      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity']),
       domain: z.string().min(1).optional(),
       remote: z.boolean().optional(),
+      /** One of the program's own sign-in methods. */
+      method: z.string().min(1).optional(),
     }),
     handler: async (p) => {
-      if (p.provider === 'claude-code' || p.provider === 'codex') {
+      if (isProgramSignIn(p.provider)) {
         assertDriverAllowedByManagedPolicy(p.provider);
       }
       pruneSubscriptionFlows(Date.now(), true);
@@ -1984,7 +2097,10 @@ export function registerProviderRpcs(
         };
       }
 
-      const started = await harnessProviderService.startAuthLogin(p.provider, { remote: p.remote });
+      const started = await harnessProviderService.startAuthLogin(p.provider, {
+        remote: p.remote,
+        method: p.method,
+      });
       if (
         (providerFlowEpochs.get(p.provider) ?? 0) !== flowEpoch
         || live.daemonStopped
@@ -2008,6 +2124,7 @@ export function registerProviderRpcs(
         status: harnessStatus,
         ...(harnessStatus !== 'pending' ? { completedAt: Date.now() } : {}),
         authorizationUrl: started.authUrl,
+        acceptsCode: started.acceptsCode,
         message: safeStartedError,
         harnessFlowId: started.flowId,
         expiresAt: Date.now() + harnessTtlMs,
@@ -2023,8 +2140,10 @@ export function registerProviderRpcs(
         kind: 'harness' as const,
         status: harnessStatus,
         authorizationUrl: started.authUrl,
+        acceptsCode: started.acceptsCode,
         message: safeStartedError,
-        expiresInSec: 600,
+        // The programs' sign-ins end by themselves after five minutes.
+        expiresInSec: 300,
       };
     },
   });
@@ -2081,10 +2200,12 @@ export function registerProviderRpcs(
         } finally {
           rec.completing = false;
         }
-      } else if (rec.status === 'pending' && rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+      } else if (rec.status === 'pending' && rec.kind === 'harness' && rec.harnessFlowId && isProgramSignIn(rec.provider)) {
         const snap = harnessProviderService.getAuthFlow(rec.provider, rec.harnessFlowId);
         if (snap) {
           if (snap.authUrl) rec.authorizationUrl = snap.authUrl;
+          rec.acceptsCode = snap.acceptsCode;
+          rec.message = snap.message;
           if (snap.status === 'succeeded') {
             rec.status = 'authorized';
             rec.completedAt = Date.now();
@@ -2112,6 +2233,7 @@ export function registerProviderRpcs(
         status: rec.status,
         ...(rec.message ? { message: rec.message } : {}),
         ...(rec.authorizationUrl ? { authorizationUrl: rec.authorizationUrl } : {}),
+        ...(rec.acceptsCode !== undefined ? { acceptsCode: rec.acceptsCode } : {}),
         ...(rec.verificationUri ? { verificationUri: rec.verificationUri } : {}),
         ...(rec.userCode ? { userCode: rec.userCode } : {}),
         ...(rec.localCallbackListening !== undefined ? { localCallbackListening: rec.localCallbackListening } : {}),
@@ -2176,7 +2298,7 @@ export function registerProviderRpcs(
           void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
           return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
         }
-        if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+        if (rec.kind === 'harness' && rec.harnessFlowId && isProgramSignIn(rec.provider)) {
           assertDriverAllowedByManagedPolicy(rec.provider);
           const res = await harnessProviderService.submitAuthCode(rec.provider, rec.harnessFlowId, p.codeOrUrl.trim());
           if (!isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
@@ -2213,7 +2335,7 @@ export function registerProviderRpcs(
       rec.message = 'Sign-in cancelled.';
       cleanupSubscriptionFlow(p.flowId);
       activeSubscriptionFlows.delete(p.flowId);
-      if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+      if (rec.kind === 'harness' && rec.harnessFlowId && isProgramSignIn(rec.provider)) {
         await harnessProviderService.cancelAuthLogin(rec.provider, rec.harnessFlowId).catch(() => {});
       }
       return { cancelled: true };
@@ -2225,7 +2347,7 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Sign out of a subscription provider and remove stored encrypted tokens',
     inputSchema: z.object({
-      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
+      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity']),
     }),
     handler: async (p) => {
       bumpProviderFlowEpoch(p.provider);
@@ -2241,7 +2363,8 @@ export function registerProviderRpcs(
         nativeDriver?.providerHealth.clearProvider('github-copilot');
         return { loggedOut: true, provider: p.provider };
       }
-      await harnessProviderService.logoutAuth(p.provider);
+      const result = await harnessProviderService.logoutAuth(p.provider);
+      if (!result.ok) throw new Error(result.detail ?? `Could not sign out of ${p.provider}.`);
       return { loggedOut: true, provider: p.provider };
     },
   });

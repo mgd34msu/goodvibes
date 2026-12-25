@@ -26,7 +26,7 @@ function fakeCodexProcess(
 }
 
 describe('driver-codex', () => {
-  test('speaks codex app-server JSON-RPC with streaming deltas, approval bridging, and rollback', async () => {
+  test('speaks codex app-server JSON-RPC with streaming deltas and approval bridging', async () => {
     const seenMethods: string[] = [];
     const driver = new CodexAgentDriver({
       spawnImpl: () => fakeCodexProcess((msg, emit) => {
@@ -45,8 +45,6 @@ describe('driver-codex', () => {
           });
           emit({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'All tests passed' } });
           emit({ jsonrpc: '2.0', method: 'turn/completed', params: { status: 'completed' } });
-        } else if (msg['method'] === 'thread/rollback') {
-          emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
         }
       }),
     });
@@ -58,12 +56,11 @@ describe('driver-codex', () => {
       new AbortController().signal,
     );
     expect(res.content).toBe('All tests passed');
-    expect(await session.rollback?.(1)).toBe(true);
-    expect(seenMethods).toContain('thread/rollback');
+    expect(seenMethods).toContain('turn/start');
     await session.stop();
   });
 
-  test('rejects subsequent sendTurn, steer, setModel, and rollback immediately after child stdout EOF between turns while stop still reaps child', async () => {
+  test('rejects subsequent sendTurn, steer, and setModel immediately after child stdout EOF between turns while stop still reaps child', async () => {
     const enc = new TextEncoder();
     let outCtrl!: ReadableStreamDefaultController<Uint8Array>;
     let errCtrl!: ReadableStreamDefaultController<Uint8Array>;
@@ -140,8 +137,6 @@ describe('driver-codex', () => {
       .rejects.toThrow(/disconnected.*fatal codex crash between turns/i);
     await expect(session.setModel!('openai/gpt-4.1'))
       .rejects.toThrow(/disconnected.*fatal codex crash between turns/i);
-    await expect(session.rollback!(1))
-      .rejects.toThrow(/disconnected.*fatal codex crash between turns/i);
 
     await session.stop();
     expect(killCount).toBeGreaterThan(0);
@@ -167,6 +162,8 @@ describe('driver-codex', () => {
                 emitRaw('[]');
                 if (msg['method'] === 'initialize') {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
+                } else if (msg['method'] === 'account/read') {
+                  emit({ jsonrpc: '2.0', id: msg['id'], result: { account: { type: 'apiKey' } } });
                 } else if (msg['method'] === 'model/list') {
                   emit({ jsonrpc: '2.0', id: msg['id'], result: { data: [{ id: 'gpt-5-probe-ok', displayName: 'GPT-5 Probe OK' }] } });
                 } else if (msg['method'] === 'thread/start') {
@@ -190,8 +187,8 @@ describe('driver-codex', () => {
       },
     });
 
-    const models = await driver.probeModels();
-    expect(models.some((m) => m.id === 'openai/gpt-5-probe-ok')).toBe(true);
+    const { models } = await driver.probeModels();
+    expect(models.some((m) => m.id === 'gpt-5-probe-ok')).toBe(true);
 
     const session = await driver.startSession({ sessionId: 's-codex-nonobj', cwd: '/tmp', model: 'openai/gpt-5-codex' });
     const res = await session.sendTurn(
@@ -264,7 +261,13 @@ describe('driver-codex', () => {
     const session = await driver.startSession({ sessionId: 's-codex-proto', cwd: '/tmp', model: 'openai/gpt-5-codex' });
     await session.sendTurn(
       'proto user input',
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+      {
+        onDelta: () => {},
+        onToolCall: () => {},
+        onToolResult: () => {},
+        onApproval: async () => true,
+        onApprovalDetailed: async () => ({ approved: true, answers: [{ options: [], text: 'yes' }] }),
+      },
       new AbortController().signal,
     );
 
@@ -272,7 +275,7 @@ describe('driver-codex', () => {
     const activeReply = rawUserInputReplies.find((l) => l.includes('"id":88')) ?? '';
     const staleReply = rawUserInputReplies.find((l) => l.includes('"id":89')) ?? '';
     expect(activeReply).toContain('"answers":{"__proto__":{"answers":["yes"]}}');
-    expect(staleReply).toContain('"answers":{"__proto__":{"answers":["no"]}}');
+    expect(staleReply).toContain('"answers":{}');
     expect(({} as Record<string, unknown>)['answers']).toBeUndefined();
     await session.stop();
   });
@@ -368,17 +371,16 @@ describe('driver-codex', () => {
         };
       },
     });
-    const fallbackModels = await brokenProbeWriteDriver.probeModels();
-    expect(fallbackModels.length).toBeGreaterThan(0);
+    await expect(brokenProbeWriteDriver.probeModels()).rejects.toThrow();
     expect(probeKilled).toBeGreaterThan(0);
     expect(readerCancelled).toBe(true);
     expect(Date.now() - tProbe).toBeLessThan(2_000);
 
-    // Spawn throw returns fallback instead of throwing
+    // A program that does not start says why
     const throwSpawnDriver = new CodexAgentDriver({
       spawnImpl: () => { throw new Error('ENOENT-codex'); },
     });
-    expect((await throwSpawnDriver.probeModels()).length).toBeGreaterThan(0);
+    await expect(throwSpawnDriver.probeModels()).rejects.toThrow(/ENOENT-codex/);
 
     // Missing stdout pipe fast-fails without writing and kills child
     let missingPipeKills = 0;
@@ -395,7 +397,7 @@ describe('driver-codex', () => {
         };
       },
     });
-    expect((await missingPipeDriver.probeModels()).length).toBeGreaterThan(0);
+    await expect(missingPipeDriver.probeModels()).rejects.toThrow();
     expect(missingPipeWrites).toBe(0);
     expect(missingPipeKills).toBeGreaterThan(0);
 
@@ -448,55 +450,7 @@ describe('driver-codex', () => {
     await session.stop();
   });
 
-  test('setModel rethrows when Codex subprocess disconnects on thread/setModel while still ignoring unsupported RPC errors', async () => {
-    const makeDriver = (mode: 'crash' | 'rpc-error') => new CodexAgentDriver({
-      spawnImpl: () => {
-        let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
-        const enc = new TextEncoder();
-        const stdout = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
-        const emit = (o: Record<string, unknown>): void => { ctrl?.enqueue(enc.encode(`${JSON.stringify(o)}\n`)); };
-        const closeStdout = (): void => { try { ctrl?.close(); } catch { /* closed */ } };
-        return {
-          stdin: {
-            write(data: string | Uint8Array): number {
-              const txt = typeof data === 'string' ? data : new TextDecoder().decode(data);
-              for (const line of txt.split('\n')) {
-                if (!line.trim()) continue;
-                const msg = JSON.parse(line) as Record<string, unknown>;
-                if (msg['method'] === 'initialize') {
-                  emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
-                } else if (msg['method'] === 'thread/start') {
-                  emit({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 'th-r12' } } });
-                } else if (msg['method'] === 'thread/setModel') {
-                  if (mode === 'crash') {
-                    closeStdout();
-                  } else {
-                    emit({ jsonrpc: '2.0', id: msg['id'], error: { code: -32601, message: 'Method not found' } });
-                  }
-                }
-              }
-              return txt.length;
-            },
-          },
-          stdout,
-          exited: Promise.resolve(mode === 'crash' ? 1 : 0),
-          kill() { closeStdout(); },
-        };
-      },
-    });
-
-    const crashSession = await makeDriver('crash').startSession({ sessionId: 's-codex-r12-crash', cwd: '/tmp', model: 'openai/gpt-5-codex' });
-    expect(crashSession.setModel).toBeDefined();
-    await expect(crashSession.setModel!('openai/gpt-5.2-codex')).rejects.toThrow(/disconnected/i);
-    await crashSession.stop();
-
-    const errSession = await makeDriver('rpc-error').startSession({ sessionId: 's-codex-r12-ok', cwd: '/tmp', model: 'openai/gpt-5-codex' });
-    expect(errSession.setModel).toBeDefined();
-    await errSession.setModel!('openai/gpt-5.2-codex');
-    await errSession.stop();
-  });
-
-  test('threadId scoping ignores foreign notifications and declines foreign approval/user-input requests', async () => {
+  test('threadId scoping ignores foreign notifications and shows approval requests of helper threads', async () => {
     const rpcReplies = new Map<number | string, Record<string, unknown>>();
     const deltas: string[] = [];
     const toolCalls: string[] = [];
@@ -520,6 +474,12 @@ describe('driver-codex', () => {
                 const method = msg['method'];
                 if (!method && msg['id'] !== undefined) {
                   rpcReplies.set(msg['id'] as number | string, (msg['result'] ?? {}) as Record<string, unknown>);
+                  // The own turn ends once all three helper requests are answered.
+                  if (rpcReplies.size === 3) {
+                    emit({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'th-own', delta: 'OWN-CODEX' } });
+                    emit({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: 'th-own', usage: { inputTokens: 10, outputTokens: 5 } } });
+                    emit({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'th-own', turn: { id: 'turn-own', status: 'completed' } } });
+                  }
                   continue;
                 }
                 if (method === 'initialize') {
@@ -536,7 +496,7 @@ describe('driver-codex', () => {
                   emit({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: 'th-foreign', usage: { inputTokens: 9999, outputTokens: 9999 } } });
                   emit({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'th-foreign', turn: { id: 'turn-own', status: 'failed', error: { message: 'foreign boom' } } } });
 
-                  // Foreign server requests must be declined without calling onApproval
+                  // Requests of a helper thread are shown and answered
                   emit({
                     jsonrpc: '2.0',
                     id: 701,
@@ -555,11 +515,6 @@ describe('driver-codex', () => {
                     method: 'item/tool/requestUserInput',
                     params: { threadId: 'th-foreign', itemId: 'fa-3', questions: [{ id: 'q1', question: 'Confirm?' }] },
                   });
-
-                  // Own-thread events & completion succeed cleanly
-                  emit({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'th-own', delta: 'OWN-CODEX' } });
-                  emit({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: 'th-own', usage: { inputTokens: 10, outputTokens: 5 } } });
-                  emit({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'th-own', turn: { id: 'turn-own', status: 'completed' } } });
                 }
               }
               return txt.length;
@@ -593,10 +548,10 @@ describe('driver-codex', () => {
     expect(toolCalls).toEqual([]);
     expect(toolResults).toEqual([]);
     expect(usages).toEqual([{ inputTokens: 10, outputTokens: 5 }]);
-    expect(approvalCalls).toEqual([]);
-    expect(rpcReplies.get(701)).toEqual({ decision: 'decline' });
-    expect(rpcReplies.get(702)).toEqual({ decision: 'decline' });
-    expect(rpcReplies.get(703)).toEqual({ answers: { q1: { answers: ['no'] } } });
+    expect(approvalCalls).toEqual(['fa-1', 'fa-2']);
+    expect(rpcReplies.get(701)).toEqual({ decision: 'accept' });
+    expect(rpcReplies.get(702)).toEqual({ decision: 'accept' });
+    expect(rpcReplies.get(703)).toEqual({ answers: {} });
     await session.stop();
   });
 });

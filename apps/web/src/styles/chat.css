@@ -383,6 +383,29 @@
   border-top: 0;
 }
 
+.gv-background-work {
+  max-width: var(--reading-width);
+  width: 100%;
+  margin: 0 auto 8px;
+  padding: 0 4px 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+
+.gv-background-work .gv-btn {
+  flex: none;
+}
+
+@media (max-width: 720px) {
+  .gv-background-work .gv-truncate {
+    white-space: normal;
+  }
+}
+
 .gv-composer {
   position: relative;
   max-width: var(--reading-width);
@@ -425,6 +448,42 @@
 .gv-composer textarea::placeholder {
   color: var(--text-3);
   opacity: 1;
+}
+
+.gv-composer textarea.gv-suggested {
+  padding-right: 52px;
+}
+
+.gv-suggestion-use {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  padding: 2px 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.gv-suggestion-use:hover {
+  border-color: var(--accent);
+}
+
+.gv-suggestion-touch {
+  display: none;
+  font-size: var(--text-sm);
+}
+
+@media (pointer: coarse) {
+  .gv-suggestion-use {
+    min-width: 44px;
+    min-height: 44px;
+    top: 6px;
+    right: 6px;
+  }
+  .gv-suggestion-use .gv-kbd { display: none; }
+  .gv-suggestion-touch { display: inline; }
 }
 
 .gv-composer-bar {

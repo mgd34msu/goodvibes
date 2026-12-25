@@ -9,6 +9,7 @@
   "dependencies": {
     "@goodvibes/client-runtime": "workspace:*",
     "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/documents": "workspace:*",
     "@goodvibes/driver-acp": "workspace:*",
     "@goodvibes/driver-antigravity": "workspace:*",
     "@goodvibes/driver-claude-code": "workspace:*",

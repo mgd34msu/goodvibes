@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, rmSync, type FSWatcher } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import type { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
-import type { DriverRegistry } from '@goodvibes/driver-core';
+import { remainsEnded, type DriverRegistry } from '@goodvibes/driver-core';
 import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { EventSink, HeldHomeLock, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
@@ -23,6 +23,7 @@ import type {
   McpClientEntry,
   PendingPhoneCommandRecord,
 } from './daemon-context.ts';
+import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -115,6 +116,7 @@ export function createDaemonStopper(deps: {
   readonly pluginHost: DaemonPluginHost;
   readonly engine: SessionEngine;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
+  readonly idleDriverSessions: IdleDriverSessions;
   readonly nativeDriver: NativeAgentDriver | undefined;
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
@@ -150,6 +152,7 @@ export function createDaemonStopper(deps: {
     pluginHost,
     engine,
     activeDriverSessions,
+    idleDriverSessions,
     nativeDriver,
     claudeDriver,
     drivers,
@@ -258,16 +261,20 @@ export function createDaemonStopper(deps: {
       }
       pendingPhoneCommands.clear();
       try { pluginHost.dispose(); } catch { /* ignore */ }
+      try { sink.markTurnsStopped(); } catch { /* ignore */ }
       try { engine.dispose(); } catch { /* ignore */ }
+      idleDriverSessions.clear();
       const activeDriverEntries = [...activeDriverSessions.values()];
       activeDriverSessions.clear();
-      await runBoundedPhase(
-        activeDriverEntries.map((ds) =>
+      await runBoundedPhase([
+        // Programs closed before now, and starts that were stopped.
+        idleDriverSessions.allEnded(),
+        ...activeDriverEntries.map((ds) =>
           Promise.resolve()
             .then(() => ds.session.stop())
             .catch(() => {}),
         ),
-      );
+      ]);
       for (const fid of [...subscriptionFlows.activeSubscriptionFlows.keys()]) {
         try { subscriptionFlows.cleanupSubscriptionFlow(fid); } catch { /* ignore */ }
       }
@@ -281,6 +288,7 @@ export function createDaemonStopper(deps: {
         if (d === nativeDriver || d === claudeDriver) continue;
         try { d.dispose?.(); } catch { /* ignore */ }
       }
+      await runBoundedPhase([remainsEnded()]);
       try { disposeMcpReconnectTimers(); } catch { /* ignore */ }
       const mcpClientEntries = [...mcpClients.values()];
       mcpClients.clear();

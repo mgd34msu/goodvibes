@@ -815,6 +815,11 @@ export async function handleExtendedSubcommand(input: {
       const found = await resolveNodePrefix(subArgs[1]);
       if (!found) { errOut(`Fleet node not found: ${sanitizeDisplayText(subArgs[1])}\n`); return 2; }
       if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${sanitizeDisplayText(subArgs[1])}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`); return 2; }
+      // A program started elsewhere is only watched; the daemon refuses it too.
+      if (found.id.startsWith('obs_') && found.kind === 'external-harness') {
+        errOut(`"${sanitizeDisplayText(found.label)}" was started outside GoodVibes, which only watches it. Stop it where it was started.\n`);
+        return 1;
+      }
       const confirmed = await confirmDestructiveCliAction({
         yes: Boolean(yes),
         isTty,
@@ -825,7 +830,12 @@ export async function handleExtendedSubcommand(input: {
         prompt: `Stop fleet node "${sanitizeDisplayText(found.id)}" (${sanitizeDisplayText(found.label)})?`,
       });
       if (!confirmed) return 2;
-      const res = await client.call('fleet.stop', { nodeId: found.id });
+      const res = await client.call<{ ok?: boolean }>('fleet.stop', { nodeId: found.id });
+      if (res.ok === false) {
+        if (output === 'json') out(`${JSON.stringify(res)}\n`);
+        errOut(`Fleet node ${sanitizeDisplayText(found.id)} was not stopped.\n`);
+        return 1;
+      }
       out(output === 'json' ? `${JSON.stringify(res)}\n` : `Stopped fleet node ${sanitizeDisplayText(found.id)}.\n`);
       return 0;
     }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { MuseAgentDriver, type MuseSubprocessLike } from './index.ts';
+import type { MuseSubprocessLike } from './index.ts';
+import { StrictMuseDriver as MuseAgentDriver } from './strict-stand-in.ts';
 
 function createMuseStub(onMessage: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): {
   readonly proc: MuseSubprocessLike;
@@ -53,7 +54,11 @@ function createMuseStub(onMessage: (msg: Record<string, unknown>, send: (obj: Re
 describe('MuseAgentDriver interrupt approval abort and callback isolation', () => {
   test('direct session.interrupt() aborts in-flight approvals and denies post-interrupt approval/requested notifications', async () => {
     let stub!: ReturnType<typeof createMuseStub>;
-    const decisions: Array<{ approvalId: string; decision: string }> = [];
+    const decisions: Array<{ approvalId: string; choiceId: string }> = [];
+    const availableChoices = [
+      { choiceId: 'c-allow', decision: 'approved' },
+      { choiceId: 'c-deny', decision: 'denied' },
+    ];
     let decideCount = 0;
     let resolveBothDecided!: () => void;
     const waitBothDecided = new Promise<void>((r) => {
@@ -76,7 +81,7 @@ describe('MuseAgentDriver interrupt approval abort and callback isolation', () =
             const p = msg['params'] as Record<string, unknown>;
             decisions.push({
               approvalId: String(p['approvalId'] ?? ''),
-              decision: String(p['decision'] ?? ''),
+              choiceId: String(p['choiceId'] ?? ''),
             });
             send({ jsonrpc: '2.0', id: msg['id'], result: {} });
             decideCount += 1;
@@ -129,7 +134,7 @@ describe('MuseAgentDriver interrupt approval abort and callback isolation', () =
     stub.send({
       jsonrpc: '2.0',
       method: 'approval/requested',
-      params: { sessionId: 'ms_1', turnId: 'mt_1', approvalId: 'appr-1', toolName: 'bash', command: 'echo 1' },
+      params: { sessionId: 'ms_1', turnId: 'mt_1', approvalId: 'appr-1', toolName: 'bash', command: 'echo 1', availableChoices },
     });
     await waitFirstEntered;
 
@@ -142,15 +147,15 @@ describe('MuseAgentDriver interrupt approval abort and callback isolation', () =
     stub.send({
       jsonrpc: '2.0',
       method: 'approval/requested',
-      params: { sessionId: 'ms_1', turnId: 'mt_1', approvalId: 'appr-late', toolName: 'bash', command: 'echo 2' },
+      params: { sessionId: 'ms_1', turnId: 'mt_1', approvalId: 'appr-late', toolName: 'bash', command: 'echo 2', availableChoices },
     });
 
     await waitBothDecided;
     expect(lateApprovalInvoked).toBe(false);
     expect(decisions).toEqual(
       expect.arrayContaining([
-        { approvalId: 'appr-1', decision: 'denied' },
-        { approvalId: 'appr-late', decision: 'denied' },
+        { approvalId: 'appr-1', choiceId: 'c-deny' },
+        { approvalId: 'appr-late', choiceId: 'c-deny' },
       ]),
     );
 

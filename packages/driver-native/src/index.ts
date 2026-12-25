@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { DriverStatusRecord, ReasoningEffort } from '@goodvibes/contracts';
+import { ReasoningEffortSchema, type DriverStatusRecord } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -17,7 +17,7 @@ import {
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
+import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
@@ -131,9 +131,11 @@ export {
   estimateCostUsd,
   getModelPricing,
   REASONING_BUDGET_TOKENS,
+  SUBSCRIPTION_PROVIDERS,
   type BuiltinProviderSpec,
   type ModelPricing,
   type ProviderProtocol,
+  type ProviderWithStatus,
 } from './provider-catalog.ts';
 export * from './catalog.ts';
 export * from './model-catalog-service.ts';
@@ -585,28 +587,24 @@ export class NativeAgentDriver implements AgentDriver {
   }
 
   /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
-  listProviders(): Array<BuiltinProviderSpec & { readonly configured: boolean }> {
+  listProviders(): ProviderWithStatus[] {
     return listProvidersWithStatus(this.discoveryContext());
   }
 
   /** Async variant of `listProviders()` that resolves external secret refs such as `op://`. */
-  async listProvidersAsync(): Promise<Array<BuiltinProviderSpec & { readonly configured: boolean }>> {
+  async listProvidersAsync(): Promise<ProviderWithStatus[]> {
     return listProvidersWithStatusAsync(this.discoveryContext());
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
-    const providers = await this.listProvidersAsync();
-    const configuredModels: string[] = [];
-    for (const p of providers) {
-      if (p.configured) configuredModels.push(...p.defaultModels);
-    }
+    const configured = (await this.listProvidersAsync()).filter((p) => p.configured);
     return {
       id: 'native',
       displayName: this.displayName,
       installed: true,
-      authenticated: configuredModels.length > 0 || Boolean(this.options.resolveEndpoint),
-      models: configuredModels.length > 0
-        ? configuredModels
+      authenticated: configured.length > 0 || Boolean(this.options.resolveEndpoint),
+      models: configured.length > 0
+        ? configured.flatMap((p) => p.defaultModels)
         : ['openai/gpt-5.4', 'openai/gpt-4.1', 'anthropic/claude-sonnet-4-6', 'google/gemini-2.5-pro'],
       capabilities: this.capabilities,
     };
@@ -626,7 +624,7 @@ export class NativeAgentDriver implements AgentDriver {
     };
     let activeModel = sessionOpts.model ?? 'openai/gpt-4.1';
     let currentResolvedModel = activeModel;
-    let reasoningEffort = sessionOpts.reasoningEffort;
+    let reasoningEffort = ReasoningEffortSchema.safeParse(sessionOpts.reasoningEffort).data;
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
     const listDirectWireTools = (): CoreToolDefinition[] =>
       this.options.tools.list().filter((t) => t.exposure !== 'codemode');
@@ -2531,12 +2529,12 @@ export class NativeAgentDriver implements AgentDriver {
         lastWarmEndpoint = null;
         cacheWarmer?.pause();
       },
-      setReasoningEffort(effort: ReasoningEffort | undefined): void {
+      setReasoningEffort(effort: string | undefined): void {
         if (closed) {
           throw new Error(`Native session "${sessionOpts.sessionId}" is already closed`);
         }
-        reasoningEffort = effort;
-        if (effort && effort !== 'none') {
+        reasoningEffort = ReasoningEffortSchema.safeParse(effort).data;
+        if (reasoningEffort && reasoningEffort !== 'none') {
           cacheWarmer?.pause();
         }
       },

@@ -185,7 +185,7 @@ describe('ACP runner ceiling patch/command traversal and read-only MCP suppressi
     }
   });
 
-  test('omits MCP servers on ACP session/new and session/resume in plan and non-owner sessions', async () => {
+  test('omits MCP servers on ACP session/new and session/resume only in non-owner sessions', async () => {
     const sentMcpByCall: Array<{ readonly method: string; readonly mcpServers: unknown }> = [];
     const driver = makeStubAcpDriver((msg, emit) => {
       const method = msg['method'];
@@ -234,7 +234,8 @@ describe('ACP runner ceiling patch/command traversal and read-only MCP suppressi
     await ownerSess.stop();
 
     expect(sentMcpByCall).toHaveLength(3);
-    expect(sentMcpByCall[0]).toEqual({ method: 'session/new', mcpServers: [] });
+    expect(sentMcpByCall[0]?.method).toBe('session/new');
+    expect((sentMcpByCall[0]?.mcpServers as unknown[]).length).toBe(2);
     expect(sentMcpByCall[1]).toEqual({ method: 'session/resume', mcpServers: [] });
     expect(Array.isArray(sentMcpByCall[2]?.mcpServers)).toBe(true);
     expect((sentMcpByCall[2]?.mcpServers as unknown[]).length).toBe(2);

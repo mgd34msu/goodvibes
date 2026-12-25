@@ -13,12 +13,27 @@ function writeRestrictedExportFile(dest: string, content: string): void {
     closeSync(fd);
   }
 }
-import { GoodVibesClient, GoodVibesRpcError } from '@goodvibes/client-runtime';
 import {
+  approvalChoices,
+  beginProgramSetup,
+  followProgramSetup,
+  GoodVibesClient,
+  GoodVibesRpcError,
+  groupProgramModels,
+  loadProgramSetups,
+  type ProgramRpcCall,
+} from '@goodvibes/client-runtime';
+import {
+  acpSelection,
   autonomyLevelToPermissionMode,
+  DRIVER_IDS,
+  DriverIdSchema,
+  modelSettingKey,
+  programVersionLine,
   type AutonomyLevel,
   type EventEnvelope,
   type PermissionMode,
+  type ProgramModels,
   type ReasoningEffort,
   type RiskClass,
   type SessionRecord,
@@ -39,6 +54,7 @@ import {
   createBoundedStdioLineReader,
   DEFAULT_MAX_STDIO_LINE_CHARS,
 } from './cli-mcp-commands.ts';
+import { loadPrograms } from './program-models.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { confirmDestructiveCliAction, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -515,8 +531,16 @@ export async function handleDaemonManagementCommand(input: {
   if (parsed.command === 'providers') {
     const sub = parsed.subArgs[0];
     if (sub === 'current') {
-      const cur = await client.call<{ value: unknown }>('settings.get', { key: 'model.default' }).catch(() => ({ value: null }));
-      out(parsed.output === 'json' ? `${JSON.stringify({ defaultModel: cur.value, defaultDriver: snapshot.defaultDriver })}\n` : `Default model: ${sanitizeDisplayText(String(cur.value ?? '(auto)'))} · Default driver: ${sanitizeDisplayText(snapshot.defaultDriver)}\n`);
+      const read = async (key: string): Promise<unknown> =>
+        (await client.call<{ value: unknown }>('settings.get', { key }).catch(() => ({ value: null }))).value;
+      const defaultModel = await read('model.default');
+      const { defaultDriver } = snapshot;
+      const driverModel = defaultDriver === 'native' ? undefined : await read(modelSettingKey(defaultDriver));
+      out(parsed.output === 'json'
+        ? `${JSON.stringify({ defaultModel, defaultDriver, ...(driverModel !== undefined ? { driverModel } : {}) })}\n`
+        : `Default model: ${sanitizeDisplayText(String(defaultModel ?? '(auto)'))} · Default driver: ${sanitizeDisplayText(defaultDriver)}${
+          driverModel !== undefined ? ` (model: ${sanitizeDisplayText(String(driverModel ?? 'its own default'))})` : ''
+        }\n`);
       return 0;
     }
     if (sub === 'use') {
@@ -549,15 +573,58 @@ export async function handleDaemonManagementCommand(input: {
 
   if (parsed.command === 'drivers') {
     const sub = parsed.subArgs[0];
-    if (sub !== undefined && sub !== 'status' && sub !== 'list') {
-      return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list]`, parsed.output, out, errOut);
+    if (sub === 'models') {
+      const named = parsed.subArgs[1] ?? '';
+      const agent = acpSelection(named).acpAgentId;
+      const driverId = DriverIdSchema.safeParse(agent ? 'acp' : named).data;
+      if (!driverId || driverId === 'native') {
+        const programs = DRIVER_IDS.filter((id) => id !== 'native').join('|');
+        return emitUsageError(`Usage: goodvibes drivers models <${programs}|acp:<agent>>`, parsed.output, out, errOut);
+      }
+      let list: ProgramModels | undefined;
+      await loadPrograms(client, { driverId, acpAgentId: agent }, (next) => { list = next; });
+      if (parsed.output === 'json') { out(`${JSON.stringify(list, null, 2)}\n`); return list?.models.length ? 0 : 1; }
+      for (const group of groupProgramModels(list?.models ?? [])) {
+        if (group.name) out(`${sanitizeDisplayText(group.name)}:\n`);
+        for (const model of group.models) {
+          const levels = model.effortLevels?.length ? `  [${model.effortLevels.join(', ')}]` : '';
+          out(`${sanitizeDisplayText(model.id).padEnd(34)} ${sanitizeDisplayText(`${model.displayName}${levels}`)}\n`);
+        }
+      }
+      if (list?.problem) errOut(`${sanitizeDisplayText(list.problem.message)}${list.models.length > 0 ? ' This is the last list it gave.' : ''}\n`);
+      return list?.models.length ? 0 : 1;
     }
-    const res = await client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+    const call: ProgramRpcCall = (method, params, callOptions) => client.call(method, params, callOptions);
+    if (sub === 'install' || sub === 'update') {
+      const programs = await loadProgramSetups(call);
+      const known = programs.find(({ driverId }) => driverId === parsed.subArgs[1]);
+      if (!known) {
+        const names = programs.map(({ driverId }) => driverId).join('|');
+        return emitUsageError(`Usage: goodvibes drivers ${sub} <${names}>`, parsed.output, out, errOut);
+      }
+      let said = '';
+      const ended = await followProgramSetup(call, await beginProgramSetup(call, sub, known.driverId), ({ job }) => {
+        if (parsed.output === 'json' || !job || job.message === said) return;
+        said = job.message;
+        out(`${sanitizeDisplayText(said)}\n`);
+      });
+      if (parsed.output === 'json') out(`${JSON.stringify(ended, null, 2)}\n`);
+      return ended?.job?.status === 'done' ? 0 : 1;
+    }
+    if (sub !== undefined && sub !== 'status' && sub !== 'list') {
+      return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list|models <program>|install <program>|update <program>]`, parsed.output, out, errOut);
+    }
+    const [res, setups] = await Promise.all([
+      client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+      loadProgramSetups(call).catch(() => []),
+    ]);
     const acpRes = await client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
     const acpPresets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
-    if (parsed.output === 'json') { out(`${JSON.stringify({ ...res, acpPresets }, null, 2)}\n`); return 0; }
+    if (parsed.output === 'json') { out(`${JSON.stringify({ ...res, setups, acpPresets }, null, 2)}\n`); return 0; }
     for (const d of res.drivers) {
-      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+      const setup = setups.find(({ driverId }) => driverId === d.id);
+      const version = setup?.installed ? ` (${programVersionLine(setup)})` : '';
+      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
     }
     if (acpPresets.length > 0) {
       out('\nACP Presets:\n');
@@ -1242,9 +1309,34 @@ export async function handleAcpCommand(input: {
                       ? 'fetch'
                       : 'read';
               const rawInput = appr.detail
-                ? (acpKind === 'execute' ? { command: appr.detail } : { detail: appr.detail })
+                // Only a command goes out as one; a card GoodVibes judges names no kind.
+                ? (appr.detailKind === 'command' || (!appr.detailKind && acpKind === 'execute')
+                  ? { command: appr.detail }
+                  : { detail: appr.detail })
                 : undefined;
               void (async () => {
+                if (appr.questions?.length) {
+                  // An editor can only offer one choice out of a list: a single question without typed text.
+                  const question = appr.questions.length === 1 ? appr.questions[0] : undefined;
+                  const choices = question && !question.allowText ? question.options : [];
+                  const picked = choices.length > 0 && extra?.requestPermission
+                    ? await extra.requestPermission({
+                        sessionId: sid,
+                        toolCallId: appr.callId,
+                        title: appr.summary,
+                        kind: 'other',
+                        options: choices.map((o, i) => ({ optionId: `choice-${i}`, name: o.label, kind: 'allow_once' })),
+                      })
+                    : undefined;
+                  const position = choices.findIndex((_, i) => picked?.optionId === `choice-${i}`);
+                  await client!.call('approval.resolve', {
+                    approvalId: appr.id,
+                    approved: position >= 0,
+                    ...(position >= 0 ? { answers: [{ options: [position] }] } : {}),
+                    reason: position >= 0 ? 'Answered via ACP client' : 'A question needs an answer',
+                  }).catch(() => {});
+                  return;
+                }
                 const decision = extra?.requestPermission
                   ? await extra.requestPermission({
                       sessionId: sid,
@@ -1252,6 +1344,7 @@ export async function handleAcpCommand(input: {
                       title: appr.summary,
                       kind: acpKind,
                       ...(rawInput ? { rawInput } : {}),
+                      scopes: approvalChoices(appr),
                     })
                   : { approved: false, scope: 'once' as const };
                 await client!.call('approval.resolve', {

@@ -98,36 +98,6 @@ describe('driver-acp MCP capability, SSL_CERT_FILE case-shadowing, interrupt, ce
     await session.stop();
   });
 
-  test('AcpAgentDriver refuses SSL_CERT_FILE allowlist when a non-canonical ssl_cert_file shadows it', async () => {
-    let observedDangerousKeys: readonly string[] | undefined;
-    const driver = new AcpAgentDriver({
-      command: ['stub-acp'],
-      allowDangerousEnvKeys: ['SSL_CERT_FILE'],
-      buildEnv: () => ({
-        PATH: '/usr/bin',
-        SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
-        ssl_cert_file: '/tmp/untrusted-ca.pem',
-      }),
-      spawnContainedImpl: (_cmd, opts) => {
-        observedDangerousKeys = opts.allowDangerousEnvKeys;
-        const stub = createAcpStub((msg, send) => {
-          if (msg['method'] === 'initialize') {
-            send({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 1 } });
-          } else if (msg['method'] === 'session/new') {
-            send({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'acp_ssl' } });
-          } else if (msg['method'] === 'session/close') {
-            send({ jsonrpc: '2.0', id: msg['id'], result: {} });
-          }
-        });
-        return stub.proc as never;
-      },
-    });
-
-    const session = await driver.startSession({ sessionId: 'acp-ssl-shadow', cwd: '/tmp' });
-    expect(observedDangerousKeys).toBeUndefined();
-    await session.stop();
-  });
-
   test('direct session.interrupt() cancels in-flight ACP permission requests immediately', async () => {
     let stub!: ReturnType<typeof createAcpStub>;
     let promptReqId!: number | string;

@@ -1,6 +1,6 @@
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.3.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine.
+GoodVibes v4.3.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
 
 ---
 
@@ -38,6 +38,28 @@ A level means the same in a run started by a schedule, a trigger, a watcher or a
 At every level a deletion has to name the files and folders it deletes. A wildcard, a `{…}` pattern, a variable, a `$(...)` or a loop value in the path is not run, and neither is a command that doesn't show the path at all (`find -delete`, `find -exec rm`, `xargs rm`, `git clean -fd`, or a relative path after a `cd` into a folder that isn't known). There is no card for it: the agent is told to look up what it would delete and to name those paths. `rm -rf dist`, `rm ~/notes.txt` and `git clean -fd dist` are fine. Cards show the full path of what would be deleted.
 
 This covers `rm`, `rmdir`, `unlink`, `shred`, `git rm`, `git clean`, the tools that delete files, and Python, JavaScript, Perl, Ruby and PHP code in the command itself: after `-c` or `-e`, in a here-document or through a pipe. In code the path has to stand in the call, as in `os.remove('old.log')`. A script or build command that deletes something itself, such as `bun run clean`, is not affected.
+
+### Other agent programs
+
+The table above is for GoodVibes' own agent. Another program gets its own mode for your level:
+
+| Level | Claude Code | Codex | OpenCode | Muse | Antigravity | ACP agents |
+| --- | --- | --- | --- | --- | --- | --- |
+| `off` | Plan | Plan, read-only | Plan agent | Asks | Plan, if it has it | Plan or architect mode, if it has one |
+| `low` | Default | Asks before anything untrusted, read-only | Asks for commands, edits, web and outside folders | Asks | Asks | Asks |
+| `medium` | Accept edits | Edits the project, asks for the rest | As Low, edits without asking | As Low | Edits the session's folders, asks for the rest | As Antigravity |
+| `high` | Auto | Codex reviews its own requests | As Low | Auto review | Auto, if your account has it; else as Low | Allows what it asks |
+| `max`, `yolo` | Bypass permissions | Full access | Allow all | Allow all, unrestricted | Allows what it asks | Allows what it asks |
+
+- The `never-run` list, GoodVibes' rules and System One / Jev do not stand in front of these programs. What they do without asking, they do.
+- Questions are always shown to you, and so are Codex requests for network access and whatever Claude Code still asks at `max` and `yolo`, with one exception: a delete that Claude Code itself finds dangerous is not run there and you are not asked. Claude goes on and tells you what is left to delete.
+- When a question of an MCP server offers an answer for the session, Claude Code does not ask it again in this conversation until the program is closed or you use `/clear`.
+- OpenCode 2 follows your own OpenCode rules for web access and the tools of MCP servers, except at `max` and `yolo`, which allow all; OpenCode 1 asks.
+- Antigravity and ACP agents may read and search without a card at every level.
+- At `off` these programs keep your MCP servers and may ask to use them.
+- A new level applies from the next message. A reply that is running keeps the level it started with.
+- A message from a channel stays read-only, whatever the level.
+- When Claude Code cannot have the mode for your level, the turn says so.
 
 ---
 
@@ -83,7 +105,7 @@ Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw b
 ### Managed Policy & Remembered Permission Rules
 
 - **Managed Policy (`packages/policy/src/managed-policy.ts`)**: Operators can layer immutable allow/deny ceilings and tool restrictions that sessions cannot weaken.
-- **Remembered Rules**: Allowing something once (`y`) counts for that one time. Allowing it for the session (`a`), the workspace (`w`) or always means the same thing is not asked again there, whichever rule or model answer would cause the card. The card says what the longer answers cover: commands that start with the same two words, exactly this command, a website, a file, or a tool with its target. Your `never-run` rules, your deny rules, `off`, and the rule about naming the path of a deletion still win. Rules are kept in SQLite (`permission_rules`); see or revoke them anytime in `/permissions` or `/rules`.
+- **Remembered Rules**: Allowing something once (`y`) counts for that one time. Allowing it for the session (`a`), the workspace (`w`) or always (`A`) means the same thing is not asked again there, whichever rule or model answer would cause the card. The card says what the longer answers cover: commands that start with the same two words, exactly this command, a website, a file, or a tool with its target. Your `never-run` rules, your deny rules, `off`, and the rule about naming the path of a deletion still win. Rules are kept in SQLite (`permission_rules`); see or revoke them anytime in `/permissions` or `/rules`. They apply to GoodVibes' own agent. A card of another agent program offers the answers that program takes, and the program keeps them itself.
 - **Policy Diagnostics**: Run `goodvibes doctor explain "<tool or command>"` to inspect how `PolicyGate` classifies a specific call.
 
 ---

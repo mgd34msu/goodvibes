@@ -628,7 +628,7 @@ describe('Subscription OAuth hygiene and createSecretBackedEnv Proxy traps', () 
     const mcpClients = new Map();
     const pendingMcpOAuthFlows = new Map();
     const daemonCtx = {
-      sink: { db, isClosed: () => false },
+      sink: { db, isClosed: () => false, listApprovals: () => [] },
       policy: { requiresOsContainment: () => false },
       engine: {},
       secrets,

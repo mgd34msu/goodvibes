@@ -70,11 +70,15 @@ export interface DiffLine {
   readonly newLine?: number | undefined;
 }
 
-/** Read unified-diff text line by line. Hunk lengths tell a removed `-- x` from a file header. */
+/**
+ * Read unified-diff text line by line. Hunk lengths tell a removed `-- x` from a file header. A hunk that has lines and
+ * begins at 0 is somewhere in the file, nobody knows where: its lines have no numbers.
+ */
 export function parseDiffLines(lines: readonly string[]): DiffLine[] {
   const out: DiffLine[] = [];
-  let oldLine = 0;
-  let newLine = 0;
+  let oldLine = Number.NaN;
+  let newLine = Number.NaN;
+  const known = (line: number): number | undefined => (Number.isNaN(line) ? undefined : line);
   let oldLeft = 0;
   let newLeft = 0;
   for (const line of lines) {
@@ -82,15 +86,15 @@ export function parseDiffLines(lines: readonly string[]): DiffLine[] {
       const mark = line[0];
       const text = line.slice(1);
       if (mark === '+') {
-        out.push({ kind: 'added', text, newLine });
+        out.push({ kind: 'added', text, newLine: known(newLine) });
         newLine += 1;
         newLeft -= 1;
       } else if (mark === '-') {
-        out.push({ kind: 'removed', text, oldLine });
+        out.push({ kind: 'removed', text, oldLine: known(oldLine) });
         oldLine += 1;
         oldLeft -= 1;
       } else if (mark !== '\\') {
-        out.push({ kind: 'context', text, oldLine, newLine });
+        out.push({ kind: 'context', text, oldLine: known(oldLine), newLine: known(newLine) });
         oldLine += 1;
         newLine += 1;
         oldLeft -= 1;
@@ -100,8 +104,8 @@ export function parseDiffLines(lines: readonly string[]): DiffLine[] {
     }
     const hunk = HUNK_RE.exec(line);
     if (hunk) {
-      oldLine = Number(hunk[1]);
-      newLine = Number(hunk[3]);
+      oldLine = Number(hunk[1]) || Number.NaN;
+      newLine = Number(hunk[3]) || Number.NaN;
       oldLeft = hunk[2] === undefined ? 1 : Number(hunk[2]);
       newLeft = hunk[4] === undefined ? 1 : Number(hunk[4]);
       out.push({ kind: 'hunk', text: '' });
@@ -196,7 +200,7 @@ const CONTEXT_LINES = 3;
 
 /**
  * Unified-diff hunks from one text to another, empty when nothing changed. `firstLine` is where in its file the text
- * starts. `mask` takes out of a whole text what must not be shown, line for line, so a change to just that is still seen.
+ * starts, 0 when that is not known. `mask` takes out of a whole text what must not be shown, line for line, so a change to just that is still seen.
  */
 export function diffText(before: string, after: string, firstLine = 1, mask?: (text: string) => string): string {
   const context = CONTEXT_LINES;
@@ -258,7 +262,7 @@ export function diffText(before: string, after: string, firstLine = 1, mask?: (t
     const lenA = atA - fromA;
     const lenB = atB - fromB;
     // A side with no lines names the line before it.
-    const at1 = (from0: number, len: number): number => from0 + firstLine - (len > 0 ? 0 : 1);
+    const at1 = (from0: number, len: number): number => (firstLine === 0 ? 0 : from0 + firstLine - (len > 0 ? 0 : 1));
     out.push(`@@ -${at1(fromA, lenA)},${lenA} +${at1(fromB, lenB)},${lenB} @@`, ...body);
   }
   return out.join('\n');

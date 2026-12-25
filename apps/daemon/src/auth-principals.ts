@@ -627,6 +627,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.update',
   'session.delete',
   'session.rewind',
+  'session.commands',
   'session.compact',
   'session.contextEdit',
   'session.export',

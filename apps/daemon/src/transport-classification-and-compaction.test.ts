@@ -672,16 +672,17 @@ describe('regressions', () => {
       unsubSettings();
       expect(importRes.ok).toBe(true);
 
-      // permissions.mode & autonomy.level synced, external driver evicted, settings.updated emitted
+      // permissions.mode & autonomy.level synced, settings.updated emitted; the program is left as it is until the next message
       expect(daemon.sink.getSetting('permissions.mode', 'jev-decides')).toBe('plan');
       expect(daemon.sink.getSetting<string | null>('autonomy.level', null)).toBe('off');
-      expect(extStopCount).toBe(1);
+      expect(extStopCount).toBe(0);
       expect(settingsEvents).toEqual([{ permissionMode: 'plan', autonomyLevel: 'off' }]);
 
       // Next turn spawns a fresh external DriverSession with the imported 'plan' permission mode
       const done2 = waitTurnDone(sess.id);
       await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'turn 2' });
       expect(await done2).toBe('turn.completed');
+      expect(extStopCount).toBe(1);
       expect(extStartCount).toBe(2);
       expect(startedModes).toEqual(['jev-decides', 'plan']);
     } finally {

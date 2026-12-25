@@ -33,6 +33,7 @@ import {
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './programs.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './message-parts.ts';
@@ -165,6 +166,29 @@ export function gvError(
 // Single Canonical Event Protocol (Cursor-Resumable Delta Stream)
 // ---------------------------------------------------------------------------
 
+/** What the program expects the user to say after a reply. It is not stored, and holds until the next message. */
+export const NextMessageSuggestionSchema = z.object({
+  /** The reply it follows. */
+  messageId: z.string(),
+  /** Empty when the program has taken it back. */
+  text: z.string(),
+});
+export type NextMessageSuggestion = z.infer<typeof NextMessageSuggestionSchema>;
+
+/** What the outside program of a session does beside its reply. It is not stored. */
+export const ProgramActivitySchema = z.object({
+  /** The user has pressed Stop and the program has not ended yet. Another Stop ends it at once. */
+  isStopping: z.boolean(),
+  /** What it goes on with after its reply, until that is done. */
+  background: z.object({
+    /** The program's name. */
+    program: z.string(),
+    /** The names of that work; none when the program does not give any. */
+    work: z.array(z.string()),
+  }).optional(),
+});
+export type ProgramActivity = z.infer<typeof ProgramActivitySchema>;
+
 export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.upserted'), project: ProjectRecordSchema }),
   z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
@@ -181,6 +205,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
   z.object({ type: z.literal('session.noted'), note: SessionNoteSchema }),
+  z.object({ type: z.literal('session.suggested'), sessionId: z.string(), suggestion: NextMessageSuggestionSchema }),
+  z.object({ type: z.literal('session.activity'), sessionId: z.string(), activity: ProgramActivitySchema }),
   z.object({ type: z.literal('queue.enqueued'), item: QueuedMessageRecordSchema }),
   z.object({ type: z.literal('queue.edited'), sessionId: z.string(), itemId: z.string(), content: z.string() }),
   z.object({ type: z.literal('queue.deleted'), sessionId: z.string(), itemId: z.string() }),
@@ -331,6 +357,9 @@ export const SessionDetailSnapshotSchema = z.object({
   notes: z.array(SessionNoteSchema).optional(),
   /** How many messages come before these, when only a part of the session was asked for. */
   olderMessages: z.number().int().positive().optional(),
+  suggestion: NextMessageSuggestionSchema.optional(),
+  /** Absent when its program does nothing beside its reply. */
+  activity: ProgramActivitySchema.optional(),
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
 
@@ -370,6 +399,8 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'session.deleted':
     case 'session.rewound':
     case 'session.noted':
+    case 'session.suggested':
+    case 'session.activity':
     case 'message.upserted':
       return 'session';
     case 'queue.enqueued':

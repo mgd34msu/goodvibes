@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { FolderGit2, GitBranch, PauseCircle, Plus, RefreshCw, Send, Sparkles, Trash2 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { PROGRAM_NAMES } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
@@ -109,6 +110,10 @@ export function SessionTreeAndWorkspacesPanel(props: SessionTreeAndWorkspacesPan
     ? effectiveState?.sessions.find((s) => s.id === activeSessionId)
     : undefined;
   const workspaceRoots = activeSession?.workspaceRoots ?? [];
+  // Another program decides for itself what it changes: the mark is only passed to it.
+  const readOnlyTitle = activeSession && activeSession.driverId !== 'native'
+    ? `Passed to ${PROGRAM_NAMES[activeSession.driverId]} as an instruction. ${PROGRAM_NAMES[activeSession.driverId].replace(/^the /, 'The ')} decides.`
+    : undefined;
   const suspension = activeSessionId ? effectiveState?.suspendedBySession?.[activeSessionId] : undefined;
   const lastSignal = activeSessionId ? effectiveState?.lastSignalBySession?.[activeSessionId] : undefined;
   const checkpoints = activeSessionId ? (effectiveState?.checkpointsBySession[activeSessionId] ?? []) : [];
@@ -170,7 +175,7 @@ export function SessionTreeAndWorkspacesPanel(props: SessionTreeAndWorkspacesPan
                   <code className="gv-mono">{root.path}</code>
                   <div className="gv-row-wrap" style={{ gap: 4, marginTop: 2 }}>
                     <span className="gv-pill">{root.role}</span>
-                    {root.readOnly && <span className="gv-pill">read-only</span>}
+                    {root.readOnly && <span className="gv-pill" title={readOnlyTitle}>read-only</span>}
                     {root.branchName && <span className="gv-pill">{root.branchName}</span>}
                     {root.projectId && <span className="gv-pill">{root.projectId}</span>}
                   </div>
@@ -216,7 +221,7 @@ export function SessionTreeAndWorkspacesPanel(props: SessionTreeAndWorkspacesPan
             value={attachProjectId}
             onChange={(e) => setAttachProjectId(e.target.value)}
           />
-          <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
+          <label className="gv-row" style={{ gap: 4, fontSize: 12 }} title={readOnlyTitle}>
             <input
               type="checkbox"
               checked={attachReadOnly}

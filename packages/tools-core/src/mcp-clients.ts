@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
@@ -176,7 +177,7 @@ export const MAX_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
 export const MAX_POST_SSE_RESUME_ATTEMPTS = 2;
 
-const CLIENT_INFO = { name: 'GoodVibes', version: '4.3.0' } as const;
+const CLIENT_INFO = { name: 'GoodVibes', version: GOODVIBES_VERSION } as const;
 
 function computeToolsDigest(tools: ReadonlyArray<PinnableMcpTool>): string {
   const canonical = [...tools]

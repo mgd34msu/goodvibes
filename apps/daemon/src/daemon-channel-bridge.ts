@@ -35,6 +35,7 @@ import type {
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
+import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
@@ -95,6 +96,7 @@ export function createDaemonChannelBridge(deps: {
   readonly live: DaemonLiveServices;
   readonly daemonShutdownAbort: AbortController;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
+  readonly idleDriverSessions: IdleDriverSessions;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly sessionCwdCache: Map<string, string>;
   readonly pausedFleetSessions: Set<string>;
@@ -151,6 +153,7 @@ export function createDaemonChannelBridge(deps: {
     live,
     daemonShutdownAbort,
     activeDriverSessions,
+    idleDriverSessions,
     sessionMutationLocks,
     sessionCwdCache,
     pausedFleetSessions,
@@ -501,8 +504,7 @@ export function createDaemonChannelBridge(deps: {
     lockOutsideSession(session.id, msg);
     policy.taintLedger.recordRead(session.id, 'channel', msg.channelId, `${msg.sender}\n${msg.text}`);
     if (cached && (securityBoundaryChanged || (session.status === 'idle' && !session.activeTurnId))) {
-      activeDriverSessions.delete(session.id);
-      await cached.session.stop().catch(() => {});
+      await idleDriverSessions.close(session.id, cached);
     }
   };
 

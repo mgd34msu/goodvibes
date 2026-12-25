@@ -175,6 +175,7 @@ export function createDaemonExecutionRuntime(
   const acpRegistry = new DynamicAcpRegistry({
     policy: () => daemon.managedPolicy,
     requireOsContainment: () => daemon.policy.requiresOsContainment(),
+    stateDir: daemon.dataDir,
     includeFirstPartyAdapters: true,
   });
 
@@ -191,7 +192,7 @@ export function createDaemonExecutionRuntime(
           source: rec.sourceUrl ? 'registry' : 'custom',
         });
       } catch {
-        // Ignore persisted entries now blocked by ManagedPolicy or Antigravity blocklist
+        // Ignore persisted entries now blocked by ManagedPolicy
       }
     }
   };
@@ -460,7 +461,7 @@ export function createDaemonExecutionRuntime(
 
     // If this turn produced a multi-repo checkpoint group, perform atomic two-phase restore across ALL repos
     const firstWithGroup = matchingTurnCps.find((c) => Boolean(c.groupId));
-    const groupCps = firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
+    const groupCps =firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
     const targetCps = groupCps.length > 1 ? groupCps : [matchingTurnCps[0]!];
     const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
     for (const cp of targetCps) entries.push(...(await placesOf(cp)));
@@ -471,7 +472,6 @@ export function createDaemonExecutionRuntime(
       const restored = await restoreMultiRepoCheckpointGroup({
         groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id,
         entries,
-        forceFilesystemOnly: true,
         requireOsContainment: requireOs,
       });
       return {
@@ -484,7 +484,6 @@ export function createDaemonExecutionRuntime(
     const restoreRes = await restoreHiddenCheckpoint({
       cwd: entries[0]!.cwd,
       checkpoint: entries[0]!.checkpoint,
-      forceFilesystemOnly: true,
       requireOsContainment: requireOs,
     });
     return {

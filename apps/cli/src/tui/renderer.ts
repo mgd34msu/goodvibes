@@ -8,7 +8,9 @@ import {
   type QueuedMessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
+import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
 import { redactLocalText } from '@goodvibes/redaction';
+import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
   detectRasterImageMagicFromBase64,
@@ -184,13 +186,19 @@ function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number):
 export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme()): string {
   const width = getTerminalWidth();
   const innerW = Math.max(24, width - 4);
-  const title = '─ Approval Required ';
+  const title = approval.askedBy ? `─ ${sanitizeDisplayText(approval.askedBy)} asks ` : '─ Approval Required ';
   const border = ansiWrap(theme.warning, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`);
   const footer = ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`);
   const safeToolName = sanitizeDisplayText(approval.toolName);
   const safeRiskClass = sanitizeDisplayText(approval.riskClass);
   const headerLine = `│ ${ansiWrap(theme.warning, `[${safeRiskClass}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeRiskClass.length - 4)))}`;
-  const summaryWrapped = wrapApprovalTextLines(approval.summary, innerW, 8);
+  // A question card lists its first question; the next ones follow as each is answered.
+  const question = approval.questions?.[0];
+  const summaryWrapped = wrapApprovalTextLines(
+    question ? formatQuestionLines(question, 0, approval.questions!.length).join('\n') : approval.summary,
+    innerW,
+    question ? 40 : 8,
+  );
   const summaryLines = summaryWrapped.lines.map((line) => `│ ${line}`);
   if (summaryWrapped.truncated) {
     summaryLines.push(`│ ${ansiWrap(theme.muted, '… (summary truncated)')}`);
@@ -198,12 +206,21 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const summaryBlock = summaryLines.join('\n');
   let detailBlock = '';
   if (approval.detail && approval.detail.trim().length > 0) {
-    const detailWrapped = wrapApprovalTextLines(approval.detail, innerW, 20);
+    const labelled = approval.detailKind
+      ? `${approvalDetailLabel(approval.detailKind)}: ${approval.detail}`
+      : approval.detail;
+    const detailWrapped = wrapApprovalTextLines(labelled, innerW, 20);
     const detailLines = detailWrapped.lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`);
     if (detailWrapped.truncated) {
       detailLines.push(`│ ${ansiWrap(theme.muted, '… (detail truncated)')}`);
     }
     detailBlock = `${detailLines.join('\n')}\n`;
+  }
+  for (const extra of [
+    ...(approval.folder ? [`Folder: ${approval.folder}`] : []),
+    ...(approval.reason ? [`Reason: ${approval.reason}`] : []),
+  ]) {
+    detailBlock += `${wrapApprovalTextLines(extra, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`;
   }
   let networkBlock = '';
   const destSuffix = approval.detectedDestinations && approval.detectedDestinations.length > 0
@@ -224,7 +241,14 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
     ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
     : '';
   const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
-  const keys = `│ [${ansiWrap(theme.success, 'y')}] ${onceLabel}  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (instant keypress)`;
+  const choices = approvalChoices(approval);
+  const keys = question ? `│ ${QUESTION_HINT}` : `│ ${[
+    ...(choices.includes('once') ? [`[${ansiWrap(theme.success, 'y')}] ${onceLabel}`] : []),
+    ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] session`] : []),
+    ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] workspace`] : []),
+    ...(choices.includes('always') ? [`[${ansiWrap(theme.accent, 'A')}] always`] : []),
+    `[${ansiWrap(theme.danger, 'n')}] deny`,
+  ].join('  ')}  (instant keypress)`;
   return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;
 }
 

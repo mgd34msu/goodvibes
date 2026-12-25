@@ -15,6 +15,27 @@ export interface BuiltinProviderSpec {
   readonly localOnly?: boolean | undefined;
 }
 
+/** A provider as it stands on this machine: whether it has a key or a sign-in, and for a subscription whose. */
+export type ProviderWithStatus = BuiltinProviderSpec & {
+  readonly configured: boolean;
+  /** Tells a subscription's accounts apart, so the list of one is never shown for another. */
+  readonly account?: string | undefined;
+};
+
+/**
+ * Subscriptions. Their models are the ones the service lists for the signed-in account and nothing else,
+ * so they carry no built-in names.
+ */
+export const SUBSCRIPTION_PROVIDERS: ReadonlySet<string> = new Set([
+  'openai-codex',
+  'github-copilot',
+  'qwen-token-plan',
+  'xiaomi-token-plan',
+  'zai-coding',
+  'kimi-code',
+  'opencode-go',
+]);
+
 export interface ModelPricing {
   readonly inputPerMillionUsd: number;
   readonly outputPerMillionUsd: number;
@@ -36,7 +57,7 @@ export const REASONING_BUDGET_TOKENS: Readonly<Record<ReasoningEffort, number>> 
  */
 export const BUILTIN_PROVIDERS: readonly BuiltinProviderSpec[] = [
   { id: 'openai', displayName: 'OpenAI', protocol: 'openai', defaultBaseUrl: 'https://api.openai.com/v1', baseUrlEnv: 'OPENAI_BASE_URL', apiKeyEnv: 'OPENAI_API_KEY', defaultModels: ['openai/gpt-5.4', 'openai/gpt-4.1', 'openai/o4-mini'] },
-  { id: 'openai-codex', displayName: 'OpenAI ChatGPT / Codex Subscription', protocol: 'openai', defaultBaseUrl: 'https://chatgpt.com/backend-api/codex', baseUrlEnv: 'OPENAI_CODEX_BASE_URL', apiKeyEnv: 'OPENAI_CODEX_ACCESS_TOKEN', defaultModels: ['openai-codex/gpt-5.4', 'openai-codex/gpt-5.3-codex'] },
+  { id: 'openai-codex', displayName: 'OpenAI ChatGPT / Codex Subscription', protocol: 'openai', defaultBaseUrl: 'https://chatgpt.com/backend-api/codex', baseUrlEnv: 'OPENAI_CODEX_BASE_URL', apiKeyEnv: 'OPENAI_CODEX_ACCESS_TOKEN', defaultModels: [] },
   { id: 'anthropic', displayName: 'Anthropic', protocol: 'anthropic', defaultBaseUrl: 'https://api.anthropic.com', baseUrlEnv: 'ANTHROPIC_BASE_URL', apiKeyEnv: 'ANTHROPIC_API_KEY', defaultModels: ['anthropic/claude-opus-4-6', 'anthropic/claude-sonnet-4-6', 'anthropic/claude-haiku-4-5'] },
   { id: 'google', displayName: 'Google Gemini', protocol: 'gemini', defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta', baseUrlEnv: 'GEMINI_BASE_URL', apiKeyEnv: 'GEMINI_API_KEY', altApiKeyEnv: 'GOOGLE_API_KEY', defaultModels: ['google/gemini-2.5-pro', 'google/gemini-2.5-flash'] },
   { id: 'openrouter', displayName: 'OpenRouter', protocol: 'openai', defaultBaseUrl: 'https://openrouter.ai/api/v1', baseUrlEnv: 'OPENROUTER_BASE_URL', apiKeyEnv: 'OPENROUTER_API_KEY', defaultModels: ['openrouter/auto', 'openrouter/anthropic/claude-sonnet-4'] },
@@ -45,7 +66,7 @@ export const BUILTIN_PROVIDERS: readonly BuiltinProviderSpec[] = [
   { id: 'lm-studio', displayName: 'LM Studio (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:1234/v1', baseUrlEnv: 'LM_STUDIO_BASE_URL', apiKeyEnv: 'LM_STUDIO_API_KEY', defaultModels: ['lm-studio/local-model'], localOnly: true },
   { id: 'llama-cpp', displayName: 'llama.cpp Server (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:8080/v1', baseUrlEnv: 'LLAMA_CPP_BASE_URL', apiKeyEnv: 'LLAMA_CPP_API_KEY', defaultModels: ['llama-cpp/local-model'], localOnly: true },
   { id: 'vllm', displayName: 'vLLM (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:8000/v1', baseUrlEnv: 'VLLM_BASE_URL', apiKeyEnv: 'VLLM_API_KEY', defaultModels: ['vllm/default'], localOnly: true },
-  { id: 'github-copilot', displayName: 'GitHub Copilot', protocol: 'openai', defaultBaseUrl: 'https://api.githubcopilot.com', baseUrlEnv: 'GITHUB_COPILOT_BASE_URL', apiKeyEnv: 'GITHUB_COPILOT_TOKEN', altApiKeyEnv: 'COPILOT_GITHUB_TOKEN', defaultModels: ['github-copilot/gpt-4.1', 'github-copilot/claude-sonnet-4'] },
+  { id: 'github-copilot', displayName: 'GitHub Copilot', protocol: 'openai', defaultBaseUrl: 'https://api.githubcopilot.com', baseUrlEnv: 'GITHUB_COPILOT_BASE_URL', apiKeyEnv: 'GITHUB_COPILOT_TOKEN', altApiKeyEnv: 'COPILOT_GITHUB_TOKEN', defaultModels: [] },
   { id: 'amazon-bedrock', displayName: 'Amazon Bedrock (Anthropic Messages)', protocol: 'anthropic', defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com', baseUrlEnv: 'BEDROCK_BASE_URL', apiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', defaultModels: ['amazon-bedrock/anthropic.claude-sonnet-4'] },
   { id: 'amazon-bedrock-mantle', displayName: 'Amazon Bedrock Mantle', protocol: 'openai', defaultBaseUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', baseUrlEnv: 'BEDROCK_MANTLE_BASE_URL', apiKeyEnv: 'BEDROCK_MANTLE_API_KEY', altApiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', defaultModels: ['amazon-bedrock-mantle/claude-sonnet-4'] },
   { id: 'anthropic-vertex', displayName: 'Anthropic on Google Vertex', protocol: 'anthropic', defaultBaseUrl: 'https://aiplatform.googleapis.com/v1', baseUrlEnv: 'ANTHROPIC_VERTEX_BASE_URL', apiKeyEnv: 'GOOGLE_VERTEX_ACCESS_TOKEN', defaultModels: ['anthropic-vertex/claude-sonnet-4'] },
@@ -61,12 +82,12 @@ export const BUILTIN_PROVIDERS: readonly BuiltinProviderSpec[] = [
   { id: 'cohere', displayName: 'Cohere', protocol: 'openai', defaultBaseUrl: 'https://api.cohere.ai/compatibility/v1', baseUrlEnv: 'COHERE_BASE_URL', apiKeyEnv: 'COHERE_API_KEY', defaultModels: ['cohere/command-a-03-2025'] },
   { id: 'sambanova', displayName: 'SambaNova', protocol: 'openai', defaultBaseUrl: 'https://api.sambanova.ai/v1', baseUrlEnv: 'SAMBANOVA_BASE_URL', apiKeyEnv: 'SAMBANOVA_API_KEY', defaultModels: ['sambanova/DeepSeek-R1'] },
   { id: 'moonshot', displayName: 'Moonshot AI (Kimi)', protocol: 'openai', defaultBaseUrl: 'https://api.moonshot.ai/v1', baseUrlEnv: 'MOONSHOT_BASE_URL', apiKeyEnv: 'MOONSHOT_API_KEY', defaultModels: ['moonshot/kimi-k2'] },
-  { id: 'kimi-code', displayName: 'Kimi Code', protocol: 'openai', defaultBaseUrl: 'https://api.kimi.com/coding/v1', baseUrlEnv: 'KIMI_CODE_BASE_URL', apiKeyEnv: 'KIMI_CODE_API_KEY', defaultModels: ['kimi-code/kimi-for-coding'] },
+  { id: 'kimi-code', displayName: 'Kimi Code', protocol: 'openai', defaultBaseUrl: 'https://api.kimi.com/coding/v1', baseUrlEnv: 'KIMI_CODE_BASE_URL', apiKeyEnv: 'KIMI_CODE_API_KEY', defaultModels: [] },
   { id: 'qwen', displayName: 'Qwen (DashScope)', protocol: 'openai', defaultBaseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', baseUrlEnv: 'QWEN_BASE_URL', apiKeyEnv: 'DASHSCOPE_API_KEY', defaultModels: ['qwen/qwen3-coder-plus'] },
-  { id: 'qwen-token-plan', displayName: 'Qwen Token Plan', protocol: 'openai', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', baseUrlEnv: 'QWEN_TOKEN_PLAN_BASE_URL', apiKeyEnv: 'QWEN_TOKEN_PLAN_API_KEY', defaultModels: ['qwen-token-plan/qwen3-coder-plus'] },
+  { id: 'qwen-token-plan', displayName: 'Qwen Token Plan', protocol: 'openai', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', baseUrlEnv: 'QWEN_TOKEN_PLAN_BASE_URL', apiKeyEnv: 'QWEN_TOKEN_PLAN_API_KEY', defaultModels: [] },
   { id: 'minimax', displayName: 'MiniMax', protocol: 'openai', defaultBaseUrl: 'https://api.minimax.io/v1', baseUrlEnv: 'MINIMAX_BASE_URL', apiKeyEnv: 'MINIMAX_API_KEY', defaultModels: ['minimax/MiniMax-M1'] },
   { id: 'zai', displayName: 'Z.ai (GLM)', protocol: 'openai', defaultBaseUrl: 'https://api.z.ai/api/paas/v4', baseUrlEnv: 'ZAI_BASE_URL', apiKeyEnv: 'ZAI_API_KEY', defaultModels: ['zai/glm-4.5'] },
-  { id: 'zai-coding', displayName: 'Z.ai Coding', protocol: 'openai', defaultBaseUrl: 'https://api.z.ai/api/coding/paas/v4', baseUrlEnv: 'ZAI_CODING_BASE_URL', apiKeyEnv: 'ZAI_CODING_API_KEY', defaultModels: ['zai-coding/glm-4.5'] },
+  { id: 'zai-coding', displayName: 'Z.ai Coding', protocol: 'openai', defaultBaseUrl: 'https://api.z.ai/api/coding/paas/v4', baseUrlEnv: 'ZAI_CODING_BASE_URL', apiKeyEnv: 'ZAI_CODING_API_KEY', defaultModels: [] },
   { id: 'venice', displayName: 'Venice AI', protocol: 'openai', defaultBaseUrl: 'https://api.venice.ai/api/v1', baseUrlEnv: 'VENICE_BASE_URL', apiKeyEnv: 'VENICE_API_KEY', defaultModels: ['venice/llama-3.3-70b'] },
   { id: 'huggingface', displayName: 'Hugging Face Router', protocol: 'openai', defaultBaseUrl: 'https://router.huggingface.co/v1', baseUrlEnv: 'HF_BASE_URL', apiKeyEnv: 'HF_TOKEN', defaultModels: ['huggingface/Qwen/Qwen2.5-Coder-32B-Instruct'] },
   { id: 'nvidia', displayName: 'NVIDIA NIM', protocol: 'openai', defaultBaseUrl: 'https://integrate.api.nvidia.com/v1', baseUrlEnv: 'NVIDIA_BASE_URL', apiKeyEnv: 'NVIDIA_API_KEY', defaultModels: ['nvidia/deepseek-ai/deepseek-r1'] },
@@ -76,7 +97,7 @@ export const BUILTIN_PROVIDERS: readonly BuiltinProviderSpec[] = [
   { id: 'vercel-ai-gateway', displayName: 'Vercel AI Gateway', protocol: 'openai', defaultBaseUrl: 'https://ai-gateway.vercel.sh/v1', baseUrlEnv: 'VERCEL_AI_GATEWAY_URL', apiKeyEnv: 'AI_GATEWAY_API_KEY', defaultModels: ['vercel-ai-gateway/anthropic/claude-sonnet-4'] },
   { id: 'copilot-proxy', displayName: 'Copilot Proxy', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:4141/v1', baseUrlEnv: 'COPILOT_PROXY_BASE_URL', apiKeyEnv: 'COPILOT_PROXY_API_KEY', defaultModels: ['copilot-proxy/gpt-4.1'] },
   { id: 'opencode-zen', displayName: 'OpenCode Zen', protocol: 'openai', defaultBaseUrl: 'https://opencode.ai/zen/v1', baseUrlEnv: 'OPENCODE_ZEN_BASE_URL', apiKeyEnv: 'OPENCODE_API_KEY', defaultModels: ['opencode-zen/big-pickle'] },
-  { id: 'opencode-go', displayName: 'OpenCode Go', protocol: 'openai', defaultBaseUrl: 'https://opencode.ai/go/v1', baseUrlEnv: 'OPENCODE_GO_BASE_URL', apiKeyEnv: 'OPENCODE_API_KEY', defaultModels: ['opencode-go/default'] },
+  { id: 'opencode-go', displayName: 'OpenCode Go', protocol: 'openai', defaultBaseUrl: 'https://opencode.ai/inference/go/openai/v1', baseUrlEnv: 'OPENCODE_GO_BASE_URL', apiKeyEnv: 'OPENCODE_API_KEY', defaultModels: [] },
   { id: 'sglang', displayName: 'SGLang (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:30000/v1', baseUrlEnv: 'SGLANG_BASE_URL', apiKeyEnv: 'SGLANG_API_KEY', defaultModels: ['sglang/default'], localOnly: true },
   { id: 'stepfun', displayName: 'StepFun', protocol: 'openai', defaultBaseUrl: 'https://api.stepfun.com/v1', baseUrlEnv: 'STEPFUN_BASE_URL', apiKeyEnv: 'STEPFUN_API_KEY', defaultModels: ['stepfun/step-2-16k'] },
   { id: 'volcengine', displayName: 'Volcengine Ark', protocol: 'openai', defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3', baseUrlEnv: 'VOLCENGINE_BASE_URL', apiKeyEnv: 'VOLCENGINE_API_KEY', defaultModels: ['volcengine/doubao-pro'] },
@@ -86,7 +107,7 @@ export const BUILTIN_PROVIDERS: readonly BuiltinProviderSpec[] = [
   { id: 'llm7', displayName: 'LLM7', protocol: 'openai', defaultBaseUrl: 'https://api.llm7.io/v1', baseUrlEnv: 'LLM7_BASE_URL', apiKeyEnv: 'LLM7_API_KEY', defaultModels: ['llm7/default'] },
   { id: 'synthetic', displayName: 'Synthetic', protocol: 'openai', defaultBaseUrl: 'https://api.synthetic.new/openai/v1', baseUrlEnv: 'SYNTHETIC_BASE_URL', apiKeyEnv: 'SYNTHETIC_API_KEY', defaultModels: ['synthetic/hf:deepseek-ai/DeepSeek-V3'] },
   { id: 'xiaomi', displayName: 'Xiaomi MiMo', protocol: 'openai', defaultBaseUrl: 'https://api.xiaomimimo.com/v1', baseUrlEnv: 'XIAOMI_BASE_URL', apiKeyEnv: 'XIAOMI_API_KEY', defaultModels: ['xiaomi/mimo-v2'] },
-  { id: 'xiaomi-token-plan', displayName: 'Xiaomi Token Plan', protocol: 'openai', defaultBaseUrl: 'https://api.xiaomimimo.com/v1', baseUrlEnv: 'XIAOMI_TOKEN_PLAN_BASE_URL', apiKeyEnv: 'XIAOMI_TOKEN_PLAN_API_KEY', altApiKeyEnv: 'XIAOMI_API_KEY', defaultModels: ['xiaomi-token-plan/mimo-v2'] },
+  { id: 'xiaomi-token-plan', displayName: 'Xiaomi Token Plan', protocol: 'openai', defaultBaseUrl: 'https://api.xiaomimimo.com/v1', baseUrlEnv: 'XIAOMI_TOKEN_PLAN_BASE_URL', apiKeyEnv: 'XIAOMI_TOKEN_PLAN_API_KEY', altApiKeyEnv: 'XIAOMI_API_KEY', defaultModels: [] },
   { id: 'zenmux', displayName: 'ZenMux', protocol: 'openai', defaultBaseUrl: 'https://zenmux.ai/api/v1', baseUrlEnv: 'ZENMUX_BASE_URL', apiKeyEnv: 'ZENMUX_API_KEY', defaultModels: ['zenmux/auto'] },
   { id: 'zenmux-anthropic', displayName: 'ZenMux Anthropic', protocol: 'anthropic', defaultBaseUrl: 'https://zenmux.ai/api/anthropic', baseUrlEnv: 'ZENMUX_ANTHROPIC_BASE_URL', apiKeyEnv: 'ZENMUX_API_KEY', defaultModels: ['zenmux-anthropic/claude-sonnet-4'] },
 ];

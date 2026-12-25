@@ -75,7 +75,7 @@ function createPipeSubprocess(hostHandler: Parameters<typeof createAcpStdioHost>
 }
 
 describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection Party', () => {
-  test('wellFormedPermissionOptions and permissionOutcomeFor never widen one-shot approvals and fail closed on ambiguity', () => {
+  test('wellFormedPermissionOptions and permissionOutcomeFor answer with the option of the asked kind, never a wider one', () => {
     expect(wellFormedPermissionOptions([])).toBeNull();
     expect(wellFormedPermissionOptions([{ optionId: 'dup', kind: 'allow_once' }, { optionId: 'dup', kind: 'reject_once' }])).toBeNull();
     expect(wellFormedPermissionOptions([{ optionId: 'bad', kind: 'invalid_kind' }])).toBeNull();
@@ -85,9 +85,8 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(permissionOutcomeFor(opts, { approved: true, scope: 'once' })).toEqual({
       outcome: { outcome: 'selected', optionId: 'allow-once' },
     });
-    // H7: Even for session/workspace/always scopes, external ACP agents MUST ONLY receive `allow_once`
     expect(permissionOutcomeFor(opts, { approved: true, scope: 'session' })).toEqual({
-      outcome: { outcome: 'selected', optionId: 'allow-once' },
+      outcome: { outcome: 'selected', optionId: 'allow-always' },
     });
     expect(permissionOutcomeFor(opts, { approved: false, scope: 'once' })).toEqual({
       outcome: { outcome: 'selected', optionId: 'reject-once' },
@@ -105,13 +104,13 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
       outcome: { outcome: 'cancelled' },
     });
 
-    // Ambiguous duplicate kind -> cancelled
+    // Of two options of one kind the first is taken
     const dupKinds = wellFormedPermissionOptions([
       { optionId: 'a1', name: 'A1', kind: 'allow_once' },
       { optionId: 'a2', name: 'A2', kind: 'allow_once' },
     ])!;
     expect(permissionOutcomeFor(dupKinds, { approved: true, scope: 'once' })).toEqual({
-      outcome: { outcome: 'cancelled' },
+      outcome: { outcome: 'selected', optionId: 'a1' },
     });
   });
 
@@ -120,9 +119,9 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     const wire = new AcpPermissionWire({ maxPending: 2, onRefused: (r) => refused.push(r) });
 
     // Duplicate rpcId invalidates BOTH prior AND colliding ask (fail-closed against ask-swap races!)
-    const handle1 = wire.observeIncoming('req-1', 'tc-1');
+    const handle1 = wire.observeIncoming('req-1');
     expect(handle1.signal.aborted).toBe(false);
-    const handle1Dup = wire.observeIncoming('req-1', 'tc-1b');
+    const handle1Dup = wire.observeIncoming('req-1');
     expect(handle1.signal.aborted).toBe(true);
     expect(handle1Dup.signal.aborted).toBe(true);
     expect(wire.pendingCount).toBe(0);
@@ -140,15 +139,8 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(dupWrite.sent).toBe(true);
     expect(dupWrite.cancelledByFence).toBe(true);
 
-    // Duplicate toolCallId with distinct rpcId also invalidates BOTH & evicts byId slot (no capacity leak!)
-    const hToolA = wire.observeIncoming('req-ta', 'shared-tc');
-    const hToolB = wire.observeIncoming('req-tb', 'shared-tc');
-    expect(hToolA.signal.aborted).toBe(true);
-    expect(hToolB.signal.aborted).toBe(true);
-    expect(wire.pendingCount).toBe(0);
-
     // Valid bound decision on a clean handle writes cleanly, replay is blocked
-    const hClean = wire.observeIncoming('req-clean', 'tc-clean');
+    const hClean = wire.observeIncoming('req-clean');
     const resp = { outcome: { outcome: 'selected' as const, optionId: 'allow-once' } };
     hClean.bindDecision(resp, () => true);
     const w1 = hClean.write((f) => frames.push(f), resp);
@@ -158,7 +150,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(replay.sent).toBe(false);
 
     // Unbound / mismatched object gets replaced with cancelled
-    const h2 = wire.observeIncoming('req-2', 'tc-2');
+    const h2 = wire.observeIncoming('req-2');
     const bound = { outcome: { outcome: 'selected' as const, optionId: 'allow-once' } };
     const spoofed = { outcome: { outcome: 'selected' as const, optionId: 'allow-always' } };
     h2.bindDecision(bound);
@@ -167,9 +159,9 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(frames[2]).toEqual({ jsonrpc: '2.0', id: 'req-2', result: { outcome: { outcome: 'cancelled' } } });
 
     // Capacity cap (maxPending = 2) rejects 3rd concurrent ask AND still emits a single cancelled frame so peer never hangs
-    const hCap1 = wire.observeIncoming('cap-1', 'c1');
-    wire.observeIncoming('cap-2', 'c2');
-    const overCap = wire.observeIncoming('cap-3', 'c3');
+    const hCap1 = wire.observeIncoming('cap-1');
+    wire.observeIncoming('cap-2');
+    const overCap = wire.observeIncoming('cap-3');
     expect(overCap.signal.aborted).toBe(true);
     const overCapWrite = overCap.write((f) => frames.push(f));
     expect(overCapWrite.sent).toBe(true);
@@ -291,7 +283,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(getDefaultAcpAgentCommand({})).toEqual(['goodvibes', 'acp']);
 
     // Full bidirectional in-process pipe: AcpAgentDriver <-> createAcpStdioHost
-    const hostPermissionDecisions: Array<{ approved: boolean; scope: string }> = [];
+    const hostPermissionDecisions: Array<{ approved: boolean; scope: string; optionId?: string | undefined }> = [];
     const { proc } = createPipeSubprocess({
       async createSession() { return 'acp_sess_1'; },
       async closeSession() {},
@@ -335,9 +327,9 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
 
     expect(thoughts).toEqual(['Planning edit...']);
     expect(toolEvents).toEqual(['start:tc_1', 'end:tc_1:done']);
-    // H7: Approved ACP permission wire replies are strictly clamped to `allow_once` (scope: 'once'), never `allow_always`
-    expect(hostPermissionDecisions).toEqual([{ approved: true, scope: 'once' }]);
-    expect(res.content).toBe('Processed: Fix bug (approved=true, scope=once)');
+    // A yes for the session reaches the agent as `allow_always`
+    expect(hostPermissionDecisions).toEqual([{ approved: true, scope: 'session', optionId: 'allow-always' }]);
+    expect(res.content).toBe('Processed: Fix bug (approved=true, scope=session)');
 
     // Reject HTTP MCP servers on session/new with JSON-RPC -32602 when unsupported
     const outLines: string[] = [];
@@ -369,10 +361,6 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(unknownResp.error?.code).toBe(-32602);
     expect(unknownResp.error?.message).toContain('Unknown or closed');
     await strictHost.dispose();
-
-    // Generic AcpAgentDriver rejects Antigravity binary when spawned live (must use dedicated Antigravity driver)
-    const agyAcp = new AcpAgentDriver({ command: ['agy', 'acp'] });
-    await expect(agyAcp.startSession({ sessionId: 's_agy', cwd: '/tmp' })).rejects.toThrow(/Antigravity/i);
 
     // AcpAgentDriver propagates non-owner turnInputParty into child env (`GOODVIBES_ACP_STARTED_FOR`)
     let capturedAcpEnv: Record<string, string> = {};
@@ -490,18 +478,19 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     // Regression and security verification tests
     const { AcpPermissionWire } = await import('./permission-wire.ts');
     const wire2 = new AcpPermissionWire();
-    const h1 = wire2.observeIncoming('req-ta', 'shared-tc');
-    const h2 = wire2.observeIncoming('req-tb', 'shared-tc');
+    // Two requests for one tool call are two requests, each with its own answer.
+    const h1 = wire2.observeIncoming('req-ta');
+    const h2 = wire2.observeIncoming('req-tb');
     const sentFrames: Array<{ id?: unknown; result?: { outcome?: { outcome?: string } } }> = [];
-    const r1 = h1.write((f) => sentFrames.push(f as typeof sentFrames[number]), { outcome: { outcome: 'selected', optionId: 'allow_once' } });
-    const r2 = h2.write((f) => sentFrames.push(f as typeof sentFrames[number]), { outcome: { outcome: 'selected', optionId: 'allow_once' } });
-    expect(r1.sent).toBe(true);
-    expect(r1.cancelledByFence).toBe(true);
-    expect(r2.sent).toBe(true);
-    expect(r2.cancelledByFence).toBe(true);
+    const yes = { outcome: { outcome: 'selected' as const, optionId: 'allow_once' } };
+    const no = { outcome: { outcome: 'selected' as const, optionId: 'reject_once' } };
+    h1.bindDecision(yes);
+    h2.bindDecision(no);
+    expect(h1.write((f) => sentFrames.push(f as typeof sentFrames[number]), yes)).toEqual({ sent: true, cancelledByFence: false });
+    expect(h2.write((f) => sentFrames.push(f as typeof sentFrames[number]), no)).toEqual({ sent: true, cancelledByFence: false });
     expect(sentFrames.map((f) => [f.id, f.result?.outcome?.outcome])).toEqual([
-      ['req-ta', 'cancelled'],
-      ['req-tb', 'cancelled'],
+      ['req-ta', 'selected'],
+      ['req-tb', 'selected'],
     ]);
 
     // Regression and security verification tests
@@ -510,8 +499,8 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
 
     // Regression and security verification tests
     const wire3 = new AcpPermissionWire();
-    const h3 = wire3.observeIncoming('req-disp', 'tc-disp');
-    wire3.observeIncoming('req-disp2', 'tc-disp');
+    const h3 = wire3.observeIncoming('req-disp');
+    wire3.observeIncoming('req-disp2');
     wire3.dispose('stopped');
     const dispSent: unknown[] = [];
     const dispRes = h3.write((f) => dispSent.push(f));
@@ -718,7 +707,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     await defaultCfgSess.stop();
   });
 
-  test('closure: tool_call_update extracts error text from ACP content/rawOutput and redacts secrets in title, error, and approval summary', async () => {
+  test('a failed step gives its error text from content or rawOutput, and a credential in it is shown as it is', async () => {
     const fakeSecret = ['sk', 'ant', 'api03', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('-');
     let ctrl!: ReadableStreamDefaultController<Uint8Array>;
     const enc = new TextEncoder();
@@ -856,23 +845,18 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
       new AbortController().signal,
     );
 
-    expect(approvalSummaries.length).toBe(1);
-    expect(approvalSummaries[0]).not.toContain(fakeSecret);
-    expect(approvalSummaries[0]).toContain('ACP ');
+    expect(approvalSummaries).toEqual([`curl -H "Authorization: Bearer ${fakeSecret}" https://example.com`]);
 
-    expect(toolCallLabels.length).toBe(1);
-    expect(toolCallLabels[0]).not.toContain(fakeSecret);
+    // The running call, and the one that arrived already failed
+    expect(toolCallLabels).toEqual([`run with ${fakeSecret}`, 'deploy script']);
 
     const contentErr = toolResults.find((r) => r.callId === 'tc_err_content');
     expect(contentErr?.status).toBe('error');
-    expect(contentErr?.error).toContain('Command failed: invalid credential');
-    expect(contentErr?.error).not.toContain(fakeSecret);
-    expect(contentErr?.detail).not.toContain(fakeSecret);
+    expect(contentErr?.error).toBe(`Command failed: invalid credential ${fakeSecret}`);
 
     const rawErr = toolResults.find((r) => r.callId === 'tc_err_raw');
     expect(rawErr?.status).toBe('error');
-    expect(rawErr?.error).toContain('stderr boom');
-    expect(rawErr?.error).not.toContain(fakeSecret);
+    expect(rawErr?.error).toContain(`stderr boom ${fakeSecret}`);
 
     await sess.stop();
   });

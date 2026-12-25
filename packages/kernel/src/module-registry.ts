@@ -1013,6 +1013,8 @@ interface ClientSubState {
   subscribed: boolean;
   replayBuffer?: EventEnvelope[] | undefined;
   subscribeToken: number;
+  /** The session it loaded or sent a message in last, which is the one it shows. */
+  openSessionId?: string | undefined;
 }
 
 export interface KernelWsHubMetrics {
@@ -1187,6 +1189,14 @@ export class KernelWsHub {
       memoizedSerializationMisses: this.memoMisses,
       broadcastDeliveries: this.broadcastDeliveries,
     };
+  }
+
+  /** Whether a connected client shows the session. */
+  isSessionOpen(sessionId: string): boolean {
+    for (const client of this.clients) {
+      if (client.openSessionId === sessionId) return true;
+    }
+    return false;
   }
 
   /** Immediately disconnect any active WS connections authenticated as `deviceId` (or all paired devices if omitted). */
@@ -1439,6 +1449,10 @@ export class KernelWsHub {
         }
         if (!this.clients.has(client)) break;
         if (res.ok) {
+          if (frame.method === 'session.detail' || frame.method === 'turn.send') {
+            const opened = rpcParams && typeof rpcParams === 'object' ? (rpcParams as Record<string, unknown>)['sessionId'] : undefined;
+            if (typeof opened === 'string') client.openSessionId = opened;
+          }
           this.sendFrame(client, {
             kind: 'rpc.response',
             requestId: frame.requestId,

@@ -1,44 +1,15 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   assertDriverModelCompatible,
   buildClaudeHarnessEnv,
   inferProviderFamily,
-  isPausedAntigravityArgv,
   resolveHarnessSandboxBinds,
 } from './index.ts';
 
-describe('driver-core wrapper, provider family, and Claude config path guards', () => {
-  test('isPausedAntigravityArgv catches env -S/--split-string flags and leading PATH= wrapper assignments', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-agy-wrap-'));
-    try {
-      const fakeAgy = join(dir, 'agy');
-      writeFileSync(fakeAgy, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-      chmodSync(fakeAgy, 0o755);
-      const symDir = join(dir, 'symbin');
-      mkdirSync(symDir, { recursive: true });
-      const wrapperLink = join(symDir, 'my-wrapper');
-      symlinkSync(fakeAgy, wrapperLink);
-
-      // env -S / --split-string with leading env flags before agy
-      expect(isPausedAntigravityArgv(['env', '-S', '-i agy acp'], { PATH: dir })).toBe(true);
-      expect(isPausedAntigravityArgv(['env', '--split-string=-u FOO agy acp'], { PATH: dir })).toBe(true);
-      expect(isPausedAntigravityArgv(['env', '--split-string', '-i -u BAR agy'], { PATH: dir })).toBe(true);
-
-      // Leading PATH= assignment resolving a symlinked wrapper to agy
-      expect(isPausedAntigravityArgv([`PATH=${symDir}`, 'my-wrapper', 'acp'], { PATH: '/nonexistent' })).toBe(true);
-      expect(isPausedAntigravityArgv(['sh', '-c', `PATH=${symDir} my-wrapper acp`], { PATH: '/nonexistent' })).toBe(true);
-      expect(isPausedAntigravityArgv(['sh', '-c', `PATH=${symDir}; my-wrapper acp`], { PATH: '/nonexistent' })).toBe(true);
-
-      // Safe non-agy command with env -S still allowed
-      expect(isPausedAntigravityArgv(['env', '-S', '-i echo hello'], { PATH: '/usr/bin:/bin' })).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
+describe('driver-core provider family and Claude config path guards', () => {
   test('inferProviderFamily rejects Bedrock and nested-colon suffixes on colon-prefixed vendor IDs', () => {
     expect(inferProviderFamily('openai:anthropic.claude-3-5-sonnet-20241022-v2:0')).toBeUndefined();
     expect(inferProviderFamily('openai:openrouter:qwen-72b')).toBeUndefined();

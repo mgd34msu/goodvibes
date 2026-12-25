@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { probeMuseModels } from './capabilities.ts';
-import { MuseAgentDriver } from './index.ts';
+import { StrictMuseDriver as MuseAgentDriver } from './strict-stand-in.ts';
 
 describe('Muse provider isolation, stale untagged turn isolation & hard-cancel timer buckets', () => {
-  test('probeMuseModels rejects mixed-case colon-prefixed foreign providers and meta/<foreign>:<model> IDs', async () => {
+  test('probeMuseModels lists Meta\'s models with Muse\'s own ids, and no other provider\'s', async () => {
     const models = await probeMuseModels({
       binaryPath: 'fake-muse',
       spawnImpl: () => {
@@ -32,14 +32,9 @@ describe('Muse provider isolation, stale untagged turn isolation & hard-cancel t
                     result: {
                       providerId: 'meta',
                       models: [
-                        { providerId: 'meta', modelId: 'OpenAI:gpt-5' },
-                        { providerId: 'meta', modelId: 'XAI:grok-3' },
-                        { providerId: 'meta', modelId: 'Anthropic:opus-4' },
-                        { providerId: 'meta', modelId: 'meta/openai:gpt-5' },
-                        { providerId: 'meta', modelId: 'meta/OpenAI:gpt-5' },
-                        { providerId: 'meta', modelId: 'x:gpt-5' },
-                        { providerId: 'meta', modelId: 'meta/llama-4' },
-                        { providerId: 'meta', modelId: 'meta:llama-4-scout' },
+                        { providerId: 'openai', modelId: 'gpt-5' },
+                        { modelId: 'llama-4' },
+                        { providerId: 'meta', modelId: 'meta/llama-4-scout' },
                       ],
                     },
                   });
@@ -55,7 +50,7 @@ describe('Muse provider isolation, stale untagged turn isolation & hard-cancel t
       },
     });
 
-    expect(models.map((m) => m.id)).toEqual(['meta/llama-4', 'meta/llama-4-scout']);
+    expect(models.map((m) => m.id)).toEqual(['llama-4', 'meta/llama-4-scout']);
   });
 
   test('stale untagged approvals and notifications from an unsettled aborted Turn 1 are blocked after Turn 2 gets activeTurnId, and timer buckets stay isolated', async () => {
@@ -79,7 +74,6 @@ describe('Muse provider isolation, stale untagged turn isolation & hard-cancel t
     }) as typeof clearTimeout;
 
     try {
-      const rpcReplies = new Map<number, Record<string, unknown>>();
       const approvalDecides: Array<Record<string, unknown>> = [];
       let emitFn!: (obj: unknown) => void;
       let turn1RpcId: number | undefined;
@@ -109,10 +103,6 @@ describe('Muse provider isolation, stale untagged turn isolation & hard-cancel t
                   buf = buf.slice(nl + 1);
                   if (!line) continue;
                   const msg = JSON.parse(line) as Record<string, unknown>;
-                  if (typeof msg['id'] === 'number' && !msg['method']) {
-                    rpcReplies.set(msg['id'], (msg['result'] ?? {}) as Record<string, unknown>);
-                    continue;
-                  }
                   if (msg['method'] === 'initialize') emitFn({ jsonrpc: '2.0', id: msg['id'], result: {} });
                   else if (msg['method'] === 'session/start') emitFn({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'muse-s1' } });
                   else if (msg['method'] === 'turn/start') {
@@ -190,9 +180,14 @@ describe('Muse provider isolation, stale untagged turn isolation & hard-cancel t
       // Untagged approval request & untagged delta from unsettled aborted turns MUST be denied/dropped even though Turn 3 has activeTurnId!
       emitFn({
         jsonrpc: '2.0',
-        id: 801,
         method: 'approval/requested',
-        params: { sessionId: 'muse-s1', approvalId: 'ap-stale-1', toolName: 'bash', command: 'echo stale' },
+        params: {
+          sessionId: 'muse-s1',
+          approvalId: 'ap-stale-1',
+          toolName: 'bash',
+          command: 'echo stale',
+          availableChoices: [{ choiceId: 'c-allow', decision: 'approved' }, { choiceId: 'c-deny', decision: 'denied' }],
+        },
       });
       emitFn({
         jsonrpc: '2.0',
@@ -234,8 +229,7 @@ describe('Muse provider isolation, stale untagged turn isolation & hard-cancel t
       expect(r3.content).toBe('CLEAN_TURN_3');
       expect(turn3Deltas).toEqual(['CLEAN_TURN_3']);
       expect(turn3Approvals).toBe(0);
-      expect(rpcReplies.get(801)?.['decision']).toBe('deny');
-      expect(approvalDecides).toEqual([]);
+      expect(approvalDecides).toEqual([expect.objectContaining({ approvalId: 'ap-stale-1', choiceId: 'c-deny' })]);
       await session.stop();
     } finally {
       globalThis.setTimeout = origSetTimeout;

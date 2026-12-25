@@ -1,3 +1,4 @@
+import { answerProblem, choiceLimitText, type ApprovalAnswer, type ApprovalQuestion, type ApprovalRecord } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import {
   extractPluginPanelsFromList,
@@ -140,6 +141,86 @@ export function parsePluginPromptAnswer(
     return { cancelled: false, invalidReason: `Choose 1-${choices.length} or a listed option (or empty to cancel).` };
   }
   return { cancelled: false, value: rawLine };
+}
+
+/** Said under a question of an external program. */
+export const QUESTION_HINT = 'Type a number or an answer, or n to decline.';
+
+/** The answers given so far to a card's questions, which are asked one after the other. */
+export type QuestionProgress = Map<string, ApprovalAnswer[]>;
+
+/** One question with its numbered options. */
+export function formatQuestionLines(question: ApprovalQuestion, index: number, total: number): string[] {
+  const position = total > 1 ? `Question ${index + 1} of ${total}: ` : '';
+  return [
+    `${position}${sanitizeDisplayText(question.question)}`,
+    ...question.options.map((option, i) => {
+      const about = option.description && option.description !== option.label ? ` - ${sanitizeDisplayText(option.description)}` : '';
+      return `  ${i + 1}. ${sanitizeDisplayText(option.label)}${about}`;
+    }),
+    ...(question.multiSelect ? ['Several numbers, separated by commas, choose several.'] : []),
+    ...(choiceLimitText(question) ? [choiceLimitText(question)!] : []),
+  ];
+}
+
+function parseQuestionAnswer(
+  question: ApprovalQuestion,
+  rawLine: string,
+): { readonly declined: true } | { readonly answer: ApprovalAnswer } | { readonly invalidReason: string } {
+  const trimmed = rawLine.trim();
+  if (trimmed.toLowerCase() === 'n') return { declined: true };
+  if (!trimmed) {
+    return question.required === false ? { answer: { options: [] } } : { invalidReason: QUESTION_HINT };
+  }
+  const parts = question.multiSelect ? trimmed.split(',').map((p) => p.trim()) : [trimmed];
+  const count = question.options.length;
+  const fitting = (answer: ApprovalAnswer) => {
+    const problem = answerProblem(question, answer);
+    return problem ? { invalidReason: problem } : { answer };
+  };
+  if (parts.every((p) => /^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= count)) {
+    return fitting({ options: [...new Set(parts.map((p) => Number(p) - 1))] });
+  }
+  const named = question.options.findIndex((option) => option.label.toLowerCase() === trimmed.toLowerCase());
+  if (named >= 0) return fitting({ options: [named] });
+  if (question.allowText || count === 0) return fitting({ options: [], text: trimmed });
+  return { invalidReason: `Choose 1-${count}, or n to decline.` };
+}
+
+/** A typed line that is a slash command rather than an answer; a path such as `/tmp/x` is an answer. */
+export function isCommandWhileAsked(line: string): boolean {
+  return /^\/[a-z][\w-]*(?:\s|$)/i.test(line.trim()) || /^:(?:q|wq|qa|q!)$/.test(line.trim());
+}
+
+/** Take a typed line as the answer to the next question of a card. */
+export function takeQuestionLine(
+  card: Pick<ApprovalRecord, 'id' | 'questions'>,
+  progress: QuestionProgress,
+  rawLine: string,
+):
+  | { readonly kind: 'invalid'; readonly reason: string }
+  | { readonly kind: 'next' }
+  | { readonly kind: 'send'; readonly approved: boolean; readonly answers?: ApprovalAnswer[] | undefined } {
+  const questions = card.questions ?? [];
+  const given = progress.get(card.id) ?? [];
+  const question = questions[given.length];
+  if (!question) {
+    progress.delete(card.id);
+    return { kind: 'send', approved: false };
+  }
+  const parsed = parseQuestionAnswer(question, rawLine);
+  if ('invalidReason' in parsed) return { kind: 'invalid', reason: parsed.invalidReason };
+  if ('declined' in parsed) {
+    progress.delete(card.id);
+    return { kind: 'send', approved: false };
+  }
+  const answers = [...given, parsed.answer];
+  if (answers.length < questions.length) {
+    progress.set(card.id, answers);
+    return { kind: 'next' };
+  }
+  progress.delete(card.id);
+  return { kind: 'send', approved: true, answers };
 }
 
 /** Shared slash-command handler for `/panels` (opens TUI Panels modal when argumentless). */

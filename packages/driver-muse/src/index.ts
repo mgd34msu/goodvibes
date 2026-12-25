@@ -2,27 +2,43 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import type { ApprovalQuestion, ApprovalScope, AttachmentRecord, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
+  attachedImages,
   assertDriverModelCompatible,
   buildMuseHarnessEnv,
   buildNonOwnerPartyEnv,
   createStderrRingBuffer,
   drainStream,
-  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
+  readOnlyFoldersNote,
   hasHarnessWritePayload,
   isNonOwnerTurn,
   NdjsonLineBuffer,
+  COMPACT_COMMAND,
+  isCompactCommand,
+  offeredEffort,
   partitionWorkspaceBinds,
-  redactLocalText,
+  answerValues,
+  askQuestions,
+  questionRequest,
   resolveEffectiveHarnessRiskClass,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
-  resolveHarnessSandboxBinds,
+  isFullAccessLevel,
+  isListedModel,
+  sessionAutonomyLevel,
+  readTaskList,
+  showTaskList,
+  spawnExternalProgram,
+  PROGRAM_STOP_GRACE_MS,
+  SteerNotPossibleError,
   type AgentDriver,
+  type DriverApprovalRequest,
   type DriverModelInfo,
+  type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
@@ -30,20 +46,19 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
 } from '@goodvibes/driver-core';
-import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
+import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
   museUsageLimitResetAt,
   museUsageToLimits,
+  museModels,
   probeMuseModels,
   type MuseCommandRunner,
 } from './capabilities.ts';
 import {
   buildMuseMcpServersConfig,
   buildMuseServeArgs,
-  DEFAULT_MUSE_MODELS,
-  executeMuseRollback,
   extractMuseApprovalId,
   getEnvCaseInsensitive,
   sanitizeMuseErrorText as sanitizeDriverErrorText,
@@ -81,12 +96,12 @@ export type MuseSpawnFn = (
 
 export interface MuseDriverOptions {
   readonly binaryPath?: string | undefined;
-  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
-  /** Enforce fail-closed OS containment (`boundary: 'required'` and upgrading `'host'` -> `'contain'`). */
+  /** A managed policy that requires OS containment: the program is contained, or it does not start. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
+  readonly stateDir?: string | undefined;
   readonly spawnImpl?: MuseSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
-  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly statusRunImpl?: MuseCommandRunner | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
 }
@@ -96,7 +111,8 @@ interface PendingReq {
   readonly reject: (err: Error) => void;
   readonly timer?: ReturnType<typeof setTimeout> | undefined;
   readonly onResolveSync?: ((val: unknown) => void) | undefined;
-  readonly onRejectSync?: (() => void) | undefined;
+  /** `refused`: the program answered with an error. Otherwise it gave no answer. */
+  readonly onRejectSync?: ((refused?: boolean) => void) | undefined;
 }
 
 const MAX_MUSE_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -104,8 +120,9 @@ const MAX_MUSE_ITEM_PREFIX_BYTES = 64 * 1024;
 const MAX_MUSE_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
 const MAX_MUSE_TRACKED_ITEMS = 256;
 
-/** Strip `meta/` or `meta:` prefix before passing a model ID to Muse Code MSP. */
+/** The id Muse knows a model by: one of its own list as it is, any other without the provider in front. */
 export function normalizeMuseModelId(raw: string): string | undefined {
+  if (isListedModel('muse', raw)) return raw;
   const cleaned = raw.trim().replace(/^meta[/:]/i, '').trim();
   return cleaned || undefined;
 }
@@ -114,13 +131,165 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+/** What a turn or a steer hands Muse: the text and the attached pictures. */
+function museInput(text: string, attachments: readonly AttachmentRecord[] | undefined): ReadonlyArray<Record<string, unknown>> {
+  return [
+    { type: 'text', text },
+    ...attachedImages(attachments).map((image) => ({ type: 'image', base64Data: image.dataBase64, mediaType: image.mimeType })),
+  ];
+}
+
+/** The questions of a `userInput/requested` message, and the id of each. A typed answer always works. */
+function museQuestions(params: Readonly<Record<string, unknown>>): {
+  readonly ids: readonly string[];
+  readonly questions: readonly ApprovalQuestion[];
+} {
+  const ids: string[] = [];
+  const questions: ApprovalQuestion[] = [];
+  const raw = Array.isArray(params['questions']) ? params['questions'] : [];
+  for (const entry of raw) {
+    const item = asRecord(entry);
+    const id = typeof item?.['id'] === 'string' ? item['id'] : '';
+    if (!id) continue;
+    const header = typeof item?.['header'] === 'string' && item['header'] ? item['header'] : undefined;
+    const options = (Array.isArray(item?.['options']) ? item['options'] : []).flatMap((value) => {
+      const option = asRecord(value);
+      const label = typeof option?.['label'] === 'string' ? option['label'] : '';
+      if (!label) return [];
+      const description = typeof option?.['description'] === 'string' ? option['description'] : undefined;
+      return [{ label, ...(description ? { description } : {}) }];
+    });
+    ids.push(id);
+    questions.push({
+      question: typeof item?.['question'] === 'string' && item['question'] ? item['question'] : header ?? id,
+      ...(header ? { header } : {}),
+      options,
+      multiSelect: asRecord(item?.['selection'])?.['mode'] === 'multiple',
+      allowText: true,
+    });
+  }
+  return { ids, questions };
+}
+
+type MuseApprovalScope = 'once' | 'session' | 'workspace';
+
+const MUSE_APPROVE_KINDS = ['approved', 'allow_once', 'allow', 'approvedforsession', 'approvedpolicyamendment'];
+
+/** The decision a choice stands for, under whichever name Muse sends it. */
+function museChoiceKind(choice: Record<string, unknown>): string {
+  return String(choice['decision'] ?? choice['kind'] ?? choice['choiceId']).trim().toLowerCase();
+}
+
+/** How long an approving choice keeps the yes; undefined for any other choice. */
+function museApprovingScope(choice: Record<string, unknown>): MuseApprovalScope | undefined {
+  const kind = museChoiceKind(choice);
+  const raw = choice['scope'];
+  if (!MUSE_APPROVE_KINDS.includes(kind) || (raw !== undefined && raw !== null && typeof raw !== 'string')) {
+    return undefined;
+  }
+  const scope = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (scope === 'session') return 'session';
+  if (!['', 'once', 'turn', 'single'].includes(scope)) return 'workspace';
+  if (kind === 'approvedforsession') return 'session';
+  // A rule amendment that does not say how long it lasts is not an answer to offer.
+  return kind === 'approvedpolicyamendment' ? undefined : 'once';
+}
+
+function museChoices(params: Record<string, unknown>): Record<string, unknown>[] {
+  const raw = Array.isArray(params['availableChoices']) ? params['availableChoices'] : [];
+  return raw.flatMap((entry) => {
+    const choice = asRecord(entry);
+    return choice && typeof choice['choiceId'] === 'string' && choice['choiceId'].trim() ? [choice] : [];
+  });
+}
+
+/** The approvals a card offers for what Muse lists. */
+function museCardScopes(params: Record<string, unknown>): MuseApprovalScope[] {
+  const listed = museChoices(params).map(museApprovingScope);
+  const scopes = (['once', 'session', 'workspace'] as const).filter((scope) => listed.includes(scope));
+  return scopes.length > 0 ? scopes : ['once'];
+}
+
+/** The requirement Muse currently wants decided. */
+function requirementOf(params: Record<string, unknown>): unknown {
+  return params['currentRequirementId'] !== undefined ? params['currentRequirementId'] : params['requirementId'];
+}
+
+/** The card for an approval, as Muse's latest message describes it. */
+function museApprovalCard(approvalId: string, params: Record<string, unknown>): DriverApprovalRequest {
+  const subjectObj = asRecord(params['subject']);
+  const toolName = String(params['toolName'] ?? subjectObj?.['kind'] ?? params['kind'] ?? 'muse_action');
+  const lowerTool = toolName.toLowerCase();
+  const isMcpTool =
+    lowerTool.startsWith('mcp__')
+    || lowerTool.startsWith('mcp:')
+    || lowerTool.startsWith('mcp/');
+  const baseShellTool =
+    !isMcpTool
+    && /^(?:exec|execute|bash|shell|sh|command|terminal|run_command|execute_command|command[_-]?exec(?:ution)?)$/.test(lowerTool);
+  const extracted = extractHarnessApprovalTargets({
+    toolName,
+    riskClass: baseShellTool ? 'exec' : 'write',
+    kind: baseShellTool ? 'command' : 'tool',
+    rawInput: params,
+  });
+  const command = extracted.primaryCommand;
+  const unverifiableReason = extracted.unverifiableReason;
+  const isShellTool = baseShellTool || extracted.commands.length > 0;
+  const carriesWritePayload = hasHarnessWritePayload(params);
+  const effectiveRiskClass: RiskClass = resolveEffectiveHarnessRiskClass(
+    baseShellTool ? 'exec' : 'write',
+    isShellTool,
+    carriesWritePayload,
+  );
+  const targetPaths = [...extracted.targetPaths];
+  // What the card shows: the command, else the path, host or target Muse names.
+  const subjectText = (key: string): string | undefined => {
+    const value = subjectObj?.[key];
+    return typeof value === 'string' && value.trim() ? value : undefined;
+  };
+  const shown = command ?? subjectText('command') ?? subjectText('path') ?? subjectText('host') ?? subjectText('target');
+  return {
+    callId: approvalId,
+    toolName,
+    // Preserve 'write' riskClass for non-shell tools AND elevate write-bearing shell payloads to 'write'.
+    riskClass: effectiveRiskClass,
+    kind: effectiveRiskClass === 'exec' ? 'command' : (targetPaths.length > 0 || carriesWritePayload) ? 'file-change' : 'tool',
+    summary: toolName,
+    ...(shown
+      ? {
+        detail: shown,
+        detailKind: command || subjectText('command')
+          ? 'command' as const
+          : subjectText('path') ? 'files' as const : 'input' as const,
+      }
+      : {}),
+    command,
+    ...(targetPaths.length > 0 ? { targetPaths } : {}),
+    rawInput: extracted.normalizedRawInput ?? params,
+    ...(unverifiableReason ? { unverifiableReason } : {}),
+    scopes: museCardScopes(params),
+    ...(params['subagentOrigin'] !== undefined ? { askedBy: 'Muse · helper', outlivesTurn: true } : {}),
+  };
+}
+
+/** A helper whose result is ready has finished, although Muse keeps its item open. */
+function isMuseItemRunning(item: Record<string, unknown>): boolean {
+  return item['status'] === 'inProgress' && item['controlStatus'] !== 'resultReady';
+}
+
+/** Changes when a card that is up no longer says what a yes would now be given for. */
+function museCardState(approvalId: string, params: Record<string, unknown>): string {
+  return JSON.stringify([requirementOf(params), { ...museApprovalCard(approvalId, params), rawInput: undefined }]);
+}
+
 /**
  * Meta Muse Code CLI driver (`muse serve --trust-workspace`) over MSP stdio
  * NDJSON JSON-RPC 2.0:
- * - Spawns through `@goodvibes/sandbox`'s `spawnContainedProcess` (OS `bwrap`/Seatbelt containment)
- * - Enforces `permissionProfile: ':ask-me'`, `approvalMode: 'promptUnmatched'`, and `disableSandbox: false`
+ * - Starts the program with the user's own environment (contained only when a managed policy requires it)
+ * - Sends the permission profile and approval mode of the session's level
  * - Supports `session/resume` with `sessionNotFound` fallback to `session/start`
- * - Bridges `approval/requested` (matching `availableChoices` `choiceId` when provided) + `approval/resolved`
+ * - Answers the `approval/requested` notice with `approval/decide` and one of its `availableChoices`
  * - Tracks `session/tokenUsage`, `item/started`/`item/updated`/`item/completed` revisions, `usage/changed`,
  *   and 429 reset timestamps (`museUsageLimitResetAt`).
  */
@@ -131,7 +300,7 @@ export class MuseAgentDriver implements AgentDriver {
     streaming: true,
     tools: true,
     steer: true,
-    rollback: true,
+    rollback: false,
     usageProbe: true,
   } as const;
 
@@ -164,7 +333,7 @@ export class MuseAgentDriver implements AgentDriver {
         authenticated: checked.installed && !checked.incompleteInstall && hasAuthPresence,
         ...(checked.version ? { version: checked.version } : {}),
         ...(checked.binaryPath ? { binaryPath: checked.binaryPath } : {}),
-        models: DEFAULT_MUSE_MODELS.map((m) => m.id),
+        models: [],
         capabilities: this.capabilities,
       };
     }
@@ -181,21 +350,21 @@ export class MuseAgentDriver implements AgentDriver {
       installed: Boolean(found),
       authenticated: Boolean(found) && hasAuthPresence,
       ...(found ? { binaryPath: found } : {}),
-      models: DEFAULT_MUSE_MODELS.map((m) => m.id),
+      models: [],
       capabilities: this.capabilities,
     };
   }
 
-  async probeModels(): Promise<readonly DriverModelInfo[]> {
-    const probed = await probeMuseModels({
+  async probeModels(): Promise<DriverModelList> {
+    const models = await probeMuseModels({
       binaryPath: this.options.binaryPath,
       env: this.options.env,
-      sandboxPolicy: this.options.sandboxPolicy,
       requireOsContainment: this.options.requireOsContainment,
+      stateDir: this.options.stateDir,
       spawnImpl: this.options.spawnImpl,
       spawnContainedImpl: this.options.spawnContainedImpl,
     });
-    return probed.length > 0 ? probed : DEFAULT_MUSE_MODELS;
+    return { models };
   }
 
   async probeUsage(): Promise<DriverUsageLimits> {
@@ -210,8 +379,14 @@ export class MuseAgentDriver implements AgentDriver {
     const partyEnv = buildNonOwnerPartyEnv(effectiveParty, sourceEnv);
     const env = buildMuseHarnessEnv(sourceEnv, partyEnv);
     const isNonOwnerSession = isNonOwnerTurn(effectiveParty, env);
-    const isReadOnlySession =
-      sessionOpts.permissionMode === 'plan' || isNonOwnerSession;
+    // Muse takes its permission profile and sandbox at start: a change of level starts it again.
+    const level = sessionAutonomyLevel(sessionOpts);
+    const fullAccess = !isNonOwnerSession && isFullAccessLevel(level);
+    const approvalMode = fullAccess ? 'allowAll' : 'promptUnmatched';
+    const permissionProfile = fullAccess
+      ? ':unrestricted'
+      : !isNonOwnerSession && level === 'high' ? ':auto-review' : ':ask-me';
+    const isReadOnlySession = level === 'off' || isNonOwnerSession;
     const workspaceBinds = partitionWorkspaceBinds(
       sessionOpts.cwd,
       sessionOpts.additionalWorkspaceRoots,
@@ -220,53 +395,23 @@ export class MuseAgentDriver implements AgentDriver {
     );
     const extraWorkspaceRoots = workspaceBinds.allAdditionalRoots;
     const allWorkspaceRoots = [sessionOpts.cwd, ...extraWorkspaceRoots];
-    const museServeArgs = buildMuseServeArgs(bin, isReadOnlySession, extraWorkspaceRoots);
+    // At Off Muse keeps its shell and file tools and asks; a message from a channel goes without them.
+    const museServeArgs = buildMuseServeArgs(bin, isNonOwnerSession, extraWorkspaceRoots, fullAccess);
 
     let proc: MuseSubprocessLike;
-    let pendingContainmentWarning: string | undefined;
     if (this.options.spawnImpl) {
       proc = this.options.spawnImpl(museServeArgs, { cwd: sessionOpts.cwd, env });
     } else {
-      const requireOsContainment =
-        typeof this.options.requireOsContainment === 'function'
-          ? this.options.requireOsContainment()
-          : this.options.requireOsContainment === true;
-      const requestedSandboxPolicy = sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain';
-      const effectiveSandboxPolicy: SpawnSandboxPolicy =
-        requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
-      const binds = resolveHarnessSandboxBinds('muse', { env });
-      const mergedRoBinds = workspaceBinds.roRoots.length > 0
-        ? [...new Set([...binds.extraRoBinds, ...workspaceBinds.roRoots])]
-        : binds.extraRoBinds;
-      const mergedRwBinds = workspaceBinds.rwRoots.length > 0
-        ? [...new Set([...binds.extraRwBinds, ...workspaceBinds.rwRoots])]
-        : binds.extraRwBinds;
-      const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
-      let fallbackNotified = false;
-      const notifyFallback = (warning: string): void => {
-        if (fallbackNotified) return;
-        fallbackNotified = true;
-        pendingContainmentWarning = warning;
-        if (this.options.onContainmentFallback) {
-          this.options.onContainmentFallback(warning);
-        } else {
-          console.warn(`[goodvibes:muse] ${warning}`);
-        }
-      };
-      const handle = spawnContained(museServeArgs, {
+      const handle = spawnExternalProgram(museServeArgs, {
         cwd: sessionOpts.cwd,
         env,
-        sandboxPolicy: effectiveSandboxPolicy,
-        boundary: requireOsContainment ? 'required' : 'host-allowed',
-        isolateNetwork: false,
-        ...(workspaceBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
-        extraRoBinds: mergedRoBinds,
-        extraRwBinds: mergedRwBinds,
-        onContainmentFallback: notifyFallback,
+        driverId: 'muse',
+        requireOsContainment: this.options.requireOsContainment,
+        workspaceRoots: workspaceBinds,
+        extraRoBinds: sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : undefined,
+        stateDir: this.options.stateDir,
+        spawnContainedImpl: this.options.spawnContainedImpl,
       });
-      if (handle.containmentStatus === 'unavailable' && handle.containmentWarning) {
-        notifyFallback(handle.containmentWarning);
-      }
       if (!handle.stdin || !handle.stdout) {
         try { handle.kill(); } catch { /* ignore */ }
         throw new Error('Muse Code CLI failed to open stdio pipes');
@@ -288,6 +433,9 @@ export class MuseAgentDriver implements AgentDriver {
     const sessionAbort = new AbortController();
     const streamAbort = new AbortController();
     let museSessionId = '';
+    let activeModel = sessionOpts.model;
+    /** Muse's models, read when a thinking level is chosen: only they say which levels there are. */
+    let models: readonly DriverModelInfo[] = [];
     let pendingAbortedTurnStarts = 0;
     let untrackedAbortedTurns = 0;
     const itemAgentTexts = new Map<string, string>();
@@ -341,7 +489,11 @@ export class MuseAgentDriver implements AgentDriver {
     };
     const pending = new Map<number, PendingReq>();
     const inflightApprovals = new Map<string, AbortController>();
+    /** Approvals Muse has asked for and not yet resolved, as its latest message describes them. */
+    const approvals = new Map<string, { params: Record<string, unknown>; asking: boolean; answered?: string }>();
     const itemRevisions = new Map<string, number>();
+    /** Questions already put to the user; Muse may send one both as a request and as a notice. */
+    const questionsSeen = new Map<string, true>();
 
     const setBoundedMap = <V>(map: Map<string, V>, key: string, value: V): void => {
       if (map.size >= MAX_MUSE_TRACKED_ITEMS && !map.has(key)) {
@@ -397,13 +549,22 @@ export class MuseAgentDriver implements AgentDriver {
       output: string;
       outputTruncated: boolean;
       usage?: DriverTurnUsage | undefined;
+      /** Only shortens the conversation: it ends with that item, whatever turn Muse counts it to. */
+      readonly isCompaction: boolean;
       resolve: (res: DriverTurnResult) => void;
       reject: (err: Error) => void;
     }
     let activeTurn: ActiveTurn | null = null;
+    /** Helpers and workflows Muse still runs, also after a reply, by item id. */
+    const runningHelpers = new Set<string>();
+    let heardAt = 0;
+    // Takes a workflow helper's request between turns. A stopped turn leaves nobody.
+    let lastCallbacks: DriverTurnCallbacks | null = null;
     let activeTurnInterruptFn: (() => void) | null = null;
     const stderrRing = createStderrRingBuffer();
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
+    // Muse has no system prompt to add to, so the read-only marks go with the first message.
+    let folderNote = readOnlyFoldersNote(sessionOpts.readOnlyWorkspaceRoots);
 
     const disconnectSuffix = (): string => {
       const tail = stderrRing.tail();
@@ -464,17 +625,17 @@ export class MuseAgentDriver implements AgentDriver {
         turn.reject(new Error(reason));
       }
       if (!closed && !stopping) {
-        void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
+        void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
       }
     };
 
     const request = (
       method: string,
-      params: unknown,
+      params: Record<string, unknown>,
       timeoutMs = 15_000,
       hooks?: {
         readonly onResolveSync?: ((val: unknown) => void) | undefined;
-        readonly onRejectSync?: (() => void) | undefined;
+        readonly onRejectSync?: PendingReq['onRejectSync'];
         readonly allowWhileStopping?: boolean | undefined;
         readonly onAssignedId?: ((rpcId: number) => void) | undefined;
       },
@@ -497,7 +658,9 @@ export class MuseAgentDriver implements AgentDriver {
         }, timeoutMs);
         unrefTimer(timer);
         pending.set(id, { resolve, reject, timer, onResolveSync: hooks?.onResolveSync, onRejectSync: hooks?.onRejectSync });
-        const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params });
+        // Muse takes a command id on everything that acts on a session.
+        const wireParams = method === 'initialize' ? params : { ...params, commandId: Bun.randomUUIDv7() };
+        const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params: wireParams });
         if (!writeRes.ok && pending.delete(id)) {
           clearTimeout(timer);
           hooks?.onRejectSync?.();
@@ -506,42 +669,11 @@ export class MuseAgentDriver implements AgentDriver {
       });
     };
 
-    const evaluateMuseApproval = async (params: Record<string, unknown>): Promise<{
-      readonly aborted: boolean;
-      readonly skipNotificationDecide: boolean;
-      readonly approvalId: string;
-      readonly decision: 'allow' | 'deny';
-      readonly mspDecision: 'approved' | 'denied';
-      readonly choiceId?: string | undefined;
-      readonly requirementId?: unknown;
+    const evaluateMuseApproval = async (approvalId: string, params: Record<string, unknown>): Promise<{
+      readonly superseded: boolean;
+      readonly approved: boolean;
+      readonly scope: ApprovalScope;
     }> => {
-      const approvalId = extractMuseApprovalId(params) ?? randomUUID();
-      const subjectObj = asRecord(params['subject']);
-      const toolName = String(params['toolName'] ?? subjectObj?.['kind'] ?? params['kind'] ?? 'muse_action');
-      const lowerTool = toolName.toLowerCase();
-      const isMcpTool =
-        lowerTool.startsWith('mcp__')
-        || lowerTool.startsWith('mcp:')
-        || lowerTool.startsWith('mcp/');
-      const baseShellTool =
-        !isMcpTool
-        && /^(?:exec|execute|bash|shell|sh|command|terminal|run_command|execute_command|command[_-]?exec(?:ution)?)$/.test(lowerTool);
-      const extracted = extractHarnessApprovalTargets({
-        toolName,
-        riskClass: baseShellTool ? 'exec' : 'write',
-        kind: baseShellTool ? 'command' : 'tool',
-        rawInput: params,
-      });
-      const command = extracted.primaryCommand;
-      const unverifiableReason = extracted.unverifiableReason;
-      const isShellTool = baseShellTool || extracted.commands.length > 0;
-      const carriesWritePayload = hasHarnessWritePayload(params);
-      const effectiveRiskClass: RiskClass = resolveEffectiveHarnessRiskClass(
-        baseShellTool ? 'exec' : 'write',
-        isShellTool,
-        carriesWritePayload,
-      );
-      const targetPaths = [...extracted.targetPaths];
       const prior = inflightApprovals.get(approvalId);
       if (prior) prior.abort('superseded');
       const approvalAbort = new AbortController();
@@ -556,44 +688,35 @@ export class MuseAgentDriver implements AgentDriver {
           : undefined;
       const hasUnsettledAbortedTurn =
         pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0;
-      const isStaleReqTurn = !turnRef
+      // A helper of a workflow asks under turn ids of its own, and may ask long after the reply
+      // that started the workflow has ended. Its request needs the session, not a running turn.
+      const fromHelper = params['subagentOrigin'] !== undefined;
+      const isStaleReqTurn = (!turnRef && (!fromHelper || hasUnsettledAbortedTurn))
         || (hasUnsettledAbortedTurn && !reqTurnId)
         || (pendingAbortedTurnStarts > 0 && !activeTurnId)
-        || Boolean(reqTurnId && (abortedTurnIds.has(reqTurnId) || (activeTurnId && reqTurnId !== activeTurnId)));
-      const effectiveSignal = turnRef
+        || Boolean(reqTurnId && (abortedTurnIds.has(reqTurnId) || (!fromHelper && activeTurnId && reqTurnId !== activeTurnId)));
+      // Nobody after a Stop, also while Muse has yet to confirm it and the stopped turn still stands.
+      const callbacks = turnRef || fromHelper ? lastCallbacks : null;
+      // A Stop aborts every open request itself, so a helper's does not end with its turn.
+      const effectiveSignal = turnRef && !fromHelper
         ? AbortSignal.any([approvalAbort.signal, turnRef.signal, turnRef.turnAbort.signal, sessionAbort.signal])
         : AbortSignal.any([approvalAbort.signal, sessionAbort.signal]);
 
-      const approvalKind: 'command' | 'file-change' | 'tool' =
-        effectiveRiskClass === 'exec' ? 'command' : (targetPaths.length > 0 || carriesWritePayload) ? 'file-change' : 'tool';
-      const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
-        readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots, workspaceRoot: sessionOpts.cwd,
-        toolName, riskClass: effectiveRiskClass, kind: approvalKind, targetPaths,
-        rawInput: extracted.normalizedRawInput ?? params, carriesWritePayload,
-      });
       let approved = false;
+      let scope: ApprovalScope = 'once';
+      // Muse does not pass "allow all" on to the helpers of a workflow: the level answers for them.
+      const childAtFullAccess = fullAccess && fromHelper;
       try {
-        if (!isReadOnlySession && !roDenyReason && !isStaleReqTurn && turnRef && !effectiveSignal.aborted && !closed && !stopping && !disconnected) {
-          const req = {
-            callId: approvalId,
-            toolName,
-            // Preserve 'write' riskClass for non-shell tools AND elevate write-bearing shell payloads to 'write'.
-            riskClass: effectiveRiskClass,
-            kind: approvalKind,
-            summary: command
-              ? `Muse: ${redactLocalText(command).slice(0, 80)}`
-              : `Muse ${redactLocalText(toolName).slice(0, 120)}`,
-            command,
-            ...(targetPaths.length > 0 ? { targetPaths } : {}),
-            rawInput: extracted.normalizedRawInput ?? params,
-            ...(unverifiableReason ? { unverifiableReason } : {}),
-            signal: effectiveSignal,
-          };
-          if (turnRef.callbacks.onApprovalDetailed) {
-            const detailed = await turnRef.callbacks.onApprovalDetailed(req, effectiveSignal);
+        if (childAtFullAccess && callbacks && !isStaleReqTurn) {
+          approved = true;
+        } else if (!isNonOwnerSession && !isStaleReqTurn && callbacks && !effectiveSignal.aborted && !closed && !stopping && !disconnected) {
+          const req = { ...museApprovalCard(approvalId, params), signal: effectiveSignal };
+          if (callbacks.onApprovalDetailed) {
+            const detailed = await callbacks.onApprovalDetailed(req, effectiveSignal);
             approved = detailed.approved;
+            scope = detailed.scope ?? 'once';
           } else {
-            approved = await turnRef.callbacks.onApproval(req, effectiveSignal);
+            approved = await callbacks.onApproval(req, effectiveSignal);
           }
         }
       } catch {
@@ -607,124 +730,150 @@ export class MuseAgentDriver implements AgentDriver {
       // Fence post-await allow against approval cancellation, turn abort, turn replacement, or session close
       const wasAborted = approvalAbort.signal.aborted;
       const abortReason = wasAborted ? approvalAbort.signal.reason : undefined;
-      const skipNotificationDecide = abortReason === 'approval-resolved' || abortReason === 'superseded';
+      const superseded = abortReason === 'approval-resolved' || abortReason === 'superseded';
       if (
         wasAborted
         || closed
         || stopping
         || disconnected
-        || !turnRef
-        || activeTurn !== turnRef
-        || turnRef.signal.aborted
-        || turnRef.turnAbort.signal.aborted
+        || (!fromHelper && (
+          !turnRef
+          || activeTurn !== turnRef
+          || turnRef.signal.aborted
+          || turnRef.turnAbort.signal.aborted
+        ))
       ) {
         approved = false;
       }
-
-      // Always reply single-use one-shot allow to Muse CLI (never `approvedForSession` /
-      // `allow_always` / `approvedPolicyAmendment` / persistent scopes) so GoodVibes PolicyGate
-      // evaluates hard rails on every subsequent call.
-      const availableChoices = Array.isArray(params['availableChoices']) ? params['availableChoices'] : [];
-      let choiceId: string | undefined;
-      if (availableChoices.length > 0) {
-        const denyKinds = ['denied', 'deniedpolicyamendment', 'abort', 'deny', 'reject_once', 'reject'];
-        const allowedOneShotScopes = new Set(['', 'once', 'turn', 'single']);
-        const desiredOneShotKinds = ['approved', 'allow_once', 'allow'];
-        const isOneShotScope = (s: string): boolean => s === 'once' || s === 'turn' || s === 'single';
-        const selectChoice = (isApproved: boolean): string | undefined => {
-          const desiredKinds = isApproved ? desiredOneShotKinds : denyKinds;
-          let best: { choiceId: string; kindIdx: number; sRank: number } | undefined;
-          for (const c of availableChoices) {
-            const cr = asRecord(c);
-            const cid = typeof cr?.['choiceId'] === 'string' ? cr['choiceId'].trim() : '';
-            if (!cid) continue;
-            const rawScope = cr?.['scope'];
-            if (isApproved && rawScope !== undefined && rawScope !== null && typeof rawScope !== 'string') continue;
-            const explicitScope = typeof rawScope === 'string' ? rawScope.trim().toLowerCase() : '';
-            if (isApproved && !allowedOneShotScopes.has(explicitScope)) continue;
-            const k = String(cr?.['decision'] ?? cr?.['kind'] ?? cid).toLowerCase();
-            const kindIdx = desiredKinds.indexOf(k);
-            if (kindIdx === -1) continue;
-            const sRank = !isApproved ? 0 : isOneShotScope(explicitScope) ? 0 : 1;
-            if (!best || sRank < best.sRank || (sRank === best.sRank && kindIdx < best.kindIdx)) {
-              best = { choiceId: cid, kindIdx, sRank };
-            }
-          }
-          return best?.choiceId;
-        };
-
-        choiceId = selectChoice(approved);
-        if (approved && !choiceId) {
-          // Fail closed when availableChoices has no safe single-use once-allow choice
-          approved = false;
-          choiceId = selectChoice(false);
-        }
-      }
-      const requirementId = params['currentRequirementId'] !== undefined
-        ? params['currentRequirementId']
-        : params['requirementId'];
-      return {
-        aborted: wasAborted,
-        skipNotificationDecide,
-        approvalId,
-        decision: approved ? 'allow' : 'deny',
-        mspDecision: approved ? 'approved' : 'denied',
-        ...(choiceId ? { choiceId } : {}),
-        ...(requirementId !== undefined ? { requirementId } : {}),
-      };
+      return { superseded, approved, scope };
     };
 
-    const selectMuseDenyChoiceId = (params: Record<string, unknown>): string | undefined => {
-      const availableChoices = Array.isArray(params['availableChoices']) ? params['availableChoices'] : [];
-      const denyKinds = ['denied', 'deniedpolicyamendment', 'abort', 'deny', 'reject_once', 'reject'];
-      let best: { choiceId: string; kindIdx: number } | undefined;
-      for (const c of availableChoices) {
-        const cr = asRecord(c);
-        const cid = typeof cr?.['choiceId'] === 'string' ? cr['choiceId'].trim() : '';
-        if (!cid) continue;
-        const k = String(cr?.['decision'] ?? cr?.['kind'] ?? cid).toLowerCase();
-        const kindIdx = denyKinds.indexOf(k);
+    /** The choice that says yes for `scope`, never a longer one; a no falls back to the abort choice. */
+    const selectMuseChoice = (params: Record<string, unknown>, isApproved: boolean, scope: ApprovalScope = 'once'): string | undefined => {
+      const desiredKinds = isApproved
+        ? MUSE_APPROVE_KINDS
+        : ['denied', 'deniedpolicyamendment', 'abort', 'deny', 'reject_once', 'reject'];
+      const wanted = museCardScopes(params).find((offered) => offered === scope) ?? 'once';
+      let best: { choiceId: string; rank: number } | undefined;
+      for (const choice of museChoices(params)) {
+        const kind = museChoiceKind(choice);
+        const kindIdx = desiredKinds.indexOf(kind);
         if (kindIdx === -1) continue;
-        if (!best || kindIdx < best.kindIdx) {
-          best = { choiceId: cid, kindIdx };
+        let breadth = 0;
+        if (isApproved) {
+          if (museApprovingScope(choice) !== wanted) continue;
+          const named = typeof choice['scope'] === 'string' ? choice['scope'].trim().toLowerCase() : '';
+          // Of the wider ones the workspace comes first; for once, a choice that says so.
+          breadth = wanted === 'workspace'
+            ? (named === 'workspace' ? 0 : named === 'project' ? 1 : 2)
+            : (named !== '' ? 0 : 1);
         }
+        const rank = breadth * desiredKinds.length + kindIdx;
+        if (!best || rank < best.rank) best = { choiceId: String(choice['choiceId']).trim(), rank };
       }
       return best?.choiceId;
     };
 
-    const handleServerRequest = async (id: number | string, method: string, params: Record<string, unknown>): Promise<void> => {
-      const reqSessionId = extractParamSessionId(params);
-      if (method === 'approval/requested') {
-        if (reqSessionId && museSessionId && reqSessionId !== museSessionId) {
-          const denyChoiceId = selectMuseDenyChoiceId(params);
-          const requirementId = params['currentRequirementId'] !== undefined
-            ? params['currentRequirementId']
-            : params['requirementId'];
-          writeMsg({
-            jsonrpc: '2.0',
-            id,
-            result: {
-              decision: denyChoiceId ? 'denied' : 'deny',
-              ...(denyChoiceId ? { choiceId: denyChoiceId } : {}),
-              ...(requirementId !== undefined ? { requirementId } : {}),
-            },
-          });
-          return;
+    const answerMuseApproval = async (approvalId: string): Promise<void> => {
+      const entry = approvals.get(approvalId);
+      if (!entry) return;
+      entry.asking = true;
+      const { superseded, approved, scope } = await evaluateMuseApproval(approvalId, entry.params);
+      if (superseded) return;
+      entry.asking = false;
+      if (closed || disconnected) return;
+      // The latest message names the requirement to decide and the choices for it.
+      const latest = entry.params;
+      const choiceId = selectMuseChoice(latest, approved, scope)
+        ?? (approved ? selectMuseChoice(latest, false) : undefined);
+      if (!choiceId) {
+        // Muse offers no way to say this: stop the turn rather than answer yes.
+        const turnId = typeof latest['turnId'] === 'string' ? latest['turnId'] : activeTurnId;
+        if (turnId) {
+          await request('turn/interrupt', { sessionId: museSessionId, turnId }, 2_000).catch(() => {});
         }
-        const evaluated = await evaluateMuseApproval(params);
-        if (closed || disconnected) return;
-        writeMsg({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            decision: evaluated.choiceId ? evaluated.mspDecision : evaluated.decision,
-            ...(evaluated.choiceId ? { choiceId: evaluated.choiceId } : {}),
-            ...(evaluated.requirementId !== undefined ? { requirementId: evaluated.requirementId } : {}),
-          },
-        });
+        return;
+      }
+      const requirementId = requirementOf(latest);
+      entry.answered = JSON.stringify(requirementId);
+      await request('approval/decide', {
+        sessionId: typeof latest['sessionId'] === 'string' ? latest['sessionId'] : museSessionId,
+        approvalId,
+        ...(requirementId !== undefined ? { requirementId } : {}),
+        choiceId,
+      }, 10_000).catch(() => {});
+    };
+
+    const answerMuseQuestion = async (params: Record<string, unknown>): Promise<void> => {
+      const userInputId = typeof params['userInputId'] === 'string' ? params['userInputId'] : '';
+      if (!userInputId || questionsSeen.has(userInputId)) return;
+      setBoundedMap(questionsSeen, userInputId, true);
+      const { ids, questions } = museQuestions(params);
+      const key = `question:${userInputId}`;
+      const settled = new AbortController();
+      inflightApprovals.set(key, settled);
+      const turnRef = activeTurn;
+      const turnId = typeof params['turnId'] === 'string' ? params['turnId'] : undefined;
+      const stale = !turnRef || Boolean(turnId && (abortedTurnIds.has(turnId) || (activeTurnId && turnId !== activeTurnId)));
+      const answers = turnRef && !stale && !isNonOwnerSession && !closed && !stopping && !disconnected
+        ? await askQuestions(
+          turnRef.callbacks,
+          questionRequest({ callId: userInputId, toolName: 'request_user_input', questions }),
+          AbortSignal.any([settled.signal, turnRef.signal, turnRef.turnAbort.signal, sessionAbort.signal]),
+        )
+        : undefined;
+      // Settled somewhere else: Muse no longer waits for this one.
+      if (settled.signal.aborted && settled.signal.reason === 'question-settled') return;
+      if (inflightApprovals.get(key) === settled) inflightApprovals.delete(key);
+      if (closed || disconnected) return;
+      const cancel = async (): Promise<void> => {
+        await request('userInput/cancel', {
+          sessionId: museSessionId,
+          userInputId,
+          reason: 'The user declined to answer.',
+        }, 10_000).catch(() => {});
+      };
+      if (!answers || activeTurn !== turnRef) {
+        await cancel();
+        return;
+      }
+      await request('userInput/answer', {
+        sessionId: museSessionId,
+        userInputId,
+        answers: questions.map((question, i) => {
+          const chosen = answerValues(question.options.map((o) => o.label), { options: answers[i]?.options ?? [] });
+          const typed = answers[i]?.text;
+          return {
+            questionId: ids[i],
+            ...(chosen.length === 0
+              ? {}
+              : question.multiSelect ? { selectedLabels: chosen } : { selectedLabel: chosen[0] }),
+            ...(typed ? (chosen.length > 0 ? { note: typed } : { freeText: typed }) : {}),
+          };
+        }),
+      }, 10_000).catch(cancel);
+    };
+
+    const handleServerRequest = (id: number | string, method: string, params: Record<string, unknown>): void => {
+      // The decision goes through the `approval/requested` notice and `approval/decide`.
+      if (method === 'approval/request' || method === 'userInput/request') {
+        writeMsg({ jsonrpc: '2.0', id, result: {} });
+        return;
+      }
+      if (method === 'userInput/requested') {
+        writeMsg({ jsonrpc: '2.0', id, result: {} });
+        void answerMuseQuestion(params);
         return;
       }
       writeMsg({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported method: ${method}` } });
+    };
+
+    const safeInvokeCallback = (fn: () => void): void => {
+      try {
+        fn();
+      } catch {
+        /* isolate observer callback errors from Muse transport loop */
+      }
     };
 
     const handleNotification = (method: string, params: Record<string, unknown>): void => {
@@ -738,10 +887,16 @@ export class MuseAgentDriver implements AgentDriver {
       }
       const notifSessionId = extractParamSessionId(params);
       if (notifSessionId && museSessionId && notifSessionId !== museSessionId) {
-        return;
+        // Only the approvals of this session's helpers pass, and the later messages about them.
+        const approvalId = method.startsWith('approval/') ? extractMuseApprovalId(params) : undefined;
+        const ofHelper = method.startsWith('approval/') && (
+          params['subagentOrigin'] !== undefined
+          || (approvalId !== undefined && approvals.get(approvalId)?.params['subagentOrigin'] !== undefined)
+        );
+        if (!ofHelper) return;
       }
       if (method === 'view/gap') {
-        const gapErr = new Error('Muse delivery gap requires session recovery');
+        const gapErr = new Error('Muse left out a part of what happened in this conversation, so it has to be opened again.');
         clearAllHardCancelTimers();
         disconnected = true;
         sessionAbort.abort();
@@ -764,27 +919,46 @@ export class MuseAgentDriver implements AgentDriver {
           turn.reject(gapErr);
         }
         if (!closed && !stopping) {
-          void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
+          void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
         }
         return;
       }
-      if (method === 'approval/requested' || method === 'approval/updated') {
-        // Real Muse MSP emits `approval/requested` / `approval/updated` as notifications and expects `approval/decide` RPC
-        void evaluateMuseApproval(params).then((evaluated) => {
-          if (evaluated.skipNotificationDecide || closed || disconnected) return;
-          void request('approval/decide', {
-            sessionId: museSessionId,
-            approvalId: evaluated.approvalId,
-            decision: evaluated.mspDecision,
-            ...(evaluated.choiceId ? { choiceId: evaluated.choiceId } : {}),
-            ...(evaluated.requirementId !== undefined ? { requirementId: evaluated.requirementId } : {}),
-          }, 10_000).catch(() => {});
-        });
+      if (method === 'userInput/requested') {
+        void answerMuseQuestion(params);
+        return;
+      }
+      if (method === 'userInput/settled') {
+        const userInputId = typeof params['userInputId'] === 'string' ? params['userInputId'] : '';
+        inflightApprovals.get(`question:${userInputId}`)?.abort('question-settled');
+        inflightApprovals.delete(`question:${userInputId}`);
+        return;
+      }
+      if (method === 'approval/requested') {
+        const approvalId = extractMuseApprovalId(params);
+        if (approvalId) {
+          setBoundedMap(approvals, approvalId, { params, asking: false });
+          void answerMuseApproval(approvalId);
+        }
+        return;
+      }
+      if (method === 'approval/updated') {
+        const approvalId = extractMuseApprovalId(params);
+        const entry = approvalId ? approvals.get(approvalId) : undefined;
+        if (!approvalId || !entry) return;
+        const before = entry.params;
+        entry.params = { ...before, ...params };
+        // A card that is up is replaced when it no longer says what is asked. An approval already
+        // answered asks again for a further stage.
+        const asksAgain = entry.asking
+          ? museCardState(approvalId, before) !== museCardState(approvalId, entry.params)
+          : entry.answered !== undefined && entry.answered !== JSON.stringify(requirementOf(entry.params));
+        if (asksAgain) void answerMuseApproval(approvalId);
         return;
       }
       if (method === 'approval/resolved') {
         const approvalId = extractMuseApprovalId(params);
         if (approvalId) {
+          approvals.delete(approvalId);
           const ac = inflightApprovals.get(approvalId);
           ac?.abort('approval-resolved');
           inflightApprovals.delete(approvalId);
@@ -793,6 +967,11 @@ export class MuseAgentDriver implements AgentDriver {
       }
       const notifTurnObj = asRecord(params['turn']);
       const notifItemObj = asRecord(params['item']);
+      if (notifItemObj?.['kind'] === 'subagent' || notifItemObj?.['kind'] === 'workflow') {
+        const itemId = String(notifItemObj['itemId'] ?? notifItemObj['id'] ?? '');
+        if (method !== 'item/completed' && isMuseItemRunning(notifItemObj)) runningHelpers.add(itemId);
+        else runningHelpers.delete(itemId);
+      }
       const notifTurnId = typeof notifTurnObj?.['id'] === 'string'
         ? notifTurnObj['id']
         : typeof params['turnId'] === 'string'
@@ -825,14 +1004,6 @@ export class MuseAgentDriver implements AgentDriver {
         return;
       }
 
-      const safeInvokeCallback = (fn: () => void): void => {
-        try {
-          fn();
-        } catch {
-          /* isolate observer callback errors from Muse transport loop */
-        }
-      };
-
       const appendMuseDelta = (chunk: string): void => {
         if (!chunk || !activeTurn) return;
         const turnRef = activeTurn;
@@ -848,41 +1019,55 @@ export class MuseAgentDriver implements AgentDriver {
         });
       };
 
-      const emitMuseUsageObj = (raw: Record<string, unknown> | null): void => {
-        if (!raw || !activeTurn) return;
-        const inputTokens = typeof raw['inputTokens'] === 'number'
-          ? raw['inputTokens']
-          : typeof raw['input_tokens'] === 'number'
-            ? raw['input_tokens']
-            : 0;
-        const outputTokens = typeof raw['outputTokens'] === 'number'
-          ? raw['outputTokens']
-          : typeof raw['output_tokens'] === 'number'
-            ? raw['output_tokens']
-            : 0;
-        const cacheReadTokens = typeof raw['cacheReadTokens'] === 'number'
-          ? raw['cacheReadTokens']
-          : typeof raw['cachedTokens'] === 'number'
-            ? raw['cachedTokens']
-            : typeof raw['cache_read_tokens'] === 'number'
-              ? raw['cache_read_tokens']
-              : undefined;
-        if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens !== undefined) {
-          const turnUsage: DriverTurnUsage = {
-            inputTokens,
-            outputTokens,
-            ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-          };
-          const turnRef = activeTurn;
-          turnRef.usage = turnUsage;
-          safeInvokeCallback(() => {
-            turnRef.callbacks.onUsage?.(turnUsage);
-          });
-        }
+      const tokens = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
+      const cachedTokensOf = (usage: Record<string, unknown>): number | undefined =>
+        tokens(usage['cacheReadTokens']) ?? tokens(usage['cachedTokens']);
+      /** What the turn has used so far, over all its model requests. */
+      const reportUsage = (inputTokens: number, outputTokens: number, cacheReadTokens: number | undefined): void => {
+        if (!activeTurn || (inputTokens <= 0 && outputTokens <= 0 && cacheReadTokens === undefined)) return;
+        const turnUsage: DriverTurnUsage = {
+          inputTokens,
+          outputTokens,
+          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+        };
+        const turnRef = activeTurn;
+        turnRef.usage = turnUsage;
+        safeInvokeCallback(() => {
+          turnRef.callbacks.onUsage?.(turnUsage);
+        });
       };
 
+      // Muse sends one of these for each model request.
       if (method === 'session/tokenUsage') {
-        emitMuseUsageObj(asRecord(params['usage']) ?? params);
+        const usage = asRecord(params['usage']) ?? params;
+        const sum = activeTurn?.usage;
+        const cached = cachedTokensOf(usage);
+        reportUsage(
+          (sum?.inputTokens ?? 0) + (tokens(params['promptTokens']) ?? tokens(usage['inputTokens']) ?? 0),
+          (sum?.outputTokens ?? 0) + (tokens(usage['outputTokens']) ?? 0),
+          cached === undefined ? sum?.cacheReadTokens : (sum?.cacheReadTokens ?? 0) + cached,
+        );
+        return;
+      }
+
+      if (method === 'turn/retryScheduled' || method === 'turn/modelRetryScheduled') {
+        const turnRef = activeTurn;
+        const { reason, errorKind, httpStatus } = params;
+        const cause = [reason, errorKind].find((v): v is string => typeof v === 'string' && v.trim() !== '') ?? 'request failed';
+        safeInvokeCallback(() => {
+          turnRef.callbacks.onRetry?.({
+            attempt: tokens(params['attempt']),
+            maxAttempts: tokens(params['maxAttempts']),
+            delayMs: tokens(params['retryDelayMs']),
+            reason: `${cause.replaceAll('_', ' ')}${typeof httpStatus === 'number' ? ` (HTTP ${httpStatus})` : ''}`,
+          });
+        });
+        return;
+      }
+
+      if (method === 'session/todoListChanged') {
+        const turnRef = activeTurn;
+        safeInvokeCallback(() => { showTaskList(turnRef.callbacks, 'tasks', readTaskList(params['items']) ?? []); });
         return;
       }
 
@@ -927,6 +1112,25 @@ export class MuseAgentDriver implements AgentDriver {
         const kind = explicitKind ?? (callId ? itemKinds.get(callId) : undefined) ?? 'tool';
         if (callId && kind) setBoundedMap(itemKinds, callId, kind);
         if (kind === 'userMessage' || kind === 'reminderChild') return;
+        if (kind === 'compaction') {
+          const turnRef = activeTurn;
+          const { status, outcome } = item;
+          const reason = [item['failureReason'], item['reason']].find((v): v is string => typeof v === 'string' && v.trim() !== '');
+          const state = method !== 'item/completed' ? 'running' : status === 'completed' && (!outcome || outcome === 'compacted') ? 'done' : 'failed';
+          safeInvokeCallback(() => { turnRef.callbacks.onCompaction?.(state, reason); });
+          if (!turnRef.isCompaction || state === 'running') return;
+          activeTurn = null;
+          activeTurnId = undefined;
+          // Its end is reported once more, and must not end the next turn.
+          if (notifTurnId) abortedTurnIds.add(notifTurnId);
+          clearTurnTracking();
+          if (state === 'failed' && status !== 'cancelled') {
+            turnRef.reject(new Error(sanitizeDriverErrorText(reason ?? 'Muse could not shorten the conversation')));
+          } else {
+            turnRef.resolve({ content: '', cancelled: status === 'cancelled', ...(turnRef.usage ? { usage: turnRef.usage } : {}) });
+          }
+          return;
+        }
         if (kind === 'reasoning' || kind === 'thinking') {
           const text = typeof item['text'] === 'string' ? item['text'] : '';
           if (text) {
@@ -988,6 +1192,8 @@ export class MuseAgentDriver implements AgentDriver {
         if (kind !== 'toolCall' && kind !== 'commandExecution' && kind !== 'subagent' && kind !== 'tool') {
           return;
         }
+        // Its list of steps arrives by itself and shows as the plan.
+        if ((item['toolName'] ?? item['tool']) === 'write_todos') return;
         if (method === 'item/started') {
           const toolName = String(item['toolName'] ?? item['tool'] ?? item['name'] ?? kind);
           const labelSource = item['label'] ?? item['title'] ?? item['commandText'] ?? item['objective'] ?? `Muse ${toolName}`;
@@ -996,7 +1202,7 @@ export class MuseAgentDriver implements AgentDriver {
             turnRef.callbacks.onToolCall({
               callId: callId || randomUUID(),
               toolName,
-              label: redactLocalText(String(labelSource)),
+              label: String(labelSource),
               status: 'running',
               startedAt: Date.now(),
             });
@@ -1004,7 +1210,7 @@ export class MuseAgentDriver implements AgentDriver {
         } else if (method === 'item/completed' && callId) {
           const failed = item['status'] === 'failed' || item['status'] === 'declined' || item['status'] === 'error' || item['isError'] === true;
           const detailRaw = item['detail'] ?? item['output'] ?? item['error'];
-          const detail = typeof detailRaw === 'string' ? redactLocalText(detailRaw).slice(0, 200) : undefined;
+          const detail = typeof detailRaw === 'string' ? detailRaw.slice(0, 200) : undefined;
           const turnRef = activeTurn;
           safeInvokeCallback(() => {
             turnRef.callbacks.onToolResult(
@@ -1024,7 +1230,7 @@ export class MuseAgentDriver implements AgentDriver {
           turnRef.callbacks.onToolCall({
             callId,
             toolName,
-            label: redactLocalText(String(params['label'] ?? `Muse ${toolName}`)),
+            label: String(params['label'] ?? `Muse ${toolName}`),
             status: 'running',
             startedAt: Date.now(),
           });
@@ -1033,9 +1239,9 @@ export class MuseAgentDriver implements AgentDriver {
         const callId = String(params['callId'] ?? params['id'] ?? '');
         if (callId) {
           const isErr = params['isError'] === true || params['status'] === 'error';
-          const detail = typeof params['detail'] === 'string' ? redactLocalText(params['detail']).slice(0, 200) : undefined;
+          const detail = typeof params['detail'] === 'string' ? params['detail'].slice(0, 200) : undefined;
           const errText = isErr
-            ? (typeof params['error'] === 'string' ? redactLocalText(params['error']).slice(0, 200) : (detail ?? 'Tool error'))
+            ? (typeof params['error'] === 'string' ? params['error'].slice(0, 200) : (detail ?? 'Tool error'))
             : undefined;
           const turnRef = activeTurn;
           safeInvokeCallback(() => {
@@ -1056,14 +1262,25 @@ export class MuseAgentDriver implements AgentDriver {
             ? params['turnId']
             : undefined;
         // Ignore stale turn/completed from an earlier aborted turn so Turn 2 is never cancelled!
-        if (completedTurnId && activeTurnId && completedTurnId !== activeTurnId) {
+        if (activeTurn.isCompaction || (completedTurnId && activeTurnId && completedTurnId !== activeTurnId)) {
           return;
         }
-        emitMuseUsageObj(asRecord(params['usage']) ?? asRecord(turnObj['usage']));
-        for (const ac of inflightApprovals.values()) {
-          try { ac.abort(); } catch { /* ignore */ }
+        // The turn's own numbers stand for output and cache; its input is the sum of the requests.
+        const turnTotal = asRecord(params['usage']) ?? asRecord(turnObj['usage']);
+        if (turnTotal) {
+          const sum = activeTurn.usage;
+          reportUsage(
+            sum?.inputTokens ?? tokens(turnTotal['inputTokens']) ?? 0,
+            tokens(turnTotal['outputTokens']) ?? sum?.outputTokens ?? 0,
+            cachedTokensOf(turnTotal) ?? sum?.cacheReadTokens,
+          );
         }
-        inflightApprovals.clear();
+        // A workflow helper's card stays up: the workflow goes on after the reply.
+        for (const [key, ac] of inflightApprovals) {
+          if (approvals.get(key)?.params['subagentOrigin'] !== undefined) continue;
+          try { ac.abort(); } catch { /* ignore */ }
+          inflightApprovals.delete(key);
+        }
         const turn = activeTurn;
         activeTurn = null;
         activeTurnId = undefined;
@@ -1133,10 +1350,11 @@ export class MuseAgentDriver implements AgentDriver {
         try { parsed = JSON.parse(line); } catch { return; }
         const msg = asRecord(parsed);
         if (!msg) return;
+        heardAt = Date.now();
         const id = msg['id'];
         const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
         if (method && (typeof id === 'number' || typeof id === 'string')) {
-          void handleServerRequest(id, method, asRecord(msg['params']) ?? {});
+          handleServerRequest(id, method, asRecord(msg['params']) ?? {});
         } else if (method) {
           handleNotification(method, asRecord(msg['params']) ?? {});
         } else if (typeof id === 'number') {
@@ -1146,7 +1364,7 @@ export class MuseAgentDriver implements AgentDriver {
             if (p.timer) clearTimeout(p.timer);
             const err = asRecord(msg['error']);
             if (err) {
-              p.onRejectSync?.();
+              p.onRejectSync?.(true);
               p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'Muse RPC error')));
             } else {
               p.onResolveSync?.(msg['result']);
@@ -1186,7 +1404,7 @@ export class MuseAgentDriver implements AgentDriver {
         for (const ac of inflightApprovals.values()) ac.abort('disconnected');
         inflightApprovals.clear();
         if (!closed && !stopping) {
-          void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
+          void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
         }
         const suffix = disconnectSuffix();
         for (const p of pending.values()) {
@@ -1206,37 +1424,43 @@ export class MuseAgentDriver implements AgentDriver {
     void drainStream(proc.stderr, stderrRing, streamAbort.signal);
     void readLoop();
 
+    let resumed = false;
+    // A stopped start ends the program now: the closed stream fails every request still waiting.
+    const onStartAbort = (): void => { streamAbort.abort(); };
     try {
-      const mcpServersConfig = isReadOnlySession ? undefined : buildMuseMcpServersConfig(sessionOpts.mcpServers);
+      sessionOpts.startSignal?.addEventListener('abort', onStartAbort, { once: true });
+      sessionOpts.startSignal?.throwIfAborted();
+      const mcpServersConfig = isNonOwnerSession ? undefined : buildMuseMcpServersConfig(sessionOpts.mcpServers);
       // Mandatory MSP initialize handshake before session/resume or session/start
       const initResult = asRecord(await request('initialize', {
-        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.3.0' },
+        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION },
         capabilities: {
           requestedCapabilities: mcpServersConfig ? ['sessionMcp'] : [],
         },
-      }));
+      }, 20_000));
+      const schemaVersion = asRecord(initResult?.['schema'])?.['version'];
+      if (schemaVersion !== undefined && schemaVersion !== 1) {
+        throw new Error(`This Muse version speaks protocol ${String(schemaVersion)}; GoodVibes supports 1.`);
+      }
+      const initialized = writeMsg({ jsonrpc: '2.0', method: 'initialized' });
+      if (!initialized.ok) throw initialized.error;
       const grantedCapabilities = Array.isArray(initResult?.['grantedCapabilities'])
         ? initResult['grantedCapabilities'].filter((c): c is string => typeof c === 'string')
         : [];
       const mcpConfig = mcpServersConfig && grantedCapabilities.includes('sessionMcp')
         ? { mcpServers: mcpServersConfig }
         : undefined;
-      // ALWAYS enforce permissionProfile: ':ask-me', approvalMode: 'promptUnmatched', disableSandbox: false
+      // The approval mode and permission profile are always sent: Muse's own default need not match the level.
       const cleanModel = sessionOpts.model ? normalizeMuseModelId(sessionOpts.model) : undefined;
       let started: Record<string, unknown> | null = null;
-      let resumed = false;
       if (sessionOpts.resumeSessionId) {
         try {
           const rawResumed = await request('session/resume', {
             sessionId: sessionOpts.resumeSessionId,
-            workspaceRoot: sessionOpts.cwd,
-            ...(extraWorkspaceRoots.length > 0 ? { workspaceRoots: allWorkspaceRoots } : {}),
-            cwd: sessionOpts.cwd,
+            ...(cleanModel ? { modelId: cleanModel } : {}),
             ...(mcpConfig !== undefined ? { config: mcpConfig } : {}),
-            permissionProfile: ':ask-me',
-            approvalMode: 'promptUnmatched',
-            disableSandbox: false,
-            ...(cleanModel ? { providerId: 'meta', modelId: cleanModel, model: cleanModel } : {}),
+            permissionProfile,
+            excludeItems: true,
           });
           // Any non-throwing JSON-RPC result (including `null` or `true`) confirms session/resume succeeded
           started = asRecord(rawResumed);
@@ -1251,12 +1475,11 @@ export class MuseAgentDriver implements AgentDriver {
         started = asRecord(await request('session/start', {
           workspaceRoot: sessionOpts.cwd,
           ...(extraWorkspaceRoots.length > 0 ? { workspaceRoots: allWorkspaceRoots } : {}),
-          cwd: sessionOpts.cwd,
+          providerId: 'meta',
+          ...(cleanModel ? { modelId: cleanModel } : {}),
+          approvalMode,
+          permissionProfile,
           ...(mcpConfig !== undefined ? { config: mcpConfig } : {}),
-          permissionProfile: ':ask-me',
-          approvalMode: 'promptUnmatched',
-          disableSandbox: false,
-          ...(cleanModel ? { providerId: 'meta', modelId: cleanModel, model: cleanModel } : {}),
         }));
       } else {
         // Resumed session already retains its history on the agent; avoid duplicating handoff context on Turn 1
@@ -1266,10 +1489,10 @@ export class MuseAgentDriver implements AgentDriver {
         ?? (resumed ? sessionOpts.resumeSessionId : undefined)
         ?? sessionOpts.sessionId;
       if (resumed) {
-        // Fail closed: never allow a resumed session to run with stale permissive approval state.
+        // Fail closed: never allow a resumed session to keep the approval mode of an earlier level.
         await request(
           'session/setApprovalMode',
-          { sessionId: museSessionId, mode: 'promptUnmatched', approvalMode: 'promptUnmatched' },
+          { sessionId: museSessionId, mode: approvalMode },
           5_000,
         );
         // If session/resume explicitly reported a different model than requested, align it via session/setModel
@@ -1295,6 +1518,9 @@ export class MuseAgentDriver implements AgentDriver {
           });
         }
       }
+      if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
+        models = museModels(await request('model/list', {}, 5_000).catch(() => null));
+      }
       if (disconnected) {
         throw new Error(`Muse CLI disconnected during startup${disconnectSuffix()}`);
       }
@@ -1302,18 +1528,28 @@ export class MuseAgentDriver implements AgentDriver {
       closed = true;
       sessionAbort.abort();
       streamAbort.abort();
-      await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 });
+      await stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 });
       throw err;
+    } finally {
+      // The signal is the turn's: once started, the program outlives its Stop.
+      sessionOpts.startSignal?.removeEventListener('abort', onStartAbort);
     }
 
     let completedTurns = 0;
     let activeTurnId: string | undefined;
     let stopPromise: Promise<void> | null = null;
+    let startedAnew = !resumed && sessionOpts.resumeSessionId !== undefined;
 
     return {
       driverId: 'muse',
       sessionId: sessionOpts.sessionId,
-      sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+      isAlive: () => !closed && !disconnected,
+      // Its helpers and workflows end with the program.
+      hasBackgroundWork: () => !closed && !disconnected && runningHelpers.size > 0,
+      lastHeardAt: () => heardAt,
+      commands: () => [COMPACT_COMMAND],
+      resumeState: () => (museSessionId ? { sessionId: museSessionId } : undefined),
+      sendTurn:async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
         if (closed || stopping || disconnected) {
           throw new Error(
             disconnected && !closed && !stopping
@@ -1328,24 +1564,14 @@ export class MuseAgentDriver implements AgentDriver {
           throw new Error(`Muse session reached maxTurns limit (${sessionOpts.maxTurns})`);
         }
         if (signal.aborted) {
+          lastCallbacks = null;
           return { content: '', cancelled: true };
         }
-        if (pendingContainmentWarning) {
-          const warnText = pendingContainmentWarning;
-          pendingContainmentWarning = undefined;
-          const warnCallId = `sandbox-warning-muse-${Date.now()}`;
-          const warnTs = Date.now();
-          callbacks.onToolCall({
-            callId: warnCallId,
-            toolName: 'sandbox_warning',
-            status: 'done',
-            label: 'Unconfined launch (muse): running without OS sandbox',
-            detail: warnText,
-            startedAt: warnTs,
-            finishedAt: warnTs,
-          });
-          callbacks.onToolResult(warnCallId, 'done', warnText);
+        if (startedAnew) {
+          startedAnew = false;
+          safeInvokeCallback(() => { callbacks.onStartedAnew?.(); });
         }
+        const isCompaction = isCompactCommand(prompt);
         return new Promise<DriverTurnResult>((resolve, reject) => {
           let abortRequested = false;
           let turnStartSettled = false;
@@ -1409,12 +1635,14 @@ export class MuseAgentDriver implements AgentDriver {
             turnAbort,
             output: '',
             outputTruncated: false,
+            isCompaction,
             resolve: (r) => { if (!r.cancelled) completedTurns += 1; activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); resolve(r); },
             reject: (e) => { activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); reject(e); },
           };
           const onAbort = (): void => {
             if (abortRequested) return;
             abortRequested = true;
+            lastCallbacks = null;
             turnAbort.abort('turn-interrupted');
             if (activeTurnInterruptFn === onAbort) {
               activeTurnInterruptFn = null;
@@ -1456,10 +1684,13 @@ export class MuseAgentDriver implements AgentDriver {
           };
           clearTurnTracking();
           activeTurn = myTurn;
+          lastCallbacks = callbacks;
           activeTurnInterruptFn = onAbort;
           signal.addEventListener('abort', onAbort, { once: true });
-          const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
-          handoffPrefix = '';
+          const effectivePrompt = `${folderNote ? `${folderNote}\n\n` : ''}${handoffPrefix}${prompt}`;
+          // Due again if Muse refuses the request that carries it.
+          const sentPrefix = handoffPrefix;
+          const sentNote = folderNote;
           const clearAbortedStartCounter = (): void => {
             turnStartSettled = true;
             if (countedAbortedStart) {
@@ -1467,18 +1698,19 @@ export class MuseAgentDriver implements AgentDriver {
               pendingAbortedTurnStarts = Math.max(0, pendingAbortedTurnStarts - 1);
             }
           };
+          const reasoningEffort = offeredEffort(
+            sessionOpts.reasoningEffort,
+            models.find(({ id }) => activeModel !== undefined && normalizeMuseModelId(id) === normalizeMuseModelId(activeModel))?.effortLevels,
+          );
           void request(
-            'turn/start',
-            {
+            isCompaction ? 'session/compact' : 'turn/start',
+            isCompaction ? { sessionId: museSessionId } : {
               sessionId: museSessionId,
-              input: [{ type: 'text', text: effectivePrompt }],
-              displayText: effectivePrompt,
+              input: museInput(effectivePrompt, callbacks.attachments),
+              displayText: prompt,
               workspaceRoots: allWorkspaceRoots,
-              ifBusy: 'reject',
-              prompt: effectivePrompt,
-              ...(sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none'
-                ? { reasoningEffort: sessionOpts.reasoningEffort }
-                : {}),
+              ifBusy: 'queue',
+              ...(reasoningEffort ? { reasoningEffort } : {}),
             },
             600_000,
             {
@@ -1537,6 +1769,11 @@ export class MuseAgentDriver implements AgentDriver {
                   return;
                 }
                 if (startedTurnId) activeTurnId = startedTurnId;
+                if (isCompaction && r?.['status'] !== 'accepted') {
+                  activeTurn = null;
+                  myTurn.reject(new Error(typeof r?.['reason'] === 'string' ? sanitizeDriverErrorText(r['reason']) : 'Muse has nothing to shorten'));
+                  return;
+                }
                 if (abortRequested) {
                   // Do NOT mark `startedTurnId` in `abortedTurnIds` while `myTurn` is still activeTurn:
                   // doing so would self-drop `turn/completed`, forcing a 2s hang and losing final usage.
@@ -1544,7 +1781,12 @@ export class MuseAgentDriver implements AgentDriver {
                   void request('turn/interrupt', { sessionId: museSessionId, ...(startedTurnId ? { turnId: startedTurnId } : {}) }, 2_000).catch(() => {});
                 }
               },
-              onRejectSync: () => {
+              onRejectSync: (refused) => {
+                if (refused) {
+                  handoffPrefix = sentPrefix;
+                  folderNote = sentNote;
+                  safeInvokeCallback(() => { callbacks.onPromptRefused?.(); });
+                }
                 clearAbortedStartCounter();
                 // If an aborted turn/start itself rejected, Muse never started it and no turn/completed
                 // will arrive — release untracked abort state and its hard-cancel timer immediately.
@@ -1569,9 +1811,17 @@ export class MuseAgentDriver implements AgentDriver {
               myTurn.reject(err instanceof Error ? err : new Error(String(err)));
             }
           });
+          // Still waiting for its answer: the request was written.
+          if (turnStartRpcId !== undefined && pending.has(turnStartRpcId)) {
+            if (!isCompaction) {
+              handoffPrefix = '';
+              folderNote = undefined;
+            }
+            safeInvokeCallback(() => { callbacks.onPromptSent?.(); });
+          }
         });
       },
-      steer: async (prompt: string) => {
+      steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
         if (closed || stopping || disconnected) {
           throw new Error(
             disconnected && !closed && !stopping
@@ -1583,41 +1833,14 @@ export class MuseAgentDriver implements AgentDriver {
           throw new Error(`Cannot steer Muse session "${sessionOpts.sessionId}" while aborted turn is draining`);
         }
         if (!activeTurn) {
-          throw new Error(`Cannot steer Muse session "${sessionOpts.sessionId}": no active turn in flight`);
+          throw new SteerNotPossibleError(`Cannot steer Muse session "${sessionOpts.sessionId}": no active turn in flight`);
         }
+        if (!activeTurnId) throw new SteerNotPossibleError('Muse has not started this turn yet');
         await request('turn/steer', {
           sessionId: museSessionId,
-          ...(activeTurnId ? { expectedTurnId: activeTurnId } : {}),
-          input: [{ type: 'text', text: prompt }],
-          prompt,
+          expectedTurnId: activeTurnId,
+          input: museInput(prompt, attachments),
         });
-      },
-      rollback: async (turns: number): Promise<boolean> => {
-        if (closed || stopping || disconnected) {
-          throw new Error(
-            disconnected && !closed && !stopping
-              ? `Muse CLI disconnected${disconnectSuffix()}`
-              : `Muse session "${sessionOpts.sessionId}" is closed`,
-          );
-        }
-        if (activeTurn || pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0) {
-          throw new Error(`Muse session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`);
-        }
-        if (!Number.isFinite(turns)) {
-          throw new Error(`Invalid rollback turn count: ${turns}`);
-        }
-        const requested = Math.floor(turns);
-        if (requested <= 0) return true;
-        const ok = await executeMuseRollback({
-          sessionId: museSessionId,
-          turns: requested,
-          request: (m, p, t) => request(m, p, t),
-          isDisconnected: () => closed || stopping || disconnected,
-        });
-        if (ok) {
-          completedTurns = Math.max(0, completedTurns - requested);
-        }
-        return ok;
       },
       setModel: async (model: string) => {
         if (closed || stopping || disconnected) {
@@ -1634,6 +1857,7 @@ export class MuseAgentDriver implements AgentDriver {
           sessionId: museSessionId,
           model: { modelId: cleanModel, providerId: 'meta' },
         });
+        activeModel = model;
       },
       interrupt: async () => {
         if (closed || stopping || disconnected) {
@@ -1663,7 +1887,7 @@ export class MuseAgentDriver implements AgentDriver {
                 await request('turn/interrupt', { sessionId: museSessionId }, 1_000, { allowWhileStopping: true }).catch(() => {});
               }
             },
-            graceMs: 250,
+            graceMs: PROGRAM_STOP_GRACE_MS,
             forcedExitMs: 5_000,
           });
           closed = true;

@@ -41,7 +41,7 @@ async function waitForCondition(check: () => boolean, maxTicks = 400): Promise<b
 }
 
 describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wiring hardening', () => {
-  test('H10 & H11: ask hook continues into plugin pre-tool deny override and effect:<riskClass> fires for external harness tools', async () => {
+  test('H10 & H11: ask hook continues into plugin pre-tool deny override and effect:<riskClass> hooks fire for the native agent, while an external program only gets a card', async () => {
     const dir = makeTempDir('gv-c10-hooks-');
     const ws = join(dir, 'ws');
     mkdirSync(ws, { recursive: true });
@@ -59,21 +59,21 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       usageProbe: false,
     };
 
-    const stubExternalDriver: AgentDriver = {
-      id: 'codex',
-      displayName: 'Stub Codex',
+    const stubDriver = (id: 'native' | 'codex'): AgentDriver => ({
+      id,
+      displayName: `Stub ${id}`,
       capabilities: stubCaps,
       probeStatus: async () => ({
-        id: 'codex',
-        displayName: 'Stub Codex',
+        id,
+        displayName: `Stub ${id}`,
         installed: true,
         authenticated: true,
-        models: ['stub-codex'],
+        models: [`stub-${id}`],
         capabilities: stubCaps,
       }),
       startSession: async (): Promise<DriverSession> => ({
-        driverId: 'codex',
-        sessionId: 'ext-1',
+        driverId: id,
+        sessionId: `${id}-1`,
         sendTurn: async (prompt, callbacks) => {
           if (prompt.includes('TRIGGER_EXTERNAL_BASH')) {
             const res = await callbacks.onApprovalDetailed?.({
@@ -107,13 +107,13 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         interrupt: async () => {},
         stop: async () => {},
       }),
-    };
+    });
 
     const daemon = await startDaemon({
       port: 0,
       dataDir: dir,
       writeDiscoveryFile: false,
-      customDrivers: [stubExternalDriver],
+      customDrivers: [stubDriver('native'), stubDriver('codex')],
       managedPolicy: null,
     });
     try {
@@ -131,7 +131,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       });
       expect(regEffectHook.ok).toBe(true);
 
-      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Hooks Test', driverId: 'codex', model: 'stub-codex' });
+      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Hooks Test', driverId: 'native', model: 'stub-native' });
       const turnDone1 = new Promise<void>((resolve) => {
         const unsub = daemon.sink.subscribe((env) => {
           if (env.sessionId === sess.id && env.event.type === 'turn.completed') {
@@ -180,6 +180,32 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       expect(pluginPreToolRan).toBe(true);
       expect(capturedApprovals[0]?.approved).toBe(false);
       expect(capturedApprovals[0]?.reason).toContain('plugin pre-tool hard deny overrides ask');
+
+      // An external program's request reaches the user as a card; neither hook answers it
+      pluginPreToolRan = false;
+      capturedApprovals.length = 0;
+      const external = daemon.engine.createSession({ projectId: proj.id, title: 'External', driverId: 'codex', model: 'stub-codex' });
+      const card = new Promise<string>((resolve) => {
+        const unsub = daemon.sink.subscribe((env) => {
+          if (env.sessionId === external.id && env.event.type === 'approval.requested') {
+            unsub();
+            resolve(env.event.approval.id);
+          }
+        });
+      });
+      const turnDone3 = new Promise<void>((resolve) => {
+        const unsub = daemon.sink.subscribe((env) => {
+          if (env.sessionId === external.id && env.event.type === 'turn.completed') {
+            unsub();
+            resolve();
+          }
+        });
+      });
+      expect((await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: external.id, content: 'TRIGGER_EXTERNAL_BASH' })).ok).toBe(true);
+      daemon.engine.resolveApproval(await card, true);
+      await turnDone3;
+      expect(capturedApprovals[0]?.approved).toBe(true);
+      expect(pluginPreToolRan).toBe(false);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -305,11 +331,11 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       await runStubTurn(ownerSess.id);
       expect(observedMcpStarts.find((s) => s.sessionId === ownerSess.id)?.mcpCount).toBe(1);
 
-      // 2. Plan-mode session receives ZERO MCP servers
+      // 2. Another program keeps the MCP servers at Off: its own plan mode asks before using one
       const planSess = daemon.engine.createSession({ projectId: proj.id, title: 'Plan Mode', driverId: 'codex', model: 'stub-codex' });
       expect((await callRpc(daemon.url, daemon.token, 'session.tightenCeiling', { sessionId: planSess.id, permissionMode: 'plan' })).ok).toBe(true);
       await runStubTurn(planSess.id);
-      expect(observedMcpStarts.find((s) => s.sessionId === planSess.id)?.mcpCount).toBe(0);
+      expect(observedMcpStarts.find((s) => s.sessionId === planSess.id)?.mcpCount).toBe(1);
 
       // 3. Non-owner session in `just-vibes` mode receives ZERO MCP servers
       expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'just-vibes' })).ok).toBe(true);

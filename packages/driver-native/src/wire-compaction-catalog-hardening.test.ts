@@ -462,18 +462,8 @@ describe('driver-native wire, compaction, routing, discovery & catalog hardening
       );
       expect(synth.length).toBe(0);
 
-      // D4-L10: parseModelsDevApiJson & enrichFromCatalog strip paid rates from subscription/openai-codex entries
+      // D4-L10: parseModelsDevApiJson strips paid rates from subscription entries
       const mdEntries = parseModelsDevApiJson({
-        openai: {
-          models: {
-            'gpt-5.1-codex': {
-              id: 'gpt-5.1-codex',
-              name: 'GPT-5.1 Codex',
-              cost: { input: 2.5, output: 10.0 },
-              limit: { context: 400_000, output: 16_384 },
-            },
-          },
-        },
         'github-copilot': {
           models: {
             'gpt-5': {
@@ -485,10 +475,7 @@ describe('driver-native wire, compaction, routing, discovery & catalog hardening
           },
         },
       });
-      const codexMd = mdEntries.find((e) => e.provider === 'openai-codex');
       const copilotMd = mdEntries.find((e) => e.provider === 'github-copilot');
-      expect(codexMd?.pricingTier).toBe('subscription');
-      expect(codexMd?.inputPerMTok).toBeUndefined();
       expect(copilotMd?.pricingTier).toBe('subscription');
       expect(copilotMd?.inputPerMTok).toBeUndefined();
 

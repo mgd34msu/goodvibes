@@ -9,9 +9,11 @@ import type {
   FleetNodeRecord,
   MessagePart,
   MessageRecord,
+  NextMessageSuggestion,
   OneUseSecretPromptRecord,
   PermissionMode,
   PreviewTargetRecord,
+  ProgramActivity,
   ProjectRecord,
   QueuedMessageRecord,
   SessionDetailSnapshot,
@@ -22,6 +24,7 @@ import type {
   TurnUsage,
 } from '@goodvibes/contracts';
 import { addTextPart, addThinkingPart, putPart, settleParts } from '@goodvibes/contracts/message-parts';
+import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -76,6 +79,8 @@ export interface ClientRuntimeState {
   /** The agents and workflow steps each opened session's replies started, as they were when it was opened. */
   readonly agentRunsBySession?: Readonly<Record<string, readonly AgentRunRecord[]>> | undefined;
   readonly notesBySession?: Readonly<Record<string, readonly SessionNote[]>> | undefined;
+  readonly suggestionBySession?: Readonly<Record<string, NextMessageSuggestion>> | undefined;
+  readonly activityBySession?: Readonly<Record<string, ProgramActivity>> | undefined;
   readonly suspendedBySession?: Readonly<Record<string, SessionSuspensionSummary>> | undefined;
   readonly lastSignalBySession?: Readonly<Record<string, SessionSignalSummary>> | undefined;
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
@@ -568,6 +573,9 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     checkpointsBySession: isStaleSnapshot && hasOwn(state.checkpointsBySession, sid)
       ? state.checkpointsBySession
       : setOwnRecordEntry(state.checkpointsBySession, sid, detail.checkpoints),
+    ...(detail.suggestion ? { suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, sid, detail.suggestion) } : {}),
+    ...(detail.activity ? { activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, sid, detail.activity) }
+      : state.activityBySession ? { activityBySession: deleteOwnRecordEntry(state.activityBySession, sid) } : {}),
     thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
     lastUsageBySession,
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
@@ -603,6 +611,28 @@ export function applyOlderMessages(state: ClientRuntimeState, detail: SessionDet
     notesBySession: setOwnRecordEntry(state.notesBySession, sid, [...(detail.notes ?? []).filter((n) => !noteIds.has(n.id)), ...notes]),
     thinkingByMessage,
   };
+}
+
+/** What the program expects the user to say next, while the reply it follows is the last word in the session. */
+export function suggestedNextMessage(state: ClientRuntimeState, sessionId: string): NextMessageSuggestion | undefined {
+  const suggestion = getOwn(state.suggestionBySession, sessionId);
+  if (!suggestion?.text) return undefined;
+  const last = getOwn(state.messagesBySession, sessionId)?.at(-1);
+  const isOver = last?.id === suggestion.messageId && last.deliveryState === 'sent';
+  return isOver && !state.sessions.find((session) => session.id === sessionId)?.activeTurnId ? suggestion : undefined;
+}
+
+/** Whether the user has stopped something in the session that has not ended yet. */
+export function isStopping(state: ClientRuntimeState, sessionId: string): boolean {
+  return getOwn(state.activityBySession, sessionId)?.isStopping === true;
+}
+
+/** Says between two replies what the session's program goes on with by itself; nothing when it does not. */
+export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string): string | undefined {
+  const background = getOwn(state.activityBySession, sessionId)?.background;
+  if (!background || state.sessions.find((session) => session.id === sessionId)?.activeTurnId) return undefined;
+  const names = nameProgramWork(background.work);
+  return `${background.program} still works in the background${names && `: ${names}`}`;
 }
 
 /** What is known of agents comes with a session's detail alone, so an older one is still newer than the one before it. */
@@ -831,6 +861,8 @@ export function applySessionEvent(
         lastUsageBySession: restUsage,
         ...(state.agentRunsBySession ? { agentRunsBySession: deleteOwnRecordEntry(state.agentRunsBySession, ev.sessionId) } : {}),
         ...(state.notesBySession ? { notesBySession: deleteOwnRecordEntry(state.notesBySession, ev.sessionId) } : {}),
+        ...(state.suggestionBySession ? { suggestionBySession: deleteOwnRecordEntry(state.suggestionBySession, ev.sessionId) } : {}),
+        ...(state.activityBySession ? { activityBySession: deleteOwnRecordEntry(state.activityBySession, ev.sessionId) } : {}),
         thinkingByMessage: nextThinking,
         ...(nextSuspendedBySession ? { suspendedBySession: nextSuspendedBySession } : {}),
         ...(nextLastSignalBySession ? { lastSignalBySession: nextLastSignalBySession } : {}),
@@ -941,6 +973,10 @@ export function applySessionEvent(
       if (notes.some((n) => n.id === ev.note.id)) return state;
       return { ...state, notesBySession: setOwnRecordEntry(state.notesBySession ?? {}, ev.note.sessionId, [...notes, ev.note]) };
     }
+    case 'session.suggested':
+      return { ...state, suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, ev.sessionId, ev.suggestion) };
+    case 'session.activity':
+      return { ...state, activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, ev.sessionId, ev.activity) };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.
@@ -1372,13 +1408,17 @@ export function applySessionEvent(
       return {
         ...state,
         approvals: upsertById(state.approvals, ev.approval),
+        // Only a card of the running turn holds the session, as the daemon keeps it.
         sessions: state.sessions.map((s) =>
-          s.id === ev.approval.sessionId ? { ...s, status: 'waiting_approval' } : s,
+          s.id === ev.approval.sessionId && s.activeTurnId === ev.approval.turnId
+            ? { ...s, status: 'waiting_approval' }
+            : s,
         ),
       };
     case 'approval.resolved': {
       const remaining = state.approvals.filter((a) => a.id !== ev.approval.id);
-      const stillWaiting = remaining.some((a) => a.sessionId === ev.approval.sessionId);
+      const activeTurnId = state.sessions.find((s) => s.id === ev.approval.sessionId)?.activeTurnId;
+      const stillWaiting = remaining.some((a) => a.sessionId === ev.approval.sessionId && a.turnId === activeTurnId);
       return {
         ...state,
         approvals: remaining,

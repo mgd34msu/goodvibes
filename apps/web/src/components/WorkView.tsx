@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvalDetailLabel, approvedText, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ApprovalAnswer, ApprovalScope } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -13,6 +14,7 @@ import {
   type TabDeepLinkRequest,
   type WorkSubTab,
 } from '../lib/work-deeplink.ts';
+import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 
@@ -109,6 +111,7 @@ export function WorkView(props: {
     approved: boolean,
     scope?: 'once' | 'session' | 'workspace' | 'always',
     allowNetworkOnce?: boolean,
+    answers?: readonly ApprovalAnswer[],
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
@@ -116,13 +119,15 @@ export function WorkView(props: {
     const cleanSessionId = sessionId.trim() || undefined;
     inFlightApprovalIdsRef.current.add(approvalId);
     try {
-      await callWithStepUp('approval.resolve', {
+      const res = await callWithStepUp<{ scope?: ApprovalScope }>('approval.resolve', {
         approvalId,
         approved,
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         ...(scope ? { scope } : {}),
         ...(allowNetworkOnce === true ? { allowNetworkOnce: true } : {}),
+        ...(answers ? { answers } : {}),
       });
+      if (approved && isCurrentHost(reqClient, reqHostGen)) onNotify(answers ? 'Answer sent' : approvedText(res?.scope), 'success');
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     } finally {
@@ -687,6 +692,7 @@ export function WorkView(props: {
           ) : (
             state.approvals.map((app) => {
               const isFocused = focusApprovalId === app.id;
+              const choices = approvalChoices(app);
               return (
                 <div
                   key={app.id}
@@ -696,14 +702,19 @@ export function WorkView(props: {
                   style={isFocused ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent)' } : undefined}
                 >
                   <div className="gv-row-between">
-                    <strong>{app.toolName} ({app.riskClass})</strong>
+                    <strong>{app.askedBy ? `${app.askedBy} asks: ` : ''}{app.toolName} ({app.riskClass})</strong>
                     <div className="gv-row">
                       {isFocused && <span className="gv-pill gv-pill-warn">From notification</span>}
                       <span className="gv-pill">{app.sessionId}</span>
                     </div>
                   </div>
-                  <div>{app.summary}</div>
+                  {!app.questions && <div>{app.summary}</div>}
+                  {app.detail && app.detailKind && (
+                    <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
+                  )}
                   {app.detail && <pre className="gv-code">{app.detail}</pre>}
+                  {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
+                  {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
                   {app.networkIsolated && (
                     <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
                       <strong>Network isolated by default</strong>
@@ -726,6 +737,13 @@ export function WorkView(props: {
                   {app.covers && (
                     <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
                   )}
+                  {app.questions ? (
+                    <ApprovalQuestions
+                      questions={app.questions}
+                      onSend={(answers) => void resolveWorkApproval(app.id, app.sessionId, true, 'once', false, answers)}
+                      onDecline={() => void resolveWorkApproval(app.id, app.sessionId, false)}
+                    />
+                  ) : (
                   <div className="gv-row-wrap">
                     {app.networkIsolated && (
                       <button
@@ -736,17 +754,27 @@ export function WorkView(props: {
                         Approve Once (With Network)
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
-                      onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once')}
-                    >
-                      {app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once'}
-                    </button>
-                    <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'session')}>Approve Session</button>
-                    <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'workspace')}>Approve Workspace</button>
+                    {choices.includes('once') && (
+                      <button
+                        type="button"
+                        className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
+                        onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once')}
+                      >
+                        {app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once'}
+                      </button>
+                    )}
+                    {choices.includes('session') && (
+                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'session')}>Approve Session</button>
+                    )}
+                    {choices.includes('workspace') && (
+                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'workspace')}>Approve Workspace</button>
+                    )}
+                    {choices.includes('always') && (
+                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'always')}>Approve Always</button>
+                    )}
                     <button type="button" className="gv-btn gv-btn-danger" onClick={() => void resolveWorkApproval(app.id, app.sessionId, false)}>Deny</button>
                   </div>
+                  )}
                 </div>
               );
             })

@@ -1,19 +1,602 @@
+/**
+ * The single requests and rules around a conversation with OpenCode: what a level allows, the models,
+ * what a message carries, answers to OpenCode's requests, steering, rewinding, and which OpenCode runs.
+ */
 import { createServer } from 'node:net';
+import { pathToFileURL } from 'node:url';
+import { unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
 import {
+  attachedImages,
+  isFullAccessLevel,
   isNonOwnerTurn,
-  redactLocalText,
+  isRateLimitOrQuotaError,
+  partitionWorkspaceBinds,
+  sessionAutonomyLevel,
+  SteerNotPossibleError,
+  type DriverModelInfo,
   type DriverSessionOptions,
+  type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
 
 export type OpenCodeControlFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-const OPENCODE_CONTROL_TIMEOUT_MS = 5_000;
-const MAX_CONTROL_JSON_BYTES = 2 * 1024 * 1024;
+/** A running server, and what every request to it carries. */
+export interface OpenCodeServer {
+  readonly baseClean: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly fetchImpl: OpenCodeControlFetchLike;
+}
+
+export const OPENCODE_REQUEST_TIMEOUT_MS = 5_000;
+/** How long OpenCode has to end a stopped reply; after that its server is ended. */
+export const OPENCODE_STOP_LIMIT_MS = 10_000;
+/** How often a server that is ending a reply is asked whether it has. */
+export const OPENCODE_STOP_CHECK_MS = 200;
+const REWIND_TIMEOUT_MS = 30_000;
+const MAX_MODELS_JSON_BYTES = 8 * 1024 * 1024;
+const MAX_MESSAGES_JSON_BYTES = 32 * 1024 * 1024;
+const MAX_SMALL_JSON_BYTES = 64 * 1024;
+const MAX_SESSION_JSON_BYTES = 1024 * 1024;
+const MAX_REASON_CHARS = 300;
+/** How often a card comes back when OpenCode did not take the answer given on it. */
+const MAX_CARD_REPEATS = 5;
 const MAX_SEEN_PART_TEXT_ENTRIES = 128;
 const MAX_SEEN_PART_PREFIX_BYTES = 64 * 1024;
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function text(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+}
+
+function count(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+export function requestOpenCode(
+  server: OpenCodeServer,
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+  path: string,
+  options: { readonly body?: unknown; readonly signal?: AbortSignal | undefined } = {},
+): Promise<Response> {
+  // The signal is the limit; Bun's own would end a command of the user's that is quiet for five minutes.
+  const request: RequestInit & { readonly timeout: false } = {
+    method,
+    redirect: 'error',
+    timeout: false,
+    headers: server.headers,
+    signal: options.signal ?? AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS),
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  };
+  return server.fetchImpl(`${server.baseClean}${path}`, request);
+}
+
+/** Gives up a body nobody reads; the connection would stay taken otherwise. */
+export async function discardBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => {});
+}
+
+/** Why the server turned a request down, in short. */
+export async function refusalOf(response: Response): Promise<string> {
+  const said = await readBoundedTextStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode answer').catch(() => '');
+  let message = said.trim();
+  try {
+    const body = asRecord(JSON.parse(message));
+    message = text(body?.['message']) ?? text(asRecord(body?.['data'])?.['message']) ?? message;
+  } catch {
+    // Not JSON: the text says it itself.
+  }
+  const shown = message.replace(/\s+/g, ' ').slice(0, MAX_REASON_CHARS);
+  return shown ? `HTTP ${response.status}: ${shown}` : `HTTP ${response.status}`;
+}
+
+/** The error of a reply that OpenCode ended with one. */
+export function openCodeTurnFailure(detail: string): Error {
+  return new Error(
+    `${isRateLimitOrQuotaError(detail) ? 'OpenCode rate/quota limit reached: ' : ''}OpenCode could not answer: ${detail}`,
+  );
+}
+
+/** The error of a reply that took longer than a turn may. */
+export function openCodeTimeLimitError(limitMs: number): Error {
+  return new Error(`OpenCode was not done after ${Math.round(limitMs / 6_000) / 10} minutes, so its reply was stopped.`);
+}
+
+export function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => { unrefTimer(setTimeout(resolve, ms)); });
+}
+
+export function encodeSafePathSegment(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || trimmed === '.'
+    || trimmed === '..'
+    || trimmed.includes('/')
+    || trimmed.includes('\\')
+    || /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    throw new Error(`Invalid OpenCode ${label}: unsafe path segment`);
+  }
+  return encodeURIComponent(trimmed);
+}
+
+// ---------------------------------------------------------------------------
+// What a level allows
+// ---------------------------------------------------------------------------
+
+export interface OpenCodePermissionRule {
+  readonly permission: string;
+  readonly pattern: string;
+  readonly action: 'allow' | 'ask' | 'deny';
+}
+
+export interface OpenCodePolicy {
+  /** Nothing may be changed: the level is Off, or a channel wrote the message. */
+  readonly isReadOnly: boolean;
+  readonly isNonOwner: boolean;
+  readonly level: AutonomyLevel;
+  readonly editAllowed: boolean;
+  /** The folders beside the working folder that may be used without asking, as OpenCode's patterns. */
+  readonly extraFolders: readonly string[];
+}
+
+const COMMAND_NAMES = ['bash'] as const;
+const EDIT_NAMES = ['edit', 'write', 'patch', 'multiedit'] as const;
+const WEB_NAMES = ['webfetch', 'websearch', 'codesearch'] as const;
+const FREE_NAMES = ['read', 'glob', 'grep', 'lsp', 'question', 'todowrite', 'task', 'skill'] as const;
+/** The tools of MCP servers are called `<server>_<tool>`. */
+const SERVER_TOOL_NAMES = '*_*';
+const PLAN_FILES = '.opencode/plans/*.md';
+
+const rule = (action: OpenCodePermissionRule['action'], permission: string, pattern = '*'): OpenCodePermissionRule =>
+  ({ permission, pattern, action });
+
+/**
+ * OpenCode gives a helper only the denies among its parent's rules (and those on other folders). So what
+ * is asked about is denied first and asked after it: the parent asks, and its helper cannot go further.
+ */
+const asked = (permission: string, pattern = '*'): readonly OpenCodePermissionRule[] =>
+  [rule('deny', permission, pattern), rule('ask', permission, pattern)];
+
+/** The rules of a session, for OpenCode 1; the last one that matches a request decides. */
+export function buildOpenCodePermissionRules(
+  sessionOpts: DriverSessionOptions,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): OpenCodePolicy & { readonly permission: readonly OpenCodePermissionRule[] } {
+  const isNonOwner = isNonOwnerTurn(sessionOpts.turnInputParty, env);
+  const level = sessionAutonomyLevel(sessionOpts);
+  const folders = partitionWorkspaceBinds(
+    sessionOpts.cwd,
+    sessionOpts.additionalWorkspaceRoots,
+    sessionOpts.readOnlyWorkspaceRoots,
+  );
+  const policy: OpenCodePolicy = {
+    isReadOnly: isNonOwner || level === 'off',
+    isNonOwner,
+    level,
+    editAllowed: !isNonOwner && level === 'medium' && !folders.primaryReadOnly,
+    // A path with a wildcard in it would open other folders as well; OpenCode has no way to escape one.
+    extraFolders: folders.rwRoots
+      .filter((folder) => !/[*?]/.test(folder))
+      .map((folder) => `${folder.replace(/[\\/]+$/, '')}/*`),
+  };
+  return { ...policy, permission: permissionRules(policy) };
+}
+
+function permissionRules({ isNonOwner, level, editAllowed, extraFolders }: OpenCodePolicy): readonly OpenCodePermissionRule[] {
+  if (isNonOwner) {
+    return [
+      ...asked('*'),
+      ...[...COMMAND_NAMES, ...EDIT_NAMES, ...WEB_NAMES, 'external_directory'].map((name) => rule('deny', name)),
+    ];
+  }
+  if (isFullAccessLevel(level)) {
+    // Named as well, because a helper takes over the rules on other folders and nothing else of these.
+    return [rule('allow', '*'), rule('allow', 'external_directory')];
+  }
+  return [
+    // A deny of `*` would leave a helper without any tool, reading included.
+    ...asked(SERVER_TOOL_NAMES),
+    rule('ask', '*'),
+    ...FREE_NAMES.map((name) => rule('allow', name)),
+    ...asked('read', '*.env'),
+    ...asked('read', '*.env.*'),
+    rule('allow', 'read', '*.env.example'),
+    ...[...COMMAND_NAMES, ...WEB_NAMES, 'doom_loop', 'external_directory'].flatMap((name) => asked(name)),
+    ...extraFolders.map((folder) => rule('allow', 'external_directory', folder)),
+    ...editRules(level, editAllowed),
+  ];
+}
+
+function editRules(level: AutonomyLevel, editAllowed: boolean): readonly OpenCodePermissionRule[] {
+  if (level === 'off') return [...EDIT_NAMES.map((name) => rule('deny', name)), rule('allow', 'edit', PLAN_FILES)];
+  return editAllowed
+    ? EDIT_NAMES.map((name) => rule('allow', name))
+    : EDIT_NAMES.flatMap((name) => asked(name));
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+/** `provider/model`; the model's own name can hold further slashes. */
+export function splitOpenCodeModel(model: string): { readonly providerID?: string; readonly modelID: string } {
+  const slash = model.indexOf('/');
+  return slash > 0 && slash < model.length - 1
+    ? { providerID: model.slice(0, slash), modelID: model.slice(slash + 1) }
+    : { modelID: model };
+}
+
+/** By provider and then by model, as a list grouped by provider shows them. */
+export function sortOpenCodeModels(models: readonly DriverModelInfo[]): readonly DriverModelInfo[] {
+  const group = (model: DriverModelInfo): string => model.providerName ?? model.providerId ?? '';
+  return [...models].sort((a, b) =>
+    group(a).localeCompare(group(b)) || a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id));
+}
+
+/** The models of every provider the user is signed in to inside OpenCode 1. */
+export async function listOpenCodeModels(server: OpenCodeServer): Promise<readonly DriverModelInfo[]> {
+  const response = await requestOpenCode(server, 'GET', '/config/providers');
+  if (!response.ok) throw new Error(`OpenCode did not list its models (${await refusalOf(response)}).`);
+  const body = asRecord(await readBoundedJsonStrict(response, MAX_MODELS_JSON_BYTES, 'OpenCode models'));
+  const providers = Array.isArray(body?.['providers']) ? body['providers'] : [];
+  return sortOpenCodeModels(providers.flatMap((entry: unknown) => modelsOfProvider(asRecord(entry))));
+}
+
+function modelsOfProvider(provider: Record<string, unknown> | null): readonly DriverModelInfo[] {
+  const providerId = text(provider?.['id']);
+  if (!providerId) return [];
+  const providerName = text(provider?.['name']);
+  const listed = provider?.['models'];
+  const entries: ReadonlyArray<readonly [string | undefined, unknown]> = Array.isArray(listed)
+    ? listed.map((model: unknown) => [undefined, model] as const)
+    : Object.entries(asRecord(listed) ?? {});
+  return entries.flatMap(([key, value]) => {
+    const model = asRecord(value);
+    const id = text(model?.['id']) ?? key;
+    if (!model || !id) return [];
+    const levels = Object.keys(asRecord(model['variants']) ?? {});
+    return [{
+      id: `${providerId}/${id}`,
+      displayName: text(model['name']) ?? id,
+      providerId,
+      ...(providerName ? { providerName } : {}),
+      ...(levels.length > 0 ? { effortLevels: levels } : {}),
+    }];
+  });
+}
+
+/** The thinking level to send: only one that the list names for this model. */
+export function thinkingLevelFor(
+  effort: string | undefined,
+  model: string | undefined,
+  models: readonly DriverModelInfo[],
+): string | undefined {
+  if (!effort || !model) return undefined;
+  return models.find(({ id }) => id === model)?.effortLevels?.includes(effort) ? effort : undefined;
+}
+
+/** What the turn has used, with one more request to the model. OpenCode counts the cache and thinking apart. */
+export function addOpenCodeStepUsage(total: DriverTurnUsage | undefined, tokens: unknown, cost: unknown): DriverTurnUsage {
+  const used = asRecord(tokens);
+  const cache = asRecord(used?.['cache']);
+  const fromCache = count(cache?.['read']);
+  const costUsd = typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+  return {
+    inputTokens: (total?.inputTokens ?? 0) + count(used?.['input']) + fromCache + count(cache?.['write']),
+    outputTokens: (total?.outputTokens ?? 0) + count(used?.['output']) + count(used?.['reasoning']),
+    cacheReadTokens: (total?.cacheReadTokens ?? 0) + fromCache,
+    ...(costUsd !== undefined || total?.costUsd !== undefined ? { costUsd: (total?.costUsd ?? 0) + (costUsd ?? 0) } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Which OpenCode is running
+// ---------------------------------------------------------------------------
+
+/** OpenCode 1 or OpenCode 2, whose servers have different routes and events. */
+export type OpenCodeGeneration = 'v1' | 'v2';
+
+class OpenCodePortConflictError extends Error {
+  constructor(baseClean: string) {
+    super(`Port conflict: another program answers at ${baseClean}, where OpenCode was started. OpenCode's password was not sent to it.`);
+  }
+}
+
+export function isOpenCodePortConflict(err: unknown): boolean {
+  return err instanceof OpenCodePortConflictError;
+}
+
+/** Verify a genuine OpenCode `/global/health` HTTP 200 JSON response (never accepting 404 or unrelated HTML/text services). */
+export async function isValidOpenCodeHealthResponse(resp: Response): Promise<boolean> {
+  if (!resp.ok) {
+    await discardBody(resp);
+    return false;
+  }
+  try {
+    const raw = await readBoundedJsonStrict(resp, MAX_SMALL_JSON_BYTES, 'OpenCode health');
+    const rec = asRecord(raw);
+    if (!rec) return false;
+    if ('healthy' in rec && rec['healthy'] !== true) return false;
+    return rec['healthy'] === true || typeof rec['version'] === 'string' || rec['ok'] === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `/api/info` was answered by an OpenCode that has the routes of OpenCode 2. */
+async function isOpenCodeV2Info(response: Response): Promise<boolean> {
+  if (!response.ok) {
+    await discardBody(response);
+    return false;
+  }
+  try {
+    const body = asRecord(await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode info'));
+    const version = text(body?.['version']) ?? text(asRecord(body?.['data'])?.['version']);
+    return Number.parseInt(version ?? '', 10) >= 2;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Asks the started server which OpenCode it is; undefined while it is not ready. Our server refuses a
+ * request without its password, so each address is asked without one first. What answers all the same is
+ * another program, which must not see the password.
+ */
+export async function probeOpenCodeGeneration(input: {
+  readonly baseClean: string;
+  readonly fetchImpl: OpenCodeControlFetchLike;
+  readonly authorization: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+}): Promise<OpenCodeGeneration | undefined> {
+  const ask = (path: string, headers: Readonly<Record<string, string>>): Promise<Response> =>
+    requestOpenCode({ ...input, headers }, 'GET', path, { signal: AbortSignal.timeout(input.timeoutMs) });
+  for (const [path, generation, isOurs] of [
+    ['/global/health', 'v1', isValidOpenCodeHealthResponse],
+    ['/api/info', 'v2', isOpenCodeV2Info],
+  ] as const) {
+    const open = await ask(path, input.headers);
+    if (open.ok && await isJson(open)) throw new OpenCodePortConflictError(input.baseClean);
+    await discardBody(open);
+    if (open.status !== 401) continue;
+    if (await isOurs(await ask(path, { ...input.headers, authorization: input.authorization }))) return generation;
+  }
+  return undefined;
+}
+
+async function isJson(response: Response): Promise<boolean> {
+  try {
+    await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode answer');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Answers to OpenCode's requests
+// ---------------------------------------------------------------------------
+
+/** Sends an answer; what comes back is why OpenCode did not take it. A request it no longer has is settled. */
+export async function sendOpenCodeReply(
+  fetchImpl: OpenCodeControlFetchLike,
+  url: string,
+  method: string,
+  headers: Readonly<Record<string, string>>,
+  body?: unknown,
+): Promise<string | undefined> {
+  try {
+    const response = await fetchImpl(url, {
+      method,
+      redirect: 'error',
+      headers,
+      signal: AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    if (response.ok || response.status === 404 || response.status === 409) {
+      await discardBody(response);
+      return undefined;
+    }
+    return await refusalOf(response);
+  } catch (err) {
+    return (err instanceof Error ? err.message : String(err)).slice(0, MAX_REASON_CHARS);
+  }
+}
+
+/**
+ * Gets an answer and sends it. The user is asked again when OpenCode did not take it. When that does not
+ * help, or no user was asked, the turn is given up: OpenCode would wait for this answer for good.
+ */
+export async function answerOpenCodeRequest<A>(request: {
+  readonly ask: (reason: string | undefined) => Promise<A>;
+  readonly reply: (answer: A) => Promise<string | undefined>;
+  readonly fromCard: (answer: A) => boolean;
+  readonly over: () => boolean;
+  readonly abandon: (error: Error) => void;
+}): Promise<void> {
+  try {
+    let refusal: string | undefined;
+    for (let repeats = 0; repeats <= MAX_CARD_REPEATS; repeats += 1) {
+      const answer = await request.ask(refusal);
+      refusal = await request.reply(answer);
+      if (refusal === undefined || request.over()) return;
+      if (!request.fromCard(answer)) break;
+    }
+    request.abandon(new Error(`OpenCode did not take the answer to its request (${refusal ?? 'no reason given'}), so it could not go on.`));
+  } catch (err) {
+    if (!request.over()) request.abandon(err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+export interface OpenCodeFile {
+  readonly mime: string;
+  readonly filename: string;
+  readonly url: string;
+}
+
+/** The attachments OpenCode hands on to the model itself; the message names the others by their path. */
+export function openCodeFiles(attachments: readonly AttachmentRecord[] | undefined): readonly OpenCodeFile[] {
+  const images = attachedImages(attachments).map((image) => ({
+    mime: image.mimeType,
+    filename: image.name,
+    url: image.path ? pathToFileURL(image.path).href : `data:${image.mimeType};base64,${image.dataBase64}`,
+  }));
+  const documents = (attachments ?? []).flatMap(({ name, mimeType, path }) => {
+    const mime = mimeType.split(';', 1)[0]!.trim().toLowerCase();
+    return path && (mime === 'text/plain' || mime === 'application/pdf')
+      ? [{ mime, filename: name, url: pathToFileURL(path).href }]
+      : [];
+  });
+  return [...images, ...documents];
+}
+
+/** A message for OpenCode 1: the text first, then its files. */
+export function openCodeParts(
+  message: string,
+  attachments: readonly AttachmentRecord[] | undefined,
+): ReadonlyArray<Readonly<Record<string, unknown>>> {
+  return [{ type: 'text', text: message }, ...openCodeFiles(attachments).map((file) => ({ type: 'file', ...file }))];
+}
+
+/** Adds a message to the running turn of OpenCode 1, which reads it before its next step. */
+export async function steerOpenCodeSessionHttp(input: {
+  readonly baseClean: string;
+  readonly encodedRemoteSessionId: string;
+  readonly sessionId: string;
+  readonly prompt: string;
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
+  /** What the running turn was sent with. Every step takes this from the newest message. */
+  readonly turn: Readonly<Record<string, unknown>>;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly fetchImpl: OpenCodeControlFetchLike;
+  readonly childExitSignal: AbortSignal;
+}): Promise<void> {
+  const message = input.prompt.trim();
+  if (!message) throw new Error('Write something before you send it.');
+  const response = await requestOpenCode(input, 'POST', `/session/${input.encodedRemoteSessionId}/prompt_async`, {
+    body: { ...input.turn, parts: openCodeParts(message, input.attachments) },
+    signal: AbortSignal.any([AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS), input.childExitSignal]),
+  });
+  if (response.ok) return discardBody(response);
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    await discardBody(response);
+    throw new SteerNotPossibleError(`This OpenCode server takes no message while it replies (HTTP ${response.status}).`);
+  }
+  throw new Error(`OpenCode did not take the message (${await refusalOf(response)}).`);
+}
+
+/**
+ * Rewinds a conversation of OpenCode 1 through a copy that ends before `messageId`. Undefined unless the
+ * copy is whole and has the session's rules; the conversation itself stays as it is. `messageIds` leads
+ * from the ids of the kept messages to those of their copies.
+ */
+export async function forkOpenCodeSessionHttp(input: {
+  readonly baseClean: string;
+  readonly encodedRemoteSessionId: string;
+  readonly messageId: string;
+  readonly permission: readonly OpenCodePermissionRule[];
+  readonly headers: Readonly<Record<string, string>>;
+  readonly fetchImpl: OpenCodeControlFetchLike;
+}): Promise<{ readonly sessionId: string; readonly messageIds: ReadonlyMap<string, string> } | undefined> {
+  const signal = AbortSignal.timeout(REWIND_TIMEOUT_MS);
+  const own = await messageIdsOf(input, input.encodedRemoteSessionId, signal);
+  const kept = own?.indexOf(input.messageId) ?? -1;
+  if (!own || kept < 0) return undefined;
+
+  const forked = await requestOpenCode(input, 'POST', `/session/${input.encodedRemoteSessionId}/fork`, {
+    body: { messageID: input.messageId },
+    signal,
+  });
+  if (!forked.ok) {
+    await discardBody(forked);
+    return undefined;
+  }
+  const sessionId = text(asRecord(await readBoundedJsonStrict(forked, MAX_SESSION_JSON_BYTES, 'OpenCode copy'))?.['id']);
+  if (!sessionId) return undefined;
+  const encodedCopyId = encodeSafePathSegment(sessionId, 'sessionId');
+
+  const copied = await messageIdsOf(input, encodedCopyId, signal);
+  if (copied?.length !== kept) return undefined;
+  // A copy starts without the rules of the session it was made from.
+  const ruled = await requestOpenCode(input, 'PATCH', `/session/${encodedCopyId}`, { body: { permission: input.permission }, signal });
+  await discardBody(ruled);
+  if (!ruled.ok) return undefined;
+  return { sessionId, messageIds: new Map(copied.map((id, index) => [own[index]!, id])) };
+}
+
+/** Undefined when the server does not list the messages, or lists one without an id. */
+async function messageIdsOf(server: OpenCodeServer, encodedSessionId: string, signal: AbortSignal): Promise<readonly string[] | undefined> {
+  const response = await requestOpenCode(server, 'GET', `/session/${encodedSessionId}/message`, { signal });
+  if (!response.ok) {
+    await discardBody(response);
+    return undefined;
+  }
+  const messages = await readBoundedJsonStrict(response, MAX_MESSAGES_JSON_BYTES, 'OpenCode messages');
+  if (!Array.isArray(messages)) return undefined;
+  const ids = messages.map((message: unknown) => text(asRecord(asRecord(message)?.['info'])?.['id']));
+  return ids.every((id): id is string => id !== undefined) ? ids : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// The server's address and what it streams
+// ---------------------------------------------------------------------------
+
+/** Allocate a free ephemeral TCP port on `127.0.0.1` via `net.createServer().listen(0, '127.0.0.1')`. */
+export async function allocateLoopbackPort(): Promise<number> {
+  return new Promise<number>((resolvePort, rejectPort) => {
+    const srv = createServer();
+    srv.unref();
+    srv.once('error', (err) => rejectPort(err));
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close();
+        rejectPort(new Error('Failed to allocate ephemeral loopback port'));
+        return;
+      }
+      const port = addr.port;
+      srv.close((closeErr) => {
+        if (closeErr) rejectPort(closeErr);
+        else resolvePort(port);
+      });
+    });
+  });
+}
+
+/** Strictly enforce loopback origin (`http://127.0.0.1` / `http://localhost` / `http://[::1]`) for OpenCode HTTP servers. */
+export function assertLoopbackBaseUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl.trim());
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`OpenCode baseUrl must use http:// or https:// (got ${parsed.protocol})`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+    throw new Error(`OpenCode HTTP server must bind to loopback only (refused host "${parsed.hostname}")`);
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error('OpenCode baseUrl must not embed credentials');
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error('OpenCode baseUrl must not include query string or fragment');
+  }
+  return parsed.toString().replace(/\/$/, '');
+}
 
 export interface OpenCodeSseStreamState {
   sawExplicitDelta: boolean;
@@ -52,130 +635,6 @@ export function updateOpenCodePartTextState(
   );
   seenPartLen.set(partId, nextText.length);
   return delta;
-}
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
-export function buildOpenCodePermissionRules(
-  sessionOpts: DriverSessionOptions,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): {
-  readonly isReadOnly: boolean;
-  readonly isPlan: boolean;
-  readonly isNonOwner: boolean;
-  readonly permission: Record<string, 'ask' | 'deny'>;
-  readonly controlledConfig: { readonly permission: string; readonly configContent: string };
-} {
-  const isNonOwner = isNonOwnerTurn(sessionOpts.turnInputParty, env);
-  const isPlan = sessionOpts.permissionMode === 'plan';
-  const isReadOnly = isPlan || isNonOwner;
-  const permission: Record<string, 'ask' | 'deny'> = isReadOnly
-    ? {
-        '*': 'ask',
-        // Non-owner sessions are strictly read-only and NEVER permit shell exec
-        bash: isNonOwner ? 'deny' : 'ask',
-        edit: 'deny',
-        write: 'deny',
-        patch: 'deny',
-        multiedit: 'deny',
-        webfetch: 'deny',
-        external_directory: 'deny',
-      }
-    : {
-        '*': 'ask',
-        bash: 'ask',
-        edit: 'ask',
-        write: 'ask',
-        patch: 'ask',
-        multiedit: 'ask',
-        webfetch: 'ask',
-        external_directory: 'ask',
-      };
-  return {
-    isReadOnly,
-    isPlan,
-    isNonOwner,
-    permission,
-    controlledConfig: {
-      permission: JSON.stringify(permission),
-      configContent: JSON.stringify({ permission }),
-    },
-  };
-}
-
-/** Allocate a free ephemeral TCP port on `127.0.0.1` via `net.createServer().listen(0, '127.0.0.1')`. */
-export async function allocateLoopbackPort(): Promise<number> {
-  return new Promise<number>((resolvePort, rejectPort) => {
-    const srv = createServer();
-    srv.unref();
-    srv.once('error', (err) => rejectPort(err));
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') {
-        srv.close();
-        rejectPort(new Error('Failed to allocate ephemeral loopback port'));
-        return;
-      }
-      const port = addr.port;
-      srv.close((closeErr) => {
-        if (closeErr) rejectPort(closeErr);
-        else resolvePort(port);
-      });
-    });
-  });
-}
-
-/** Verify a genuine OpenCode `/global/health` HTTP 200 JSON response (never accepting 404 or unrelated HTML/text services). */
-export async function isValidOpenCodeHealthResponse(resp: Response): Promise<boolean> {
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return false;
-  }
-  try {
-    const raw = await readBoundedJsonStrict(resp, 64 * 1024, 'OpenCode health');
-    const rec = asRecord(raw);
-    if (!rec) return false;
-    if ('healthy' in rec && rec['healthy'] !== true) return false;
-    return rec['healthy'] === true || typeof rec['version'] === 'string' || rec['ok'] === true;
-  } catch {
-    return false;
-  }
-}
-
-export function encodeSafePathSegment(raw: string, label: string): string {
-  const trimmed = raw.trim();
-  if (
-    !trimmed
-    || trimmed === '.'
-    || trimmed === '..'
-    || trimmed.includes('/')
-    || trimmed.includes('\\')
-    || /[\x00-\x1f\x7f]/.test(trimmed)
-  ) {
-    throw new Error(`Invalid OpenCode ${label}: unsafe path segment`);
-  }
-  return encodeURIComponent(trimmed);
-}
-
-/** Strictly enforce loopback origin (`http://127.0.0.1` / `http://localhost` / `http://[::1]`) for OpenCode HTTP servers. */
-export function assertLoopbackBaseUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`OpenCode baseUrl must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
-    throw new Error(`OpenCode HTTP server must bind to loopback only (refused host "${parsed.hostname}")`);
-  }
-  if (parsed.username !== '' || parsed.password !== '') {
-    throw new Error('OpenCode baseUrl must not embed credentials');
-  }
-  if (parsed.search !== '' || parsed.hash !== '') {
-    throw new Error('OpenCode baseUrl must not include query string or fragment');
-  }
-  return parsed.toString().replace(/\/$/, '');
 }
 
 function clampPct(raw: number): number {
@@ -230,210 +689,4 @@ export function extractOpenCodeRateLimitHeaders(
     summary: windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · '),
     windows,
   };
-}
-
-/** Parse structured OpenCode usage JSON into `DriverUsageLimits`. */
-export function parseOpenCodeUsageJson(raw: unknown): DriverUsageLimits | undefined {
-  const rec = asRecord(raw);
-  if (!rec) return undefined;
-  const data = asRecord(rec['data']) ?? rec;
-  const rawWindows = Array.isArray(data['windows'])
-    ? data['windows']
-    : Array.isArray(data['limits'])
-      ? data['limits']
-      : [];
-  const windows: DriverUsageWindow[] = [];
-  for (const item of rawWindows) {
-    const w = asRecord(item);
-    if (!w) continue;
-    const label = typeof w['label'] === 'string' && w['label'].trim()
-      ? w['label'].trim()
-      : typeof w['name'] === 'string' && w['name'].trim()
-        ? w['name'].trim()
-        : undefined;
-    const usedRaw = typeof w['usedPct'] === 'number'
-      ? w['usedPct']
-      : typeof w['usedPercent'] === 'number'
-        ? w['usedPercent']
-        : typeof w['utilization'] === 'number'
-          ? (w['utilization'] <= 1 ? w['utilization'] * 100 : w['utilization'])
-          : (typeof w['used'] === 'number' && typeof w['limit'] === 'number' && w['limit'] > 0)
-            ? (w['used'] / w['limit']) * 100
-            : undefined;
-    if (!label || usedRaw === undefined || !Number.isFinite(usedRaw)) continue;
-    const durationMinutes = typeof w['durationMinutes'] === 'number' && Number.isFinite(w['durationMinutes']) && w['durationMinutes'] > 0
-      ? Math.round(w['durationMinutes'])
-      : undefined;
-    const resetsAt = typeof w['resetsAt'] === 'string' && w['resetsAt'].trim()
-      ? w['resetsAt'].trim()
-      : undefined;
-    windows.push({
-      label,
-      usedPct: clampPct(usedRaw),
-      ...(durationMinutes !== undefined ? { durationMinutes } : {}),
-      ...(resetsAt !== undefined ? { resetsAt } : {}),
-    });
-  }
-  const available = data['available'] === true || windows.length > 0;
-  if (!available) return undefined;
-  const tier = typeof data['tier'] === 'string' && data['tier'].trim() ? data['tier'].trim() : undefined;
-  const summary = typeof data['summary'] === 'string' && data['summary'].trim()
-    ? redactLocalText(data['summary'].trim()).slice(0, 240)
-    : windows.length > 0
-      ? windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ')
-      : undefined;
-  return {
-    driverId: 'opencode',
-    available: true,
-    ...(data['partial'] === true ? { partial: true } : {}),
-    ...(tier ? { tier } : {}),
-    ...(summary ? { summary } : {}),
-    windows,
-  };
-}
-
-/** Capability-negotiated OpenCode HTTP usage probe. */
-export async function probeOpenCodeUsageHttp(input: {
-  readonly baseClean: string;
-  readonly fetchImpl: OpenCodeControlFetchLike;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly sessionId?: string | undefined;
-}): Promise<DriverUsageLimits | undefined> {
-  const endpoints: string[] = [];
-  if (input.sessionId) {
-    const encoded = encodeSafePathSegment(input.sessionId, 'sessionId');
-    endpoints.push(`/session/${encoded}/usage`);
-  }
-  endpoints.push('/usage', '/global/usage');
-
-  for (const endpoint of endpoints) {
-    try {
-      const resp = await input.fetchImpl(`${input.baseClean}${endpoint}`, {
-        method: 'GET',
-        redirect: 'error',
-        headers: input.headers,
-        signal: AbortSignal.timeout(OPENCODE_CONTROL_TIMEOUT_MS),
-      });
-      const headerLimits = extractOpenCodeRateLimitHeaders(resp.headers, resp.status);
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        if (headerLimits) return headerLimits;
-        if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
-          continue;
-        }
-        return undefined;
-      }
-      const rawJson = await readBoundedJsonStrict(resp, MAX_CONTROL_JSON_BYTES, 'OpenCode usage');
-      const parsed = parseOpenCodeUsageJson(rawJson);
-      if (parsed) return parsed;
-      if (headerLimits) return headerLimits;
-    } catch {
-      // Try next endpoint
-    }
-  }
-  return undefined;
-}
-
-/** Capability-negotiated OpenCode HTTP `steer` (`POST /session/:id/steer`). */
-export async function steerOpenCodeSessionHttp(input: {
-  readonly baseClean: string;
-  readonly encodedRemoteSessionId: string;
-  readonly sessionId: string;
-  readonly prompt: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly fetchImpl: OpenCodeControlFetchLike;
-  readonly childExitSignal: AbortSignal;
-}): Promise<void> {
-  const trimmed = input.prompt.trim();
-  if (!trimmed) {
-    throw new Error('Steer message cannot be empty');
-  }
-  const signal = AbortSignal.any([
-    AbortSignal.timeout(OPENCODE_CONTROL_TIMEOUT_MS),
-    input.childExitSignal,
-  ]);
-  const resp = await input.fetchImpl(`${input.baseClean}/session/${input.encodedRemoteSessionId}/steer`, {
-    method: 'POST',
-    redirect: 'error',
-    headers: input.headers,
-    signal,
-    body: JSON.stringify({
-      parts: [{ type: 'text', text: trimmed }],
-      prompt: trimmed,
-    }),
-  });
-  if (resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return;
-  }
-  await resp.body?.cancel().catch(() => {});
-  if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
-    throw new Error(
-      `OpenCode server does not support in-place steer for session "${input.sessionId}" (HTTP ${resp.status})`,
-    );
-  }
-  throw new Error(`OpenCode steer failed for session "${input.sessionId}": HTTP ${resp.status}`);
-}
-
-/** Capability-negotiated OpenCode HTTP `rollback` (`POST /session/:id/rollback` -> `POST /session/:id/revert`). */
-export async function rollbackOpenCodeSessionHttp(input: {
-  readonly baseClean: string;
-  readonly encodedRemoteSessionId: string;
-  readonly sessionId: string;
-  readonly turns: number;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly fetchImpl: OpenCodeControlFetchLike;
-  readonly childExitSignal: AbortSignal;
-}): Promise<boolean> {
-  const signal = AbortSignal.any([
-    AbortSignal.timeout(OPENCODE_CONTROL_TIMEOUT_MS),
-    input.childExitSignal,
-  ]);
-
-  // 1. Try explicit `/session/:id/rollback` with `{ turns }`
-  const rollbackResp = await input.fetchImpl(`${input.baseClean}/session/${input.encodedRemoteSessionId}/rollback`, {
-    method: 'POST',
-    redirect: 'error',
-    headers: input.headers,
-    signal,
-    body: JSON.stringify({ turns: input.turns }),
-  });
-  if (rollbackResp.ok) {
-    try {
-      const raw = await readBoundedJsonStrict(rollbackResp, MAX_CONTROL_JSON_BYTES, 'OpenCode rollback');
-      const rec = asRecord(raw);
-      if (rec && rec['ok'] === false) return false;
-      return true;
-    } catch {
-      return true;
-    }
-  }
-  await rollbackResp.body?.cancel().catch(() => {});
-  if (rollbackResp.status !== 404 && rollbackResp.status !== 405 && rollbackResp.status !== 501) {
-    throw new Error(`OpenCode rollback failed for session "${input.sessionId}": HTTP ${rollbackResp.status}`);
-  }
-
-  // 2. Fallback to OpenCode native `/session/:id/revert`
-  const revertResp = await input.fetchImpl(`${input.baseClean}/session/${input.encodedRemoteSessionId}/revert`, {
-    method: 'POST',
-    redirect: 'error',
-    headers: input.headers,
-    signal,
-    body: JSON.stringify({ turns: input.turns }),
-  });
-  if (revertResp.ok) {
-    try {
-      const raw = await readBoundedJsonStrict(revertResp, MAX_CONTROL_JSON_BYTES, 'OpenCode revert');
-      const rec = asRecord(raw);
-      if (rec && rec['ok'] === false) return false;
-      return true;
-    } catch {
-      return true;
-    }
-  }
-  await revertResp.body?.cancel().catch(() => {});
-  if (revertResp.status === 404 || revertResp.status === 405 || revertResp.status === 501) {
-    return false;
-  }
-  throw new Error(`OpenCode revert failed for session "${input.sessionId}": HTTP ${revertResp.status}`);
 }

@@ -11,9 +11,17 @@
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
     },
+    "./programs": {
+      "types": "./src/programs.ts",
+      "default": "./src/programs.ts"
+    },
     "./search-text": {
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"
+    },
+    "./version": {
+      "types": "./src/version.ts",
+      "default": "./src/version.ts"
     }
   },
   "dependencies": {

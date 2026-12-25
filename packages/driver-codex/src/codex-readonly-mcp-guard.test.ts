@@ -53,7 +53,7 @@ function makeStubCodexDriver(
 }
 
 describe('Codex read-only MCP suppression', () => {
-  test('omits config.mcp_servers and MCP IDs from thread/start in plan and non-owner sessions', async () => {
+  test('omits config.mcp_servers and MCP IDs from thread/start only in non-owner sessions', async () => {
     const startParams: Array<Record<string, unknown>> = [];
     const driver = makeStubCodexDriver((p) => startParams.push(p));
     const mcpServers = [
@@ -87,8 +87,8 @@ describe('Codex read-only MCP suppression', () => {
     await ownerSess.stop();
 
     expect(startParams).toHaveLength(3);
-    expect(startParams[0]?.['config']).toBeUndefined();
-    expect(String(startParams[0]?.['developerInstructions'] ?? '')).not.toContain('owner-http');
+    expect(startParams[0]?.['config']).toBeDefined();
+    expect(String(startParams[0]?.['developerInstructions'] ?? '')).toContain('owner-http');
     expect(startParams[1]?.['config']).toBeUndefined();
     expect(String(startParams[1]?.['developerInstructions'] ?? '')).not.toContain('owner-http');
     expect(startParams[2]?.['config']).toBeDefined();

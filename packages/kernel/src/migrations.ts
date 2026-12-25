@@ -923,6 +923,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up: (db) => db.exec(CORE_V9_SOURCE_LIMIT_MARK_SQL),
   },
   {
+    version: 10,
+    name: 'core_v4_approval_fields',
+    checksumSource: '-- additive-v10:approvals(extra_json)',
+    up(db) {
+      ensureColumn(db, 'approvals', 'extra_json', 'TEXT');
+    },
+  },
+  {
     version: 11,
     name: 'core_v4_kept_answers',
     checksumSource: '-- additive-v11:permission_rules(match_key,covers)',

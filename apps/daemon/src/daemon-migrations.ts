@@ -1,5 +1,7 @@
 import type { Database } from 'bun:sqlite';
-import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
+import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
+import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
+import type { EventSink,SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 
@@ -130,6 +132,18 @@ CREATE INDEX IF NOT EXISTS idx_room_messages_room_created
   ON room_messages (room_id, created_at ASC);
 `;
 
+/** One row for each outside program a session has used: `program` is the driver, for ACP with the agent. */
+export const DAEMON_DRIVER_CONVERSATIONS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_driver_conversations (
+  session_id TEXT NOT NULL,
+  program TEXT NOT NULL,
+  conversation_json TEXT NOT NULL,
+  last_message_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, program)
+);
+`;
+
 export function ensureMcpServersSchema(db: Database): void {
   db.exec(MCP_SERVERS_DDL);
   const mcpCols = new Set(
@@ -158,6 +172,43 @@ export function ensureChannelSessionBindingsSchema(db: Database): void {
 
 export function ensureRoomsSchema(db: Database): void {
   db.exec(DAEMON_ROOMS_V2_DDL);
+}
+
+/**
+ * Outside programs ran on `model.default` until each kept a model of its own. The ones that could run
+ * it start with it, and so do their conversations that had none.
+ */
+function giveProgramsTheirModel(db: Database): void {
+  const setting = (key: string): string | undefined => {
+    const row = db.query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?').get(key);
+    try {
+      const value: unknown = row ? JSON.parse(row.value_json) : undefined;
+      return typeof value === 'string' ? value.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const model = setting('model.default');
+  if (!model || model.toLowerCase() === 'auto') return;
+  const isAcpModel = acpSelection(model).acpAgentId !== undefined;
+  const ranIt = (driverId: DriverId): boolean => {
+    if (driverId === 'acp') return isAcpModel;
+    if (driverId === 'opencode') return !isAcpModel && setting('drivers.default') === 'opencode';
+    // It got only Google's models then, and offers others now.
+    if (driverId === 'antigravity') return inferProviderFamily(model) === 'google';
+    try {
+      assertDriverModelCompatible(driverId, model);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const driverId of DRIVER_IDS) {
+    if (driverId === 'native' || !ranIt(driverId)) continue;
+    db.query('INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .run(modelSettingKey(driverId), JSON.stringify(model), Date.now());
+    db.query('UPDATE sessions SET model = ? WHERE driver_id = ? AND model IS NULL').run(model, driverId);
+  }
 }
 
 /** How a sign-in, a machine link or an arrival from another machine of the user was named. */
@@ -416,6 +467,15 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: 'unlock sessions marked by the user\'s own channel and Home Assistant messages',
     up(db) {
       unlockSessionsOfOwnChannels(db);
+    },
+  },
+  {
+    version: 6,
+    name: 'daemon_driver_conversations_v6',
+    checksumSource: `${DAEMON_DRIVER_CONVERSATIONS_DDL}\nEach outside program keeps its own model.`,
+    up(db) {
+      db.exec(DAEMON_DRIVER_CONVERSATIONS_DDL);
+      giveProgramsTheirModel(db);
     },
   },
 ];

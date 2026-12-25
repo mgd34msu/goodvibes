@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
@@ -367,7 +368,7 @@ export function PlacesView(props: {
   const [createdGroupJoinKey, setCreatedGroupJoinKey] = useState('');
   const [admitNodeId, setAdmitNodeId] = useState('');
   const [admitLabel, setAdmitLabel] = useState('');
-  const [admitVersion, setAdmitVersion] = useState('4.3.0');
+  const [admitVersion, setAdmitVersion] = useState(GOODVIBES_VERSION);
   const [admitPubKeysJson, setAdmitPubKeysJson] = useState('');
   const [admitJoinKey, setAdmitJoinKey] = useState('');
   const [admittedBundleJson, setAdmittedBundleJson] = useState('');
@@ -2798,7 +2799,7 @@ export function PlacesView(props: {
                         <div className="gv-row">
                           <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Candidate mesh node ID" placeholder="Candidate nodeId" value={admitNodeId} onChange={(e) => setAdmitNodeId(e.target.value)} />
                           <input className="gv-input" style={{ flex: 1 }} aria-label="Candidate label" placeholder="Label (e.g. gpu-box)" value={admitLabel} onChange={(e) => setAdmitLabel(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.3.0" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
+                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder={GOODVIBES_VERSION} value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
                         </div>
                         <textarea
                           className="gv-input gv-mono"
@@ -2839,7 +2840,7 @@ export function PlacesView(props: {
                                 const res = await callWithStepUp<{ ok: boolean; bundle?: unknown; reason?: string }>('cluster.group.admit', {
                                   candidateNodeId: admitNodeId.trim(),
                                   candidateLabel: admitLabel.trim(),
-                                  candidateVersion: admitVersion.trim() || '4.3.0',
+                                  candidateVersion: admitVersion.trim() || GOODVIBES_VERSION,
                                   candidatePublicKeys: pubKeys,
                                   joinKey: jk,
                                 });

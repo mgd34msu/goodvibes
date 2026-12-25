@@ -27,6 +27,15 @@ export interface ProviderCatalogEntry {
   readonly apiKeyEnv?: string | undefined;
   readonly configured: boolean;
   readonly subscriptionProvider?: boolean | undefined;
+  /** A subscription: its models are the ones the service lists for the signed-in account. */
+  readonly accountModelsOnly?: boolean | undefined;
+}
+
+interface CatalogAnswer {
+  readonly models: ReadonlyArray<{ readonly id: string; readonly provider: string }>;
+  readonly stale?: boolean | undefined;
+  /** What each provider answered the last time it was asked for its models. */
+  readonly reports?: ReadonlyArray<{ readonly providerId: string; readonly error?: string | undefined }> | undefined;
 }
 
 export function resolveProviderDisplayName(entry: Pick<ProviderCatalogEntry, 'id' | 'displayName' | 'name'>): string {
@@ -81,6 +90,10 @@ function extractBareWebModelName(providerId: string, modelId: string): string {
   return s;
 }
 
+function errorsOf(reports: CatalogAnswer['reports']): Record<string, string> {
+  return Object.fromEntries((reports ?? []).flatMap((report) => (report.error ? [[report.providerId, report.error]] : [])));
+}
+
 export function ModelPicker(props: {
   readonly open: boolean;
   readonly onClose: () => void;
@@ -89,8 +102,9 @@ export function ModelPicker(props: {
   readonly reasoningEffort: ReasoningEffort;
   readonly onSelectModel: (model: string) => void;
   readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  readonly onSignIn?: (() => void) | undefined;
 }) {
-  const { open, onClose, client, currentModel, reasoningEffort, onSelectModel, onChangeReasoningEffort } = props;
+  const { open, onClose, client, currentModel, reasoningEffort, onSelectModel, onChangeReasoningEffort, onSignIn } = props;
   const [providers, setProviders] = useState<ProviderCatalogEntry[]>([]);
   const [search, setSearch] = useState('');
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
@@ -98,6 +112,7 @@ export function ModelPicker(props: {
   const [catalogByProvider, setCatalogByProvider] = useState<Record<string, string[]>>({});
   const [discoveredByProvider, setDiscoveredByProvider] = useState<Record<string, string[]>>({});
   const [discovering, setDiscovering] = useState(false);
+  const [listErrors, setListErrors] = useState<Record<string, string>>({});
   const [pinnedModels, setPinnedModels] = useState<string[]>(() => loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
   const [recentModels, setRecentModels] = useState<string[]>(() => loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -157,7 +172,8 @@ export function ModelPicker(props: {
     setSearch('');
     setCustomModel(currentModel);
     setDiscovering(false);
-    const applyCatalogModels = (models: ReadonlyArray<{ readonly id: string; readonly provider: string }> | undefined): void => {
+    const applyCatalog = ({ models, reports }: CatalogAnswer): void => {
+      setListErrors(errorsOf(reports));
       if (!Array.isArray(models) || models.length === 0) return;
       const grouped: Record<string, string[]> = {};
       for (const m of models) {
@@ -170,12 +186,12 @@ export function ModelPicker(props: {
     };
     void Promise.all([
       reqClient.call<{ providers: ProviderCatalogEntry[] }>('providers.list', {}).catch(() => ({ providers: [] })),
-      reqClient.call<{ models: Array<{ id: string; provider: string }>; stale?: boolean }>('models.catalog', {}).catch(() => null),
+      reqClient.call<CatalogAnswer>('models.catalog', {}).catch(() => null),
     ]).then(([provRes, catRes]) => {
       if (cancelled || activeClientRef.current !== reqClient) return;
       const list = provRes.providers ?? [];
       setProviders(list);
-      if (catRes) applyCatalogModels(catRes.models);
+      if (catRes) applyCatalog(catRes);
       const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
       if (currentProv && list.some((p) => p.id === currentProv)) {
         setSelectedProviderId(currentProv);
@@ -192,10 +208,10 @@ export function ModelPicker(props: {
       if (!catRes || catRes.stale) {
         const reqGen = ++discoverGenRef.current;
         setDiscovering(true);
-        void reqClient.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: false })
+        void reqClient.call<CatalogAnswer>('models.refresh', { force: false })
           .then((refreshed) => {
             if (!cancelled && activeClientRef.current === reqClient && discoverGenRef.current === reqGen) {
-              applyCatalogModels(refreshed.models);
+              applyCatalog(refreshed);
             }
           })
           .catch(() => {})
@@ -361,6 +377,12 @@ export function ModelPicker(props: {
 
   if (!open) return null;
 
+  const isUnlisted = activeProvider !== null
+    && activeProvider.accountModelsOnly === true
+    && currentModel.startsWith(`${activeProvider.id}/`)
+    && visibleModels.length > 0
+    && !visibleModels.includes(currentModel);
+
   const renderQuickModelRow = (qualified: string, badge?: string) => {
     const isSelected = currentModel === qualified;
     const isPinned = pinnedSet.has(qualified);
@@ -463,9 +485,10 @@ export function ModelPicker(props: {
                     try {
                       const [provRes, catRes] = await Promise.all([
                         reqClient.call<{ models: string[] }>('providers.discoverModels', { providerId }).catch(() => ({ models: [] })),
-                        reqClient.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: true, providerId }).catch(() => null),
+                        reqClient.call<CatalogAnswer>('models.refresh', { force: true, providerId }).catch(() => null),
                       ]);
                       if (activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen) return;
+                      if (catRes) setListErrors(errorsOf(catRes.reports));
                       const nextModels = [
                         ...new Set([
                           ...(provRes.models ?? []),
@@ -488,6 +511,11 @@ export function ModelPicker(props: {
               )}
             </div>
             <div className="gv-model-list">
+              {!q && isUnlisted && (
+                <div className="gv-banner-warn" role="status">
+                  This conversation uses <code>{currentModel}</code>, which is not among the models {resolveProviderDisplayName(activeProvider)} lists for your account.
+                </div>
+              )}
               {!q && pinnedModels.length > 0 && (
                 <div style={{ marginBottom: 6 }}>
                   <div className="gv-section-label gv-row" style={{ gap: 4, padding: '2px 6px' }}>
@@ -538,7 +566,20 @@ export function ModelPicker(props: {
               })}
               {visibleModels.length === 0 && (
                 <div className="gv-muted" style={{ padding: 10, fontSize: 12 }}>
-                  No preset models listed; enter a custom model ID below.
+                  {!activeProvider?.accountModelsOnly && 'No preset models listed; enter a custom model ID below.'}
+                  {activeProvider?.accountModelsOnly && !activeProvider.configured && (
+                    <span className="gv-row-between">
+                      You are not signed in to {resolveProviderDisplayName(activeProvider)}.
+                      {onSignIn && (
+                        <button type="button" className="gv-btn gv-btn-accent" onClick={() => { onClose(); onSignIn(); }}>Sign in</button>
+                      )}
+                    </span>
+                  )}
+                  {activeProvider?.accountModelsOnly && activeProvider.configured && (
+                    discovering
+                      ? `Asking ${resolveProviderDisplayName(activeProvider)} for the models of your account...`
+                      : `${resolveProviderDisplayName(activeProvider)} gave no list of models${listErrors[activeProvider.id] ? `: ${listErrors[activeProvider.id]}` : ''}. Use Refresh Live Models to ask again.`
+                  )}
                 </div>
               )}
             </div>

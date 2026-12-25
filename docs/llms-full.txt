@@ -16,7 +16,7 @@ Most AI coding tools live inside a single terminal tab: close the tab and work s
 
 Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
 
-Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or sandboxed external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
+Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete v4.3.0 release notes.
 
@@ -149,7 +149,7 @@ At every stop the `never-run` list, OS sandboxing, SSRF guards, and payment-card
 - **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`), manage multiple hosts concurrently (`MultiEnvironmentConnectionPool` / `/hosts`), or link daemons into a cryptographically authenticated Cluster Mesh.
 
 > [!NOTE]
-> **Antigravity (`agy`) driver status:** `packages/driver-antigravity` is built behind `AgentDriver` and unit-tested strictly against local stubs. Live and E2E execution against Antigravity remains paused pending clarification of Google's Terms of Service and Acceptable Use Policy.
+> **Antigravity (`agy`) driver:** Antigravity runs as Google's `agy` program, with its own sign-in under Providers. The automated tests use local stand-ins only and never start `agy`.
 
 ---
 
@@ -192,7 +192,7 @@ Welcome to the GoodVibes v4.3.0 documentation. Every guide below reflects the li
 ## Using GoodVibes
 
 - [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, 71 declarative slash commands, collision-free keyboard shortcuts, Work Tree inspection, `--ssh` remote workspaces, inline shell (`!` / `!!`), and 14 bundled themes.
-- [Providers, Models & Subscriptions](providers-and-models.md) — 54 built-in providers, custom `~/.goodvibes/v4/providers.json`, live `models.dev` catalog refresh, local runtime discovery, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` failover pools, persisted defaults, and all 7 `AgentDriver` harnesses (including the Antigravity pause note).
+- [Providers, Models & Subscriptions](providers-and-models.md) — 54 built-in providers, custom `~/.goodvibes/v4/providers.json`, live `models.dev` catalog refresh, local runtime discovery, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` failover pools, persisted defaults, all 7 `AgentDriver` harnesses, and working with Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents.
 - [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, 22 core security / 90 total System One / Jev decision batteries, bounded shell AST walker & `ProductReachProbe`, `never-run` hard safety rails, managed policy, and persistent exposure taint boundaries.
 - [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI with local loopback browser auto-connect, Tauri v2 Desktop shell, Multi-Host Connection Pool, QR device pairing, zero-knowledge Noise-NK E2EE relay, WebAuthn passkey step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node.
 - [Opt-In Modules, MCP & Extensibility](modules-and-mcp.md) — Directory of all 37 opt-in `defineModule(...)` modules, MCP pinning / OAuth 2.1 / elicitation / Gateway, skills, hooks, and Ed25519-signed QuickJS-isolated plugin bundles.
@@ -408,18 +408,18 @@ Every management slash command opens a live, borderless two-column modal instead
 | Command | Modal | What You Can Do |
 | --- | --- | --- |
 | `/settings` (`/config`) | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles |
-| `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence |
-| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`, `claude-code`), encrypted API key entry across all 54 built-in + custom providers, local runtime probes, and live refresh |
-| `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`) with automatic `drivers.default` persistence |
+| `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence. With another agent program, the models that program lists for your account |
+| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`, `claude-code`, `antigravity`), encrypted API key entry across all 54 built-in + custom providers, local runtime probes, and live refresh |
+| `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) with automatic `drivers.default` persistence; install (`i`) and update (`u`) Claude Code and Antigravity |
 | `/autonomy`, `/mode` | **Autonomy Slider** | 6-stop Autonomy Slider (`off`, `low`, `medium`, `high`, `max`, `yolo`) with explicit YOLO confirmation |
 | `/permissions`, `/rules`, `/exposure` | **Permissions & Safety** | Inspect/revoke durable allow/deny rules, add/remove `never-run` hard-deny patterns, and clear session taint exposure |
 | `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit |
-| `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot |
+| `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot. With another agent program, `/compact` lets that program shorten its own conversation |
 | `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers |
 | `/modules` | **Opt-In Modules** | Search and live-toggle all 37 opt-in modules |
 | `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, or create a new session (`Ctrl+N`) |
 | `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
-| `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`) |
+| `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`). With another agent program, the levels its model has, kept for that program |
 | `/setup` (`/onboarding`) | **Onboarding & Setup Wizard** | Guided first-run provider, model, and workspace setup |
 | `/bookmarks` | **Bookmarks & Saved Blocks** | Browse, copy, and manage saved transcript snippets |
 | `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
@@ -444,6 +444,8 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | Key | Action |
 | --- | --- |
 | `Ctrl+K` or `Ctrl+P` | Open Command Palette |
+| `Esc` or `Ctrl+C` (while a reply runs) | Stop the reply; again ends another program at once |
+| `Esc` (after the reply) | Stop what another program still does in the background |
 | `Shift+Tab` | Cycle Autonomy Slider / permission mode |
 | `Ctrl+R` | Reverse history search |
 | `Ctrl+F` | Search transcript |
@@ -455,7 +457,7 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Ctrl+U` / `Ctrl+W` / `Alt+D` / `Alt+K` / `Ctrl+Y` / `Alt+Y` | Emacs Kill Ring editing (kill-to-start, kill-word, kill-line, yank, yank-pop) |
 | `Shift+Arrows` | Keyboard text selection (`y` copy, `Esc` clear) |
 | `?` (empty composer) | Open Keyboard Shortcuts modal |
-| `y` / `a` / `w` / `n` (pending approval, empty composer) | Approve once / session / workspace / deny |
+| `y` / `a` / `w` / `A` / `n` (pending approval, empty composer) | Approve once / session / workspace / always / deny |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message |
 | `Ctrl+D` (empty composer) | Exit TUI |
 
@@ -503,6 +505,7 @@ GoodVibes v4.3.0 supports **54 built-in native providers**, custom user-defined 
 
 1. **`models.dev` live sync**: Fetches `https://models.dev/api.json` with a 24-hour TTL, `ETag` / `304 Not Modified` revalidation, and an atomic disk cache at `~/.goodvibes/v4/cache/model-catalog.json`.
 2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/v4/cache/provider-models/`.
+   Subscriptions (`openai-codex`, `github-copilot`, `qwen-token-plan`, `xiaomi-token-plan`, `zai-coding`, `kimi-code`, `opencode-go`) show only the models the service lists for your account. When the list cannot be read, you see your account's last list, or the reason and a way to sign in or ask again.
 3. **Local loopback runtime probing**: Discovers running local models on **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), **llama.cpp** (`127.0.0.1:8080`), **vLLM** (`127.0.0.1:8000`), and **SGLang** (`127.0.0.1:30000`) (`free` / local tier — never misclassified as paid subscriptions).
 4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in WebUI / Desktop.
 
@@ -559,7 +562,10 @@ Run `/login` or `/providers` (or open **Settings → Providers** in WebUI/Deskto
 | --- | --- | --- |
 | **OpenAI ChatGPT / Codex (`openai-codex`)** | OAuth 2.0 PKCE S256 with automatic dual-stack (`127.0.0.1:1455` + `[::1]:1455`) browser callback at `http://localhost:1455/auth/callback` plus inline callback URL/code paste fallback | Encrypted `OPENAI_CODEX_ACCESS_TOKEN` & `OPENAI_CODEX_REFRESH_TOKEN` with silent refresh |
 | **GitHub Copilot (`github-copilot`)** | OAuth Device Code flow with live background polling and multi-domain session exchange (`github.com` and GitHub Enterprise) | Encrypted `GITHUB_COPILOT_TOKEN` |
-| **Claude Pro / Max (`claude-code`)** | Delegated Claude Code CLI harness OAuth flow | Managed via `driver-claude-code` |
+| **Claude Code (`claude-code`)** | Claude Code's own sign-in, started from GoodVibes: Claude subscription, Anthropic Console or single sign-on | Kept by Claude Code; GoodVibes does not read it |
+| **Google Antigravity (`antigravity`)** | Antigravity's own Google sign-in, or a stored Gemini API key | Kept by Antigravity; a stored key stays in the GoodVibes vault |
+
+A program's sign-in page opens in the browser of the device you sign in from, never on the machine GoodVibes runs on. In a browser on that same machine the page usually finishes the sign-in by itself; otherwise it shows a code, which you paste into GoodVibes. Antigravity's page for a Google account always shows a code. For Gemini Enterprise the browser ends on an address that begins with `http://127.0.0.1`: from another device, paste that address. The sign-in ends by itself after five minutes. Signing in to or out of a program first stops its running conversations; they go on with your next message.
 
 Use `Ctrl+Y` during an active OAuth flow in the TUI to copy the sign-in URL or device code, and `Ctrl+X` to sign out and delete stored tokens.
 
@@ -567,11 +573,12 @@ Use `Ctrl+Y` during an active OAuth flow in the TUI to copy the sign-in URL or d
 
 ## Default Model & Driver Persistence
 
-Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Model Workspace`, `Drivers & Harnesses`, `Settings`, `Onboarding`, inline CLI pickers, WebUI `ModelPicker`, or `goodvibes providers use <model>` — updates the active session **and** persists `model.default` / `drivers.default` in SQLite:
+Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Model Workspace`, `Drivers & Harnesses`, `Settings`, `Onboarding`, inline CLI pickers, WebUI `ModelPicker`, or `goodvibes providers use <model>` — updates the active session **and** is kept in SQLite:
 
-- New sessions (`/new`, fresh `goodvibes` launch, WebUI New Chat, `goodvibes run`) inherit `model.default` and `drivers.default` automatically.
+- The driver is kept as `drivers.default`. New sessions (`/new`, fresh `goodvibes` launch, WebUI New Chat, `goodvibes run`) start with it.
+- The model and the thinking level belong to the program that answers the session. GoodVibes' own agent keeps them as `model.default` and `model.reasoningEffort`. Every other program, and every ACP agent, keeps its own, for example `drivers.codex.model`. When you switch the program, you get the model you last picked for it.
 - Explicit `--model <id>` or `--driver <id>` CLI flags override a single invocation without overwriting your saved defaults.
-- Reset to automatic selection anytime with `/model default`.
+- `/model default` goes back to automatic selection, or to the default of the program that answers the session.
 
 ---
 
@@ -588,19 +595,46 @@ GoodVibes supports **7 drivers** behind one `AgentDriver` contract:
 | Driver ID | Role |
 | --- | --- |
 | `native` | GoodVibes Native engine (default for all unmapped providers; supports all 54 built-in + custom providers) |
-| `claude-code` | Sandboxed Claude Code CLI harness |
-| `codex` | Sandboxed OpenAI Codex CLI harness |
-| `opencode` | Sandboxed OpenCode CLI harness |
-| `muse` | Sandboxed Muse CLI harness |
+| `claude-code` | Claude Code CLI harness |
+| `codex` | OpenAI Codex CLI harness |
+| `opencode` | OpenCode CLI harness |
+| `muse` | Muse CLI harness |
 | `acp` | Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver |
-| `antigravity` | Built behind `AgentDriver` and unit-tested against local stubs only; **live and E2E execution paused** pending Google Terms of Service and Acceptable Use Policy clarification |
+| `antigravity` | Google Antigravity (`agy`), with its own sign-in |
+
+Antigravity gets your rules, skills and MCP servers from `~/.gemini`; its sign-in is separate from your own. Sign in under Providers (`/login antigravity`), with a Google account in your browser or with a stored Gemini API key. The two Google Cloud methods (`oauth-business`, `agent-platform`) are started from the driver panel and read `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` of the daemon. GoodVibes needs Antigravity 1.5.1 or newer; older ones serve only Google's own list of editors.
 
 Per-provider routing (`drivers.providers` / `drivers.setProvider`) lets you route e.g. `anthropic` to `claude-code` and `openai` to `codex` concurrently while strictly blocking cross-vendor account-ban routing (such as sending Anthropic models through a Codex harness).
+
+### Working With Another Agent Program
+
+Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your computer with your own files, environment, settings and sign-in, as in your terminal. GoodVibes does not read or copy their sign-in. The one exception is Antigravity's, which GoodVibes keeps in a folder of its own: to show the limits, `agy usage` gets a private copy, which is deleted right after. The OpenAI-compatible address of GoodVibes always answers with its own agent, never through one of these programs. Which requests are shown to you is described under [Other agent programs](autonomy-and-permissions.md#other-agent-programs).
+
+- **Models**: The model list shows what the program itself lists for the account it is signed in to, with its names and thinking levels, and nothing else. The last list appears at once and is read again when it is older than 15 minutes, after a sign-in or an update, or when you ask for it. OpenCode's list is grouped by provider. Antigravity's is read when you sign in, from each conversation, and when you ask for it. When a program gives no list, you see why. You can always leave the choice to the program or type a model name. When you leave it to Antigravity, a new conversation begins on the default model of your account. `goodvibes drivers models <program>` prints the list.
+- **Messages while it works**: `/steer` in the terminal app and `Ctrl+Enter` in the web app put a message into the running reply. Claude Code and OpenCode 2 move commands and helpers they are waiting for to the background, so they read it at once. When a program cannot take a message, it stays in the input box with the reason.
+- **Pictures and files**: Attachments go to every program, also while it works. Pictures are sent as pictures, other files by their path. With a Word, Excel or PowerPoint file (`.docx`, `.xlsx`, `.pptx`, up to 16 MB) goes a text file with what it says, because most programs cannot open these themselves. Claude Code also gets PDFs as documents, up to 28 MB and 100 pages in one conversation; after that by their path. Antigravity also gets sound up to 20 MB, text files up to 1 MB and PDFs, and refuses a picture larger than 10 MB. The files it asks GoodVibes for must be in the session's folders or attached.
+- **Model, program and thinking level**: You can change them at any time. A running reply ends as it began; the change applies from the next message. The thinking level is sent under the name the model has for it. For another autonomy level, folder or list of MCP servers, and in some programs for another model or thinking level, the program has to start again. When that, or a switch to another program or account, would end work it still does in the background, your next message is held back, and you see what would be lost. Once the work is done or you have stopped it, the message goes along with the one after it. A server it has started holds nothing back, because it is never done: it ends when the program starts again. Changed instructions and additional folders wait for the end of the work by themselves. An ACP agent gets the additional folders of a session when it says that it takes them.
+- **Task list**: The list a program keeps of its steps is shown as the plan.
+- **Its own commands**: Type `/` to see them after the program has run once in the folder. A command goes to the program alone, as the next message. `/compact` lets the program shorten its own conversation. An ACP agent that has no such command starts again from a shortened transcript.
+- **Rewind**: Claude Code, Codex and OpenCode go back inside their own conversation. What Claude Code wrote into its memory in the part you take back is undone too, unless it was changed since. Muse, Antigravity and ACP agents start again with the messages that are left.
+- **Stop**: A program can take some seconds to stop. Until then the button in the web app reads **Stopping…**, and the terminal says the same above the message box. Press it again, or `Esc` in the terminal, to end the program at once; its conversation goes on with your next message. OpenCode and Codex have 10 seconds to end a reply; after that GoodVibes ends the program.
+- **Work that goes on after a reply**: A line above the message box says what a program still does in the background, such as commands, helpers or a server. **Stop** beside it, or `Esc` in the terminal, ends that work. Claude Code learns with your next message what is gone. GoodVibes does not take the work up again by itself.
+- **What a program has started**: It ends with the program, servers and browsers included, also when the program crashes or GoodVibes ends. A server that is to go on running is better started in a terminal of your own.
+- **Closing and reopening**: A program is closed after 2 minutes without work and its conversation goes on with your next message, also after a restart of GoodVibes. Claude Code and Codex stay for 8 minutes while the conversation is open on a screen. Antigravity, and programs that cannot reopen a conversation, stay for 30 minutes. A program that waits for your answer, still has work in the background or has started a server that still runs is not closed. Antigravity keeps the folder a conversation was begun in, so in another folder it starts again with the messages so far.
+- **MCP servers of Antigravity**: Its first message waits until the MCP servers of `~/.gemini` have started, for 10 seconds at most. Stop ends the wait, and the message is not sent.
+- **Work that goes on after Antigravity's answer**: The reply stays open while a helper works or a command it started still runs, and what Antigravity says about the result belongs to it. Your messages reach it during that time. After 30 minutes of nothing but a running command the reply ends, and the command goes on by itself. A server it started does not keep the reply open. Stop ends the reply and that work: Antigravity has 15 seconds to end the reply, and after that GoodVibes ends the program.
+- **After an update, a crash or a restart**: A reply that was cut off goes on by itself: GoodVibes asks the program to continue where it left off. It does not when you had stopped the reply or its work in the background, when it was waiting for your answer, when the session belongs to a chat channel or an agent, or after the fourth crash in a row. Claude Code is told which background work ended with it, and goes on by itself when it was waiting for a helper's result. To turn this off, open **Settings → Harnesses & Routing** in the web app or `/settings` in the terminal and switch off **Go on after a restart**.
+- **Suggested next message**: Switched off at first, in the same place. After a reply to something you typed, Claude Code then predicts what you may want to say next, and the empty message box shows it. Tab or the right arrow takes it over, on a phone the **Use** button, and Escape puts it aside. Each suggestion is one more request on your plan. An ACP agent that can suggest something does so too; one that already runs starts with it in the next session.
+- **Failed requests and limits**: A row in the reply says when a program tries a failed request again, and why. When Claude Code or Codex reaches a usage limit, you see which one and when it resets. Antigravity tells its caller nothing when a request to the model fails, so GoodVibes looks into the conversation's log and says why: the limit is used up and when it resets, Google wants to verify your account, the connection was lost, or the disk is full. When the model no longer accepts a conversation, the next message begins a new one with the history. **Settings → Harnesses & Routing** in the web app shows how much of each limit is used. For Antigravity this needs version 1.5.22 or newer and a Google sign-in; Gemini's models and those of other providers have their own limits.
+- **A program goes silent**: A reply of Antigravity that has sent nothing for 15 minutes ends with an error. So does one of Claude Code when a request to its service has had no answer for 10 minutes. Time in which a tool runs or a request waits for you does not count.
+- **Installing and updating**: **Settings → Harnesses & Routing** in the web app, `/drivers` in the terminal and `goodvibes drivers install|update <program>` install and update Claude Code and Antigravity. Installing runs the model provider's own installer, which you see before you start it. Updating runs the program's own updater or the package manager you installed it with. When that needs a password, you get the command for your terminal instead. A version you pinned yourself is left alone, and the newest version shown is the one your package manager would install, so one that its settings hold back is not offered. An update closes the program's idle conversations and does not begin while one is at work; a message you send meanwhile waits for it. When Google's installer does not work on your machine, GoodVibes downloads a copy of Antigravity for itself, checks that it is the file Google names and that it starts, and uses it as long as you have no usable one of your own; you can remove it there. To stop GoodVibes from asking for new versions, switch off **Look for new versions** in the same place.
+- **How Claude Code is started**: GoodVibes runs the `claude` program you have installed through Anthropic's Agent SDK. The copy of Claude Code that comes with the SDK is neither used nor part of GoodVibes' downloads. Its conversation has the name of your session, and gets the new one at once when you rename the session. A conversation of Codex gets the new name too.
+- **Why Claude Code and Antigravity run this way**: For these two in particular, GoodVibes takes the same approach as [T3 Code](https://github.com/pingdotgg/t3code): it works through the model providers' own harnesses and their own sign-in, in a similar way. As far as we know, nobody has been banned for using T3 Code like this, while other tools that do it differently have had problems. We do the same out of an abundance of caution. It is no guarantee: the terms of Anthropic and Google apply to your account.
 
 <!-- source: docs/autonomy-and-permissions.md -->
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.3.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine.
+GoodVibes v4.3.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
 
 ---
 
@@ -638,6 +672,28 @@ A level means the same in a run started by a schedule, a trigger, a watcher or a
 At every level a deletion has to name the files and folders it deletes. A wildcard, a `{…}` pattern, a variable, a `$(...)` or a loop value in the path is not run, and neither is a command that doesn't show the path at all (`find -delete`, `find -exec rm`, `xargs rm`, `git clean -fd`, or a relative path after a `cd` into a folder that isn't known). There is no card for it: the agent is told to look up what it would delete and to name those paths. `rm -rf dist`, `rm ~/notes.txt` and `git clean -fd dist` are fine. Cards show the full path of what would be deleted.
 
 This covers `rm`, `rmdir`, `unlink`, `shred`, `git rm`, `git clean`, the tools that delete files, and Python, JavaScript, Perl, Ruby and PHP code in the command itself: after `-c` or `-e`, in a here-document or through a pipe. In code the path has to stand in the call, as in `os.remove('old.log')`. A script or build command that deletes something itself, such as `bun run clean`, is not affected.
+
+### Other agent programs
+
+The table above is for GoodVibes' own agent. Another program gets its own mode for your level:
+
+| Level | Claude Code | Codex | OpenCode | Muse | Antigravity | ACP agents |
+| --- | --- | --- | --- | --- | --- | --- |
+| `off` | Plan | Plan, read-only | Plan agent | Asks | Plan, if it has it | Plan or architect mode, if it has one |
+| `low` | Default | Asks before anything untrusted, read-only | Asks for commands, edits, web and outside folders | Asks | Asks | Asks |
+| `medium` | Accept edits | Edits the project, asks for the rest | As Low, edits without asking | As Low | Edits the session's folders, asks for the rest | As Antigravity |
+| `high` | Auto | Codex reviews its own requests | As Low | Auto review | Auto, if your account has it; else as Low | Allows what it asks |
+| `max`, `yolo` | Bypass permissions | Full access | Allow all | Allow all, unrestricted | Allows what it asks | Allows what it asks |
+
+- The `never-run` list, GoodVibes' rules and System One / Jev do not stand in front of these programs. What they do without asking, they do.
+- Questions are always shown to you, and so are Codex requests for network access and whatever Claude Code still asks at `max` and `yolo`, with one exception: a delete that Claude Code itself finds dangerous is not run there and you are not asked. Claude goes on and tells you what is left to delete.
+- When a question of an MCP server offers an answer for the session, Claude Code does not ask it again in this conversation until the program is closed or you use `/clear`.
+- OpenCode 2 follows your own OpenCode rules for web access and the tools of MCP servers, except at `max` and `yolo`, which allow all; OpenCode 1 asks.
+- Antigravity and ACP agents may read and search without a card at every level.
+- At `off` these programs keep your MCP servers and may ask to use them.
+- A new level applies from the next message. A reply that is running keeps the level it started with.
+- A message from a channel stays read-only, whatever the level.
+- When Claude Code cannot have the mode for your level, the turn says so.
 
 ---
 
@@ -683,7 +739,7 @@ Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw b
 ### Managed Policy & Remembered Permission Rules
 
 - **Managed Policy (`packages/policy/src/managed-policy.ts`)**: Operators can layer immutable allow/deny ceilings and tool restrictions that sessions cannot weaken.
-- **Remembered Rules**: Allowing something once (`y`) counts for that one time. Allowing it for the session (`a`), the workspace (`w`) or always means the same thing is not asked again there, whichever rule or model answer would cause the card. The card says what the longer answers cover: commands that start with the same two words, exactly this command, a website, a file, or a tool with its target. Your `never-run` rules, your deny rules, `off`, and the rule about naming the path of a deletion still win. Rules are kept in SQLite (`permission_rules`); see or revoke them anytime in `/permissions` or `/rules`.
+- **Remembered Rules**: Allowing something once (`y`) counts for that one time. Allowing it for the session (`a`), the workspace (`w`) or always (`A`) means the same thing is not asked again there, whichever rule or model answer would cause the card. The card says what the longer answers cover: commands that start with the same two words, exactly this command, a website, a file, or a tool with its target. Your `never-run` rules, your deny rules, `off`, and the rule about naming the path of a deletion still win. Rules are kept in SQLite (`permission_rules`); see or revoke them anytime in `/permissions` or `/rules`. They apply to GoodVibes' own agent. A card of another agent program offers the answers that program takes, and the program keeps them itself.
 - **Policy Diagnostics**: Run `goodvibes doctor explain "<tool or command>"` to inspect how `PolicyGate` classifies a specific call.
 
 ---
@@ -999,12 +1055,12 @@ Spine packages form the foundational core and **must never import upward** from 
 All engines implement the single `AgentDriver` contract in `@goodvibes/driver-core`:
 
 - `@goodvibes/driver-native` — GoodVibes Native engine (default for unmapped providers), 54 built-in providers plus custom `~/.goodvibes/v4/providers.json`, `ModelCatalogService` (`models.dev` + live `/models` + local runtimes + same-tier `multi/<slug>` failover pools), resilient SSE stream sniffing across all 4 wire protocols (`openai`, `openai-responses`, `anthropic`, `google`), prompt caching, multi-strategy compaction, cloud/subscription OAuth, and parallel tool execution.
-- `@goodvibes/driver-claude-code` — Sandboxed Claude Code CLI harness.
-- `@goodvibes/driver-codex` — Sandboxed OpenAI Codex CLI harness.
-- `@goodvibes/driver-opencode` — Sandboxed OpenCode CLI harness.
-- `@goodvibes/driver-muse` — Sandboxed Muse CLI harness.
+- `@goodvibes/driver-claude-code` — Claude Code CLI harness.
+- `@goodvibes/driver-codex` — OpenAI Codex CLI harness.
+- `@goodvibes/driver-opencode` — OpenCode CLI harness.
+- `@goodvibes/driver-muse` — Muse CLI harness.
 - `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver, stdio host, and first-class presets (`claude-code-acp`, `cursor-agent`, `kiro-cli`, `pi-acp`).
-- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver built behind `AgentDriver` with steer/rollback support via ACP; unit-tested strictly against local `spawnImpl` stubs.
+- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver with steer support and its own sign-in, via ACP; tested only against local `spawnImpl` stubs.
 
 ### 3. Shared Services, Protocols & SDK (`packages/`)
 
@@ -1043,7 +1099,7 @@ flowchart LR
 
 - Every state mutation commits atomically in SQLite (`events`, materialized projections, idempotency receipts, outbox effects).
 - Clients reconnect with their last seen `cursor` and receive exact missed deltas without full-state polling.
-- New sessions inherit persisted defaults (`model.default`, `drivers.default`, `autonomy.level`, `model.reasoningEffort`) directly inside `SessionEngine.createSession`.
+- New sessions inherit persisted defaults (`drivers.default`, `autonomy.level`, and the model kept for that driver: `model.default` for `native`, `drivers.<program>.model` for the others) directly inside `SessionEngine.createSession`.
 
 ---
 
@@ -1054,7 +1110,7 @@ GoodVibes intentionally executes the **native driver (`@goodvibes/driver-native`
 - **Low RAM footprint**: Running native turns in the shared Bun daemon avoids duplicating a full JS runtime, provider catalog, and HTTP/SQLite connection state per open session or worktree.
 - **Direct shared platform access**: Native turns read and write the shared WAL `bun:sqlite` store (`SessionEngine`, `EventSink`, memory, knowledge, receipts) and invoke `@goodvibes/policy`, `@goodvibes/tools-core`, and QuickJS-WASM worker-isolated plugins directly without IPC serialization overhead. Shell commands and tool subprocesses still execute inside `@goodvibes/sandbox` OS containment (`bwrap`/Landlock on Linux, Seatbelt on macOS).
 - **Transactional outbox & crash recovery**: Every turn transition, tool call, approval request, and outbox effect is durably journaled in SQLite before dispatch. If the daemon restarts or crashes mid-turn, restart recovery reconciles interrupted runs from the WAL journal and replays uncommitted outbox effects cleanly.
-- **Process isolation for external drivers**: Third-party CLI/ACP harnesses spawn as separate OS child processes wrapped by `@goodvibes/sandbox`, preserving clean signal/cancellation boundaries and environment isolation per session.
+- **Separate processes for external drivers**: Third-party CLI/ACP programs run as their own OS processes with your own environment, files and settings, as they do in your terminal, which keeps clean signal and cancellation boundaries per session. They are contained by `@goodvibes/sandbox` only when a managed policy requires OS containment.
 
 ---
 
@@ -1130,7 +1186,7 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Command | Description |
 | --- | --- |
 | `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show/set `model.default`, or run live `/models` discovery |
-| `goodvibes drivers` | Probe status of all 7 unified `AgentDriver` harnesses |
+| `goodvibes drivers [status\|models <program>\|install <program>\|update <program>]` | Probe status and versions of all 7 unified `AgentDriver` harnesses, list the models a program (`claude-code`, `acp:<agent>`, …) has for your account, or install and update `claude-code` and `antigravity` |
 | `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (redacted), or resume persisted WAL SQLite sessions |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
 | `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
@@ -1173,7 +1229,7 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Flag | Description |
 | --- | --- |
 | `--driver <id>` | Driver override (`native`, `claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) |
-| `--model`, `-m <provider/model>` | Per-invocation model override (does not overwrite persisted `model.default`) |
+| `--model`, `-m <provider/model>` | Per-invocation model override (does not overwrite the saved model) |
 | `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
 | `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
@@ -1268,8 +1324,8 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
   - Primary Linux isolation (including Windows via WSL2) runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), tmpfs overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, private per-command temp directories, cgroup v2 resource limits when available, and optional `--unshare-net`.
   - On Linux kernels with Landlock LSM enabled where `bwrap` is unavailable, `@goodvibes/sandbox` detects and falls back to kernel **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
 - **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + the Git folder of its repository (without its hooks and settings, if that folder lies outside of `cwd`) + private temp directory + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
-- **Sanitized Child Environments**: Strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`).
-- **Canonical Containment Enforcement**: Core shell tools, external CLI harnesses, and out-of-process stdio MCP servers route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`.
+- **Sanitized Child Environments**: For GoodVibes' own agent, tools and MCP servers, strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`). External programs (Claude Code, Codex, OpenCode, Muse, ACP agents) get your own environment.
+- **Canonical Containment Enforcement**: Core shell tools and out-of-process stdio MCP servers of GoodVibes' own agent route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`. External programs run without the sandbox unless a managed policy requires OS containment, in which case they are contained or do not start.
 
 ### `StreamingSecretScrubber` & 3-Tier Redaction (`@goodvibes/redaction`)
 
@@ -1312,7 +1368,7 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
 ### Read-Only v3 Migration & Antigravity Safety Policy
 
 - **Read-Only One-Way v3 Migration (`packages/import-v3`)**: Never mutates v3 files by default; imports into isolated `~/.goodvibes/v4/goodvibes.db` and never auto-decrypts v3 encrypted secrets. Organizing loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` happens only on explicit `--archive-v3` opt-in.
-- **Antigravity (`agy`) Safety Rule**: `packages/driver-antigravity` is built behind `AgentDriver` and unit-tested strictly against local stubs (`spawnImpl`). No live or E2E testing is performed against Antigravity until Google clarifies its Terms of Service and Acceptable Use Policy — enforced by AST check in `scripts/architecture-check.ts`.
+- **Antigravity (`agy`) Safety Rule**: `packages/driver-antigravity` is tested only against local stubs (`spawnImpl`). No live or E2E testing is performed against Antigravity — enforced by AST check in `scripts/architecture-check.ts`.
 
 <!-- source: docs/migration-v3.md -->
 # Migrating from GoodVibes v3 to v4
@@ -1411,14 +1467,14 @@ After importing:
 - `/driver [<native|claude-code|codex|opencode|muse|acp|antigravity>]` — Open interactive Drivers & Harnesses modal, or switch active session AgentDriver (model)
 - `/drivers` — Open interactive AgentDrivers & Harnesses modal (or probe installation status) (model)
 - `/model [<provider/model|default>]` — Open interactive Model Workspace modal, or set active session model directly (model)
-- `/effort [<none|low|medium|high|max>]` — Open Reasoning Effort picker modal, or set default reasoning effort directly (model)
+- `/effort [<none|low|medium|high|max>] (or a level the session's program offers)` — Open Reasoning Effort picker modal, or set default reasoning effort directly (model)
 - `/providers [filter]` — Open interactive Providers & Auth workspace modal across all 50+ providers (model)
 - `/autonomy [<off|low|medium|high|max|yolo>]` — Set Autonomy Slider level (off|low|medium|high|max|yolo) (permissions)
 - `/mode <ask|jev-decides|plan|just-vibes|yolo>` — Switch permission mode (permissions)
 - `/permissions [never-run list|never-run add <pattern>|never-run remove <id>]` — Open Permissions & Safety modal (or manage durable rules and never-run patterns) (permissions)
 - `/exposure [clear]` — Inspect or explicitly clear untrusted external-content exposure for the active session (permissions)
 - `/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]` — Open Permissions Rules modal (or list, add, or revoke remembered rules) (permissions)
-- `/approve <id> [once|session|workspace]` — Approve a pending policy request (permissions)
+- `/approve <id> [once|session|workspace|always]` — Approve a pending policy request (permissions)
 - `/deny <id>` — Deny a pending policy request (permissions)
 - `/trust [path]` — Mark a workspace path as trusted (defaults to current workspace) (permissions)
 - `/untrust [path]` — Revoke workspace trust for a path (defaults to current workspace) (permissions)
@@ -1444,7 +1500,7 @@ After importing:
 - `/ssh [list|exec <hostId> <command...>]` — List registered SSH hosts or execute a remote command (modules)
 - `/cluster [list|route <capability...>]` — List cluster worker nodes or route a job by capability (modules)
 - `/bug [note]` — Generate a redacted diagnostic support bundle (system)
-- `/login [openai-codex|github-copilot|claude-code|<provider>|<ENV_KEY> <value>]` — Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude) or store an API key (model)
+- `/login [openai-codex|github-copilot|claude-code|antigravity|<provider>|<ENV_KEY> <value>]` — Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude, Antigravity) or store an API key (model)
 - `/reload` — Hot-reload plugins and refresh live daemon, tool, and session state (session)
 - `/update [check|status]` — Check GoodVibes CLI & daemon version status (system)
 - `/theme [list|goodvibes-dark|goodvibes-neon|dracula|nord|...]` — Open interactive Theme Picker modal with live preview, or switch theme directly (system)
@@ -1460,7 +1516,7 @@ After importing:
 ## Built-In Native Model Providers (54)
 
 - `openai` (OpenAI) — default: `openai/gpt-5.4` (env: `OPENAI_API_KEY`)
-- `openai-codex` (OpenAI ChatGPT / Codex Subscription) — default: `openai-codex/gpt-5.4` (env: `OPENAI_CODEX_ACCESS_TOKEN`)
+- `openai-codex` (OpenAI ChatGPT / Codex Subscription) — default: `custom` (env: `OPENAI_CODEX_ACCESS_TOKEN`)
 - `anthropic` (Anthropic) — default: `anthropic/claude-opus-4-6` (env: `ANTHROPIC_API_KEY`)
 - `google` (Google Gemini) — default: `google/gemini-2.5-pro` (env: `GEMINI_API_KEY`)
 - `openrouter` (OpenRouter) — default: `openrouter/auto` (env: `OPENROUTER_API_KEY`)
@@ -1469,7 +1525,7 @@ After importing:
 - `lm-studio` (LM Studio (Local)) — default: `lm-studio/local-model` (env: `LM_STUDIO_API_KEY`)
 - `llama-cpp` (llama.cpp Server (Local)) — default: `llama-cpp/local-model` (env: `LLAMA_CPP_API_KEY`)
 - `vllm` (vLLM (Local)) — default: `vllm/default` (env: `VLLM_API_KEY`)
-- `github-copilot` (GitHub Copilot) — default: `github-copilot/gpt-4.1` (env: `GITHUB_COPILOT_TOKEN`)
+- `github-copilot` (GitHub Copilot) — default: `custom` (env: `GITHUB_COPILOT_TOKEN`)
 - `amazon-bedrock` (Amazon Bedrock (Anthropic Messages)) — default: `amazon-bedrock/anthropic.claude-sonnet-4` (env: `AWS_BEARER_TOKEN_BEDROCK`)
 - `amazon-bedrock-mantle` (Amazon Bedrock Mantle) — default: `amazon-bedrock-mantle/claude-sonnet-4` (env: `BEDROCK_MANTLE_API_KEY`)
 - `anthropic-vertex` (Anthropic on Google Vertex) — default: `anthropic-vertex/claude-sonnet-4` (env: `GOOGLE_VERTEX_ACCESS_TOKEN`)
@@ -1485,12 +1541,12 @@ After importing:
 - `cohere` (Cohere) — default: `cohere/command-a-03-2025` (env: `COHERE_API_KEY`)
 - `sambanova` (SambaNova) — default: `sambanova/DeepSeek-R1` (env: `SAMBANOVA_API_KEY`)
 - `moonshot` (Moonshot AI (Kimi)) — default: `moonshot/kimi-k2` (env: `MOONSHOT_API_KEY`)
-- `kimi-code` (Kimi Code) — default: `kimi-code/kimi-for-coding` (env: `KIMI_CODE_API_KEY`)
+- `kimi-code` (Kimi Code) — default: `custom` (env: `KIMI_CODE_API_KEY`)
 - `qwen` (Qwen (DashScope)) — default: `qwen/qwen3-coder-plus` (env: `DASHSCOPE_API_KEY`)
-- `qwen-token-plan` (Qwen Token Plan) — default: `qwen-token-plan/qwen3-coder-plus` (env: `QWEN_TOKEN_PLAN_API_KEY`)
+- `qwen-token-plan` (Qwen Token Plan) — default: `custom` (env: `QWEN_TOKEN_PLAN_API_KEY`)
 - `minimax` (MiniMax) — default: `minimax/MiniMax-M1` (env: `MINIMAX_API_KEY`)
 - `zai` (Z.ai (GLM)) — default: `zai/glm-4.5` (env: `ZAI_API_KEY`)
-- `zai-coding` (Z.ai Coding) — default: `zai-coding/glm-4.5` (env: `ZAI_CODING_API_KEY`)
+- `zai-coding` (Z.ai Coding) — default: `custom` (env: `ZAI_CODING_API_KEY`)
 - `venice` (Venice AI) — default: `venice/llama-3.3-70b` (env: `VENICE_API_KEY`)
 - `huggingface` (Hugging Face Router) — default: `huggingface/Qwen/Qwen2.5-Coder-32B-Instruct` (env: `HF_TOKEN`)
 - `nvidia` (NVIDIA NIM) — default: `nvidia/deepseek-ai/deepseek-r1` (env: `NVIDIA_API_KEY`)
@@ -1500,7 +1556,7 @@ After importing:
 - `vercel-ai-gateway` (Vercel AI Gateway) — default: `vercel-ai-gateway/anthropic/claude-sonnet-4` (env: `AI_GATEWAY_API_KEY`)
 - `copilot-proxy` (Copilot Proxy) — default: `copilot-proxy/gpt-4.1` (env: `COPILOT_PROXY_API_KEY`)
 - `opencode-zen` (OpenCode Zen) — default: `opencode-zen/big-pickle` (env: `OPENCODE_API_KEY`)
-- `opencode-go` (OpenCode Go) — default: `opencode-go/default` (env: `OPENCODE_API_KEY`)
+- `opencode-go` (OpenCode Go) — default: `custom` (env: `OPENCODE_API_KEY`)
 - `sglang` (SGLang (Local)) — default: `sglang/default` (env: `SGLANG_API_KEY`)
 - `stepfun` (StepFun) — default: `stepfun/step-2-16k` (env: `STEPFUN_API_KEY`)
 - `volcengine` (Volcengine Ark) — default: `volcengine/doubao-pro` (env: `VOLCENGINE_API_KEY`)
@@ -1510,6 +1566,6 @@ After importing:
 - `llm7` (LLM7) — default: `llm7/default` (env: `LLM7_API_KEY`)
 - `synthetic` (Synthetic) — default: `synthetic/hf:deepseek-ai/DeepSeek-V3` (env: `SYNTHETIC_API_KEY`)
 - `xiaomi` (Xiaomi MiMo) — default: `xiaomi/mimo-v2` (env: `XIAOMI_API_KEY`)
-- `xiaomi-token-plan` (Xiaomi Token Plan) — default: `xiaomi-token-plan/mimo-v2` (env: `XIAOMI_TOKEN_PLAN_API_KEY`)
+- `xiaomi-token-plan` (Xiaomi Token Plan) — default: `custom` (env: `XIAOMI_TOKEN_PLAN_API_KEY`)
 - `zenmux` (ZenMux) — default: `zenmux/auto` (env: `ZENMUX_API_KEY`)
 - `zenmux-anthropic` (ZenMux Anthropic) — default: `zenmux-anthropic/claude-sonnet-4` (env: `ZENMUX_API_KEY`)

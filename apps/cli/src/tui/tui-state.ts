@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { GoodVibesClient, RouteKind } from '@goodvibes/client-runtime';
+import { backgroundWorkLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   partsOf,
@@ -11,6 +11,7 @@ import {
   type AttachmentRecord,
   type AutonomyLevel,
   type MessageRecord,
+  type NextMessageSuggestion,
   type PermissionMode,
   type SessionNote,
   type SessionRecord,
@@ -30,7 +31,7 @@ import type {
   WorkspaceModalOptions,
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
-import { formatPluginPromptLines, type ParsedPluginPromptEvent } from '../plugin-ui-events.ts';
+import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import { sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
@@ -220,6 +221,8 @@ export type ActiveWorkspaceModal =
       topicIndex: number;
       selectedIndex: number;
       fieldsByTopic: Record<OnboardingTopic, OnboardingField[]>;
+      /** The models the program in the Session Harness field can run, once they are known. */
+      modelNames?: { readonly driverId: string; readonly names: readonly string[] } | undefined;
       pendingYoloConfirm?: boolean | undefined;
     }
   | {
@@ -587,11 +590,15 @@ export interface TuiSessionState {
   shownApprovalAt: number;
   pendingApprovalScopeConfirm: {
     readonly approvalId: string;
-    readonly scope: 'session' | 'workspace';
+    readonly scope: 'session' | 'workspace' | 'always';
     readonly armedAt: number;
     readonly expiresAt: number;
   } | null;
   readonly pendingPluginPrompts: ParsedPluginPromptEvent[];
+  /** Answers typed so far to a card with several questions. */
+  readonly questionProgress: QuestionProgress;
+  /** The reply whose suggestion for the next message the user has put aside. */
+  dismissedSuggestion: string | undefined;
   readonly pluginStatusItems: Map<string, string>;
   readonly pluginWidgets: Map<string, string>;
 }
@@ -611,7 +618,7 @@ export interface TuiSessionActions {
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
   readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
   readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
-  readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
+  readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind, signInMethod?: string) => void;
   readonly refreshGitDirty: () => void;
   readonly refreshAutonomyFallback: () => void;
   readonly resyncActiveSession: (notice?: string) => void;
@@ -882,6 +889,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     shownApprovalAt: 0,
     pendingApprovalScopeConfirm: null,
     pendingPluginPrompts: [],
+    questionProgress: new Map(),
+    dismissedSuggestion: undefined,
     pluginStatusItems: new Map(),
     pluginWidgets: new Map(),
   };
@@ -903,6 +912,25 @@ export function getActiveSession(s: TuiSessionState): SessionRecord {
 export function isTurnRunning(s: TuiSessionState): boolean {
   const cur = getActiveSession(s);
   return cur.status === 'running' || cur.status === 'waiting_approval' || Boolean(cur.activeTurnId);
+}
+
+/** What the session's program goes on with after its reply, as one line. */
+export function shownBackgroundWork(s: TuiSessionState): string | undefined {
+  return isTurnRunning(s) ? undefined : backgroundWorkLine(s.client.getState(), s.activeSessionId);
+}
+
+/** Stops the running reply or, between two replies, what the program goes on with. */
+export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: string) => void): void {
+  void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch(() => {});
+  // Another program can take some seconds, which the line above the composer shows.
+  if (getActiveSession(s).driverId === 'native') setTransientStatus('Cancelled active turn');
+}
+
+/** What the program expects the user to say next, while the message box is empty. */
+export function offeredNextMessage(s: TuiSessionState): NextMessageSuggestion | undefined {
+  if (!s.composer.isEmpty() || isTurnRunning(s)) return undefined;
+  const suggestion = suggestedNextMessage(s.client.getState(), s.activeSessionId);
+  return suggestion?.messageId === s.dismissedSuggestion ? undefined : suggestion;
 }
 
 export function getCurrentAutonomyLevel(s: TuiSessionState): AutonomyLevel {
@@ -1286,8 +1314,16 @@ export function treeBlockAt(s: TuiSessionState, historyRow: number): PaintedWork
   return row < 0 ? undefined : s.cachedWorkTree.blocks.find((b) => row >= b.startRow && row <= b.endRow);
 }
 
+/** The key that stops what runs in the session. In an agent's session Esc goes back to where it was opened from. */
+export function stopKey(s: TuiSessionState): 'esc' | 'ctrl+c' {
+  return s.openedFrom.length > 0 ? 'ctrl+c' : 'esc';
+}
+
 /** What is going on right now, for the line above the composer. */
 export function describeRunning(s: TuiSessionState): string {
+  if (isStopping(s.client.getState(), s.activeSessionId)) {
+    return `Stopping… Press ${stopKey(s) === 'esc' ? 'Esc' : 'Ctrl+C'} again to end the program at once`;
+  }
   let calls = 0;
   let agents = 0;
   for (const tree of transcriptTrees(s)) {

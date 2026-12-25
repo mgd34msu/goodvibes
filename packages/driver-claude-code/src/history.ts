@@ -1,0 +1,176 @@
+/** What Claude Code has stored of a conversation, for going on with a reply that was cut off. */
+import { existsSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
+import { asPlainRecord, plainRecords } from './approval-guard.ts';
+import type { HistoryAnswer, HistoryRequest } from './history-worker-entry.ts';
+
+export interface ClaudeStoredMessage {
+  readonly type: string;
+  readonly uuid: string;
+  readonly isQueuedCommand: boolean;
+  readonly model: unknown;
+  readonly content: unknown;
+}
+
+const READ_TIMEOUT_MS = 30_000;
+const BUNDLED_WORKER = '/$bunfs/root/packages/driver-claude-code/src/history-worker-entry.js';
+
+function workerFile(): string | URL {
+  return import.meta.url.includes('/$bunfs/') && existsSync(BUNDLED_WORKER)
+    ? BUNDLED_WORKER
+    : new URL('./history-worker-entry.ts', import.meta.url);
+}
+
+function storedMessage(value: unknown): ClaudeStoredMessage | undefined {
+  const entry = asPlainRecord(value);
+  const message = asPlainRecord(entry?.['message']);
+  if (!entry || !message || typeof entry['type'] !== 'string' || typeof entry['uuid'] !== 'string') return undefined;
+  return {
+    type: entry['type'],
+    uuid: entry['uuid'],
+    isQueuedCommand: entry['isQueuedCommand'] === true,
+    model: message['model'],
+    content: message['content'],
+  };
+}
+
+export function readClaudeHistory(
+  request: HistoryRequest,
+  env: Readonly<Record<string, string>>,
+): Promise<readonly ClaudeStoredMessage[]> {
+  const worker = new Worker(workerFile(), { type: 'module', env: { ...env } });
+  return new Promise<readonly ClaudeStoredMessage[]>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Claude Code\'s stored conversation could not be read in time')), READ_TIMEOUT_MS);
+    const done = (act: () => void): void => {
+      clearTimeout(timer);
+      act();
+    };
+    worker.onmessage = ({ data }: MessageEvent<HistoryAnswer>) => {
+      done(() => {
+        if ('error' in data) reject(new Error(data.error));
+        else resolve(data.messages.flatMap((entry) => storedMessage(entry) ?? []));
+      });
+    };
+    worker.onerror = (event) => done(() => reject(new Error(event.message || 'Claude Code\'s stored conversation could not be read')));
+    worker.postMessage(request);
+  }).finally(() => worker.terminate());
+}
+
+/** What Claude Code writes behind a stopped reply: a mark, and before a tool's mark the refusal of that tool. */
+type StopTrace = 'mark' | 'toolMark' | 'refusal';
+
+const STOP_MARKS: ReadonlyMap<unknown, StopTrace> = new Map([
+  ['[Request interrupted by user]', 'mark'],
+  ['[Request interrupted by user for tool use]', 'toolMark'],
+]);
+const TOOL_REFUSAL = "The user doesn't want to proceed with this tool use.";
+
+function traceIn(block: Record<string, unknown>): StopTrace | undefined {
+  if (block['type'] === 'text') return STOP_MARKS.get(block['text']);
+  const { type, is_error: isError, content } = block;
+  const isRefusal = type === 'tool_result' && isError === true && typeof content === 'string' && content.startsWith(TOOL_REFUSAL);
+  return isRefusal ? 'refusal' : undefined;
+}
+
+/** The kind of trace a message is; undefined when anything in it was really said. */
+function stopTrace({ type, content }: ClaudeStoredMessage): StopTrace | undefined {
+  if (type !== 'user') return undefined;
+  if (typeof content === 'string') return STOP_MARKS.get(content);
+  const kinds = new Set(plainRecords(content).map(traceIn));
+  if (kinds.has(undefined) || (kinds.has('refusal') && kinds.size > 1)) return undefined;
+  return kinds.has('toolMark') ? 'toolMark' : [...kinds][0];
+}
+
+/** The messages up to the last one that is no trace of a stop. */
+function beforeStop(messages: readonly ClaudeStoredMessage[]): readonly ClaudeStoredMessage[] {
+  let wasToolStopped = false;
+  const last = messages.findLastIndex((message) => {
+    const trace = stopTrace(message);
+    if (trace === 'toolMark') wasToolStopped = true;
+    // A refusal without that mark behind it was the user's own no.
+    return trace === undefined || (trace === 'refusal' && !wasToolStopped);
+  });
+  return messages.slice(0, last + 1);
+}
+
+export interface ClaudeResumePoint {
+  /** Go on from this message instead of the last one. */
+  readonly at?: string | undefined;
+  /** The last request failed. Claude Code would send it again by itself, besides the message that goes on. */
+  readonly endsOnFailedRequest: boolean;
+}
+
+/** Where to go on with a reply that was cut off; `headId` is the message a rewound conversation ends with. */
+export function claudeResumePoint(messages: readonly ClaudeStoredMessage[], headId: string | undefined): ClaudeResumePoint {
+  const kept = headId === undefined ? messages : messages.slice(0, messages.findIndex(({ uuid }) => uuid === headId) + 1);
+  const newest = kept.at(-1);
+  const said = beforeStop(kept);
+  // Claude Code finds no way back to a message it was given while it replied: it stores those differently.
+  const goOnFrom = said.length < kept.length ? said.findLast(({ isQueuedCommand }) => !isQueuedCommand) : undefined;
+  return {
+    at: goOnFrom?.uuid ?? headId,
+    endsOnFailedRequest: newest?.type === 'assistant' && newest.model === '<synthetic>',
+  };
+}
+
+const NEW_LINE = 10;
+const FIRST_READ_BYTES = 64 * 1024;
+/** How far back a stored conversation is searched. A picture in it can be many megabytes. */
+const SEARCHED_BYTES = 32 * 1024 * 1024;
+
+/** The complete lines at the end of a file, the last one first. */
+async function* linesFromEnd(file: FileHandle): AsyncGenerator<string> {
+  const { size } = await file.stat();
+  const oldest = Math.max(0, size - SEARCHED_BYTES);
+  /** What is read of a line whose beginning is further up. */
+  let piece: Buffer = Buffer.alloc(0);
+  // Claude Code may just be writing what stands behind the last line break.
+  let isComplete = false;
+  for (let start = size, step = FIRST_READ_BYTES; start > oldest; step *= 2) {
+    const length = Math.min(step, start - oldest);
+    start -= length;
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, start);
+    piece = Buffer.concat([buffer.subarray(0, bytesRead), piece]);
+    for (let cut = piece.lastIndexOf(NEW_LINE); cut >= 0; cut = piece.lastIndexOf(NEW_LINE)) {
+      if (isComplete) yield piece.toString('utf8', cut + 1);
+      isComplete = true;
+      piece = piece.subarray(0, cut);
+    }
+  }
+  if (isComplete && oldest === 0) yield piece.toString('utf8');
+}
+
+/** Entries that are not part of what was said: a helper's work, Claude Code's own notes and its summaries. */
+const ASIDES = ['isSidechain', 'isMeta', 'isCompactSummary'];
+
+/** The message in a line of the stored conversation, if the user or Claude wrote it. */
+function messageIn(line: string): { readonly message: ClaudeStoredMessage; readonly isAside: boolean } | undefined {
+  let entry: Record<string, unknown> | null;
+  try {
+    entry = asPlainRecord(JSON.parse(line));
+  } catch {
+    return undefined;
+  }
+  const message = storedMessage(entry);
+  const writers = typeof message?.content === 'string' ? ['user'] : Array.isArray(message?.content) ? ['user', 'assistant'] : [];
+  if (!message || !writers.includes(message.type)) return undefined;
+  return { message, isAside: ASIDES.some((name) => entry?.[name] === true) };
+}
+
+/** Whether the conversation went on in another program after the newest of the messages this one knows. */
+export async function hasUnseenMessages(transcript: string, known: ReadonlySet<string>): Promise<boolean> {
+  if (known.size === 0) return false;
+  const newer: ClaudeStoredMessage[] = [];
+  const file = await open(transcript, 'r');
+  try {
+    for await (const line of linesFromEnd(file)) {
+      const found = messageIn(line);
+      if (!found) continue;
+      if (known.has(found.message.uuid)) return beforeStop(newer.toReversed()).length > 0;
+      if (!found.isAside) newer.push(found.message);
+    }
+    return false;
+  } finally {
+    await file.close();
+  }
+}

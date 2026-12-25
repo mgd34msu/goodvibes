@@ -630,7 +630,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
           mode: 'oauth-pending',
           keyDraft: '',
           codeDraft: 'auth-code-123',
-          oauthInfo: { provider: 'claude-code', flowId: 'flow-1', kind: 'harness' },
+          oauthInfo: { provider: 'claude-code', flowId: 'flow-1', kind: 'harness', acceptsCode: true },
           refreshing: false,
           loadTicket: 1,
         };

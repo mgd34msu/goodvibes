@@ -5,7 +5,6 @@ import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts'
 import {
   AddressRateLimiter,
   DEFAULT_VAPID_SUBJECT,
-  DaemonStreamPump,
   MAX_LIVE_STEP_UP_CHALLENGES,
   MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL,
   MAX_PUSH_ENDPOINT_LENGTH,
@@ -256,7 +255,7 @@ describe('mod-remote-access', () => {
     expect(() => validateRelayUrl('wss://10.0.0.5/ws')).toThrow(/restricted/i);
   });
 
-  test('Full E2EE bidirectional tunnel over real loopback Bun.serve WebSocket relay server proves zero-knowledge ciphertext, streaming overflow, and heartbeat', async () => {
+  test('Full E2EE bidirectional tunnel over real loopback Bun.serve WebSocket relay server proves zero-knowledge ciphertext, whole streams, and heartbeat', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const svc = new RemoteAccessService(db, undefined, undefined, { secretStore: secrets });
@@ -281,7 +280,7 @@ describe('mod-remote-access', () => {
       dispatchLocalRequest: async (req) => {
         if (req.path === '/api/stream') {
           async function* emitChunks(): AsyncIterable<Uint8Array> {
-            for (let i = 0; i < 6; i += 1) {
+            for (let i = 0; i < 600; i += 1) {
               yield new TextEncoder().encode(`chunk-${i}|`);
             }
           }
@@ -289,7 +288,6 @@ describe('mod-remote-access', () => {
             status: 200,
             headers: { 'content-type': 'text/event-stream' },
             stream: emitChunks(),
-            streamMaxChunks: 2,
           };
         }
         return {
@@ -351,19 +349,11 @@ describe('mod-remote-access', () => {
         expect(asLatin1).not.toContain(mintedCode.code);
       }
 
-      // Streaming response with bounded pump overflow signaling
-      let overflowCount = 0;
-      const streamResp = await tunnelClient.request({
-        method: 'GET',
-        path: '/api/stream',
-        stream: {
-          onOverflow: (dropped) => { overflowCount += dropped; },
-        },
-      });
+      // A stream arrives whole, however fast it was made
+      const streamResp = await tunnelClient.request({ method: 'GET', path: '/api/stream' });
       expect(streamResp.status).toBe(200);
-      expect(overflowCount).toBeGreaterThan(0);
-      expect(streamResp.overflowDroppedChunks).toBe(overflowCount);
-      expect(new TextDecoder().decode(streamResp.body)).toContain('chunk-0|');
+      expect(streamResp.overflowDroppedChunks).toBeUndefined();
+      expect(new TextDecoder().decode(streamResp.body)).toBe(Array.from({ length: 600 }, (_, i) => `chunk-${i}|`).join(''));
 
       tunnelClient.close('test-complete');
     } finally {
@@ -541,15 +531,6 @@ describe('mod-remote-access', () => {
     const tooBig = tinyJoiner.feed(frags[0]!);
     expect(tooBig.state).toBe('error');
     if (tooBig.state === 'error') expect(tooBig.code).toBe('too-large');
-
-    const pump = new DaemonStreamPump(2);
-    expect(pump.enqueue(new Uint8Array([1]))).toBe(true);
-    expect(pump.enqueue(new Uint8Array([2]))).toBe(true);
-    expect(pump.enqueue(new Uint8Array([3]))).toBe(false);
-    const drained = pump.drain(10);
-    expect(drained.chunks.length).toBe(2);
-    expect(drained.droppedChunks).toBe(1);
-    pump.close();
   });
 
   test('WebAuthn registration & assertion verify real node:crypto EC2 P-256, Ed25519, and RS256 credentials and enforce step-up dispatch policy', async () => {
@@ -3537,7 +3518,7 @@ describe('mod-remote-access', () => {
       }
     }
 
-    // 7. [P3-3] DaemonStreamPump !drainError guard prevents infinite retry loop when socket sendBinary throws
+    // 7. [P3-3] A stream ends when the socket's sendBinary throws, instead of being tried again without end
     {
       const srv = new RelayServer();
       const { identity: daemonId } = await generateRelayIdentity();
@@ -3582,7 +3563,6 @@ describe('mod-remote-access', () => {
       });
       await client.connect();
       await expect(client.request({ method: 'GET', path: '/api/events' })).rejects.toThrow();
-      // Without !drainError guard, sendBinary would spin infinitely; with guard it stops bounded (<= 2 calls)
       expect(sendBinaryCallsAfterStreamOpen).toBeLessThanOrEqual(2);
       client.close();
       reg.stop();

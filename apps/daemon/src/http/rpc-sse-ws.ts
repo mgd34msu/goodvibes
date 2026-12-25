@@ -63,6 +63,9 @@ import {
 } from './shared.ts';
 import { createBunWebsocketHandler } from './ws-handler.ts';
 
+/** What may wait for one reader of the event stream. */
+const SSE_QUEUE_BYTES = 4 * 1024 * 1024;
+
 export interface RpcSseWsHandlers {
   readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
   readonly handleWsUpgrade: (
@@ -631,20 +634,19 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const sinceSeq = Math.max(0, Number.parseInt(sinceRaw, 10) || 0);
       const encoder = new TextEncoder();
       let cleanup = (): void => {};
+      let clientHasRead = (): void => {};
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           let closed = false;
+          let hasWritten = false;
+          /** Whether the client has much to read first. It gets the rest from the log later (`sendMissed`). */
+          const isFull = (): boolean => controller.desiredSize !== null && controller.desiredSize <= 0;
           const enqueueText = (text: string): void => {
             if (closed) return;
-            // Drop stalled SSE clients once byte-bounded ReadableStream queue fills past 4 MiB HWM
-            if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-              cleanup();
-              try { controller.close(); } catch { /* already closed */ }
-              return;
-            }
             try {
               controller.enqueue(encoder.encode(text));
+              hasWritten = true;
             } catch {
               cleanup();
             }
@@ -776,142 +778,133 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           }
 
           const MAX_SSE_REPLAY_BUFFER = 10_000;
-          let replaying = true;
+          /**
+           * `live`: events go out as they come. `reading`: what the client missed is being read, and they wait for that.
+           * `behind`: the client has a full queue to read, and gets what comes until then from the log.
+           */
+          let phase: 'reading' | 'live' | 'behind' = 'reading';
+          /** Up to where in the log the client has everything. */
+          let lastSeq = sinceSeq;
           const bufferedDurable: EventEnvelope[] = [];
           const bufferedLive: EventEnvelope[] = [];
+          /** More came while reading than was kept: it is read from the log after it. */
+          let hasMoreInLog = false;
+
+          /** Sends an event of the log. False when the client has to read first, or is gone. */
+          const sendDurable = (env: EventEnvelope): boolean => {
+            if (closed) return false;
+            if (isFull()) {
+              phase = 'behind';
+              return false;
+            }
+            sendEvent(env);
+            lastSeq = env.seq;
+            return !closed;
+          };
 
           // Subscribe and buffer live envelopes BEFORE awaiting async replay/snapshot so
           // commits landing during the async worker read are never dropped or duplicated.
           unsubDurable = sink.subscribe((env) => {
-            if (closed) return;
-            if (replaying) {
-              if (bufferedDurable.length >= MAX_SSE_REPLAY_BUFFER) {
+            if (phase === 'live') sendDurable(env);
+            else if (phase === 'reading') {
+              if (bufferedDurable.length < MAX_SSE_REPLAY_BUFFER) bufferedDurable.push(env);
+              else hasMoreInLog = true;
+            }
+          });
+          // The log has the same text soon after, so a full client misses nothing without them
+          unsubLive = sink.subscribeLiveDelta((env) => {
+            if (phase === 'live') {
+              if (!isFull()) sendEvent(env);
+            } else if (phase === 'reading' && bufferedLive.length < MAX_SSE_REPLAY_BUFFER) bufferedLive.push(env);
+          });
+
+          /** Sends a snapshot. False when the client is gone. */
+          const sendSnapshot = async (isAfterGap: boolean): Promise<boolean> => {
+            const rawSnap = await sink.getShellSnapshotAsync();
+            if (closed || live.daemonStopped || sink.isClosed()) {
+              clientHandle.close();
+              return false;
+            }
+            const liveSsePrincipal = revalidateSsePrincipal();
+            if (!liveSsePrincipal) return false;
+            if (isAfterGap) {
+              const currentSeq = Math.max(rawSnap.cursor, sink.getCurrentSeq());
+              enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: lastSeq + 1, currentSeq })}\n\n`);
+            }
+            const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
+            lastSeq = snap.cursor;
+            enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
+            return !closed;
+          };
+
+          /** Sends what the client has missed and lets the events go out as they come, unless its queue is full before. */
+          const sendMissed = async (): Promise<void> => {
+            phase = 'reading';
+            hasMoreInLog = false;
+            bufferedDurable.length = 0;
+            bufferedLive.length = 0;
+            try {
+              const replay = lastSeq > 0 ? await sink.readEventsSinceAsync(lastSeq, sessionFilter) : null;
+              if (closed || live.daemonStopped || sink.isClosed()) {
                 clientHandle.close();
                 return;
               }
-              bufferedDurable.push(env);
-              return;
-            }
-            sendEvent(env);
-          });
-          unsubLive = sink.subscribeLiveDelta((env) => {
-            if (closed) return;
-            if (replaying) {
-              if (bufferedLive.length >= MAX_SSE_REPLAY_BUFFER) {
-                return;
-              }
-              bufferedLive.push(env);
-              return;
-            }
-            sendEvent(env);
-          });
-
-          void (async () => {
-            try {
-              let maxReplayedSeq = sinceSeq;
-              let wroteAny = false;
-              if (sinceSeq <= 0) {
-                const rawSnap = await sink.getShellSnapshotAsync();
-                if (closed || live.daemonStopped || sink.isClosed()) {
-                  clientHandle.close();
-                  return;
-                }
-                const liveSsePrincipal = revalidateSsePrincipal();
-                if (!liveSsePrincipal) return;
-                const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
-                maxReplayedSeq = Math.max(maxReplayedSeq, snap.cursor);
-                enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
-                wroteAny = !closed;
-              } else {
-                const replay = await sink.readEventsSinceAsync(sinceSeq, sessionFilter);
-                if (closed || live.daemonStopped || sink.isClosed()) {
-                  clientHandle.close();
-                  return;
-                }
-                if (replay.gap) {
-                  const rawSnap = await sink.getShellSnapshotAsync();
-                  if (closed || live.daemonStopped || sink.isClosed()) {
-                    clientHandle.close();
-                    return;
-                  }
-                  const liveSsePrincipal = revalidateSsePrincipal();
-                  if (!liveSsePrincipal) return;
-                  const currentSeq = Math.max(rawSnap.cursor, sink.getCurrentSeq());
-                  enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: sinceSeq + 1, currentSeq })}\n\n`);
-                  const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
-                  maxReplayedSeq = Math.max(maxReplayedSeq, snap.cursor);
-                  enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
-                  wroteAny = !closed;
-                } else {
-                  for (const env of replay.events) {
-                    if (closed) break;
-                    if (env.seq > maxReplayedSeq) maxReplayedSeq = env.seq;
-                    if (sendEvent(env)) wroteAny = true;
-                  }
-                }
-              }
-
-              if (closed) return;
-
-              for (const env of bufferedDurable) {
-                if (closed) break;
-                if (env.seq > maxReplayedSeq) {
-                  maxReplayedSeq = env.seq;
-                  if (sendEvent(env)) wroteAny = true;
-                }
-              }
-              bufferedDurable.length = 0;
-
+              if (!replay || replay.gap) {
+                if (!await sendSnapshot(replay !== null)) return;
+              } else if (!replay.events.every(sendDurable)) return;
+              if (!bufferedDurable.every((env) => env.seq <= lastSeq || sendDurable(env))) return;
               for (const env of bufferedLive) {
-                if (closed) break;
-                if (env.seq === 0 || env.seq > maxReplayedSeq) {
-                  if (sendEvent(env)) wroteAny = true;
-                }
+                if (!closed && !isFull()) sendEvent(env);
               }
-              bufferedLive.length = 0;
-
-              if (!wroteAny && !closed) {
-                enqueueText(': connected\n\n');
-              }
-              replaying = false;
-
-              if (closed) return;
-              keepAlive = setInterval(() => {
-                if (authRes.cookieId) {
-                  const entry = auth.browserSessions.get(authRes.cookieId);
-                  if (!entry || clockNow() > entry.expiresAt || !auth.revalidateStoredPrincipal(entry)) {
-                    if (entry) auth.browserSessions.delete(authRes.cookieId);
-                    auth.revokeCookieConnections(authRes.cookieId);
-                    clientHandle.close();
-                    return;
-                  }
-                } else if (!auth.revalidateStoredPrincipal(authRes)) {
-                  clientHandle.close();
-                  return;
-                }
-                if (ssePresentedRelayCode) {
-                  if (!live.remoteAccessService) {
-                    clientHandle.close();
-                    return;
-                  }
-                  live.remoteAccessService.revokeExpiredPairingRelayCodes();
-                  if (!live.remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
-                    clientHandle.close();
-                    return;
-                  }
-                }
-                enqueueText(': keepalive\n\n');
-              }, 20_000);
-              unrefTimer(keepAlive);
+              if (!hasWritten) enqueueText(': connected\n\n');
+              phase = hasMoreInLog ? 'behind' : 'live';
+              clientHasRead();
             } catch {
               clientHandle.close();
             }
-          })();
+          };
+          clientHasRead = () => {
+            // Not at every piece that it reads: each time the log is read
+            const roomBytes = controller.desiredSize ?? 0;
+            if (!closed && phase === 'behind' && roomBytes >= SSE_QUEUE_BYTES / 2) void sendMissed();
+          };
+
+          keepAlive = setInterval(() => {
+            if (authRes.cookieId) {
+              const entry = auth.browserSessions.get(authRes.cookieId);
+              if (!entry || clockNow() > entry.expiresAt || !auth.revalidateStoredPrincipal(entry)) {
+                if (entry) auth.browserSessions.delete(authRes.cookieId);
+                auth.revokeCookieConnections(authRes.cookieId);
+                clientHandle.close();
+                return;
+              }
+            } else if (!auth.revalidateStoredPrincipal(authRes)) {
+              clientHandle.close();
+              return;
+            }
+            if (ssePresentedRelayCode) {
+              if (!live.remoteAccessService) {
+                clientHandle.close();
+                return;
+              }
+              live.remoteAccessService.revokeExpiredPairingRelayCodes();
+              if (!live.remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
+                clientHandle.close();
+                return;
+              }
+            }
+            if (!isFull()) enqueueText(': keepalive\n\n');
+          }, 20_000);
+          unrefTimer(keepAlive);
+          void sendMissed();
+        },
+        pull() {
+          clientHasRead();
         },
         cancel() {
           cleanup();
         },
-      }, new ByteLengthQueuingStrategy({ highWaterMark: 4 * 1024 * 1024 }));
+      }, new ByteLengthQueuingStrategy({ highWaterMark: SSE_QUEUE_BYTES }));
 
       return withCors(
         new Response(stream, {

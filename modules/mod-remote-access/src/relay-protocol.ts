@@ -22,6 +22,7 @@ export {
   isRelayKeyAgreement,
   parseRelayControlFrame,
   pipeIdToBytes,
+  relayFrameCharge,
   signRelayRegisterProof,
   verifyRelayRegisterProof,
   type RelayCipherSuite,

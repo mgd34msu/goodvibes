@@ -38,7 +38,9 @@ import {
 import {
   effortItems,
   loadPrograms,
+  OPTIONS_ITEM,
   pickedProgramModel,
+  pickModelOptions,
   programModelItems,
   programOf,
   programTitle,
@@ -277,6 +279,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     readonly title: string;
     readonly items: readonly PickerItem[];
     readonly placeholder?: string | undefined;
+    readonly selectedIndex?: number | undefined;
   }): Promise<PickerItem | null> => {
     if (tui.closed) return Promise.resolve(null);
     tui.keybindings.cancelLeader();
@@ -295,7 +298,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         placeholder: opts.placeholder,
         query: '',
         items: opts.items,
-        selectedIndex: 0,
+        selectedIndex: opts.selectedIndex ?? 0,
       };
       tui.modalResolve = resolve;
       renderNow();
@@ -309,13 +312,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     let list: ProgramModels | undefined;
     const picking = openModalPicker({
       title: `${programTitle(program)}: models of your account`,
-      items: programModelItems(program, session.model, undefined, true),
+      items: programModelItems(program, session, undefined, true),
       placeholder: 'Filter models...',
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void => {
       if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
-      const items = programModelItems(program, session.model, list, isAsking, loadError);
+      const items = programModelItems(program, session, list, isAsking, loadError);
       const focusedId = filterPickerItems(tui.modal.items, tui.modal.query)[tui.modal.selectedIndex]?.id;
       const kept = filterPickerItems(items, tui.modal.query).findIndex((item) => item.id === focusedId);
       tui.modal = { ...tui.modal, items, selectedIndex: Math.max(0, kept) };
@@ -332,11 +335,26 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await openWorkspaceModal('providers', { initialQuery: program.driverId });
       return;
     }
+    if (picked.id === OPTIONS_ITEM) {
+      await pickModelOptions({
+        client: tui.client,
+        session,
+        autonomyLevel: getCurrentAutonomyLevel(tui),
+        pick: async (title, items, selectedIndex) => {
+          if (tui.closed || tui.hostGen !== hostGen) return null;
+          const option = await openModalPicker({ title, items, selectedIndex, placeholder: 'Filter options...' });
+          return tui.closed || tui.hostGen !== hostGen ? null : option;
+        },
+        say: setTransientStatus,
+      });
+      return;
+    }
     const choice = pickedProgramModel(picked);
     if (!choice) return;
     try {
-      await setSessionModel(tui.client, session, choice.modelId);
-      setTransientStatus(choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`);
+      const notice = await setSessionModel(tui.client, session, choice.modelId);
+      const changed = choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`;
+      setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
       setTransientStatus(`Model error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -345,8 +363,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const pickEffort = async (): Promise<void> => {
     const session = getActiveSession(tui);
     const hostGen = tui.hostGen;
-    const items = await effortItems(tui.client, session);
-    if (tui.closed || tui.hostGen !== hostGen) return;
+    const items = await effortItems(tui.client, session).catch((err: unknown) => {
+      setTransientStatus(err instanceof Error ? err.message : String(err));
+      return undefined;
+    });
+    if (!items || tui.closed || tui.hostGen !== hostGen) return;
     if (items.length === 0) {
       setTransientStatus('This model has no thinking levels to choose from');
       return;

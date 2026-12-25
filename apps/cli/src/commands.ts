@@ -171,7 +171,7 @@ export interface SlashCommandDef {
 }
 
 /** The session a command works on, with the program that answers it. */
-function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model'> {
+function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'> {
   return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
 }
 
@@ -918,9 +918,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /model <provider/model|default>\n');
           return;
         }
-        await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
+        const notice = await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
         ctx.refreshStatus?.();
         ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${sanitizeDisplayText(model)}".\n`);
+        if (notice) ctx.write(`${notice}\n`);
       },
     }),
     defineCommand({

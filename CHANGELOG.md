@@ -24,12 +24,20 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Their own commands**: Type `/` to use the commands of the program you work with. `/compact` lets it shorten its own conversation.
 - **Going on after a restart**: A reply of another program that an update, a crash or a restart cut off goes on by itself, unless you stopped it or it was waiting for your answer. Claude Code is also told which background work it lost, and goes on with what it waits for. You can turn this off in the settings.
 - **Signing in to Claude Code**: Settings → Providers in the web app has a sign-in for it, with a Claude subscription, an Anthropic Console account or single sign-on. From a phone, or when no browser opens, you paste the code the page shows.
+- **Signing in to Codex and ACP agents**: Codex takes a ChatGPT account in the browser, a code from another device or an API key. ACP agents offer their own ways, and signing out where they support it. A page an agent wants to open opens only after you agree.
+- **When a sign-in is missing**: The conversation ends with a message and a button to sign in. An MCP server from your own Codex or Claude Code settings that needs a sign-in is named, with the choice to sign in, leave it out or stop the notice.
+- **Signing in line by line**: `/login` also works with `--inline` and `--accessible`. It asks for codes, addresses and fields one after the other, and Ctrl+C cancels it.
 - **Installing and updating Claude Code and Antigravity**: The settings, `/drivers` in the terminal and `goodvibes drivers install|update <program>` install them with the model providers' own installers, show when a newer version is out, and update them with their own updater or the package manager you installed them with. Where Google's installer does not work, GoodVibes keeps a copy of Antigravity for itself.
 - **Suggested next message**: Claude Code can suggest what to say after a reply; Tab takes the suggestion over. Turn it on in the settings under **Suggest the next message**. It costs one more request on your plan each time.
 - **Task list**: The steps a program keeps for itself are shown as the plan.
 - **Pictures and files**: Attachments reach every program, also while it works. With a Word, Excel or PowerPoint file goes its text, so that every program can read it.
 - **Retries and limits**: The reply says when a program tries a failed request again, and why. When Claude Code or Codex reaches a usage limit, you see which one and when it resets. The settings show Antigravity's limits too, once for Gemini and once for the models of other providers.
 - **Work in the background**: A line above the message box says what another program still does after its reply. Stop beside it, or Esc in the terminal, ends that work.
+- **Usage history**: See what every agent program and GoodVibes' own agent used and cost, by hour or day, program, model, project and conversation, in the web app, on the phone and in the terminal. The usage of several machines can be added up, and the same records are counted once. Beside its context display, a conversation shows what it used since it began.
+- **Your own prices**: Set a price for a model, count a name like another model, or leave a model out.
+- **Web pages without setup**: GoodVibes' own agent clicks and types on web pages in a browser of its own. It gets a page's text along with its controls, sees what is in frames from other sites, follows links into new tabs, and can answer the boxes a page brings up.
+- **Expiry dates of payment cards**: Each stored card has its own. The CVV can be typed with the card. It is kept in memory for one purchase only and never saved.
+- **Search in your lists**: Notes, bookmarks and Home Assistant devices have a search field, and the lists show all of them.
 
 ### Changed
 
@@ -55,16 +63,59 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Your profile and instructions**: Claude Code and Antigravity get them as instructions instead of in front of your first message.
 - **Antigravity's MCP servers**: Its first message waits until they have started, for 10 seconds at most, so that it can use them from the beginning.
 - **The OpenAI-compatible address**: It answers only with GoodVibes' own agent, never through Claude Code or another program.
+- **`/login codex` and `/login chatgpt`**: The first signs in to the Codex program, the second to ChatGPT for GoodVibes' own agent. `/login openai-codex` does the same as the second.
+- **`/cost` and `/usage`**: They open the usage history. An unknown cost reads "No price" instead of $0.
+- **Subfolders of a repository**: When your project is a folder of a larger repository, changes, staging, reverting, committing, rewinding and contracts stay inside that folder, and the rest of the repository is read-only for the agent's commands. A merge, rebase, cherry-pick, `git reset --hard` or stash that has to change files outside it fails there. New worktrees are put next to the repository instead of inside it.
+- **Paused, killed and interrupted sessions**: They stay stopped after a restart until you start them again.
+- **`goodvibes ssh exec`**: Everything from the first word of the command on goes to the other computer, a `--json` at its end too. When the command fails, GoodVibes ends with exit code 1.
+- **`localhost`**: GoodVibes opens there instead of at `127.0.0.1`, because passkeys only work there. Your settings come along. The browser asks once more for notifications and the microphone.
+
+### When you update
+
+- Settings that had no effect in 4.3.0 take effect now. If you had switched the OS sandbox off, named a tunnel or picked a default provider for `/login`, look at them once in the settings.
+- Payment cards you stored earlier keep 12/2029 as their expiry date until you store them again.
+- Sessions you paused in 4.3.0 go on once at the first start. After that they stay paused.
+- Key storage: if an earlier `goodvibes backup export` moved the key of your saved secrets to the keychain, start GoodVibes once from a desktop terminal so that the service gets it back.
+- Text that 4.3.0 saved as `[REDACTED]`, long mails it cut and bookmarks it shortened cannot be brought back. Calendar files imported with a wrong time zone have to be imported again.
 
 ### Fixed
 
+#### Approvals and decisions
+
 - **Allowed means allowed**: What you allow for the session, the workspace or always is not asked again there, at any level, also a command with a password in it. The card says what a longer answer covers, for example `example.com` or exactly this command. Saved rules stay as they are.
 - **Fewer cards about ordinary commands**: Commit messages, pull request texts and searches that only mention a dangerous command, `cd` into a folder followed by more commands, simple `for` loops and `xargs`, `python -m pytest` and similar tools, ordinary Python and JavaScript scripts, patterns such as `*`, work in a worktree GoodVibes made, and MCP tools with an argument called `environment` or `commands` no longer look like something to ask about or refuse.
+- **Backup decision models**: A backup model now also answers when the main one hangs or fails part of a long request, a hanging one is left out for a while, and its answers no longer count as a changed model. Saving the settings keeps the key and protocol of each backup model.
+
+#### The agent's files, commands and scripts
+
 - **Files with passwords in them**: Writing or editing a file that holds a password no longer puts `[REDACTED]` in its place, also when a hook changed the call, and a plugin gets its stored text back as it wrote it.
+- **Numbers and code that look like secrets**: Ordinary code, order numbers and numbers in tables no longer turn into `[REDACTED]`, and prompt templates keep their `{{placeholders}}`.
+- **Working in your home folder**: Files that commands create or move there are kept. Before, they were gone when the command ended.
+- **Text encodings**: An edit keeps the encoding of the file, so umlauts and accents in older files stay intact.
+- **Undoing an edit**: It takes back only the agent's change and keeps lines you wrote later. When the two overlap, nothing is changed and the agent is told.
+- **Edits limited to one function**: They stay inside it.
+- **Programs in your home folder**: The agent's commands find Bun and others that are installed there.
+- **Background commands**: The agent can read their output.
+- **Searching**: A folder that can't be opened no longer ends a search, and the answer names it. The code search also finds code outside functions.
+- **Scripts**: They see the output of a command that failed and can change the values they load. Whole numbers from Python and SQL stay exact however long they are, and long texts and lists are saved whole, or the script is told why not. A Python script that ran out of time no longer runs its command when you say yes later.
 - **Files of MCP servers**: Pictures and other files that are not text reach programs unchanged through GoodVibes' own MCP server.
 - **Links from your browser's history**: They reach the agent whole.
-- **Telegram messages**: One with a card number in it, or with few digits, is no longer dropped.
-- **Backup decision models**: A backup model now also answers when the main one hangs or fails part of a long request, a hanging one is left out for a while, and its answers no longer count as a changed model. Saving the settings keeps the key and protocol of each backup model.
+
+#### Git and changes
+
+- **Rewinding with repositories inside your project**: Repositories and worktrees in it are no longer deleted. You are told which ones were left alone.
+- **Commits of the agent**: They carry your name and email. Git also works in an agent's own worktree, in subfolder projects and in submodules.
+- **Worktrees with new files**: They are kept, also when Git is set to hide new files.
+- **git-crypt, Git LFS and other filters**: Files that go through them are stored and checked out correctly. When the program is missing, GoodVibes says so and commits nothing wrong.
+- **File names with spaces, accents or quotes**: The Changes panel handles them.
+- **Single changes**: They can be staged, unstaged and reverted in files with Windows line ends or other encodings, and after a rename.
+- **Before the first commit**: The Changes panel shows all files as new. It was empty.
+- **Changes window of the terminal app**: It shows every changed line and what is in new files, with correct counts.
+- **`:wq` after `git mv`**: It commits a file you renamed and then edited.
+- **Pull request lists**: They are complete for GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps.
+
+#### Claude Code, Codex and other programs
+
 - **Costs of Claude Code**: Each reply shows what it cost. It showed the running total of the session. Stored costs are corrected once when the new version first starts.
 - **Usage of Codex and Muse**: Every model request of a reply is counted.
 - **OpenCode Go**: Its models work again; GoodVibes called an address that no longer exists.
@@ -84,6 +135,90 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Notices of Claude Code**: When it switches to another model or one of your hooks holds it back, the reply says so. After a switch the conversation shows the model it goes on with.
 - **Programs that were not found**: Agents and the tools they need start also when GoodVibes runs as a service.
 - **Restoring checkpoints**: Files are restored also when the running program cannot rewind its conversation.
+- **Codex with an API key**: The account is shown as signed in. The list of programs says "not known" when a program hasn't told yet, instead of "not signed in".
+
+#### Chat in the web app
+
+- **Following a reply**: The chat stays at the newest message until you scroll up, and the end of a reply is fully visible. A conversation opens at its last message, and searching no longer moves the chat while you scroll.
+- **Drafts**: Each session keeps its own, with its files, also after a reload or when sending fails.
+- **Attachments**: Long text files and the text of Word and Excel files reach the model whole, or you are told they are too large. You can attach any number of files, up to 10 MB per message, and "Regenerate" and "Edit & resend" send them again.
+- **PDF and Excel previews**: PDFs show their real text, and one that can't be read says so. Spreadsheets show every row, with empty cells in their place.
+- **Search in a conversation**: Each match is scrolled into view.
+- **Japanese, Chinese and Korean**: Enter confirms a word without sending the message.
+- **New versions**: The web app notices when GoodVibes was updated and offers to load the new version.
+- **Settings on a phone**: They fit the screen.
+- **Artifacts and share links**: "Copy" copies, also when GoodVibes is opened over plain http.
+
+#### Terminal app and command line
+
+- **Reconnecting**: Open windows, in the web app too, connect again by themselves after GoodVibes restarts.
+- **Built-in terminal**: Prompts, typing and progress appear as they arrive.
+- **Pasted text**: It keeps its line breaks.
+- **Undoing the first turn**: `/undo` and `/retry` work on it too, files included.
+- **`--continue` and `--resume`**: They use the model and program you name.
+- **Sessions of another project**: A window that shows one uses that session's folder everywhere.
+- **Trusting a folder**: Ctrl+D at the question means No and closes the app.
+- **Settings that did nothing**: The sandbox, memory, metrics, voice, the provider `/login` opens and the tunnel address now do what they say. "Voice & Companion Controls" is now two switches, "Voice" and "Paired Devices".
+- **`--allowed-tools` and `--disallowed-tools`**: For GoodVibes' own agent, a tool you allow isn't asked about, and one you disallow stays off at every level, YOLO included.
+- **`goodvibes --inline`**: It ends when its window is closed.
+- **Stars in replies**: Every `*` that doesn't mark bold or italic text is shown.
+- **`goodvibes web --port … --open`**: It opens the GoodVibes that is already running.
+- **Plugins**: `goodvibes plugin build --out` replaces only files of an earlier build, and `goodvibes plugin init` names files that are already there and stops, instead of overwriting them.
+- **Exit codes and options**: They match the documentation, and `/update` shows the version you run.
+
+#### Service, backups and API
+
+- **Lost sessions**: They are kept when another program opens the GoodVibes database. Commands such as `goodvibes doctor`, run over and over, no longer crash the service.
+- **Backups**: A backup is checked completely before an import changes anything, and an import that is cut off leaves either the old data or the new. Exporting one leaves the key of your saved secrets where the service can read it. `goodvibes backup` works in the downloaded program, where it wasn't available.
+- **Attaching a folder**: It no longer stops the running reply, and counts from the next one on.
+- **API connections**: They stay open while the model thinks or a command runs. Each program gets only the reply to its own message, and hanging up ends only that one. Failed, cancelled and cut-off replies are reported as such, and a signal that arrives twice counts once.
+- **Editors**: Closing one no longer cancels a reply you started in the web app.
+- **Installation from source**: Its background service starts, and uses your `GOODVIBES_HOME`.
+
+#### Workflows, schedules, CI and contracts
+
+- **The right project**: Workflows, schedules, triggers, watchers and CI repairs run in the project they were made or started in, and their rows show it.
+- **Long jobs**: Scheduled jobs and workflow steps may take as long as they need. Only one that gives no sign of life for 30 minutes is stopped. It was 10 minutes for any job.
+- **Workflows after a restart**: They go on once their MCP servers are connected, without repeating finished steps.
+- **CI**: It counts as passing only when every check has passed, with commit statuses and jobs still to come.
+- **`goodvibes workflows run --wait`**: It returns an error when the run fails, and follows `--timeout`.
+- **Watchers**: File watchers keep working when an editor replaces the file, and "Poll Now" and "Check" show what they found.
+- **Contracts**: They accept deletions and large changes, let you pick any good attempt and end the others then, and go on after a restart.
+- **Schedules**: One missed while the computer slept runs once when it wakes. "Create Cron Schedule (UTC)" uses UTC, and each row shows its time zone.
+- **Triggers**: You can attach a command you have granted to a trigger.
+
+#### Mail
+
+- **Sending**: Mail goes out through your connected account, exactly as you wrote it. With several accounts you choose one. Replies to senders with a name go out too.
+- **Inbox**: "Sync Inbox" fetches the mail of every connected account and names any that fail. The inbox shows only received mail; sent mail, drafts and archived mail have their own buttons, and Gmail mail is in the folder Gmail has it in.
+- **Complete mail**: Long mail from IMAP accounts is fetched whole, with its own date, and Outlook accounts get every new mail, also when many arrive at once. Accents in subjects, names and file names arrive correctly.
+- **Waiting for a mail**: Only one that arrives after you began to wait counts.
+
+#### Calendar
+
+- **Times**: New events suggest a time on your own clock, events from Outlook and other calendar files show at the right time, and all-day events on their own date.
+- **Repeating events**: Deleting one asks whether you mean that date or the whole series, and a series is deleted together with its moved dates. Cancelled events are marked.
+- **Changes by the agent**: It can move or change an event kept in GoodVibes instead of adding a second one.
+- **Syncing**: Outlook calendars load completely, with the dates of repeating meetings, and large CalDAV calendars sync. Events deleted at their source, or of an account or feed you removed, disappear, and one already deleted at Google or Microsoft can be deleted here.
+
+#### Web pages and purchases
+
+- **Forms**: Enter in a field sends the form. The agent chooses from a list by the text it shows, and gets an error when the choice isn't there.
+- **Order numbers**: They and page addresses are no longer refused as card data.
+- **Card limits**: Every order that was sent counts. One that wasn't placed can be taken out under **Personal** → **Payments**.
+- **Stored cards**: They show as stored, and typing the CVV with the card no longer gets the card refused.
+- **Purchases with a decision model**: The agent can ask for one when a decision model is set.
+
+#### Notes, memory and profile
+
+- **Your profile**: Saving it changes only the fields you edited. Your phone number and other names stay.
+- **Notes with similar titles**: "C++" and "C#" no longer overwrite each other.
+- **Combining notes and memories**: Those too long to combine stay as they are instead of losing text.
+- **Bookmarks**: They keep the whole link, without tracking and sign-in data, and are found by words with umlauts and accents.
+- **Occasions**: Notes you emptied stay empty, and you are reminded of dates that only mention your name, such as your wife's birthday.
+
+#### Phone, other devices and voice
+
 - **Your phone, sign-ins and linked machines are you**: Writing to a session from a paired phone, a share link, SSO or a linked machine no longer locks it to reading, lowers its autonomy level or counts your words as untrusted content. The level you pick for a machine link is still the upper limit for sessions started over that link. Sessions that were locked are unlocked when the new version first starts. They keep the level they were lowered to until you raise it.
 - **Reading never locks a session**: A session can read from as many websites, mails, MCP tools and other places as it needs. The limit of 16 is gone, and sessions it had locked to reading are unlocked when the new version first starts.
 - **No extra questions after reading**: What a session has read no longer causes an approval, a refusal or a restart of its program. Every action is decided as in a session that has read nothing: `low` asks before everything except reading, and on `medium` the decision model still asks about what it sees as going out. Purchases are the one exception: after a session has read a web page they still need your approval.
@@ -95,10 +230,19 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Moving a session to another machine**: A session you hand over can go on editing files and running commands there, at that machine's level. A lower level you set on the session goes with it, and the level picked for the machine link stays the upper limit.
 - **Agents on another machine**: An agent you send to another machine of your group runs at the lower of the two machines' levels, High included, so it can edit files and run commands there. When it or a workflow step waits for your answer there, you see that here, with the name of the machine.
 - **Notes from your phone**: Memories, knowledge and room messages you write from a paired device are saved as yours. Earlier ones are corrected.
+- **Relay connections**: One that dies is noticed and made again, and your message is sent once.
+- **Large sessions on other devices**: They open with the newest messages first, and older ones load as you scroll up or search.
+- **Voice**: Replies are spoken to their end, and the microphone button records on the device you are using.
+- **Tailscale**: `goodvibes remote discover` shows its real state.
+- **Cloudflare**: The buttons no longer fail with "Expected object, received array". "Update Ingress" leaves the tunnel's other hostnames and settings alone, and "Update Policy" and "Update App" change only what you edited.
+
+#### Slack, Discord and other channels
+
 - **Only your account writes from Slack and Discord**: A Slack or Discord channel without a list of account IDs let everyone in that channel give GoodVibes work, and Slack's webhook did so even with a list. Now only accounts you have added can write, on every way a message arrives. The same goes for WhatsApp set to accept any number.
 - **Adding your account**: Setting up such a channel shows a code. Send it once in the channel from your own account and GoodVibes remembers that account as yours. Entering your account ID works too. **Channels you already have on Slack or Discord without account IDs take no messages until you do this**. Their other settings stay, and the channel says what to do in the web app under **Places** → **Channels** and in the terminal app under `/channels`.
 - **Messages you send from a channel**: What you write from Slack, Discord, Telegram, WhatsApp or ntfy, and what you type or say to Home Assistant, runs at your level, as if you typed it in the terminal. It no longer locks the session to reading, counts as untrusted content, is held back or stops a running agent. Sessions that such messages had locked are unlocked when the new version first starts, and run at your current level.
 - **Starting a second Telegram channel**: It no longer takes over the sender list of the first one.
+- **Telegram messages**: One with a card number in it, or with few digits, is no longer dropped.
 
 ---
 

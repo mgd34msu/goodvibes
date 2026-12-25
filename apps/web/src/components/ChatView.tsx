@@ -1705,7 +1705,7 @@ export function ChatView(props: {
                       <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
                     )}
                     <div>
-                      <code>Approve Once (With Network)</code> applies only to this run and is never remembered. To allow network persistently, approve forever (<code>Approve Always</code> on clean sessions) or widen the session security posture (Autonomy Slider / clear exposure).
+                      <code>Approve Once (With Network)</code> applies only to this run and is never remembered.
                     </div>
                   </div>
                 )}

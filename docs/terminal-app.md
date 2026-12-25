@@ -114,7 +114,7 @@ Every modal with a live search box routes **all printable characters directly in
 - **All search modals:** `Ctrl+U` clears search · `Esc` clears/steps back/closes · `↑/↓` / `PgUp/PgDn` / `Home/End` navigate · `Enter` activates
 - **Model Workspace:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers & Auth
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
-- **MCP Workspace:** `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload
+- **MCP Workspace:** `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
 
 ---

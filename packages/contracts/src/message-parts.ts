@@ -57,6 +57,13 @@ export function withToolAttachments(
   return [...(earlier ?? []).filter((file) => !again.has(file.id)), ...brought];
 }
 
+const RULE_NOTE = 'rule_';
+
+/** The id of the note that says what a rule of a pack has to say about the calls of a turn: one for each rule and turn. */
+export const ruleNoteId = (turnId: string, ruleId: string): string => `${RULE_NOTE}${turnId}_${ruleId}`.slice(0, 128);
+
+export const isRuleNote = (note: { readonly id: string }): boolean => note.id.startsWith(RULE_NOTE);
+
 /** The text of each text part, given the content they point into. */
 export function partTexts(parts: Parts, content: string): ReadonlyMap<MessagePart, string> {
   return sliceParts(parts.filter((p) => p.kind === 'text'), content);

@@ -33,6 +33,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  ruleNoteId,
 } from '@goodvibes/contracts';
 import {
   checkOwnerApproval,
@@ -1661,7 +1662,7 @@ export class SessionEngine {
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
     // Once for a turn, however many calls a rule is about.
     for (const { id, text } of [...hookWarnings, ...(decision.warnings ?? [])]) {
-      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: `rule_${input.turnId}_${id}`.slice(0, 128), text, tone: 'plain' });
+      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: ruleNoteId(input.turnId, id), text, tone: 'plain' });
     }
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {

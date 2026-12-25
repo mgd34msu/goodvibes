@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useSyncExternalStore } from 'react';
+import { createContext, useContext, useMemo, useRef, useSyncExternalStore } from 'react';
 import {
   backgroundWorkLine,
   createInitialClientState,
@@ -24,6 +24,7 @@ import type {
   SessionRecord,
   TurnUsage,
 } from '@goodvibes/contracts';
+import { isRuleNote } from '@goodvibes/contracts/message-parts';
 
 const EMPTY_MESSAGES: readonly MessageRecord[] = Object.freeze([]);
 const EMPTY_QUEUED: readonly QueuedMessageRecord[] = Object.freeze([]);
@@ -291,6 +292,21 @@ export function useSessionQueued(
   sessionId: string | undefined,
 ): readonly QueuedMessageRecord[] {
   return useClientStore(store, (s) => (sessionId ? (s.queuedBySession[sessionId] ?? EMPTY_QUEUED) : EMPTY_QUEUED));
+}
+
+/** What rules of packs had to say in a session, by the message it is shown after. */
+export function useRuleNotes(store: ClientStore, sessionId: string | undefined): ReadonlyMap<string, readonly string[]> {
+  const notes = useClientStore(store, (s) => (sessionId ? s.notesBySession?.[sessionId] : undefined));
+  return useMemo(() => {
+    const byMessage = new Map<string, string[]>();
+    for (const note of notes ?? []) {
+      if (!note.afterMessageId || !isRuleNote(note)) continue;
+      const known = byMessage.get(note.afterMessageId);
+      if (!known) byMessage.set(note.afterMessageId, [note.text]);
+      else if (!known.includes(note.text)) known.push(note.text);
+    }
+    return byMessage;
+  }, [notes]);
 }
 
 export function useSessionLastUsage(

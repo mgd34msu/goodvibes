@@ -62,6 +62,7 @@ import {
   usePendingApprovals,
   usePermissionState,
   useProjectList,
+  useRuleNotes,
   useSessionLastUsage,
   useSessionList,
   useSessionMessages,
@@ -281,6 +282,7 @@ export function ChatView(props: {
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
   const storeSuggestion = useSuggestedNextMessage(effectiveStore, activeSessionId);
   const storeIsStopping = useIsStopping(effectiveStore, activeSessionId);
+  const ruleNotes = useRuleNotes(effectiveStore, activeSessionId);
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
@@ -1771,6 +1773,7 @@ export function ChatView(props: {
                     branchActionBusy={branchActionBusy}
                     showMemoryProvenance={showMemoryProvenance}
                     turnInjection={turnInjection}
+                    ruleNotes={ruleNotes.get(m.id)}
                     client={client}
                     trailingCompactionCard={idx === compactionBoundaryIdx ? compactionCard : undefined}
                     onRegisterRef={handleRegisterMsgRef}

@@ -36,6 +36,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  modelFailureNoteId,
   ruleNoteId,
 } from '@goodvibes/contracts';
 import {
@@ -1746,7 +1747,7 @@ export class SessionEngine {
       this.modelFailureShown = true;
       this.addNote({
         sessionId: this.userSessionOf(input.sessionId),
-        id: `decision_model_${Date.now()}`,
+        id: modelFailureNoteId(Date.now()),
         text: modelFailureText(decision.modelUnavailableReason),
         tone: 'error',
       });

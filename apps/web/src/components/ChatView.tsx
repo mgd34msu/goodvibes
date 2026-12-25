@@ -71,7 +71,7 @@ import {
   usePendingApprovals,
   usePermissionState,
   useProjectList,
-  useRuleNotes,
+  useReplyNotes,
   useSessionLastUsage,
   useSessionList,
   useSessionMessages,
@@ -125,6 +125,7 @@ import { MessageRow } from './MessageRow.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
+import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
@@ -309,7 +310,7 @@ export function ChatView(props: {
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
   const storeSuggestion = useSuggestedNextMessage(effectiveStore, activeSessionId);
   const storeIsStopping = useIsStopping(effectiveStore, activeSessionId);
-  const ruleNotes = useRuleNotes(effectiveStore, activeSessionId);
+  const replyNotes = useReplyNotes(effectiveStore, activeSessionId);
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
   const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
 
@@ -1584,6 +1585,7 @@ export function ChatView(props: {
                     <h2 className="gv-greeting-title">{greeting}</h2>
                   </div>
                   <ImportNote store={effectiveStore} sessionId={activeSessionId} />
+                  <ReplyNotes notes={replyNotes.get(undefined)} />
                 </div>
               </>
             );
@@ -1628,6 +1630,9 @@ export function ChatView(props: {
                 </button>
               )}
               <ImportNote store={effectiveStore} sessionId={activeSessionId} />
+              {olderCount === 0 && replyNotes.has(undefined) && (
+                <div className="gv-message-wrap"><ReplyNotes notes={replyNotes.get(undefined)} /></div>
+              )}
               {compactionBoundaryIdx < start && compactionCard}
               {topSpacerPx > 0 && (
                 <div
@@ -1639,9 +1644,15 @@ export function ChatView(props: {
               {messages.slice(start, end).map((m, localIdx) => {
                 const idx = start + localIdx;
                 const missingText = missing.get(m.id);
+                const notes = replyNotes.get(m.id);
                 // What a session started before its first reply shows in Fleet.
                 if (holdsOnlyStarted(m) || ownTurns.empty.has(m.id)) {
-                  return missingText === undefined ? null : <MissingTurnRow key={m.id} text={missingText} />;
+                  return (
+                    <Fragment key={m.id}>
+                      {missingText !== undefined && <MissingTurnRow text={missingText} />}
+                      <ReplyNotes notes={notes} />
+                    </Fragment>
+                  );
                 }
                 const compactionHere = idx === compactionBoundaryIdx ? compactionCard : undefined;
                 const trailingCard = missingText === undefined
@@ -1658,7 +1669,7 @@ export function ChatView(props: {
                       isFolded={ownTurns.byMessage.get(m.id)?.isFolded === true}
                       isSearchHit={searchMatchSet.has(m.id)}
                       branchActionBusy={branchActionBusy}
-                      trailingCard={trailingCard}
+                      trailingCard={<><ReplyNotes notes={notes} />{trailingCard}</>}
                       onRegisterRef={handleRegisterMsgRef}
                       helperRow={helperRow}
                       onForkAt={handleForkAtStable}
@@ -1671,7 +1682,7 @@ export function ChatView(props: {
                 );
                 // Suppress trailing failed assistant bubble ONLY when it has no partial text, tools, reasoning, or attachments
                 if (isFailedTrailingAssistant && failedTrailingDisplay?.suppressBubble) {
-                  return trailingCard ? <Fragment key={m.id}>{trailingCard}</Fragment> : null;
+                  return <Fragment key={m.id}><ReplyNotes notes={notes} />{trailingCard}</Fragment>;
                 }
                 const displayContent = isFailedTrailingAssistant && failedTrailingDisplay
                   ? failedTrailingDisplay.displayContent
@@ -1702,7 +1713,7 @@ export function ChatView(props: {
                     branchActionBusy={branchActionBusy}
                     showMemoryProvenance={showMemoryProvenance}
                     turnInjection={turnInjection}
-                    ruleNotes={ruleNotes.get(m.id)}
+                    notes={notes}
                     client={client}
                     trailingCompactionCard={trailingCard}
                     onRegisterRef={handleRegisterMsgRef}

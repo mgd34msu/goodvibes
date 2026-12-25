@@ -238,11 +238,19 @@ button.gv-own-turn-head:hover { color: var(--text); }
 }
 
 /* Below the text of a reply, beside its gutter. */
-.gv-rule-note {
+.gv-reply-note {
   margin: 4px 0 0 38px;
   font-size: var(--text-sm);
   color: var(--text-2);
   overflow-wrap: anywhere;
+}
+
+.gv-reply-note.is-error {
+  color: var(--bad);
+}
+
+.gv-empty-hero .gv-reply-note {
+  margin-left: 0;
 }
 
 .gv-msg-actions {

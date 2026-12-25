@@ -524,7 +524,7 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
       isLight,
       tokens,
     });

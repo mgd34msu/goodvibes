@@ -276,6 +276,7 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       confirmAction?: PluginConfirmAction | undefined;
       statusNotice?: string | undefined;
+      statusFailed?: boolean | undefined;
     }
   | {
       readonly kind: 'panels';

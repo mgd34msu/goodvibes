@@ -1,5 +1,6 @@
 import { findNameBeforeGap, findOpenAssignment, isInsideQuotedValue, unquotedStep, type UnquotedState } from './assignments.ts';
 import { findPaymentCardTailHoldStart } from './card-numbers.ts';
+import { mentionsIssuedToken } from './fixed-forms.ts';
 import {
   isPayloadBearingAnsiIntroducer,
   redactLocalText,
@@ -233,6 +234,7 @@ const PEM_BEGIN_GLOBAL_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
 const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 
 const ACTIVE_TELEGRAM_TOKEN_RE = /(?<![A-Za-z0-9])\d{8,10}(:(?:A(?:A[A-Za-z0-9_-]{0,33})?)?)$/;
+const MAX_TELEGRAM_TOKEN_CHARS = 46;
 const LOOKBEHIND_TELEGRAM_ID_RE = /(?:^|[^A-Za-z0-9])\d{8,10}$/;
 const LEADING_TELEGRAM_SECRET_RE = /^:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/;
 
@@ -266,6 +268,7 @@ const ACTIVE_AUTH_COOKIE_LINE_RE =
 const ACTIVE_AUTH_COOKIE_SPACE_TAIL_RE =
   /\b((?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:([ \t]*)$/i;
 
+const SECURITY_CODE_WORD_RE = /cvv|cvc|csc|security[\s_-]?code|card[\s_-]?code/i;
 const CVV_DELIM_KEY_SRC =
   '(?:\\\\?["\'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\\s_-]?code|card[\\s_-]?code)\\b(?:\\\\?["\'])?';
 const CVV_CAMEL_KEY_SRC =
@@ -1025,7 +1028,7 @@ export class StreamingSecretScrubber {
     }
 
     // 4. Active issuer token bodies (ghp_, sk-, eyJ, AKIA, AIza, SG., etc.)
-    const issuerMatch = ACTIVE_WORD_ISSUER_RE.exec(context);
+    const issuerMatch = mentionsIssuedToken(context) ? ACTIVE_WORD_ISSUER_RE.exec(context) : null;
     if (issuerMatch) {
       holdFromContext(issuerMatch.index);
     }
@@ -1041,7 +1044,7 @@ export class StreamingSecretScrubber {
     }
 
     // 5. Telegram bot token secret candidate (\d{8,10}:AA...) — hold from `:` so benign trailing numbers never stall
-    const tgTok = ACTIVE_TELEGRAM_TOKEN_RE.exec(context);
+    const tgTok = ACTIVE_TELEGRAM_TOKEN_RE.exec(context.slice(-MAX_TELEGRAM_TOKEN_CHARS - 1));
     if (tgTok && tgTok[1]) {
       holdFromContext(context.length - tgTok[1].length);
     }
@@ -1108,7 +1111,8 @@ export class StreamingSecretScrubber {
     const nameBeforeGap = findNameBeforeGap(context);
     if (nameBeforeGap) holdValueOrKeyword(nameBeforeGap.nameStart, nameBeforeGap.gapStart);
 
-    // 10. Inline CVV / CVC / CSC value & whitespace-tail candidates
+    // 10. Inline CVV / CVC / CSC value & whitespace-tail candidates, which are slow to look for
+    if (!SECURITY_CODE_WORD_RE.test(context)) return holdStart;
     const cvvDelimPreDelimSpaceTail = ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE.exec(context);
     if (cvvDelimPreDelimSpaceTail && cvvDelimPreDelimSpaceTail[1]) {
       holdMatchValueOrKeyword(cvvDelimPreDelimSpaceTail, cvvDelimPreDelimSpaceTail[1]);

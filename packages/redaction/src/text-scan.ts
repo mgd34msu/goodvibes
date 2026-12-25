@@ -1,0 +1,87 @@
+interface Stretch {
+  readonly from: number;
+  readonly to: number;
+}
+
+export const HEADER_END_RE = /[\r\n]/g;
+const SPACE_RE = /\s/g;
+/** Values are short nearly always. Only for longer ones it pays to work out all ends in a stretch at once. */
+const MAX_WALK_CHARS = 1_000;
+
+/**
+ * A text that is looked through from front to back, one name after the other. What was found far ahead or far behind is
+ * remembered, so that a long line or a long value is not read again for each name in it: the time grows with the text and
+ * not with its square.
+ */
+export class TextScan {
+  private found: Map<RegExp, Stretch> | undefined;
+  private quotes: Map<string, { readonly at: number; readonly count: number }> | undefined;
+  private levels: (Stretch & { readonly ends: Int32Array }) | undefined;
+
+  constructor(readonly text: string) {}
+
+  /** Where `re` (with the flag `g`) is found next from `at` on, or the length of the text. */
+  next(re: RegExp, at: number): number {
+    const last = this.found?.get(re);
+    if (last && at >= last.from && at <= last.to) return last.to;
+    re.lastIndex = at;
+    const to = re.exec(this.text)?.index ?? this.text.length;
+    (this.found ??= new Map()).set(re, { from: at, to });
+    return to;
+  }
+
+  /** How often `quote` stands on its line in front of `at`, without those that `isQuote` says are none. */
+  quotesBefore(quote: string, at: number, isQuote: (at: number) => boolean): number {
+    const { text } = this;
+    const last = this.quotes?.get(quote);
+    const goesOn = last !== undefined && last.at <= at;
+    let count = goesOn ? last.count : 0;
+    for (let i = goesOn ? last.at : text.lastIndexOf('\n', at - 1) + 1; i < at; i += 1) {
+      if (text[i] === '\n') count = 0;
+      else if (text.startsWith(quote, i) && isQuote(i)) count += 1;
+    }
+    (this.quotes ??= new Map()).set(quote, { at, count });
+    return count;
+  }
+
+  /** From `at` on, the first space, or the first comma, semicolon or closing bracket that is not inside brackets opened after `at`. */
+  endInBrackets(at: number): number {
+    const { text, levels } = this;
+    if (levels && at >= levels.from && at <= levels.to) return levels.ends[at - levels.from]!;
+    let depth = 0;
+    for (let i = at; i < text.length; i += 1) {
+      if (i - at > MAX_WALK_CHARS) return this.readLevels(at);
+      const ch = text[i]!;
+      if (/\s/.test(ch)) return i;
+      if (ch === '{' || ch === '[') depth += 1;
+      else if (ch === '}' || ch === ']' || ch === ',' || ch === ';') {
+        if (depth === 0) return i;
+        if (ch === '}' || ch === ']') depth -= 1;
+      }
+    }
+    return text.length;
+  }
+
+  /** Works out `endInBrackets` for every place from `from` up to the next space. */
+  private readLevels(from: number): number {
+    const { text } = this;
+    const to = this.next(SPACE_RE, from);
+    const ends = new Int32Array(to - from + 1);
+    ends[to - from] = to;
+    const closing: number[] = [];
+    for (let i = to - 1; i >= from; i -= 1) {
+      const ch = text[i]!;
+      let end = ends[i + 1 - from]!;
+      if (ch === '{' || ch === '[') {
+        const close = closing.pop();
+        end = close === undefined ? to : ends[close + 1 - from]!;
+      } else if (ch === '}' || ch === ']' || ch === ',' || ch === ';') {
+        end = i;
+        if (ch === '}' || ch === ']') closing.push(i);
+      }
+      ends[i - from] = end;
+    }
+    this.levels = { from, to, ends };
+    return ends[0]!;
+  }
+}

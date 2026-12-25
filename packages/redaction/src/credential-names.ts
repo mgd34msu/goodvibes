@@ -93,22 +93,24 @@ const NO_SECRET_RE = new RegExp([
   '^(?:~|\\.{1,2})?\\/(?:[\\w.@-]+\\/)*[\\w.@-]*$', // a path
   '^\\d{4}-\\d\\d-\\d\\d', // a date
 ].join('|'), 'i');
-const WORD_PIECE_RE = /^(?:[A-Za-z]+\d{0,2}|\d{1,4}|v\d+)?$/;
+const WORD_SRC = '(?:[A-Za-z]+\\d{0,2}|\\d{1,4}|v\\d{3,})?';
+const WORD_RE = new RegExp(`^${WORD_SRC}$`);
+/** `abc-def.v2` */
+const JOINED_WORDS_RE = new RegExp(`^(?:${WORD_SRC}[-_.:/])+${WORD_SRC}$`);
 
 /** `makeKey(x1)`, `keys[0].id`, `${a}:${b}`, `<code>pass=6</code>` */
 const CODE_RE = /^[\w.$?!]+[([]|\$\{|[<>"'`]|&\w+;/;
 
+/** More of a value says nothing new. */
+const MAX_TELLING_CHARS = 400;
+
 /** Whether text is random the way keys and generated passwords are, and no name, path, address or number. */
 export function looksLikeSecret(value: string, name: string): boolean {
-  const text = value.replace(/^(?:base64:|Bearer\s+)/i, '').replace(/^["'`]|["'`]$/g, '');
-  if (NO_SECRET_RE.test(text)) return false;
-  const digits = text.replace(/[^0-9]/g, '').length;
-  const letters = text.replace(/[^A-Za-z]/g, '').length;
-  const pieces = text.split(/[-_.:/]/);
-  if (pieces.length > 1 && pieces.every((piece) => WORD_PIECE_RE.test(piece))) return false;
-  if (/pass|pwd/i.test(name)) return text.length >= 6 && letters > 0 && (digits > 0 || /[!@$%^&*?+=~]/.test(text)) && !CODE_RE.test(text);
-  if (WORD_PIECE_RE.test(text) || letters < 2 || !/^[\w+/=.:~-]+$/.test(text)) return false;
-  return (text.length >= 16 && digits >= 2) || (text.length >= 24 && digits > 0 && /[a-z]/.test(text) && /[A-Z]/.test(text));
+  const text = value.slice(0, MAX_TELLING_CHARS).replace(/^(?:base64:|Bearer\s+)/i, '').replace(/^["'`]|["'`]$/g, '');
+  if (JOINED_WORDS_RE.test(text) || NO_SECRET_RE.test(text)) return false;
+  if (/pass|pwd/i.test(name)) return text.length >= 6 && /[A-Za-z]/.test(text) && /[0-9!@$%^&*?+=~]/.test(text) && !CODE_RE.test(text);
+  if (WORD_RE.test(text) || !/[A-Za-z][^A-Za-z]*[A-Za-z]/.test(text) || !/^[\w+/=.:~-]+$/.test(text)) return false;
+  return (text.length >= 16 && /\d\D*\d/.test(text)) || (text.length >= 24 && /\d/.test(text) && /[a-z]/.test(text) && /[A-Z]/.test(text));
 }
 
 const SETTING_VALUE_RE = /^(?:-?\d{1,7}(?:\.\d+)?|true|false|yes|no|on|off)$/i;

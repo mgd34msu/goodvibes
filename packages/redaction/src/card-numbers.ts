@@ -246,15 +246,19 @@ export function isInRowOfFours(text: string, start: number, end: number, between
   return before + after > MOST_FOURS_AROUND;
 }
 
-const CARD_START_RE = /(?<!\d)[2-6]\d{3}(?=\d{9}|\d{0,12}(?:[\s-]{1,3}\d))/g;
+/** Whether it is the start of the digits is checked where it is found: a look back at every place makes this slow. */
+const CARD_START_RE = /[2-6]\d{3}(?=\d{9}|\d{0,12}(?:[\s-]{1,3}\d))/g;
 
 export function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[], lineBound: boolean): void {
   CARD_START_RE.lastIndex = 0;
-  let ids: readonly (readonly [number, number])[] | undefined;
   let previousEnd = -1;
   let match: RegExpExecArray | null;
   while ((match = CARD_START_RE.exec(text)) !== null) {
     const start = match.index;
+    if (isDigit(text.charCodeAt(start - 1))) {
+      CARD_START_RE.lastIndex = digitsEnd(text, start);
+      continue;
+    }
     const groups = readGroups(text, start, lineBound);
     const end = cardEnd(text, start, groups);
     if (end === -1 || isInRowOfFours(text, start, end, groups.between, previousEnd)) {
@@ -262,8 +266,7 @@ export function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[],
       continue;
     }
     CARD_START_RE.lastIndex = end;
-    ids ??= collectIdRanges(text);
-    if (ids.some(([from, to]) => start >= from && end <= to)) continue;
+    if (isInId(text, start, end)) continue;
     previousEnd = end;
     outSpans.push({ start, end, replacement: '[REDACTED_CARD]', priority: 80 });
   }
@@ -272,14 +275,24 @@ export function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[],
 const CANONICAL_ID_RE =
   /(?<![0-9a-fA-F])(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-f]{40}|[0-9A-F]{40}|[0-9a-f]{64}|[0-9A-F]{64}|[0-9a-f]{128}|[0-9A-F]{128})(?![0-9a-fA-F])/g;
 
-/** Where UUIDs and hex digests stand, whose digits may look like a card number. */
-function collectIdRanges(text: string): readonly (readonly [number, number])[] {
-  const out: (readonly [number, number])[] = [];
-  for (const match of text.matchAll(CANONICAL_ID_RE)) {
+const MAX_ID_CHARS = 128;
+
+/** Whether digits that look like a card number stand in a UUID or a hex digest. */
+function isInId(text: string, start: number, end: number): boolean {
+  // An ID is longer than a card number.
+  if (!/[0-9a-fA-F-]/.test(`${text[start - 1] ?? ''}${text[end] ?? ''}`)) return false;
+  // One character more on both sides, so that an ID that is cut off there isn't taken for a whole one.
+  const from = Math.max(0, end - MAX_ID_CHARS - 1);
+  const around = text.slice(from, start + MAX_ID_CHARS + 1);
+  for (const { 0: id, index } of around.matchAll(CANONICAL_ID_RE)) {
+    const idStart = from + index;
+    const idEnd = idStart + id.length;
+    if (idStart > start || idEnd < end) continue;
+    if ((index === 0 && from > 0) || (index + id.length === around.length && idEnd < text.length)) continue;
     // Only digits in one piece is no digest.
-    if (match[0].includes('-') || /[a-fA-F]/.test(match[0])) out.push([match.index, match.index + match[0].length]);
+    return id.includes('-') || /[a-fA-F]/.test(id);
   }
-  return out;
+  return false;
 }
 
 /** Whether the groups may still become a card number with more text behind them. */

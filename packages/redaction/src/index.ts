@@ -2,8 +2,10 @@ import { types as utilTypes } from 'node:util';
 import { collectAssignmentSpans } from './assignments.ts';
 import { collectPaymentCardSpans } from './card-numbers.ts';
 import { isSecretContent, nameStrength } from './credential-names.ts';
+import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
+import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
 /**
  * Clean 3-tier redactor for GoodVibes Next:
@@ -27,24 +29,6 @@ export interface ExportRedactionContext {
   readonly secretValues?: readonly string[] | undefined;
 }
 
-const ISSUER_PATTERNS: ReadonlyArray<{ readonly pattern: RegExp; readonly replacement: string }> = [
-  { pattern: /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}(?![A-Za-z0-9])/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
-  { pattern: /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{36,}(?![A-Za-z0-9_])/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
-  { pattern: /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_GITLAB_TOKEN]' },
-  { pattern: /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
-  { pattern: /(?<![A-Za-z0-9])xapp-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
-  { pattern: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, replacement: '[REDACTED_SLACK_WEBHOOK]' },
-  { pattern: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])/g, replacement: '[REDACTED_AWS_KEY]' },
-  { pattern: /(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}(?![A-Za-z0-9])/g, replacement: '[REDACTED_STRIPE_KEY]' },
-  { pattern: /(?<![A-Za-z0-9])\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_TELEGRAM_TOKEN]' },
-  { pattern: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_SENDGRID_KEY]' },
-  { pattern: /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /(?<![A-Za-z0-9])key-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*$)/g, replacement: '[REDACTED_PRIVATE_KEY]' },
-  { pattern: /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_JWT]' },
-];
-
 const BEARER_SCAN_RE = /\b(Bearer\s+)((?=[A-Za-z0-9._~+/:=-]{8,})[A-Za-z0-9._~+/-]+(?:[:=]+[A-Za-z0-9._~+/-]+)*(?:=+(?![A-Za-z0-9_~+/:=-]))?)/gi;
 const BASIC_SCAN_RE = /\b(Basic\s+)((?=[A-Za-z0-9+/=]{4,})[A-Za-z0-9+/]+(?:=+(?![A-Za-z0-9+/=-]))?)/gi;
 const TRAILING_AUTH_SCHEME_RE = /(?<![A-Za-z0-9_])(?:Bearer|Basic)$/i;
@@ -54,21 +38,12 @@ const TRAILING_CREDENTIAL_KEY_CAMEL_RE =
   /(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?=[A-Z])(?:Authorization|ProxyAuthorization|Cookie|SetCookie|ApiKey|APIKey|Password|Passwd|Passphrase|ClientSecret|AccessToken|RefreshToken|AuthToken|PrivateKey|SecretKey|SigningKey|Credentials?|Secret|Token|Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)$/;
 const KNOWN_AUTH_HEADER_KEY_RE = /^(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie)$/i;
 const TRAILING_KEY_CONTINUATION_RE = /^([_-][A-Za-z0-9_-]{1,64}|\s+code)(?=\s*[:=])/i;
-const URL_CREDENTIALS_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s]{0,128}):([^@/\s]+)@/gi;
-const URL_SINGLE_USERINFO_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s?#\\]{8,})@(?=[^@\s/?#\\])/gi;
-const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*:\s*)([^\s][^\r\n]*)/gi;
-const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*:\s*)([^\s][^\r\n]*)/gi;
-const INLINE_CVV_DELIM_RE =
-  /((?:\\?["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:\\?["'])?\s*[:=]\s*)(?:"\d{3,4}"|\\"\d{3,4}\\"|'\d{3,4}'|\\'\d{3,4}\\'|\d{3,4}(?!\d))/gi;
-const INLINE_CVV_CAMEL_RE =
-  /((?:\\?["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:\\?["'])?\s*[:=]\s*)(?:"\d{3,4}"|\\"\d{3,4}\\"|'\d{3,4}'|\\'\d{3,4}\\'|\d{3,4}(?!\d))/g;
+/** The value is the rest of the line. */
+const COOKIE_HEADER_RE = /\b(?:set-)?cookie\s*:\s*(?=\S)/gi;
+const AUTH_HEADER_RE = /\b(?:proxy-)?authorization\s*:\s*(?=\S)/gi;
 
 /** Maximum lookback window needed for TRAILING_CREDENTIAL_KEY_* / TRAILING_AUTH_SCHEME_RE (max match length <= 95). */
 const MAX_CRED_KEY_LOOKBACK = 128;
-
-function isAsciiAlphaNum(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
 
 /**
  * Scan an ANSI escape sequence starting at `text[start] === '\x1b'`.
@@ -546,42 +521,10 @@ function findSecretSpans(text: string, secretValues: readonly string[], lineBoun
 
   const patternSpans: RedactionSpan[] = [];
   // 1. Embedded URL passwords (`user:pass@`) and single-token URL credentials (`<pat>@`)
-  URL_CREDENTIALS_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = URL_CREDENTIALS_RE.exec(text)) !== null) {
-    const scheme = match[1]!;
-    const user = match[2]!;
-    const passStart = match.index + scheme.length + 3 + user.length + 1;
-    const passEnd = match.index + match[0].length - 1;
-    if (passEnd > passStart) {
-      patternSpans.push({ start: passStart, end: passEnd, replacement: '[REDACTED]', priority: 20 });
-    }
-  }
-  URL_SINGLE_USERINFO_RE.lastIndex = 0;
-  while ((match = URL_SINGLE_USERINFO_RE.exec(text)) !== null) {
-    const scheme = match[1]!;
-    const userinfo = match[2]!;
-    if (shouldRedactSingleUrlUserinfo(scheme, userinfo)) {
-      const userStart = match.index + scheme.length + 3;
-      const userEnd = match.index + match[0].length - 1;
-      if (userEnd > userStart) {
-        patternSpans.push({ start: userStart, end: userEnd, replacement: '[REDACTED]', priority: 20 });
-      }
-    }
-  }
+  collectUrlLoginSpans(text, patternSpans, shouldRedactSingleUrlUserinfo);
 
   // 2. Issuer-prefixed credentials, PEM private keys, and JWTs
-  for (const { pattern, replacement } of ISSUER_PATTERNS) {
-    pattern.lastIndex = 0;
-    while ((match = pattern.exec(text)) !== null) {
-      patternSpans.push({
-        start: match.index,
-        end: match.index + match[0].length,
-        replacement,
-        priority: 40,
-      });
-    }
-  }
+  collectIssuedTokenSpans(text, patternSpans);
 
   // 3. Bearer / Basic auth scheme runs
   collectAuthSchemeSpans(text, BEARER_SCAN_RE, 8, patternSpans, lineBound);
@@ -592,14 +535,15 @@ function findSecretSpans(text: string, secretValues: readonly string[], lineBoun
   const preKeyIntervals = mergeSpanIntervals(patternSpans);
 
   // 4. Authorization / Cookie headers
-  collectHeaderSpans(text, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans, lineBound);
-  collectHeaderSpans(text, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans, lineBound);
+  const scan = new TextScan(text);
+  collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans, lineBound);
+  collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans, lineBound);
 
   // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
-  collectAssignmentSpans(text, preKeyIntervals, patternSpans, lineBound);
+  collectAssignmentSpans(scan, preKeyIntervals, patternSpans, lineBound);
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
-  collectCvvSpans(text, preKeyIntervals, patternSpans, lineBound);
+  collectSecurityCodeSpans(text, preKeyIntervals, patternSpans, lineBound);
 
   // 7. Luhn + IIN payment cards
   collectPaymentCardSpans(text, patternSpans, lineBound);
@@ -613,27 +557,29 @@ function redactLocalTextCore(text: string, secretValues: readonly string[]): str
 
 /** Hides the rest of an `Authorization:` or `Cookie:` line, unless it holds only a reference or a placeholder. */
 function collectHeaderSpans(
-  text: string,
+  scan: TextScan,
   headerRe: RegExp,
   replacement: string,
   preKeyIntervals: readonly Interval[],
   outSpans: RedactionSpan[],
   lineBound: boolean,
 ): void {
+  const { text } = scan;
   headerRe.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = headerRe.exec(text)) !== null) {
-    const prefix = match[1]!;
+    const prefix = match[0];
     const keyStart = match.index;
     if (lineBound && prefix.includes('\n')) {
       headerRe.lastIndex = keyStart + prefix.indexOf('\n') + 1;
       continue;
     }
     const start = keyStart + prefix.length;
-    const end = keyStart + match[0].length;
+    const end = scan.next(HEADER_END_RE, start);
+    headerRe.lastIndex = end;
     if (overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
     const name = /^[A-Za-z-]+/.exec(prefix)![0];
-    const site = { text, name, nameStart: keyStart, delimiter: ':', tight: prefix.length === name.length + 1 } as const;
+    const site = { text, scan, name, nameStart: keyStart, delimiter: ':', tight: prefix.length === name.length + 1 } as const;
     if (isQuotedCode(text, start, end) || headerReferenceEnd(site, start, end) !== -1) {
       headerRe.lastIndex = start;
       continue;
@@ -651,33 +597,10 @@ function isQuotedCode(text: string, start: number, end: number): boolean {
   return close < end && /^\s*(?:$|[,)}\]+?|]|\.\s|\/\/|;\s*(?:$|\/\/))/.test(text.slice(close + 1, end));
 }
 
-function collectCvvSpans(text: string, preKeyIntervals: readonly Interval[], outSpans: RedactionSpan[], lineBound: boolean): void {
-  for (const pattern of [INLINE_CVV_DELIM_RE, INLINE_CVV_CAMEL_RE]) {
-    pattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = pattern.exec(text)) !== null) {
-      const keyStart = match.index;
-      if (lineBound && match[1]!.includes('\n')) {
-        pattern.lastIndex = keyStart + match[1]!.indexOf('\n') + 1;
-        continue;
-      }
-      const valStart = keyStart + match[1]!.length;
-      if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
-        outSpans.push({
-          start: valStart,
-          end: keyStart + match[0].length,
-          replacement: '[REDACTED_CVV]',
-          priority: 70,
-        });
-      }
-    }
-  }
-}
-
 /** Mask only card numbers and their security codes, for what a person writes themselves and is kept as written. */
 export function redactPaymentCards(text: string): string {
   const spans: RedactionSpan[] = [];
-  collectCvvSpans(text, [], spans, false);
+  collectSecurityCodeSpans(text, [], spans, false);
   collectPaymentCardSpans(text, spans, false);
   return applySpans(text, mergeSpans(text, spans));
 }
@@ -776,11 +699,14 @@ function keyLinesBeforeEnd(text: string): Replacement[] {
 function hideOverLines(raw: string, secretValues: readonly string[]): readonly Replacement[] {
   let out: Replacement[] = [];
   if (raw.includes('PRIVATE KEY')) {
-    for (const match of raw.matchAll(MULTILINE_PEM_PRIVATE_KEY_RE)) {
-      out.push(...hideLines(raw, match.index, match.index + match[0].length, '[REDACTED_PRIVATE_KEY]'));
-    }
-    const covered = (r: Replacement): boolean => out.some((o) => r.from < o.to && o.from < r.to);
-    if (PEM_PRIVATE_KEY_END_RE.test(raw)) out.push(...keyLinesBeforeEnd(raw).filter((r) => !covered(r)));
+    const keys: Replacement[] = [...raw.matchAll(MULTILINE_PEM_PRIVATE_KEY_RE)]
+      .flatMap((match) => hideLines(raw, match.index, match.index + match[0].length, '[REDACTED_PRIVATE_KEY]'));
+    let k = 0;
+    const isCovered = (r: Replacement): boolean => {
+      while (k < keys.length && keys[k]!.to <= r.from) k += 1;
+      return k < keys.length && keys[k]!.from < r.to;
+    };
+    out = PEM_PRIVATE_KEY_END_RE.test(raw) ? keys.concat(keyLinesBeforeEnd(raw).filter((r) => !isCovered(r))) : keys;
   }
   const multiline = secretValues
     .filter((s) => typeof s === 'string' && s.length >= 6 && (s.includes('\n') || s.includes('\r')) && raw.includes(s))
@@ -810,7 +736,7 @@ function hideInLines(text: string, secretValues: readonly string[]): readonly Re
   return out;
 }
 
-const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z0-9_]+)*\]/;
+const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/;
 
 /**
  * Hides private keys and stored secrets that go over several lines, and everything `redactLocalText` hides, without
@@ -842,11 +768,11 @@ export function hideSecrets(raw: string, secretValues: readonly string[] = []): 
     }
     all.push({ from, to: r.to + shift, text: r.text });
   }
-  all.push(...first.slice(k));
+  const replacements = all.concat(first.slice(k));
 
   const hidden: HiddenPart[] = [];
   let grown = 0;
-  for (const r of all) {
+  for (const r of replacements) {
     const marker = REDACTED_MARKER_RE.exec(r.text);
     if (marker) {
       // Quotes around the marker stand in the text as well and are no part of what is hidden.
@@ -867,7 +793,7 @@ export function hideSecrets(raw: string, secretValues: readonly string[] = []): 
     }
     grown += r.text.length - (r.to - r.from);
   }
-  return { shown: applyReplacements(raw, all), hidden };
+  return { shown: applyReplacements(raw, replacements), hidden };
 }
 
 export function redactTextPreservingLines(raw: string, secretValues?: readonly string[]): string {

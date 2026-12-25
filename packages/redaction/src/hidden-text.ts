@@ -5,7 +5,7 @@ import { hideSecrets } from './index.ts';
  * each such word gets the value again that stood there. Where that is not clear, nothing is to be saved.
  */
 
-const MARKER_SRC = '\\[REDACTED(?:_[A-Z0-9_]+)*\\]';
+const MARKER_SRC = '\\[REDACTED(?:_[A-Z0-9_]+)?\\]';
 const WHOLE_MARKER_RE = new RegExp(`^${MARKER_SRC}$`);
 
 /** One stretch of the text the model sees that takes the place of `text`. */

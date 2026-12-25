@@ -1,4 +1,5 @@
 import { splitNameWords } from './credential-names.ts';
+import type { TextScan } from './text-scan.ts';
 
 /**
  * Tells what stands behind a credential's name: a value that has to be hidden, or something that gives nothing away,
@@ -8,8 +9,12 @@ import { splitNameWords } from './credential-names.ts';
  * a password there may look like anything, a name included.
  */
 
+/** Longer than this, no code is taken for a reference. */
+export const MAX_REFERENCE_CHARS = 400;
+
 export interface ValueSite {
   readonly text: string;
+  readonly scan: TextScan;
   /** The whole name, such as `DB_PASSWORD` or `dbPassword`, and where it starts. */
   readonly name: string;
   readonly nameStart: number;
@@ -129,7 +134,7 @@ const PLAIN_VARIABLE_RE =
 const SMALL_VARIABLE_RE = /\$([a-z_]\w*)(?![\w])/y;
 const ANGLE_FIELD_RE =/<(?:[A-Za-z][A-Za-z _.:|/-]{0,60})>|&lt;[A-Za-z][A-Za-z _.:|/-]{0,60}&gt;/y;
 const FORMAT_FIELD_RE = /\{([\w.]*)(?:![rsa])?(?::[^{}\n]{0,12})?\}/y;
-const BLANKED_RE = /(?:[*•●]{3,}|[xX]{3,}|\.{3,}|…+|_{3,}|-{3,})(?![\w])/y;
+const BLANKED_RE = /(?:[*•●]{3,}|[xX]{3,}|\.{3,}|…+|(?<!_)_{3,}|-{3,})(?![\w])/y;
 const BOUND_NAME_RE = /[:@]([A-Za-z_]\w*)(?![\w])|\?(?=$|[\s,;)"'`])/y;
 const YOURS_RE = /your[-_][a-z][a-z_-]*(?![\w])/iy;
 
@@ -275,8 +280,12 @@ function readChain(code: string, start: number): Chain | undefined {
 const CODE_START_RE =
   /^\s*(?:(?:export|default|declare|public|private|protected|static|final|readonly|override|async|pub|mut)\s+)*(?:const|let|var|val|final|static|private|public|protected|readonly|return|if|elif|else|for|while|def|fn|func|function|case|assert|type|interface|struct|class|await|yield)\b/;
 
+const MAX_LINE_LOOKBACK_CHARS = 1_000;
+
+/** Where the line starts, or as far back as is looked at. */
 function lineStartOf(text: string, at: number): number {
-  return at <= 0 ? 0 : text.lastIndexOf('\n', at - 1) + 1;
+  const from = Math.max(0, at - MAX_LINE_LOOKBACK_CHARS);
+  return from + text.slice(from, at).lastIndexOf('\n') + 1;
 }
 
 /** How sure it is that the text around a value is code: 2 is sure, 1 is likely, 0 is not known. */
@@ -327,7 +336,7 @@ const NAMED_INDEX_RE = /(?<=[\w)\]])(?:\?\.)?\[(["'])([A-Za-z_]\w*)(?:\1(?:\]|$)
 export function isReference(site: ValueSite, start: number, end: number): boolean {
   const { text } = site;
   const code = text.slice(start, end);
-  if (code.length === 0 || code.length > 400) return code.length === 0;
+  if (code.length === 0 || code.length > MAX_REFERENCE_CHARS) return code.length === 0;
   if (/^[-=*+#|>\\/<(){}[\].,:;?&~^"'`]{1,6}$/.test(code)) return true;
   const bare = code.replace(/[)\]}`'">?!.,:]+$/, '');
   if (NOTHING_WORDS.has(bare.toLowerCase())) return true;
@@ -430,6 +439,11 @@ export function isEmptyContent(content: string, isTemplate = false): boolean {
   return content.trim() === '' || isFilledIn(content, isTemplate);
 }
 
+/** The first word of a header's value, or more than is taken for a reference. */
+const HEADER_PART_RE = new RegExp(`[^\\s,;}\\]]{0,${MAX_REFERENCE_CHARS + 1}}`, 'y');
+/** `sid=value`, but not `sid={{sid}}`. */
+const COOKIE_PAIR_RE = /[\w-]=(?![=>])[^\s{$<%]/g;
+
 /**
  * The end of a header's value that gives nothing away (`Bearer {{token}}`, `req.headers.authorization`), or -1.
  * `lineEnd` is the end of the header's line.
@@ -446,12 +460,11 @@ export function headerReferenceEnd(site: ValueSite, start: number, lineEnd: numb
     while (stop < lineEnd && !/[\s"'`,;)}\]]/.test(text[stop]!)) stop += 1;
     return isFilledIn(text.slice(end, stop)) ? stop : -1;
   }
-  let stop = start;
-  while (stop < lineEnd && !/[\s,;}\]]/.test(text[stop]!)) stop += 1;
+  matchAt(HEADER_PART_RE, text, start);
+  const stop = Math.min(lineEnd, HEADER_PART_RE.lastIndex);
   if (stop === start) return -1;
   if (!isReference(site, start, stop)) return -1;
   // A real header goes on after a first word (`Cookie: value; sid=...`); code ends its line or goes on as code.
-  const after = text.slice(stop, lineEnd);
-  if (placeholderEnd(text, start) > start) return /[\w-]=(?![=>])[^\s{$<%]/.test(after) ? -1 : stop;
-  return /^[\s,;)}\]]*(?:$|\/\/|[|&?=+:)]|as\b|\}|[A-Za-z_"'][\w"'-]*\??\s*[:(])/.test(after) ? stop : -1;
+  if (placeholderEnd(text, start) > start) return site.scan.next(COOKIE_PAIR_RE, stop) < lineEnd ? -1 : stop;
+  return /^[\s,;)}\]]*(?:$|\/\/|[|&?=+:)]|as\b|\}|[A-Za-z_"'][\w"'-]*\??\s*[:(])/.test(text.slice(stop, lineEnd)) ? stop : -1;
 }

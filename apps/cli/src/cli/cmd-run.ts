@@ -22,6 +22,7 @@ import { folderOfSession } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
+import { askWorkspaceTrust } from './workspace-trust-question.ts';
 
 export const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
   'permissions.',
@@ -114,6 +115,11 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     resolvedIntakeBinding,
     explicitResumeSessionId,
   } = intakePrep;
+
+  if (parsed.command !== 'run' && parsed.command !== 'acp') {
+    const exitCode = await askWorkspaceTrust({ options, parsed, cwd, client: activeClient, out });
+    if (exitCode !== undefined) return { kind: 'exit', exitCode };
+  }
 
   // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global security-sensitive
   // or admin-only runtime settings on a shared daemon where concurrent sessions or SIGKILL/SIGHUP would inherit/persist them.

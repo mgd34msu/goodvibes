@@ -11,9 +11,7 @@ import {
 import type { SessionRecord } from '@goodvibes/contracts';
 import { parseCliArgs } from './cli/args-parse.ts';
 import { createDaemonSessionLifecycleState } from './cli/cmd-daemon-relay.ts';
-import { runInteractiveCliSession } from './cli/cmd-interactive.ts';
 import { prepareSessionAndMaybeRunHeadless } from './cli/cmd-run.ts';
-import { createSwitchableGoodVibesClient } from './cli-hosts.ts';
 import { NativeConversationIntakeJournal } from './intake-journal.ts';
 import { generateServiceConfig, handleExtendedSubcommand } from './subcommands.ts';
 
@@ -246,7 +244,48 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       explicitResumeSessionId: undefined,
     };
 
+    // A start on a terminal in a folder nobody has decided about yet
+    const startAtQuestion = async (argv: string[], typed: string) => {
+      const parsed = parseCliArgs(argv);
+      const client = new StubCliClient((method) => {
+        if (method === 'workspace.trust.status') return { path: '/tmp/proj', status: 'unknown', trusted: false };
+        if (method === 'project.upsert') return { id: 'proj_1' };
+        if (method === 'session.create') return sess;
+        return {};
+      });
+      const stdin = Object.assign(new PassThrough(), { isTTY: true });
+      stdin.write(typed);
+      let printed = '';
+      const result = await prepareSessionAndMaybeRunHeadless({
+        parsed,
+        options: { argv, cwd: '/tmp/proj', isTty: true, stdin },
+        cwd: '/tmp/proj',
+        dataDir: tmpDataDir,
+        wsUrl: 'ws://127.0.0.1:4878/ws',
+        activeClient: client,
+        snapshot,
+        lifecycle: createDaemonSessionLifecycleState(),
+        intakePrep: { ...baseIntakePrep, parsed },
+        out: (s) => { printed += s; },
+        errOut: () => {},
+      });
+      return { result, printed, calls: client.calls };
+    };
+
     try {
+      // Leaving at the question makes no project, no session and sets no level.
+      const left = await startAtQuestion(['--yolo'], '\u0003');
+      expect(left.printed).toContain('Trust workspace /tmp/proj? [Y/n]');
+      expect(left.result).toEqual({ kind: 'exit', exitCode: 130 });
+      expect(left.calls.map((c) => c.method)).toEqual(['workspace.trust.status']);
+
+      const refused = await startAtQuestion(['--yolo'], 'n\n');
+      expect(refused.result.kind).toBe('interactive');
+      expect(refused.calls).toContainEqual({ method: 'workspace.trust.set', params: { path: '/tmp/proj', trusted: false } });
+
+      const trusted = await startAtQuestion(['--trust'], '');
+      expect(trusted.printed).not.toContain('Trust workspace');
+
       // With --trust: calls workspace.trust.set({ path: cwd, trusted: true })
       const parsedWithTrust = parseCliArgs(['--trust']);
       const clientWithTrust = makeClient();
@@ -287,120 +326,5 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
     } finally {
       rmSync(tmpDataDir, { recursive: true, force: true });
     }
-  });
-
-  test('interactive CLI prompts once on TTY for an unseen folder and skips prompt when --trust is set', async () => {
-    const sess: SessionRecord = {
-      id: 'sess_tty_1',
-      projectId: 'proj_tty_1',
-      title: 'Interactive',
-      driverId: 'native',
-      status: 'idle',
-      activeTurnId: null,
-      createdAt: 1,
-      updatedAt: 1,
-    };
-    const snapshot = {
-      cursor: 0,
-      permissionMode: 'ask' as const,
-      defaultDriver: 'native' as const,
-      providerDrivers: {},
-      drivers: [],
-      projects: [],
-      sessions: [sess],
-      approvals: [],
-      fleet: [],
-      previews: [],
-    };
-
-    const client = new StubCliClient((method, params) => {
-      if (method === 'workspace.trust.status') {
-        return { path: String(params['path']), status: 'unknown', trusted: false };
-      }
-      if (method === 'workspace.trust.set') {
-        return { path: String(params['path']), trusted: Boolean(params['trusted']), status: params['trusted'] ? 'trusted' : 'untrusted', decidedAt: 1 };
-      }
-      if (method === 'settings.get') return { value: null };
-      if (method === 'tools.list') return { tools: [] };
-      return {};
-    });
-
-    const stdin = Object.assign(new PassThrough(), { isTTY: true });
-    // First line answers the trust prompt ('n'), then EOF exits the inline REPL cleanly
-    stdin.end('n\n');
-    let outText = '';
-    const switchable = createSwitchableGoodVibesClient(client);
-
-    const exitCode = await runInteractiveCliSession({
-      options: {
-        argv: ['--no-alt-screen'],
-        isTty: true,
-        stdin,
-        stdout: (s) => { outText += s; },
-      },
-      parsed: parseCliArgs(['--no-alt-screen']),
-      cwd: '/tmp/unseen-repo',
-      dataDir: '/tmp/gv-cli-test-data',
-      wsUrl: 'ws://127.0.0.1:4878/ws',
-      token: undefined,
-      switchableClient: switchable,
-      activeClient: switchable.client,
-      snapshot,
-      lifecycle: createDaemonSessionLifecycleState(),
-      project: { id: 'proj_tty_1' },
-      session: sess,
-      activeAutonomyLevel: undefined,
-      activeModeOverride: undefined,
-      out: (s) => { outText += s; },
-      errOut: () => {},
-    });
-
-    expect(exitCode).toBe(0);
-    expect(outText).toContain('Trust workspace /tmp/unseen-repo? [Y/n]');
-    expect(
-      client.calls.some(
-        (c) => c.method === 'workspace.trust.set' && c.params['path'] === '/tmp/unseen-repo' && c.params['trusted'] === false,
-      ),
-    ).toBe(true);
-
-    // Passing --trust skips the interactive prompt completely
-    const clientTrusted = new StubCliClient((method, params) => {
-      if (method === 'workspace.trust.status') {
-        return { path: String(params['path']), status: 'unknown', trusted: false };
-      }
-      if (method === 'settings.get') return { value: null };
-      if (method === 'tools.list') return { tools: [] };
-      return {};
-    });
-    const stdin2 = new PassThrough();
-    stdin2.end('');
-    let outText2 = '';
-    const switchable2 = createSwitchableGoodVibesClient(clientTrusted);
-    const exitCode2 = await runInteractiveCliSession({
-      options: {
-        argv: ['--no-alt-screen', '--trust'],
-        isTty: true,
-        stdin: stdin2,
-        stdout: (s) => { outText2 += s; },
-      },
-      parsed: parseCliArgs(['--no-alt-screen', '--trust']),
-      cwd: '/tmp/unseen-repo',
-      dataDir: '/tmp/gv-cli-test-data',
-      wsUrl: 'ws://127.0.0.1:4878/ws',
-      token: undefined,
-      switchableClient: switchable2,
-      activeClient: switchable2.client,
-      snapshot,
-      lifecycle: createDaemonSessionLifecycleState(),
-      project: { id: 'proj_tty_1' },
-      session: sess,
-      activeAutonomyLevel: undefined,
-      activeModeOverride: undefined,
-      out: (s) => { outText2 += s; },
-      errOut: () => {},
-    });
-    expect(exitCode2).toBe(0);
-    expect(outText2).not.toContain('Trust workspace');
-    expect(clientTrusted.calls.some((c) => c.method === 'workspace.trust.status')).toBe(false);
   });
 });

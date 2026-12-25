@@ -1,6 +1,7 @@
 import {
   sanitizeMcpServers,
   type DriverMcpServerSpec,
+  type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 
 const MAX_MUSE_ERROR_CHARS = 512;
@@ -28,6 +29,26 @@ export function getEnvCaseInsensitive(
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+export const museTokens = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
+
+export const museCachedTokens = (usage: Record<string, unknown>): number | undefined =>
+  museTokens(usage['cacheReadTokens']) ?? museTokens(usage['cachedTokens']);
+
+/** `total` and what one more model request used, as a `session/tokenUsage` message says it. */
+export function addMuseRequestUsage(
+  total: DriverTurnUsage | undefined,
+  params: Record<string, unknown>,
+): { readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number } {
+  const usage = asRecord(params['usage']) ?? params;
+  const cached = museCachedTokens(usage);
+  const cacheReadTokens = cached === undefined ? total?.cacheReadTokens : (total?.cacheReadTokens ?? 0) + cached;
+  return {
+    inputTokens: (total?.inputTokens ?? 0) + (museTokens(params['promptTokens']) ?? museTokens(usage['inputTokens']) ?? 0),
+    outputTokens: (total?.outputTokens ?? 0) + (museTokens(usage['outputTokens']) ?? 0),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+  };
 }
 
 export function buildMuseServeArgs(

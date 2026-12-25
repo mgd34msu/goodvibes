@@ -10,6 +10,7 @@ import {
   buildMuseHarnessEnv,
   buildNonOwnerPartyEnv,
   createStderrRingBuffer,
+  doneOrAborted,
   drainStream,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
@@ -57,11 +58,15 @@ import {
   probeMuseModels,
   type MuseCommandRunner,
 } from './capabilities.ts';
+import { MuseOwnReplies, type MuseOwnReply } from './own-replies.ts';
 import {
+  addMuseRequestUsage,
   buildMuseMcpServersConfig,
   buildMuseServeArgs,
   extractMuseApprovalId,
   getEnvCaseInsensitive,
+  museCachedTokens,
+  museTokens,
   sanitizeMuseErrorText as sanitizeDriverErrorText,
 } from './session-helpers.ts';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -272,11 +277,6 @@ function museApprovalCard(approvalId: string, params: Record<string, unknown>): 
     scopes: museCardScopes(params),
     ...(params['subagentOrigin'] !== undefined ? { askedBy: 'Muse · helper', outlivesTurn: true } : {}),
   };
-}
-
-/** A helper whose result is ready has finished, although Muse keeps its item open. */
-function isMuseItemRunning(item: Record<string, unknown>): boolean {
-  return item['status'] === 'inProgress' && item['controlStatus'] !== 'resultReady';
 }
 
 /** Changes when a card that is up no longer says what a yes would now be given for. */
@@ -511,6 +511,7 @@ export class MuseAgentDriver implements AgentDriver {
       itemEmittedLen.clear();
       itemKinds.clear();
       itemRevisions.clear();
+      joinedTurnIds.clear();
       sawUnkeyedItemDelta = false;
     };
 
@@ -558,8 +559,17 @@ export class MuseAgentDriver implements AgentDriver {
       reject: (err: Error) => void;
     }
     let activeTurn: ActiveTurn | null = null;
-    /** Helpers and workflows Muse still runs, also after a reply, by item id. */
-    const runningHelpers = new Set<string>();
+    const ownReplies = new MuseOwnReplies(sessionOpts, ({ turnIds, kept }) => {
+      const turnId = turnIds.at(-1);
+      if (!turnId || closed || stopping || disconnected) return;
+      endUnseenTurn(turnId);
+      // Muse waits for an answer to what nobody was asked: with no turn it is a no.
+      for (const { method, params } of kept) if (method.endsWith('/requested')) handleNotification(method, params);
+    });
+    /** Turns Muse began by itself that the running turn shows as well. They do not end it. */
+    const joinedTurnIds = new Set<string>();
+    /** Whether the running turn shows a turn of Muse, as far as it is known yet which one it is. */
+    const isInTurn = (turnId: string): boolean => !activeTurnId || turnId === activeTurnId || joinedTurnIds.has(turnId);
     let heardAt = 0;
     // Takes a workflow helper's request between turns. A stopped turn leaves nobody.
     let lastCallbacks: DriverTurnCallbacks | null = null;
@@ -672,6 +682,18 @@ export class MuseAgentDriver implements AgentDriver {
       });
     };
 
+    /** Stops a turn that is not shown (any more). A Muse that does not end it is ended itself. */
+    const endUnseenTurn = (turnId: string): void => {
+      markAbortedTurnId(turnId);
+      const timer = setTimeout(() => {
+        hardCancelTimersByTurnId.delete(turnId);
+        evictWedgedChild('Muse CLI hung after turn/interrupt');
+      }, 5_000);
+      unrefTimer(timer);
+      hardCancelTimersByTurnId.set(turnId, timer);
+      void request('turn/interrupt', { sessionId: museSessionId, turnId }, 2_000).catch(() => {});
+    };
+
     const readModels = async (): Promise<void> => {
       const { reasoningEffort } = chosen;
       if (!reasoningEffort || reasoningEffort === 'none' || models.length > 0) return;
@@ -703,7 +725,7 @@ export class MuseAgentDriver implements AgentDriver {
       const isStaleReqTurn = (!turnRef && (!fromHelper || hasUnsettledAbortedTurn))
         || (hasUnsettledAbortedTurn && !reqTurnId)
         || (pendingAbortedTurnStarts > 0 && !activeTurnId)
-        || Boolean(reqTurnId && (abortedTurnIds.has(reqTurnId) || (!fromHelper && activeTurnId && reqTurnId !== activeTurnId)));
+        || Boolean(reqTurnId && (abortedTurnIds.has(reqTurnId) || (!fromHelper && !isInTurn(reqTurnId))));
       // Nobody after a Stop, also while Muse has yet to confirm it and the stopped turn still stands.
       const callbacks = turnRef || fromHelper ? lastCallbacks : null;
       // A Stop aborts every open request itself, so a helper's does not end with its turn.
@@ -823,7 +845,7 @@ export class MuseAgentDriver implements AgentDriver {
       inflightApprovals.set(key, settled);
       const turnRef = activeTurn;
       const turnId = typeof params['turnId'] === 'string' ? params['turnId'] : undefined;
-      const stale = !turnRef || Boolean(turnId && (abortedTurnIds.has(turnId) || (activeTurnId && turnId !== activeTurnId)));
+      const stale = !turnRef || Boolean(turnId && (abortedTurnIds.has(turnId) || !isInTurn(turnId)));
       const answers = turnRef && !stale && !isNonOwnerSession && !closed && !stopping && !disconnected
         ? await askQuestions(
           turnRef.callbacks,
@@ -871,7 +893,7 @@ export class MuseAgentDriver implements AgentDriver {
       }
       if (method === 'userInput/requested') {
         writeMsg({ jsonrpc: '2.0', id, result: {} });
-        void answerMuseQuestion(params);
+        if (activeTurn || !ownReplies.keepRequest({ method, params })) void answerMuseQuestion(params);
         return;
       }
       writeMsg({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported method: ${method}` } });
@@ -932,6 +954,9 @@ export class MuseAgentDriver implements AgentDriver {
         }
         return;
       }
+      if (!activeTurn && (method.startsWith('approval/') || method.startsWith('userInput/')) && ownReplies.keepRequest({ method, params })) {
+        return;
+      }
       if (method === 'userInput/requested') {
         void answerMuseQuestion(params);
         return;
@@ -977,9 +1002,7 @@ export class MuseAgentDriver implements AgentDriver {
       const notifTurnObj = asRecord(params['turn']);
       const notifItemObj = asRecord(params['item']);
       if (notifItemObj?.['kind'] === 'subagent' || notifItemObj?.['kind'] === 'workflow') {
-        const itemId = String(notifItemObj['itemId'] ?? notifItemObj['id'] ?? '');
-        if (method !== 'item/completed' && isMuseItemRunning(notifItemObj)) runningHelpers.add(itemId);
-        else runningHelpers.delete(itemId);
+        ownReplies.noteHelper(method, notifItemObj, activeTurn !== null);
       }
       const notifTurnId = typeof notifTurnObj?.['id'] === 'string'
         ? notifTurnObj['id']
@@ -1002,15 +1025,22 @@ export class MuseAgentDriver implements AgentDriver {
           return;
         }
       }
-      if (!activeTurn) return;
+      if (!activeTurn) {
+        const isOfStoppedTurn = pendingAbortedTurnStarts > 0 || (notifTurnId !== undefined && abortedTurnIds.has(notifTurnId));
+        if (!isOfStoppedTurn) ownReplies.keep({ method, params }, notifTurnId);
+        return;
+      }
       if (pendingAbortedTurnStarts > 0 && !activeTurnId) return;
       const hasUnsettledAbortedTurn =
         pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0;
       if (hasUnsettledAbortedTurn && !notifTurnId) {
         return;
       }
-      if (notifTurnId && (abortedTurnIds.has(notifTurnId) || (activeTurnId && notifTurnId !== activeTurnId))) {
-        return;
+      if (notifTurnId && abortedTurnIds.has(notifTurnId)) return;
+      if (notifTurnId && !isInTurn(notifTurnId)) {
+        if (method !== 'turn/started') return;
+        // Muse begins one by itself before it comes to ours.
+        joinedTurnIds.add(notifTurnId);
       }
 
       const appendMuseDelta = (chunk: string): void => {
@@ -1028,9 +1058,6 @@ export class MuseAgentDriver implements AgentDriver {
         });
       };
 
-      const tokens = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
-      const cachedTokensOf = (usage: Record<string, unknown>): number | undefined =>
-        tokens(usage['cacheReadTokens']) ?? tokens(usage['cachedTokens']);
       /** What the turn has used so far, over all its model requests. */
       const reportUsage = (inputTokens: number, outputTokens: number, cacheReadTokens: number | undefined): void => {
         if (!activeTurn || (inputTokens <= 0 && outputTokens <= 0 && cacheReadTokens === undefined)) return;
@@ -1048,14 +1075,8 @@ export class MuseAgentDriver implements AgentDriver {
 
       // Muse sends one of these for each model request.
       if (method === 'session/tokenUsage') {
-        const usage = asRecord(params['usage']) ?? params;
-        const sum = activeTurn?.usage;
-        const cached = cachedTokensOf(usage);
-        reportUsage(
-          (sum?.inputTokens ?? 0) + (tokens(params['promptTokens']) ?? tokens(usage['inputTokens']) ?? 0),
-          (sum?.outputTokens ?? 0) + (tokens(usage['outputTokens']) ?? 0),
-          cached === undefined ? sum?.cacheReadTokens : (sum?.cacheReadTokens ?? 0) + cached,
-        );
+        const used = addMuseRequestUsage(activeTurn.usage, params);
+        reportUsage(used.inputTokens, used.outputTokens, used.cacheReadTokens);
         return;
       }
 
@@ -1065,9 +1086,9 @@ export class MuseAgentDriver implements AgentDriver {
         const cause = [reason, errorKind].find((v): v is string => typeof v === 'string' && v.trim() !== '') ?? 'request failed';
         safeInvokeCallback(() => {
           turnRef.callbacks.onRetry?.({
-            attempt: tokens(params['attempt']),
-            maxAttempts: tokens(params['maxAttempts']),
-            delayMs: tokens(params['retryDelayMs']),
+            attempt: museTokens(params['attempt']),
+            maxAttempts: museTokens(params['maxAttempts']),
+            delayMs: museTokens(params['retryDelayMs']),
             reason: `${cause.replaceAll('_', ' ')}${typeof httpStatus === 'number' ? ` (HTTP ${httpStatus})` : ''}`,
           });
         });
@@ -1274,14 +1295,15 @@ export class MuseAgentDriver implements AgentDriver {
         if (activeTurn.isCompaction || (completedTurnId && activeTurnId && completedTurnId !== activeTurnId)) {
           return;
         }
+        if (completedTurnId && joinedTurnIds.has(completedTurnId)) return;
         // The turn's own numbers stand for output and cache; its input is the sum of the requests.
         const turnTotal = asRecord(params['usage']) ?? asRecord(turnObj['usage']);
-        if (turnTotal) {
+        if (turnTotal && joinedTurnIds.size === 0) {
           const sum = activeTurn.usage;
           reportUsage(
-            sum?.inputTokens ?? tokens(turnTotal['inputTokens']) ?? 0,
-            tokens(turnTotal['outputTokens']) ?? sum?.outputTokens ?? 0,
-            cachedTokensOf(turnTotal) ?? sum?.cacheReadTokens,
+            sum?.inputTokens ?? museTokens(turnTotal['inputTokens']) ?? 0,
+            museTokens(turnTotal['outputTokens']) ?? sum?.outputTokens ?? 0,
+            museCachedTokens(turnTotal) ?? sum?.cacheReadTokens,
           );
         }
         // A workflow helper's card stays up: the workflow goes on after the reply.
@@ -1334,6 +1356,12 @@ export class MuseAgentDriver implements AgentDriver {
           });
         }
       }
+    };
+
+    /** Shows in the running turn what Muse did by itself before it, and what it still does. */
+    const showOwnReply = ({ turnIds, kept }: MuseOwnReply): void => {
+      for (const turnId of turnIds) if (turnId !== activeTurnId) joinedTurnIds.add(turnId);
+      for (const { method, params } of kept) handleNotification(method, params);
     };
 
     const readLoop = async (): Promise<void> => {
@@ -1552,11 +1580,69 @@ export class MuseAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !disconnected,
       // Its helpers and workflows end with the program.
-      hasBackgroundWork: () => !closed && !disconnected && runningHelpers.size > 0,
+      hasBackgroundWork: () => ownReplies.isWaiting || (!closed && !disconnected && ownReplies.hasWork),
       lastHeardAt: () => heardAt,
       commands: () => [COMPACT_COMMAND],
       resumeState: () => (museSessionId ? { sessionId: museSessionId } : undefined),
-      sendTurn:async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+      showOwnTurn: async (callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        if (activeTurn) throw new Error(`Muse session "${sessionOpts.sessionId}" already has a turn in flight`);
+        const own = signal.aborted ? undefined : ownReplies.take();
+        const turnId = own?.turnIds.at(-1);
+        if (!own || !turnId) return { content: '', cancelled: signal.aborted };
+        const { promise, resolve, reject } = Promise.withResolvers<DriverTurnResult>();
+        const turnAbort = new AbortController();
+        let cancelFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = (): void => {
+          activeTurnId = undefined;
+          turnAbort.abort('turn-ended');
+          signal.removeEventListener('abort', onAbort);
+          if (activeTurnInterruptFn === onAbort) activeTurnInterruptFn = null;
+          clearTimeout(cancelFallbackTimer);
+        };
+        const myTurn: ActiveTurn = {
+          callbacks,
+          signal,
+          turnAbort,
+          output: '',
+          outputTruncated: false,
+          isCompaction: false,
+          resolve: (result) => { cleanup(); resolve(result); },
+          reject: (error) => { cleanup(); reject(error); },
+        };
+        const onAbort = (): void => {
+          if (turnAbort.signal.aborted) return;
+          lastCallbacks = null;
+          turnAbort.abort('turn-interrupted');
+          for (const ac of inflightApprovals.values()) ac.abort('turn-aborted');
+          inflightApprovals.clear();
+          void request('turn/interrupt', { sessionId: museSessionId, turnId }, 2_000).catch(() => {});
+          cancelFallbackTimer = setTimeout(() => {
+            if (activeTurn !== myTurn) return;
+            endUnseenTurn(turnId);
+            activeTurn = null;
+            clearTurnTracking();
+            myTurn.resolve({ content: myTurn.output, cancelled: true, ...(myTurn.usage ? { usage: myTurn.usage } : {}) });
+          }, 2_000);
+          unrefTimer(cancelFallbackTimer);
+        };
+        clearTurnTracking();
+        activeTurn = myTurn;
+        activeTurnId = turnId;
+        lastCallbacks = callbacks;
+        activeTurnInterruptFn = onAbort;
+        signal.addEventListener('abort', onAbort, { once: true });
+        safeInvokeCallback(() => { callbacks.onPromptSent?.(); });
+        showOwnReply(own);
+        if ((closed || disconnected) && activeTurn === myTurn) {
+          activeTurn = null;
+          myTurn.reject(new Error(`Muse CLI exited before turn completed${disconnectSuffix()}`));
+        }
+        return promise;
+      },
+      sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        const isCompaction = isCompactCommand(prompt);
+        // Muse does not shorten the conversation while it writes in it.
+        if (isCompaction) await doneOrAborted(ownReplies.over(), AbortSignal.any([signal, sessionAbort.signal]));
         if (closed || stopping || disconnected) {
           throw new Error(
             disconnected && !closed && !stopping
@@ -1578,7 +1664,6 @@ export class MuseAgentDriver implements AgentDriver {
           startedAnew = false;
           safeInvokeCallback(() => { callbacks.onStartedAnew?.(); });
         }
-        const isCompaction = isCompactCommand(prompt);
         return new Promise<DriverTurnResult>((resolve, reject) => {
           let abortRequested = false;
           let turnStartSettled = false;
@@ -1827,6 +1912,9 @@ export class MuseAgentDriver implements AgentDriver {
             }
             safeInvokeCallback(() => { callbacks.onPromptSent?.(); });
           }
+          // Muse comes to the message after what it began by itself.
+          const own = isCompaction ? undefined : ownReplies.take();
+          if (own) showOwnReply(own);
         });
       },
       steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {

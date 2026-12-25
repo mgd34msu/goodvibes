@@ -498,6 +498,10 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
             'head -c 4 /dev/urandom >/dev/null || exit 2',
             'printf ok >/dev/null || exit 3',
             'ls /dev/shm >/dev/null 2>&1 && exit 4',
+            // Programs such as Bun read their own memory map. Other processes can't be listed or looked into.
+            'head -c 1 /proc/self/maps >/dev/null || exit 5',
+            'ls /proc >/dev/null 2>&1 && exit 6',
+            'head -c 1 "/proc/$PPID/environ" >/dev/null 2>&1 && exit 7',
             'echo SHM_BLOCKED',
           ].join('\n'),
         ],
@@ -1032,7 +1036,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       const cfgRaw = wrapped[4];
       expect(typeof cfgRaw).toBe('string');
       const cfg = JSON.parse(cfgRaw!) as { readonly ro: readonly string[]; readonly rw: readonly string[] };
-      expect(cfg.ro).not.toContain('/proc');
       expect(cfg.ro).not.toContain('/dev/shm');
       expect(cfg.ro).not.toContain('/run');
       expect(cfg.ro).not.toContain('/tmp');

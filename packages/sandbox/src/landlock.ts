@@ -80,6 +80,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n)) & fsAll;',
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
+  'const READ_FILES = 1n << 2n;',
   'const addPaths = (paths, isRw) => {',
   '  for (const p of paths || []) {',
   '    const fd = libc.open(Buffer.from(p + "\\0"), OPEN_FLAGS);',
@@ -88,7 +89,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '      const st = fstatSync(fd);',
   '      if (st.isSymbolicLink()) continue;',
   '      const isDir = st.isDirectory();',
-  '      const rights = isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
+  '      const rights = p === "/proc" ? READ_FILES : isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
   '      paView.setBigUint64(0, rights, true);',
   '      paView.setInt32(8, fd, true);',
   '      if (Number(scAdd(445n, rfd, 1, ptr(pa), 0)) < 0) {',
@@ -258,10 +259,12 @@ export function buildLandlockWrappedCommand(
   const addRoIfExists = (p: string): void => {
     if (p && existsSync(p)) roSet.add(p);
   };
-  // NEVER grant `/proc` root under Landlock (host PID namespace would expose `/proc/<daemon-pid>/environ`)
-  // and NEVER grant `/dev` root (Landlock traverses mountpoints, which would grant read/list access to
-  // `/dev/shm`, `/dev/mqueue`, and `/dev/pts`). Grant only `/proc/self` (which also backs `/dev/fd` and
-  // `/dev/stdin`/`stdout`/`stderr` symlinks) plus explicit safe character device nodes.
+  // Files in `/proc` can be read by their name, but not listed: Bun and other programs read their own memory map there
+  // when they start, and give up without it. Every new process gets a new folder, so a rule for that one alone isn't
+  // possible. What belongs to processes outside (their environment, memory, open files and folders) stays closed: Landlock
+  // itself refuses that. What anybody on the computer can read of them, such as the command line, is readable.
+  // NEVER grant `/dev` root (Landlock traverses mountpoints, which would grant read/list access to
+  // `/dev/shm`, `/dev/mqueue`, and `/dev/pts`), only explicit safe character device nodes.
   for (const sysRo of [
     '/usr',
     '/lib',
@@ -269,7 +272,7 @@ export function buildLandlockWrappedCommand(
     '/bin',
     '/sbin',
     '/etc',
-    '/proc/self',
+    '/proc',
     '/dev/null',
     '/dev/zero',
     '/dev/full',

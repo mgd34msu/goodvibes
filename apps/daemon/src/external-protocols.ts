@@ -335,22 +335,26 @@ export class ExternalProtocolsHandler {
     const { sink, execution } = this.daemon;
     if (run.wait !== wait || wait.suspensionId !== undefined || sink.isClosed() || !execution) return;
     if (sink.getSession(run.sessionId)?.status !== 'idle' || sink.listQueued(run.sessionId).length > 0) return;
-    wait.suspensionId = execution.suspendSessionTurn({
+    const { id } = execution.suspendSessionTurn({
       sessionId: run.sessionId,
       reason: wait.signalName ? `Waiting for signal "${wait.signalName}"` : 'Durable scheduled wakeup',
       ...(wait.wakeAt !== undefined ? { wakeAt: wait.wakeAt } : {}),
       ...(wait.signalName ? { signalName: wait.signalName } : {}),
       payload: { runId: run.id, ...(wait.prompt ? { resumePrompt: wait.prompt } : {}) },
-    }).id;
+    });
+    // When its time had already passed, the wait has ended in there and the message has been sent.
+    if (run.wait !== wait) return;
+    wait.suspensionId = id;
     run.status = 'suspended';
     run.updatedAt = this.daemon.clockNow();
     this.persistRun(run);
   }
 
   /** The wait of a session is over: sends the message of the run that waited. Undefined when that was no run. */
-  sendAfterWait(suspensionId: string, prompt: string, explicitOwnerTurn: boolean): { readonly turnId?: string | undefined } | undefined {
+  sendAfterWait(suspension: TurnSuspensionRecord, prompt: string, explicitOwnerTurn: boolean): { readonly turnId?: string | undefined } | undefined {
+    const runId = runIdOfWait(suspension);
     for (const run of this.runsById.values()) {
-      if (run.wait?.suspensionId !== suspensionId) continue;
+      if (!run.wait || (run.id !== runId && run.wait.suspensionId !== suspension.id)) continue;
       this.sendPromptOfRun(run, prompt, explicitOwnerTurn);
       return { turnId: run.turnId };
     }

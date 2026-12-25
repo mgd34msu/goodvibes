@@ -54,10 +54,9 @@ import { openExternalEditor, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import {
-  loadChangesModalFiles,
-  loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
+  openChangesModal,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
@@ -129,6 +128,8 @@ import {
   redrawStreamedReply,
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
+  sessionFolder,
+  sessionFolderHere,
   stopActiveSession,
   transcriptTrees,
   type ActiveWorkspaceModal,
@@ -184,7 +185,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     const hostGen = tui.hostGen;
-    void tui.client.call<{ files?: Array<unknown> }>('git.status', { cwd: tui.cwd })
+    void tui.client.call<{ files?: Array<unknown> }>('git.status', { cwd: sessionFolder(tui) })
       .then((res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const nextDirty = (res?.files?.length ?? 0) > 0;
@@ -1485,25 +1486,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'changes') {
-      const [files, recentCommits] = await Promise.all([
-        loadChangesModalFiles(tui, 'working'),
-        loadRecentCommits(tui),
-      ]);
-      if (isStaleOpen()) return;
-      tui.activeWorkspaceModal = {
-        kind: 'changes',
-        scope: 'working',
-        files,
-        recentCommits,
-        selectedIndex: 0,
-        diffScrollOffset: 0,
-        commentMode: false,
-        commentDraft: '',
-        commitMode: false,
-        commitDraft: '',
-        comments: [],
-      };
-      renderNow();
+      await openChangesModal(tui, { renderNow });
       return;
     }
 
@@ -1814,7 +1797,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       const partial = atMatch[1] ?? '';
-      const entries = completeAtFileCandidates(partial, tui.cwd, { rejectUnsafe: false });
+      const entries = completeAtFileCandidates(partial, sessionFolderHere(tui), { rejectUnsafe: false });
       if (entries.length === 1) {
         const safeEntry = stripAllAnsi(entries[0]!);
         const suffix = safeEntry.endsWith('/') ? '' : ' ';
@@ -2005,7 +1988,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.selection.clear();
       tui.kbSelCursor = null;
       resetMidStreamBuffers(tui);
-      tui.sessionTouchedPaths.clear();
       hydrateSessionFolds(tui, id);
       hydrateSessionTranscript(tui);
       restoreSessionView(tui);
@@ -2126,7 +2108,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resetMidStreamBuffers(tui);
       tui.agentRuns.clear();
       tui.openedFrom.length = 0;
-      tui.sessionTouchedPaths.clear();
       syncSpinner();
       refreshAutonomyFallback();
       refreshGitDirty();
@@ -2899,7 +2880,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
               ioHooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
             }
           } else {
-            const expanded = expandAtFileMentions(promptText, tui.cwd);
+            const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
             for (const w of expanded.warnings) {
               ioHooks.errOut(`${stripAllAnsi(w)}\n`);
             }

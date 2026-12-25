@@ -6,6 +6,8 @@ import {
   handleCompactionModalKey,
   handleContextModalKey,
   handleInspectorModalKey,
+  openChangesModal,
+  showSelectedChange,
   switchChangesScope,
 } from './modal-keys/changes-inspectors.ts';
 import {
@@ -13,8 +15,6 @@ import {
   callAutoEnableRpc,
   clearModalConfirm,
   getSettingsTopics,
-  loadChangesModalFiles,
-  loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
 } from './modal-keys/loaders.ts';
@@ -51,11 +51,11 @@ export {
   callAutoEnableRpc,
   getSettingsTopics,
   handleHostsModalHit,
-  loadChangesModalFiles,
-  loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
+  openChangesModal,
   openHostsWorkspaceModal,
+  showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
 };

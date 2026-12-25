@@ -41,6 +41,8 @@ import {
   describeRunning,
   layoutTranscript,
   offeredNextMessage,
+  sessionFolder,
+  sessionFolderHere,
   shownBackgroundWork,
   stopKey,
   type ActiveWorkspaceModal,
@@ -111,7 +113,7 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
   if (atMatch) {
     if (s.deps.sshActive) return undefined;
     const partial = atMatch[1] ?? '';
-    const files = completeAtFileCandidates(partial, s.cwd).slice(0, 10);
+    const files = completeAtFileCandidates(partial, sessionFolderHere(s)).slice(0, 10);
     if (files.length === 0) return undefined;
     if (raw !== s.lastSlashQuery) {
       s.slashCompletionIndex = 0;
@@ -148,6 +150,18 @@ export function getContextInspectorData(s: TuiSessionState): {
   return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: pct >= 80 };
 }
 
+const listNumbers = new WeakMap<object, number>();
+let lastListNumber = 0;
+
+/** A number for a list as it was loaded: another one means other contents. */
+function keyOf(list: object): number {
+  const known = listNumbers.get(list);
+  if (known !== undefined) return known;
+  lastListNumber += 1;
+  listNumbers.set(list, lastListNumber);
+  return lastListNumber;
+}
+
 function computeWorkspaceModalCacheKey(
   s: TuiSessionState,
   wm: ActiveWorkspaceModal,
@@ -167,7 +181,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
     case 'changes': {
       const f = wm.files[wm.selectedIndex];
-      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${f?.path ?? ''}:${f?.staged ? 1 : 0}:${f?.reviewed ? 1 : 0}:${f?.added ?? 0}:${f?.removed ?? 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}`;
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();
@@ -302,6 +316,8 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      problem: wm.problem,
+      isLoading: wm.isLoading,
       isLight,
       tokens,
     });
@@ -681,7 +697,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
           : {}),
     },
     splash: {
-      workingDir: s.cwd,
+      workingDir: sessionFolder(s),
       model: cur.model ?? 'default',
       provider: cur.driverId,
       toolCount: s.toolCount,

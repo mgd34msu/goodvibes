@@ -14,6 +14,7 @@ export {
   type ChangesViewScope,
   type ChangedFileEntry,
   buildSteerMessageFromReviewComments,
+  isUnstaging,
   measureChangesDiffMaxScroll,
   buildChangesModal,
   filterBookmarks,

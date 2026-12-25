@@ -21,6 +21,7 @@ import {
   getSettingsTopics,
   handleHostsModalHit,
   handleWorkspaceModalKey,
+  showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
 } from './modal-key-handlers.ts';
@@ -495,7 +496,7 @@ export function handleTerminalEvent(
               if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.files.length) {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 tui.activeWorkspaceModal.diffScrollOffset = 0;
-                actions.renderNow();
+                showSelectedChange(tui, actions, tui.activeWorkspaceModal);
               }
             }
           } else if (hit.id.startsWith('bookmark:') && tui.activeWorkspaceModal?.kind === 'bookmarks') {
@@ -1611,14 +1612,6 @@ export function handleDaemonEvent(
     dropSentPrompt(tui, env.event.itemId);
   } else if (env.event.type === 'turn.started') {
     tui.turnStartedAt = Date.now();
-  } else if (env.event.type === 'turn.tool_call') {
-    const toolName = env.event.tool.toolName;
-    const arg = env.event.tool.label !== toolName ? env.event.tool.label : '';
-    // Track file paths mutated during this session for Changes Modal `scope === 'session'`
-    if (['edit', 'write', 'multi_edit', 'undo_edit'].includes(toolName) && arg) {
-      const pathMatch = /(?:^|\s)([^\s:]+\.[A-Za-z0-9_-]+|[^\s:]+\/[^\s:]+)/.exec(arg);
-      if (pathMatch?.[1]) tui.sessionTouchedPaths.add(pathMatch[1].replace(/^\.\//, ''));
-    }
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
     if (env.event.type === 'turn.completed') actions.refreshGitDirty();

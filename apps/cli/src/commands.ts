@@ -31,8 +31,10 @@ import {
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { listChangedFiles } from './tui/git-changes.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import { copyToClipboard } from './tui-helpers.ts';
@@ -133,6 +135,7 @@ export interface WorkspaceModalOptions {
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
   readonly sessionId: string;
+  /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
   readonly cwd: string;
   readonly dataDir?: string | undefined;
@@ -167,6 +170,11 @@ export interface SlashCommandDef {
   readonly secretArgIndices?: readonly number[] | undefined;
   readonly complete?: ((partialArgs: readonly string[], approvals?: readonly ApprovalRecord[]) => readonly string[]) | undefined;
   readonly run: (args: string[], ctx: SlashCommandContext) => Promise<void> | void;
+}
+
+/** The folder of the project, also while the session works in a worktree of it. */
+function projectFolder(ctx: SlashCommandContext): string {
+  return ctx.client.getState().projects?.find((project) => project.id === ctx.projectId)?.path ?? ctx.cwd;
 }
 
 /** The session a command works on, with the program that answers it. */
@@ -1219,9 +1227,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('changes');
           return;
         }
-        const st = await ctx.client.call<{ branch: string; totalAdditions: number; totalDeletions: number; files: Array<{ path: string; additions: number; deletions: number }> }>('git.status', { cwd: ctx.cwd });
-        ctx.write(`Branch: ${sanitizeDisplayText(st.branch)} (+${st.totalAdditions} / -${st.totalDeletions})\n`);
-        for (const f of st.files) ctx.write(`  ${sanitizeDisplayText(f.path)} (+${f.additions}/-${f.deletions})\n`);
+        ctx.write(await listChangedFiles((method, params) => ctx.client.call(method, params), ctx.cwd));
       },
     }),
     defineCommand({
@@ -1238,7 +1244,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('changes');
           return;
         }
-        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd });
+        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd, newFiles: true });
         const safeDiff = stripAllAnsi(res.diff);
         ctx.write(safeDiff.trim() ? `${safeDiff}\n` : 'Working tree clean.\n');
       },
@@ -1263,24 +1269,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(formatMultiRepoCheckpointList(cps));
           return;
         }
-        const resolveSessionCwd = (): string => {
-          const st = ctx.client.getState();
-          const activeSess = st.sessions.find((s) => s.id === ctx.sessionId);
-          const activeProj = activeSess?.projectId
-            ? st.projects.find((p) => p.id === activeSess.projectId)
-            : undefined;
-          return activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
-        };
         if (args[0] === 'restore' && args[1]) {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? resolveSessionCwd(), checkpoint: target });
+          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
           ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
-          cwd: resolveSessionCwd(),
+          cwd: ctx.cwd,
           sessionId: ctx.sessionId,
           turnNumber: ctx.nextCheckpointNum(),
         });
@@ -1305,13 +1303,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        const st = ctx.client.getState();
-        const activeSess = st.sessions.find((s) => s.id === ctx.sessionId);
-        const activeProj = activeSess?.projectId
-          ? st.projects.find((p) => p.id === activeSess.projectId)
-          : undefined;
-        const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
-        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
+        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
         ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),
@@ -1328,12 +1320,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'create' && args[1]) {
           const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
-          await ctx.client.call('git.worktree.create', { repoRoot: ctx.cwd, branchName: safe });
+          await ctx.client.call('git.worktree.create', { repoRoot: projectFolder(ctx), branchName: safe });
           ctx.write(`Created worktree for branch "${safe}".\n`);
           return;
         }
         if (args[0] === 'remove' && args[1]) {
-          await ctx.client.call('git.worktree.remove', { repoRoot: ctx.cwd, worktreePath: args[1] });
+          await ctx.client.call('git.worktree.remove', { repoRoot: projectFolder(ctx), worktreePath: args[1] });
           ctx.write(`Removed worktree ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
@@ -2370,7 +2362,7 @@ export async function executeWriteQuit(
     ctx.write('[wq] Refused :wq while --ssh is active: local Git commit would target the local directory instead of the remote SSH workspace. Use /quit to exit.\n');
     return;
   }
-  if (!isInsideGitRepo(ctx.cwd)) {
+  if (isOnThisComputer(ctx.client) && !isInsideGitRepo(ctx.cwd)) {
     ctx.exit();
     return;
   }

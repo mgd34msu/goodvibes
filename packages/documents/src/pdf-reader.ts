@@ -22,7 +22,7 @@ interface Pdfium {
   _FPDF_SaveAsCopy(document: number, writer: number, flags: number): number;
 }
 
-async function opened(bytes: Uint8Array): Promise<PDFiumDocument> {
+export async function opened(bytes: Uint8Array): Promise<PDFiumDocument> {
   const { PDFiumLibrary } = await import('@hyzyla/pdfium');
   const library = await PDFiumLibrary.init({ wasmBinary: await Bun.file(pdfiumWasm).arrayBuffer() });
   try {
@@ -36,7 +36,7 @@ async function opened(bytes: Uint8Array): Promise<PDFiumDocument> {
 const cleanText = (text: string): string => text.replace(/\r\n?/g, '\n').replace(/[\ufffe\0]/g, '').trim();
 
 /** The page with what is filled into its form and what was written on it later as a part of it: only that counts as its text. */
-function wholePage(document: PDFiumDocument, form: number, index: number): PDFiumPage {
+export function wholePage(document: PDFiumDocument, form: number, index: number): PDFiumPage {
   const page = document.getPage(index);
   const module: Pdfium = page['module'];
   const handle: number = page['pageIdx'];

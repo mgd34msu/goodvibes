@@ -13,7 +13,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
+import type { AttachmentRecord, MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
@@ -240,7 +240,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     readonly key: string;
     readonly kind: DocumentArtifactKind;
     readonly name: string;
-    readonly dataBase64: string;
+    readonly attachment: AttachmentRecord;
   } | null>(null);
 
   const actionButtons = (
@@ -363,7 +363,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                     type="button"
                     className={`gv-pill ${isOpen ? 'gv-pill-ok' : ''}`}
                     style={{ cursor: 'pointer' }}
-                    onClick={() => setOpenDocAttachment(isOpen ? null : { key, kind: docKind, name, dataBase64: att.dataBase64! })}
+                    onClick={() => setOpenDocAttachment(isOpen ? null : { key, kind: docKind, name, attachment: att })}
                   >
                     <Paperclip size={11} /> {docKind.toUpperCase()} · {name} ({isOpen ? 'Hide' : 'Preview'})
                   </button>
@@ -380,7 +380,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               <DocumentArtifactViewer
                 kind={openDocAttachment.kind}
                 title={openDocAttachment.name}
-                dataBase64OrUri={openDocAttachment.dataBase64}
+                dataBase64OrUri={openDocAttachment.attachment.dataBase64}
+                attached={{ client, sessionId: m.sessionId, messageId: m.id, attachment: openDocAttachment.attachment }}
               />
             </Suspense>
           )}

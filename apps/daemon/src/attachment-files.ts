@@ -41,6 +41,28 @@ function keptPath(dataDir: string, sessionId: string, name: string, bytes: Buffe
   return join(attachmentFilesDir(dataDir, sessionId), `${hash}-${fileSafe(name)}`);
 }
 
+/** The file with this content, written if it is not there. */
+async function keep(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<string> {
+  const path = keptPath(dataDir, sessionId, name, bytes);
+  const kept = await stat(path).catch(() => undefined);
+  if (kept?.size !== bytes.length) await writeFile(path, bytes, { mode: 0o600 });
+  return path;
+}
+
+/** The files of what was looked at, so that not every page takes the whole message out of the store. */
+const shownFiles = new Map<string, string>();
+
+/** The file an attachment is kept in, for a viewer that asks for one part of it after the other. */
+export async function shownFile(dataDir: string, sessionId: string, id: string, find: () => AttachmentRecord): Promise<string> {
+  const key = `${dataDir}\n${sessionId}\n${id}`;
+  const known = shownFiles.get(key);
+  if (known && await stat(known).then((file) => file.size > 0, () => false)) return known;
+  const { name, dataBase64 = '' } = find();
+  const path = await keep(dataDir, sessionId, name, Buffer.from(dataBase64, 'base64'));
+  shownFiles.set(key, path);
+  return path;
+}
+
 /**
  * The attachments, each with the file it is kept in. The same content is kept once. A picture of a kind that not every
  * model reads, or that is to be turned first, comes as the PNG or JPEG made of it, one for each of its pages.
@@ -53,9 +75,7 @@ async function saveAttachmentFiles(
   return (await Promise.all(attachments.map(async (attachment) => {
     if (attachment.dataBase64 === undefined) return [attachment];
     const bytes = Buffer.from(attachment.dataBase64, 'base64');
-    const path = keptPath(dataDir, sessionId, attachment.name, bytes);
-    const kept = await stat(path).catch(() => undefined);
-    if (kept?.size !== bytes.length) await writeFile(path, bytes, { mode: 0o600 });
+    const path = await keep(dataDir, sessionId, attachment.name, bytes);
     const textPath = await officeTextFile(path);
     const file = { ...attachment, path, ...(textPath ? { textPath } : {}) };
     const picture = pictureTypeOf(bytes);

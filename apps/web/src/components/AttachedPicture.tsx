@@ -55,7 +55,7 @@ function readPage({ client, sessionId, messageId, attachment }: AttachedPictureP
 
 const noChanges = (): (() => void) => () => {};
 
-function useIsConnected(): boolean {
+export function useIsConnected(): boolean {
   const store = useActiveClientStore();
   const isConnected = (): boolean => store === null || store.getSnapshot().connection === 'connected';
   return useSyncExternalStore(store?.subscribe ?? noChanges, isConnected, isConnected);

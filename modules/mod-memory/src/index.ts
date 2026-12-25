@@ -13,6 +13,7 @@ import {
   distanceToSimilarity,
   embeddingSpaceKey,
   encodeEmbeddingBlob,
+  holdsWordLike,
   loadSqliteVecOrFallback,
   normalizeVector,
   topKCosineSearch,
@@ -332,6 +333,11 @@ function clampMemoryInt(value: number | undefined, fallback: number, min: number
   return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
+/** What the vector of a memory is made from. */
+function embeddedText(record: MemoryRecord): string {
+  return `${record.title}\n${record.content}\n${record.tags.join(' ')}`;
+}
+
 function nonOwnerWriterOf(record: MemoryRecord): string | undefined {
   return record.writtenBy && record.writtenBy !== 'owner' ? record.writtenBy : undefined;
 }
@@ -647,7 +653,7 @@ export class MemoryStore {
     if (records.length === 0 || signal?.aborted) return 0;
     const provider = this.provider;
     const spaceId = embeddingSpaceKey(provider);
-    const texts = records.map((r) => `${r.title}\n${r.content}\n${r.tags.join(' ')}`);
+    const texts = records.map(embeddedText);
     const vectors = await provider.embedBatch(texts, signal);
     if (signal?.aborted) return 0;
     const now = Date.now();
@@ -1141,10 +1147,12 @@ export class MemoryStore {
       }
     }
 
+    const isLikeQuery = vectorSemanticAvailable ? () => true : holdsWordLike(trimmed);
     const hits: MemorySearchHit[] = [];
     for (const id of candidateIds) {
       const rec = hydratedById.get(id);
       if (!rec) continue;
+      if (!lexicalRank.has(id) && !isLikeQuery(embeddedText(rec))) continue;
       if (opts?.scope !== undefined && rec.scope !== opts.scope) continue;
       if (opts?.scopeId !== undefined && rec.scopeId !== opts.scopeId) continue;
       if (!isVisibleToSession(rec, visibleSessionId)) continue;

@@ -19,6 +19,7 @@ import {
   distanceToSimilarity,
   embeddingSpaceKey,
   encodeEmbeddingBlob,
+  holdsWordLike,
   loadSqliteVecOrFallback,
   normalizeVector,
   topKCosineSearch,
@@ -192,6 +193,11 @@ function sanitizeUntrustedToolText(raw: string): string {
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+/** What the vector of an entry is made from. */
+function embeddedText(node: KnowledgeNode): string {
+  return `${node.title}\n${node.slug}\n${node.body.slice(0, 2000)}`;
 }
 
 function sanitizeToolProvenanceToken(raw: string): string {
@@ -538,7 +544,7 @@ export class KnowledgeGraphStore {
     if (nodes.length === 0 || signal?.aborted) return 0;
     const provider = this.provider;
     const spaceId = embeddingSpaceKey(provider);
-    const texts = nodes.map((n) => `${n.title}\n${n.slug}\n${n.body.slice(0, 2000)}`);
+    const texts = nodes.map(embeddedText);
     const vectors = await provider.embedBatch(texts, signal);
     if (signal?.aborted) return 0;
     const dims = this.activeVectorDims(provider);
@@ -810,6 +816,7 @@ export class KnowledgeGraphStore {
     }
 
     const vecScores = new Map<string, number>();
+    let isSemantic = isSemanticProvider(this.provider);
     if (trimmed && mode !== 'lexical') {
       try {
         let queryProvider = this.provider;
@@ -823,6 +830,7 @@ export class KnowledgeGraphStore {
           if (opts?.signal?.aborted) return [];
         }
         if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
+          isSemantic = isSemanticProvider(queryProvider);
           const spaceId = querySpaceId;
           const dims = this.activeVectorDims(queryProvider);
           const expectedBytes = dims * 4;
@@ -906,10 +914,12 @@ export class KnowledgeGraphStore {
       }
     }
 
+    const isLikeQuery = isSemantic ? () => true : holdsWordLike(trimmed);
     const seedHits: KnowledgeSearchHit[] = [];
     for (const id of ids) {
       const found = hydratedById.get(id);
       if (!found) continue;
+      if (!lexScores.has(id) && !isLikeQuery(embeddedText(found))) continue;
       if (!nodeMatchesFilter(found, sqlFilter)) continue;
       const lex = lexScores.get(id) ?? 0;
       const vec = vecScores.get(id) ?? 0;

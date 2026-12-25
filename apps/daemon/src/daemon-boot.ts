@@ -946,7 +946,7 @@ export function createDaemonDrivers(deps: {
     claudeDriver = new ClaudeCodeAgentDriver({
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', profileId),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', { profileId }),
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });
@@ -1011,7 +1011,11 @@ export function createDaemonDrivers(deps: {
     };
     drivers.register(nativeDriver);
     drivers.register(claudeDriver);
-    drivers.register(new CodexAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
+    drivers.register(new CodexAgentDriver({
+      stateDir: dataDir,
+      requireOsContainment: requireOsContainmentFn,
+      onAuthChanged: () => harnessProviderService.accountChanged('codex', {}),
+    }));
     drivers.register(new OpenCodeAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
     drivers.register(new MuseAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
     drivers.register(dynamicAcpDriver);
@@ -1020,7 +1024,7 @@ export function createDaemonDrivers(deps: {
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
       readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', profileId),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', { profileId }),
       onModels: (models, profileId) => harnessProviderService.noteModels('antigravity', models, { profileId }),
     }));
   }

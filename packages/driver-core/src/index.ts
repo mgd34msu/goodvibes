@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId,DriverStatusRecord, PermissionMode,ProgramModel, RiskClass, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId,DriverStatusRecord, PermissionMode,ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { DriverBackgroundWork } from './background-work.ts';
@@ -116,6 +116,8 @@ export {
   HarnessProviderService,
   type ProgramAccount,
 } from './provider-service.ts';
+export { ProgramSignIns, type SignInRequest, type SignInSource } from './program-sign-ins.ts';
+export { orAborted, SignInFlows, type SignInRun, type SignInStage } from './sign-in-flow.ts';
 
 export interface DriverApprovalRequest {
   readonly callId: string;
@@ -450,20 +452,49 @@ export interface DriverAuthStatus {
   readonly subscriptionType?: string | undefined;
   readonly planLabel?: string | undefined;
   readonly detail?: string | undefined;
+  /** The program cannot say it, and no sign-in was seen yet. */
+  readonly isUnknown?: boolean | undefined;
+  /** The program works without an account as it is set up. */
+  readonly isNotNeeded?: boolean | undefined;
+  /** Missing when that is always possible for the driver. */
+  readonly canSignOut?: boolean | undefined;
+  /** Where to do what GoodVibes cannot. */
+  readonly help?: string | undefined;
 }
 
 export interface DriverAuthFlowSnapshot {
   readonly flowId: string;
-  readonly driverId: DriverId;
   readonly method: string;
-  readonly status: 'pending' | 'awaiting_url' | 'awaiting_code' | 'succeeded' | 'failed' | 'cancelled';
-  readonly authUrl?: string | undefined;
-  /** The sign-in page shows a code, or a return address, to paste. */
-  readonly acceptsCode?: boolean | undefined;
+  readonly status: SignInState;
+  readonly step?: SignInStep | undefined;
   /** What to do or what the program is doing while the sign-in is under way. */
   readonly message?: string | undefined;
   readonly error?: string | undefined;
   readonly startedAt: number;
+}
+
+/** A terminal in which a program asks for a sign-in; the user answers in it. */
+export interface SignInTerminal {
+  readonly ptyId: string;
+  readonly exited: Promise<number>;
+  /** The last of what the program printed, as plain text. */
+  printed(): string;
+  close(): Promise<void>;
+}
+
+export type OpenSignInTerminal = (program: {
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly cwd: string;
+}) => SignInTerminal;
+
+export interface DriverSignInOptions extends ProgramAccount {
+  readonly method?: string | undefined;
+  /** The browser is on another device, so a page cannot return to this one. */
+  readonly remote?: boolean | undefined;
+  /** Ends the conversations that run on the account which is about to change. */
+  readonly stopSessions?: (() => Promise<void>) | undefined;
+  readonly openTerminal?: OpenSignInTerminal | undefined;
 }
 
 export interface AgentDriver {
@@ -481,21 +512,14 @@ export interface AgentDriver {
    * `forceRefresh` the user asked for it.
    */
   probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
-  authStatus?(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus>;
-  /** `stopSessions` ends the conversations that run on the account which is about to change. */
-  startAuthLogin?(options?: {
-    readonly method?: string | undefined;
-    readonly profileId?: string | undefined;
-    readonly remote?: boolean | undefined;
-    readonly stopSessions?: (() => Promise<void>) | undefined;
-  }): Promise<DriverAuthFlowSnapshot>;
+  authStatus?(options?: ProgramAccount): Promise<DriverAuthStatus>;
+  /** The ways to sign in, the usual one first. */
+  signInMethods?(account?: ProgramAccount): Promise<readonly SignInMethod[]>;
+  startAuthLogin?(options?: DriverSignInOptions): Promise<DriverAuthFlowSnapshot>;
   getAuthFlow?(flowId: string): DriverAuthFlowSnapshot | undefined;
-  submitAuthCode?(flowId: string, code: string): Promise<DriverAuthFlowSnapshot>;
+  answerAuthLogin?(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
-  logoutAuth?(options?: {
-    readonly profileId?: string | undefined;
-    readonly stopSessions?: (() => Promise<void>) | undefined;
-  }): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
   rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;

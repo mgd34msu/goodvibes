@@ -233,7 +233,6 @@ describe('Lazy Operator Panels (all operator RPCs & controls)', () => {
       <DriversAndContextPanel client={null} connected={false} onNotify={noop} />,
     );
     expect(drvHtml).toContain('drivers-and-context-panel');
-    expect(drvHtml).toContain('CLI Harness Auth Flows');
     expect(drvHtml).toContain('Provider Context Window Overrides');
 
     const sessHtml = renderToStaticMarkup(

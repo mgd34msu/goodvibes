@@ -178,7 +178,7 @@ function computeWorkspaceModalCacheKey(
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
-      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
       return `${base}|${wm.drivers.length}|${wm.drivers.map((d) => `${d.id}:${d.installed ? 1 : 0}:${d.authenticated ? 1 : 0}:${d.active ? 1 : 0}`).join(',')}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -368,6 +368,8 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.setKeyTarget ? { setKeyTarget: wm.setKeyTarget } : {}),
       codeDraft: wm.codeDraft,
       oauthInfo: wm.oauthInfo,
+      programSignIn: wm.programSignIn,
+      showsEmail: wm.showsEmail,
       refreshing: wm.refreshing,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,

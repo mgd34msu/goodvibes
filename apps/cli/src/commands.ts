@@ -9,6 +9,7 @@ import {
   DRIVER_IDS,
   parseAutonomyLevel,
   PERMISSION_MODES,
+  PROGRAM_NAMES,
   REASONING_EFFORTS,
   type AutonomyLevel,
   type CheckpointRecord,
@@ -31,6 +32,7 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
+import { namedProgram, programLoginName, signInOnCommandLine } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -1968,10 +1970,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'login',
       category: 'model',
-      summary: 'Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude, Antigravity) or store an API key',
-      usage: '/login [openai-codex|github-copilot|claude-code|antigravity|<provider>|<ENV_KEY> <value>]',
+      summary: 'Sign in to a subscription or a program (ChatGPT, GitHub Copilot, Claude Code, Codex, Antigravity, ACP agents) or store an API key',
+      usage: '/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider>|<ENV_KEY> <value>]',
       secretArgIndices: [1],
-      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
+      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
         const rawTarget = args[0]?.trim();
         if (!rawTarget && ctx.openWorkspaceModal) {
@@ -1987,18 +1989,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (ctx.openWorkspaceModal) {
           const aliasMap: Readonly<Record<string, string>> = {
-            codex: 'openai-codex',
             chatgpt: 'openai-codex',
             'openai-codex': 'openai-codex',
             copilot: 'github-copilot',
             'github-copilot': 'github-copilot',
-            claude: 'claude-code',
-            'claude-code': 'claude-code',
-            antigravity: 'antigravity',
-            agy: 'antigravity',
           };
-          const resolved = aliasMap[lower] ?? target;
-          const isSub = resolved === 'openai-codex' || resolved === 'github-copilot' || resolved === 'claude-code' || resolved === 'antigravity';
+          const program = programLoginName(lower);
+          const isProgram = program !== 'native' && DRIVER_IDS.some((id) => id === program);
+          const resolved = aliasMap[lower] ?? (isProgram ? program : target);
+          const isSub = isProgram || resolved === 'openai-codex' || resolved === 'github-copilot';
           await ctx.openWorkspaceModal('providers', {
             initialQuery: resolved,
             ...(isSub ? { initialTab: 'subscriptions' } : {}),
@@ -2015,7 +2014,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri ?? '')} and enter code: ${sanitizeDisplayText(flow.userCode ?? '')} (expires in ${flow.expiresInSec ?? 900}s)${flowSuffix}\n`);
           return;
         }
-        if (lower === 'openai-codex' || lower === 'codex' || lower === 'chatgpt') {
+        if (lower === 'openai-codex' || lower === 'chatgpt') {
           const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string }>('auth.subscription.start', {
             provider: 'openai-codex',
             ...(ctx.sshActive ? { remote: true } : {}),
@@ -2023,23 +2022,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
           return;
         }
-        if (lower === 'antigravity' || lower === 'agy') {
-          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string; status: string; message?: string }>('auth.subscription.start', {
-            provider: 'antigravity',
-            ...(ctx.sshActive ? { remote: true } : {}),
+        const name = programLoginName(lower);
+        const account = await namedProgram(ctx.client, name);
+        if (account) {
+          await signInOnCommandLine(ctx.client, account.acpAgentId ?? PROGRAM_NAMES[account.driverId], account, {
+            remote: ctx.sshActive === true,
+            write: ctx.write,
           });
-          let state = flow;
-          // Antigravity prints its link only once it has started.
-          for (let asked = 0; !state.authorizationUrl && state.status === 'pending' && asked < 60; asked++) {
-            await new Promise<void>((done) => setTimeout(done, 1_000));
-            state = { ...flow, ...(await ctx.client.call<{ status: string; authorizationUrl?: string; message?: string }>('auth.subscription.status', { flowId: flow.flowId })) };
-          }
-          ctx.write(state.authorizationUrl
-            ? `Open ${sanitizeDisplayText(state.authorizationUrl)} to sign in to Antigravity (flow ${sanitizeDisplayText(flow.flowId)}).\n`
-            : `${sanitizeDisplayText(state.message ?? 'Antigravity did not give a sign-in link.')}\n`);
           return;
         }
-        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|antigravity]  OR  /login <ENV_KEY> <value>\n');
+        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>]  OR  /login <ENV_KEY> <value>\n');
       },
     }),
     defineCommand({

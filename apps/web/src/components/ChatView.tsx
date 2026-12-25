@@ -27,6 +27,7 @@ import {
   suggestedNextMessage,
   type ClientRuntimeState,
   type GoodVibesClient,
+  type ProgramAccountRef,
 } from '@goodvibes/client-runtime';
 import {
   acpSelection,
@@ -125,6 +126,9 @@ const ModelPicker = lazy(() =>
 );
 const ProgramModelPicker = lazy(() =>
   import('./ProgramModelPicker.tsx').then((m) => ({ default: m.ProgramModelPicker })),
+);
+const ProgramSignInDialog = lazy(() =>
+  import('./ProgramSignIn.tsx').then((m) => ({ default: m.ProgramSignInDialog })),
 );
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
@@ -332,6 +336,7 @@ export function ChatView(props: {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [signInAccount, setSignInAccount] = useState<ProgramAccountRef>();
   const [acpAgents, setAcpAgents] = useState<readonly { readonly id: string; readonly displayName: string }[]>([]);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
@@ -1423,6 +1428,11 @@ export function ChatView(props: {
     };
   }, [client, activeDriverId, activeSessionId]);
 
+  const signInToProgram = (): void => {
+    if (activeDriverId === 'native') onOpenSettings('providers');
+    else setSignInAccount({ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined });
+  };
+
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
     if (hour < 12) return 'Good morning';
@@ -1803,7 +1813,7 @@ export function ChatView(props: {
               retrying={retryingTurn}
               onRetry={() => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
-              onSignIn={() => onOpenSettings('providers')}
+              onSignIn={signInToProgram}
             />
           );
         })()}
@@ -2476,8 +2486,13 @@ export function ChatView(props: {
               void chooseProgramEffort(callWithStepUp, { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined }, effort)
                 .catch(notifyRpcErr);
             }}
-            onSignIn={() => onOpenSettings('providers')}
+            onSignIn={signInToProgram}
           />
+        </Suspense>
+      )}
+      {client && signInAccount && (
+        <Suspense fallback={null}>
+          <ProgramSignInDialog client={client} account={signInAccount} onNotify={onNotify} onClose={() => setSignInAccount(undefined)} />
         </Suspense>
       )}
 

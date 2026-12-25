@@ -32,6 +32,7 @@ import {
   workForSession,
   type DriverSession,
   type DriverTurnUsage,
+  type ProgramAccount,
 } from '@goodvibes/driver-core';
 import {
   type ContextEditEntry,
@@ -1641,6 +1642,20 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           // Other instructions and additional folders wait for the next start.
           return !picked && work !== undefined;
         };
+        /** A program does not start on an account that a sign-in is changing. */
+        const signInOver = async (account: ProgramAccount): Promise<void> => {
+          if (!harnessProviderService.isSigningIn(driver.id, account)) return;
+          const row: ToolActivitySummary = {
+            callId: `sign-in-${ctx.turnId}`,
+            toolName: 'sign_in',
+            label: `Waits until the sign-in to ${programAsking(driver.id)} is over`,
+            status: 'running',
+            startedAt: Date.now(),
+          };
+          engine.emitToolCall(ctx.session.id, ctx.turnId, row);
+          await doneOrAborted(harnessProviderService.accountReady(driver.id, account), ctx.signal);
+          if (!ctx.signal.aborted) engine.emitToolCall(ctx.session.id, ctx.turnId, { ...row, status: 'done', finishedAt: Date.now() });
+        };
         const entryAtStart = cached;
         const wantsSuggestion = driver.id === 'native' ? undefined : nextMessages.wantedAfter(ctx);
         let reusedCached = false;
@@ -1770,6 +1785,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             await doneOrAborted(idleDriverSessions.ended(ctx.session.id, driver.id, liveSec.acpAgentId), ctx.signal);
             const updated = programSetups.busy(driver.id);
             if (updated) await doneOrAborted(updated, ctx.signal);
+            await signInOver(liveSec);
             if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
               throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
             }
@@ -1911,7 +1927,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
                 || latest.acpAgentId !== attemptAcpAgentId
-                || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen);
+                || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen)
+                || harnessProviderService.isSigningIn(driver.id, latest);
               if (boundaryChanged) {
                 if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
                   throw new Error(`Session security boundary changed repeatedly during driver startup: ${ctx.session.id}`);

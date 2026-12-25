@@ -6,12 +6,19 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { SignInMethod } from '@goodvibes/contracts';
 import { readStoredModels, type DriverModelInfo } from '@goodvibes/driver-core';
 import { AntigravityError } from './error.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 export const ANTIGRAVITY_AUTH_METHODS = ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'] as const;
 export type AntigravityAuthMethod = (typeof ANTIGRAVITY_AUTH_METHODS)[number];
+export const ANTIGRAVITY_SIGN_IN_METHODS: readonly (SignInMethod & { readonly id: AntigravityAuthMethod })[] = [
+  { id: 'oauth-personal', label: 'Google account' },
+  { id: 'gemini-api-key', label: 'Gemini API key', description: 'The one stored in GoodVibes' },
+  { id: 'oauth-business', label: 'Gemini Enterprise' },
+  { id: 'agent-platform', label: 'Agent Platform' },
+];
 
 export type AntigravityKeyName = 'GEMINI_API_KEY' | 'GOOGLE_API_KEY';
 /** Reads a key the user has stored in GoodVibes. */

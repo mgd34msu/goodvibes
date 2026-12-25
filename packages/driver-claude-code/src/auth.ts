@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { unrefTimer } from '@goodvibes/contracts';
+import { isSignInOver, unrefTimer, type SignInMethod } from '@goodvibes/contracts';
 import {
   resolveHarnessBinary,
   resolvePathPreservingSymlinksBeforeDotDot,
@@ -26,6 +26,11 @@ import { answeredWithin } from './launch.ts';
 /** A Claude subscription, an Anthropic Console account, and a company's single sign-on. */
 export const CLAUDE_AUTH_METHODS = ['claudeai', 'console', 'sso'] as const;
 export type ClaudeAuthMethod = (typeof CLAUDE_AUTH_METHODS)[number];
+export const CLAUDE_SIGN_IN_METHODS: readonly (SignInMethod & { readonly id: ClaudeAuthMethod })[] = [
+  { id: 'claudeai', label: 'Claude subscription' },
+  { id: 'console', label: 'Anthropic Console', description: 'Billed by use' },
+  { id: 'sso', label: 'Single sign-on', description: 'The sign-in of your company' },
+];
 
 export type ClaudeCommandRunner = (
   argv: readonly string[],
@@ -217,6 +222,7 @@ class SignIn {
   private printed: string | undefined;
   private printedTimer: ReturnType<typeof setTimeout> | undefined;
   private complaint = '';
+  private hasShownPage = false;
   private isCodeSent = false;
   private hasEnded = false;
   private stopping: Promise<void> | undefined;
@@ -234,9 +240,7 @@ class SignIn {
     readonly onOutcome: () => void;
   }) {
     const { flowId, method, program, hasBrowser } = input;
-    this.snapshot = {
-      flowId, driverId: 'claude-code', method, status: 'awaiting_url', message: WHAT_TO_DO.starting, startedAt: Date.now(),
-    };
+    this.snapshot = { flowId, method, status: 'starting', message: WHAT_TO_DO.starting, startedAt: Date.now() };
     this.expiry = setTimeout(() => {
       void this.stop('failed', `The sign-in was not finished within ${SIGN_IN_TIMEOUT_MS / 60_000} minutes. Start it again.`);
     }, SIGN_IN_TIMEOUT_MS);
@@ -250,8 +254,7 @@ class SignIn {
   }
 
   get isOver(): boolean {
-    const { status } = this.snapshot;
-    return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+    return isSignInOver({ state: this.snapshot.status });
   }
 
   // --- The link ------------------------------------------------------------------------------------
@@ -294,15 +297,20 @@ class SignIn {
   }
 
   /** The user may have the first page open already, so a later link does not take its place. */
-  private show(authUrl: string, acceptsCode: boolean): void {
-    if (this.isOver || this.snapshot.authUrl !== undefined) return;
+  private show(url: string, acceptsCode: boolean): void {
+    if (this.isOver || this.hasShownPage) return;
+    this.hasShownPage = true;
     this.snapshot = {
       ...this.snapshot,
-      authUrl,
-      acceptsCode,
-      status: acceptsCode ? 'awaiting_code' : 'pending',
+      status: 'waiting',
+      step: { kind: 'page', url, ...(acceptsCode ? { bringsBack: 'code' } : {}) },
       message: acceptsCode ? WHAT_TO_DO.pasteCode : WHAT_TO_DO.signIn,
     };
+  }
+
+  private checking(message: string): void {
+    const { flowId, method, startedAt } = this.snapshot;
+    this.snapshot = { flowId, method, startedAt, status: 'checking', message };
   }
 
   private async read(stream: ReadableStream<Uint8Array> | undefined, keep: (part: string) => void): Promise<void> {
@@ -338,7 +346,8 @@ class SignIn {
   async submit(pasted: string): Promise<DriverAuthFlowSnapshot> {
     if (this.isCodeSent) throw new Error('Claude Code already has a code for this sign-in.');
     if (this.isOver) throw new Error('This sign-in is already over. Start it again.');
-    if (!this.snapshot.acceptsCode) throw new Error('This sign-in does not take a code at the moment.');
+    const { step } = this.snapshot;
+    if (step?.kind !== 'page' || !step.bringsBack) throw new Error('This sign-in does not take a code at the moment.');
     const code = pasted.trim();
     if (!code || code.length > LONGEST_CODE || /\s/u.test(code)) {
       throw new Error('Paste the code as the sign-in page shows it: in one piece and without spaces.');
@@ -354,9 +363,7 @@ class SignIn {
       this.isCodeSent = false;
       throw err;
     }
-    if (!this.isOver) {
-      this.snapshot = { ...this.snapshot, status: 'pending', acceptsCode: false, message: WHAT_TO_DO.codeSent };
-    }
+    if (!this.isOver) this.checking(WHAT_TO_DO.codeSent);
     return this.snapshot;
   }
 
@@ -371,7 +378,7 @@ class SignIn {
     if (this.isOver) return;
     const complaint = this.complaint.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/https:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
     const reason = complaint ? ` It said: ${complaint}` : '';
-    if (this.snapshot.authUrl === undefined) {
+    if (!this.hasShownPage) {
       this.settle('failed', `Claude Code ended before it had a sign-in page to show.${reason}`);
       return;
     }
@@ -379,20 +386,16 @@ class SignIn {
       this.settle('failed', `The sign-in to Claude Code did not succeed.${reason}`);
       return;
     }
-    this.snapshot = { ...this.snapshot, status: 'pending', acceptsCode: false, message: WHAT_TO_DO.ending };
+    this.checking(WHAT_TO_DO.ending);
     const { loggedIn, detail } = await this.input.check();
-    if (loggedIn) this.settle('succeeded');
+    if (loggedIn) this.settle('signed-in');
     else this.settle('failed', `The sign-in ended, but Claude Code is still signed out.${detail ? ` ${detail}` : ''}`);
   }
 
-  private settle(status: 'succeeded' | 'failed' | 'cancelled', error?: string): void {
+  private settle(status: 'signed-in' | 'failed' | 'cancelled', error?: string): void {
     if (this.isOver) return;
-    const { flowId, driverId, method, authUrl, startedAt } = this.snapshot;
-    this.snapshot = {
-      flowId, driverId, method, status, acceptsCode: false, startedAt,
-      ...(authUrl !== undefined ? { authUrl } : {}),
-      ...(error !== undefined ? { error: told(error) } : {}),
-    };
+    const { flowId, method, startedAt } = this.snapshot;
+    this.snapshot = { flowId, method, status, startedAt, ...(error !== undefined ? { error: told(error) } : {}) };
     this.input.onOutcome();
   }
 

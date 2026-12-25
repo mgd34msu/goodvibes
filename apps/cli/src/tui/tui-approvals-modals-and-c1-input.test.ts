@@ -104,6 +104,8 @@ function makeStubActions(overrides: Partial<TuiSessionActions> = {}): {
     triggerModelWorkspaceRefresh: () => {},
     loadProvidersForModal: async () => [],
     startSubscriptionAuthFlow: () => {},
+    openInBrowser: () => {},
+    lendTerminal: () => () => {},
     refreshGitDirty: () => {},
     refreshAutonomyFallback: () => {},
     resyncActiveSession: () => {},
@@ -630,7 +632,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
           mode: 'oauth-pending',
           keyDraft: '',
           codeDraft: 'auth-code-123',
-          oauthInfo: { provider: 'claude-code', flowId: 'flow-1', kind: 'harness', acceptsCode: true },
+          oauthInfo: { provider: 'openai-codex', flowId: 'flow-1', kind: 'pkce' },
           refreshing: false,
           loadTicket: 1,
         };
@@ -671,7 +673,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       expect(okStub.calls).toContain('cancelSubscriptionAuth');
       if (tui.activeWorkspaceModal?.kind === 'providers') {
         expect(tui.activeWorkspaceModal.mode).toBe('browse');
-        expect(tui.activeWorkspaceModal.statusNotice).toContain('Signed in to claude-code');
+        expect(tui.activeWorkspaceModal.statusNotice).toContain('Signed in to openai-codex');
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

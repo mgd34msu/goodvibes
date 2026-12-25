@@ -42,7 +42,7 @@ export const MODEL_NEVER_CAPABILITIES: ReadonlySet<string> = new Set([
   'drivers.setDefault',
   'drivers.setProvider',
   'drivers.auth.start',
-  'drivers.auth.submitCode',
+  'drivers.auth.answer',
   'drivers.auth.logout',
   'auth.deviceFlow.start',
   'auth.deviceFlow.poll',

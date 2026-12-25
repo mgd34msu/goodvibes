@@ -2,6 +2,8 @@
  * The programs that can answer a conversation, and the models and commands they report.
  * Without zod, so the web app's first load stays small.
  */
+export * from './program-sign-ins.ts';
+
 export const DRIVER_IDS = [
   'native',
   'claude-code',

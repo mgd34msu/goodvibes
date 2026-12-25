@@ -1,12 +1,13 @@
 import { Suspense, lazy, useState } from 'react';
-import { Cpu, KeyRound, LogOut, RefreshCw, Sliders, XCircle } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { Cpu, KeyRound, Sliders } from 'lucide-react';
+import type { GoodVibesClient, ProgramAccountRef } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
+import { ProgramAccountCard } from './ProgramSignIn.tsx';
 
 const CredentialsAndAcpPanel = lazy(() =>
   import('./CredentialsAndAcpPanel.tsx').then((m) => ({ default: m.CredentialsAndAcpPanel })),
@@ -28,23 +29,13 @@ function previewJson(val: unknown): string {
   }
 }
 
-async function refreshDrivers(client: GoodVibesClient): Promise<void> {
-  try {
-    await client.refreshDrivers();
-  } catch {
-    // The list already shown stays.
-  }
-}
-
 export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
   const { client, connected, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [busy, setBusy] = useState(false);
   const [driverId, setDriverId] = useState<DriverId>('claude-code');
   const [profileId, setProfileId] = useState('');
-  const [authMethod, setAuthMethod] = useState('');
-  const [flowId, setFlowId] = useState('');
-  const [authCode, setAuthCode] = useState('');
+  const [shownAccount, setShownAccount] = useState<ProgramAccountRef>();
   const [ctxModel, setCtxModel] = useState('');
   const [ctxTokens, setCtxTokens] = useState('');
   const [resultTitle, setResultTitle] = useState('');
@@ -52,8 +43,7 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
 
   const hostGuard = useHostEpoch(client, undefined, () => {
     setBusy(false);
-    setFlowId('');
-    setAuthCode('');
+    setShownAccount(undefined);
     setResultTitle('');
     setResultJson('');
   });
@@ -70,8 +60,6 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
       setResultTitle(label);
       setResultJson(previewJson(res));
       if (okMsg) onNotify?.(okMsg, 'success');
-      // A sign-in or sign-out changes what the driver list should say.
-      if (label.startsWith('drivers.auth.')) void refreshDrivers(client);
       return res;
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
@@ -91,7 +79,7 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
       <div className="gv-card">
         <div className="gv-row" style={{ marginBottom: 6 }}>
           <KeyRound size={14} />
-          <strong>CLI Harness Auth Flows &amp; Live Driver Models</strong>
+          <strong>Models and Account of a Profile</strong>
         </div>
         <div className="gv-row-wrap" style={{ gap: 6 }}>
           <select
@@ -110,13 +98,6 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
             placeholder="Profile ID (optional)"
             value={profileId}
             onChange={(e) => setProfileId(e.target.value)}
-          />
-          <input
-            className="gv-input"
-            style={{ width: 130 }}
-            placeholder="Method (e.g. claudeai)"
-            value={authMethod}
-            onChange={(e) => setAuthMethod(e.target.value)}
           />
         </div>
 
@@ -137,120 +118,21 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
             type="button"
             className="gv-btn"
             disabled={disabled}
-            onClick={() => void runRpc('drivers.auth.status', () => client!.call('drivers.auth.status', {
-              driverId,
-              ...(profileId.trim() ? { profileId: profileId.trim() } : {}),
-            }))}
+            onClick={() => setShownAccount({ driverId, ...(profileId.trim() ? { profileId: profileId.trim() } : {}) })}
           >
-            <RefreshCw size={12} /> Auth Status
-          </button>
-          <button
-            type="button"
-            className="gv-btn gv-btn-accent"
-            disabled={disabled}
-            onClick={async () => {
-              const req = hostGuard.capture();
-              const res = await runRpc(
-                'drivers.auth.start',
-                () => callWithStepUp<{ flowId?: string }>('drivers.auth.start', {
-                  driverId,
-                  ...(authMethod.trim() ? { method: authMethod.trim() } : {}),
-                  ...(profileId.trim() ? { profileId: profileId.trim() } : {}),
-                }),
-                `Started ${driverId} auth login flow`,
-              ) as { flowId?: string } | undefined;
-              if (hostGuard.isCurrent(req) && res && typeof res.flowId === 'string' && res.flowId) {
-                setFlowId(res.flowId);
-              }
-            }}
-          >
-            Start Auth Flow
-          </button>
-          <button
-            type="button"
-            className="gv-btn gv-btn-danger"
-            disabled={disabled}
-            onClick={() => void runRpc(
-              'drivers.auth.logout',
-              () => callWithStepUp('drivers.auth.logout', {
-                driverId,
-                ...(profileId.trim() ? { profileId: profileId.trim() } : {}),
-              }),
-              `Logged out of ${driverId}`,
-            )}
-          >
-            <LogOut size={12} /> Logout
-          </button>
-        </div>
-
-        <div className="gv-row-wrap" style={{ gap: 6, marginTop: 8 }}>
-          <input
-            className="gv-input gv-mono"
-            style={{ flex: 1 }}
-            placeholder="Auth Flow ID"
-            value={flowId}
-            onChange={(e) => setFlowId(e.target.value)}
-          />
-          <button
-            type="button"
-            className="gv-btn"
-            disabled={disabled || !flowId.trim()}
-            onClick={() => void runRpc('drivers.auth.flow', () => callWithStepUp('drivers.auth.flow', {
-              driverId,
-              flowId: flowId.trim(),
-            }))}
-          >
-            Inspect Flow
-          </button>
-          <button
-            type="button"
-            className="gv-btn gv-btn-danger"
-            disabled={disabled || !flowId.trim()}
-            onClick={() => void runRpc(
-              'drivers.auth.cancel',
-              () => callWithStepUp('drivers.auth.cancel', {
-                driverId,
-                flowId: flowId.trim(),
-              }),
-              'Cancelled harness auth flow',
-            )}
-          >
-            <XCircle size={12} /> Cancel Flow
-          </button>
-        </div>
-
-        <div className="gv-row-wrap" style={{ gap: 6, marginTop: 8 }}>
-          <input
-            className="gv-input"
-            style={{ flex: 1 }}
-            type="password"
-            placeholder="Paste OAuth authorization code..."
-            value={authCode}
-            onChange={(e) => setAuthCode(e.target.value)}
-          />
-          <button
-            type="button"
-            className="gv-btn gv-btn-accent"
-            disabled={disabled || !flowId.trim() || !authCode.trim()}
-            onClick={() => {
-              const codeToSend = authCode.trim();
-              setAuthCode('');
-              void runRpc(
-                'drivers.auth.submitCode',
-                () => callWithStepUp('drivers.auth.submitCode', {
-                  driverId,
-                  flowId: flowId.trim(),
-                  code: codeToSend,
-                  ...(profileId.trim() ? { profileId: profileId.trim() } : {}),
-                }),
-                'Submitted harness OAuth code',
-              );
-            }}
-          >
-            Submit Auth Code
+            <KeyRound size={12} /> Show Account
           </button>
         </div>
       </div>
+      {client && shownAccount && (
+        <ProgramAccountCard
+          key={`${shownAccount.driverId} ${shownAccount.profileId ?? ''}`}
+          client={client}
+          account={shownAccount}
+          onNotify={(msg, tone) => onNotify?.(msg, tone)}
+          showsAbsent
+        />
+      )}
 
       <div className="gv-card">
         <div className="gv-row" style={{ marginBottom: 6 }}>

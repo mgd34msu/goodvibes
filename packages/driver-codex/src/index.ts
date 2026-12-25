@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { unrefTimer, type DriverStatusRecord } from '@goodvibes/contracts';
+import { unrefTimer, type DriverStatusRecord, type SignInAnswer, type SignInMethod } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildCodexHarnessEnv,
@@ -14,12 +14,15 @@ import {
   resolveHarnessBinary,
   resolveSafeProbeCwd,
   sessionAutonomyLevel,
+  SignInFlows,
   spawnExternalProgram,
   type AgentDriver,
+  type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
   type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
+  type DriverSignInOptions,
   type DriverUsageLimits,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
@@ -28,6 +31,7 @@ import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
 import { listCodexModels } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
+import { CODEX_SIGN_IN_METHODS, CODEX_TOO_OLD, codexAuthStatus, codexSignIn, isTooOld } from './sign-in.ts';
 import { codexUsageLimits } from './usage-limits.ts';
 
 export type { CodexSubprocessLike } from './app-server.ts';
@@ -48,9 +52,12 @@ export interface CodexDriverOptions {
   readonly spawnImpl?: CodexSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** Another account is signed in now. */
+  readonly onAuthChanged?: (() => void) | undefined;
 }
 
 const START_TIMEOUT_MS = 15_000;
+const SIGN_OUT_TIMEOUT_MS = 30_000;
 const QUESTION_TIMEOUT_MS = 8_000;
 const MODELS_TIMEOUT_MS = 20_000;
 const FRESH_MODELS_WAIT_MS = 3_000;
@@ -66,6 +73,8 @@ export class CodexAgentDriver implements AgentDriver {
     rollback: true,
     usageProbe: true,
   } as const;
+
+  private readonly signIns = new SignInFlows();
 
   constructor(private readonly options: CodexDriverOptions = {}) {}
 
@@ -121,16 +130,55 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   async authStatus(): Promise<DriverAuthStatus> {
-    const answer = await this.askAppServer(async (request) => record(await request('account/read', {}))).catch(() => undefined);
-    if (!answer) return { driverId: 'codex', loggedIn: this.hasSignInFile(), supported: false };
-    const { loggedIn, email, planType } = record(answer['account']) ?? answer;
-    return {
-      driverId: 'codex',
-      loggedIn: typeof loggedIn === 'boolean' ? loggedIn : typeof email === 'string' && email.trim() !== '',
-      supported: true,
-      ...(typeof email === 'string' ? { email } : {}),
-      ...(typeof planType === 'string' ? { subscriptionType: planType } : {}),
-    };
+    const answer = await this.askAppServer(async (request) => record(await request('account/read', { refreshToken: false }))).catch(() => undefined);
+    return answer
+      ? codexAuthStatus(answer)
+      : { driverId: 'codex', loggedIn: false, supported: false, isUnknown: true, detail: 'Codex did not answer when asked for its account.' };
+  }
+
+  async signInMethods(): Promise<readonly SignInMethod[]> {
+    return CODEX_SIGN_IN_METHODS;
+  }
+
+  async startAuthLogin(options: DriverSignInOptions = {}): Promise<DriverAuthFlowSnapshot> {
+    const method = CODEX_SIGN_IN_METHODS.find(({ id }) => id === (options.method ?? 'chatgpt'));
+    if (!method) throw new Error(`Codex has no sign-in "${options.method}".`);
+    const signIn = codexSignIn({
+      method: method.id,
+      remote: options.remote === true,
+      startProgram: () => this.spawnAppServer(resolveSafeProbeCwd()),
+      stopSessions: async () => options.stopSessions?.(),
+    });
+    return this.signIns.start(method.id, 'Starting Codex…', async (stage) => {
+      await signIn(stage);
+      this.options.onAuthChanged?.();
+    });
+  }
+
+  getAuthFlow(flowId: string): DriverAuthFlowSnapshot | undefined {
+    return this.signIns.get(flowId);
+  }
+
+  answerAuthLogin(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot> {
+    return this.signIns.answer(flowId, answer);
+  }
+
+  cancelAuthLogin(flowId: string): Promise<boolean> {
+    return this.signIns.cancel(flowId);
+  }
+
+  async logoutAuth(options: Pick<DriverSignInOptions, 'stopSessions'> = {}): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
+    await options.stopSessions?.();
+    try {
+      await this.askAppServer((request) => request('account/logout', {}), SIGN_OUT_TIMEOUT_MS);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, detail: isTooOld(err) ? CODEX_TOO_OLD : err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  dispose(): void {
+    void this.signIns.dispose();
   }
 
   private hasSignInFile(): boolean {

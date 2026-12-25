@@ -736,41 +736,21 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
           driverId: 'codex',
           loggedIn: authLoggedIn,
           supported: true,
-          authenticated: authLoggedIn,
-          source: authLoggedIn ? 'oauth-login' : 'none',
-          canStartLogin: true,
         };
       },
       async startAuthLogin() {
         return {
           flowId: 'flow_1',
-          driverId: 'codex',
-          status: 'pending',
-          method: 'device-code',
-          verificationUri: 'https://auth.example.com',
+          status: 'waiting',
+          method: 'chatgpt',
+          step: { kind: 'page', url: 'https://auth.example.com', bringsBack: 'code' },
           startedAt: Date.now(),
         };
       },
-      getAuthFlow(flowId: string) {
-        return flowId === 'flow_1'
-          ? {
-            flowId: 'flow_1',
-            driverId: 'codex',
-            status: authLoggedIn ? 'succeeded' : 'pending',
-            method: 'device-code',
-            startedAt: Date.now(),
-          }
-          : undefined;
-      },
-      async submitAuthCode() {
+      getAuthFlow: () => undefined,
+      async answerAuthLogin(flowId) {
         authLoggedIn = true;
-        return {
-          flowId: 'flow_1',
-          driverId: 'codex',
-          status: 'succeeded',
-          method: 'device-code',
-          startedAt: Date.now(),
-        };
+        return { flowId, status: 'signed-in', method: 'chatgpt', startedAt: Date.now() };
       },
       async cancelAuthLogin() {
         return true;
@@ -834,20 +814,18 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const usageRes1 = await wsClient.call<{ usage: Array<{ driverId: string; windows: Array<{ usedPct: number }> }> }>('drivers.usage', { driverId: 'codex' });
       expect(usageRes1.usage[0]?.windows[0]?.usedPct).toBe(10);
 
-      const statusBefore = await wsClient.call<{ authenticated: boolean }>('drivers.auth.status', { driverId: 'codex' });
-      expect(statusBefore.authenticated).toBe(false);
-      const started = await wsClient.call<{ flowId: string; status: string }>('drivers.auth.start', { driverId: 'codex' });
-      expect(started.flowId).toBe('flow_1');
-      const flowSnap = await wsClient.call<{ flow: { status: string } | null }>('drivers.auth.flow', { driverId: 'codex', flowId: 'flow_1' });
-      expect(flowSnap.flow?.status).toBe('pending');
-      const submitted = await wsClient.call<{ status: string }>('drivers.auth.submitCode', { driverId: 'codex', flowId: 'flow_1', code: '123456' });
-      expect(submitted.status).toBe('succeeded');
-      // Auth completion invalidates usage cache -> next drivers.usage re-probes (20%)
+      const statusBefore = await wsClient.call<{ state: string }>('drivers.auth.status', { driverId: 'codex' });
+      expect(statusBefore.state).toBe('signed-out');
+      const started = await wsClient.call<{ id: string }>('drivers.auth.start', { driverId: 'codex' });
+      expect(started.id).toBe('flow_1');
+      const { signIn } = await wsClient.call<{ signIn: { state: string } | null }>('drivers.auth.flow', { id: 'flow_1' });
+      expect(signIn?.state).toBe('waiting');
+      const answered = await wsClient.call<{ state: string }>('drivers.auth.answer', { id: 'flow_1', answer: { kind: 'text', text: '123456' } });
+      expect(answered.state).toBe('signed-in');
+      // Another account may be signed in now -> next drivers.usage re-probes (20%)
       const usageAfterAuth = await wsClient.call<{ usage: Array<{ windows: Array<{ label: string; usedPct: number }> }> }>('drivers.usage', { driverId: 'codex' });
       expect(usageAfterAuth.usage[0]?.windows.find((w) => w.label === 'session')?.usedPct).toBe(20);
       expect(usageProbeCount).toBe(2);
-      const cancelled = await wsClient.call<{ cancelled: boolean }>('drivers.auth.cancel', { driverId: 'codex', flowId: 'flow_1' });
-      expect(cancelled.cancelled).toBe(true);
 
       // Run a turn in 'ask' mode so exec requires approval, verify per-request AbortSignal cancels gateToolAction & live usage updates cached window
       const proj = daemon.engine.upsertProject({ name: 'MC Daemon Proj', path: dir });
@@ -864,8 +842,8 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const usageAfterTurn = await wsClient.call<{ usage: Array<{ windows: Array<{ label: string; usedPct: number }> }> }>('drivers.usage', { driverId: 'codex' });
       expect(usageAfterTurn.usage[0]?.windows.find((w) => w.label === 'session')?.usedPct).toBe(77);
 
-      const loggedOut = await wsClient.call<{ ok: boolean }>('drivers.auth.logout', { driverId: 'codex' });
-      expect(loggedOut.ok).toBe(true);
+      const loggedOut = await wsClient.call<{ signedOut: boolean }>('drivers.auth.logout', { driverId: 'codex' });
+      expect(loggedOut.signedOut).toBe(true);
       wsClient.disconnect();
     } finally {
       await daemon.stop();

@@ -14,6 +14,7 @@ import {
   type ProviderFilterTab,
 } from '../modals.ts';
 import { changeProgram } from '../program-setups.ts';
+import { handleSignInKey, signInToProgram, signOutOfProgramAccount } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -748,6 +749,10 @@ export function handleProvidersModalKey(
     }
     return;
   }
+  if (wm.mode === 'sign-in') {
+    handleSignInKey(tui, actions, wm, ev);
+    return;
+  }
   if (wm.mode === 'oauth-pending') {
     const oi = wm.oauthInfo;
     if (ev.ctrl && ev.name === 'y' && oi) {
@@ -764,7 +769,7 @@ export function handleProvidersModalKey(
       }
       return;
     }
-    if (oi && (oi.kind === 'harness' ? oi.acceptsCode : oi.kind === 'pkce')) {
+    if (oi?.kind === 'pkce') {
       if (ev.name === 'return') {
         const flowId = oi.flowId;
         const opKey = `oauth:${flowId}`;
@@ -869,14 +874,25 @@ export function handleProvidersModalKey(
     const targetId = focused.id;
     const opKey = `prov:rm:${targetId}`;
     if (isModalInFlight(wm, opKey)) return;
+    if (focused.program && !focused.program.status.canSignOut) {
+      void signOutOfProgramAccount(tui, actions, wm, focused);
+      return;
+    }
     if (!focused.subscriptionProvider && focused.localOnly) {
       wm.statusNotice = `${focused.displayName} is a local provider (no stored API key to remove)`;
       actions.renderNow();
       return;
     }
     if (!checkOrArmModalConfirm(wm, opKey)) {
-      wm.statusNotice = `Press Ctrl+X again within 5s to confirm removing credentials for ${focused.displayName} (Esc to cancel)`;
+      wm.statusNotice = focused.program
+        ? `Press Ctrl+X again within 5s to sign out of ${focused.program.status.name}. Running conversations of this account stop. Their history stays.`
+        : `Press Ctrl+X again within 5s to confirm removing credentials for ${focused.displayName} (Esc to cancel)`;
       actions.renderNow();
+      return;
+    }
+    if (focused.program) {
+      setModalInFlight(wm, opKey, true);
+      void signOutOfProgramAccount(tui, actions, wm, focused).finally(() => setModalInFlight(wm, opKey, false));
       return;
     }
     const hostGen = tui.hostGen;
@@ -941,6 +957,11 @@ export function handleProvidersModalKey(
           setModalInFlight(wm, opKey, false);
         });
     }
+    return;
+  }
+  if (ev.ctrl && ev.name === 'e' && focused?.program?.status.email) {
+    wm.showsEmail = !wm.showsEmail;
+    actions.renderNow();
     return;
   }
   if (ev.ctrl && ev.name === 'o') {
@@ -1008,8 +1029,10 @@ export function handleProvidersModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     clearModalConfirm(wm);
     if (!focused) return;
-    if (focused.subscriptionProvider) {
-      actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider, focused.signInMethod);
+    if (focused.program) {
+      signInToProgram(tui, actions, wm, focused);
+    } else if (focused.subscriptionProvider) {
+      actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider);
     } else if (focused.localOnly) {
       void actions.openWorkspaceModal('model', { initialQuery: focused.id }).catch((err) => {
         if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);

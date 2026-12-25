@@ -6,8 +6,8 @@ import {
   extractHarnessApprovalTargets,
   HarnessProviderService,
   sanitizeMcpServers,
+  SignInFlows,
   type AgentDriver,
-  type DriverAuthFlowSnapshot,
 } from './index.ts';
 
 describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cache guards', () => {
@@ -129,54 +129,40 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
     expect(out.map((s) => s.id)).toEqual(['ok-remote', 'ok-local']);
   });
 
-  test('HarnessProviderService invalidates cached usage and models once when async browser OAuth flow succeeds', async () => {
-    let usageProbes = 0;
-    let flowStatus: DriverAuthFlowSnapshot['status'] = 'pending';
+  test('one sign-in runs for each account, and only the device that started it sees its link', async () => {
+    const flows = new SignInFlows();
+    const url = 'https://example.test/sign-in';
     const fakeDriver: AgentDriver = {
-      id: 'claude-code',
-      displayName: 'Claude',
+      id: 'codex',
+      displayName: 'Codex',
       capabilities: { streaming: true, tools: true, steer: true, rollback: false, usageProbe: true },
       async probeStatus() {
-        return { id: 'claude-code', displayName: 'Claude', installed: true, authenticated: true, models: ['claude-sonnet-4-6'], capabilities: this.capabilities };
-      },
-      async probeUsage() {
-        usageProbes += 1;
-        return { driverId: 'claude-code', available: true, summary: `acct-${usageProbes}`, windows: [] };
+        return { id: 'codex', displayName: 'Codex', installed: true, authenticated: false, models: [], capabilities: this.capabilities };
       },
       async startSession() {
         throw new Error('not used');
       },
-      async startAuthLogin() {
-        return { flowId: 'flow-oauth-1', driverId: 'claude-code', method: 'oauth', status: 'pending', startedAt: 1 };
-      },
-      getAuthFlow(flowId) {
-        if (flowId !== 'flow-oauth-1') return undefined;
-        return { flowId, driverId: 'claude-code', method: 'oauth', status: flowStatus, startedAt: 1 };
-      },
+      startAuthLogin: async () => flows.start('chatgpt', 'Starting', async (stage) => {
+        stage.show({ kind: 'page', url, bringsBack: 'code' }, 'Open the page.');
+        await stage.answer((answer) => { throw new Error(`The program refused ${answer.kind === 'text' ? answer.text : ''} from ${url}`); });
+      }),
+      getAuthFlow: (flowId) => flows.get(flowId),
+      answerAuthLogin: (flowId, answer) => flows.answer(flowId, answer),
+      cancelAuthLogin: (flowId) => flows.cancel(flowId),
     };
+    const service = new HarnessProviderService((id) => (id === 'codex' ? fakeDriver : undefined));
+    const begun = await service.startSignIn('codex', { profileId: 'work', method: 'chatgpt', device: 'owner' });
+    expect(begun.step).toEqual({ kind: 'page', url, bringsBack: 'code' });
+    expect((await service.startSignIn('codex', { profileId: 'work', method: 'chatgpt', device: 'owner' })).id).toBe(begun.id);
 
-    const svc = new HarnessProviderService((id) => (id === 'claude-code' ? fakeDriver : undefined));
-    // Start OAuth login for profile 'work'
-    await svc.startAuthLogin('claude-code', { profileId: 'work' });
-    // Poll usage while OAuth is still pending -> caches Account A
-    const u1 = await svc.getUsage('claude-code', { profileId: 'work' });
-    expect(u1.summary).toBe('acct-1');
-    const genBefore = svc.getGeneration('claude-code', 'work');
+    const elsewhere = await service.startSignIn('codex', { profileId: 'work', method: 'chatgpt', device: 'device:phone' });
+    expect(elsewhere).toMatchObject({ id: begun.id, isElsewhere: true });
+    expect(JSON.stringify([elsewhere, service.signIns.find(begun.id, 'device:phone')])).not.toContain(url);
+    await expect(service.signIns.answer(begun.id, { kind: 'text', text: 'stolen' }, 'device:phone')).rejects.toThrow('another device');
 
-    // Browser OAuth succeeds asynchronously
-    flowStatus = 'succeeded';
-    const snap1 = svc.getAuthFlow('claude-code', 'flow-oauth-1');
-    expect(snap1?.status).toBe('succeeded');
-    const genAfterFirstPoll = svc.getGeneration('claude-code', 'work');
-    expect(genAfterFirstPoll).toBe(genBefore + 1);
-
-    // Subsequent polls do NOT repeatedly invalidate cache
-    const snap2 = svc.getAuthFlow('claude-code', 'flow-oauth-1');
-    expect(snap2?.status).toBe('succeeded');
-    expect(svc.getGeneration('claude-code', 'work')).toBe(genAfterFirstPoll);
-
-    // Next getUsage probes fresh Account B instead of returning stale Account A
-    const u2 = await svc.getUsage('claude-code', { profileId: 'work' });
-    expect(u2.summary).toBe('acct-2');
+    expect(service.isSigningIn('codex', { profileId: 'work' })).toBe(true);
+    expect(service.isSigningIn('codex', {})).toBe(false);
+    expect(await service.signIns.cancel(begun.id, 'owner')).toBe(true);
+    expect(service.isSigningIn('codex', { profileId: 'work' })).toBe(false);
   });
 });

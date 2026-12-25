@@ -27,11 +27,11 @@ describe('driver-claude-code OAuth URL guards', () => {
     });
     const started = await mgr.startLogin({ remote: true });
     // Yield microtasks for stream reader to process
-    for (let i = 0; i < 10 && !mgr.getFlow(started.flowId)?.authUrl; i += 1) {
+    for (let i = 0; i < 10 && !mgr.getFlow(started.flowId)?.step; i += 1) {
       await Promise.resolve();
     }
     const snap = mgr.getFlow(started.flowId);
-    expect(snap?.authUrl).toBe('https://claude.ai/oauth/authorize?code=1&state=clean');
+    expect(snap?.step).toMatchObject({ kind: 'page', url: 'https://claude.ai/oauth/authorize?code=1&state=clean' });
     await mgr.cancel(started.flowId);
   });
 });

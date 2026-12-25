@@ -1,0 +1,144 @@
+/**
+ * Signing in to the outside programs: one shape for all of them, so that a client needs one screen.
+ * Without zod, like the rest of what the web app loads first.
+ */
+import type { DriverId } from './programs.ts';
+
+/** How long a sign-in waits for the user. */
+export const SIGN_IN_LIMIT_MS = 5 * 60_000;
+
+export const MAX_SIGN_IN_LINK_CHARS = 16_384;
+export const MAX_SIGN_IN_CODE_CHARS = 256;
+export const MAX_SIGN_IN_FIELDS = 16;
+export const MAX_SIGN_IN_ANSWER_CHARS = 16_384;
+
+/** One of the ways a program offers to sign in. */
+export interface SignInMethod {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string | undefined;
+}
+
+export interface SignInField {
+  readonly name: string;
+  readonly label: string;
+  readonly isSecret: boolean;
+  /** GoodVibes keeps a value for it already; an empty answer leaves that one as it is. */
+  readonly isStored?: boolean | undefined;
+  readonly isOptional?: boolean | undefined;
+}
+
+/** What the user has to do now. */
+export type SignInStep =
+  | {
+      readonly kind: 'page';
+      readonly url: string;
+      /** What the user brings back from the page and pastes. Without it the program hears of the end by itself. */
+      readonly bringsBack?: 'code' | 'address' | undefined;
+      /** The program asked for this page itself, and nobody opens it before the user agrees. */
+      readonly needsConsent?: boolean | undefined;
+    }
+  | { readonly kind: 'code'; readonly url: string; readonly code: string }
+  | { readonly kind: 'form'; readonly fields: readonly SignInField[] }
+  /** The program runs in this terminal and asks its questions there. */
+  | { readonly kind: 'terminal'; readonly ptyId: string };
+
+export type SignInState = 'starting' | 'waiting' | 'checking' | 'signed-in' | 'failed' | 'cancelled';
+
+/** A sign-in as a client sees it. */
+export interface ProgramSignIn {
+  readonly id: string;
+  readonly driverId: DriverId;
+  readonly acpAgentId?: string | undefined;
+  readonly profileId?: string | undefined;
+  /** An MCP server the program has in its own settings; without one it is the program's account. */
+  readonly server?: string | undefined;
+  readonly method: string;
+  readonly state: SignInState;
+  readonly step?: SignInStep | undefined;
+  /** What is going on, or what to do. */
+  readonly message?: string | undefined;
+  readonly error?: string | undefined;
+  readonly startedAt: number;
+  readonly endsAt: number;
+  /** Another device started it: this one only learns that it runs. */
+  readonly isElsewhere?: boolean | undefined;
+}
+
+export type SignInAnswer =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'form'; readonly values: Readonly<Record<string, string>> }
+  | { readonly kind: 'consent'; readonly agrees: boolean };
+
+/** What `drivers.auth.status` answers. */
+export interface ProgramAccountStatus {
+  readonly driverId: DriverId;
+  readonly acpAgentId?: string | undefined;
+  readonly profileId?: string | undefined;
+  readonly name: string;
+  /** `unknown`: the program cannot say it, and no sign-in was seen yet. `not-needed`: it works without one. */
+  readonly state: 'signed-in' | 'signed-out' | 'not-needed' | 'unknown' | 'not-installed';
+  readonly email?: string | undefined;
+  readonly plan?: string | undefined;
+  /** How it is signed in when that is not an account with an email, or why it is not. */
+  readonly detail?: string | undefined;
+  /** Empty when it cannot be signed in from here. */
+  readonly methods: readonly SignInMethod[];
+  readonly canSignOut: boolean;
+  /** Where to do what GoodVibes cannot. */
+  readonly help?: string | undefined;
+  readonly signIn?: ProgramSignIn | undefined;
+}
+
+/** What GoodVibes does about an MCP server that is in a program's own settings. */
+export interface ProgramServerChoice {
+  readonly signedIn?: boolean | undefined;
+  readonly leftOut?: boolean | undefined;
+  readonly quiet?: boolean | undefined;
+}
+
+const NEEDS_SIGN_IN = 'needs a sign-in';
+
+export function signInNeededText(name: string): string {
+  return `${name} ${NEEDS_SIGN_IN}. Sign in, then send your message again.`;
+}
+
+/** Whether a conversation ended because its program has no account. Antigravity says it in its own words. */
+export function endedForSignIn(error: string): boolean {
+  return error.includes(` ${NEEDS_SIGN_IN}. `) || error.includes(' is not signed in. ');
+}
+
+export function isSignInOver(signIn: Pick<ProgramSignIn, 'state'>): boolean {
+  return signIn.state === 'signed-in' || signIn.state === 'failed' || signIn.state === 'cancelled';
+}
+
+/** One line on the account of a program. The email is left to the client, which shows it when asked. */
+export function programAccountLine(account: ProgramAccountStatus): string {
+  switch (account.state) {
+    case 'signed-in':
+      return `Signed in${account.plan ? ` with ${account.plan}` : ''}${account.detail ? `, ${account.detail}` : ''}`;
+    case 'signed-out':
+      return account.detail ? `Not signed in. ${account.detail}` : 'Not signed in';
+    case 'not-needed':
+      return 'Works without a sign-in';
+    case 'not-installed':
+      return 'Not installed';
+    case 'unknown':
+      return account.detail ?? 'Not known whether it is signed in';
+  }
+}
+
+export const ACCOUNT_STATE_LABELS: Record<ProgramAccountStatus['state'], string> = {
+  'signed-in': 'signed in',
+  'signed-out': 'not signed in',
+  'not-needed': 'no sign-in needed',
+  unknown: 'not known',
+  'not-installed': 'not installed',
+};
+
+/** A link a client may open or copy: a page on the web and nothing else. */
+export function isSignInLink(value: string): boolean {
+  if (value.length > MAX_SIGN_IN_LINK_CHARS || /[\s\p{Cc}]/u.test(value) || !URL.canParse(value)) return false;
+  const { protocol, username, password } = new URL(value);
+  return (protocol === 'https:' || protocol === 'http:') && !username && !password;
+}

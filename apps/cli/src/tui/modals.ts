@@ -58,6 +58,8 @@ export {
   type SubscriptionAuthKind,
   type ProviderModalEntry,
   type ProviderOAuthModalState,
+  type ProgramSignInView,
+  fieldToFill,
   filterProviderModalEntries,
   buildProvidersModal,
   type DriverModalEntry,

@@ -988,7 +988,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
-    harnessProviderService.stopSessions = (driverId, profileId) => programActivities.closeAccount(driverId, profileId);
+    harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.

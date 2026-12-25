@@ -20,7 +20,6 @@ import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-
 import { CloudflareOperatorPanel } from './CloudflareOperatorPanel.tsx';
 import { CredentialsAndAcpPanel } from './CredentialsAndAcpPanel.tsx';
 import { DaemonOpsPanel } from './DaemonOpsPanel.tsx';
-import { DriversAndContextPanel } from './DriversAndContextPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { McpAppFrame, parseMcpServerNameFromToolName } from './McpAppFrame.tsx';
 import { OidcAdminPanel, OidcSsoLoginButton } from './OidcSsoControls.tsx';
@@ -1166,7 +1165,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       'auth.oidc.configure': () => ({ ok: true }),
       'cloudflare.token.create': () => ({ ok: true }),
       'cloudflare.access.jwt.verify': () => ({ ok: true }),
-      'drivers.auth.submitCode': () => ({ ok: true }),
       'kanban.cards.list': () => ({
         cards: [{ id: 'card_1', projectId: 'default', title: 'Fix Auth', status: 'ready', version: 1, hasActiveLease: true }],
       }),
@@ -1208,7 +1206,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     });
     expect(rootEl.querySelector('[data-testid="oidc-sso-login-btn"]')?.textContent).toContain('ActiveIdP');
 
-    // 3. Secret inputs cleared immediately on submit in OidcAdminPanel, CloudflareOperatorPanel, DriversAndContextPanel
+    // 3. Secret inputs cleared immediately on submit in OidcAdminPanel and CloudflareOperatorPanel
     await act(async () => {
       root.render(<OidcAdminPanel client={clientB} connected />);
       await flushMicrotasks();
@@ -1244,23 +1242,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       await flushMicrotasks();
     });
     expect(bootIn.value).toBe('');
-
-    await act(async () => {
-      root.render(<DriversAndContextPanel client={clientB} connected />);
-      await flushMicrotasks();
-    });
-    const flowIn = rootEl.querySelector('input[placeholder="Auth Flow ID"]')!;
-    const codeIn = rootEl.querySelector('input[placeholder*="OAuth authorization code"]')!;
-    await act(async () => {
-      changeInput(flowIn, 'flow_1');
-      changeInput(codeIn, 'oauth-code-secret');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Submit Auth Code');
-      await flushMicrotasks();
-    });
-    expect(codeIn.value).toBe('');
 
     // 4. EcosystemOpsPanel displays hasActiveLease and cycles leaseToken cleanly on claim -> release
     await act(async () => {

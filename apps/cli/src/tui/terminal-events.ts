@@ -857,7 +857,7 @@ export function handleTerminalEvent(
       } else if (wm.kind === 'providers') {
         if (wm.mode === 'set-key') {
           wm.keyDraft += singleLinePaste;
-        } else if (wm.mode === 'oauth-pending') {
+        } else if (wm.mode === 'oauth-pending' || wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;
         } else if (wm.mode === 'browse') {
           wm.query += singleLinePaste;

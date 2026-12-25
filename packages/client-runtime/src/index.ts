@@ -5,6 +5,7 @@ export * from './pool.ts';
 export * from './ranking.ts';
 export * from './program-models.ts';
 export * from './program-setups.ts';
+export * from './program-sign-ins.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
 export * from './whole-list.ts';

@@ -164,17 +164,10 @@ export interface RunningDaemon {
   stop(): Promise<void>;
 }
 
-/** Subscriptions a program on this machine signs in to itself. */
-export const PROGRAM_SIGN_INS = ['claude-code', 'codex', 'antigravity'] as const;
-export type ProgramSignIn = (typeof PROGRAM_SIGN_INS)[number];
-export function isProgramSignIn(provider: string): provider is ProgramSignIn {
-  return (PROGRAM_SIGN_INS as readonly string[]).includes(provider);
-}
-
 export interface ActiveSubscriptionFlow {
   readonly flowId: string;
-  readonly provider: 'openai-codex' | 'github-copilot' | ProgramSignIn;
-  readonly kind: 'pkce' | 'device-code' | 'harness';
+  readonly provider: 'openai-codex' | 'github-copilot';
+  readonly kind: 'pkce' | 'device-code';
   status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
   message?: string | undefined;
   authorizationUrl?: string | undefined;
@@ -189,9 +182,6 @@ export interface ActiveSubscriptionFlow {
   readonly codeVerifier?: string | undefined;
   readonly deviceCode?: string | undefined;
   readonly domain?: string | undefined;
-  readonly harnessFlowId?: string | undefined;
-  /** The program's sign-in page shows a code to paste. */
-  acceptsCode?: boolean | undefined;
   callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
   callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
   timeoutTimer?: ReturnType<typeof setTimeout> | undefined;

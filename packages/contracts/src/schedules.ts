@@ -16,7 +16,8 @@ export interface ListedSchedule {
   readonly runAt?: number | undefined;
   readonly intervalMs?: number | undefined;
   readonly timezone?: string | undefined;
-  /** When an interval schedule that is on starts next. */
+  readonly lastRunAt?: number | undefined;
+  /** When a one-time or interval schedule that is on starts next. */
   readonly nextRunAt?: number | undefined;
 }
 
@@ -41,12 +42,14 @@ export function formatEveryInterval(intervalMs: number): string {
 
 /** When a schedule runs, in the time zone of whoever reads it. A cron line goes by its own. */
 export function scheduleTimeText(schedule: ListedSchedule, defaultTimeZone?: string): string {
+  const timeText = (at: number, timeStyle: 'short' | 'medium' = 'short'): string => new Date(at).toLocaleString(undefined, { dateStyle: 'short', timeStyle });
   if (schedule.kind === 'at') {
-    return schedule.runAt === undefined ? 'no time set' : new Date(schedule.runAt).toLocaleString();
+    if (schedule.lastRunAt !== undefined) return `once, ran ${timeText(schedule.lastRunAt)}`;
+    return schedule.runAt === undefined ? 'no time set' : `once, ${timeText(schedule.runAt)}`;
   }
   if (schedule.kind === 'every') {
     if (schedule.intervalMs === undefined || !(schedule.intervalMs > 0)) return 'no interval set';
-    const next = schedule.nextRunAt === undefined ? '' : `, next ${new Date(schedule.nextRunAt).toLocaleString()}`;
+    const next = schedule.nextRunAt === undefined ? '' : `, next ${timeText(schedule.nextRunAt, schedule.intervalMs % 60_000 ? 'medium' : 'short')}`;
     return `every ${formatEveryInterval(schedule.intervalMs)}${next}`;
   }
   const timeZone = schedule.timezone ?? defaultTimeZone;

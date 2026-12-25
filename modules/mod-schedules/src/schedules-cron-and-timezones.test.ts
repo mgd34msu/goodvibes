@@ -917,4 +917,36 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       db.close();
     }
   });
+
+  test('a schedule whose clock changes runs each of its times once', async () => {
+    const runsOf = async (cron: string, zone: string, lastSlotKey: string, updatedAt: string, untilAt: string): Promise<string[]> => {
+      const db = new Database(':memory:');
+      const store = new ScheduleStore(db);
+      const { id } = store.create({ name: 'Backup', cron, prompt: 'Back up' });
+      db.query('UPDATE mod_schedules SET last_fired_slot_key = ? WHERE id = ?').run(lastSlotKey, id);
+      const ran: string[] = [];
+      let nowMs = Date.parse(updatedAt);
+      const ticker = new ScheduleTicker(store, {
+        now: () => new Date(nowMs),
+        getTimeZone: () => zone,
+        onDue: () => {
+          ran.push(new Date(nowMs).toISOString().slice(5, 16));
+        },
+      });
+      ticker.start();
+      for (; nowMs < Date.parse(untilAt); nowMs += 30_000) {
+        ticker.tickOnce();
+        await new Promise((done) => setImmediate(done));
+      }
+      ticker.stop();
+      db.close();
+      return ran;
+    };
+
+    // Daily at 9:00, last run by UTC
+    expect(await runsOf('0 9 * * *', 'America/New_York', '2027-01-12T09:00@UTC', '2027-01-12T10:00:00Z', '2027-01-14T00:00:00Z')).toEqual(['01-13T14:00']);
+    expect(await runsOf('0 9 * * *', 'Asia/Tokyo', '2027-01-11T09:00@UTC', '2027-01-12T06:00:00Z', '2027-01-14T00:01:00Z')).toEqual(['01-12T06:00', '01-13T00:00', '01-14T00:00']);
+    // Hourly: the clocks differ by more than the hour between two runs
+    expect(await runsOf('0 * * * *', 'America/New_York', '2027-01-12T09:00@UTC', '2027-01-12T09:20:00Z', '2027-01-12T12:01:00Z')).toEqual(['01-12T10:00', '01-12T11:00', '01-12T12:00']);
+  });
 });

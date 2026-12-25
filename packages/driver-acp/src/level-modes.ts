@@ -98,7 +98,7 @@ const MODE_LEVELS: ReadonlyArray<readonly [RegExp, AutonomyLevel]> = [
 
 /**
  * The lowest level that allows as much as this mode of an agent. `own` is the mode it is in by itself.
- * One with a name that says nothing counts from High on, where GoodVibes answers every request with yes.
+ * One with a name that says nothing counts from High on, where GoodVibes approves every request.
  */
 export function acpModeLevel(mode: string, own: string | undefined): AutonomyLevel | undefined {
   if (PLANS.test(mode)) return undefined;

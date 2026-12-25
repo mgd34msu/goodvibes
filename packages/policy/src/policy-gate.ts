@@ -593,7 +593,7 @@ export class PolicyGate {
       if (rule.scope === 'session' && rule.sessionId !== req.sessionId && rule.sessionId !== req.userSessionId) return false;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) return false;
       if (action === 'deny') return true;
-      // Up to 4.3.0 a lasting yes to reading one key file was saved like this as well, but without `covers`.
+      // Up to 4.3.0 allowing one key file to be read for good was saved like this as well, but without `covers`.
       return (req.riskClass !== 'read' || rule.covers !== undefined) && !hasMalformedRawInputCommands(req.rawInput, req.toolName);
     });
   }

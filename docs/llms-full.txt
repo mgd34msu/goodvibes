@@ -986,7 +986,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |
 | `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines |
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
-| `mod-payments` | `@goodvibes/mod-payments` | Tokenized-only payment workflows (never stores raw PAN/CVV) |
+| `mod-payments` | `@goodvibes/mod-payments` | Purchases with your approval; card numbers kept in the encrypted vault, the CVV never stored |
 
 #### Your Account on Chat Channels
 
@@ -1402,7 +1402,7 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
   - `log`: `local` + `export` (used for traces and `support-bundle`).
   - `telemetry`: Metadata and counters only (withholds free-text content).
 - **GoodVibes' own keys**: Error texts of services GoodVibes calls with a stored key never show that key, and the vault never hands a stored value to the agent.
-- **Tokenized Payments (`mod-payments`)**: Stores tokenized payment references only — never raw PAN or CVV values.
+- **Payment Cards (`mod-payments`)**: The number of a card you store is kept only in the encrypted vault, and is never shown to the agent or a decision model. The CVV is held in memory for one purchase and never stored. Lists show the last four digits.
 
 ### Write-Only Encrypted Vault & OS Keychain Custody (`@goodvibes/secrets`)
 

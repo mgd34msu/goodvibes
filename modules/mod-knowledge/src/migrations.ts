@@ -84,6 +84,15 @@ const MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL = `
 const ALIAS_ROWS_SQL = 'SELECT alias_norm, space, alias_display FROM mod_knowledge_aliases ORDER BY created_at, rowid';
 const RENAME_ALIAS_SQL = 'UPDATE OR REPLACE mod_knowledge_aliases SET alias_norm = ? WHERE space = ? AND alias_norm = ?';
 
+/** The aliases as they were typed stay; what they are found by is worked out anew. */
+function findAliasesByTheirName(db: Database): void {
+  const rename = db.query<undefined, [string, string, string]>(RENAME_ALIAS_SQL);
+  for (const row of db.query<{ alias_norm: string; space: string; alias_display: string }, []>(ALIAS_ROWS_SQL).all()) {
+    const norm = normalizeAlias(row.alias_display);
+    if (norm && norm !== row.alias_norm) rename.run(norm, row.space, row.alias_norm);
+  }
+}
+
 export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -117,12 +126,13 @@ export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
     version: 3,
     name: 'mod_knowledge_v3_aliases_in_every_language',
     checksumSource: `alias_norm := letters and digits of any language in alias_display; newest wins\n${ALIAS_ROWS_SQL}\n${RENAME_ALIAS_SQL}`,
-    up(db: Database): void {
-      const rename = db.query<undefined, [string, string, string]>(RENAME_ALIAS_SQL);
-      for (const row of db.query<{ alias_norm: string; space: string; alias_display: string }, []>(ALIAS_ROWS_SQL).all()) {
-        const norm = normalizeAlias(row.alias_display);
-        if (norm && norm !== row.alias_norm) rename.run(norm, row.space, row.alias_norm);
-      }
-    },
+    up: findAliasesByTheirName,
+  },
+  {
+    // "C++" and "C#" were stored as "c".
+    version: 4,
+    name: 'mod_knowledge_v4_signs_in_aliases',
+    checksumSource: `alias_norm := the words of alias_display with their signs; newest wins\n${ALIAS_ROWS_SQL}\n${RENAME_ALIAS_SQL}`,
+    up: findAliasesByTheirName,
   },
 ];

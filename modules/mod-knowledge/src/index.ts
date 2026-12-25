@@ -8,7 +8,7 @@ import {
   unrefTimer,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { normalizeAlias } from './alias.ts';
+import { hasSignInName, normalizeAlias } from './alias.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
@@ -1043,7 +1043,8 @@ export class KnowledgeGraphStore {
     const candidates = this.search(input.name, space, 12);
     const wanted = titleKey(input.name);
     const exact = candidates.find((c) => titleKey(c.title) === wanted)
-      ?? candidates.find((c) => normalizeAlias(c.title) === norm || normalizeAlias(c.slug) === norm);
+      ?? candidates.find((c) => normalizeAlias(c.title) === norm
+        || (normalizeAlias(c.slug) === norm && !(hasSignInName(c.title) && c.slug === toSlug(c.title))));
     if (exact) return { resolved: true, via: 'exact-title', node: exact, confidence: 1 };
 
     // 3. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline

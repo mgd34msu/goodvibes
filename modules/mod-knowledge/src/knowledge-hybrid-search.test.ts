@@ -56,6 +56,17 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     expect(resolved.resolved).toBe(true);
     expect(resolved.node?.id).toBe(n1.id);
     expect(resolved.via).toBe('alias-table');
+
+    // Names that differ in a sign do not overwrite each other.
+    const signs = ['C', 'C++', 'C#', ':)'];
+    for (const name of signs) {
+      const node = store.upsertNode({ space: 'signs', title: `About ${name}`, body: 'text' });
+      store.addAlias({ space: 'signs', alias: name, canonicalNodeId: node.id });
+    }
+    for (const name of signs) {
+      const found = await store.resolveAlias({ name: name.toLowerCase(), space: 'signs' });
+      expect(found.node?.title).toBe(`About ${name}`);
+    }
     db.close();
   });
 

@@ -41,6 +41,7 @@ import { accountEnv, AccountUnavailableError, expandHome, type AccountStart, typ
 import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { accountFolders, conversationPlace, type AccountFolders, type AccountPlace } from './account-folders.ts';
+import { programProfileId } from './turn-driver.ts';
 
 const PATH_FIELD = 'path';
 
@@ -182,6 +183,7 @@ export class ProgramAccounts {
       name: this.nameOf(ref),
       ...(color ? { color } : {}),
       isOn: isOff !== true,
+      ...((programProfileId(this.deps.sink, ref.driverId, ref.acpAgentId) ?? FIRST_ACCOUNT) === ref.id ? { isInUse: true } : {}),
       ...(projects && Object.keys(projects).length > 0 ? { projects } : {}),
       fields: fields ?? {},
       storedFields: Object.keys(storedFields ?? {}),
@@ -199,6 +201,11 @@ export class ProgramAccounts {
       ...(conversations ? { conversations } : {}),
       running: this.deps.running(ref),
     };
+  }
+
+  /** Another account was picked for new conversations. */
+  announce(): void {
+    this.deps.changed();
   }
 
   noteWarnings(ref: AccountRef, warnings: readonly string[]): void {

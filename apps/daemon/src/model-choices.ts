@@ -10,6 +10,8 @@ import {
   droppedLine,
   findOption,
   findProgramModel,
+  HISTORY_AS_TEXT,
+  historyBudget,
   LARGE_CONTEXT,
   LEFT_TO_PROGRAM,
   namedOption,
@@ -161,6 +163,13 @@ export class ModelChoices {
       entry.model === bareModel(model) ? { ...entry, options: entry.options.filter(isLeft) } : entry));
     const list = this.listOf(program);
     return droppedLine(this.nameOf(program, model), gone.map((value) => valueInWords(namedOption(list, model, value.id), value)), why);
+  }
+
+  /** How much of the conversation goes along as text when a program did not hold it. */
+  historyTokens(session: SessionRecord): number {
+    const program = this.programOf(session);
+    const model = program.driverId === 'native' ? undefined : findProgramModel(this.listOf(program).models, session.model);
+    return historyBudget(this.sink.getSetting<unknown>(HISTORY_AS_TEXT.key, null), model?.contextWindow);
   }
 
   programOf(session: SessionRecord): Program {

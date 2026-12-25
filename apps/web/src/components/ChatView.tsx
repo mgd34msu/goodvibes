@@ -27,6 +27,7 @@ import {
   type ClientRuntimeState,
   type GoodVibesClient,
   type ProgramAccountRef,
+  type ProgramChoice,
 } from '@goodvibes/client-runtime';
 import {
   acpSelection,
@@ -57,6 +58,7 @@ import { useChatScroll } from '../lib/chat-scroll.ts';
 import {
   ClientStore,
   useBackgroundWorkLine,
+  useClientStore,
   useConnectionState,
   useDriverState,
   useHasCursor,
@@ -96,9 +98,12 @@ import {
   reconcileTurnFailures,
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
+import { useConversationAccounts } from '../lib/use-conversation-accounts.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
+import { AccountMark } from './AccountParts.tsx';
+import { AccountTrouble } from './AccountTrouble.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
@@ -269,6 +274,7 @@ export function ChatView(props: {
   const storeDrivers = useDriverState(effectiveStore);
   const { autonomyLevel: storeAutonomyLevel } = usePermissionState(effectiveStore);
   const storeApprovals = usePendingApprovals(effectiveStore);
+  const storeAccounts = useClientStore(effectiveStore, (known) => known.programAccounts);
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
@@ -1266,13 +1272,43 @@ export function ChatView(props: {
   const selectedAcpAgentId = useMemo(() => {
     return activeDriverId === 'acp' ? acpSelection(activeSession?.model).acpAgentId ?? '' : '';
   }, [activeDriverId, activeSession?.model]);
-  const programName = selectedAcpAgentId
+  const programAccounts = useConversationAccounts({
+    client,
+    live: stateProp ? stateProp.programAccounts : storeAccounts,
+    session: activeSession,
+    driverId: activeDriverId,
+    acpAgentId: selectedAcpAgentId || undefined,
+    projectId: activeSession?.projectId,
+    hasBegun: !isNewChat,
+    isChoosing: modelPickerOpen,
+  });
+  const programName = programAccounts.name ?? (selectedAcpAgentId
     ? acpAgents.find((agent) => agent.id === selectedAcpAgentId)?.displayName ?? selectedAcpAgentId
-    : PROGRAM_NAMES[activeDriverId];
+    : PROGRAM_NAMES[activeDriverId]);
+  const currentAccount = programAccounts.choices.find(({ isCurrent }) => isCurrent);
+  const program: ProgramChoice = {
+    driverId: activeDriverId,
+    acpAgentId: selectedAcpAgentId || undefined,
+    accountId: programAccounts.accountId,
+  };
+  const chooseModel = async (modelId: string | undefined, accountId: string | undefined): Promise<void> => {
+    const sid = activeSessionId ?? await onEnsureSession();
+    if (!sid || !client) return;
+    try {
+      const notice = await chooseProgramModel(callWithStepUp, sid, { ...program, accountId }, modelId, program.accountId);
+      const name = programAccounts.choices.find(({ account }) => account.id === accountId)?.account.name ?? programName;
+      const isOther = accountId !== program.accountId;
+      onNotify(modelId ? `Model set to ${modelId}${isOther ? ` with ${name}` : ''}` : `${name} uses its own default model`, 'success');
+      if (notice) onNotify(notice);
+    } catch (err) { notifyRpcErr(err); }
+  };
+  const goOnWith = (accountId: string): void => {
+    if (activeSessionId) void callWithStepUp('session.update', { sessionId: activeSessionId, accountId }).catch(notifyRpcErr);
+  };
   const modelOptions = useModelOptions({
     client,
     session: activeSession,
-    program: { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined },
+    program,
     programName,
     autonomyLevel,
     message: composer,
@@ -1319,8 +1355,10 @@ export function ChatView(props: {
 
   const signInToProgram = (): void => {
     if (activeDriverId === 'native') onOpenSettings('providers');
-    else setSignInAccount({ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined });
+    else signInTo(program.accountId);
   };
+  const signInTo = (profileId: string | undefined): void =>
+    setSignInAccount({ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined, profileId });
 
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
@@ -1641,6 +1679,16 @@ export function ChatView(props: {
         })()}
       </div>
       </section>
+
+      {programAccounts.trouble && (
+        <AccountTrouble
+          trouble={programAccounts.trouble}
+          choices={programAccounts.choices}
+          onGoOn={goOnWith}
+          onChoose={() => setModelPickerOpen(true)}
+          onOpenSettings={() => onOpenSettings('providers')}
+        />
+      )}
 
       {sentWhileEditingDraft && (
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
@@ -2217,6 +2265,7 @@ export function ChatView(props: {
                   : `Model: ${acpSelection(activeSession?.model).model || `${programName}'s own default`}`}
                 onClick={() => setModelPickerOpen(true)}
               >
+                <AccountMark mark={currentAccount?.mark} color={currentAccount?.account.color} />
                 <span className="gv-truncate" style={{ maxWidth: 165 }}>{shortModelLabel}</span>
                 {optionsView && (optionsView.summary || optionsView.isFast) && (
                   <span className="gv-model-options-inline">
@@ -2307,29 +2356,19 @@ export function ChatView(props: {
         <Suspense fallback={null}>
           <ProgramModelPicker
             client={client}
-            program={{ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined }}
+            program={program}
+            accounts={programAccounts.choices}
             programName={programName}
             currentModel={activeSession?.model}
             onClose={() => setModelPickerOpen(false)}
-            onSelectModel={(modelId) => {
-              const program = { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined };
-              void (async () => {
-                const sid = activeSessionId ?? await onEnsureSession();
-                if (!sid || !client) return;
-                try {
-                  const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId);
-                  onNotify(modelId ? `Model set to ${modelId}` : `${programName} uses its own default model`, 'success');
-                  if (notice) onNotify(notice);
-                } catch (err) { notifyRpcErr(err); }
-              })();
-            }}
+            onSelectModel={(modelId, accountId) => void chooseModel(modelId, accountId)}
             options={optionsView}
             onChooseOption={modelOptions.choose}
             onOpenOptions={() => {
               setModelPickerOpen(false);
               setOptionsOpen(true);
             }}
-            onSignIn={signInToProgram}
+            onSignIn={signInTo}
           />
         </Suspense>
       )}

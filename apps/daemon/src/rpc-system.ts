@@ -10,6 +10,8 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   getAutonomyLevelSpec,
+  HISTORY_AS_TEXT,
+  isHistoryTokens,
   isProgramChoiceKey,
   parseAutonomyLevel,
   PermissionModeSchema,
@@ -1288,11 +1290,16 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
-        syncClusterSetting(p.key, nextDefault);
+        // The accounts are those of this computer, and another one of the group has its own.
+        if (p.key.endsWith('.account')) daemon.programAccounts.announce();
+        else syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
       if (PROGRAM_SWITCHES.some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
+      }
+      if (p.key === HISTORY_AS_TEXT.key && p.value !== null && !isHistoryTokens(p.value)) {
+        throw new Error(`${p.key} must be a whole number from ${HISTORY_AS_TEXT.least} to ${HISTORY_AS_TEXT.most}`);
       }
       if (p.key === 'model.reasoningEffort') {
         const parsed = ReasoningEffortSchema.safeParse(p.value);

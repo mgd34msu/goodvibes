@@ -51,6 +51,7 @@ export const FROZEN_UI_PLANNED_METHODS: ReadonlySet<string> = new Set([]);
 export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'acp.agents.install': 'ui',
   'acp.agents.list': 'ui',
+  'acp.agents.public': 'ui',
   'acp.agents.remove': 'ui',
   'approval.resolve': 'ui',
   'auth.deviceFlow.poll': 'ui',

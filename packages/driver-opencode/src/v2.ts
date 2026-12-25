@@ -47,6 +47,7 @@ import {
   sendOpenCodeReply,
   sortOpenCodeModels,
   splitOpenCodeModel,
+  contextWindowOf,
   variantOption,
   type OpenCodePolicy,
   type OpenCodeServer,
@@ -207,6 +208,7 @@ export async function listOpenCodeV2Models(server: OpenCodeServer, directory: st
       displayName: words(model['name']) ?? id,
       providerId,
       ...(providerName ? { providerName } : {}),
+      ...contextWindowOf(model),
       options: variantOption((Array.isArray(model['variants']) ? model['variants'] : [])
         .flatMap((variant: unknown) => words(record(variant)['id']) ?? [])),
     }];

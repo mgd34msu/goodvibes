@@ -6,7 +6,6 @@ import {
   cancelProgramSignIn,
   chooseForProgramServer,
   followProgramSignIn,
-  listProgramAccounts,
   loadProgramAccount,
   programAccountKey,
   signOutOfProgram,
@@ -20,7 +19,6 @@ import {
   isSignInLink,
   isSignInOver,
   programAccountLine,
-  type DriverId,
   type ProgramAccountStatus,
   type ProgramSignIn,
   type SignInAnswer,
@@ -338,12 +336,20 @@ export function ProgramAccountCard(props: {
   readonly onNotify: Notify;
   /** Without it a program that is not installed is left out. */
   readonly showsAbsent?: boolean | undefined;
+  /** The ways to sign in are shown at once. */
+  readonly beginsWithSignIn?: boolean | undefined;
   readonly onSignedIn?: (() => void) | undefined;
+  readonly onStatus?: ((status: ProgramAccountStatus) => void) | undefined;
+  /** What tells the account from others of the program. */
+  readonly mark?: ReactNode;
+  readonly controls?: ReactNode;
+  /** Below the account: what else there is to say about it. */
+  readonly children?: ReactNode;
 }) {
   const { client, account, onNotify } = props;
   const [status, setStatus] = useState<ProgramAccountStatus>();
   const [loadProblem, setLoadProblem] = useState<string>();
-  const [showsMethods, setShowsMethods] = useState(false);
+  const [showsMethods, setShowsMethods] = useState(props.beginsWithSignIn === true);
   const [showsEmail, setShowsEmail] = useState(false);
   const [asksSignOut, setAsksSignOut] = useState(false);
   const shownClient = useRef<GoodVibesClient | null>(null);
@@ -355,6 +361,7 @@ export function ProgramAccountCard(props: {
       if (shownClient.current !== client) return undefined;
       setStatus(read);
       setLoadProblem(undefined);
+      props.onStatus?.(read);
       return read;
     } catch (err) {
       if (shownClient.current === client) setLoadProblem(errMsg(err));
@@ -378,7 +385,7 @@ export function ProgramAccountCard(props: {
     shownClient.current = client;
     void loadAndFollow();
     return () => { shownClient.current = null; };
-  }, [client, programAccountKey(account), account.profileId]);
+  }, [client, programAccountKey(account)]);
 
   if (!status) {
     if (!loadProblem && !props.showsAbsent) return null;
@@ -421,12 +428,12 @@ export function ProgramAccountCard(props: {
     <div className="gv-card">
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div style={{ minWidth: 0 }}>
-          <strong>{name}</strong>
+          <span className="gv-row">{props.mark}<strong>{name}</strong></span>
           <div className="gv-muted" style={{ fontSize: 11 }}>
-            {saysMore && line}
+            {[saysMore ? line : '', status.version ?? ''].filter(Boolean).join(' · ')}
             {status.email && (
               <>
-                {saysMore && ' · '}
+                {(saysMore || status.version) && ' · '}
                 <button
                   type="button"
                   aria-expanded={showsEmail}
@@ -455,6 +462,7 @@ export function ProgramAccountCard(props: {
               {flow.isStarting ? 'Starting…' : isSignedIn ? 'Change account' : 'Sign in'}
             </button>
           )}
+          {props.controls}
         </div>
       </div>
       {showsMethods && !isRunning && (
@@ -485,6 +493,7 @@ export function ProgramAccountCard(props: {
           <button type="button" className="gv-btn" onClick={() => void allowServer(server)}>Use it again</button>
         </div>
       ))}
+      {props.children}
       <ConfirmDialog
         open={asksSignOut}
         title={`Sign out of ${name}`}
@@ -494,32 +503,6 @@ export function ProgramAccountCard(props: {
         onCancel={() => setAsksSignOut(false)}
       />
     </div>
-  );
-}
-
-/** The accounts of every outside program that is installed on this host. */
-export function ProgramAccounts(props: {
-  readonly client: GoodVibesClient;
-  readonly drivers: readonly { readonly id: DriverId }[];
-  readonly onNotify: Notify;
-}) {
-  const { client, onNotify } = props;
-  const [accounts, setAccounts] = useState<readonly ProgramAccountRef[]>([]);
-  const ids = props.drivers.map(({ id }) => id).join(' ');
-  useEffect(() => {
-    let isCurrent = true;
-    void listProgramAccounts(programCallOf(client), props.drivers).then(
-      (read) => { if (isCurrent) setAccounts(read); },
-      (err: unknown) => { if (isCurrent) onNotify(errMsg(err), 'error'); },
-    );
-    return () => { isCurrent = false; };
-  }, [client, ids]);
-  return (
-    <>
-      {accounts.map((account) => (
-        <ProgramAccountCard key={programAccountKey(account)} client={client} account={account} onNotify={onNotify} />
-      ))}
-    </>
   );
 }
 

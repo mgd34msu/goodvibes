@@ -396,11 +396,12 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
             value={acpCommand}
             onChange={(e) => setAcpCommand(e.target.value)}
           />
-          <input
+          <textarea
             className="gv-input gv-mono"
-            style={{ width: 150 }}
-            aria-label="ACP agent arguments"
-            placeholder="Args (space-sep)"
+            style={{ width: 180 }}
+            rows={2}
+            aria-label="ACP agent arguments, one per line"
+            placeholder="Arguments, one per line"
             value={acpArgs}
             onChange={(e) => setAcpArgs(e.target.value)}
           />
@@ -421,7 +422,7 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
               const req = hostGuard.capture();
               const trimmedId = acpId.trim();
               const trimmedRegistryUrl = acpSourceUrl.trim();
-              const argsList = acpArgs.trim() ? acpArgs.trim().split(/\s+/).filter(Boolean) : [];
+              const argsList = acpArgs.split(/\r?\n/).filter((line) => line !== '');
               const installPayload = trimmedRegistryUrl
                 ? {
                     registryUrl: trimmedRegistryUrl,

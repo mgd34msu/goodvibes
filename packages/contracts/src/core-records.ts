@@ -307,6 +307,7 @@ export const ProgramAccountSettingsSchema = z.object({
   name: z.string(),
   color: z.string().optional(),
   isOn: z.boolean(),
+  isInUse: z.boolean().optional(),
   projects: z.record(z.string(), z.boolean()).optional(),
   fields: z.record(z.string(), z.string()),
   storedFields: z.array(z.string()).readonly(),

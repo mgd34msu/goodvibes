@@ -357,6 +357,7 @@ export class ClaudeConversation implements DriverSession {
   private appliedTitle: string | undefined;
   /** What a new conversation is told, should this one turn out to be gone. */
   private readonly history: NonNullable<DriverSessionOptions['history']>[number][] = [];
+  private readonly historyTokens: number | undefined;
   private handoffPrefix: string;
 
   private model: string | undefined;
@@ -405,7 +406,8 @@ export class ClaudeConversation implements DriverSession {
     this.chosen = session;
     this.history.push(...(session.history ?? []));
     // A reopened conversation already holds the history.
-    this.handoffPrefix = isReopened ? '' : formatHandoffPrefix({ history: session.history });
+    this.historyTokens = session.historyTokens;
+    this.handoffPrefix = isReopened ? '' : formatHandoffPrefix({ history: session.history, historyTokens: this.historyTokens });
   }
 
   // A program that ends is started again for the next turn, so the session stays usable until stopped.
@@ -1407,7 +1409,7 @@ export class ClaudeConversation implements DriverSession {
     this.budget = new ClaudeAttachmentBudget();
     this.lastTotalCostUsd = 0;
     isolated(() => { turn.callbacks.onStartedAnew?.(); });
-    this.handoffPrefix = formatHandoffPrefix({ history: this.history });
+    this.handoffPrefix = formatHandoffPrefix({ history: this.history, historyTokens: this.historyTokens });
     if (this.running) this.recycle(this.running);
     turn.running = null;
     turn.promptWritten = false;

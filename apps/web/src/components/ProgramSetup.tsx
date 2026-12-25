@@ -25,6 +25,8 @@ export interface ProgramSetups {
 export function useProgramSetups(input: {
   readonly client: GoodVibesClient | null;
   readonly isShown: boolean;
+  /** Without it, all programs. */
+  readonly driverId?: DriverId | undefined;
   /** For what changes the machine: asks to confirm a sign-in when the host wants that. */
   readonly callWithStepUp: ProgramRpcCall;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -65,7 +67,7 @@ export function useProgramSetups(input: {
   const read = async (): Promise<void> => {
     const open = page.current;
     if (!open) return;
-    const programs = await loadProgramSetups((method, params, options) => open.client.call(method, params, options));
+    const programs = await loadProgramSetups((method, params, options) => open.client.call(method, params, options), input.driverId);
     if (page.current !== open) return;
     setSetups(new Map(programs.map((setup) => [setup.driverId, setup])));
     for (const setup of programs) if (setup.job?.status === 'running') void follow(setup);

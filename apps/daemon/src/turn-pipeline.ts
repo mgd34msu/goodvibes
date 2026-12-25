@@ -24,6 +24,7 @@ import {
   doneOrAborted,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
+  newestWithin,
   hasHarnessWritePayload,
   hasRawInputCommandPayload,
   noteMessage,
@@ -1753,7 +1754,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const withFiles = driver.id === 'native' ? withAttachedTexts : withEarlierFiles;
-          const slicedRecords = await Promise.all(allPriorRecords.slice(-40).map((m) => withFiles(dataDir, ctx.session.id, m)));
+          const historyTokens = driver.id === 'native' ? undefined : modelChoices.historyTokens(ctx.session);
+          const firstRecord = historyTokens === undefined ? -40 : newestWithin(allPriorRecords, historyTokens).from;
+          const slicedRecords = await Promise.all(allPriorRecords.slice(firstRecord).map((m) => withFiles(dataDir, ctx.session.id, m)));
           const fullNonSystemRecords = allPriorRecords.filter((m) => m.role !== 'system');
           const priorMessages: Array<
             Omit<NativePriorHistoryMessage, 'role'> & { readonly role: 'user' | 'assistant' | 'system' }
@@ -1875,7 +1878,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
               ...(mcpServers.length > 0 ? { mcpServers } : {}),
               ...(leftOutServers.length > 0 ? { leftOutServers } : {}),
-              ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
+              ...(priorMessages.length > 0 ? { history: priorMessages, historyTokens } : {}),
               startSignal: ctx.signal,
             });
             const started = await new Promise<DriverSession>((resolveStart, rejectStart) => {
@@ -2285,7 +2288,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   .map((m) => withEarlierFiles(dataDir, ctx.session.id, m)));
             const catchUp = formatHandoffPrefix({
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
-              ...(since.some((m) => m.role === 'user') ? { history: since } : {}),
+              ...(since.some((m) => m.role === 'user') ? { history: since, historyTokens: modelChoices.historyTokens(ctx.session) } : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
             const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments);

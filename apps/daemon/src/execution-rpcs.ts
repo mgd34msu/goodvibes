@@ -3,8 +3,10 @@ import { basename, resolve } from 'node:path';
 import { z } from 'zod';
 import {
   holdsOnlyStarted,
+  PUBLIC_AGENTS_URL,
   type ModuleContext,
   type PermissionMode,
+  type PublicAgent,
   type RiskClass,
   type SessionRecord,
   type SessionWorkspaceRoot,
@@ -488,6 +490,27 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const persisted = sink.listAcpAgents(false);
       const presets = discoverAcpPresets();
       return { agents, persisted, presets };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'acp.agents.public',
+    riskClass: 'read',
+    description: 'The agents on the public list of ACP, and how each would be started',
+    inputSchema: z.object({}).optional(),
+    handler: async (): Promise<{ readonly agents: readonly PublicAgent[] }> => {
+      const { accepted, rejected } = await requireExecution().acpRegistry.fetchRegistryManifest(PUBLIC_AGENTS_URL, { registerAccepted: false });
+      return {
+        agents: [
+          ...accepted.map(({ id, displayName, description, binary, args }) => ({
+            id,
+            name: displayName,
+            ...(description ? { description } : {}),
+            command: [binary, ...args].join(' '),
+          })),
+          ...rejected.map(({ id, reason }) => ({ id, name: id, note: reason })),
+        ],
+      };
     },
   });
 

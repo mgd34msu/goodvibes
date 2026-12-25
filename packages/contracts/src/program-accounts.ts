@@ -55,6 +55,8 @@ export interface ProgramAccountSettings extends AccountRef {
   readonly name: string;
   readonly color?: string | undefined;
   readonly isOn: boolean;
+  /** New conversations with the program begin with it. */
+  readonly isInUse?: boolean | undefined;
   /** Projects in which it is always on or always off, by their id. */
   readonly projects?: Readonly<Record<string, boolean>> | undefined;
   readonly fields: Readonly<Record<string, string>>;
@@ -82,6 +84,19 @@ export interface ProgramAccountList {
   readonly machine: string;
   /** At how many tokens each Claude Code account shortens a conversation now; an account that leaves it to Claude Code is missing. */
   readonly shortening: Readonly<Record<string, number | 'off'>>;
+}
+
+/** The list the makers of ACP keep of the agents that speak it. */
+export const PUBLIC_AGENTS_URL = 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json';
+
+export interface PublicAgent {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  /** How it would be started; nothing when GoodVibes cannot add it. */
+  readonly command?: string | undefined;
+  /** Why it cannot be added from the list. */
+  readonly note?: string | undefined;
 }
 
 /** What a client changes. Everything left out stays as it is. */

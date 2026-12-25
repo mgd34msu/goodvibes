@@ -1697,6 +1697,7 @@ export class AcpAgentDriver implements AgentDriver {
         handoffPrefix = formatHandoffPrefix({
           systemPrompt: hasInstructions ? undefined : sessionOpts.systemPrompt,
           history: sessionOpts.history,
+          historyTokens: sessionOpts.historyTokens,
         });
         startedAnew = sessionOpts.resumeSessionId !== undefined;
       }

@@ -788,6 +788,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'session.branch.switch': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'session.branch.summarize': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'acp.agents.list': SCOPED_READ_FORBIDDEN,
+  'acp.agents.public': SCOPED_READ_FORBIDDEN,
   'acp.agents.install': ADMIN_FORBIDDEN_RELAY,
   'acp.agents.remove': ADMIN_FORBIDDEN_RELAY,
   'providers.credentials.list': ADMIN_FORBIDDEN_RELAY,

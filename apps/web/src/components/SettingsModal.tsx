@@ -32,7 +32,7 @@ import { AutonomySlider } from './AutonomySlider.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
-import { ProgramAccounts } from './ProgramSignIn.tsx';
+import { ProgramAccounts } from './ProgramAccounts.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
@@ -429,6 +429,8 @@ export function SettingsModal(props: {
   }, [open, client, state.connection, activeSessionId]);
 
   if (!open) return null;
+  const activeProjectId = state.sessions.find(({ id }) => id === activeSessionId)?.projectId;
+  const activeProject = state.projects.find(({ id }) => id === activeProjectId);
 
   const q = search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
@@ -861,7 +863,7 @@ export function SettingsModal(props: {
                     <span className="gv-muted" style={{ fontSize: 12 }}>
                       Programs sign in by themselves and keep the sign-in. GoodVibes does not read it.
                     </span>
-                    <ProgramAccounts client={client} drivers={state.drivers} onNotify={onNotify} />
+                    <ProgramAccounts client={client} live={state.programAccounts} project={activeProject} onNotify={onNotify} />
                   </>
                 )}
                 <div className="gv-card">

@@ -111,6 +111,28 @@ export const LOOK_FOR_UPDATES: ProgramSwitch = {
 /** What the settings let the user turn on and off for the outside programs. */
 export const PROGRAM_SWITCHES: readonly ProgramSwitch[] = [CONTINUE_AFTER_RESTART, SUGGEST_NEXT_MESSAGE, LOOK_FOR_UPDATES];
 
+/** How much of a conversation a program gets that did not hold it itself. */
+export const HISTORY_AS_TEXT = {
+  key: 'drivers.historyTokens',
+  label: 'Conversation handed to another program',
+  description: 'When a conversation goes on with a program or account that did not hold it, its newest messages go along as text, up to this many tokens.',
+  initial: 16_000,
+  least: 1_024,
+  most: 64_000,
+} as const;
+const ASSUMED_WINDOW = 128_000;
+const LEAST_RESERVE = 16_000;
+
+export function isHistoryTokens(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= HISTORY_AS_TEXT.least && value <= HISTORY_AS_TEXT.most;
+}
+
+/** The tokens of `HISTORY_AS_TEXT` that fit a model beside the work it still has to do. */
+export function historyBudget(stored: unknown, contextWindow = ASSUMED_WINDOW): number {
+  const reserve = Math.max(LEAST_RESERVE, Math.ceil(contextWindow / 4));
+  return Math.max(0, Math.min(isHistoryTokens(stored) ? stored : HISTORY_AS_TEXT.initial, contextWindow - reserve));
+}
+
 const MAX_NAMED_WORK = 3;
 
 /** The first names of a program's background work and how many more there are; empty when it gave none. */
@@ -195,6 +217,8 @@ export interface ProgramModel {
   /** Whose model it is, for a program that offers models of several providers. */
   readonly providerId?: string | undefined;
   readonly providerName?: string | undefined;
+  /** How many tokens it takes, where the program says so. */
+  readonly contextWindow?: number | undefined;
   /** What can be set for it; missing while the program has not told, because no conversation used the model yet. */
   readonly options?: readonly ModelOption[] | undefined;
 }

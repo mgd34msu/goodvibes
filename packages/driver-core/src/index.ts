@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import { HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
@@ -289,6 +290,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly systemPrompt?: string | undefined;
   readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
+  /** How much of the history goes along as text. */
+  readonly historyTokens?: number | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
   /** MCP servers of the program's own settings that the user does not want in GoodVibes, by name. */
   readonly leftOutServers?: readonly string[] | undefined;
@@ -936,19 +939,40 @@ export function createStderrRingBuffer(maxBytes = 2048): StderrRingBuffer {
  * that do not accept structured message arrays on session creation.
  */
 export function formatHandoffPrefix(
-  sessionOpts: Pick<DriverSessionOptions, 'systemPrompt' | 'history'>,
-  maxChars = 16_000,
+  sessionOpts: Pick<DriverSessionOptions, 'systemPrompt' | 'history' | 'historyTokens'>,
 ): string {
   const sections: string[] = [];
   if (sessionOpts.systemPrompt?.trim()) {
     sections.push(`<system_context>\n${sessionOpts.systemPrompt.trim().slice(0, 6000)}\n</system_context>`);
   }
-  const hist = sessionOpts.history ?? [];
-  if (hist.length > 0) {
-    const recent = hist.slice(-16).map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 1200)}`).join('\n\n');
-    sections.push(`<prior_conversation_handoff>\n${recent.slice(-Math.max(2000, maxChars - 6000))}\n</prior_conversation_handoff>`);
+  const { recent } = newestWithin(sessionOpts.history ?? [], sessionOpts.historyTokens ?? HISTORY_AS_TEXT.initial);
+  if (recent.length > 0) {
+    const text = recent.map(({ role, content }) => `${role.toUpperCase()}: ${content}`).join('\n\n');
+    sections.push(`<prior_conversation_handoff>\n${text}\n</prior_conversation_handoff>`);
   }
   return sections.length > 0 ? `${sections.join('\n\n')}\n\n` : '';
+}
+
+const CHARS_PER_TOKEN = 4;
+/** Less of a message than this tells nothing. */
+const LEAST_CHARS = 200;
+
+/** The newest messages with text that fit, the oldest of them cut at its end. `from`: where in the list they begin. */
+export function newestWithin<M extends { readonly content: string }>(
+  messages: readonly M[],
+  tokens: number,
+): { readonly recent: readonly M[]; readonly from: number } {
+  const recent: M[] = [];
+  let left = tokens * CHARS_PER_TOKEN;
+  let from = messages.length;
+  while (from > 0 && left >= LEAST_CHARS) {
+    from -= 1;
+    const message = messages[from]!;
+    if (!message.content.trim()) continue;
+    recent.unshift(message.content.length > left ? { ...message, content: `${message.content.slice(0, left)}…` } : message);
+    left -= message.content.length;
+  }
+  return { recent, from };
 }
 
 export const MAX_DRIVER_ERROR_CHARS = 512;

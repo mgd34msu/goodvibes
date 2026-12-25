@@ -764,7 +764,7 @@ function usualSessionBusEnv(
 const KEY_OUT_OF_REACH_HELP = 'Start GoodVibes once from a terminal on your desktop: '
   + 'it then puts the key back into secrets.key, where a service without the keychain can read it.';
 
-function resolveKeyStorageMode(
+export function resolveKeyStorageMode(
   options?: Pick<EncryptedSecretsStoreOptions, 'keyStorage' | 'env'>,
 ): MasterKeyStorageMode {
   if (options?.keyStorage) return options.keyStorage;

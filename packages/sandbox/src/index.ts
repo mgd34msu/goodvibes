@@ -33,6 +33,14 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export {
+  commitHomeReplacement,
+  dropHomeReplacement,
+  finishHomeReplacement,
+  HOME_REPLACEMENT_NAMES,
+  isHomeReplacementReady,
+  prepareHomeReplacement,
+} from './home-replacement.ts';
+export {
   DEFAULT_LOCAL_OPENAI_RUNTIMES,
   discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,

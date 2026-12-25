@@ -7,6 +7,7 @@ export * from './model-options.ts';
 export * from './program-models.ts';
 export * from './program-setups.ts';
 export * from './program-sign-ins.ts';
+export * from './conversation-list.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
 export * from './whole-list.ts';

@@ -6,6 +6,7 @@ import {
   driverSetupKeys,
   filterMcpServers,
   filterProviderModalEntries,
+  keepsConversations,
   resolveModelWorkspaceView,
   type ModelCategoryFilter,
   type ModelGroupBy,
@@ -1114,7 +1115,12 @@ export function handleDriversModalKey(
         actions.setTransientStatus(`Driver switch error: ${err instanceof Error ? err.message : String(err)}`);
       });
   } else if (!ev.ctrl && !ev.alt) {
-    const setup = wm.drivers[wm.selectedIndex]?.setup;
+    const driver = wm.drivers[wm.selectedIndex];
+    if (ev.char === 'o' && driver && keepsConversations(driver)) {
+      void actions.openWorkspaceModal('import', { initialTab: driver.id === 'acp' ? undefined : driver.id });
+      return;
+    }
+    const setup = driver?.setup;
     const change = setup && driverSetupKeys(setup).find(({ key }) => key === ev.char);
     if (!change) return;
     wm.statusNotice = undefined;

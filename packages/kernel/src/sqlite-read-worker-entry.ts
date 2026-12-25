@@ -1,4 +1,5 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
+import { closeSync, fsyncSync, openSync } from 'node:fs';
 import {
   AUTONOMY_LEVELS,
   permissionModeToAutonomyLevel,
@@ -43,6 +44,8 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
+
+const MAX_CHECKPOINT_TIMES = 5;
 
 class WorkerDeadlineError extends Error {
   constructor(operation: string, timeoutMs: number) {
@@ -568,6 +571,35 @@ if (isWorkerRuntime) {
     }
 
     try {
+      if (req.kind === 'syncLog') {
+        // SQLite has its locks on the two other files, so closing this one drops none (see `isGoodVibesDatabaseFile`).
+        const log = openSync(`${req.dbPath}-wal`, 'r+');
+        try {
+          fsyncSync(log);
+        } finally {
+          closeSync(log);
+        }
+        workerPostMessage({ kind: 'syncLog', id: req.id, ok: true });
+        return;
+      }
+      if (req.kind === 'checkpoint') {
+        const writable = new Database(req.dbPath, { readwrite: true });
+        try {
+          writable.exec('PRAGMA checkpoint_fullfsync = ON;');
+          // SQLite begins its log anew only when nothing was added to it meanwhile. The next time there is little left to move.
+          const move = writable.query<{ checkpointed: number }, []>('PRAGMA wal_checkpoint(PASSIVE)');
+          let moved: number | undefined;
+          for (let times = 0; times < MAX_CHECKPOINT_TIMES; times += 1) {
+            const inAll = move.get()?.checkpointed;
+            if (inAll === moved) break;
+            moved = inAll;
+          }
+        } finally {
+          writable.close();
+        }
+        workerPostMessage({ kind: 'checkpoint', id: req.id, ok: true });
+        return;
+      }
       const db = ensureDb(req.dbPath);
       switch (req.kind) {
         case 'search': {

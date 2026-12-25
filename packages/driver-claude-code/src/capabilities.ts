@@ -263,7 +263,13 @@ function claudeModels(raw: unknown, settings: ClaudeSettingsRead): Pick<ClaudeCa
       ...(withBothWindows.has(id) ? [CONTEXT_WINDOWS] : []),
       ...claudeSwitches(model, levels, settings.effective),
     ];
-    return [{ id, displayName: text(model['displayName']) ?? id, options }];
+    const answersAs = text(model['resolvedModel']);
+    return [{
+      id,
+      displayName: text(model['displayName']) ?? id,
+      ...(answersAs !== undefined && answersAs !== id ? { answersAs } : {}),
+      options,
+    }];
   });
   const pointer = text(plainRecords(raw).find(({ value }) => value === 'default')?.['resolvedModel']);
   const standard = pointer === undefined ? undefined : listedClaudeModel(raw, pointer).replace(LARGE_CONTEXT, '');

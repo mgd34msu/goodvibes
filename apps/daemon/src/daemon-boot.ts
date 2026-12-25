@@ -1001,6 +1001,7 @@ export function createDaemonDrivers(deps: {
           capabilities: baseAcpDriver.capabilities,
         };
       },
+      openConversations: async (asked) => acpAccounts.driver(allowed(asked)).openConversations(asked),
       probeModels: async (account = {}) => {
         try {
           const list = await acpAccounts.driver(allowed(account)).probeModels();

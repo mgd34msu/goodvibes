@@ -39,6 +39,7 @@ import {
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
+import { StepwiseWrites } from './stepwise-writes.ts';
 import {
   AUTONOMY_LEVELS,
   permissionModeToAutonomyLevel,
@@ -209,6 +210,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private eventsSincePrune = 0;
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
+  private readonly stepwise: StepwiseWrites;
   private closed = false;
 
   constructor(dbPath: string, options?: EventSinkOptions) {
@@ -280,6 +282,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.readWorker = dbPath !== ':memory:' && this.journalMode === 'wal'
       ? new SqliteReadWorkerClient(dbPath, { timeoutMs: options?.readWorkerTimeoutMs })
       : null;
+    this.stepwise = new StepwiseWrites(this.db, () => this.closed, this.readWorker);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -2183,6 +2186,68 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const insert = this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
       for (const o of outputs) insert.run(sessionId, o.turnId, o.callId, Bun.zstdCompressSync(o.text));
     })();
+  }
+
+  /**
+   * Writes the messages of a session that is not there yet, and what the tools gave back (compressed with
+   * zstd). They can be very many, so other work goes on in between. Nobody is shown them before
+   * `importSession` adds the session; when that does not happen, `clearImport` takes them away. `claim`
+   * notes elsewhere that they are being stored, together with the first of them.
+   */
+  async storeAhead(
+    sessionId: string,
+    messages: readonly MessageRecord[],
+    toolOutputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly body: Uint8Array }>,
+    claim: () => void,
+  ): Promise<void> {
+    const insertOutput = this.db.query('INSERT INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
+    const storeMessage = (message: MessageRecord): void => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt);
+    await this.stepwise.run((function* () {
+      claim();
+      for (const message of messages) yield storeMessage(message);
+      for (const { turnId, callId, body } of toolOutputs) yield void insertOutput.run(sessionId, turnId, callId, body);
+    })());
+  }
+
+  /**
+   * Adds a session whose messages are stored already. Clients are told of the session; its messages they
+   * read when it is opened. `alongside` writes what belongs to it elsewhere; when it throws, there is no
+   * session.
+   */
+  importSession(
+    imported: {
+      /** Given when the session's project is new. */
+      readonly project?: ProjectRecord | undefined;
+      readonly session: SessionRecord;
+      readonly note?: SessionNote | undefined;
+    },
+    alongside: () => void,
+  ): void {
+    if (this.closed) throw new Error('EventSink is closed');
+    this.flushStreamingDeltas();
+    const { project, session, note } = imported;
+    this.commitRaw(
+      [
+        ...(project ? [{ event: { type: 'project.upserted' as const, project } }] : []),
+        { event: { type: 'session.created', session }, sessionId: session.id },
+      ],
+      [],
+      undefined,
+      () => {
+        if (note) this.applyProjection({ type: 'session.noted', note }, note.createdAt);
+        alongside();
+      },
+    );
+  }
+
+  /** Takes away what `storeAhead` has written for a session that was never added. */
+  async clearImport(sessionId: string): Promise<void> {
+    const removals = (['messages', 'tool_outputs'] as const).map((table) => this.db.query(
+      `DELETE FROM ${table} WHERE rowid = (SELECT rowid FROM ${table} WHERE session_id = ?1 LIMIT 1) AND ?1 NOT IN (SELECT id FROM sessions)`,
+    ));
+    await this.stepwise.run((function* () {
+      for (const removeOne of removals) while (removeOne.run(sessionId).changes > 0) yield;
+    })());
   }
 
   /** Give a session's copy the tool outputs of the turns it was copied with. */

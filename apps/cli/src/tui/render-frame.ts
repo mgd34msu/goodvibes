@@ -32,6 +32,7 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
+import { buildImportModal } from './modals/import-conversations.ts';
 import { buildUsageModal } from './modals/usage.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
@@ -224,6 +225,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
       return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
+    case 'import':
+      return `${base}|${wm.revision}`;
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
@@ -542,6 +545,10 @@ function buildWorkspaceModalLayerUncached(
       tokens,
     });
     return { kind: 'surface', title: 'Sessions', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'import') {
+    const layer = buildImportModal({ screen: wm, cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Import conversations', query: wm.query, items: [], selectedIndex: 0, surfaceLayer: layer };
   }
   if (wm.kind === 'modules') {
     const layer = buildModulesModal({

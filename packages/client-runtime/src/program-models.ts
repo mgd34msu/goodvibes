@@ -21,7 +21,7 @@ export interface ProgramChoice {
 export type ProgramRpcCall = (
   method: string,
   params: Record<string, unknown>,
-  options?: { readonly timeoutMs?: number | undefined },
+  options?: { readonly timeoutMs?: number | undefined; readonly idempotencyKey?: string | undefined },
 ) => Promise<unknown>;
 
 /** An ACP agent may take a minute to give its list. */

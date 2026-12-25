@@ -1,4 +1,5 @@
 import type { TerminalEvent } from './compositor.ts';
+import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import {
   handleBookmarksModalKey,
@@ -183,6 +184,7 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'import' && !(ev.ctrl && ev.name === 'c') && backInImport(actions, wm)) return;
     if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
@@ -203,6 +205,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'sessions':
       handleSessionsModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'import':
+      handleImportKey(tui, actions, wm, ev, nav);
       return;
     case 'modules':
       handleModulesModalKey(tui, actions, wm, ev, nav);

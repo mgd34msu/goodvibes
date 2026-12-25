@@ -28,6 +28,9 @@ export interface ReopenableConversation extends DriverConversationScope {
   readonly turnEnds: Readonly<Record<string, string>>;
 }
 
+/** In place of the newest message the program has, when all it has was said before the first one here. */
+const NOT_TOLD = '';
+
 /**
  * How far a stored conversation and the transcript agree. After a rewind, or on another branch, the
  * program has to go back to before the turn `rewindTo` began. `undefined`: they share nothing.
@@ -37,7 +40,7 @@ export function sharedPart(
   messages: readonly MessageRecord[],
 ): { readonly lastMessageId: string; readonly rewindTo?: string | undefined } | undefined {
   const inTranscript = new Set(messages.map((m) => m.id));
-  if (inTranscript.has(earlier.lastMessageId)) return { lastMessageId: earlier.lastMessageId };
+  if (earlier.lastMessageId === NOT_TOLD || inTranscript.has(earlier.lastMessageId)) return { lastMessageId: earlier.lastMessageId };
   const turns = earlier.resume.turns ?? [];
   let lastMessageId: string | undefined;
   for (const { messageId } of turns) {
@@ -136,8 +139,66 @@ export class DriverConversations {
     sink.subscribe(({ event }) => {
       if (event.type === 'session.deleted' && !sink.isClosed()) {
         sink.db.query('DELETE FROM daemon_driver_conversations WHERE session_id = ?').run(event.sessionId);
+        this.unclaim(event.sessionId);
       }
     });
+  }
+
+  /** The session that goes on, or once went on, in one of a program's conversations. */
+  sessionOf(program: string, nativeId: string): string | undefined {
+    return this.sink.db
+      .query<{ session_id: string }, [string, string]>(
+        `SELECT session_id FROM daemon_program_conversations
+         WHERE program = ? AND native_id = ? AND session_id IN (SELECT id FROM sessions)`,
+      )
+      .get(program, nativeId)?.session_id;
+  }
+
+  /**
+   * Keeps a conversation the program had already for a session that is only now being stored. It fails
+   * when the conversation belongs to another one.
+   */
+  claim(sessionId: string, program: string, nativeId: string): void {
+    this.sink.db
+      .query('INSERT INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
+      .run(program, nativeId, sessionId);
+  }
+
+  /** Conversations claimed for sessions that are not there: all of them, or this one of a program. */
+  claimedForNone(program?: string, nativeId?: string): readonly string[] {
+    return this.sink.db
+      .query<{ session_id: string }, [string | null, string | null]>(
+        `SELECT DISTINCT session_id FROM daemon_program_conversations
+         WHERE (?1 IS NULL OR (program = ?1 AND native_id = ?2)) AND session_id NOT IN (SELECT id FROM sessions)`,
+      )
+      .all(program ?? null, nativeId ?? null)
+      .map((row) => row.session_id);
+  }
+
+  unclaim(sessionId: string): void {
+    this.sink.db.query('DELETE FROM daemon_program_conversations WHERE session_id = ?').run(sessionId);
+  }
+
+  /** The session goes on in the conversation claimed for it. Call in the transaction that adds the session. */
+  takeOver(
+    sessionId: string,
+    program: string,
+    taken: Pick<DriverConversationScope, 'profileId' | 'cwd'> & {
+      readonly nativeId: string;
+      readonly title: string;
+      /** None when the program does not tell what was said in it. */
+      readonly lastMessageId: string | undefined;
+    },
+  ): void {
+    const { nativeId, title, lastMessageId, ...where } = taken;
+    this.set(sessionId, program, {
+      ...where,
+      isNonOwner: false,
+      // It has none of GoodVibes' instructions yet; they go to it with the first message.
+      instructionsHash: '',
+      resume: { sessionId: nativeId, title },
+      lastMessageId: lastMessageId ?? NOT_TOLD,
+    }, undefined);
   }
 
   get(sessionId: string, program: string): ReopenableConversation | undefined {
@@ -206,6 +267,9 @@ export class DriverConversations {
            updated_at = excluded.updated_at`,
       )
       .run(sessionId, program, JSON.stringify(rest), lastMessageId, Date.now());
+    this.sink.db
+      .query('INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
+      .run(program, resume.sessionId, sessionId);
   }
 
   delete(sessionId: string, program: string): void {

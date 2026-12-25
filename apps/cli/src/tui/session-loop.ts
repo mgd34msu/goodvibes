@@ -57,6 +57,7 @@ import { openExternalEditor, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
+import { openImportScreen } from './import-screen.ts';
 import {
   loadResourceInspector,
   mapRpcMcpServerEntry,
@@ -909,6 +910,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'ssh',
     'cluster',
     'work',
+    'import',
   ]);
 
   const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions): Promise<void> => {
@@ -1012,6 +1014,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
+
+    if (kind === 'import') { openImportScreen(tui, actions, opts?.initialTab); return; }
 
     if (kind === 'modules') {
       const modRes = await tui.client.call<{
@@ -2133,6 +2137,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
+      { id: '__modal:import', label: 'Import Conversations', category: 'Modal', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
       { id: '__modal:theme', label: 'Choose Terminal Theme (/theme)', category: 'Modal', detail: 'Auto, 14 bundled, and custom themes with live preview' },
       { id: '__modal:modules', label: 'Toggle Opt-In Modules (/modules)', category: 'Modal', detail: 'Enable or disable live modules' },
       { id: '__modal:plugins', label: 'Plugins Manager (/plugins)', category: 'Modal', detail: 'Inspect, reload, unload, and trust sandboxed plugins' },
@@ -2163,6 +2168,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:autonomy') { await openWorkspaceModal('autonomy'); return; }
     if (picked.id === '__modal:theme') { await openWorkspaceModal('theme'); return; }
     if (picked.id === '__modal:sessions') { await openWorkspaceModal('sessions'); return; }
+    if (picked.id === '__modal:import') { await openWorkspaceModal('import'); return; }
     if (picked.id === '__modal:modules') { await openWorkspaceModal('modules'); return; }
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }

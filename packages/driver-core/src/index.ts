@@ -32,6 +32,7 @@ export { COMPACT_COMMAND, isCompactCommand, programCommand, type DriverCommand }
 export { displayPath } from './tool-display.ts';
 export { offeredEffort } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
+export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
 export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
 export {
   CannotListConversationsError,

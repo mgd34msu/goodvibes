@@ -6,29 +6,23 @@ import { basename, isAbsolute } from 'node:path';
 import { titleFrom, unrefTimer, type AttachmentRecord, type ProgramConversation } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
+  AskedProgram,
   CannotListConversationsError,
-  createStderrRingBuffer,
   describeTaskList,
-  drainStream,
-  NdjsonLineBuffer,
+  ProgramRefusalError,
   ProgramSignInNeededError,
-  PROGRAM_STOP_GRACE_MS,
   readTaskList,
-  sanitizeDriverErrorText,
   storedAttachment,
   StoredMessages,
   type StoredConversation,
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from './index.ts';
 import {
   ACP_AUTH_REQUIRED_CODE,
-  ACP_CHILD_FORCED_EXIT_MS,
   ACP_HANDSHAKE_TIMEOUT_MS,
   acpInitializeParams,
-  AcpRequestError,
   asRecord,
   extractAcpPlainText,
   messageChunkText,
@@ -46,10 +40,8 @@ export const ACP_REOPEN_TIMEOUT_MS = 90_000;
 const REPLAY_LIMIT_MS = 2 * 60_000;
 /** Some agents answer first and hand the conversation over after that. */
 const REPLAY_QUIET_MS = 400;
-const MAX_LINE_CHARS = 64 * 1024 * 1024;
 const MAX_ID_CHARS = 1_024;
 const MAX_FOLDER_CHARS = 4_096;
-const UNKNOWN_METHOD_CODE = -32601;
 
 const words = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
 const announces = (group: Json | null, what: string): boolean => group?.[what] === true || asRecord(group?.[what]) !== null;
@@ -63,103 +55,96 @@ export interface AskedAcpAgent {
 }
 
 /** Asks an agent that was just started which conversations it has. It takes the agent over, and ends it. */
-export async function openAcpConversations(asked: AskedAcpAgent): Promise<StoredConversations> {
-  const agent = new AskedAgent(asked.program);
-  try {
-    const answer = await agent.begin(asked.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS);
-    const abilities = asRecord(answer?.['agentCapabilities']);
-    const sessions = asRecord(abilities?.['sessionCapabilities']);
-    if (!announces(sessions, 'list')) throw new CannotListConversationsError(`${asked.name} does not list its conversations for other programs.`);
-    const isLoaded = abilities?.['loadSession'] === true;
-    if (!isLoaded && !announces(sessions, 'resume')) {
-      throw new CannotListConversationsError(`${asked.name} lists its conversations, but cannot open one again.`);
-    }
-    return new AcpStoredConversations(agent, asked, isLoaded, announces(sessions, 'delete'));
-  } catch (err) {
-    await agent.close();
-    throw asSignIn(err, asked.name);
-  }
-}
-
-function asSignIn(err: unknown, name: string): unknown {
-  return err instanceof AcpRequestError && err.code === ACP_AUTH_REQUIRED_CODE ? new ProgramSignInNeededError(`${name} is not signed in.`) : err;
-}
-
-class AcpStoredConversations implements StoredConversations {
-  readonly isWithoutHistory: boolean;
-  readonly delete?: (conversation: { readonly id: string }) => Promise<void>;
+export async function openAcpConversations({ program, name, handshakeTimeoutMs, currentModel }: AskedAcpAgent): Promise<StoredConversations> {
+  const listeners = new Map<string, (update: Json) => void>();
+  const agent = new AskedProgram(program, {
+    notice: (method, params) => {
+      if (method === 'session/update') listeners.get(String(params['sessionId']))?.(asRecord(params['update']) ?? {});
+    },
+    request: (method) => (method === 'session/request_permission' ? { outcome: { outcome: 'cancelled' } } : undefined),
+  });
+  let isVersion2 = false;
   /** When each conversation was used last, which is all an agent tells of its times. */
-  private readonly lastUsed = new Map<string, number>();
+  const lastUsed = new Map<string, number>();
 
-  constructor(
-    private readonly agent: AskedAgent,
-    private readonly asked: AskedAcpAgent,
-    private readonly isLoaded: boolean,
-    canDelete: boolean,
-  ) {
-    // In version 2 it is not announced whether an agent hands over what was said when it goes on.
-    this.isWithoutHistory = !isLoaded && !agent.isVersion2;
-    if (canDelete) this.delete = async ({ id }) => { await this.request('session/delete', { sessionId: id }, LIST_TIMEOUT_MS); };
-  }
+  const request = async (method: string, params: Json, timeoutMs: number): Promise<unknown> => {
+    const sent = isVersion2 ? requestToVersion2(method, params, (command) => command) : { method, params };
+    try {
+      return await agent.request(sent.method, sent.params, timeoutMs);
+    } catch (err) {
+      if (!(err instanceof ProgramRefusalError)) throw err;
+      if (err.code === ACP_AUTH_REQUIRED_CODE) throw new ProgramSignInNeededError(`${name} is not signed in.`);
+      if (err.isUnknownMethod && method === 'session/list') throw cannotList();
+      throw err;
+    }
+  };
+  const cannotList = (): Error => new CannotListConversationsError(`${name} does not list its conversations for other programs.`);
 
-  async list({ cwd, cursor }: Parameters<StoredConversations['list']>[0]): Promise<StoredConversationPage> {
-    const page = asRecord(await this.request('session/list', { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) }, LIST_TIMEOUT_MS));
-    const next = words(page?.['nextCursor']);
-    return {
-      conversations: (Array.isArray(page?.['sessions']) ? page['sessions'] : []).flatMap((entry: unknown) => {
-        const row = this.row(asRecord(entry));
-        return row && (!cwd || row.cwd === cwd) ? row : [];
-      }),
-      ...(next ? { cursor: next } : {}),
-    };
-  }
-
-  private row(session: Json | null): ProgramConversation | undefined {
+  const row = (session: Json | null): ProgramConversation | undefined => {
     const id = session?.['sessionId'];
     const cwd = session?.['cwd'];
     if (typeof id !== 'string' || !id.trim() || id.length > MAX_ID_CHARS) return undefined;
     if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.length > MAX_FOLDER_CHARS) return undefined;
     if (basename(cwd).startsWith(MODEL_LIST_FOLDER)) return undefined;
     const lastUsedAt = Date.parse(String(session?.['updatedAt'] ?? ''));
-    if (Number.isFinite(lastUsedAt)) this.lastUsed.set(id, lastUsedAt);
+    if (Number.isFinite(lastUsedAt)) lastUsed.set(id, lastUsedAt);
     return { id, title: titleFrom(words(session?.['title']) ?? ''), cwd, ...(Number.isFinite(lastUsedAt) ? { lastUsedAt } : {}) };
-  }
+  };
 
-  async read({ id, cwd }: { readonly id: string; readonly cwd: string }): Promise<StoredConversation> {
-    const replay = new Replay(cwd, this.lastUsed.get(id), this.agent.isVersion2 ? new ReportsFromVersion2() : undefined);
-    const until = Date.now() + REPLAY_LIMIT_MS;
-    this.agent.listen(id, (update) => replay.take(update));
-    try {
-      const setup = await this.request(this.isLoaded ? 'session/load' : 'session/resume', { sessionId: id, cwd, mcpServers: [] }, ACP_REOPEN_TIMEOUT_MS);
-      for (let quiet = 0; !this.isWithoutHistory && quiet < REPLAY_QUIET_MS && Date.now() < until; quiet = Date.now() - replay.heardAt) {
-        await new Promise<void>((done) => { unrefTimer(setTimeout(done, REPLAY_QUIET_MS - quiet)); });
-      }
-      const read = replay.finish(this.asked.currentModel(asRecord(this.agent.isVersion2 ? setupFromVersion2(setup) : setup)));
-      return read.messages.length === 0 && !this.isLoaded ? { ...read, isWithoutHistory: true } : read;
-    } finally {
-      this.agent.listen(id, undefined);
+  try {
+    const opening = acpInitializeParams({ version: GOODVIBES_VERSION, readsFiles: false, promptSuggestions: false });
+    const answer = asRecord(await request('initialize', opening, handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS));
+    isVersion2 = speaksVersion2(answer);
+    const abilities = asRecord((answer && isVersion2 ? answerFromVersion2(answer) : answer)?.['agentCapabilities']);
+    const sessions = asRecord(abilities?.['sessionCapabilities']);
+    if (!announces(sessions, 'list')) throw cannotList();
+    const loads = abilities?.['loadSession'] === true;
+    if (!loads && !announces(sessions, 'resume')) {
+      throw new CannotListConversationsError(`${name} lists its conversations, but cannot open one again.`);
     }
-  }
+    // In version 2 it is not announced whether an agent hands over what was said when it goes on.
+    const isWithoutHistory = !loads && !isVersion2;
 
-  isOver(): boolean {
-    return this.agent.isOver;
-  }
-
-  close(): Promise<void> {
-    return this.agent.close();
-  }
-
-  private async request(method: string, params: Json, timeoutMs: number): Promise<unknown> {
-    try {
-      return await this.agent.request(method, params, timeoutMs);
-    } catch (err) {
-      if (err instanceof AcpRequestError && err.code === UNKNOWN_METHOD_CODE && method === 'session/list') {
-        throw new CannotListConversationsError(`${this.asked.name} does not list its conversations for other programs.`);
-      }
-      throw asSignIn(err, this.asked.name);
-    }
+    return {
+      isWithoutHistory,
+      list: async ({ cwd, cursor }): Promise<StoredConversationPage> => {
+        const page = asRecord(await request('session/list', { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) }, LIST_TIMEOUT_MS));
+        const next = words(page?.['nextCursor']);
+        const rows = (Array.isArray(page?.['sessions']) ? page['sessions'] : []).map((entry: unknown) => row(asRecord(entry)));
+        return {
+          conversations: rows.filter((entry) => entry !== undefined).filter((entry) => !cwd || entry.cwd === cwd),
+          ...(next ? { cursor: next } : {}),
+        };
+      },
+      read: async ({ id, cwd }): Promise<StoredConversation> => {
+        const replay = new Replay(cwd, lastUsed.get(id), isVersion2 ? new ReportsFromVersion2() : undefined);
+        const until = Date.now() + REPLAY_LIMIT_MS;
+        listeners.set(id, (update) => replay.take(update));
+        try {
+          const setup = await request(loads ? 'session/load' : 'session/resume', { sessionId: id, cwd, mcpServers: [] }, ACP_REOPEN_TIMEOUT_MS);
+          for (let quiet = 0; !isWithoutHistory && quiet < REPLAY_QUIET_MS && Date.now() < until; quiet = Date.now() - replay.heardAt) {
+            await new Promise<void>((done) => { unrefTimer(setTimeout(done, REPLAY_QUIET_MS - quiet)); });
+          }
+          const read = replay.finish(currentModel(asRecord(isVersion2 ? setupFromVersion2(setup) : setup)));
+          return read.messages.length === 0 && !loads ? { ...read, isWithoutHistory: true } : read;
+        } finally {
+          listeners.delete(id);
+        }
+      },
+      ...(announces(sessions, 'delete')
+        ? { delete: async ({ id }: { readonly id: string }) => { await request('session/delete', { sessionId: id }, LIST_TIMEOUT_MS); } }
+        : {}),
+      isOver: () => agent.isOver,
+      close: () => agent.close(),
+    };
+  } catch (err) {
+    await agent.close();
+    throw err;
   }
 }
+
+/** What some agents put into the user's message themselves. */
+const NOT_TYPED = /<(system-reminder|task-notification|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g;
 
 /** Puts what an agent reports of a conversation back together. */
 class Replay {
@@ -169,7 +154,7 @@ class Replay {
   private request: { readonly messageId: unknown; readonly blocks: unknown[] } | undefined;
   private lastPiece: string | undefined;
   private title: string | undefined;
-  private plan = 0;
+  private requests = 0;
 
   constructor(
     private readonly cwd: string,
@@ -181,13 +166,7 @@ class Replay {
     this.heardAt = Date.now();
     const kind = String(update['sessionUpdate']);
     if (kind === 'user_message_chunk' || kind === 'user_message') {
-      const { messageId, content } = update;
-      const blocks: readonly unknown[] = Array.isArray(content) ? content : [content];
-      const isSame = this.request !== undefined && this.request.messageId === messageId;
-      if (!isSame) this.endRequest();
-      this.request ??= { messageId, blocks: [] };
-      if (isSame && kind === 'user_message') this.request.blocks.length = 0;
-      this.request.blocks.push(...blocks);
+      this.takeRequest(update, kind === 'user_message');
       return;
     }
     if (kind === 'session_info_update') {
@@ -208,17 +187,25 @@ class Replay {
     return this.said.finish({ title: titleFrom(this.title ?? ''), model });
   }
 
+  /** A message of the user comes in pieces, or `isWhole` in place of the pieces before it. */
+  private takeRequest({ messageId, content }: Json, isWhole: boolean): void {
+    if (this.request?.messageId !== messageId) this.endRequest();
+    this.request ??= { messageId, blocks: [] };
+    if (isWhole) this.request.blocks.length = 0;
+    this.request.blocks.push(...(Array.isArray(content) ? content : [content]));
+  }
+
   private endRequest(): void {
     const { request } = this;
     this.request = undefined;
     if (!request) return;
     this.lastPiece = undefined;
-    this.plan += 1;
+    this.requests += 1;
     const attached: AttachmentRecord[] = [];
     const text = request.blocks.map((entry, i) => {
       const block = asRecord(entry);
       if (block?.['type'] === 'image' || block?.['type'] === 'audio') {
-        const file = storedAttachment(`${this.plan}-${i}`, String(block['type']), String(block['mimeType'] ?? ''), String(block['data'] ?? ''));
+        const file = storedAttachment(`${this.requests}-${i}`, String(block['type']), String(block['mimeType'] ?? ''), String(block['data'] ?? ''));
         if (file) attached.push(file);
         return '';
       }
@@ -261,137 +248,8 @@ class Replay {
     this.lastPiece = undefined;
     const shown = describeTaskList(readTaskList(entries) ?? []);
     if (!shown) return;
-    const callId = `plan-${this.plan}`;
+    const callId = `plan-${this.requests}`;
     this.said.call({ callId, ...shown.call }, this.at);
     this.said.result(callId, { status: 'done', ...shown.result }, this.at);
-  }
-}
-
-/** What some agents put into the user's message themselves. */
-const NOT_TYPED = /<(system-reminder|task-notification|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g;
-
-/** An agent that is only asked: it gets no prompt, no folder of files, and a no to whatever it wants to do. */
-class AskedAgent {
-  isVersion2 = false;
-  private readonly waiting = new Map<number, { readonly resolve: (answer: unknown) => void; readonly reject: (err: Error) => void }>();
-  private readonly listeners = new Map<string, (update: Json) => void>();
-  private readonly stderr = createStderrRingBuffer();
-  private readonly stop = new AbortController();
-  private nextId = 1;
-  private hasEnded = false;
-  private isSilent = false;
-
-  constructor(private readonly program: AcpSubprocessLike) {
-    void drainStream(program.stderr, this.stderr, this.stop.signal);
-    void this.read();
-  }
-
-  get isOver(): boolean {
-    return this.hasEnded || this.isSilent;
-  }
-
-  async begin(timeoutMs: number): Promise<Record<string, unknown> | null> {
-    const params = acpInitializeParams({ version: GOODVIBES_VERSION, readsFiles: false, promptSuggestions: false });
-    const answer = asRecord(await this.request('initialize', params, timeoutMs));
-    this.isVersion2 = speaksVersion2(answer);
-    return answer && this.isVersion2 ? answerFromVersion2(answer) : answer;
-  }
-
-  listen(sessionId: string, listener: ((update: Json) => void) | undefined): void {
-    if (listener) this.listeners.set(sessionId, listener);
-    else this.listeners.delete(sessionId);
-  }
-
-  request(method: string, params: Json, timeoutMs: number): Promise<unknown> {
-    if (this.hasEnded) return Promise.reject(this.goneError());
-    const id = this.nextId++;
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.isSilent = true;
-        this.waiting.delete(id);
-        reject(new Error(`The agent did not answer within ${Math.round(timeoutMs / 1_000)} seconds.`));
-      }, timeoutMs);
-      unrefTimer(timer);
-      const settled = <T>(settle: (value: T) => void) => (value: T): void => {
-        clearTimeout(timer);
-        this.waiting.delete(id);
-        settle(value);
-      };
-      this.waiting.set(id, { resolve: settled(resolve), reject: settled(reject) });
-      this.send({ id, ...(this.isVersion2 ? requestToVersion2(method, params, (name) => name) : { method, params }) });
-    });
-  }
-
-  async close(): Promise<void> {
-    this.hasEnded = true;
-    this.stop.abort();
-    this.endWaiting();
-    await stopChildGracefully(this.program, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS });
-  }
-
-  private send(message: Json): void {
-    try {
-      this.program.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
-      this.program.stdin.flush?.();
-    } catch (err) {
-      this.stderr.append(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  private goneError(): Error {
-    const tail = this.stderr.tail();
-    return new Error(`The agent ended${tail ? `: ${tail}` : '.'}`);
-  }
-
-  private endWaiting(): void {
-    for (const { reject } of [...this.waiting.values()]) reject(this.goneError());
-  }
-
-  private async read(): Promise<void> {
-    const reader = this.program.stdout.getReader();
-    const cancel = (): void => { void reader.cancel().catch(() => {}); };
-    this.stop.signal.addEventListener('abort', cancel, { once: true });
-    const lines = new NdjsonLineBuffer(MAX_LINE_CHARS);
-    const decoder = new TextDecoder();
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        for (const line of done ? lines.flush() : lines.push(decoder.decode(value, { stream: true }))) this.take(line);
-        if (done) break;
-      }
-    } catch (err) {
-      this.stderr.append(err instanceof Error ? err.message : String(err));
-    } finally {
-      this.hasEnded = true;
-      this.endWaiting();
-    }
-  }
-
-  private take(line: string): void {
-    let message: Json | null;
-    try {
-      message = asRecord(JSON.parse(line));
-    } catch {
-      return;
-    }
-    const { id, method } = message ?? {};
-    const params = asRecord(message?.['params']);
-    if (method === 'session/update') {
-      this.listeners.get(String(params?.['sessionId']))?.(asRecord(params?.['update']) ?? {});
-    } else if (typeof method === 'string') {
-      if (id === undefined) return;
-      this.send(method === 'session/request_permission'
-        ? { id, result: { outcome: { outcome: 'cancelled' } } }
-        : { id, error: { code: UNKNOWN_METHOD_CODE, message: `Method not found: ${method}` } });
-    } else if (typeof id === 'number') {
-      const waiting = this.waiting.get(id);
-      const error = asRecord(message?.['error']);
-      if (!error) waiting?.resolve(message?.['result']);
-      else {
-        const details = asRecord(error['data'])?.['details'];
-        const said = [error['message'], details].filter((part) => words(part)).join(': ');
-        waiting?.reject(new AcpRequestError(sanitizeDriverErrorText(said || 'The agent refused the request.'), typeof error['code'] === 'number' ? error['code'] : undefined));
-      }
-    }
   }
 }

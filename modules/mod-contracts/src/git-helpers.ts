@@ -213,10 +213,12 @@ async function runHardenedGit(
       sandboxPolicy: 'contain',
       boundary: 'required',
       noOtherPrograms: !filters.active,
+      sessionFolder: filters.sessionFolder,
       ...(writableGitDirs && gitDirBinds.length > 0 ? { extraRwBinds: gitDirBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
+    filters.begun(proc.pid);
     const readerKill = new AbortController();
     let timedOut = false;
     let terminating = false;
@@ -256,6 +258,7 @@ async function runHardenedGit(
       throw err;
     } finally {
       clearTimeout(timer);
+      filters.finish();
     }
   }
 
@@ -267,6 +270,7 @@ async function runHardenedGit(
     env: hardenedEnv,
     replaceEnv: true,
     boundary: 'host-allowed',
+    onStart: filters.begun,
   }).finally(filters.finish);
   return {
     ok: res.exitCode === 0,

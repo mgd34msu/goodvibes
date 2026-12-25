@@ -805,10 +805,12 @@ export class GitHubForgeService {
         sandboxPolicy: 'contain',
         boundary: requireContainment ? 'required' : 'host-allowed',
         noOtherPrograms: !filters.active,
+        sessionFolder: filters.sessionFolder,
         ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
         ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
         ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
       });
+      filters.begun(handle.pid);
 
       const readerKillController = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -839,6 +841,7 @@ export class GitHubForgeService {
       } finally {
         if (timer) clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
+        filters.finish();
       }
     }
 
@@ -852,6 +855,7 @@ export class GitHubForgeService {
       ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
       boundary: 'host-allowed',
       useBubblewrap: false,
+      onStart: filters.begun,
     }).finally(filters.finish);
     return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }

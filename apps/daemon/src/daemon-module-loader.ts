@@ -23,7 +23,7 @@ import {
 import { createPreviewModule, type PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, type PtyAccessContext, type PtyManager } from '@goodvibes/pty';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, sessionFolder } from '@goodvibes/sandbox';
 import { createSecretsModule, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   createVcsGitModule,
@@ -1227,6 +1227,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
     },
     isSandboxOff: daemonCtx.isSandboxOff,
+    hookFolder: () => sessionFolder('no-session', dataDir),
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(

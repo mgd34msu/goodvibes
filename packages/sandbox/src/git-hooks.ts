@@ -161,6 +161,8 @@ export interface CommitHookInput {
   readonly contained: boolean;
   /** False when the person has switched the sandbox off. */
   readonly useSandbox: boolean;
+  /** See `wrapContainedCommand`: with it, the hooks see what the agent's commands see, and what they write is kept. */
+  readonly sessionFolder?: string | undefined;
 }
 
 export interface CommitHookEnd {
@@ -180,6 +182,7 @@ export class CommitHookRun {
   /** What the sandbox has to show when Git as a whole runs in it. */
   readonly writable: readonly string[];
   readonly readable: readonly string[];
+  readonly sessionFolder: string | undefined;
   private readonly programs: readonly CommitHookProgram[];
   private readonly folder: string;
   private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
@@ -189,6 +192,7 @@ export class CommitHookRun {
   constructor(input: CommitHookInput) {
     const { hooks, gitDir, contained } = input;
     this.programs = hooks.programs;
+    this.sessionFolder = input.sessionFolder;
     this.folder = contained ? mkdtempSync(join(gitDir, 'gv-hooks-')) : makePrivateFolder();
     try {
       const shown = new Set<string>();
@@ -211,7 +215,7 @@ export class CommitHookRun {
 
   /** The part of a script that runs one program. What the sandbox has to show for it is added to `shown`. */
   private stepFor(program: CommitHookProgram, i: number, input: CommitHookInput, shown: Set<string>): string {
-    const { worktree, gitFolder, contained, useSandbox } = input;
+    const { worktree, gitFolder, contained, useSandbox, sessionFolder } = input;
     const isShown = (path: string): boolean => isPathAtOrInside(path, worktree) || isPathAtOrInside(path, gitFolder);
     const inTemp = (temp: string): string => `export TMPDIR=${quote(temp)} TEMP=${quote(temp)} TMP=${quote(temp)}`;
     let argv: readonly string[];
@@ -238,11 +242,13 @@ export class CommitHookRun {
     if (contained) {
       if (detectBubblewrapPath()) command = `${inTemp('/tmp')}\n${command}`;
     } else if (useSandbox) {
-      const temp = detectBubblewrapPath() ? '/tmp' : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const own = sessionFolder ? join(sessionFolder, 'tmp') : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const temp = detectBubblewrapPath() ? '/tmp' : own;
       const wrapped = wrapContainedCommand(['/bin/sh', '-c', `${inTemp(temp)}\n${inSandbox}`, argv.at(-1)!], {
         cwd: worktree,
         useBubblewrap: true,
         boundary: 'host-allowed',
+        sessionFolder,
         extraRoBinds: outside,
         privateTmpDir: temp,
       });

@@ -22,7 +22,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { GitSettingsCopy } from './git-settings.ts';
-import type { Mount } from './mounts.ts';
+import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
 
 /**
@@ -34,7 +34,8 @@ import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './
  *
  * That folder lies on disk, and what the command makes in it is carried over to the real one: while the command runs, a
  * file as a second name of the same data and a folder as a link; when it ends, for good. What a crash leaves behind is
- * carried over at the next start.
+ * carried over at the next start. What the command does with the real entries themselves, such as deleting one, the
+ * helper in its sandbox does in both folders at once (see `mounts.ts`).
  *
  * Other commands may rename things in the same places at that moment, so the real folders are only ever reached through
  * an open handle and never through a link. Otherwise a link put there in time could lead a file into `~/.ssh`.
@@ -45,7 +46,7 @@ interface StandInFolder {
   readonly path: string;
   /** The real folder. It may not exist yet. */
   readonly target: string;
-  /** Names of real entries that are mounted into the folder; they are no new files. */
+  /** Only in lists of GoodVibes 4.4.0 and before: names of real entries that were mounted into the folder. */
   readonly bound: readonly string[];
   /** Names with a protection mounted on them. Nothing of that name is ever carried over. */
   readonly covered: readonly string[];
@@ -69,6 +70,8 @@ interface OpenFolder {
 const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
 const LOOK_EVERY_MS = 500;
+/** The name under which the helper prepares what it is about to show. Nothing of that name is carried over. */
+const HELPER_NAME = '.goodvibes-next';
 
 function lstatOrNull(path: string): Stats | null {
   try {
@@ -89,6 +92,20 @@ function namesIn(path: string): string[] {
 /** The number alone isn't enough: some file systems give the number of a deleted file to the next one at once. */
 function fileId(st: Stats): string {
   return `${st.dev}:${st.ino}:${st.birthtimeMs}`;
+}
+
+/**
+ * The permissions of what is only there to have something mounted on it. The entry itself says so, because the helper
+ * renames and removes such entries, and because it still has to be known after a crash. Nobody could use a file or folder
+ * like that. The folder can be listed, so that it can be deleted like any other.
+ */
+const MOUNT_POINT_MODE = { folder: 0o400, file: 0o100 } as const;
+
+function isMountPoint(path: string): boolean {
+  const st = lstatOrNull(path);
+  if (st === null) return false;
+  const mode = st.mode & 0o7777;
+  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && mode === MOUNT_POINT_MODE.file;
 }
 
 /** The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it. */
@@ -242,10 +259,10 @@ export interface StandInPlace {
   readonly seenAt: string;
 }
 
-/** An empty file or folder that something is mounted on. */
-interface MountPoint {
-  readonly isFolder: boolean;
-  readonly mtimeMs: number;
+/** When a folder last changed, as the helper reads it. */
+function lastChange(folder: string): string {
+  const st = lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.mtimeNs / 1_000_000_000n}.${st.mtimeNs % 1_000_000_000n}` : '';
 }
 
 /** Whether something may be mounted on a file or on a folder. Undefined when there is nothing to mount any more. */
@@ -264,13 +281,16 @@ export class StandInFolders {
   private readonly lastLook = new Map<string, { readonly mtimeMs: number; readonly at: number }>();
   /** Where the command sees each folder. */
   private readonly seenAt = new Map<string, string>();
-  /** The mount points of each folder, by name. They stay for the next command: making and removing them takes longest. */
-  private readonly points = new Map<string, Map<string, MountPoint>>();
+  /** The mount points of each folder, and which of them are folders. They stay for the next command: making them takes longest. */
+  private readonly points = new Map<string, Map<string, boolean>>();
+  /** When each real folder last changed before its entries were read. */
+  private readonly readAt = new Map<string, string>();
   /** When each folder last changed before the command started. Only known where the helper makes the mounts. */
   private readonly changedAt = new Map<string, number>();
   private readonly written = new Map<string, string>();
   private gitSettings: GitSettingsCopy[] = [];
   private timer: ReturnType<typeof setInterval> | undefined;
+  private isLeftToHelper = false;
   private folders: StandInFolder[];
 
   /** `key` says for which places the folders are. Without it they are what another process has left behind. */
@@ -314,6 +334,7 @@ export class StandInFolders {
       mkdirSync(path);
       if (mode !== null) chmodSync(path, mode);
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
+      this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
       this.points.set(path, new Map());
     } catch {
@@ -328,6 +349,7 @@ export class StandInFolders {
         const st = lstatSync(path);
         if (!st.isDirectory()) return false;
         if (mode !== null && mode !== (st.mode & 0o7777)) chmodSync(path, mode);
+        this.readAt.set(path, lastChange(target));
       }
       return true;
     } catch {
@@ -348,9 +370,10 @@ export class StandInFolders {
 
   /**
    * Notes what is mounted into each folder, puts something there to mount it on, and starts carrying new files over.
-   * `protectedPaths` are all paths the command must not write. Returns the mounts that are left to make.
+   * `protectedPaths` are all paths the command must not write. With `isLeftToHelper`, the helper in the sandbox carries over
+   * while the command runs: two of them would get in each other's way. Returns the mounts that are left to make.
    */
-  begin(mounts: readonly Mount[], protectedPaths: readonly string[]): readonly Mount[] {
+  begin(mounts: readonly Mount[], protectedPaths: readonly string[], isLeftToHelper = false): readonly Mount[] {
     const linked = new Set<Mount>();
     const wanted = new Map(this.folders.map((f) => [this.seenAt.get(f.path) ?? f.target, {
       bound: new Set<string>(),
@@ -388,7 +411,7 @@ export class StandInFolders {
           if (!covered.has(firstPart(rel)) && !bound.has(firstPart(rel))) hidden.add(rel);
         }
       }
-      return { ...f, bound: [...bound], covered: [...covered], links: Object.fromEntries(links), hidden: [...hidden] };
+      return { ...f, covered: [...covered], links: Object.fromEntries(links), hidden: [...hidden] };
     });
     // Written before the command starts, so that a crash leaves nothing whose place isn't known.
     this.write(LIST_NAME, JSON.stringify(this.folders));
@@ -396,9 +419,22 @@ export class StandInFolders {
       this.prepare(folder, wanted.get(this.seenAt.get(folder.path) ?? folder.target)?.points ?? new Map(), before[i]?.links ?? {});
     });
     running.add(this);
-    this.timer = setInterval(() => this.look(), LOOK_EVERY_MS);
-    this.timer.unref();
+    this.isLeftToHelper = isLeftToHelper;
+    if (!isLeftToHelper || this.gitSettings.length > 0) {
+      this.timer = setInterval(() => this.look(), LOOK_EVERY_MS);
+      this.timer.unref();
+    }
     return mounts.filter((mount) => !linked.has(mount));
+  }
+
+  /** What the helper has to know about the folders. */
+  watched(): readonly WatchedFolder[] {
+    return this.folders.map(({ path, target, covered, hidden }) => ({
+      seenAt: this.seenAt.get(path) ?? target,
+      target,
+      standIn: { path, changed: this.readAt.get(path) ?? '' },
+      never: [...new Set([...covered, ...hidden.map(firstPart), HELPER_NAME])],
+    }));
   }
 
   /** Writes a file beside the folders, unless it is there from the last command and still right. */
@@ -411,9 +447,9 @@ export class StandInFolders {
 
   /** Brings the mount points and links of a folder to what the next command needs. Nothing else is in it. */
   private prepare(folder: StandInFolder, wanted: ReadonlyMap<string, boolean>, links: Readonly<Record<string, string>>): void {
-    const points = this.points.get(folder.path) ?? new Map<string, MountPoint>();
+    const points = this.points.get(folder.path) ?? new Map<string, boolean>();
     this.points.set(folder.path, points);
-    for (const [name, { isFolder }] of points) {
+    for (const [name, isFolder] of points) {
       if (wanted.get(name) === isFolder) continue;
       points.delete(name);
       if (isFolder) rmdirSync(join(folder.path, name));
@@ -424,9 +460,9 @@ export class StandInFolders {
     for (const [name, isFolder] of wanted) {
       if (points.has(name)) continue;
       const path = join(folder.path, name);
-      if (isFolder) mkdirSync(path);
-      else writeFileSync(path, '', { flag: 'wx' });
-      points.set(name, { isFolder, mtimeMs: lstatSync(path).mtimeMs });
+      if (isFolder) mkdirSync(path, { mode: MOUNT_POINT_MODE.folder });
+      else closeSync(openSync(path, 'wx', MOUNT_POINT_MODE.file));
+      points.set(name, isFolder);
     }
     for (const [name, to] of Object.entries(folder.links)) {
       const path = join(folder.path, name);
@@ -445,8 +481,8 @@ export class StandInFolders {
   }
 
   private newNames(folder: StandInFolder): string[] {
-    const known = new Set([...folder.bound, ...folder.covered, ...folder.hidden]);
-    return readdirSync(folder.path).filter((name) => !known.has(name));
+    const known = new Set([...folder.covered, ...folder.hidden]);
+    return readdirSync(folder.path).filter((name) => !known.has(name) && !isMountPoint(join(folder.path, name)));
   }
 
   /** Whether nothing was made, renamed or deleted in the folder since it was prepared: true for nearly every command. */
@@ -463,6 +499,7 @@ export class StandInFolders {
   /** Brings the real folders up to date with what the command has made, renamed and deleted so far. */
   look(): void {
     for (const settings of this.gitSettings) settings.look();
+    if (this.isLeftToHelper) return;
     for (const folder of this.folders) {
       try {
         if (this.isUntouched(folder)) continue;
@@ -573,20 +610,20 @@ export class StandInFolders {
    * Returns what the person or the model should know, such as a name that was taken twice.
    */
   finish(): readonly string[] {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-      this.look();
-    }
-    running.delete(this);
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.isLeftToHelper = false;
+    if (running.delete(this)) this.look();
     const notes: string[] = this.gitSettings.flatMap((settings) => settings.finish());
     let isAsBefore = this.key !== null;
-    for (const folder of this.folders) {
+    for (const [i, folder] of this.folders.entries()) {
       if (this.isUntouched(folder)) continue;
       if (!lstatOrNull(folder.path)) {
         isAsBefore = false;
         continue;
       }
+      this.removePart(folder);
+      rmSync(join(folder.path, HELPER_NAME), { recursive: true, force: true });
       const kept = new Set(folder.covered);
       for (const rel of folder.hidden) {
         const entry = protectedEntry(folder.path, rel);
@@ -599,8 +636,11 @@ export class StandInFolders {
         }
       }
       if (this.key === null) this.clearMountPoints(folder);
-      const own = this.ownEntries(folder);
-      const names = namesIn(folder.path).filter((name) => !kept.has(name) && !own.has(name));
+      const isOwnEntry = (name: string): boolean => {
+        const path = join(folder.path, name);
+        return isMountPoint(path) || (Object.hasOwn(folder.links, name) && linkTargetOrNull(path) === folder.links[name]);
+      };
+      const names = namesIn(folder.path).filter((name) => !kept.has(name) && !isOwnEntry(name));
       if (names.length > 0) {
         try {
           withRealFolder(folder.target, (real) => {
@@ -616,9 +656,16 @@ export class StandInFolders {
           notes.push(`${folder.target} could not be written to (${err instanceof Error ? err.message : String(err)}). The new files are kept in ${folder.path}.`);
         }
       }
+      this.removeDeadLinks(folder);
       const left = namesIn(folder.path);
-      const expected = (this.points.get(folder.path)?.size ?? 0) + Object.keys(folder.links).length;
-      if (left.length !== expected || left.some((name) => !own.has(name))) isAsBefore = false;
+      if (!left.every(isOwnEntry)) isAsBefore = false;
+      if (!isAsBefore) continue;
+      // The helper has taken away and renamed some, along with the real entries.
+      const links = Object.fromEntries(Object.entries(folder.links).filter(([name]) => left.includes(name)));
+      this.folders[i] = { ...folder, links };
+      this.points.set(folder.path, new Map(left.flatMap((name) => (
+        Object.hasOwn(links, name) ? [] : [[name, lstatSync(join(folder.path, name)).isDirectory()] as const]
+      ))));
     }
     this.carried.clear();
     this.lastLook.clear();
@@ -634,15 +681,31 @@ export class StandInFolders {
     return notes;
   }
 
-  /** Mount points and links that are as they were before the command. What was written to instead is the command's. */
-  private ownEntries(folder: StandInFolder): ReadonlySet<string> {
-    const own = new Set<string>();
-    for (const [name, { isFolder, mtimeMs }] of this.points.get(folder.path) ?? []) {
-      const st = lstatOrNull(join(folder.path, name));
-      if (st && st.isDirectory() === isFolder && st.mtimeMs === mtimeMs) own.add(name);
+  /** Takes away links to folders the command has made and moved or deleted again, if it was stopped at that moment. */
+  private removeDeadLinks(folder: StandInFolder): void {
+    if (!lstatOrNull(folder.target)) return;
+    try {
+      withRealFolder(folder.target, (real) => {
+        for (const entry of readdirSync(real, { withFileTypes: true })) {
+          const to = entry.isSymbolicLink() ? linkTargetOrNull(join(real, entry.name)) : null;
+          if (to !== null && dirname(to) === folder.path && !lstatOrNull(to)) unlinkSync(join(real, entry.name));
+        }
+      });
+    } catch {
+      // The folder can't be read now.
     }
-    for (const [name, to] of Object.entries(folder.links)) if (linkTargetOrNull(join(folder.path, name)) === to) own.add(name);
-    return own;
+  }
+
+  /** Where the folder lies on another disk, the helper copies a file that replaces one. Takes away what a crash left of it. */
+  private removePart(folder: StandInFolder): void {
+    const note = `${folder.path}.part`;
+    try {
+      const part = readFileSync(note, 'utf8');
+      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part))) rmSync(part, { force: true });
+      unlinkSync(note);
+    } catch {
+      // There is none.
+    }
   }
 
   /** Removes the folders, except for what could not be carried over: the next start tries that again. */
@@ -673,8 +736,10 @@ export class StandInFolders {
 
   /** Removes the empty mount points and the copied links. What is no longer empty or the same is the command's. */
   private clearMountPoints(folder: StandInFolder): void {
-    for (const name of [...folder.bound, ...folder.covered]) {
+    const known = new Set([...folder.bound, ...folder.covered]);
+    for (const name of namesIn(folder.path)) {
       const path = join(folder.path, name);
+      if (!known.has(name) && !isMountPoint(path)) continue;
       const st = lstatOrNull(path);
       try {
         if (st?.isDirectory()) rmdirSync(path);

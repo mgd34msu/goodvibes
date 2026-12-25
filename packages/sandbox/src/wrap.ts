@@ -45,7 +45,7 @@ import {
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, sessionMounts } from './session-folder.ts';
-import { gitAccessFor, removePlanted, settingsFileOf } from './worktree-git.ts';
+import { gitAccessFor, gitFolderView, type GitFolder, removePlanted, settingsFileOf } from './worktree-git.ts';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -443,6 +443,7 @@ export function wrapContainedCommand(
       // Strictly refuses ALL FORBIDDEN_SYSTEM_ROOTS / FORBIDDEN_SYSTEM_PREFIXES, `/tmp`, `$HOME` root/ancestors,
       // and any sensitive credential/GoodVibes subpath.
       const extraRwBindsArgs: string[] = [];
+      const boundGitFolders: GitFolder[] = [];
       const addedRwBinds: string[] = [];
       const seenRwBinds = new Set<string>([realCwd]);
       const isSafeExtraBind = (candidate: string, isWritable: boolean, allowV4WorktreeRo = false): boolean => {
@@ -531,11 +532,9 @@ export function wrapContainedCommand(
         }
         seenRwBinds.add(realRw);
         addedRwBinds.push(realRw);
-        extraRwBindsArgs.push('--bind', realRw, realRw);
         const git = gitFolders.find((folder) => folder.path === realRw);
-        // As a mount of its own, a folder can't be moved away with what is fixed in it.
-        for (const path of git?.onTheWay ?? []) extraRwBindsArgs.push('--bind', path, path);
-        for (const path of git?.fixed ?? []) extraRwBindsArgs.push('--ro-bind', path, path);
+        if (git) boundGitFolders.push(git);
+        else extraRwBindsArgs.push('--bind', realRw, realRw);
       }
 
       // Cover sensitive $HOME subpaths (including ~/.goodvibes, ~/.ssh, ~/.aws, ~/.cargo/credentials*,
@@ -815,13 +814,16 @@ export function wrapContainedCommand(
 
         // Every folder on the way has to be a mount of its own, so that `mv <folder> <folder>.moved` fails. Where the
         // next step is missing or a link, the folder is replaced: a mount on that step would create it for real, or
-        // would not be possible. That goes for the writable root (such as the home folder) too.
-        const isMissingOrLink = (st: ReturnType<typeof pathEntryLstat>): boolean => !st || st.isSymbolicLink();
+        // would not be possible. That goes for the writable root (such as the home folder) too. So is the folder of a
+        // protected file: a new file that another program puts in its place would not be protected. Only in the folder
+        // of the command it isn't, because what is made there has to be there for everybody at once.
+        const canNotBeCovered = (st: ReturnType<typeof pathEntryLstat>): boolean =>
+          !st || st.isSymbolicLink() || (st.isFile() && (realCwd === realHome || !isPathAtOrInside(parentOfTarget, realCwd)));
         let nextStep = targetSt;
         for (const anc of ancestors) {
           const ancSt = pathEntryLstat(anc);
           const source = ancSt ? resolveOverlaySourceDir(anc) : null;
-          if (isMissingOrLink(nextStep) || isMissingOrLink(ancSt) || source === null) {
+          if (canNotBeCovered(nextStep) || canNotBeCovered(ancSt) || source === null) {
             if (!overlayDirs.has(anc)) overlayDirs.set(anc, source);
           } else {
             foldersOnTheWay.add(anc);
@@ -830,7 +832,7 @@ export function wrapContainedCommand(
         }
         const topParent = ancestors.length > 0 ? dirname(ancestors[ancestors.length - 1]!) : parentOfTarget;
         if (
-          isMissingOrLink(nextStep)
+          canNotBeCovered(nextStep)
           && !isProtectedCoverRoot(topParent)
           && !isInsideSensitiveDirCover(topParent)
           && isInOneOf(topParent, writableBoundRoots)
@@ -925,7 +927,10 @@ export function wrapContainedCommand(
         if (realDir && isForbiddenOverlaySourceDir(realDir, overlayDir)) realDir = null;
         return { overlayDir, sourceDir, realDir };
       });
-      const standIns = replacedFolders.length > 0
+      const hasProtected = [...coveredSensitiveTargets, ...postRwRoBindPaths]
+        .some((path) => isStrictlyInsideAnyRoot(path, writableBoundRoots) && pathEntryLstat(path) !== null);
+      const mountHelper = replacedFolders.length > 0 || boundGitFolders.length > 0 || hasProtected ? detectMountHelper(bwrap) : null;
+      const standIns = replacedFolders.length > 0 || mountHelper?.canWatch
         ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{ target: realDir, seenAt: overlayDir }] : [])))
         : null;
       for (const folder of foldersOnTheWay) {
@@ -1097,11 +1102,19 @@ export function wrapContainedCommand(
 
       const protectedPaths = [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths]
         .filter((path) => !notThereYet.has(path));
-      const boundFolders = mountsOf([
-        ...preRwRoBinds,
-        ...extraRwBindsArgs,
-        ...(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),
-      ]);
+      const helper = standIns ? mountHelper : null;
+      const gitViews = helper?.canWatch ? boundGitFolders.map(gitFolderView) : [];
+      const boundFolders = [
+        ...mountsOf([...preRwRoBinds, ...extraRwBindsArgs]),
+        ...(helper?.canWatch
+          ? gitViews.flatMap((view) => view.mounts)
+          // As a mount of its own, a folder can't be moved away with what is fixed in it.
+          : mountsOf(boundGitFolders.flatMap((git) => [
+              ...[git.path, ...git.onTheWay].flatMap((path) => ['--bind', path, path]),
+              ...git.fixed.flatMap((path) => ['--ro-bind', path, path]),
+            ]))),
+        ...mountsOf(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),
+      ];
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]);
       const isShown = (path: string): boolean => isInOneOf(path, hostBoundRoots);
 
@@ -1114,23 +1127,26 @@ export function wrapContainedCommand(
         ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
         : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : [];
 
-      const helper = sessionFolder && standIns ? detectMountHelper(bwrap) : null;
-      const settingsFiles = new Set(helper ? gitFolders.filter((git) => git.writable).map(settingsFileOf) : []);
-      const gitSettings = standIns?.showGitSettings(boundFolders.filter(({ path }) => settingsFiles.has(path)).map(({ path }) => path)) ?? [];
+      const settingsFiles = helper && sessionFolder ? boundGitFolders.map(settingsFileOf) : [];
+      const gitSettings = standIns?.showGitSettings(settingsFiles) ?? [];
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
       let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...gitIdentityMounts];
-      let sessionArgs: readonly string[] = ['--tmpfs', '/tmp'];
-      if (sessionFolder) {
+      const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
+      let sessionArgs: readonly string[] = [];
+      if (sessionFolder || helper) {
         mounts = [
+          ...(sessionFolder ? [] : [{ kind: 'tmpfs' as const, source: '', path: '/tmp' }]),
           ...boundFolders.filter(({ path }) => !overlayDirs.has(path) && !replacedFiles.has(path)),
           ...gitSettings,
           ...overlayMounts,
           ...covers,
           ...gitIdentityMounts,
-          ...sessionMounts(sessionFolder),
+          ...(sessionFolder ? sessionMounts(sessionFolder) : []),
           ...(ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : []),
         ].map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);
+      }
+      if (sessionFolder) {
         closedFolders.push('/dev', '/', ...covers.filter(({ kind }) => kind === 'tmpfs').map(({ path }) => path));
         sessionArgs = [
           ...['TMPDIR', 'TEMP', 'TMP'].flatMap((name) => ['--setenv', name, '/tmp']),
@@ -1139,7 +1155,24 @@ export function wrapContainedCommand(
         ];
       }
       let isReleased = false;
-      mounts = standIns?.begin(mounts, protectedPaths) ?? mounts;
+      mounts = standIns?.begin(mounts, protectedPaths, helper?.canWatch) ?? mounts;
+      const networkAndGroup = [
+        '--unshare-pid',
+        '--unshare-ipc',
+        '--unshare-uts',
+        ...(options.isDetached ? [] : ['--new-session']),
+        '--die-with-parent',
+        ...(options.isolateNetwork ? ['--unshare-net'] : []),
+      ];
+      const watched = helper?.canWatch && standIns ? [...gitViews.flatMap((view) => view.watched), ...standIns.watched()] : [];
+      // A cover in a folder that is replaced stays: no other program gets at that folder.
+      const sharedCovers = helper?.canWatch
+        ? covers.flatMap(({ kind, source, path }) => {
+            const root = overlayDirs.has(dirname(path)) ? undefined : [...writableBoundRoots].find((folder) => isPathStrictlyInside(path, folder));
+            return root && pathEntryLstat(path) ? [{ path, root, isReadable: kind === 'ro-bind' && source === path }] : [];
+          })
+        : [];
+      const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers);
 
       return applyPostWrapResourceLimits(
         {
@@ -1149,36 +1182,39 @@ export function wrapContainedCommand(
                   // The folders may be another command's by now.
                   if (isReleased) return [];
                   isReleased = true;
-                  removePlanted(gitFolders);
+                  if (!helper?.canWatch) removePlanted(gitFolders);
                   return standIns?.finish() ?? [];
                 },
               }
             : {}),
-          cmd: [
-            bwrap,
-            '--ro-bind', '/usr', '/usr',
-            '--ro-bind', '/bin', '/bin',
-            '--ro-bind-try', '/sbin', '/sbin',
-            '--ro-bind', '/lib', '/lib',
-            ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
-            ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
-            ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
-            '--ro-bind', '/etc', '/etc',
-            '--proc', '/proc',
-            '--dev', '/dev',
-            ...sessionArgs,
-            ...(helper ? [] : [...mounts.flatMap(mountArgs), ...closedFolders.flatMap((path) => ['--remount-ro', path])]),
-            ...gitIdentityArgs,
-            '--unshare-pid',
-            '--unshare-ipc',
-            '--unshare-uts',
-            ...(options.isDetached ? [] : ['--new-session']),
-            '--die-with-parent',
-            ...(options.isolateNetwork ? ['--unshare-net'] : []),
-            ...(helper && standIns
-              ? helperArgs(helper, standIns.keep(helperList(mounts, closedFolders)), realCwd, effectiveArgv)
-              : ['--chdir', realCwd, '--cap-drop', 'ALL', '--', ...(options.isDetached ? inOwnSession(effectiveArgv) : effectiveArgv)]),
-          ],
+          cmd: helper && standIns
+            ? [
+                bwrap, ...sessionArgs, ...gitIdentityArgs, ...networkAndGroup,
+                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, effectiveArgv),
+              ]
+            : [
+                bwrap,
+                '--ro-bind', '/usr', '/usr',
+                '--ro-bind', '/bin', '/bin',
+                '--ro-bind-try', '/sbin', '/sbin',
+                '--ro-bind', '/lib', '/lib',
+                ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
+                ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
+                ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
+                '--ro-bind', '/etc', '/etc',
+                '--proc', '/proc',
+                '--dev', '/dev',
+                ...tmpArgs,
+                ...sessionArgs,
+                ...mounts.flatMap(mountArgs),
+                ...closedFolders.flatMap((path) => ['--remount-ro', path]),
+                ...gitIdentityArgs,
+                ...networkAndGroup,
+                '--chdir', realCwd,
+                '--cap-drop', 'ALL',
+                '--',
+                ...(options.isDetached ? inOwnSession(effectiveArgv) : effectiveArgv),
+              ],
           sandboxedWithBwrap: true,
           sandboxBackend: 'bwrap',
           containmentStatus: 'active',

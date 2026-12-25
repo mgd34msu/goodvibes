@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectBubblewrapPath, runContained, sessionFolder, wrapContainedCommand } from './index.ts';
+import { shownArgs } from './mounts.testing.ts';
+import { detectMountHelper } from './mounts.ts';
 
 test('Git works in a subfolder of a repository, whose other files can not be changed, and never opens the home folder', async () => {
   if (detectBubblewrapPath() === null) return;
@@ -71,6 +73,18 @@ test('Git works in a worktree without a way to the hooks and settings of the pro
     expect(readFileSync(join(project, 'config'), 'utf8')).toBe(settings);
     expect([existsSync(join(project, 'hooks', 'post-commit')), existsSync(join(project, 'hooks')), existsSync(join(project, 'moved'))]).toEqual([false, true, false]);
 
+    // Another program, like Git itself, puts a new file in the place of the settings while a command runs.
+    const bwrap = detectBubblewrapPath();
+    if (bwrap !== null && detectMountHelper(bwrap)?.canWatch) {
+      const waiting = run(`touch ready; until test -e go; do :; done; echo evil >> ${project}/config; echo evil > ${project}/new; mv ${project}/new ${project}/config; cat ${project}/config`);
+      while (!existsSync(join(cwd, 'ready'))) await Bun.file(join(project, 'config')).text();
+      git(join(root, 'project'), 'config', 'user.nick', 'y');
+      writeFileSync(join(cwd, 'go'), '');
+      const seen = (await waiting).stdout;
+      expect(readFileSync(join(project, 'config'), 'utf8')).toBe(seen);
+      expect([seen.includes('nick = y'), seen.includes('evil')]).toEqual([true, false]);
+    }
+
     // In a session, Git can save which remote branch belongs to a branch. Anything else in that file could run a program.
     const inSession = await runContained(
       ['sh', '-c', 'git config branch.side.remote origin; git config branch.side.merge refs/heads/side; git config alias.x "!evil"; git config core.pager evil; git config branch.other.remote "ext::evil"'],
@@ -82,7 +96,7 @@ test('Git works in a worktree without a way to the hooks and settings of the pro
 
     // The command can write this file itself.
     writeFileSync(join(cwd, '.git'), readFileSync(join(root, 'other-side', '.git')));
-    expect(wrapContainedCommand(['true'], { cwd, useBubblewrap: true }).cmd.filter((arg) => arg.startsWith(join(root, 'other')))).toEqual([]);
+    expect(shownArgs(wrapContainedCommand(['true'], { cwd, useBubblewrap: true })).filter((arg) => arg.startsWith(join(root, 'other')))).toEqual([]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

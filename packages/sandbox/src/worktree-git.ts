@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
 
 /** A Git folder outside of the folders a command is shown. */
@@ -21,6 +22,28 @@ export interface GitFolder {
 
 /** The settings of a Git folder. Which remote branch belongs to a branch is all of it that a command can change. */
 export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config');
+
+/**
+ * What a command sees of a writable Git folder. Each folder with something fixed in it is read-only as a whole, and only
+ * the folders in it are writable: the protection of a single file would be gone as soon as another program puts a new
+ * file in its place, as Git does each time it saves settings. What Git makes beside the fixed files, the helper makes.
+ */
+export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount[]; readonly watched: readonly WatchedFolder[] } {
+  const never = new Map<string, Set<string>>([[git.path, new Set()]]);
+  for (const path of [...git.fixed, ...git.missing]) never.set(dirname(path), (never.get(dirname(path)) ?? new Set()).add(basename(path)));
+  for (const path of git.onTheWay) never.get(dirname(path))?.add(basename(path));
+  // Git may start to follow it at any time, and the person may make one meanwhile.
+  for (const names of never.values()) names.add('config.worktree');
+  const bind = (path: string): Mount => ({ kind: 'bind', source: path, path, folder: true });
+  const mounts: Mount[] = git.onTheWay.filter((path) => !never.has(path)).map(bind);
+  for (const [folder, names] of never) {
+    mounts.push({ kind: 'ro-bind', source: folder, path: folder, folder: true });
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      if (entry.isDirectory() && !names.has(entry.name)) mounts.push(bind(join(folder, entry.name)));
+    }
+  }
+  return { mounts, watched: [...never].map(([folder, names]) => ({ seenAt: folder, target: folder, never: [...names] })) };
+}
 
 export interface GitAccess {
   readonly folders: readonly GitFolder[];

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { ancestorChain } from './fs-safety.ts';
+import { shownArgs } from './mounts.testing.ts';
 import { isDisallowedWindowsUncHostOrShare } from './paths.ts';
 import {
   assertSafeWorkspaceDir,
@@ -386,7 +387,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         boundary: 'required',
       });
       expect(wrappedDotfiles.sandboxBackend).toBe('bwrap');
-      const cmdStr = wrappedDotfiles.cmd.join(' ');
+      const cmdStr = shownArgs(wrappedDotfiles).join(' ');
       expect(cmdStr).toContain(`--ro-bind /dev/null ${join(dotfiles, 'bashrc')}`);
       expect(cmdStr).toContain(`--tmpfs ${join(dotfiles, 'ssh')}`);
       expect(cmdStr).toContain(`--tmpfs ${join(dotfiles, 'config')}`);
@@ -397,7 +398,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         useBubblewrap: true,
         boundary: 'required',
       });
-      expect(wrappedProject.cmd.join(' ')).toContain(`--ro-bind /dev/null ${join(project, 'kube.yaml')}`);
+      expect(shownArgs(wrappedProject).join(' ')).toContain(`--ro-bind /dev/null ${join(project, 'kube.yaml')}`);
 
       // Live bwrap execution proof: secrets are hidden/unwritable, parent rename is blocked (EBUSY),
       // and benign sibling files remain readable.
@@ -703,7 +704,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           join(customCargo, 'config.toml'),
           customGitCfg,
         ]) {
-          expect(wrapped.cmd).toContain(covered);
+          expect(shownArgs(wrapped)).toContain(covered);
         }
 
         // Live bwrap proof: existing ~/.cargo/config.toml stays readable while writes to it and absent persistence targets fail closed
@@ -768,9 +769,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       process.env['HOME'] = fakeHome;
       const wrapped = wrapContainedCommand(['/bin/sh', '-c', 'true'], { cwd: fakeHome, useBubblewrap: true });
       // None of the symlinked target children may appear in --bind arguments
-      expect(wrapped.cmd).not.toContain(join(gvV4, 'daemon.db'));
-      expect(wrapped.cmd).not.toContain(join(sshDir, 'id_ed25519'));
-      expect(wrapped.cmd).not.toContain(join(outsideDir, 'outside.txt'));
+      for (const path of [join(gvV4, 'daemon.db'), join(sshDir, 'id_ed25519'), join(outsideDir, 'outside.txt')]) expect(shownArgs(wrapped)).not.toContain(path);
 
       const liveRes = await runContained(
         [
@@ -1390,24 +1389,24 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           useBubblewrap: true,
           readOnlyCwd: true,
         });
-        expect(wExplicit.cmd.join(' ')).toContain(`--ro-bind ${realRoRoot} ${realRoRoot}`);
-        expect(wExplicit.cmd.join(' ')).not.toContain(`--bind ${realRoRoot} ${realRoRoot}`);
+        expect(shownArgs(wExplicit).join(' ')).toContain(`--ro-bind ${realRoRoot} ${realRoRoot}`);
+        expect(shownArgs(wExplicit).join(' ')).not.toContain(`--bind ${realRoRoot} ${realRoRoot}`);
 
         const wRoPrimary = wrapContainedCommand(['/bin/sh', '-c', 'touch pwn'], {
           cwd: roRoot,
           useBubblewrap: true,
           extraRoBinds: [roRoot],
         });
-        expect(wRoPrimary.cmd.join(' ')).toContain(`--ro-bind ${realRoRoot} ${realRoRoot}`);
-        expect(wRoPrimary.cmd.join(' ')).not.toContain(`--bind ${realRoRoot} ${realRoRoot}`);
+        expect(shownArgs(wRoPrimary).join(' ')).toContain(`--ro-bind ${realRoRoot} ${realRoRoot}`);
+        expect(shownArgs(wRoPrimary).join(' ')).not.toContain(`--bind ${realRoRoot} ${realRoRoot}`);
 
         const wRoSub = wrapContainedCommand(['/bin/sh', '-c', 'touch pwn'], {
           cwd: roSub,
           useBubblewrap: true,
           extraRoBinds: [roRoot],
         });
-        expect(wRoSub.cmd.join(' ')).toContain(`--ro-bind ${realRoSub} ${realRoSub}`);
-        expect(wRoSub.cmd.join(' ')).not.toContain(`--bind ${realRoSub} ${realRoSub}`);
+        expect(shownArgs(wRoSub).join(' ')).toContain(`--ro-bind ${realRoSub} ${realRoSub}`);
+        expect(shownArgs(wRoSub).join(' ')).not.toContain(`--bind ${realRoSub} ${realRoSub}`);
 
         // Live bwrap EROFS verification for readOnlyCwd, primary RO root, RO ancestor cwd, and nested RO root
         const liveRo1 = await runContained(['/bin/sh', '-c', 'touch pwn'], {
@@ -1499,9 +1498,10 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           useBubblewrap: true,
           extraRoBinds: [wsNestedRo],
         });
+        const nestedRoArgs = shownArgs(wNestedRo);
         wNestedRo.release?.();
-        const nestedOverlayIdx = wNestedRo.cmd.findIndex((arg, i, cmd) => arg === '--bind' && cmd[i + 2] === realWsSub);
-        const nestedRoBindIdx = wNestedRo.cmd.findIndex((arg, i, cmd) => arg === '--ro-bind' && cmd[i + 2] === realWsNestedRo);
+        const nestedOverlayIdx = nestedRoArgs.findIndex((arg, i, cmd) => arg === '--bind' && cmd[i + 2] === realWsSub);
+        const nestedRoBindIdx = nestedRoArgs.findIndex((arg, i, cmd) => arg === '--ro-bind' && cmd[i + 2] === realWsNestedRo);
         expect(nestedOverlayIdx).toBeGreaterThan(-1);
         expect(nestedRoBindIdx).toBeGreaterThan(nestedOverlayIdx);
 
@@ -1525,9 +1525,10 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           readOnlyCwd: true,
           extraRwBinds: [rwAncestor],
         });
+        const nestedRoCwdArgs = shownArgs(wNestedRoCwd);
         wNestedRoCwd.release?.();
-        const subOverlayIdx = wNestedRoCwd.cmd.findIndex((arg, i, cmd) => arg === '--bind' && cmd[i + 2] === realRwSub);
-        const cwdRoBindIdx = wNestedRoCwd.cmd.findIndex((arg, i, cmd) => arg === '--ro-bind' && cmd[i + 2] === realNestedRoCwd);
+        const subOverlayIdx = nestedRoCwdArgs.findIndex((arg, i, cmd) => arg === '--bind' && cmd[i + 2] === realRwSub);
+        const cwdRoBindIdx = nestedRoCwdArgs.findIndex((arg, i, cmd) => arg === '--ro-bind' && cmd[i + 2] === realNestedRoCwd);
         expect(subOverlayIdx).toBeGreaterThan(-1);
         expect(cwdRoBindIdx).toBeGreaterThan(subOverlayIdx);
 
@@ -1646,10 +1647,11 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         extraRoBinds: [roSubDir, deepRoFile, ghostRoTarget, topRoDir],
       });
       // None of the nested RO or sensitive-ancestor children may be RW-bound via ~/.config or ~/.cache
+      const args = shownArgs(wrapped);
       wrapped.release?.();
-      for (let i = 0; i < wrapped.cmd.length - 2; i += 1) {
-        if (wrapped.cmd[i] === '--bind' || wrapped.cmd[i] === '--bind-try') {
-          const dst = wrapped.cmd[i + 2]!;
+      for (let i = 0; i < args.length - 2; i += 1) {
+        if (args[i] === '--bind' || args[i] === '--bind-try') {
+          const dst = args[i + 2]!;
           expect(dst).not.toBe(join(fakeHome, '.config', 'ro-sub'));
           expect(dst).not.toBe(join(fakeHome, '.config', 'deep'));
           expect(dst).not.toBe(join(fakeHome, '.config', 'sec-sub'));
@@ -1782,9 +1784,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           extraRoBinds: [v4Wt1, ...rejectedRoBinds],
           extraRwBinds: [v4Wt1],
         });
-        expect(wrapped.cmd).toContain(v4Wt1);
+        expect(shownArgs(wrapped)).toContain(v4Wt1);
         for (const rejected of [v3Wt, v3SubWt, extLinkToWt, evilWtLink, v4Wt2]) {
-          expect(wrapped.cmd, `bwrap must reject extraRoBind ${rejected}`).not.toContain(rejected);
+          expect(shownArgs(wrapped), `bwrap must reject extraRoBind ${rejected}`).not.toContain(rejected);
         }
 
         const liveRo = await runContained(

@@ -8,7 +8,7 @@ import type { AutonomyLevel } from './core-records.ts';
 export const THINKING_OPTION = 'thinking';
 export const SPEED_OPTION = 'speed';
 export const CONTEXT_OPTION = 'contextWindow';
-/** The agent's own session mode, which can touch the autonomy level. */
+/** Picking a mode of an ACP agent. Which ones can be picked depends on the autonomy level. */
 export const MODE_OPTION = 'mode';
 
 export interface ModelChoice {

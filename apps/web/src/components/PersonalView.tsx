@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
 import { CALENDAR_SYNC_TIMEOUT_MS, importIcs, loadCalendarEvents } from '../lib/calendar-load.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -21,6 +22,8 @@ const MAIL_FOLDERS: ReadonlyArray<{ readonly id: MailFolder; readonly name: stri
 
 /** How much of each mail the list shows; the whole text comes with opening it. */
 const MAIL_PREVIEW_CHARS = 180;
+
+const clockTime = (at: number): string => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
 
@@ -160,11 +163,16 @@ export function PersonalView(props: {
     readonly currency: string;
     readonly amountUsd: number;
     readonly state: string;
-    readonly exposedSession?: boolean | undefined;
     readonly createdAt: number;
     readonly expiresAt: number;
+    readonly buysAt?: number | undefined;
     readonly unconfirmedPurchaseId?: string | undefined;
   }>>([]);
+  const [storedPurchaseWait, setStoredPurchaseWait] = useState('');
+  /** What is typed over the stored one and not saved yet. */
+  const [typedPurchaseWait, setTypedPurchaseWait] = useState<string | null>(null);
+  const purchaseWait = typedPurchaseWait ?? storedPurchaseWait;
+  const openPurchases = state.approvals.filter((a) => a.toolName === PURCHASE_TOOL).map((a) => a.id).join();
   const [budgetView, setBudgetView] = useState<{ profileLabel: string; dailySpentUsd: number; monthlySpentUsd: number; recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number; unconfirmed?: boolean }> } | null>(null);
   const [addrLabel, setAddrLabel] = useState('');
   const [addrRecipient, setAddrRecipient] = useState('');
@@ -365,6 +373,8 @@ export function PersonalView(props: {
       setAddresses([]);
       setStandingRules([]);
       setPurchaseWindows([]);
+      setStoredPurchaseWait('');
+      setTypedPurchaseWait(null);
       setBudgetView(null);
       setRuleProfileId('');
       setHaStates([]);
@@ -429,11 +439,12 @@ export function PersonalView(props: {
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCheckins(res.checkins ?? []);
       } else if (targetTab === 'payments') {
-        const [profRes, addrRes, ruleRes, winRes] = await Promise.all([
+        const [profRes, addrRes, ruleRes, winRes, waitRes] = await Promise.all([
           reqClient.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
           reqClient.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(() => ({ addresses: [] })),
           reqClient.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(() => ({ rules: [] })),
           reqClient.call<{ windows: typeof purchaseWindows }>('payments.windows.list', {}).catch(() => ({ windows: [] })),
+          reqClient.call<{ value?: unknown }>('settings.get', { key: PURCHASE_WAIT.key }).catch(() => null),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const profiles = profRes.profiles ?? [];
@@ -441,6 +452,7 @@ export function PersonalView(props: {
         setAddresses(addrRes.addresses ?? []);
         setStandingRules(ruleRes.rules ?? []);
         setPurchaseWindows(winRes.windows ?? []);
+        setStoredPurchaseWait(waitRes ? String(isPurchaseWait(waitRes.value) ? waitRes.value : PURCHASE_WAIT.default) : '');
         setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
       } else if (targetTab === 'profile') {
         const [res, notesRes] = await Promise.all([
@@ -503,6 +515,14 @@ export function PersonalView(props: {
       loadGenRef.current += 1;
     };
   }, [tab, state.connection, client]);
+
+  // A purchase was asked about, or decided somewhere else.
+  const listedPurchasesRef = useRef(openPurchases);
+  useEffect(() => {
+    if (listedPurchasesRef.current === openPurchases) return;
+    listedPurchasesRef.current = openPurchases;
+    if (tab === 'payments' && state.connection === 'connected') void loadTab('payments');
+  }, [openPurchases]);
 
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
@@ -1948,18 +1968,24 @@ export function PersonalView(props: {
                 {purchaseWindows.length === 0 ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>No active or recent purchase approval windows.</div>
                 ) : (
-                  purchaseWindows.filter((w, i) => i < 10 || w.unconfirmedPurchaseId).map((w) => (
+                  purchaseWindows.filter((w, i) => i < 10 || w.state === 'pending_approval' || w.unconfirmedPurchaseId).map((w) => (
                     <div key={w.id} className="gv-card" style={{ padding: 8, gap: 6, fontSize: 12 }}>
                       <div className="gv-row-between">
                         <span>
                           <strong>{w.merchantName}</strong> <span className="gv-muted">({w.merchantDomain})</span> · <strong>${w.amountUsd.toFixed(2)} {w.currency}</strong>
                         </span>
                         <div className="gv-row" style={{ gap: 4 }}>
-                          {w.exposedSession && <span className="gv-pill gv-pill-warn">exposed session</span>}
                           <span className={`gv-pill ${w.state === 'pending_approval' ? 'gv-pill-warn' : ''}`}>{w.state}</span>
                         </div>
                       </div>
                       <div className="gv-muted">{w.summary}</div>
+                      {w.state === 'pending_approval' && (
+                        <div>
+                          {w.buysAt !== undefined
+                            ? `Without an answer the agent buys it by itself at ${clockTime(w.buysAt)}.`
+                            : `Bought only if you confirm it by ${clockTime(w.expiresAt)}.`}
+                        </div>
+                      )}
                       {w.unconfirmedPurchaseId && !CANCELLABLE_PAYMENT_WINDOW_STATES.has(w.state) && (
                         <div className="gv-row-between" style={{ gap: 6 }}>
                           <span>The order was sent, but the shop's answer didn't confirm it. It counts toward the limit.</span>
@@ -2160,6 +2186,37 @@ export function PersonalView(props: {
                   </div>
                 )}
 
+                <form
+                  className="gv-row-wrap"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const minutes = Number(purchaseWait);
+                    if (!isPurchaseWait(minutes)) return;
+                    void runGuardedMutation(
+                      (c) => c.call('settings.set', { key: PURCHASE_WAIT.key, value: minutes }),
+                      async () => {
+                        setStoredPurchaseWait(String(minutes));
+                        setTypedPurchaseWait(null);
+                        onNotify(`At Max and YOLO the agent now waits ${minutes} min for your answer`, 'success');
+                      },
+                    );
+                  }}
+                >
+                  <label htmlFor="purchase-wait" style={{ fontSize: 12 }}>Minutes Max and YOLO wait for your answer</label>
+                  <input
+                    id="purchase-wait"
+                    className="gv-input"
+                    type="number"
+                    min={1}
+                    max={PURCHASE_WAIT.max}
+                    style={{ width: 80 }}
+                    value={purchaseWait}
+                    onChange={(e) => setTypedPurchaseWait(e.target.value)}
+                  />
+                  <button type="submit" className="gv-btn" disabled={!isPurchaseWait(Number(purchaseWait))}>Save</button>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>You're asked about every purchase. Without an answer, the agent buys by itself after this time at Max and YOLO, within the card's limit and your rule for the shop. At the other levels it buys only what you confirm.</div>
+                </form>
+
                 <div className="gv-section-label">Shipping Addresses ({addresses.length})</div>
                 <div className="gv-row-wrap">
                   <input className="gv-input" placeholder="Label (Home)" value={addrLabel} onChange={(e) => setAddrLabel(e.target.value)} />
@@ -2200,7 +2257,7 @@ export function PersonalView(props: {
                 ))}
 
                 <div className="gv-section-label">Standing Merchant Rules ({standingRules.length})</div>
-                <div className="gv-muted" style={{ fontSize: 12 }}>The agent buys at these shops up to the amount without asking, at every autonomy level except Off.</div>
+                <div className="gv-muted" style={{ fontSize: 12 }}>At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card's limit counts.</div>
                 <div className="gv-row-wrap">
                   <input className="gv-input" placeholder="Shop domain (e.g. shop.example.com)"value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
                   <input className="gv-input" type="number" min={1} style={{ width: 90 }} placeholder="Max $" value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} />

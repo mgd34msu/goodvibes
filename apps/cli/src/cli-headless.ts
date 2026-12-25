@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { ApprovalAnswerSchema, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { ApprovalAnswerSchema, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
 import {
@@ -785,6 +785,8 @@ export async function executeHeadlessRun(
     let stdinPermRl: ReturnType<typeof createInterface> | null = null;
     let stdinClosed = false;
     const pendingApprovalIds = new Set<string>();
+    /** The ones of them that ask whether to buy. */
+    const purchaseApprovalIds = new Set<string>();
     interface StdinDecision {
       readonly approved: boolean;
       readonly scope: 'once' | 'session' | 'workspace';
@@ -860,8 +862,17 @@ export async function executeHeadlessRun(
       });
     };
 
+    /** Whether to buy is for the user alone to answer, wherever they see the card, and the run waits for it. */
+    const isLeftToUser = (approval: ApprovalRecord): boolean => {
+      if (approval.toolName !== PURCHASE_TOOL || parsed.answerPermissions === 'deny') return false;
+      if (!purchaseApprovalIds.has(approval.id)) errOut(`Asked you in GoodVibes: ${sanitizeDisplayText(approval.summary)}\n`);
+      purchaseApprovalIds.add(approval.id);
+      return true;
+    };
+
     /** The answer of `--answer-permissions=allow`, or the no of a run that was given none. */
     const answerByFlag = (approval: ApprovalRecord): void => {
+      if (isLeftToUser(approval)) return;
       const unanswerable = parsed.answerPermissions === 'allow' && Boolean(approval.questions?.length);
       if (unanswerable) errOut(`A question needs an answer: declined ${sanitizeDisplayText(approval.id)}.\n`);
       const allow = parsed.answerPermissions === 'allow' && !unanswerable;
@@ -952,6 +963,7 @@ export async function executeHeadlessRun(
         stdinPermRl.on('close', () => {
           stdinClosed = true;
           for (const approvalId of [...pendingApprovalIds]) {
+            if (purchaseApprovalIds.has(approvalId)) continue;
             resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
           }
         });
@@ -1260,7 +1272,8 @@ export async function executeHeadlessRun(
             resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
             return;
           }
-          if (stdinClosed) {
+          if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
+          else if (stdinClosed) {
             resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
             return;
           }
@@ -1381,7 +1394,8 @@ export async function executeHeadlessRun(
           resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
           return;
         }
-        if (stdinClosed) {
+        if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
+        else if (stdinClosed) {
           resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
           return;
         }

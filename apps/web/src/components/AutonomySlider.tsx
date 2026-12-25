@@ -219,7 +219,7 @@ export function AutonomySlider(props: {
           <ConfirmDialog
             open={pendingYolo}
             title="Enable YOLO! Autonomy Mode?"
-            message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
+            message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. You're asked about purchases, and without an answer in time the agent buys within your limits. Continue?"
             confirmLabel="Enable YOLO!"
             danger
             onCancel={() => {

@@ -991,6 +991,15 @@ export function populateOptInCatalog(deps: {
     },
     ...(options.powerManagerOptions ? { powerManagerOptions: options.powerManagerOptions } : {}),
     onCiFailure: channelBridge.handleCiFailure,
+    ciRepairSessions: {
+      ready: () => daemonCtx.whenToolsReady([]),
+      isAtWork: (sessionId) => !sink.isClosed() && (
+        Boolean(sink.getSession(sessionId)?.activeTurnId)
+        || engine.isCutOffByPause(sessionId)
+        || daemonCtx.clusterBridges?.worksElsewhere(sessionId) === true
+      ),
+      onStopped: (branch) => daemonCtx.clusterBridges?.tellCiRepairStopped(branch),
+    },
     onPromptTrigger: channelBridge.handlePromptTrigger,
     onConsolidationReceipt: (receipt, formatted) => {
       if (live.daemonStopped || sink.isClosed()) return;

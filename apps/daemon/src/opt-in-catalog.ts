@@ -17,7 +17,7 @@ import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
-import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -570,6 +570,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
   readonly subscribeSetting?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
+  readonly ciRepairSessions?: CiRepairSessions | undefined;
   readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
   readonly onPromptTrigger?: ((
     outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome,
@@ -1013,6 +1014,7 @@ export function createDefaultOptInCatalog(deps: {
           deps.db,
           {
             forgeCheckFetcher: multiForgeFetcher,
+            sessions: deps.ciRepairSessions,
           },
         ),
         {

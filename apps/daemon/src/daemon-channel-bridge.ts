@@ -11,7 +11,7 @@ import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import type { CiFailure, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { CiFailure, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
@@ -32,7 +32,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { ChannelReplies } from './channel-replies.ts';
-import type { DaemonClusterBridges, RunOnLeader } from './cluster-bridges.ts';
+import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonLiveServices,
@@ -119,7 +119,7 @@ export function createDaemonChannelBridge(deps: {
   readonly getPersistentTurnInjectionHistory: () => TurnInjectionHistory | null;
   readonly secretValuesProvider: () => readonly string[];
   readonly isSurfaceLeader: (surface: string) => boolean;
-  readonly getClusterBridges: () => Pick<DaemonClusterBridges, 'startOnLeader' | 'takeCiFailure' | 'worksElsewhere'> | undefined;
+  readonly getClusterBridges: () => Pick<DaemonClusterBridges, 'startOnLeader' | 'takeCiFailure'> | undefined;
   readonly resolveTargetProject: (
     explicitProjectId: string | undefined,
     contextLabel: string,
@@ -312,25 +312,6 @@ export function createDaemonChannelBridge(deps: {
     return names;
   };
 
-  /** Follows a repair on the machine that leads the group, and looks whether the branch passes after it. */
-  const followRepairThere = async (ciWatch: CiWatchService, watchId: string, continuationId: string, run: RunOnLeader): Promise<void> => {
-    markTriggerOrigin(run.sessionId);
-    if (!ciWatch.completeContinuation(continuationId, 'running', run.sessionId)) {
-      // It was called off while the machine was asked.
-      run.stop();
-      return;
-    }
-    const end = await run.ended.then(() => 'completed' as const, () => 'failed' as const);
-    if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== ciWatch) return;
-    ciWatch.completeContinuation(continuationId, end);
-    // The watch here hears nothing of what was pushed there, so another failure looks like the old one to it.
-    const { target, checks, newlyFailing } = await ciWatch.check(watchId);
-    if (target.retiredAt !== undefined || target.lastStatus !== 'failing') return;
-    const { runs } = ciWatch.failureOf(target, checks);
-    const { isTakenHere, takenBy } = ciWatch.knownFailures.find(runs);
-    if (newlyFailing || (runs.length > 0 && !isTakenHere && takenBy.length === 0)) handleCiFailure(target, checks);
-  };
-
   const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {
     if (live.daemonStopped || sink.isClosed()) return;
     const capturedCiWatch = live.ciWatchService;
@@ -343,7 +324,7 @@ export function createDaemonChannelBridge(deps: {
       project = undefined;
     }
     const checkDetails = checks.length > 0 ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '') : '';
-    const rawSummary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
+    const rawSummary = checkDetails || [target.failingChecks.join(', ') || 'CI check failed', target.lastJobLogExcerpt].filter(Boolean).join('\n\n');
     void (async () => {
       const screenedSummary = await screenUntrustedContent(`ci-failure:${repo}`, rawSummary);
       if (live.daemonStopped || sink.isClosed()) return;
@@ -357,12 +338,11 @@ export function createDaemonChannelBridge(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       const machines = getClusterBridges();
       const ciWatch = capturedCiWatch && live.ciWatchService === capturedCiWatch ? capturedCiWatch : undefined;
-      const mayRepair = Boolean(
-        ciWatch && failingChecks && !ciWatch.whyNoRepair(target.id, target.policyRevision)
-        // An earlier repair goes on there, although GoodVibes was restarted here.
-        && !ciWatch.listContinuations(target.id).some(({ sessionId }) => sessionId !== undefined && machines?.worksElsewhere(sessionId)),
-      );
+      // One that waits for the end of a repair is only told now.
+      const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !ciWatch.whyNoRepair(target.id, target.policyRevision));
+      if (!mayRepair) ciWatch?.holdFailure(target.id);
       const failure = ciWatch?.failureOf(target, checks);
+      const isTold = mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true;
       if (ciWatch && failure && machines) {
         const lookUp = async (): Promise<CiFailure> => ciWatch.failureOf(target, (await ciWatch.check(target.id)).checks);
         const isMine = await machines.takeCiFailure(failure, mayRepair, lookUp);
@@ -372,11 +352,13 @@ export function createDaemonChannelBridge(deps: {
           return;
         }
       }
-      dispatchScopedPush({
-        title: `CI failed: ${repo}@${target.ref}`,
-        body: summary.slice(0, 180),
-        requiredAnyScopes: ['admin', 'session:read'],
-      });
+      if (!isTold) {
+        dispatchScopedPush({
+          title: `CI failed: ${repo}@${target.ref}`,
+          body: summary.slice(0, 180),
+          requiredAnyScopes: ['admin', 'session:read'],
+        });
+      }
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({
@@ -388,7 +370,12 @@ export function createDaemonChannelBridge(deps: {
         ...(contract?.criteria?.length ? { acceptanceCriteria: contract.criteria } : {}),
       });
       if (!contRes.allowed || !contRes.continuation || !contRes.repairPrompt) {
+        ciWatch.holdFailure(target.id);
         return;
+      }
+      if (failure.runs.length === 0) {
+        // After the repair it is looked whether another run failed meanwhile, so it has to be known which one this is about.
+        void ciWatch.check(target.id).then(({ checks: seen }) => ciWatch.knownFailures.noteTakenHere(ciWatch.failureOf(target, seen).runs)).catch(() => {});
       }
       const { repairPrompt, continuation } = contRes;
       const run = isSurfaceLeader('ci-watch') ? null : await machines?.startOnLeader({
@@ -399,7 +386,9 @@ export function createDaemonChannelBridge(deps: {
         ci: { ...failure, summary },
       }).catch(() => null);
       if (run) {
-        await followRepairThere(ciWatch, target.id, continuation.id, run).catch(() => {});
+        markTriggerOrigin(run.sessionId);
+        // It was called off while the machine was asked.
+        if (!ciWatch.completeContinuation(continuation.id, 'running', run.sessionId)) run.stop();
         return;
       }
       let createdSessionId: string | undefined;
@@ -423,10 +412,10 @@ export function createDaemonChannelBridge(deps: {
         policy.taintLedger.recordRead(s.id, 'ci', repo, summary);
         engine.sendMessage(s.id, repairPrompt, { explicitOwnerTurn: false });
       } catch {
+        ciWatch.completeContinuation(continuation.id, 'failed');
         if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
           try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
         }
-        ciWatch.completeContinuation(continuation.id, 'failed');
       }
     })();
   };
@@ -1096,6 +1085,7 @@ export function createDaemonChannelBridge(deps: {
           sessionId: ev.sessionId,
           summary: `Session ${ev.sessionId} deleted`,
         }).catch(() => {});
+        live.ciWatchService?.sessionEnded(ev.sessionId, 'stopped');
         deleteSessionCeiling(sink, ev.sessionId);
         clearCoreToolSession(ev.sessionId);
         triggerOriginSessions.delete(ev.sessionId);

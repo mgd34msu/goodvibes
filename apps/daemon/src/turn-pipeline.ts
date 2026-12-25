@@ -765,14 +765,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             projectPath: resolveSessionCwd(hctx.sessionId),
           }).catch(() => {});
         }
-        if (live.ciWatchService) {
-          live.ciWatchService.completeContinuationBySession(
-            hctx.sessionId,
-            hctx.status === 'completed' ? 'completed' : 'failed',
-          );
-        }
+        // Neither is a pause the end of a repair, or a message to it.
+        if (!hctx.cutOffFor) live.ciWatchService?.sessionEnded(hctx.sessionId, hctx.status === 'cancelled' ? 'stopped' : hctx.status);
       },
-      onPausedTurnDropped: ({ sessionId }) => live.contractsEngine?.stoppedWhilePaused(sessionId),
+      onPausedTurnDropped: ({ sessionId }) => {
+        live.contractsEngine?.stoppedWhilePaused(sessionId);
+        live.ciWatchService?.sessionEnded(sessionId, 'stopped');
+      },
       onPreTool: async (hctx) => {
         const toolDef = tools.get(hctx.toolName);
         const effectiveRiskClass = hctx.riskClass ?? toolDef?.riskClass;

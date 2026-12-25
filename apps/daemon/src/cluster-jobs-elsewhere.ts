@@ -488,6 +488,7 @@ export class JobsElsewhere {
     this.daemon.fleet.finishNode(`sub_${agent.sessionId}`, 'done', { allowOverwritePaused: true });
     this.daemon.releaseDelegatedChild(agent.sessionId);
     agent.onEnd?.(undefined);
+    this.daemon.live.ciWatchService?.sessionEnded(agent.sessionId, 'stopped', true);
   }
 
   private showStop(lease: JobLeaseRecord, text: string | undefined): void {
@@ -586,7 +587,7 @@ export class JobsElsewhere {
       if (text) daemon.policy.taintLedger.recordRead(agent.sessionId, 'mcp', origin, text);
     }
     if (!frame.ok && frame.error) text = [text, `[Remote worker error: ${frame.error}]`].filter(Boolean).join('\n\n');
-    this.settle(agent, frame.ok ? 'sent' : 'failed', text, `On ${this.labelOf(agent.nodeId)}: ${frame.error ?? 'It failed there.'}`);
+    this.settle(agent, frame.ok ? 'sent' : 'failed', text, `On ${this.labelOf(agent.nodeId)}: ${frame.error ?? 'It failed there.'}`, result?.['isStopped'] === true);
   }
 
   private applyExpiry(lease: JobLeaseRecord): void {
@@ -615,8 +616,8 @@ export class JobsElsewhere {
       : sink.asNewestMessage(message));
   }
 
-  /** The agent is over here. Whoever stopped it settles its node in the fleet. */
-  private settle(agent: AgentElsewhere, state: 'sent' | 'failed' | 'cancelled', text: string, failure?: string): void {
+  /** The agent is over here. Whoever stopped it settles its node in the fleet; `isStopped` is by the user on its machine. */
+  private settle(agent: AgentElsewhere, state: 'sent' | 'failed' | 'cancelled', text: string, failure?: string, isStopped = state === 'cancelled'): void {
     if (!this.agents.delete(agent.jobId)) return;
     const { daemon } = this;
     if (daemon.sink.getSession(agent.sessionId)) {
@@ -638,6 +639,7 @@ export class JobsElsewhere {
     }
     daemon.releaseDelegatedChild(agent.sessionId);
     agent.onEnd?.(state === 'failed' ? failure : undefined);
+    daemon.live.ciWatchService?.sessionEnded(agent.sessionId, state === 'sent' ? 'completed' : isStopped ? 'stopped' : 'failed', true);
     // What the user wrote meanwhile is next.
     daemon.engine.drainSessionQueue(agent.sessionId);
   }

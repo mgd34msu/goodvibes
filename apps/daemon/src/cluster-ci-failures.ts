@@ -1,20 +1,21 @@
 /** Several of the user's machines may watch the same branch: they settle here which one repairs a CI failure. */
 import { z } from 'zod';
-import type { CiFailure } from '@goodvibes/mod-ci-watch';
+import type { CiBranch, CiFailure } from '@goodvibes/mod-ci-watch';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
 import { MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
 
 const ASK_KIND = 'ci.ask';
 const TAKEN_KIND = 'ci.taken';
+const STOPPED_KIND = 'ci.stopped';
 
 const RunsSchema = z.array(z.string().max(4_096)).max(500);
-const CiFailureSchema = z.object({
+const CiBranchSchema = z.object({
   forge: z.enum(['github', 'gitlab', 'forgejo']),
   repo: z.string().min(1).max(600),
   ref: z.string().min(1).max(600),
-  runs: RunsSchema,
 });
+const CiFailureSchema = CiBranchSchema.extend({ runs: RunsSchema });
 /** What the machine that repairs a failure gets to know of it. */
 export const CiRepairSchema = CiFailureSchema.extend({ summary: z.string() });
 export type CiRepair = CiFailure & { readonly summary: string };
@@ -54,11 +55,21 @@ export class CiFailures {
     this.asker = new MeshAsker(svc, ASK_KIND, 'ci.answer');
   }
 
+  private reachable(): string[] {
+    const { group } = this.svc;
+    return group.listMembers().map((m) => m.nodeId).filter((id) => id !== group.nodeId && this.svc.isPeerReachableOnMesh(id));
+  }
+
+  /** The user has stopped a repair that began here: it is no attempt on the other machines either. */
+  tellStopped({ forge, repo, ref }: CiBranch): void {
+    for (const id of this.reachable()) this.send(id, STOPPED_KIND, { forge, repo, ref });
+  }
+
   /** Whether this failure falls to this machine: false when another one has taken it. */
   async take(seen: CiFailure, mayRepair: boolean, lookUp: () => Promise<CiFailure>): Promise<boolean> {
     const known = this.live.ciWatchService?.knownFailures;
     const { group } = this.svc;
-    const nodeIds = group.listMembers().map((m) => m.nodeId).filter((id) => id !== group.nodeId && this.svc.isPeerReachableOnMesh(id));
+    const nodeIds = this.reachable();
     // Without the address of a run the other machines can't tell which failure is meant.
     const failure = nodeIds.length > 0 && seen.runs.length === 0 ? await lookUp().catch(() => seen) : seen;
     if (this.takenByAnother(failure, group.nodeId) !== undefined) return false;
@@ -84,6 +95,11 @@ export class CiFailures {
     if (env.kind === TAKEN_KIND) {
       const taken = TakenSchema.safeParse(env.payload).data;
       if (taken) this.live.ciWatchService?.knownFailures.noteTakenBy(taken.runs, env.senderId);
+      return;
+    }
+    if (env.kind === STOPPED_KIND) {
+      const branch = CiBranchSchema.safeParse(env.payload).data;
+      if (branch) this.live.ciWatchService?.repairStoppedElsewhere(branch);
       return;
     }
     const ask = env.kind === ASK_KIND ? AskSchema.safeParse(env.payload).data : undefined;

@@ -97,6 +97,8 @@ export interface DaemonClusterBridges {
    * `lookUp` gets the runs that failed from the forge, for when a webhook did not name them.
    */
   readonly takeCiFailure: (failure: CiFailure, mayRepair: boolean, lookUp: () => Promise<CiFailure>) => Promise<boolean>;
+  /** Tells the other machines that watch the branch that its repair was stopped here, so it is no attempt. */
+  readonly tellCiRepairStopped: (branch: CiBranch) => void;
   /** The branch that a session here repairs for another machine, which goes on watching it. */
   readonly branchWatchedElsewhere: (sessionId: string) => CiBranch | undefined;
   readonly createWorkflowRemoteStepExecutor: () => WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext>;
@@ -373,7 +375,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     jobsElsewhere = elsewhere;
     projectSearch = projects;
     const failures = new CiFailures(daemon.live, svc, (branch) =>
-      here.isRepairing(branch) || daemon.live.ciWatchService?.isRepairing(branch, (id) => elsewhere.has(id)) === true);
+      here.isRepairing(branch) || daemon.live.ciWatchService?.isRepairing(branch) === true);
     ciFailures = failures;
     sessionReplication = new clusterRt.SessionReplicationManager({
       localNodeId: svc.group.nodeId,
@@ -1020,6 +1022,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       else known?.noteTold(failure.runs);
       return true;
     },
+    tellCiRepairStopped: (branch) => ciFailures?.tellStopped(branch),
     branchWatchedElsewhere: (sessionId) => jobs?.here.branchOf(sessionId),
     createWorkflowRemoteStepExecutor,
     publishMemoryDelta,

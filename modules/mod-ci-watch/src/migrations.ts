@@ -50,6 +50,9 @@ const MOD_CI_WATCH_V2_DDL = `
   );
 `;
 
+/** It failed again while an agent still repaired the branch. */
+const MOD_CI_WATCH_V3_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN failure_waits INTEGER NOT NULL DEFAULT 0';
+
 const CI_WATCH_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
@@ -85,6 +88,15 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CI_WATCH_V2_DDL,
     up(db: Database): void {
       db.exec(MOD_CI_WATCH_V2_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_ci_watch_v3_failure_waits',
+    checksumSource: MOD_CI_WATCH_V3_DDL,
+    up(db: Database): void {
+      const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_ci_watch_targets)').all();
+      if (!cols.some((c) => c.name === 'failure_waits')) db.exec(MOD_CI_WATCH_V3_DDL);
     },
   },
 ];

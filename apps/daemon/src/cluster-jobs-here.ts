@@ -130,7 +130,7 @@ export class JobsHere {
     if (!job || job.frame.fencingEpoch !== frame.fencingEpoch || job.frame.ownerNodeId !== frame.senderNodeId || this.isClosing()) return;
     if (frame.action === 'kill' || frame.action === 'interrupt') {
       this.stopWork(job, frame.action);
-      if (!this.isReplying(job) && job.agentSessionId) this.finish(job, false, undefined, 'Stopped');
+      if (!this.isReplying(job) && job.agentSessionId) this.finishStopped(job, 'Stopped');
     } else if (job.agentSessionId) {
       if (frame.action === 'pause') this.pause(job, job.agentSessionId);
       else if (frame.action === 'resume') this.resume(job, job.agentSessionId);
@@ -248,7 +248,7 @@ export class JobsHere {
       await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: ci ? 'ci-watch' : 'schedule' });
       if (job.isOver || this.isClosing()) return;
       if (job.isStopped) {
-        this.finish(job, false, undefined, 'Stopped');
+        this.finishStopped(job, 'Stopped');
         return;
       }
     }
@@ -315,7 +315,7 @@ export class JobsHere {
           else this.cutOff(job, session.id);
           return;
         case 'session.deleted':
-          if (event.sessionId === session.id) this.finish(job, false, undefined, 'Remote delegated session deleted');
+          if (event.sessionId === session.id) this.finishStopped(job, 'Remote delegated session deleted');
       }
     }));
     daemon.engine.sendMessage(session.id, prompt, { explicitOwnerTurn: false });
@@ -438,7 +438,12 @@ export class JobsHere {
   private cutOff(job: JobHere, sessionId: string): void {
     // A reply that was stopped for a message goes on with that message.
     if (!job.isStopped && this.daemon.sink.listQueued(sessionId).length > 0) job.hasSeveralTurns = true;
-    else this.finish(job, false, undefined, 'Remote delegated turn cancelled');
+    else this.finishStopped(job, 'Remote delegated turn cancelled');
+  }
+
+  /** The user has ended it, here or on the machine that sent it. */
+  private finishStopped(job: JobHere, error: string): void {
+    this.finish(job, false, { isStopped: true }, error);
   }
 
   private beat(job: JobHere): void {

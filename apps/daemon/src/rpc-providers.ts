@@ -516,12 +516,14 @@ export function registerProviderRpcs(
         .describe('The saved server that gets this name, with its sign-in and everything else that is not named'),
     }),
     handler: async (p) => {
+      const oldId = p.renames === p.id ? undefined : p.renames;
       const saved = await daemon.connectAndPersistMcpServer({
         ...p,
+        renames: oldId,
         ...(p.project ? { project: projectFolderFor(sink, validateWorkspacePath(p.project)) } : {}),
         keepsTheRest: true,
       });
-      if (p.renames) await removeMcpServer(p.renames);
+      if (oldId) await removeMcpServer(oldId);
       return saved;
     },
   });

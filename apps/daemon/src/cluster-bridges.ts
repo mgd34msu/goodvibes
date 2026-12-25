@@ -749,6 +749,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         permissionCeiling: effectiveMode,
         autonomyCeiling: effectiveAutonomy,
         startedFrom: startedFrom(daemon, child.id, req.parentSessionId),
+        takesPortions: true,
       },
       permissionCeiling: effectiveMode,
       issuedAt: daemon.clockNow(),

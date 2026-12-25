@@ -636,6 +636,12 @@ export class GoodVibesClient {
       this.deliveredThinkingLen.delete(ev.assistantMessageId);
       return envelope;
     }
+    if (ev.type === 'message.upserted') {
+      // What follows of a reply that came with text goes on after that text.
+      if (ev.message.deliveryState === 'streaming') this.deliveredDeltaLen.set(ev.message.id, ev.message.content.length);
+      else this.deliveredDeltaLen.delete(ev.message.id);
+      return envelope;
+    }
     if (ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') {
       const tracker = ev.type === 'turn.delta' ? this.deliveredDeltaLen : this.deliveredThinkingLen;
       const delivered = tracker.get(ev.assistantMessageId) ?? 0;

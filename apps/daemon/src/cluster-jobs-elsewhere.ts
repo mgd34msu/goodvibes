@@ -54,10 +54,14 @@ export interface AgentElsewhere {
   text: string;
   /** Where in it the text of that message begins; what is before it is in earlier messages. */
   startsAt: number;
+  /** How much of the text its messages here hold, while the last one is still being written. */
+  writtenTo?: number | undefined;
   /** How many replies the agent has begun, as far as is known here. */
   replies: number;
   /** The user has written to the agent, so its next reply gets a message of its own below that. */
   isWrittenTo: boolean;
+  /** How many messages the user has sent it since GoodVibes runs here. */
+  steers?: number | undefined;
   /** Set while the agent waits for an answer on its machine. */
   isWaiting: boolean;
   isPaused: boolean;
@@ -298,6 +302,7 @@ export class JobsElsewhere {
         reason: 'fleet.steer',
         meshSender: this.svc.group,
       });
+      agent.steers = (agent.steers ?? 0) + 1;
       if (text) this.showWritten(agent, text);
     } else {
       await this.ask(agent, verb);
@@ -611,18 +616,31 @@ export class JobsElsewhere {
     const agent = this.current(frame);
     if (!agent) return;
     const { daemon } = this;
+    const refusal = frame.metadata?.['notTaken'];
+    if (typeof refusal === 'string') {
+      daemon.engine.addNote({
+        sessionId: agent.sessionId,
+        id: `rrefused_${agent.jobId}_${frame.seq}`,
+        text: `The agent on ${this.labelOf(agent.nodeId)} did not get your message: ${refusal}`,
+        tone: 'error',
+      });
+      return;
+    }
     if (frame.deltaKind === 'text') {
       const from = frame.metadata?.['from'];
-      agent.text = (typeof from === 'number' ? agent.text.slice(0, from) : agent.text) + frame.content;
+      const before = agent.text;
+      agent.text = (typeof from === 'number' ? before.slice(0, from) : before) + frame.content;
       this.goOnBelow(agent, frame.metadata?.['starts']);
       this.noteRestart(agent, frame.metadata?.['restarts']);
-      this.write(agent, agent.text, 'streaming');
-      // Only says that the agent begins another reply.
-      if (!frame.content) return;
+      const isMore = agent.writtenTo === before.length && agent.text.startsWith(before);
+      if (isMore) this.writeMore(agent);
+      else this.write(agent, agent.text, 'streaming');
+      // It only says that the agent begins another reply, or the line goes on.
+      if (!frame.content || (isMore && !frame.content.includes('\n'))) return;
     }
     daemon.fleet.recordActivity(`sub_${agent.sessionId}`, {
       kind: frame.deltaKind === 'status' ? 'phase' : 'output-line',
-      text: frame.content.slice(0, 160),
+      text: (frame.deltaKind === 'text' ? lastWholeLine(agent.text) : frame.content).slice(0, 160),
       at: frame.sentAt,
     });
   }
@@ -649,6 +667,15 @@ export class JobsElsewhere {
     }
     if (!frame.ok && frame.error) text = [text, `[Remote worker error: ${frame.error}]`].filter(Boolean).join('\n\n');
     this.settle(agent, frame.ok ? 'sent' : 'failed', text, `On ${this.labelOf(agent.nodeId)}: ${frame.error ?? 'It failed there.'}`, result?.['isStopped'] === true);
+    const taken = result?.['steers'];
+    if (frame.ok && typeof taken === 'number' && taken < (agent.steers ?? 0)) {
+      daemon.engine.addNote({
+        sessionId: agent.sessionId,
+        id: `rlate_${agent.jobId}`,
+        text: `The agent on ${this.labelOf(agent.nodeId)} had finished before your last message reached it. Send the message again to go on here.`,
+        tone: 'error',
+      });
+    }
   }
 
   private applyExpiry(lease: JobLeaseRecord): void {
@@ -714,6 +741,21 @@ export class JobsElsewhere {
       ? { ...written, content, deliveryState, updatedAt: now }
       : { id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now };
     sink.commit(written ? [{ event: { type: 'message.upserted', message }, sessionId: agent.sessionId }] : sink.asNewestMessage(message));
+    agent.writtenTo = deliveryState === 'streaming' ? text.length : undefined;
+  }
+
+  /** Adds to the message what the agent has written since. */
+  private writeMore(agent: AgentElsewhere): void {
+    const at = agent.writtenTo ?? agent.startsAt;
+    agent.writtenTo = agent.text.length;
+    this.daemon.sink.emitStreamingDelta({
+      type: 'turn.delta',
+      sessionId: agent.sessionId,
+      turnId: agent.messageId,
+      assistantMessageId: agent.messageId,
+      delta: agent.text.slice(at),
+      offset: at - agent.startsAt,
+    }, agent.sessionId);
   }
 
   /** The agent is over here. Whoever stopped it settles its node in the fleet; `isStopped` is by the user on its machine. */
@@ -753,6 +795,13 @@ export class JobsElsewhere {
       event: { type: 'session.updated', session: { ...session, activeTurnId: null, status: 'idle', updatedAt: daemon.clockNow() } },
     }]);
   }
+}
+
+/** The last line that is written to its end, or what there is of the first. */
+function lastWholeLine(text: string): string {
+  const end = text.lastIndexOf('\n');
+  const whole = (end < 0 ? text : text.slice(0, end)).trimEnd();
+  return whole.slice(whole.lastIndexOf('\n') + 1).trim();
 }
 
 /** A machine with an earlier version of GoodVibes sends the output alone. */

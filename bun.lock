@@ -104,6 +104,7 @@
         "@goodvibes/tools-core": "workspace:*",
         "@goodvibes/tracker-jira": "workspace:*",
         "@goodvibes/tracker-linear": "workspace:*",
+        "@goodvibes/usage-history": "workspace:*",
         "@goodvibes/vcs-git": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -773,6 +774,15 @@
         "zod": "^3.24.2",
       },
     },
+    "packages/usage-history": {
+      "name": "@goodvibes/usage-history",
+      "version": "4.3.0",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/kernel": "workspace:*",
+      },
+    },
     "packages/vcs-git": {
       "name": "@goodvibes/vcs-git",
       "version": "4.3.0",
@@ -954,6 +964,8 @@
     "@goodvibes/tracker-jira": ["@goodvibes/tracker-jira@workspace:modules/tracker-jira"],
 
     "@goodvibes/tracker-linear": ["@goodvibes/tracker-linear@workspace:modules/tracker-linear"],
+
+    "@goodvibes/usage-history": ["@goodvibes/usage-history@workspace:packages/usage-history"],
 
     "@goodvibes/vcs-git": ["@goodvibes/vcs-git@workspace:packages/vcs-git"],
 

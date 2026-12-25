@@ -25,6 +25,7 @@
     { "path": "packages/preview" },
     { "path": "packages/fleet" },
     { "path": "packages/import-v3" },
+    { "path": "packages/usage-history" },
     { "path": "packages/relay-protocol" },
     { "path": "packages/client-runtime" },
     { "path": "modules/mod-memory" },

@@ -1,0 +1,16 @@
+{
+  "name": "@goodvibes/usage-history",
+  "version": "4.3.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/driver-core": "workspace:*",
+    "@goodvibes/kernel": "workspace:*"
+  }
+}

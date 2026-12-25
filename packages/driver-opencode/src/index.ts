@@ -64,7 +64,7 @@ import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
-import { OpenCodeTurnClock } from './turn-clock.ts';
+import { watchReply } from './reply-watch.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
@@ -81,7 +81,6 @@ import {
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeParts,
-  openCodeTimeLimitError,
   openCodeTurnFailure,
   pause,
   probeOpenCodeGeneration,
@@ -126,13 +125,9 @@ export interface OpenCodeDriverOptions {
   readonly stateDir?: string | undefined;
   readonly fetchImpl?: OpenCodeFetchLike | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
-  /** Optional upper-bound timeout for a single OpenCode HTTP message turn (default: 15 minutes). */
-  readonly turnTimeoutMs?: number | undefined;
 }
 
 const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
-const MAX_SSE_STREAM_BYTES = 64 * 1024 * 1024;
-const DEFAULT_OPENCODE_TURN_TIMEOUT_MS = 15 * 60_000;
 /** Every program of this computer can reach a server GoodVibes starts. */
 const MIN_PASSWORD_CHARS = 16;
 /** A slow disk, or the first start after an update, can take this long. */
@@ -141,10 +136,9 @@ const OPENCODE_START_TIMEOUT_MS = 30_000;
 const OPENCODE_PROBE_START_TIMEOUT_MS = 15_000;
 /** A forced stop kills the server right after asking it to end. */
 const FORCED_STOP_GRACE_MS = 10;
+const EXIT_NOTICE_MS = 500;
 /** OpenCode 1 says only when asked which helpers go on after a reply. */
 const WORK_CHECK_MS = 5_000;
-const MAX_EVENT_BUS_RECONNECTS = 64;
-const MAX_CONSECUTIVE_EVENT_ERRORS = 16;
 const MAX_HANDLED_PERMISSIONS = 2_048;
 const MAX_OPENCODE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_JSON_BYTES = 8 * 1024 * 1024;
@@ -609,7 +603,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
       openCodeSessionReader({ baseClean, headers, fetchImpl, route: generation === 'v2' ? '/api/session' : '/session' }),
     );
     const handledPermissions = new Set<string>();
-    const turnClock = new OpenCodeTurnClock();
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
     const ownReplies = new OpenCodeOwnReplies({
@@ -680,7 +673,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       const canAsk = !permPolicy.isNonOwner && !closed && Boolean(callbacks.onApprovalDetailed) && questions.length > 0;
       const answers = !canAsk
         ? undefined
-        : await turnClock.whileWaiting(() => askQuestions(
+        : await askQuestions(
           callbacks,
           questionRequest({
             callId: requestId,
@@ -690,7 +683,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             reason,
           }),
           waiting,
-        ));
+        );
       openQuestions.delete(requestId);
       if (elsewhere.signal.aborted) return 'closed';
       if (turnSignal.aborted || closed) return undefined;
@@ -734,13 +727,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
       approvalSignal?: AbortSignal,
       streamState?: OpenCodeSseStreamState,
       stopOnTerminal = true,
-      byteBudget?: { totalBytes: number },
     ): Promise<{ readonly text: string; readonly sawTerminal: boolean; readonly truncated: boolean }> => {
       const reader = body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
       let droppingOversizedLine = false;
-      const budget = byteBudget ?? { totalBytes: 0 };
       let full = '';
       let sawTerminal = false;
       let outputTruncated = false;
@@ -1220,13 +1211,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
             } else if (!hardDenyReadOnly && !permAbortSignal.aborted && !closed) {
               const card = { ...approvalReq, ...(reason ? { reason } : {}) };
               try {
-                const detailed = callbacks.onApprovalDetailed;
-                if (detailed) {
-                  const res = await turnClock.whileWaiting(() => detailed(card, permAbortSignal));
+                if (callbacks.onApprovalDetailed) {
+                  const res = await callbacks.onApprovalDetailed(card, permAbortSignal);
                   decision = !res.approved ? 'reject' : res.scope === 'workspace' ? 'always' : 'once';
                 } else {
-                  const approved = await turnClock.whileWaiting(() => callbacks.onApproval(card, permAbortSignal));
-                  decision = approved ? 'once' : 'reject';
+                  decision = await callbacks.onApproval(card, permAbortSignal) ? 'once' : 'reject';
                 }
                 fromCard = true;
               } catch {
@@ -1324,11 +1313,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
             break;
           }
           if (!chunk.value) continue;
-          budget.totalBytes += chunk.value.byteLength;
-          if (budget.totalBytes > MAX_SSE_STREAM_BYTES) {
-            outputTruncated = true;
-            break;
-          }
           feedText(decoder.decode(chunk.value, { stream: true }));
         }
       } finally {
@@ -1363,19 +1347,22 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let pendingStop: Promise<void> | null = null;
     const server: OpenCodeServer = { baseClean, headers, fetchImpl };
 
-    /** OpenCode 1: the sessions that work on something. */
-    const sessionsAtWork = async (signal?: AbortSignal): Promise<readonly string[]> => {
+    /** OpenCode 1: the sessions that work on something, or undefined when its answer does not say. */
+    const askForWork = async (signal?: AbortSignal): Promise<readonly string[] | undefined> => {
       const resp = await requestOpenCode(server, 'GET', '/session/status', { signal });
       if (!resp.ok) {
         await discardBody(resp);
-        return [];
+        return undefined;
       }
-      const statuses = asRecord(await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session status').catch(() => null)) ?? {};
-      return Object.keys(statuses).filter((id) => {
+      const statuses = asRecord(await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session status').catch(() => null));
+      return statuses && Object.keys(statuses).filter((id) => {
         const type = asRecord(statuses[id])?.['type'];
         return type === 'busy' || type === 'retry';
       });
     };
+    const sessionsAtWork = async (signal?: AbortSignal): Promise<readonly string[]> => (await askForWork(signal)) ?? [];
+    const isReplyAtWork = async (signal: AbortSignal): Promise<boolean | undefined> =>
+      (await askForWork(signal))?.includes(remoteSessionId);
 
     /** Stops the running reply of OpenCode 1 and waits until it has ended. One that does not ends with the server. */
     const stopReply = (): Promise<void> => {
@@ -1465,10 +1452,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         handoffPrefix,
         startedAnew,
         helpers,
-        turnClock,
         askUser,
         closeQuestion: (requestId) => openQuestions.get(requestId)?.abort(),
-        turnTimeoutMs: Math.max(5_000, this.options.turnTimeoutMs ?? DEFAULT_OPENCODE_TURN_TIMEOUT_MS),
         // 2.x's request, handed to the path that judges 1.x's `permission.asked`.
         answerPermission: async (properties, callbacks, signal, abandon) => {
           abandonTurn = abandon;
@@ -1488,7 +1473,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
       const failed = new AbortController();
       // Not the end of the server: what it wrote before is shown all the same.
       const stopped = AbortSignal.any([signal, interrupted.signal, sessionAbort.signal, failed.signal]);
-      const own = signal.aborted ? undefined : ownReplies.take(stopped);
+      const ended = new AbortController();
+      const own = signal.aborted ? undefined : ownReplies.take(AbortSignal.any([stopped, ended.signal]));
       if (!own) return { content: '', cancelled: signal.aborted };
       turnInFlight = true;
       clearTimeout(workTimer);
@@ -1503,8 +1489,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       };
       turnState = state;
       const completedBefore = completedTurns;
-      const limitMs = Math.max(5_000, this.options.turnTimeoutMs ?? DEFAULT_OPENCODE_TURN_TIMEOUT_MS);
-      turnClock.start(limitMs, () => failed.abort(openCodeTimeLimitError(limitMs)));
+      const endWatch = watchReply({
+        isAtWork: isReplyAtWork,
+        hasBegun: () => true,
+        onDone: () => ended.abort(),
+        onSilent: (error) => failed.abort(error),
+      });
       abandonTurn = (error) => failed.abort(error);
       const interrupt = (): void => interrupted.abort();
       activeTurnInterruptFn = interrupt;
@@ -1519,7 +1509,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (failed.signal.reason instanceof Error) return { content, cancelled: false, failure: failed.signal.reason, ...usage };
         if (stopped.aborted || state.aborted) return { content, cancelled: true, ...usage };
         if (state.error) return { content, cancelled: false, failure: openCodeTurnFailure(state.error), ...usage };
-        if (!own.isOver()) {
+        if (!own.isOver() && !ended.signal.aborted) {
           assertChildAlive();
           const failure = new Error('OpenCode closed the connection its reply came through. The rest of it is missing here.');
           return { content, cancelled: false, failure, ...usage };
@@ -1527,7 +1517,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         completedTurns += 1;
         return { content, cancelled: false, ...usage };
       } finally {
-        turnClock.stop();
+        endWatch();
         if (activeTurnInterruptFn === interrupt) activeTurnInterruptFn = null;
         stopped.removeEventListener('abort', onStopped);
         done.abort();
@@ -1599,11 +1589,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const turnDoneAbort = new AbortController();
         const turnInterruptAbort = new AbortController();
         const eventStreamAbort = new AbortController();
-        /** Aborted with the error the turn ends with: its time limit, or a request it cannot answer. */
+        /** Aborted with the error the turn ends with: OpenCode is silent, or asks something nobody can answer. */
         const turnFailedAbort = new AbortController();
-        const effectiveTurnTimeoutMs = Math.max(5_000, this.options.turnTimeoutMs ?? DEFAULT_OPENCODE_TURN_TIMEOUT_MS);
-        turnClock.start(effectiveTurnTimeoutMs, () => {
-          turnFailedAbort.abort(openCodeTimeLimitError(effectiveTurnTimeoutMs));
+        /** Aborted when OpenCode is done and its answer never came. */
+        const turnOverAbort = new AbortController();
+        const endWatch = watchReply({
+          isAtWork: isReplyAtWork,
+          hasBegun: () => state.userMessageId !== undefined,
+          onDone: () => turnOverAbort.abort(),
+          onSilent: (error) => turnFailedAbort.abort(error),
         });
         abandonTurn = (error) => turnFailedAbort.abort(error);
         const combinedSignal = AbortSignal.any([
@@ -1665,17 +1659,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
           seenPartText: new Map<string, string>(),
           seenPartLen: new Map<string, number>(),
         };
-        const eventBusBudget = { totalBytes: 0 };
+        /** Listens as long as the turn lasts: what OpenCode asks the user comes only this way. */
         const startEventBus = async (): Promise<void> => {
           try {
             let attempt = 0;
             let consecutiveErrors = 0;
-            while (
-              !eventStreamAbort.signal.aborted
-              && attempt < MAX_EVENT_BUS_RECONNECTS
-              && consecutiveErrors < MAX_CONSECUTIVE_EVENT_ERRORS
-              && eventBusBudget.totalBytes <= MAX_SSE_STREAM_BYTES
-            ) {
+            while (!eventStreamAbort.signal.aborted) {
               if (attempt > 0) {
                 const backoffStep = Math.min(consecutiveErrors > 0 ? consecutiveErrors : attempt, 5);
                 const delayMs = Math.min(1_000, 50 * (2 ** Math.max(0, backoffStep - 1)));
@@ -1723,7 +1712,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     turnDoneAbort.signal,
                     eventBusStreamState,
                     false,
-                    eventBusBudget,
                   );
                   if (streamRes.truncated) eventBusOutputTruncated = true;
                   if (streamRes.text) {
@@ -1735,10 +1723,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                       eventBusOutputTruncated = true;
                     }
                   }
-                  if (eventStreamAbort.signal.aborted || eventBusBudget.totalBytes > MAX_SSE_STREAM_BYTES) {
-                    return;
-                  }
-                  // Stream ended (EOF) while POST is still active — keep reconnecting up to cap so permission prompts never deadlock
+                  // It ended while the message is still being answered: open it again.
                   continue;
                 }
                 await evResp.body?.cancel().catch(() => {});
@@ -1772,6 +1757,16 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (state.userMessageId !== undefined) return;
           handoffPrefix = sentPrefix;
           try { callbacks.onPromptRefused?.(); } catch { /* isolate observer callback error */ }
+        };
+        /** A server that ends loses its connections first; that it has ended follows a moment later. */
+        const noticeExit = async (): Promise<void> => {
+          if (proc && !turnOverAbort.signal.aborted) await doneOrAborted(pause(EXIT_NOTICE_MS), combinedSignal);
+        };
+        /** OpenCode is done but its answer never came: the reply is what its events have told. */
+        const endAsShown = (): DriverTurnResult => {
+          if (state.error) throw openCodeTurnFailure(state.error);
+          if (!state.aborted) completedTurns += 1;
+          return { content: streamedFromEventBus, cancelled: state.aborted, ...(state.usage ? { usage: state.usage } : {}) };
         };
 
         try {
@@ -1809,12 +1804,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
           lastPromptedWith = promptedWith;
           let resp: Response;
           // The reply comes when the turn is over, and Bun would give up after five quiet minutes.
-          // The turn's own limit, which waits while the user is asked, is the one that counts.
           const message: RequestInit & { readonly timeout: false } = {
             method: 'POST',
             redirect: 'error',
             headers,
-            signal: combinedSignal,
+            signal: AbortSignal.any([combinedSignal, turnOverAbort.signal]),
             timeout: false,
             body: JSON.stringify(isCompaction
               ? {
@@ -1844,6 +1838,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             try { callbacks.onPromptSent?.(); } catch { /* isolate observer callback error */ }
             resp = await reply;
           } catch (err) {
+            await noticeExit();
             eventStreamAbort.abort();
             await eventBusPromise.catch(() => {});
             if (childExitAbort.signal.aborted && !closed) {
@@ -1852,6 +1847,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             }
             turnFailedAbort.signal.throwIfAborted();
             if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
+            if (turnOverAbort.signal.aborted) return endAsShown();
             noteNotTaken();
             // Without its reply OpenCode would go on working unseen.
             await stopReply();
@@ -1933,6 +1929,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               if (combinedSignal.aborted) {
                 return { content: streamedFromEventBus, cancelled: true };
               }
+              if (turnOverAbort.signal.aborted) return endAsShown();
               await stopReply();
               throw err;
             }
@@ -1957,6 +1954,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           try {
             rawJson = await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode message');
           } catch (err) {
+            await noticeExit();
             eventStreamAbort.abort();
             await eventBusPromise.catch(() => {});
             if (childExitAbort.signal.aborted) {
@@ -1964,6 +1962,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             }
             turnFailedAbort.signal.throwIfAborted();
             if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
+            if (turnOverAbort.signal.aborted) return endAsShown();
             await stopReply();
             throw err;
           }
@@ -2021,7 +2020,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
           return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, ...(usage ? { usage } : {}) };
         } finally {
-          turnClock.stop();
+          endWatch();
           if (activeTurnInterruptFn === onDirectInterrupt) {
             activeTurnInterruptFn = null;
           }

@@ -108,11 +108,6 @@ export function openCodeTurnFailure(detail: string): Error {
   );
 }
 
-/** The error of a reply that took longer than a turn may. */
-export function openCodeTimeLimitError(limitMs: number): Error {
-  return new Error(`OpenCode was not done after ${Math.round(limitMs / 6_000) / 10} minutes, so its reply was stopped.`);
-}
-
 export function pause(ms: number): Promise<void> {
   return new Promise((resolve) => { unrefTimer(setTimeout(resolve, ms)); });
 }

@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { JudgmentPort } from '@goodvibes/judgment';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import {
   listBedrockModels,
@@ -11,7 +10,6 @@ import {
 } from './cloud-auth.ts';
 import {
   CompactionManager,
-  CompactionSnapshotStore,
   compactStructured,
   type CompactableMessage,
 } from './compaction.ts';
@@ -22,7 +20,6 @@ import {
   startDeviceCodeOAuth,
 } from './provider-discovery.ts';
 import { classifyProviderFailure, ProviderHttpError } from './retry.ts';
-import { evaluateModelReadiness } from './routing-batteries.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
 import { callOpenAiCompatible } from './wire-openai-chat.ts';
@@ -30,27 +27,6 @@ import { callOpenAiResponses } from './wire-openai-responses.ts';
 import { classifyResponseStream, type ConversationMessage } from './wire-shared.ts';
 
 const publicDns = async () => [{ address: '93.184.216.34', family: 4 as const }];
-
-function makeStubJudgmentPort(onAsk: (state: Record<string, unknown>) => void): JudgmentPort {
-  return {
-    ask: async (req: {
-      readonly questions: Record<string, { type: string }>;
-      readonly state: Record<string, unknown>;
-    }) => {
-      onAsk(req.state);
-      const answers: Record<string, unknown> = {};
-      for (const k of Object.keys(req.questions)) {
-        answers[k] = { answer: 'yes', confidence: 0.95 };
-      }
-      return {
-        answers,
-        model: 'jev-test',
-        usage: { input_tokens: 10, output_tokens: 5 },
-        latencyMs: 1,
-      };
-    },
-  } as unknown as JudgmentPort;
-}
 
 describe('driver-native wire, compaction, catalog, warming, and auth hardening', () => {
   test('H-06: reactive emergency compaction strips thinkingBlocks and compactStructured respects tight reactive budgets', async () => {
@@ -91,45 +67,6 @@ describe('driver-native wire, compaction, catalog, warming, and auth hardening',
     });
     expect(compactRes.messages.length).toBeGreaterThan(0);
     expect(compactRes.messages.length).toBeLessThan(tightMessages.length);
-  });
-
-  test('M-18: CompactionSnapshotStore.save clears thinkingBlocks[].signature when secret redaction modifies thinking', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-snap-sig-'));
-    try {
-      const store = new CompactionSnapshotStore({
-        snapshotDir: dir,
-        secretValuesProvider: () => ['MY_SUPER_SECRET_TOKEN_98765'],
-      });
-      const beforeMsgs: ConversationMessage[] = [
-        {
-          role: 'assistant',
-          content: 'ok',
-          thinkingBlocks: [
-            { thinking: 'Found secret MY_SUPER_SECRET_TOKEN_98765 inside env', signature: 'sig-invalid-after-redact' },
-            { thinking: 'No secrets here', signature: 'sig-still-valid' },
-          ],
-        },
-      ];
-      const saved = store.save({
-        sessionId: 's-sig',
-        timestamp: Date.now(),
-        trigger: 'auto',
-        strategy: 'collapse',
-        messagesBefore: 1,
-        messagesAfter: 1,
-        tokensBeforeEstimate: 100,
-        tokensAfterEstimate: 50,
-        before: beforeMsgs as readonly CompactableMessage[],
-        lineage: { originalTask: 'test', entries: [] },
-      });
-      const blocks = (saved.before[0] as ConversationMessage | undefined)?.thinkingBlocks;
-      expect(blocks?.[0]?.thinking).not.toContain('MY_SUPER_SECRET_TOKEN_98765');
-      expect(blocks?.[0]?.signature).toBeUndefined();
-      expect(blocks?.[1]?.thinking).toBe('No secrets here');
-      expect(blocks?.[1]?.signature).toBe('sig-still-valid');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test('M-11: all 4 wire adapters reject empty, HTML/truncated JSON, and empty-object HTTP 200 responses with retryable 502', async () => {
@@ -305,50 +242,6 @@ describe('driver-native wire, compaction, catalog, warming, and auth hardening',
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  test('M-14 & L-09: evaluateModelReadiness redacts secrets straddling offset 600 and merges extraSecrets with secretValuesProvider', async () => {
-    const seenStates: Array<Record<string, unknown>> = [];
-    const mockJudgment = makeStubJudgmentPort((state) => {
-      seenStates.push(state);
-    });
-
-    const straddlingSecret = 'VAULT_SECRET_TOKEN_ABCDEF1234567890';
-    const promptWithBoundarySecret = `${'A'.repeat(590)}${straddlingSecret}${'B'.repeat(50)}`;
-    const driver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      dnsLookupFn: publicDns,
-      maxRetries: 0,
-      judgmentPort: mockJudgment,
-      fallbackModels: ['openai/gpt-4.1-mini'],
-      secretValuesProvider: () => [straddlingSecret],
-      resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' }),
-      fetchImpl: async () => Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }),
-    });
-    const sess = await driver.startSession({
-      sessionId: 's-readiness-redact',
-      cwd: '/tmp',
-      model: 'openai/gpt-4.1',
-    });
-    await sess.sendTurn(
-      promptWithBoundarySecret,
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      new AbortController().signal,
-    );
-    expect(seenStates.length).toBeGreaterThan(0);
-    expect(JSON.stringify(seenStates[0])).not.toContain('VAULT_SECRET');
-    await sess.stop();
-
-    // L-09: extraSecrets: [] must NOT discard secretValuesProvider
-    seenStates.length = 0;
-    await evaluateModelReadiness({
-      candidateModel: { id: 'openai/gpt-4.1', contextWindow: 128_000, supportsTools: true, supportsReasoning: true },
-      taskSummary: `Do task with ${straddlingSecret}`,
-      judgmentPort: mockJudgment,
-      extraSecrets: [],
-      secretValuesProvider: () => [straddlingSecret],
-    });
-    expect(JSON.stringify(seenStates[0])).not.toContain(straddlingSecret);
   });
 
   test('M-15 & L-14: cacheWarmer skips when cacheConfig.enabled is false and never posts to unauthenticated endpoint after cred removal', async () => {

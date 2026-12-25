@@ -1293,7 +1293,7 @@ export function ChatView(props: {
       a.download = `goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onNotify(`Exported redacted ${format.toUpperCase()} transcript`, 'success');
+      onNotify(`Exported ${format.toUpperCase()} transcript`, 'success');
     } catch (err) {
       notifyRpcErr(err);
     }

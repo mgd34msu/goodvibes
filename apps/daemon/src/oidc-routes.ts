@@ -257,7 +257,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const prevEpoch = currentMap[trimmed]?.epoch ?? 0;
     const nextEpoch = prevEpoch + 1;
     const nowMs = daemon.clockNow();
-    const safeReason = reason ? redactLocalText(reason.trim(), daemon.secretValuesProvider()).slice(0, 256) : undefined;
+    const safeReason = reason ? reason.trim().slice(0, 256) : undefined;
     const updated: Record<string, RevokedUserEntry> = {
       ...currentMap,
       [trimmed]: {
@@ -498,7 +498,6 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     };
     registerPrincipalRedactionProvider(userPrincipal, () =>
       buildDefaultExportRedactionContext({
-        secretValues: daemon.secretValuesProvider(),
         profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
       }),
     );

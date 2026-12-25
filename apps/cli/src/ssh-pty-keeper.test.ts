@@ -107,20 +107,17 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     expect(() => validateKeeperPtyId('a'.repeat(65))).toThrow(/Invalid persistent PTY id/);
   });
 
-  test('persists detached PTY across SSH disconnect -> reconnect with 0700 dir, 0600 socket, SO_PEERCRED, and secret redaction', async () => {
+  test('persists detached PTY across SSH disconnect -> reconnect with 0700 dir, 0600 socket, SO_PEERCRED, and shows the output as it is', async () => {
     const workspaceDir = makeTmpDir('gv-pty-ws-');
     const runtimeRoot = makeTmpDir('gv-pty-xdg-');
 
     // Construct synthetic secret values dynamically (never commit real credential literals)
     const fakeBearer = ['tok', 'LiveSecret9876543210abcdef'].join('_');
-    const fakeVaultSecret = ['gv_vault', 'ultraSecretValue42'].join('_');
 
     // 1. First SSH connection opens a persistent detached PTY
     const client1 = createLocalPythonSshClient(workspaceDir, runtimeRoot);
     await client1.start();
-    const keeper1 = new SshPersistentPtyClient(client1, {
-      secretValuesProvider: () => [fakeVaultSecret],
-    });
+    const keeper1 = new SshPersistentPtyClient(client1);
 
     const opened = await keeper1.open({
       ptyId: 'persist-test-1',
@@ -142,10 +139,10 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     expect(existsSync(opened.socketPath)).toBe(true);
     expect(statSync(opened.socketPath).mode & 0o777).toBe(0o600);
 
-    // Emit both benign output and sensitive secrets into the persistent PTY
+    // Emit output with a token in it into the persistent PTY
     await keeper1.write(
       opened.ptyId,
-      `printf 'BEFORE_DISCONNECT_MARKER\\nAuthorization: Bearer ${fakeBearer}\\nVAULT=${fakeVaultSecret}\\n'\n`,
+      `printf 'BEFORE_DISCONNECT_MARKER\\nAuthorization: Bearer ${fakeBearer}\\n'\n`,
     );
 
     // Wait until keeper captures the output in its replay buffer
@@ -165,9 +162,7 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     // 3. Reconnect with a brand-new SSH shim process (`client2`), run `pty_list` + `pty_attach`
     const client2 = createLocalPythonSshClient(workspaceDir, runtimeRoot);
     await client2.start();
-    const keeper2 = new SshPersistentPtyClient(client2, {
-      secretValuesProvider: () => [fakeVaultSecret],
-    });
+    const keeper2 = new SshPersistentPtyClient(client2);
 
     const listed = await keeper2.list();
     expect(listed.runtimeDir).toBe(ptyDir);
@@ -186,14 +181,12 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
       },
     });
 
-    // Replay must contain benign marker AND MUST scrub both bearer token and vault secret!
+    // The replay is the output as it was
     expect(attached.ptyId).toBe(opened.ptyId);
     expect(attached.replay).toContain('BEFORE_DISCONNECT_MARKER');
-    expect(attached.replay).not.toContain(fakeBearer);
-    expect(attached.replay).not.toContain(fakeVaultSecret);
-    expect(attached.replay).toContain('[REDACTED');
+    expect(attached.replay).toContain(fakeBearer);
 
-    // 4. Write new live output (with another secret) after re-attaching and confirm live stream scrubs it
+    // 4. New live output after re-attaching arrives as it is
     const liveSecret = ['live_tok', 'SecondSecret1234567890'].join('_');
     await keeper2.write(
       opened.ptyId,
@@ -203,14 +196,10 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     await waitUntil(
       () => {
         const joined = liveChunks.join('');
-        return joined.includes('AFTER_RECONNECT_MARKER') && joined.includes('[REDACTED');
+        return joined.includes('AFTER_RECONNECT_MARKER') && joined.includes(liveSecret);
       },
       'live streamed PTY output after reconnect',
     );
-    const streamedText = liveChunks.join('');
-    expect(streamedText).toContain('AFTER_RECONNECT_MARKER');
-    expect(streamedText).not.toContain(liveSecret);
-    expect(streamedText).toContain('[REDACTED');
 
     // 5. Detach leaves keeper alive; close terminates it and unlinks socket
     const detached = await keeper2.detach(opened.ptyId);

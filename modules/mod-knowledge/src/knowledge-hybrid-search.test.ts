@@ -95,7 +95,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     db.close();
   });
 
-  test('reads Chromium SQLite history safely, without credentials and sensitive query params', () => {
+  test('reads Chromium SQLite history safely, with whole links', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-browser-hist-'));
     try {
       const chromePath = join(dir, 'History');
@@ -105,7 +105,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       `);
       const chromeNow = (Date.now() + 11_644_473_600_000) * 1000;
       cdb.query('INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES (?, ?, ?, ?)').run(
-        'https://user:pass@bun.sh/docs/api/sqlite?key=a1b2c3d4e5f6a7b8#wal',
+        'https://bun.sh/docs/api/sqlite?key=a1b2c3d4e5f6a7b8#wal',
         'Bun SQLite Docs',
         5,
         chromeNow,
@@ -120,7 +120,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         historyDbPath: chromePath,
       });
       expect(chromeEntries.length).toBe(1);
-      expect(chromeEntries[0]!.url).toBe('https://bun.sh/docs/api/sqlite#wal');
+      expect(chromeEntries[0]!.url).toBe('https://bun.sh/docs/api/sqlite?key=a1b2c3d4e5f6a7b8#wal');
       expect(chromeEntries[0]!.title).toBe('Bun SQLite Docs');
 
       const kdb = new Database(':memory:');
@@ -261,7 +261,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     db.close();
   });
 
-  test('work-plan structured redaction keeps JSON valid, consolidate repoints aliases, and indexNodes survives concurrent delete', async () => {
+  test('work-plan tasks come back as written, consolidate repoints aliases, and indexNodes survives concurrent delete', async () => {
     const db = new Database(':memory:');
     try {
       db.exec('PRAGMA foreign_keys = ON;');
@@ -279,7 +279,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       };
       const store = new KnowledgeGraphStore(db, { embeddingProvider: provider });
 
-      // 1. Finding #2: credential-named key in work-plan task MUST remain valid JSON when read back
+      // 1. A work-plan task is read back as it was written
       const secretVal = ['top', 'secret', 'pw', '42'].join('-');
       store.commitWorkPlanTasks({
         spaceId: 'p1',
@@ -294,9 +294,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       });
       const listed = store.listWorkPlanTasks('p1', 'wp_sec');
       expect(listed).toHaveLength(1);
-      expect(listed[0]!.task?.['password']).toBe('[REDACTED]');
-      expect(listed[0]!.task?.['api_key']).toBe('[REDACTED]');
-      expect(JSON.stringify(listed[0]!.task)).not.toContain(secretVal);
+      expect(listed[0]!.task).toEqual({ title: 'Rotate DB', password: secretVal, api_key: secretVal });
 
       // 2. Finding #17: malformed task_json in DB does not crash listWorkPlanTasks
       db.query(
@@ -518,7 +516,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         profile: 'default',
         historyDbPath: ffPath,
       });
-      expect(ffEntries.some((e) => e.url === 'https://mozilla.org/docs')).toBe(true);
+      expect(ffEntries.some((e) => e.url === 'https://mozilla.org/docs?token=stripme')).toBe(true);
       expect(ffEntries.some((e) => e.title === 'Saved MDN Bookmark')).toBe(true);
 
       // 3. Safari Bookmarks.plist (XML plist) + bounded file cap
@@ -545,7 +543,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         bookmarksPath: safariPlist,
       });
       expect(safariEntries).toHaveLength(1);
-      expect(safariEntries[0]!.url).toBe('https://webkit.org/blog');
+      expect(safariEntries[0]!.url).toBe('https://webkit.org/blog?auth=strip');
       expect(safariEntries[0]!.title).toBe('WebKit Blog');
       expect(safariEntries[0]!.source).toBe('bookmark');
 
@@ -2078,212 +2076,19 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('regressions: redactLocalText runs BEFORE slicing on turn-injection, resolveAlias, and knowledge.rank judgmentPort payloads', async () => {
-    const db = new Database(':memory:');
-    try {
-      const capturedStates: unknown[] = [];
-      let callSeq = 0;
-      const stubPort: JudgmentPort = {
-        model: 'stub-r5-redact',
-        recorder: {
-          recordReadings: () => {},
-          recordAction: () => {},
-          recordTruth: () => {},
-        },
-        ask: async <const Q extends Questions>(req: {
-          readonly state: unknown;
-          readonly questions: Q;
-        }): Promise<JudgmentResult<Q>> => {
-          callSeq += 1;
-          capturedStates.push(req.state);
-          const answers: Record<string, unknown> = {};
-          for (const [key, q] of Object.entries(req.questions)) {
-            if (q.type === 'noul') {
-              answers[key] = { type: 'noul', noul: 0.92 };
-            } else if (q.type === 'choice') {
-              const labels = Object.keys(q.criteria);
-              const pick = labels.includes('both') ? 'both' : labels[0]!;
-              const probs: Record<string, number> = {};
-              for (const l of labels) probs[l] = l === pick ? 0.95 : 0.05 / Math.max(1, labels.length - 1);
-              answers[key] = { type: 'choice', choice: pick, confidence: 0.95, probabilities: probs };
-            } else if (q.type === 'score') {
-              const maxScore = q.criteria.length - 1;
-              const legend: Record<string, unknown> = {};
-              const probs: Record<string, number> = {};
-              q.criteria.forEach((desc, idx) => {
-                legend[String(idx)] = desc;
-                probs[String(idx)] = idx === maxScore ? 1 : 0;
-              });
-              answers[key] = { type: 'score', score: maxScore, confidence: 1, legend, probabilities: probs };
-            }
-          }
-          return {
-            requestedModel: 'stub-r5-redact',
-            model: 'stub-r5-redact',
-            answers: answers as JudgmentResult<Q>['answers'],
-            usage: { inputTokens: 10, outputTokens: 2 },
-            latencyMs: 1,
-            requestId: `req_r5_kb_${callSeq}`,
-            decisionId: `dec_r5_kb_${callSeq}`,
-          };
-        },
-      };
-
-      let storeRef: KnowledgeGraphStore | null = null;
-      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
-      const mod = createKnowledgeModule(db, {
-        onReady: (s) => { storeRef = s; },
-        judgmentPort: () => stubPort,
-      });
-      mod.setup({
-        registerRpc: (def) => { rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>); },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-      const store = storeRef!;
-
-      // Dynamically assembled synthetic secrets so zero credential literals exist in source
-      const syntheticPat = ['ghp', '_', 'B'.repeat(36)].join('');
-      const syntheticJwt = [
-        'eyJhbGciOiJIUzI1NiJ9',
-        'eyJzdWIiOiIxMjM0NTY3ODkwIn0',
-        'C'.repeat(43),
-      ].join('.');
-      const patPrefix = syntheticPat.slice(0, 10);
-      const jwtPrefix = syntheticJwt.slice(0, 20);
-
-      // Seed a knowledge node then overwrite raw DB columns to simulate legacy/unredacted rows
-      // with secrets crossing slice boundaries 260, 360, and 400.
-      const node = store.upsertNode({
-        space: 'default',
-        slug: 'boundary-vault',
-        title: 'Boundary Vault Service',
-        body: 'Initial body for boundary vault search.',
-      });
-      const rawNodeTitle = `Boundary Vault ${syntheticPat}`;
-      const rawNodeBody = [
-        'boundary vault ',
-        'k'.repeat(234),
-        ' ',
-        syntheticJwt, // starts at 250, crosses offset 260 (entityAliasBattery)
-        ' ',
-        'm'.repeat(9),
-        ' ',
-        syntheticPat, // starts at ~351, crosses offset 360 (turn-injection contentRankBattery)
-        ' ',
-        syntheticJwt, // starts at ~392, crosses offset 400 (knowledge.rank)
-        ' trailing context',
-      ].join('');
-      db.query('UPDATE mod_knowledge_nodes SET title = ?, body = ? WHERE id = ?').run(rawNodeTitle, rawNodeBody, node.id);
-
-      // 1. buildTurnKnowledgeInjection: query spans offsets 600 & 800; searchMemories returns unredacted memory spanning offset 360
-      const boundaryQuery = [
-        'boundary vault ',
-        'x'.repeat(574),
-        ' ',
-        syntheticPat, // starts at 590, crosses offset 600 (contentRankBattery)
-        ' ',
-        'y'.repeat(159),
-        ' ',
-        syntheticJwt, // starts at 791, crosses offset 800 (scopeSelectionBattery)
-      ].join('');
-      const memBodyCrossing360 = `${'z'.repeat(349)} ${syntheticJwt} tail`;
-
-      await buildTurnKnowledgeInjection({
-        sessionId: 'sess_r5',
-        query: boundaryQuery,
-        knowledgeStore: store,
-        judgmentPort: stubPort,
-        searchMemories: async () => [
-          {
-            score: 0.95,
-            record: {
-              id: 'mem_r5_injected',
-              scope: 'global',
-              cls: 'fact',
-              title: `Injected Secret ${syntheticPat}`,
-              content: memBodyCrossing360,
-              confidence: 95,
-              reviewState: 'fresh',
-              updatedAt: Date.now(),
-            },
-          },
-        ],
-      });
-      expect(capturedStates.length).toBeGreaterThanOrEqual(3); // scope + memory cand + knowledge cand
-      const turnPayload = JSON.stringify(capturedStates);
-      expect(turnPayload).not.toContain(syntheticPat);
-      expect(turnPayload).not.toContain(patPrefix);
-      expect(turnPayload).not.toContain(syntheticJwt);
-      expect(turnPayload).not.toContain(jwtPrefix);
-      expect(turnPayload).toContain('[REDACTED');
-
-      // 2. resolveAlias: entityB title and body crossing offset 260 are redacted before slicing
-      capturedStates.length = 0;
-      const aliasRes = await store.resolveAlias({
-        name: 'BV alias',
-        context: 'alias lookup',
-        space: 'default',
-        judgmentPort: stubPort,
-      });
-      expect(aliasRes.resolved).toBe(true);
-      expect(capturedStates.length).toBeGreaterThan(0);
-      const aliasPayload = JSON.stringify(capturedStates);
-      expect(aliasPayload).not.toContain(syntheticPat);
-      expect(aliasPayload).not.toContain(patPrefix);
-      expect(aliasPayload).not.toContain(syntheticJwt);
-      expect(aliasPayload).not.toContain(jwtPrefix);
-      expect(aliasPayload).toContain('[REDACTED');
-
-      // 3. knowledge.rank RPC on store nodes: body crossing offset 400 is redacted before slicing
-      capturedStates.length = 0;
-      await rpcs.get('knowledge.rank')!({
-        query: 'boundary vault',
-        space: 'default',
-        limit: 4,
-      });
-      expect(capturedStates.length).toBeGreaterThanOrEqual(2);
-      const rankPayload = JSON.stringify(capturedStates);
-      expect(rankPayload).not.toContain(syntheticPat);
-      expect(rankPayload).not.toContain(patPrefix);
-      expect(rankPayload).not.toContain(syntheticJwt);
-      expect(rankPayload).not.toContain(jwtPrefix);
-      expect(rankPayload).toContain('[REDACTED');
-
-      mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regression: buildTurnKnowledgeInjection and buildPacket redact titles & bodies BEFORE slicing at 420 and 1200 chars', async () => {
+  test('buildTurnKnowledgeInjection and buildPacket hand on titles & bodies as they are, cut at 420 and 1200 chars', async () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
-      const syntheticPat = ['ghp', '_', 'K'.repeat(36)].join('');
-      const patPrefix = syntheticPat.slice(0, 10);
-      const syntheticJwt = [
-        ['eyJ', 'hbGciOiJIUzI1NiJ9'].join(''),
-        ['eyJ', 'zdWIiOiJydDdfazEifQ'].join(''),
-        ['sig', 'NaturePayloadR7Token'].join(''),
-      ].join('.');
-      const jwtPrefix = syntheticJwt.slice(0, 20);
-
-      // Seed node then overwrite raw DB row to simulate legacy/unredacted record with secrets crossing 420 and 1200 boundaries
+      const password = `password=${['Zq', 'pass', '1', 'wort'].join('')}`;
       const node = store.upsertNode({
         space: 'default',
         slug: 'r7-boundary-doc',
         title: 'R7 Boundary Knowledge',
-        body: 'r7 boundary knowledge initial body',
+        body: `r7 boundary knowledge ${password} ${'a'.repeat(1_300)}`,
       });
-      const rawTitle = `R7 Boundary Knowledge ${syntheticPat}`;
-      const bodyCross420 = `r7 boundary knowledge ${'a'.repeat(373)} ${syntheticPat} tail-after-420`;
-      // Pad out to char ~1190 so syntheticJwt crosses offset 1200
-      const padTo1190 = 'b'.repeat(Math.max(10, 1190 - bodyCross420.length));
-      const rawBody = `${bodyCross420}${padTo1190} ${syntheticJwt} tail-after-1200`;
-      db.query('UPDATE mod_knowledge_nodes SET title = ?, body = ? WHERE id = ?').run(rawTitle, rawBody, node.id);
 
-      // 1. buildTurnKnowledgeInjection (without judgmentPort) redacts title and body BEFORE 420-char excerpt slice
-      const memBodyCross420 = `r7 boundary memory ${'m'.repeat(384)} ${syntheticJwt} tail`;
+      // 1. buildTurnKnowledgeInjection (without judgmentPort)
       const injected = await buildTurnKnowledgeInjection({
         sessionId: 'sess_r7_inject',
         query: 'r7 boundary knowledge',
@@ -2295,8 +2100,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
               id: 'mem_r7_420',
               scope: 'global',
               cls: 'fact',
-              title: `Memory Secret ${syntheticPat}`,
-              content: memBodyCross420,
+              title: 'Test server',
+              content: `r7 boundary memory ${password}`,
               confidence: 95,
               reviewState: 'fresh',
               updatedAt: Date.now(),
@@ -2306,26 +2111,15 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       });
       expect(injected.record.injectedIds).toContain(node.id);
       expect(injected.record.injectedIds).toContain('mem_r7_420');
-      expect(injected.promptBlock).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(injected.promptBlock).toContain('[REDACTED_JWT]');
-      expect(injected.promptBlock).not.toContain(syntheticPat);
-      expect(injected.promptBlock).not.toContain(patPrefix);
-      expect(injected.promptBlock).not.toContain(syntheticJwt);
-      expect(injected.promptBlock).not.toContain(jwtPrefix);
+      expect(injected.promptBlock).toContain(`r7 boundary memory ${password}`);
+      expect(injected.promptBlock).toContain(`r7 boundary knowledge ${password}`);
+      expect(injected.promptBlock).not.toContain('a'.repeat(421));
 
-      // 2. buildPacket redacts title and body BEFORE 1200-char snippet slice
+      // 2. buildPacket
       const packet = store.buildPacket({ task: 'r7 boundary knowledge', space: 'default', budgetTokens: 2_000 });
       expect(packet.items).toHaveLength(1);
       const item = packet.items[0]!;
-      expect(item.title).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(item.title).not.toContain(syntheticPat);
-      expect(item.title).not.toContain(patPrefix);
-      expect(item.snippet).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(item.snippet).toContain('[REDACTED_JWT]');
-      expect(item.snippet).not.toContain(syntheticPat);
-      expect(item.snippet).not.toContain(patPrefix);
-      expect(item.snippet).not.toContain(syntheticJwt);
-      expect(item.snippet).not.toContain(jwtPrefix);
+      expect(item.snippet).toStartWith(`r7 boundary knowledge ${password}`);
       expect(item.snippet.length).toBeLessThanOrEqual(1200);
     } finally {
       db.close();
@@ -2889,38 +2683,13 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('regression: KnowledgeGraphStore.link() and commitWorkPlanTasks() redact relation and status', () => {
+  test('KnowledgeGraphStore.link() rejects a blank relation', () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
-      const fakeTok = ['ghp', '_', '9876543210fedcba9876543210fedcba9876'].join('');
-
-      // 1. link() redacts relation and rejects blank relation
       const n1 = store.upsertNode({ space: 'r16', slug: 'from', title: 'From', body: 'Body 1' });
       const n2 = store.upsertNode({ space: 'r16', slug: 'to', title: 'To', body: 'Body 2' });
       expect(() => store.link(n1.id, n2.id, '   ')).toThrow(/relation is required/i);
-
-      const edge = store.link(n1.id, n2.id, `uses-token-${fakeTok}`);
-      expect(edge.relation).not.toContain(fakeTok);
-      const fetched = store.getNode(n1.id)!;
-      expect(fetched.edges[0]!.relation).not.toContain(fakeTok);
-
-      // 2. commitWorkPlanTasks() redacts status defensively
-      store.commitWorkPlanTasks({
-        spaceId: 'proj-r16',
-        workPlanId: 'plan-r16',
-        upserts: [
-          {
-            taskId: 't_r16',
-            status: `blocked:Bearer ${fakeTok}`,
-            task: { title: 'Check status redaction' },
-          },
-        ],
-      });
-      const tasks = store.listWorkPlanTasks('proj-r16', 'plan-r16');
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]!.status).toBeDefined();
-      expect(tasks[0]!.status!).not.toContain(fakeTok);
     } finally {
       db.close();
     }

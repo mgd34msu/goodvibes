@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
@@ -172,7 +171,6 @@ export interface CodemodeOptions {
   readonly strictScriptHash?: boolean | undefined;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }
 
 export interface CodemodeSandboxResult extends CodemodeExecutionResult {
@@ -185,7 +183,7 @@ export interface CodemodeSandboxResult extends CodemodeExecutionResult {
 /**
  * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
  * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
- * When `journal` is provided, records redacted tool calls and supports deterministic crash replay.
+ * When `journal` is provided, records tool calls and supports deterministic crash replay.
  */
 export async function runCodemodeSandbox(options: CodemodeOptions): Promise<CodemodeSandboxResult> {
   const jsCode = transpileCodemodeTypeScript(options.code);
@@ -217,7 +215,6 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       strictScriptHash: options.strictScriptHash,
       exposure: options.exposure,
       taintLedger: options.taintLedger,
-      secretValuesProvider: options.secretValuesProvider,
       liveCallTool: options.callTool,
     });
   }
@@ -494,23 +491,19 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       return { label: `Classifying (${input.labels.length} labels)` };
     },
     async execute(input, ctx) {
-      const extraSecrets = ctx.secretValuesProvider?.();
-      const safePrompt = redactLocalText(input.prompt, extraSecrets);
-      const safeLabels = input.labels.map((l) => redactLocalText(l, extraSecrets));
-
       if (!ctx.judgmentPort) {
         // Deterministic local lexical scoring when no System One port is configured.
-        const pLower = safePrompt.toLowerCase();
-        const hit = safeLabels.find((l) => pLower.includes(l.toLowerCase())) ?? safeLabels[0]!;
+        const pLower = input.prompt.toLowerCase();
+        const hit = input.labels.find((l) => pLower.includes(l.toLowerCase())) ?? input.labels[0]!;
         return {
           ok: true,
-          output: redactLocalText(JSON.stringify({ label: hit, method: 'lexical-fallback' }), extraSecrets),
+          output: JSON.stringify({ label: hit, method: 'lexical-fallback' }),
           summary: hit,
         };
       }
-      let bestLabel = safeLabels[0]!;
+      let bestLabel = input.labels[0]!;
       let bestProb = -1;
-      for (const label of safeLabels) {
+      for (const label of input.labels) {
         if (ctx.signal?.aborted) {
           return { ok: false, output: '', error: 'codemode_classify aborted' };
         }
@@ -520,7 +513,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           (signal) =>
             codemodeClassifyBattery.run(
               ctx.judgmentPort!,
-              { prompt: safePrompt, label },
+              { prompt: input.prompt, label },
               { site: 'tools-core.codemode.classify', signal },
             ),
         );
@@ -532,7 +525,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       }
       return {
         ok: true,
-        output: redactLocalText(JSON.stringify({ label: bestLabel, probability: bestProb }), extraSecrets),
+        output: JSON.stringify({ label: bestLabel, probability: bestProb }),
         summary: bestLabel,
       };
     },
@@ -556,7 +549,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       aspectRatio: z.string().optional(),
     }),
     describeActivity(input) {
-      return { label: `Generating image: ${redactLocalText(input.prompt).slice(0, 48)}` };
+      return { label: `Generating image: ${input.prompt.slice(0, 48)}` };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'codemode_generate_images input');
@@ -566,9 +559,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       if (ctx.signal.aborted) {
         return { ok: false, output: '', error: 'codemode_generate_images aborted' };
       }
-      const extraSecrets = ctx.secretValuesProvider?.();
-      const safePrompt = redactLocalText(input.prompt, extraSecrets);
-      const safeInput = { ...input, prompt: safePrompt };
       const origin = input.providerId?.trim() || 'image-generator';
       let onAbort: (() => void) | undefined;
       try {
@@ -578,17 +568,16 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           };
           ctx.signal.addEventListener('abort', onAbort, { once: true });
         });
-        const res = await Promise.race([host.generateImages(safeInput, ctx.signal), abortPromise]);
+        const res = await Promise.race([host.generateImages(input, ctx.signal), abortPromise]);
         if (ctx.signal.aborted) {
           return { ok: false, output: '', error: 'codemode_generate_images aborted' };
         }
-        const rawOut = typeof res === 'string' ? res : JSON.stringify(res);
-        const safeOut = redactLocalText(rawOut, extraSecrets);
+        const output = typeof res === 'string' ? res : JSON.stringify(res);
         ctx.exposure?.record(ctx.sessionId, 'image-gen', origin);
-        ctx.taintLedger?.recordRead(ctx.sessionId, 'image-gen', origin, safeOut);
-        return { ok: true, output: safeOut };
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'image-gen', origin, output);
+        return { ok: true, output };
       } catch (err) {
-        const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
+        const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, output: '', error: msg || 'Image generation failed' };
       } finally {
         if (onAbort) ctx.signal.removeEventListener('abort', onAbort);
@@ -604,7 +593,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
   }> = {
     name: 'codemode',
     riskClass: 'exec',
-    takesSecrets: { passesOn: true },
     description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports)'),
@@ -613,7 +601,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),
     describeActivity(input) {
-      const firstLine = redactLocalText(input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
+      const firstLine = (input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
       return { label: `Codemode: ${firstLine}` };
     },
     async execute(input, ctx) {
@@ -673,11 +661,8 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         if (!tool) throw new Error(`Unknown tool "${name}"`);
         const parsed = tool.inputSchema.parse(args);
         const res = await tool.execute(parsed, subCtx);
-        const fallbackSecrets = subCtx.secretValuesProvider?.();
-        if (!res.ok) {
-          throw new Error(redactLocalText(toolFailureText(name, res), fallbackSecrets));
-        }
-        return redactLocalText(res.output, fallbackSecrets);
+        if (!res.ok) throw new Error(toolFailureText(name, res));
+        return res.output;
       };
 
       const initialStoreSnapshot: Record<string, unknown> = Object.assign(
@@ -701,7 +686,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
             ...(replayRunId ? { replayRunId } : {}),
             ...(ctx.exposure ? { exposure: ctx.exposure } : {}),
             ...(ctx.taintLedger ? { taintLedger: ctx.taintLedger } : {}),
-            ...(ctx.secretValuesProvider ? { secretValuesProvider: ctx.secretValuesProvider } : {}),
           } : {}),
           callTool,
         });
@@ -744,16 +728,14 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       if (result.returnValue !== undefined) {
         sections.push(typeof result.returnValue === 'string' ? result.returnValue : JSON.stringify(result.returnValue, null, 2));
       }
-      const extraSecrets = ctx.secretValuesProvider?.();
-      const rawCombined = redactLocalText(sections.join('\n\n'), extraSecrets);
-      const spilled = spillOverflowOutput(rawCombined, maxChars);
-      const output = [spilled.text, ...notes.map((note) => redactLocalText(note, extraSecrets))].filter(Boolean).join('\n\n');
+      const spilled = spillOverflowOutput(sections.join('\n\n'), maxChars);
+      const output = [spilled.text, ...notes].filter(Boolean).join('\n\n');
 
       if (!result.ok) {
         return {
           ok: false,
           output,
-          error: spillOverflowOutput(redactLocalText(result.error ?? 'codemode execution failed', extraSecrets), maxChars).text,
+          error: spillOverflowOutput(result.error ?? 'codemode execution failed', maxChars).text,
           ...(result.images.length > 0 ? { images: result.images } : {}),
         };
       }

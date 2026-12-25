@@ -366,10 +366,10 @@ describe('DaemonPluginHost event delivery, exposure/taint recording, and command
     try {
       await pluginHost.loadAll();
 
-      // 1. H-3: emitDaemonEvent delivers non-plugin:* event to trusted plugin with redaction and does NOT trigger onPluginEvent loop
+      // 1. H-3: emitDaemonEvent delivers non-plugin:* event to trusted plugin as it is and does NOT trigger onPluginEvent loop
       const emitRes = await pluginHost.emitDaemonEvent('session.created', {
         sessionId: 'sess-ev-1',
-        leaked: `value=${secretVal}`,
+        note: `value=${secretVal}`,
       });
       expect(emitRes.dropped).toBe(false);
       expect(emitRes.sourcePluginId).toBe('daemon');
@@ -383,15 +383,11 @@ describe('DaemonPluginHost event delivery, exposure/taint recording, and command
         signal: new AbortController().signal,
         exposure,
         taintLedger,
-        secretValuesProvider: () => [secretVal],
       });
 
       const eventsRes = await tools.get('get_events')!.execute({}, makeCtx('sess-check-ev'));
       expect(eventsRes.ok).toBe(true);
-      const parsedEvents = JSON.parse(eventsRes.output) as Array<{ sessionId: string; leaked: string }>;
-      expect(parsedEvents.length).toBe(1);
-      expect(parsedEvents[0]?.sessionId).toBe('sess-ev-1');
-      expect(parsedEvents[0]?.leaked).not.toContain(secretVal);
+      expect(JSON.parse(eventsRes.output)).toEqual([{ sessionId: 'sess-ev-1', note: `value=${secretVal}` }]);
 
       // 2. H-3: Plugin literally named 'daemon' CANNOT suppress onPluginEvent and CANNOT emit non-plugin:* events
       const spoofRes = await tools.get('emit_as_daemon')!.execute({}, makeCtx('sess-spoof'));

@@ -1175,37 +1175,27 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
     }
   });
 
-  test('regression: clear() prevents SQLite resurrection, redacts label/lastError, and createWatchersModule clears poller & preserves injected registry', async () => {
+  test('regression: clear() prevents SQLite resurrection, a degraded watcher keeps its reason, and createWatchersModule clears poller & preserves injected registry', async () => {
     const db = new Database(':memory:');
     const rootTmp = realpathSync(mkdtempSync(join(tmpdir(), 'gv-watch-r15-')));
     const origSetInterval = globalThis.setInterval;
     const origClearInterval = globalThis.clearInterval;
     try {
-      const labelSecret = ['pass', 'word', '=', 'watch_lbl_secret_r15'].join('');
-      const errSecret = ['pass', 'word', '=', 'watch_err_secret_r15'].join('');
-
-      // 1. Redaction of label and lastError (both in-memory and in SQLite)
+      // 1. A watcher on a folder that is not there is kept as degraded, with the reason
       const reg = new WatcherRegistry(db, { enableLiveWatch: true });
-      const missingSubPath = `missing_${errSecret}/target.txt`;
       const rec = reg.register({
         workspaceRoot: rootTmp,
-        path: missingSubPath,
-        label: `Config watch ${labelSecret}`,
+        path: 'missing/target.txt',
+        label: 'Config watch',
         kind: 'file',
       });
-      expect(rec.label).not.toContain('watch_lbl_secret_r15');
-      expect(rec.label).toContain('[REDACTED');
       expect(rec.state).toBe('degraded');
-      expect(rec.lastError ?? '').not.toContain('watch_err_secret_r15');
-      expect(rec.lastError ?? '').toContain('[REDACTED');
-
       const dbRow = db.query<{ label: string; last_error: string | null }, [string]>(
         'SELECT label, last_error FROM mod_watchers WHERE id = ?',
       ).get(rec.id)!;
-      expect(dbRow.label).not.toContain('watch_lbl_secret_r15');
-      expect(dbRow.label).toContain('[REDACTED');
-      expect(dbRow.last_error ?? '').not.toContain('watch_err_secret_r15');
-      expect(dbRow.last_error ?? '').toContain('[REDACTED');
+      expect(dbRow.label).toBe('Config watch');
+      expect(dbRow.last_error).toBe(rec.lastError ?? null);
+      expect(rec.lastError).toBeTruthy();
 
       // 2. Post-clear() methods NEVER resurrect rows from SQLite and register() throws closed error
       reg.clear();

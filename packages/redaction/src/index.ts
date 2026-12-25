@@ -8,19 +8,21 @@ import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, ty
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
 /**
- * Clean 3-tier redactor for GoodVibes Next:
+ * What is taken out of a text, and where. The conversation, everything a model gets and everything an
+ * agent writes stay as they are: secrets are hidden in logs only.
  *
  *  1. `local`     — Masks verified credentials and payment card material ONLY.
  *                   NEVER hides the owner's `/home/<user>` path or username, and
  *                   NEVER collapses normal truncated code/JSON into `[REDACTED]`.
- *  2. `export`    — Everything in `local` PLUS owner-profile fields and home-dir /
- *                   OS-username anonymization for text leaving the owner's machine.
- *  3. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
- *                   keys pass string values (still export-redacted); all undeclared
+ *  2. `export`    — Takes out who the owner is, for sessions leaving the owner's machine: the home
+ *                   folder, the user name and the profile. Credentials stay readable.
+ *  3. `log`       — Both of the above, for traces and support bundles.
+ *  4. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
+ *                   keys pass string values (still cleaned as a log); all undeclared
  *                   string fields are withheld as `[REDACTED_TEXT]`.
  */
 
-export type RedactionTier = 'local' | 'export' | 'telemetry';
+export type RedactionTier = 'local' | 'export' | 'log' | 'telemetry';
 
 export interface ExportRedactionContext {
   readonly homeDirectory?: string | undefined;
@@ -50,7 +52,7 @@ const MAX_CRED_KEY_LOOKBACK = 128;
  * Returns `{ kind: 'complete', end }` for a complete CSI/OSC/DCS/charset/2-byte ESC sequence,
  * `{ kind: 'incomplete' }` if truncated at EOF, or `{ kind: 'invalid' }` if not a valid escape sequence.
  */
-export function scanAnsiEscapeAt(
+function scanAnsiEscapeAt(
   text: string,
   start: number,
 ): { readonly kind: 'complete'; readonly end: number } | { readonly kind: 'incomplete' } | { readonly kind: 'invalid' } {
@@ -124,46 +126,8 @@ export function scanAnsiEscapeAt(
   return { kind: 'invalid' };
 }
 
-export interface AnsiStripResult {
-  readonly stripped: string;
-  /** Maps each index in `stripped` to its starting index in raw `text`; final entry is `trailingIncompleteAnsiStart`. */
-  readonly strippedToRaw: readonly number[];
-  readonly trailingIncompleteAnsiStart: number;
-}
-
-/** Strip ANSI escape sequences in O(N) time while recording a raw-index map and trailing incomplete ESC boundary. */
-export function stripAnsiWithMap(text: string): AnsiStripResult {
-  if (!text.includes('\x1b')) {
-    const map = new Array<number>(text.length + 1);
-    for (let i = 0; i <= text.length; i += 1) map[i] = i;
-    return { stripped: text, strippedToRaw: map, trailingIncompleteAnsiStart: text.length };
-  }
-  let stripped = '';
-  const strippedToRaw: number[] = [];
-  let trailingIncompleteAnsiStart = text.length;
-  let i = 0;
-  while (i < text.length) {
-    if (text.charCodeAt(i) === 0x1b) {
-      const scan = scanAnsiEscapeAt(text, i);
-      if (scan.kind === 'complete') {
-        i = scan.end;
-        continue;
-      }
-      if (scan.kind === 'incomplete') {
-        trailingIncompleteAnsiStart = i;
-        break;
-      }
-    }
-    strippedToRaw.push(i);
-    stripped += text[i]!;
-    i += 1;
-  }
-  strippedToRaw.push(trailingIncompleteAnsiStart);
-  return { stripped, strippedToRaw, trailingIncompleteAnsiStart };
-}
-
 /** True for ESC second-byte introducers of payload-bearing ANSI strings: OSC `]`, DCS `P`, SOS `X`, PM `^`, APC `_`. */
-export function isPayloadBearingAnsiIntroducer(code: number): boolean {
+function isPayloadBearingAnsiIntroducer(code: number): boolean {
   return code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f;
 }
 
@@ -172,7 +136,7 @@ export function isPayloadBearingAnsiIntroducer(code: number): boolean {
  * (OSC `ESC ] ... BEL|ST`, DCS `ESC P ... ST`, SOS `ESC X ... ST`, PM `ESC ^ ... ST`, APC `ESC _ ... ST`)
  * while preserving introducers, terminators, benign SGR color codes, and benign hyperlinks intact.
  */
-export function redactPayloadBearingAnsiEscapes(
+function redactPayloadBearingAnsiEscapes(
   text: string,
   redactPayload: (payload: string) => string,
 ): string {
@@ -215,7 +179,7 @@ export function redactPayloadBearingAnsiEscapes(
 }
 
 /** Fast O(N) ANSI escape stripper (removes all complete CSI/OSC/DCS/charset/2-byte ESC sequences). */
-export function stripAnsiSequences(text: string): string {
+function stripAnsiSequences(text: string): string {
   if (!text.includes('\x1b')) return text;
   let out = '';
   let chunkStart = 0;
@@ -305,7 +269,6 @@ function collectAuthSchemeSpans(
   schemeRe: RegExp,
   minLength: number,
   outSpans: RedactionSpan[],
-  lineBound: boolean,
 ): void {
   schemeRe.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -314,10 +277,6 @@ function collectAuthSchemeSpans(
     const prefix = match[1]!;
     const token = match[2]!;
     const start = match.index;
-    if (lineBound && prefix.includes('\n')) {
-      schemeRe.lastIndex = start + prefix.indexOf('\n') + 1;
-      continue;
-    }
     const end = start + full.length;
     let trailing: { readonly key: string; readonly index: number } | null = null;
     // Check internal `:` or `=` separators left-to-right in O(N) time using bounded lookback windows
@@ -353,8 +312,7 @@ function collectAuthSchemeSpans(
       let credTrailing: { readonly key: string; readonly index: number } | null = null;
       // Bounded slice after `end` avoids copying the entire remainder of large strings
       let afterStart = end;
-      const space = lineBound ? /[^\S\n]/ : /\s/;
-      while (afterStart < text.length && space.test(text[afterStart]!)) afterStart += 1;
+      while (afterStart < text.length && /\s/.test(text[afterStart]!)) afterStart += 1;
       const nextNonWs = afterStart < text.length ? text[afterStart] : undefined;
       let isEqAfter = false;
       if (nextNonWs === ':' || nextNonWs === '=') {
@@ -362,7 +320,7 @@ function collectAuthSchemeSpans(
         isEqAfter = nextNonWs === '=';
       } else {
         const afterPreview = text.slice(end, end + 128);
-        const cont = TRAILING_KEY_CONTINUATION_RE.exec(lineBound ? afterPreview.split('\n', 1)[0]! : afterPreview);
+        const cont = TRAILING_KEY_CONTINUATION_RE.exec(afterPreview);
         if (cont) {
           const contStr = cont[1]!;
           const tailWinStart = Math.max(0, token.length - MAX_CRED_KEY_LOOKBACK);
@@ -372,7 +330,7 @@ function collectAuthSchemeSpans(
             if (!(tailWinStart > 0 && combinedMatch.index === 0 && /[A-Za-z0-9_-]/.test(token[tailWinStart - 1]!))) {
               credTrailing = { key: combinedMatch[0], index: tailWinStart + combinedMatch.index };
               let afterCont = end + contStr.length;
-              while (afterCont < text.length && space.test(text[afterCont]!)) afterCont += 1;
+              while (afterCont < text.length && /\s/.test(text[afterCont]!)) afterCont += 1;
               isEqAfter = text[afterCont] === '=';
             }
           }
@@ -496,28 +454,31 @@ function shouldRedactSingleUrlUserinfo(scheme: string, userinfo: string): boolea
   return true;
 }
 
-/** With `lineBound`, nothing is found that would go over the end of a line, as if each line had been looked at alone. */
-function findSecretSpans(text: string, secretValues: readonly string[], lineBound: boolean): readonly RedactionSpan[] {
+function findKnownValues(text: string, values: readonly string[]): RedactionSpan[] {
+  const spans: RedactionSpan[] = [];
+  const known = [...new Set(values)].filter((s) => s.length >= 4).sort((a, b) => b.length - a.length);
+  for (const value of known) {
+    for (let at = text.indexOf(value); at !== -1; at = text.indexOf(value, at + value.length)) {
+      spans.push({ start: at, end: at + value.length, replacement: '[REDACTED]', priority: 10 });
+    }
+  }
+  return spans;
+}
+
+/**
+ * Hides just the given values: for an answer of a service that may repeat the key GoodVibes itself
+ * called it with, where everything else is the real text.
+ */
+export function redactKnownValues(text: string, values: readonly (string | undefined)[]): string {
+  return applySpans(text, mergeSpans(text, findKnownValues(text, values.filter((v) => v !== undefined))));
+}
+
+function findSecretSpans(text: string, secretValues: readonly string[]): readonly RedactionSpan[] {
   // Compute exact-secret spans AND all pattern-redactor spans against the ORIGINAL `text`,
   // then merge overlapping/contained spans in a single pass so short exact secrets (e.g. "test",
   // "pass", "http", "3782") can NEVER splice `[REDACTED]` into the middle of tokens, keywords,
   // URL schemes, or payment cards and defeat downstream pattern redactors.
-  const exactSpans: RedactionSpan[] = [];
-  if (secretValues.length > 0) {
-    const seenSecrets = new Set<string>();
-    const sortedSecrets = [...secretValues]
-      .filter((s) => s.length >= 4 && !(lineBound && s.includes('\n')) && !seenSecrets.has(s) && (seenSecrets.add(s), true))
-      .sort((a, b) => b.length - a.length);
-    for (const secret of sortedSecrets) {
-      let pos = 0;
-      while (pos < text.length) {
-        const idx = text.indexOf(secret, pos);
-        if (idx === -1) break;
-        exactSpans.push({ start: idx, end: idx + secret.length, replacement: '[REDACTED]', priority: 10 });
-        pos = idx + secret.length;
-      }
-    }
-  }
+  const exactSpans = findKnownValues(text, secretValues);
 
   const patternSpans: RedactionSpan[] = [];
   // 1. Embedded URL passwords (`user:pass@`) and single-token URL credentials (`<pat>@`)
@@ -527,8 +488,8 @@ function findSecretSpans(text: string, secretValues: readonly string[], lineBoun
   collectIssuedTokenSpans(text, patternSpans);
 
   // 3. Bearer / Basic auth scheme runs
-  collectAuthSchemeSpans(text, BEARER_SCAN_RE, 8, patternSpans, lineBound);
-  collectAuthSchemeSpans(text, BASIC_SCAN_RE, 4, patternSpans, lineBound);
+  collectAuthSchemeSpans(text, BEARER_SCAN_RE, 8, patternSpans);
+  collectAuthSchemeSpans(text, BASIC_SCAN_RE, 4, patternSpans);
 
   // Snapshot pattern value intervals before key-based redactors so a token consumed by an
   // earlier pattern (e.g. `Bearer a1b2c3d4_token: invalid`) is not re-parsed as a credential key.
@@ -536,23 +497,23 @@ function findSecretSpans(text: string, secretValues: readonly string[], lineBoun
 
   // 4. Authorization / Cookie headers
   const scan = new TextScan(text);
-  collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans, lineBound);
-  collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans, lineBound);
+  collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans);
+  collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans);
 
   // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
-  collectAssignmentSpans(scan, preKeyIntervals, patternSpans, lineBound);
+  collectAssignmentSpans(scan, preKeyIntervals, patternSpans);
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
-  collectSecurityCodeSpans(text, preKeyIntervals, patternSpans, lineBound);
+  collectSecurityCodeSpans(text, preKeyIntervals, patternSpans);
 
   // 7. Luhn + IIN payment cards
-  collectPaymentCardSpans(text, patternSpans, lineBound);
+  collectPaymentCardSpans(text, patternSpans);
 
   return mergeSpans(text, [...exactSpans, ...patternSpans]);
 }
 
 function redactLocalTextCore(text: string, secretValues: readonly string[]): string {
-  return text.length === 0 ? text : applySpans(text, findSecretSpans(text, secretValues, false));
+  return text.length === 0 ? text : applySpans(text, findSecretSpans(text, secretValues));
 }
 
 /** Hides the rest of an `Authorization:` or `Cookie:` line, unless it holds only a reference or a placeholder. */
@@ -562,7 +523,6 @@ function collectHeaderSpans(
   replacement: string,
   preKeyIntervals: readonly Interval[],
   outSpans: RedactionSpan[],
-  lineBound: boolean,
 ): void {
   const { text } = scan;
   headerRe.lastIndex = 0;
@@ -570,10 +530,6 @@ function collectHeaderSpans(
   while ((match = headerRe.exec(text)) !== null) {
     const prefix = match[0];
     const keyStart = match.index;
-    if (lineBound && prefix.includes('\n')) {
-      headerRe.lastIndex = keyStart + prefix.indexOf('\n') + 1;
-      continue;
-    }
     const start = keyStart + prefix.length;
     const end = scan.next(HEADER_END_RE, start);
     headerRe.lastIndex = end;
@@ -600,8 +556,8 @@ function isQuotedCode(text: string, start: number, end: number): boolean {
 /** Mask only card numbers and their security codes, for what a person writes themselves and is kept as written. */
 export function redactPaymentCards(text: string): string {
   const spans: RedactionSpan[] = [];
-  collectSecurityCodeSpans(text, [], spans, false);
-  collectPaymentCardSpans(text, spans, false);
+  collectSecurityCodeSpans(text, [], spans);
+  collectPaymentCardSpans(text, spans);
   return applySpans(text, mergeSpans(text, spans));
 }
 
@@ -625,179 +581,6 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
     out = redactLocalTextCore(out, secretValues);
   }
   return out;
-}
-
-const MULTILINE_PEM_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*$)/g;
-
-const PEM_PRIVATE_KEY_END_RE = /^[ \t]*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\s*$/m;
-const PEM_BODY_LINE_RE = /^\s*[A-Za-z0-9+/=]+\s*$/;
-
-/** A part of a shown text that stands for something hidden: `[REDACTED]` at `start` to `end`, and the text it hides. */
-export interface HiddenPart {
-  readonly start: number;
-  readonly end: number;
-  readonly value: string;
-  /** Where the hidden text stands in the real one. */
-  readonly rawStart: number;
-  readonly rawEnd: number;
-}
-
-export interface ShownText {
-  readonly shown: string;
-  /** In the order of the text. */
-  readonly hidden: readonly HiddenPart[];
-}
-
-/** One replaced stretch: `from` to `to` in the text before, `text` in the text after. */
-interface Replacement {
-  readonly from: number;
-  readonly to: number;
-  readonly text: string;
-}
-
-function applyReplacements(text: string, replacements: readonly Replacement[]): string {
-  if (replacements.length === 0) return text;
-  let out = '';
-  let cursor = 0;
-  for (const r of replacements) {
-    out += text.slice(cursor, r.from) + r.text;
-    cursor = r.to;
-  }
-  return out + text.slice(cursor);
-}
-
-/** Each line of a stretch gets a marker of its own, so that line numbers stay what they are. */
-function hideLines(text: string, from: number, to: number, marker: string): Replacement[] {
-  const out: Replacement[] = [];
-  let at = from;
-  for (const line of text.slice(from, to).split('\n')) {
-    out.push({ from: at, to: at + line.length, text: marker });
-    at += line.length + 1;
-  }
-  return out;
-}
-
-/** Text that starts partway into a private key has only the key's end to tell it by. */
-function keyLinesBeforeEnd(text: string): Replacement[] {
-  const lines = text.split('\n');
-  const starts: number[] = [];
-  let offset = 0;
-  for (const line of lines) {
-    starts.push(offset);
-    offset += line.length + 1;
-  }
-  const hiddenLines = new Set<number>();
-  for (let end = 1; end < lines.length; end += 1) {
-    if (!PEM_PRIVATE_KEY_END_RE.test(lines[end]!)) continue;
-    for (let i = end - 1; i >= 0 && PEM_BODY_LINE_RE.test(lines[i]!); i -= 1) hiddenLines.add(i);
-  }
-  return [...hiddenLines].sort((a, b) => a - b).map((i) => ({ from: starts[i]!, to: starts[i]! + lines[i]!.length, text: '[REDACTED_PRIVATE_KEY]' }));
-}
-
-/** Private keys and stored secrets that go over several lines. */
-function hideOverLines(raw: string, secretValues: readonly string[]): readonly Replacement[] {
-  let out: Replacement[] = [];
-  if (raw.includes('PRIVATE KEY')) {
-    const keys: Replacement[] = [...raw.matchAll(MULTILINE_PEM_PRIVATE_KEY_RE)]
-      .flatMap((match) => hideLines(raw, match.index, match.index + match[0].length, '[REDACTED_PRIVATE_KEY]'));
-    let k = 0;
-    const isCovered = (r: Replacement): boolean => {
-      while (k < keys.length && keys[k]!.to <= r.from) k += 1;
-      return k < keys.length && keys[k]!.from < r.to;
-    };
-    out = PEM_PRIVATE_KEY_END_RE.test(raw) ? keys.concat(keyLinesBeforeEnd(raw).filter((r) => !isCovered(r))) : keys;
-  }
-  const multiline = secretValues
-    .filter((s) => typeof s === 'string' && s.length >= 6 && (s.includes('\n') || s.includes('\r')) && raw.includes(s))
-    .sort((a, b) => b.length - a.length);
-  for (const secret of multiline) {
-    for (let at = raw.indexOf(secret); at !== -1; at = raw.indexOf(secret, at + secret.length)) {
-      const end = at + secret.length;
-      if (out.some((o) => at < o.to && o.from < end)) continue;
-      out = out.concat(hideLines(raw, at, end, '[REDACTED_SECRET]'));
-    }
-  }
-  return out.sort((a, b) => a.from - b.from);
-}
-
-/** What single lines hide, line by line only where escape sequences for colours stand in them. */
-function hideInLines(text: string, secretValues: readonly string[]): readonly Replacement[] {
-  if (!text.includes('\x1b')) {
-    return findSecretSpans(text, secretValues, true).map((span) => ({ from: span.start, to: span.end, text: span.replacement }));
-  }
-  const out: Replacement[] = [];
-  let at = 0;
-  for (const line of text.split('\n')) {
-    const shown = redactLocalText(line, secretValues);
-    if (shown !== line) out.push({ from: at, to: at + line.length, text: shown });
-    at += line.length + 1;
-  }
-  return out;
-}
-
-const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/;
-
-/**
- * Hides private keys and stored secrets that go over several lines, and everything `redactLocalText` hides, without
- * ever changing the number of lines: `read` and `grep` count on it, and no inner line of a longer secret gets out.
- * Also tells what each marker stands for, so that a changed text can be given its real values back.
- */
-export function hideSecrets(raw: string, secretValues: readonly string[] = []): ShownText {
-  if (!raw) return { shown: raw, hidden: [] };
-  const first = hideOverLines(raw, secretValues);
-  const between = applyReplacements(raw, first);
-  const second = hideInLines(between, secretValues);
-
-  // Bring both steps back to places in the given text. A later replacement may take in earlier ones.
-  const all: Replacement[] = [];
-  let k = 0;
-  let shift = 0; // place in `raw` minus place in `between`
-  for (const r of second) {
-    while (k < first.length && first[k]!.from - shift < r.from) {
-      const f = first[k]!;
-      all.push(f);
-      shift += f.to - f.from - f.text.length;
-      k += 1;
-    }
-    const from = r.from + shift;
-    while (k < first.length && first[k]!.from - shift < r.to) {
-      const f = first[k]!;
-      shift += f.to - f.from - f.text.length;
-      k += 1;
-    }
-    all.push({ from, to: r.to + shift, text: r.text });
-  }
-  const replacements = all.concat(first.slice(k));
-
-  const hidden: HiddenPart[] = [];
-  let grown = 0;
-  for (const r of replacements) {
-    const marker = REDACTED_MARKER_RE.exec(r.text);
-    if (marker) {
-      // Quotes around the marker stand in the text as well and are no part of what is hidden.
-      const before = marker.index;
-      const after = r.text.length - before - marker[0].length;
-      const value = raw.slice(r.from, r.to);
-      const quoted = value.length >= before + after && value.startsWith(r.text.slice(0, before)) && value.endsWith(r.text.slice(before + marker[0].length));
-      const start = r.from + grown;
-      hidden.push(quoted
-        ? {
-            start: start + before,
-            end: start + before + marker[0].length,
-            value: value.slice(before, value.length - after),
-            rawStart: r.from + before,
-            rawEnd: r.to - after,
-          }
-        : { start, end: start + r.text.length, value, rawStart: r.from, rawEnd: r.to });
-    }
-    grown += r.text.length - (r.to - r.from);
-  }
-  return { shown: applyReplacements(raw, replacements), hidden };
-}
-
-export function redactTextPreservingLines(raw: string, secretValues?: readonly string[]): string {
-  return hideSecrets(raw, secretValues).shown;
 }
 
 function applyExportIdentityRedaction(text: string, ctx: ExportRedactionContext): string {
@@ -842,18 +625,22 @@ function applyExportIdentityRedaction(text: string, ctx: ExportRedactionContext)
   return out;
 }
 
-/** Mask credentials/cards PLUS owner identity (home directory, username, profile values) for outbound export. */
+/** Mask credentials, cards and who the owner is, for traces and support bundles. */
+export function redactLogText(text: string, ctx: ExportRedactionContext = {}): string {
+  return redactExportText(redactLocalText(text, ctx.secretValues), ctx);
+}
+
+/** Mask who the owner is (home directory, username, profile values) for outbound export. */
 export function redactExportText(text: string, ctx: ExportRedactionContext = {}): string {
-  const local = redactLocalText(text, ctx.secretValues);
-  if (!local.includes('\x1b')) {
-    return applyExportIdentityRedaction(local, ctx);
+  if (!text.includes('\x1b')) {
+    return applyExportIdentityRedaction(text, ctx);
   }
-  const stripped = stripAnsiSequences(local);
+  const stripped = stripAnsiSequences(text);
   const redactedStripped = applyExportIdentityRedaction(stripped, ctx);
   if (redactedStripped !== stripped) {
     return redactedStripped;
   }
-  let out = redactPayloadBearingAnsiEscapes(local, (payload) => applyExportIdentityRedaction(payload, ctx));
+  let out = redactPayloadBearingAnsiEscapes(text, (payload) => applyExportIdentityRedaction(payload, ctx));
   const hasAnsiExportValue =
     Boolean(ctx.homeDirectory?.includes('\x1b'))
     || Boolean(ctx.userName?.includes('\x1b'))
@@ -862,6 +649,11 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
     out = applyExportIdentityRedaction(out, ctx);
   }
   return out;
+}
+
+function redactTextOfTier(text: string, tier: RedactionTier, ctx: ExportRedactionContext): string {
+  if (tier === 'local') return redactLocalText(text, ctx.secretValues);
+  return tier === 'export' ? redactExportText(text, ctx) : redactLogText(text, ctx);
 }
 
 function splitKeyWords(key: string): string[] {
@@ -893,28 +685,46 @@ function classifyKey(
 ): 'secret' | 'profile' | 'telemetry-text' | undefined {
   const segs = [...pathPrefix, ...key.split(/[.\[\]\/:]+/).filter(Boolean)].map(normalizeToken).filter(Boolean);
   const leaf = segs.at(-1);
-  if (leaf && SECRET_KEY_TOKENS.has(leaf)) return 'secret';
   const words = splitKeyWords(key);
   const lastWord = words.at(-1);
   const lastTwoWords = words.length >= 2 ? `${words[words.length - 2]!}${lastWord!}` : undefined;
-  if (lastWord && SECRET_KEY_TOKENS.has(lastWord)) return 'secret';
-  if (lastTwoWords && SECRET_KEY_TOKENS.has(lastTwoWords)) return 'secret';
-  if ((leaf && CARD_LEAF_TOKENS.has(leaf)) || (lastWord && CARD_LEAF_TOKENS.has(lastWord)) || (lastTwoWords && CARD_LEAF_TOKENS.has(lastTwoWords))) {
-    const parentWords = [...pathPrefix.flatMap(splitKeyWords), ...words.slice(0, -1)];
-    for (let i = 0; i < segs.length - 1; i += 1) {
-      if (CARD_PARENT_TOKENS.has(segs[i]!)) return 'secret';
+  if (tier !== 'export') {
+    if (leaf && SECRET_KEY_TOKENS.has(leaf)) return 'secret';
+    if (lastWord && SECRET_KEY_TOKENS.has(lastWord)) return 'secret';
+    if (lastTwoWords && SECRET_KEY_TOKENS.has(lastTwoWords)) return 'secret';
+    if ((leaf && CARD_LEAF_TOKENS.has(leaf)) || (lastWord && CARD_LEAF_TOKENS.has(lastWord)) || (lastTwoWords && CARD_LEAF_TOKENS.has(lastTwoWords))) {
+      const parentWords = [...pathPrefix.flatMap(splitKeyWords), ...words.slice(0, -1)];
+      for (let i = 0; i < segs.length - 1; i += 1) {
+        if (CARD_PARENT_TOKENS.has(segs[i]!)) return 'secret';
+      }
+      for (const pw of parentWords) {
+        if (CARD_PARENT_TOKENS.has(pw)) return 'secret';
+      }
     }
-    for (const pw of parentWords) {
-      if (CARD_PARENT_TOKENS.has(pw)) return 'secret';
-    }
+    const flat = normalizeToken(key);
+    if (SECRET_KEY_TOKENS.has(flat) || nameStrength(leafName(key)) === 'always') return 'secret';
   }
-  const flat = normalizeToken(key);
-  if (SECRET_KEY_TOKENS.has(flat) || nameStrength(leafName(key)) === 'always') return 'secret';
   if (tier !== 'local' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
     return 'profile';
   }
   if (tier === 'telemetry' && (!leaf || !TELEMETRY_ALLOWED_STRING_KEYS.has(leaf))) return 'telemetry-text';
   return undefined;
+}
+
+/**
+ * The keys among the headers, variables and address that a service is called with, for `redactKnownValues`
+ * to hide in what the service answers.
+ */
+export function secretValuesIn(named: Readonly<Record<string, string | undefined>>, address?: string): string[] {
+  const out = Object.entries(named).flatMap(([name, value]) =>
+    value !== undefined && (classifyKey(name, [], 'local') === 'secret' || isLikelySecret(name, value))
+      ? [value, value.replace(/^(?:Bearer|Basic|Token|ApiKey)\s+/i, '')]
+      : []);
+  if (address !== undefined && URL.canParse(address)) {
+    const { password, search } = new URL(address);
+    out.push(password, search.slice(1));
+  }
+  return out.filter(Boolean);
 }
 
 function isBinaryLike(value: object): boolean {
@@ -1009,18 +819,20 @@ function redactValueInternal(
       if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         return '[REDACTED_TEXT]';
       }
-      return redactExportText(value, ctx);
+      return redactLogText(value, ctx);
     }
     const trimmed = value.trim();
     if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
       try {
         const parsed: unknown = JSON.parse(trimmed);
-        return JSON.stringify(redactValueInternal(parsed, tier, ctx, depth + 1, pathPrefix, budget));
+        const cleaned = JSON.stringify(redactValueInternal(parsed, tier, ctx, depth + 1, pathPrefix, budget));
+        // With nothing to take out, the text goes on as it was written.
+        if (tier !== 'export' || cleaned !== JSON.stringify(parsed)) return cleaned;
       } catch {
         // Not valid JSON; treat as ordinary text.
       }
     }
-    return tier === 'export' ? redactExportText(value, ctx) : redactLocalText(value, ctx.secretValues);
+    return redactTextOfTier(value, tier, ctx);
   }
   if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
   if (typeof value === 'undefined') return undefined;
@@ -1063,10 +875,10 @@ function redactValueInternal(
     errOut['message'] = !msgField.ok
       ? '[REDACTED]'
       : typeof msgField.value === 'string'
-        ? (tier === 'telemetry' ? '[REDACTED_TEXT]' : tier === 'export' ? redactExportText(msgField.value, ctx) : redactLocalText(msgField.value, ctx.secretValues))
+        ? (tier === 'telemetry' ? '[REDACTED_TEXT]' : redactTextOfTier(msgField.value, tier, ctx))
         : '[REDACTED]';
     if (stackField.ok && typeof stackField.value === 'string' && tier !== 'telemetry') {
-      errOut['stack'] = tier === 'export' ? redactExportText(stackField.value, ctx) : redactLocalText(stackField.value, ctx.secretValues);
+      errOut['stack'] = redactTextOfTier(stackField.value, tier, ctx);
     }
     return errOut;
   }
@@ -1141,7 +953,7 @@ function redactValueInternal(
       const prop = readOwnSafeDataProperty(value, k);
       if (!prop.ok) continue;
       const v = prop.value;
-      if (norm === 'secret' && v === true) {
+      if (tier !== 'export' && norm === 'secret' && v === true) {
         siblingSecret = true;
         break;
       }
@@ -1173,7 +985,7 @@ function redactValueInternal(
         break;
       }
       const prop = readOwnSafeDataProperty(value, k);
-      const rawSafeKey = tier !== 'local' ? redactExportText(k, ctx) : redactLocalText(k, ctx.secretValues);
+      const rawSafeKey = redactTextOfTier(k, tier, ctx);
       // In telemetry tier, undeclared object keys are withheld as [REDACTED_KEY] so free-text keys cannot smuggle user content
       const telemetryKeyAllowed = tier !== 'telemetry' || isSafeTelemetryKeyName(k);
       const baseSafeKey = telemetryKeyAllowed ? rawSafeKey : '[REDACTED_KEY]';
@@ -1190,8 +1002,8 @@ function redactValueInternal(
       } else {
         const v = prop.value;
         if (
-          keyRedacted || directKind === 'secret' || isLikelySecret(k, v)
-          || (isSiblingVal && (siblingSecret || siblingNames.some((name) => isLikelySecret(name, v))))
+          keyRedacted || directKind === 'secret' || (isSiblingVal && siblingSecret)
+          || (tier !== 'export' && (isLikelySecret(k, v) || (isSiblingVal && siblingNames.some((name) => isLikelySecret(name, v)))))
         ) {
           budget.nodes += 1;
           safeVal = '[REDACTED]';
@@ -1259,7 +1071,7 @@ function redactValueInternal(
   }
 }
 
-/** Structurally redact any JSON-compatible value according to tier (`local`, `export`, `telemetry`). */
+/** Structurally redact any JSON-compatible value according to tier (`local`, `export`, `log`, `telemetry`). */
 export function redactValue(
   value: unknown,
   tier: RedactionTier,
@@ -1273,9 +1085,8 @@ export function redactValue(
   });
 }
 
-export { StreamingSecretScrubber, type StreamingSecretScrubberOptions } from './stream-scrubber.ts';
-export { HiddenText, mentionsHidden, putBackHidden, TurnedDownTexts, type TextChange } from './hidden-text.ts';
-export { dropLinkTracking, redactLink, redactLinksInText, sanitizeHistoryTitle, sanitizeHistoryUrl } from './links.ts';
+export { dropLinkTracking, readHistoryUrl } from './links.ts';
+export { cleanLogOutput, hideInLogs } from './log-output.ts';
 export {
   CardMaterialRedactor,
   safeDecodePercent,

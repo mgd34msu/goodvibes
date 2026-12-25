@@ -219,8 +219,6 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
     ...(prompt.turnId !== undefined ? { turnId: prompt.turnId } : {}),
     label: prompt.label,
     ...(prompt.description !== undefined ? { description: prompt.description } : {}),
-    ...(prompt.allowedToolName !== undefined ? { allowedToolName: prompt.allowedToolName } : {}),
-    ...(prompt.allowedHost !== undefined ? { allowedHost: prompt.allowedHost } : {}),
     status: prompt.status,
     expiresAt: prompt.expiresAt,
     createdAt: prompt.createdAt,

@@ -152,7 +152,7 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
     }
   });
 
-  test('Handoff succeeds when OS username appears in git commit author/email, while real API keys/vault secrets STILL fail closed', async () => {
+  test('Handoff succeeds when OS username appears in git commit author/email, and keys in commits and messages arrive as they are', async () => {
     const root = makeTempDir('gv-r424-user-');
     tempDirs.push(root);
     const srcDataDir = join(root, 'src-data');
@@ -229,13 +229,21 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
     expect(okRes.result?.remote?.quarantineWorktreePath).toBeTruthy();
     expect(readFileSync(join(okRes.result!.remote.quarantineWorktreePath!, 'clean.ts'), 'utf8')).toContain(osUsername);
 
-    // 3. Committing a real credential (synthetic GitHub PAT) MUST STILL fail closed!
+    // 3. A token in a commit and a password in the conversation arrive as they are
     const syntheticGhToken = `${'ghp'}_${'Ab12Cd34Ef56'.repeat(3)}`;
     writeFileSync(join(srcRepo, 'secret.ts'), `export const key = "${syntheticGhToken}";\n`, 'utf8');
     await runGit(srcRepo, ['add', 'secret.ts']);
-    await runGit(srcRepo, ['commit', '-m', 'accidentally commit token']);
+    await runGit(srcRepo, ['commit', '-m', 'commit token']);
+    const said = 'The password is sommer-regen-41';
+    srcDaemon.sink.commit([{
+      sessionId: cleanSess.id,
+      event: {
+        type: 'message.upserted',
+        message: { id: 'msg-password', sessionId: cleanSess.id, role: 'user', content: said, deliveryState: 'sent', createdAt: 1, updatedAt: 1 },
+      },
+    }]);
 
-    const blockedRes = await callRpc(srcDaemon.url, srcAuth, 'session.handoff', {
+    const withSecrets = await callRpc<{ remote: { sessionId: string; quarantineWorktreePath?: string } }>(srcDaemon.url, srcAuth, 'session.handoff', {
       sessionId: cleanSess.id,
       targetUrl: dstDaemon.url,
       targetBearerToken: dstDaemon.token,
@@ -243,8 +251,10 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
       version: 2,
       markReadOnly: false,
     });
-    expect(blockedRes.ok).toBe(false);
-    expect(blockedRes.error).toMatch(/secret/i);
+    expect(withSecrets.ok).toBe(true);
+    const arrived = withSecrets.result!.remote;
+    expect(readFileSync(join(arrived.quarantineWorktreePath!, 'secret.ts'), 'utf8')).toContain(syntheticGhToken);
+    expect(dstDaemon.sink.getSessionDetail(arrived.sessionId)?.messages.some((m) => m.content.includes(said))).toBe(true);
   });
 
   test('Handoff carries git state and hidden checkpoint refs for subdirectory repos, and warns on non-git projects', async () => {

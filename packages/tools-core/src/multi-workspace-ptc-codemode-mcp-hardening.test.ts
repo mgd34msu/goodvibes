@@ -150,7 +150,6 @@ describe('Multi-workspace read-only containment & @file expansion hardening', ()
     const res = expandWorkspaceAtFileMentions(
       'Inspect @.env @credentials.json and @src/index.ts',
       primary,
-      undefined,
       64 * 1024,
       8,
       undefined,
@@ -441,7 +440,7 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
     expect(entries[1]!.taintEntriesJson).toBeUndefined();
   });
 
-  test('codemode_generate_images redacts prompt/output/errors, propagates abort signal, and records exposure/taint', async () => {
+  test('codemode_generate_images passes prompt and output on as they are, propagates abort signal, and records exposure/taint', async () => {
     const ws = makeTempDir('gv-cm-img-');
     const secret = ['img', 'canary', 'fixture', '554433'].join('-');
     const seenPrompts: string[] = [];
@@ -458,13 +457,6 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
     });
     const genImg = tools.find((t) => t.name === 'codemode_generate_images')!;
 
-    // Activity label redacts built-in secrets (e.g., Bearer token)
-    const activity = genImg.describeActivity(
-      { prompt: 'Draw logo with Authorization: Bearer fake-bearer-token-abcdef123456' },
-      { sessionId: 's1', workspaceRoot: ws },
-    );
-    expect(activity.label).not.toContain('fake-bearer-token-abcdef123456');
-
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
     const ac = new AbortController();
@@ -474,14 +466,13 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
       signal: ac.signal,
       exposure,
       taintLedger,
-      secretValuesProvider: () => [secret],
     };
 
     const res = await genImg.execute({ prompt: `Draw ${secret}`, providerId: 'openai' }, ctx);
     expect(res.ok).toBe(true);
     expect(receivedSignal).toBe(ac.signal);
-    expect(seenPrompts[0]).not.toContain(secret);
-    expect(res.output).not.toContain(secret);
+    expect(seenPrompts[0]).toBe(`Draw ${secret}`);
+    expect(res.output).toContain(secret);
     expect(exposure.isExposed('sess-img')).toBe(true);
     expect(taintLedger.getSources('sess-img').length).toBe(1);
 
@@ -548,7 +539,7 @@ describe('OneUseSecretRefStore bypass fixes & outbound tool wire guards', () => 
       getEffectiveWorkspaceRoot: () => ws,
       isOsContainmentRequired: () => false,
     };
-    await expect(defaultHostFetch(pluginCtx, 'plug-a', `https://example.com/${ref}`)).rejects.toThrow(/secret-ref/i);
+    await expect(defaultHostFetch('plug-a', `https://example.com/${ref}`)).rejects.toThrow(/secret-ref/i);
     const guard = createBundleCapabilityGuard('plug-a', { runtime: ['shell.exec'], tools: [], hooks: [], configDomains: [], channels: [] });
     await expect(defaultHostExec(pluginCtx, 'plug-a', guard, 'echo', [ref])).rejects.toThrow(/secret-ref/i);
   });

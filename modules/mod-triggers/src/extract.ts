@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 
 export type TriggerValue =
@@ -40,104 +39,17 @@ export const MAX_TRIGGER_PAYLOAD_CHARS = 512_000;
 const MAX_OBSERVED_DEPTH = 32;
 const MAX_REGEX_INPUT_CHARS = 65_536;
 
-export function looksLikeJsonPayload(text: string): boolean {
-  const trimmed = text.trim();
-  return (
-    trimmed.startsWith('{')
-    || trimmed.startsWith('[')
-    || (trimmed.startsWith('"') && (trimmed.endsWith('"') || /^"\s*(?:\\?"|[\[{])/.test(trimmed)))
-  );
-}
-
-export function redactJsonScalars(
-  value: unknown,
-  depth = 0,
-  jsonUnwrapDepth = 0,
-  extraSecrets?: readonly string[],
-): unknown {
-  if (value === null || typeof value === 'boolean' || typeof value === 'undefined') {
-    return value;
-  }
-  const redactOpts = extraSecrets && extraSecrets.length > 0 ? { secretValues: extraSecrets } : undefined;
-  if (typeof value === 'number') {
-    const asStr = String(value);
-    const redacted = redactLocalText(asStr, extraSecrets);
-    return redacted !== asStr ? redacted : value;
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    const looksLikeJson = looksLikeJsonPayload(trimmed);
-    if (looksLikeJson) {
-      if (value.length > MAX_TRIGGER_PAYLOAD_CHARS || trimmed.length > MAX_TRIGGER_PAYLOAD_CHARS) {
-        return '[OVERSIZED_JSON_REDACTED]';
-      }
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (jsonUnwrapDepth >= 4) {
-          return '[NESTED_JSON_REDACTED]';
-        }
-        return JSON.stringify(
-          redactJsonScalars(redactValue(parsed, 'local', redactOpts), 0, jsonUnwrapDepth + 1, extraSecrets),
-        );
-      } catch {
-        // Not valid JSON; fall through to text redaction
-      }
-    }
-    return redactLocalText(value, extraSecrets);
-  }
-  if (depth >= MAX_OBSERVED_DEPTH) {
-    return '[...]';
-  }
-  if (Array.isArray(value)) {
-    return value.map((item: unknown) => redactJsonScalars(item, depth + 1, jsonUnwrapDepth, extraSecrets));
-  }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, raw] of Object.entries(value as Record<string, unknown>)) {
-      let safeVal = redactJsonScalars(raw, depth + 1, jsonUnwrapDepth, extraSecrets);
-      if (typeof safeVal === 'number' || (typeof safeVal === 'string' && !safeVal.startsWith('[REDACTED'))) {
-        const pair = `${k}:${String(safeVal)}`;
-        const redactedPair = redactLocalText(pair, extraSecrets);
-        if (redactedPair !== pair) {
-          safeVal = redactedPair.startsWith(`${k}:`) ? redactedPair.slice(k.length + 1) : '[REDACTED]';
-        }
-      }
-      if (k === '__proto__') {
-        Object.defineProperty(out, k, {
-          value: safeVal,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      } else {
-        out[k] = safeVal;
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-export function redactPayloadForExtraction(payloadText: string, extraSecrets?: readonly string[]): string {
-  const redactOpts = extraSecrets && extraSecrets.length > 0 ? { secretValues: extraSecrets } : undefined;
-  const trimmed = payloadText.trim();
-  const looksLikeJson = looksLikeJsonPayload(trimmed);
-  if (looksLikeJson) {
-    if (payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS || trimmed.length > MAX_TRIGGER_PAYLOAD_CHARS) {
-      return '[OVERSIZED_JSON_REDACTED]';
-    }
+/** The text the rules read: JSON in its compact form, and never more than `MAX_TRIGGER_PAYLOAD_CHARS`. */
+export function payloadForExtraction(payloadText: string): string {
+  if (payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS) return payloadText.slice(0, MAX_TRIGGER_PAYLOAD_CHARS);
+  if (/^\s*[{["]/.test(payloadText)) {
     try {
-      const parsed: unknown = JSON.parse(trimmed);
-      return JSON.stringify(redactJsonScalars(redactValue(parsed, 'local', redactOpts), 0, 0, extraSecrets));
+      return JSON.stringify(JSON.parse(payloadText));
     } catch {
-      // Not valid JSON; fall through to bounded text redaction
+      // Not JSON after all: the text as it came.
     }
   }
-  const bounded = payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS
-    ? payloadText.slice(0, MAX_TRIGGER_PAYLOAD_CHARS)
-    : payloadText;
-  const redacted = redactValue(bounded, 'local', redactOpts);
-  return typeof redacted === 'string' ? redacted : redactLocalText(bounded, extraSecrets);
+  return payloadText;
 }
 
 export function stableText(value: TriggerValue): string {

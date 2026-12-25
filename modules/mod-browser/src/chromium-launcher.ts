@@ -16,7 +16,6 @@ import { connect as netConnect, createServer as createNetServer, isIP, type Sock
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   buildSanitizedEnv,
@@ -39,7 +38,6 @@ export interface ManagedChromiumOptions {
   readonly debugPort?: number | undefined;
   readonly profilesRoot?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
-  readonly extraSecrets?: (() => readonly string[]) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly disablePinningProxy?: boolean | undefined;
 }
@@ -786,7 +784,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
 export async function diagnoseLaunchFailure(
   stderr: string,
   judgmentPort?: JudgmentPort,
-  extraSecrets?: readonly string[],
 ): Promise<ChromiumDiagnostic> {
   const lower = stderr.toLowerCase();
   if (/singletonlock|processsingleton|profile.*in use/.test(lower)) {
@@ -824,7 +821,7 @@ export async function diagnoseLaunchFailure(
     try {
       const run = await browserLaunchCauseBattery.run(
         judgmentPort,
-        { stderr: redactLocalText(stderr, extraSecrets).slice(0, 2_000) },
+        { stderr: stderr.slice(0, 2_000) },
         { site: 'mod-browser.launch-cause', signal: controller.signal },
       );
       if (run.readings.cause.outcome === 'act') {
@@ -838,13 +835,12 @@ export async function diagnoseLaunchFailure(
       clearTimeout(timer);
     }
   }
-  return { cause: 'other', summary: redactLocalText(stderr, extraSecrets).trim().slice(0, 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary: stderr.trim().slice(0, 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
 }
 
 export async function diagnoseProvisionFailure(
   stderr: string,
   judgmentPort?: JudgmentPort,
-  extraSecrets?: readonly string[],
 ): Promise<ChromiumDiagnostic> {
   const lower = stderr.toLowerCase();
   if (/shared librar|libnss3|libgbm|libatk|dyld|ld\.so/.test(lower)) {
@@ -866,7 +862,7 @@ export async function diagnoseProvisionFailure(
     try {
       const run = await browserProvisionFailureBattery.run(
         judgmentPort,
-        { stderr: redactLocalText(stderr, extraSecrets).slice(0, 2_000) },
+        { stderr: stderr.slice(0, 2_000) },
         { site: 'mod-browser.provision-failure', signal: controller.signal },
       );
       if (run.readings.cause.outcome === 'act') {
@@ -876,7 +872,7 @@ export async function diagnoseProvisionFailure(
       clearTimeout(timer);
     }
   }
-  return { cause: 'other', summary: redactLocalText(stderr, extraSecrets).trim().slice(0, 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary: stderr.trim().slice(0, 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
 }
 
 /**
@@ -896,7 +892,6 @@ export class ManagedChromiumManager {
   private readonly defaultProfilesRoot: string;
   private readonly defaultExecutablePath?: string | undefined;
   private readonly fetchImpl: typeof fetch;
-  private readonly extraSecrets?: (() => readonly string[]) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly isNeverRun?: ((command: string) => boolean) | undefined;
 
@@ -904,24 +899,14 @@ export class ManagedChromiumManager {
     readonly profilesRoot?: string | undefined;
     readonly executablePath?: string | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
-    readonly extraSecrets?: (() => readonly string[]) | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly isNeverRun?: ((command: string) => boolean) | undefined;
   }) {
     this.defaultProfilesRoot = options?.profilesRoot ?? join(homedir(), '.goodvibes', 'v4', 'browser', 'profiles');
     this.defaultExecutablePath = options?.executablePath;
     this.fetchImpl = options?.fetchImpl ?? fetch;
-    this.extraSecrets = options?.extraSecrets;
     this.dnsLookupFn = options?.dnsLookupFn;
     this.isNeverRun = options?.isNeverRun;
-  }
-
-  private resolveExtraSecrets(override?: (() => readonly string[]) | undefined): readonly string[] | undefined {
-    const a = this.extraSecrets?.();
-    const b = override?.();
-    if (!a?.length) return b;
-    if (!b?.length) return a;
-    return [...new Set([...a, ...b])];
   }
 
   getStatus(): ManagedChromiumStatus {
@@ -1038,7 +1023,6 @@ export class ManagedChromiumManager {
       const diag = await diagnoseProvisionFailure(
         verified.error ?? '',
         options?.judgmentPort,
-        this.resolveExtraSecrets(options?.extraSecrets),
       );
       if (gen !== this.launchGen) {
         throw new Error('Managed Chromium launch cancelled by shutdown.');
@@ -1259,7 +1243,6 @@ export class ManagedChromiumManager {
             const diag = await diagnoseLaunchFailure(
               stderrBuf,
               options?.judgmentPort,
-              this.resolveExtraSecrets(options?.extraSecrets),
             );
             return `Managed Chromium failed to expose CDP (${diag.cause}): ${diag.summary}`;
           })();

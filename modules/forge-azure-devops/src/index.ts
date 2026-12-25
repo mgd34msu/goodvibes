@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -55,7 +55,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function assertSegment(raw: string, label: string): string {
   const s = raw.trim();
   if (!AZDO_SEGMENT_RE.test(s) || s === '.' || s === '..' || s.includes('..')) {
-    throw new Error(`Invalid Azure DevOps ${label}: "${redactLocalText(raw).slice(0, 120)}"`);
+    throw new Error(`Invalid Azure DevOps ${label}: "${raw.slice(0, 120)}"`);
   }
   return encodeURIComponent(s);
 }
@@ -63,7 +63,7 @@ function assertSegment(raw: string, label: string): string {
 function normalizeGitRef(branch: string): string {
   const clean = branch.trim();
   if (!clean || /[\r\n\0]/.test(clean) || clean.includes('..')) {
-    throw new Error(`Invalid Azure DevOps git ref: "${redactLocalText(branch).slice(0, 120)}"`);
+    throw new Error(`Invalid Azure DevOps git ref: "${branch.slice(0, 120)}"`);
   }
   return clean.startsWith('refs/') ? clean : `refs/heads/${clean}`;
 }
@@ -222,7 +222,7 @@ export class AzureDevOpsForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  /** `readPage` picks what is needed out of a page of a list. */
   private async request<T>(
     path: string,
     init?: { readonly method?: string; readonly body?: unknown },
@@ -300,9 +300,9 @@ export class AzureDevOpsForgeService {
         throw new Error(`Azure DevOps API failed: HTTP ${resp.status}`);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
-      return redactValue(readPage ? readPage(json) : json, 'local', { secretValues: [pat, basicAuth] }) as T;
+      return readPage ? readPage(json) : json as T;
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [pat, basicAuth]));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [pat, basicAuth]));
     }
   }
 
@@ -325,7 +325,7 @@ export class AzureDevOpsForgeService {
     const proj = assertSegment(project, 'project');
     const repo = assertSegment(repository, 'repository');
     if (typeof status !== 'string' || !AZDO_PR_STATUSES.has(status)) {
-      throw new Error(`Invalid Azure DevOps PR status: "${redactLocalText(String(status))}"`);
+      throw new Error(`Invalid Azure DevOps PR status: "${String(status)}"`);
     }
     const path = `/${org}/${proj}/_apis/git/repositories/${repo}/pullrequests?searchCriteria.status=${encodeURIComponent(status)}&$top=${AZDO_PRS_PER_PAGE}&api-version=7.1`;
     return readAllPages((page) => this.request(page === 1 ? path : `${path}&$skip=${(page - 1) * AZDO_PRS_PER_PAGE}`, {}, (data) => {
@@ -396,7 +396,7 @@ export class AzureDevOpsForgeService {
     const top = Math.max(1, Math.min(200, Math.floor(options?.top ?? 50)));
     const safeState = options?.state?.trim();
     if (safeState && !/^[A-Za-z0-9 _-]{1,64}$/.test(safeState)) {
-      throw new Error(`Invalid Azure DevOps work item state: "${redactLocalText(safeState)}"`);
+      throw new Error(`Invalid Azure DevOps work item state: "${safeState}"`);
     }
     const stateClause = safeState ? ` AND [System.State] = '${safeState}'` : '';
     const wiql = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project${stateClause} ORDER BY [System.ChangedDate] DESC`;
@@ -603,9 +603,8 @@ export function createAzureDevOpsForgeModule(
           status: z.enum(['active', 'abandoned', 'completed', 'all']).optional(),
         }),
         activityLabel: (i) =>
-          redactLocalText(
-            `Listing Azure DevOps PRs (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`,
-          ).slice(0, 120),
+          `Listing Azure DevOps PRs (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`
+            .slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -647,9 +646,8 @@ export function createAzureDevOpsForgeModule(
           state: z.string().min(1).max(64).optional(),
         }),
         activityLabel: (i) =>
-          redactLocalText(
-            `Listing Azure DevOps work items (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`,
-          ).slice(0, 120),
+          `Listing Azure DevOps work items (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`
+            .slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';

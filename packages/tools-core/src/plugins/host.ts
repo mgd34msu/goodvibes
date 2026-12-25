@@ -408,7 +408,7 @@ export class PluginRuntimeHost {
 
   /**
    * Render a registered plugin panel (returning both backward-compatible plain text `content`
-   * and optional `structured` sections/actions), redacting vault secrets.
+   * and optional `structured` sections/actions).
    */
   async renderPanel(
     panelId: string,
@@ -421,8 +421,7 @@ export class PluginRuntimeHost {
 
   /**
    * Dispatch an interactive panel action to the panel's bridged QuickJS `onAction(actionId, payload)`
-   * handler using 3-tier selector precedence (`pluginId:panelId` -> `panelId` -> case-insensitive)
-   * with local secret redaction on the returned result.
+   * handler using 3-tier selector precedence (`pluginId:panelId` -> `panelId` -> case-insensitive).
    */
   async invokePanelAction(
     panelId: string,

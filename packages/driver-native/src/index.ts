@@ -344,7 +344,6 @@ export class NativeAgentDriver implements AgentDriver {
     });
     this.compactionSnapshots = new CompactionSnapshotStore({
       snapshotDir: options.compactionSnapshotDir,
-      secretValuesProvider: () => this.getEffectiveSecretValues(),
     });
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
@@ -489,7 +488,6 @@ export class NativeAgentDriver implements AgentDriver {
       candidateModel: input.candidateModel,
       taskSummary: input.taskSummary,
       judgmentPort: this.resolveJudgmentPort(),
-      secretValuesProvider: () => this.getEffectiveSecretValues(),
       signal: input.signal,
     });
   }
@@ -507,7 +505,6 @@ export class NativeAgentDriver implements AgentDriver {
       prompt: input.prompt,
       defaultTier: input.defaultTier,
       judgmentPort: this.resolveJudgmentPort(),
-      secretValuesProvider: () => this.getEffectiveSecretValues(),
       signal: input.signal,
     });
   }
@@ -673,7 +670,6 @@ export class NativeAgentDriver implements AgentDriver {
     const errorBreaker = new ConsecutiveErrorBreaker();
     const sessionCacheHits = new CacheHitTracker();
     let sessionSpendUsd = 0;
-    const effectiveSecretsProvider = (): readonly string[] => this.getEffectiveSecretValues();
     const bindPoolCredential = (mdl: string, rawEp: NativeProviderEndpoint, customIds: ReadonlySet<string>) =>
       bindEndpointPoolCredential(
         this.credentialPool,
@@ -685,7 +681,6 @@ export class NativeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
       snapshotStore: this.compactionSnapshots,
-      secretValuesProvider: effectiveSecretsProvider,
     });
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
@@ -1071,7 +1066,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (judgeReadiness) {
                 const readiness = await this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
-                  taskSummary: redactLocalText(prompt, this.getEffectiveSecretValues()).slice(0, 600),
+                  taskSummary: prompt.slice(0, 600),
                   signal: localAbort.signal,
                 });
                 if (!readiness.capable) {
@@ -2323,13 +2318,12 @@ export class NativeAgentDriver implements AgentDriver {
                 && !localAbort.signal.aborted
               ) {
                 try {
-                  const extraSecrets = this.getEffectiveSecretValues();
-                  const safePromptForReview = redactLocalText(prompt, extraSecrets).slice(0, 4_000);
+                  const promptForReview = prompt.slice(0, 4_000);
                   let checkNeeded = toolsExecutedThisTurn;
                   if (!checkNeeded) {
                     const app = await completionApplicabilityBattery.run(
                       judgmentPort,
-                      { request: safePromptForReview },
+                      { request: promptForReview },
                       { signal: localAbort.signal },
                     );
                     const cr = app.readings.completion_required;
@@ -2346,15 +2340,15 @@ export class NativeAgentDriver implements AgentDriver {
                       .map((m) => ({
                         role: m.role,
                         ...(m.toolName ? { toolName: m.toolName } : {}),
-                        content: redactLocalText(m.content, extraSecrets).slice(0, 600),
+                        content: m.content.slice(0, 600),
                       }));
                     const review = await responseCompletionBattery.run(
                       judgmentPort,
                       {
-                        request: safePromptForReview,
+                        request: promptForReview,
                         transcript: recentTranscript,
                         tools: tools.map((t) => t.name),
-                        response: redactLocalText(res.text, extraSecrets).slice(0, 8_000),
+                        response: res.text.slice(0, 8_000),
                       },
                       { signal: localAbort.signal },
                     );
@@ -2436,7 +2430,7 @@ export class NativeAgentDriver implements AgentDriver {
               ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
               maxParallelToolCalls, activeRepairContext, signal: localAbort.signal, callbacks,
               exposure: this.options.exposure, taintLedger: this.options.taintLedger,
-              judgmentPort: this.options.judgmentPort, secretValuesProvider: effectiveSecretsProvider,
+              judgmentPort: this.options.judgmentPort,
               requireOsContainment: this.options.requireOsContainment, history,
               turnMessageId: turnAssistantMessageId, trackedReadFiles, trackedModifiedFiles,
             });

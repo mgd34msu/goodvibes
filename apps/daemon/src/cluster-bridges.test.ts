@@ -153,7 +153,6 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         secrets: daemon.secrets,
         managedPolicy: null,
         clockNow: () => Date.now(),
-        secretValuesProvider: () => [],
         assertDriverAllowedByManagedPolicy: () => {},
         resolveTargetProject: () => proj,
         narrowSessionCeiling: () => {},
@@ -325,7 +324,6 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       secrets: daemon.secrets,
       managedPolicy: null,
       clockNow: () => clock.now(),
-      secretValuesProvider: () => [],
       assertDriverAllowedByManagedPolicy: () => {},
       resolveTargetProject: () => proj,
       narrowSessionCeiling: () => {},
@@ -526,7 +524,6 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       secrets: d.secrets,
       managedPolicy: null,
       clockNow: () => Date.now(),
-      secretValuesProvider: () => [],
       assertDriverAllowedByManagedPolicy: () => {},
       resolveTargetProject: (explicitId) => {
         if (explicitId) {

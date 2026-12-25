@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import { getToolJsonSchema, type ToolRegistry } from './index.ts';
 import {
   buildWorkspaceRejectionResponse,
@@ -82,7 +81,6 @@ export interface OperatorMcpServerOptions {
   readonly serverName?: string | undefined;
   readonly serverVersion?: string | undefined;
   readonly policyCheck?: McpServerPolicyCheck | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
@@ -109,7 +107,7 @@ interface JsonRpcRequest {
  * Shared protocol core for GoodVibes MCP servers (stdio, Streamable HTTP, and Legacy HTTP+SSE).
  * Handles all 5 MCP revisions, `initialize`, `server/discover`, `notifications/initialized`,
  * `notifications/cancelled`, `ping`, `tools/{list,call}`, `prompts/{list,get}`, and
- * `resources/{list,templates/list,read}` with policy gating and secret redaction.
+ * `resources/{list,templates/list,read}` with policy gating.
  */
 export class OperatorMcpServer {
   readonly serverName: string;
@@ -454,23 +452,14 @@ export class OperatorMcpServer {
           if (typeof v === 'string') args[k] = v;
         }
       }
-      const extraSecrets = this.options.secretValuesProvider?.();
       try {
         const res = await prompt.get(args);
-        const safeMessages = res.messages.map((m) => ({
-          role: m.role,
-          content: {
-            type: m.content.type,
-            text: redactLocalText(m.content.text, extraSecrets),
-          },
-        }));
         return this.ok(id, {
-          ...(res.description ? { description: redactLocalText(res.description, extraSecrets) } : {}),
-          messages: safeMessages,
+          ...(res.description ? { description: res.description } : {}),
+          messages: res.messages.map((m) => ({ role: m.role, content: { type: m.content.type, text: m.content.text } })),
         });
       } catch (err) {
-        const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
-        return this.fail(id, MCP_ERROR_CODES.INTERNAL_ERROR, `Prompt error: ${msg}`);
+        return this.fail(id, MCP_ERROR_CODES.INTERNAL_ERROR, `Prompt error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -495,7 +484,6 @@ export class OperatorMcpServer {
       if (!resource) {
         return this.fail(id, MCP_ERROR_CODES.RESOURCE_NOT_FOUND, `Resource not found: ${uri}`, { uri });
       }
-      const extraSecrets = this.options.secretValuesProvider?.();
       try {
         const loaded = await resource.read();
         return this.ok(id, {
@@ -503,13 +491,12 @@ export class OperatorMcpServer {
             {
               uri: loaded.uri,
               ...(loaded.mimeType ? { mimeType: loaded.mimeType } : {}),
-              text: redactLocalText(loaded.text, extraSecrets),
+              text: loaded.text,
             },
           ],
         });
       } catch (err) {
-        const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
-        return this.fail(id, MCP_ERROR_CODES.INTERNAL_ERROR, `Resource read error: ${msg}`);
+        return this.fail(id, MCP_ERROR_CODES.INTERNAL_ERROR, `Resource read error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -541,7 +528,6 @@ export class OperatorMcpServer {
       if (!parsed.success) {
         return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Invalid arguments for ${tool.name}: ${parsed.error.message}`);
       }
-      const extraSecrets = this.options.secretValuesProvider?.();
       const sessionId = ctx?.sessionId ?? this.defaultSessionId;
       if (ctx?.signal?.aborted) {
         return this.ok(id, {
@@ -563,17 +549,15 @@ export class OperatorMcpServer {
             ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
           });
           if (!decision.allowed) {
-            const safeReason = redactLocalText(decision.reason ?? `Tool "${tool.name}" denied by policy`, extraSecrets);
             return this.ok(id, {
-              content: [{ type: 'text', text: safeReason }],
+              content: [{ type: 'text', text: decision.reason ?? `Tool "${tool.name}" denied by policy` }],
               isError: true,
             });
           }
           policyIsolateNetwork = decision.isolateNetwork;
         } catch (err) {
-          const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
           return this.ok(id, {
-            content: [{ type: 'text', text: `Policy check failed: ${safeMsg}` }],
+            content: [{ type: 'text', text: `Policy check failed: ${err instanceof Error ? err.message : String(err)}` }],
             isError: true,
           });
         }
@@ -616,7 +600,6 @@ export class OperatorMcpServer {
           ...(resolvedAdditionalRoots !== undefined ? { additionalWorkspaceRoots: resolvedAdditionalRoots } : {}),
           ...(resolvedReadOnlyRoots !== undefined ? { readOnlyWorkspaceRoots: resolvedReadOnlyRoots } : {}),
           signal: controller.signal,
-          secretValuesProvider: this.options.secretValuesProvider,
           ...(this.options.exposure ? { exposure: this.options.exposure } : {}),
           ...(this.options.taintLedger ? { taintLedger: this.options.taintLedger } : {}),
           ...(this.options.judgmentPort ? { judgmentPort: this.options.judgmentPort } : {}),
@@ -636,7 +619,7 @@ export class OperatorMcpServer {
           });
         }
         const content: Array<Record<string, unknown>> = [
-          { type: 'text', text: redactLocalText(out.ok ? out.output : (out.error ?? out.output), extraSecrets) },
+          { type: 'text', text: out.ok ? out.output : (out.error ?? out.output) },
         ];
         for (const img of out.images ?? []) {
           if (img.mimeType.startsWith('image/')) {
@@ -645,8 +628,7 @@ export class OperatorMcpServer {
         }
         return this.ok(id, { content, isError: !out.ok });
       } catch (err) {
-        const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
-        return this.ok(id, { content: [{ type: 'text', text: msg }], isError: true });
+        return this.ok(id, { content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], isError: true });
       } finally {
         ctx?.signal?.removeEventListener('abort', onCallerAbort);
         const liveSet = this.activeSessionControllers.get(sessionId);
@@ -1231,7 +1213,6 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         method,
         session,
         resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
-        secretValuesProvider: options.secretValuesProvider,
       });
 
     // Legacy 2024-11-05 HTTP+SSE: GET .../sse
@@ -1298,7 +1279,6 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           },
           recheckAuth: recheckRequestAuthorization,
           resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
-          secretValuesProvider: options.secretValuesProvider,
           handleMessage: (item, ctx) => core.handleMessage(item, ctx),
           sessionMissingResponse: () => new Response('Unknown session', { status: 404 }),
         });
@@ -1542,7 +1522,6 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         touchSession: () => { if (session) session.lastActiveAt = nowFn(); },
         recheckAuth: recheckRequestAuthorization,
         resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
-        secretValuesProvider: options.secretValuesProvider,
         handleMessage: (item, ctx) => core.handleMessage(item, ctx),
         sessionMissingResponse: () => new Response('Session Not Found', { status: 404 }),
         includeSessionIdOnReject: true,

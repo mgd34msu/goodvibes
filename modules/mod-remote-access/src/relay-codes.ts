@@ -1,6 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   MAX_RELAY_CODES,
   RELAY_CODE_ID_PREFIX,
@@ -29,12 +28,10 @@ export {
 
 export interface RelayCodeStoreOptions {
   readonly beforeQuery?: ((now: number) => void) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export class RelayCodeStore {
   private readonly beforeQuery?: ((now: number) => void) | undefined;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -42,7 +39,6 @@ export class RelayCodeStore {
     options?: RelayCodeStoreOptions,
   ) {
     this.beforeQuery = options?.beforeQuery;
-    this.getExtraSecrets = options?.getExtraSecrets;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_relay_codes (
         id TEXT PRIMARY KEY,
@@ -67,7 +63,7 @@ export class RelayCodeStore {
       throw new Error(`Maximum active relay codes reached (${MAX_RELAY_CODES}); revoke an unused code first.`);
     }
     const id = `${RELAY_CODE_ID_PREFIX}${randomUUID().slice(0, 10)}`;
-    const name = redactLocalText(input.name.trim(), this.getExtraSecrets?.()) || 'Remote Device';
+    const name = input.name.trim() || 'Remote Device';
     const code = generateRelayCode();
     this.db.query(
       'INSERT INTO mod_relay_codes (id, device_id, name, code_hash, created_at) VALUES (?, ?, ?, ?, ?)',

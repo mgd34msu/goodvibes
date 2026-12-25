@@ -24,7 +24,7 @@ export const BUILTIN_SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/personal', description: 'Navigate to Personal Ops' },
   { command: '/places', description: 'Navigate to Places & Phone Node' },
   { command: '/fork', description: 'Fork current session into a new branch' },
-  { command: '/export', description: 'Export session as redacted Markdown' },
+  { command: '/export', description: 'Export session as Markdown' },
   { command: '/settings', description: 'Open Settings modal (or use Ctrl+K for all actions)' },
 ];
 

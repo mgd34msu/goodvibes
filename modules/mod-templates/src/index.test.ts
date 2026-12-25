@@ -83,13 +83,12 @@ describe('mod-templates', () => {
     }
   });
 
-  test('redacts custom getExtraSecrets values and refuses forged/mismatched sessionIds', () => {
+  test('keeps a password in a template and refuses forged/mismatched sessionIds', () => {
     const db = new Database(':memory:');
-    const customSecret = 'corp_opaque_template_secret_9876543210';
+    const password = ['Zq', 'pass', '1', 'wort'].join('');
     let callerSid: string | undefined;
     try {
       const store = new TemplateStore(db, {
-        getExtraSecrets: () => [customSecret],
         isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-other',
         resolveCallerSessionId: () => callerSid,
       });
@@ -99,15 +98,9 @@ describe('mod-templates', () => {
         store.save({ name: 'hijack', body: 'injected', sessionId: 'sess-forged-clean' }),
       ).toThrow(/unknown or closed sessionId/i);
 
-      // Verified session succeeds and redacts custom vault secrets from name and body
-      const saved = store.save({
-        name: `deploy-${customSecret}`,
-        body: `Use token ${customSecret} carefully`,
-        sessionId: 'sess-clean',
-      });
-      expect(saved.name).not.toContain(customSecret);
-      expect(saved.body).not.toContain(customSecret);
-      expect(saved.body).toContain('[REDACTED]');
+      // Verified session succeeds
+      const saved = store.save({ name: 'deploy', body: `password: ${password}`, sessionId: 'sess-clean' });
+      expect(saved.body).toBe(`password: ${password}`);
 
       // Caller-bound sessionId mismatch is refused
       callerSid = 'sess-other';

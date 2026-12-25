@@ -6,7 +6,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactPaymentCards } from '@goodvibes/redaction';
 import { composedCheckoutVerificationBattery, MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
 import { BrowserCheckoutDriver } from './browser-checkout-driver.ts';
 import { CardMaterialStore, type CardSecretPort } from './card-material.ts';
@@ -88,12 +88,17 @@ export interface StandingMerchantRule {
 export class PaymentVaultStore {
   constructor(
     private readonly db: Database,
-    private readonly getExtraSecrets?: () => readonly string[],
     private readonly redactor?: CardFieldGuard,
   ) {
     runSchemaMigrations(this.db, 'mod-payments-vault', MOD_PAYMENTS_VAULT_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
+  }
+
+  /** Text to keep, without the numbers of the cards that are stored here. */
+  private withoutStoredCards(raw: string): string {
+    const text = raw.trim();
+    return this.redactor ? this.redactor.redact(text) : text;
   }
 
   registerProfile(input: {
@@ -121,13 +126,8 @@ export class PaymentVaultStore {
     if (this.redactor?.containsLiveMaterial(JSON.stringify({ label: input.label, brand: input.brand }))) {
       throw new Error('Refused payments.registerProfile: live card material detected in payment profile payload.');
     }
-    const extra = this.getExtraSecrets?.();
-    const scrub = (raw: string): string => {
-      const base = redactLocalText(raw.trim(), extra);
-      return this.redactor ? this.redactor.redact(base) : base;
-    };
-    const label = scrub(input.label);
-    const brand = scrub(input.brand);
+    const label = this.withoutStoredCards(input.label);
+    const brand = this.withoutStoredCards(input.brand);
     if (!label || !brand) throw new Error('Payment profile label and brand cannot be empty');
 
     const id = `pay_${randomUUID().slice(0, 10)}`;
@@ -208,7 +208,7 @@ export class PaymentVaultStore {
     },
   ): { readonly allowed: boolean; readonly reason: string; readonly resolvedAmountUsd?: number | undefined } {
     const profile = this.listProfiles().find((p) => p.id === profileId);
-    if (!profile) return { allowed: false, reason: `Unknown payment profile: ${redactLocalText(profileId, this.getExtraSecrets?.())}` };
+    if (!profile) return { allowed: false, reason: `Unknown payment profile: ${redactPaymentCards(profileId)}` };
     const nowYear = now.getUTCFullYear();
     const nowMonth = now.getUTCMonth() + 1;
     if (profile.expYear < nowYear || (profile.expYear === nowYear && profile.expMonth < nowMonth)) {
@@ -297,13 +297,8 @@ export class PaymentVaultStore {
       throw new Error('Refused recordPurchase: live card material detected in purchase payload.');
     }
     const id = `pur_${randomUUID().slice(0, 10)}`;
-    const extra = this.getExtraSecrets?.();
-    const scrub = (raw: string): string => {
-      const base = redactLocalText(raw.trim(), extra);
-      return this.redactor ? this.redactor.redact(base) : base;
-    };
-    const merchant = scrub(input.merchant);
-    const note = input.note ? scrub(input.note) : undefined;
+    const merchant = this.withoutStoredCards(input.merchant);
+    const note = input.note ? this.withoutStoredCards(input.note) : undefined;
     const createdAt = (input.now ?? new Date()).getTime();
     this.db.query(
       'INSERT INTO mod_payment_ledger (id, profile_id, merchant, amount_usd, currency, amount_minor, fx_rate_to_usd, note, created_at, window_id, unconfirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -340,15 +335,14 @@ export class PaymentVaultStore {
     const counted = this.db.query('UPDATE mod_payment_ledger SET unconfirmed = ? WHERE window_id = ?')
       .run(unconfirmed ? 1 : 0, win.id).changes > 0;
     if (counted) return;
-    const extra = this.getExtraSecrets?.();
     this.recordPurchase({
       profileId: win.profileId,
-      merchant: sanitizePaymentLedgerText(win.merchantName, extra) || sanitizePaymentLedgerText(win.merchantDomain, extra) || 'merchant',
+      merchant: sanitizePaymentLedgerText(win.merchantName) || sanitizePaymentLedgerText(win.merchantDomain) || 'merchant',
       amountUsd: win.amountUsd,
       currency: win.currency,
       amountMinor: win.totalMinor,
       ...(win.fxRateToUsd !== undefined ? { fxRateToUsd: win.fxRateToUsd } : {}),
-      note: sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`, extra),
+      note: sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`),
       preReserved: true,
       windowId: win.id,
       unconfirmed,
@@ -406,7 +400,6 @@ export class PaymentVaultStore {
   }
 
   addAddress(addr: Omit<ShippingAddressRecord, 'id'>): ShippingAddressRecord {
-    const extra = this.getExtraSecrets?.();
     if (
       this.redactor?.containsLiveMaterial(
         JSON.stringify({
@@ -424,8 +417,7 @@ export class PaymentVaultStore {
     }
     const cleanField = (val: string, fieldName: string): string => {
       assertNoRawCardOrCvv(val, `shipping address ${fieldName}`);
-      const base = redactLocalText(val.trim(), extra);
-      return this.redactor ? this.redactor.redact(base) : base;
+      return this.withoutStoredCards(val);
     };
     const record: ShippingAddressRecord = {
       id: `addr_${randomUUID().slice(0, 10)}`,
@@ -477,8 +469,7 @@ export class PaymentVaultStore {
     if (this.redactor?.containsLiveMaterial(rule.merchantPattern)) {
       throw new Error('Refused payments.standing.add: live card material detected in standing rule payload.');
     }
-    const basePattern = redactLocalText(rule.merchantPattern.trim(), this.getExtraSecrets?.());
-    const merchantPattern = (this.redactor ? this.redactor.redact(basePattern) : basePattern).toLowerCase();
+    const merchantPattern = this.withoutStoredCards(rule.merchantPattern).toLowerCase();
     if (!merchantPattern) throw new Error('Standing rule merchantPattern cannot be empty');
     const domainPart = merchantPattern.startsWith('*.') ? merchantPattern.slice(2) : merchantPattern;
     const validDomainRe = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/;
@@ -569,7 +560,6 @@ export function createPaymentsModule(
     readonly resolveEntryTransport?: ((method: string) => PaymentEntryTransport) | undefined;
     readonly fxRatesToUsd?: Readonly<Record<string, number>> | undefined;
     readonly requireCheckoutVerification?: boolean | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
     readonly orderAnswerTiming?: OrderAnswerTiming | undefined;
   },
@@ -579,13 +569,14 @@ export function createPaymentsModule(
   let unregisterStoredSecrets: (() => void) | null = null;
   const redactor = options?.redactor ?? new CardMaterialRedactor();
   const cardStore = new CardMaterialStore(options?.cardSecrets);
+  const withoutCards = (text: string, sessionId?: string, pageId?: string): string => redactor.redact(redactPaymentCards(text), sessionId, pageId);
 
   const getStore = (): PaymentVaultStore => {
-    if (!store) store = new PaymentVaultStore(db, options?.getExtraSecrets, redactor);
+    if (!store) store = new PaymentVaultStore(db, redactor);
     return store;
   };
   const getWindows = (): PurchaseWindowManager => {
-    if (!windows) windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor, options?.getExtraSecrets);
+    if (!windows) windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor);
     return windows;
   };
 
@@ -997,7 +988,7 @@ export function createPaymentsModule(
         }
         const currency = normalizeCurrencyCode(p.currency);
         const parsedTotalMinor = parseMinorUnits(p.total, currency);
-        const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
+        const scrub = (raw: string): string => withoutCards(raw, sessionId);
         const safeState = {
           requestedStore: scrub(p.requestedStore),
           domain: scrub(p.domain),
@@ -1194,7 +1185,7 @@ export function createPaymentsModule(
         if (approvedMinor === null || newMinor === null) {
           throw new Error('Invalid approvedTotal or newTotal amount');
         }
-        const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
+        const scrub = (raw: string): string => withoutCards(raw, sessionId);
         return repriceCheckout({
           approvedTotalMinor: approvedMinor,
           newTotalMinor: newMinor,
@@ -1203,7 +1194,6 @@ export function createPaymentsModule(
           reason: scrub(p.reason),
           ...(p.maxAutoIncreaseMinor !== undefined ? { maxAutoIncreaseMinor: p.maxAutoIncreaseMinor } : {}),
           ...(options?.judgmentPort?.() ? { judgmentPort: options.judgmentPort() } : {}),
-          ...(options?.getExtraSecrets ? { getExtraSecrets: options.getExtraSecrets } : {}),
         });
       };
 
@@ -1316,7 +1306,7 @@ export function createPaymentsModule(
               `Checkout verification "${p.verificationId}" is missing a bound itemDigest (fail-closed; run ${verifyWith} again).`,
             );
           }
-          const reqItem = redactor.redact(redactLocalText(p.item ?? p.summary, options?.getExtraSecrets?.()), p.sessionId);
+          const reqItem = withoutCards(p.item ?? p.summary, p.sessionId);
           const reqQty = p.quantity ?? 1;
           if (computeVerificationItemDigest(reqItem, reqQty) !== ver.itemDigest) {
             throw new Error(`Checkout verification "${p.verificationId}" item or quantity does not match requested checkout.`);
@@ -1572,7 +1562,7 @@ export function createPaymentsModule(
         getWindows().claimTransition(p.windowId, ['approved', 'filled'], 'filling', `Filling payment fields on page ${p.pageId}`);
         inFlightFillWindows.add(p.windowId);
         inFlightFillPages.add(pageKey);
-        const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets);
+        const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort);
         let res;
         try {
           try {
@@ -1600,7 +1590,7 @@ export function createPaymentsModule(
             redactor.clearFilledCardBinding(p.sessionId, p.pageId);
             markPartialFillFailed(p.windowId, pageKey);
             const msg = err instanceof Error ? err.message : 'Card fill threw unexpectedly';
-            const safeMsg = redactor.redact(redactLocalText(msg, options?.getExtraSecrets?.()), p.sessionId, p.pageId);
+            const safeMsg = withoutCards(msg, p.sessionId, p.pageId);
             try {
               getWindows().claimTransition(p.windowId, ['filling'], 'approved', `Card fill error; reverted to approved: ${safeMsg}`);
             } catch {
@@ -1614,11 +1604,7 @@ export function createPaymentsModule(
               markPartialFillFailed(p.windowId, pageKey);
             }
             // Revert window back to approved so operator/retry isn't stuck in `filling`
-            const safeReason = redactor.redact(
-              redactLocalText(res.reason ?? 'Card fill failed; reverted to approved', options?.getExtraSecrets?.()),
-              p.sessionId,
-              p.pageId,
-            );
+            const safeReason = withoutCards(res.reason ?? 'Card fill failed; reverted to approved', p.sessionId, p.pageId);
             try {
               getWindows().claimTransition(p.windowId, ['filling'], 'approved', safeReason);
             } catch {
@@ -1712,7 +1698,7 @@ export function createPaymentsModule(
         inFlightSubmitWindows.add(p.windowId);
         inFlightSubmitPages.add(pageKey);
         try {
-          const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets, options?.orderAnswerTiming);
+          const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.orderAnswerTiming);
           const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
           if (!preTerms.ok) {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
@@ -1796,11 +1782,7 @@ export function createPaymentsModule(
               },
             });
           } catch (err) {
-            const safeErr = redactor.redact(
-              redactLocalText(err instanceof Error ? err.message : 'Unexpected submit error', options?.getExtraSecrets?.()),
-              p.sessionId,
-              p.pageId,
-            );
+            const safeErr = withoutCards(err instanceof Error ? err.message : 'Unexpected submit error', p.sessionId, p.pageId);
             cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
             return {
@@ -1882,17 +1864,15 @@ export function createPaymentsModule(
         return sid;
       };
 
-      const scrubToolOutputValue = (value: unknown, extra: readonly string[] | undefined, sidHint: string | undefined): unknown => {
-        if (typeof value === 'string') {
-          return redactor.redact(redactLocalText(value, extra), sidHint);
-        }
+      const scrubToolOutputValue = (value: unknown, sidHint: string | undefined): unknown => {
+        if (typeof value === 'string') return withoutCards(value, sidHint);
         if (Array.isArray(value)) {
-          return value.map((item) => scrubToolOutputValue(item, extra, sidHint));
+          return value.map((item) => scrubToolOutputValue(item, sidHint));
         }
         if (value && typeof value === 'object') {
           const out: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(value)) {
-            out[k] = scrubToolOutputValue(v, extra, sidHint);
+            out[k] = scrubToolOutputValue(v, sidHint);
           }
           return out;
         }
@@ -1903,17 +1883,15 @@ export function createPaymentsModule(
         toolCtx: { readonly sessionId?: string | undefined } | undefined,
         fn: () => Promise<{ readonly data: unknown; readonly isError?: boolean | undefined }>,
       ): Promise<{ readonly output: string; readonly isError?: boolean }> => {
-        const extra = options?.getExtraSecrets?.();
         const sidHint = toolCtx?.sessionId?.trim() || options?.resolveCallerSessionId?.()?.trim() || undefined;
         try {
           const { data, isError } = await fn();
-          const scrubbed = scrubToolOutputValue(data, extra, sidHint);
+          const scrubbed = scrubToolOutputValue(data, sidHint);
           const serialized = JSON.stringify(scrubbed);
           return isError ? { output: serialized, isError: true } : { output: serialized };
         } catch (err) {
           const rawMsg = err instanceof Error ? err.message : String(err);
-          const safeMsg = redactor.redact(redactLocalText(rawMsg, extra), sidHint);
-          return { output: safeMsg, isError: true };
+          return { output: withoutCards(rawMsg, sidHint), isError: true };
         }
       };
 
@@ -1956,7 +1934,7 @@ export function createPaymentsModule(
         description: 'Verify checkout line items, discounts, shipping, tax, and fees against stated total using zero-tolerance minor-unit math before opening a purchase window. With a decision model set it also checks the shop, the item, the terms, repeated charges and the shipping, and gives in openWith the verificationId and the other values payments_window_open needs. For that, say in requestedItem and requestedQuantity what the user asked for, in requestedStore the shop they named, in termsText the terms the page shows, and give the shippingAddressId if you will open the purchase with one.',
         riskClass: 'read',
         inputSchema: toolVerifySchema,
-        activityLabel: (input) => `Verifying checkout at ${redactLocalText(String((input as { merchantName?: unknown })?.merchantName ?? 'merchant'), options?.getExtraSecrets?.())}`,
+        activityLabel: (input) => `Verifying checkout at ${String((input as { merchantName?: unknown })?.merchantName ?? 'merchant')}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_checkout_verify', toolCtx);
@@ -2051,7 +2029,7 @@ export function createPaymentsModule(
         description: 'Open an owner-approval purchase window (enforces taint, FX, spend cap reservation, and checkout verification; always requires explicit owner approval and never auto-approves).',
         riskClass: 'admin',
         inputSchema: toolWindowOpenSchema,
-        activityLabel: (input) => `Requesting purchase approval at ${redactLocalText(String((input as { merchantName?: unknown })?.merchantName ?? 'merchant'), options?.getExtraSecrets?.())}`,
+        activityLabel: (input) => `Requesting purchase approval at ${String((input as { merchantName?: unknown })?.merchantName ?? 'merchant')}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = requireToolSessionId('payments_window_open', toolCtx);

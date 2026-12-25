@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -97,7 +97,6 @@ export class ClusterCoordinator {
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
     private readonly dnsLookupFn?: DnsLookupFn | undefined,
   ) {
     this.db.exec(`
@@ -128,7 +127,7 @@ export class ClusterCoordinator {
     readonly powerState?: ClusterNodePowerState | undefined;
   }): ClusterNodeRecord {
     const id = input.id?.trim() || `node_${randomUUID().slice(0, 10)}`;
-    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.());
+    const label = input.label.trim();
     if (!label) throw new Error('Cluster node label cannot be empty');
     const endpoint = validateNodeEndpoint(input.endpoint);
     const capabilities = [...new Set((input.capabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean))];
@@ -292,10 +291,6 @@ export class ClusterCoordinator {
     const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities });
     if (!node) throw new Error('No online non-draining cluster node satisfies requiredCapabilities');
     const dnsLookupFn = input.dnsLookupFn ?? this.dnsLookupFn;
-    const errorSecrets: string[] = [
-      ...(this.getExtraSecrets?.() ?? []),
-      ...(input.bearerToken ? [input.bearerToken] : []),
-    ];
     try {
       const resolved = await resolveSafeServiceDestination(
         node.endpoint,
@@ -346,7 +341,7 @@ export class ClusterCoordinator {
       const result = await readBoundedJsonStrict(resp, 1024 * 1024, 'Cluster dispatch response');
       return { node, result };
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), errorSecrets));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [input.bearerToken]));
     }
   }
 
@@ -360,7 +355,6 @@ export interface ClusterServiceOptions {
   readonly label?: string | undefined;
   readonly version?: string | undefined;
   readonly secretStore?: ClusterSecretStore | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly clock?: ClusterClock | undefined;
   readonly transport?: ClusterTransport | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -397,7 +391,6 @@ export class ClusterService {
     this.coordinator = new ClusterCoordinator(
       db,
       options?.clock ? () => options.clock!.now() : undefined,
-      options?.getExtraSecrets,
       options?.dnsLookupFn,
     );
     this.group = new ClusterGroupRuntime({
@@ -947,7 +940,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           name: z.string().trim().min(1).max(64),
           joinKey: z.string().min(1).optional(),
         }).strict(),
-        handler: async (p) => getService().group.createGroup({ name: redactLocalText(p.name, options?.getExtraSecrets?.()), joinKey: p.joinKey }),
+        handler: async (p) => getService().group.createGroup({ name: p.name, joinKey: p.joinKey }),
       });
       ctx.registerRpc({
         method: 'cluster.group.admit',
@@ -960,11 +953,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           candidatePublicKeys: NodePublicKeysSchema,
           joinKey: z.string().min(1),
         }).strict(),
-        handler: async (p) =>
-          getService().group.admitMember({
-            ...p,
-            candidateLabel: redactLocalText(p.candidateLabel, options?.getExtraSecrets?.()),
-          }),
+        handler: async (p) => getService().group.admitMember(p),
       });
       ctx.registerRpc({
         method: 'cluster.group.join',
@@ -1009,8 +998,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
             }, 'Invalid targetNodeId'),
           reason: z.string().trim().max(200).optional(),
         }).strict(),
-        handler: async (p) =>
-          getService().group.forgetMember(p.targetNodeId, p.reason ? redactLocalText(p.reason, options?.getExtraSecrets?.()) : undefined),
+        handler: async (p) => getService().group.forgetMember(p.targetNodeId, p.reason || undefined),
       });
       ctx.registerRpc({
         method: 'cluster.group.rotateKeys',
@@ -1029,7 +1017,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         description: 'Rename the cluster group and replicate the change via the authority CRDT',
         inputSchema: z.object({ name: z.string().trim().min(1).max(64) }).strict(),
         handler: async (p) => {
-          getService().group.renameGroup(redactLocalText(p.name, options?.getExtraSecrets?.()));
+          getService().group.renameGroup(p.name);
           return { ok: true };
         },
       });
@@ -1077,9 +1065,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           }).strict(),
         ]),
         handler: async (p) => {
-          const doc = getService().group.mutateAuthority(
-            p.action === 'revoke' ? { ...p, reason: redactLocalText(p.reason, options?.getExtraSecrets?.()) } : p,
-          );
+          const doc = getService().group.mutateAuthority(p);
           return { head: getService().group.getAuthorityHead(), entryCount: Object.keys(doc.entries).length };
         },
       });

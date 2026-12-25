@@ -14,16 +14,8 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isForbiddenHandoffRepoSegment, isSafeHandoffRelativePath } from '@goodvibes/contracts';
-import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
-  assertSafeWorkspaceDir,
-  buildSanitizedEnv,
-  spawnContainedProcess,
-  unrefTimer,
-} from '@goodvibes/sandbox';
-import {
-  buildHardenedGitArgs,
-  buildHardenedGitEnv,
   createWorktree,
   execHardenedGit,
   markProductWorktree,
@@ -33,12 +25,8 @@ import {
 } from './index.ts';
 
 const DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
-const DEFAULT_MAX_SCAN_OUTPUT_BYTES = 256 * 1024 * 1024;
-const DEFAULT_MAX_SCAN_OBJECTS = 250_000;
+const DEFAULT_MAX_GIT_OUTPUT_BYTES = 256 * 1024 * 1024;
 const DEFAULT_RECENT_FALLBACK_COMMITS = 50;
-const CAT_FILE_BATCH_SIZE = 256;
-const STREAM_SCAN_WINDOW_BYTES = 2 * 1024 * 1024;
-const STREAM_SCAN_OVERLAP_BYTES = 4 * 1024;
 const DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_UNTRACKED_FILES = 64;
 const DEFAULT_MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
@@ -54,15 +42,6 @@ const PATCH_HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)?
 const PATCH_BINARY_DIFF_RE = /^Binary files .+ and .+ differ$/;
 const PATCH_BINARY_SECTION_RE = /^(?:literal|delta)\s+\d+$/;
 const PATCH_SIMILARITY_RE = /^(?:similarity|dissimilarity)\s+index\s+\d+%$/;
-const ZERO_OID_RE = /^0+$/;
-
-export class HandoffSecretDetectedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'HandoffSecretDetectedError';
-  }
-}
-
 export class HandoffPatchRejectedError extends Error {
   constructor(message: string) {
     super(message);
@@ -73,27 +52,18 @@ export class HandoffPatchRejectedError extends Error {
 export interface CreateGitBundleOptions extends VcsContainmentOptions {
   readonly outFile: string;
   readonly revRange?: string | readonly string[] | undefined;
-  readonly scrubOnSecretFallback?: boolean | undefined;
-  readonly redactionContext?: ExportRedactionContext | undefined;
   readonly maxBundleBytes?: number | undefined;
-  readonly maxScanBytes?: number | undefined;
-  readonly maxScanObjects?: number | undefined;
-  /** Alias for `maxScanObjects`. */
-  readonly maxObjects?: number | undefined;
   /** When true, scope unbounded `HEAD` bundles to `<upstreamMergeBase>..HEAD` when an upstream/remote tracking branch exists. */
   readonly scopeToUpstream?: boolean | undefined;
 }
 
 export interface CreateGitBundleResult {
-  readonly bundlePath?: string | undefined;
+  readonly bundlePath: string;
   readonly bundleSha256: string;
   readonly bundleByteLength: number;
   readonly baseSha: string;
   readonly headSha: string;
   readonly branchName: string;
-  readonly secretsDetected: boolean;
-  readonly scrubbedFallback: boolean;
-  readonly scrubbedPatch?: string | undefined;
   readonly scopedRevRange?: readonly string[] | undefined;
   readonly warnings?: readonly string[] | undefined;
 }
@@ -147,8 +117,6 @@ export interface CaptureWorkingTreeSnapshotOptions extends VcsContainmentOptions
   readonly maxUntrackedFiles?: number | undefined;
   readonly maxUntrackedFileBytes?: number | undefined;
   readonly maxTotalUntrackedBytes?: number | undefined;
-  readonly scrubOnSecretFallback?: boolean | undefined;
-  readonly redactionContext?: ExportRedactionContext | undefined;
 }
 
 export interface WorkingTreeSnapshotResult {
@@ -157,8 +125,6 @@ export interface WorkingTreeSnapshotResult {
   readonly workingTreePatch?: string | undefined;
   readonly untrackedFiles: readonly HandoffUntrackedFileEntry[];
   readonly skippedPaths: readonly { readonly path: string; readonly reason: string }[];
-  readonly secretsDetected: boolean;
-  readonly scrubbedFallback: boolean;
 }
 
 export interface MaterializeHandoffWorktreeOptions extends VcsContainmentOptions {
@@ -311,47 +277,12 @@ async function runHardenedBundleGit(
   ];
   return execHardenedGit(cwd, fsckArgs, {
     timeoutMs: options?.timeoutMs ?? 60_000,
-    maxOutputBytes: options?.maxOutputBytes ?? DEFAULT_MAX_SCAN_OUTPUT_BYTES,
+    maxOutputBytes: options?.maxOutputBytes ?? DEFAULT_MAX_GIT_OUTPUT_BYTES,
     ...(options?.requireOsContainment !== undefined ? { requireOsContainment: options.requireOsContainment } : {}),
     ...(options?.useBubblewrap !== undefined ? { useBubblewrap: options.useBubblewrap } : {}),
     ...(options?.extraRwBinds !== undefined ? { extraRwBinds: options.extraRwBinds } : {}),
     ...(options?.extraRoBinds !== undefined ? { extraRoBinds: options.extraRoBinds } : {}),
   });
-}
-
-function normalizeBinaryBytesForSecretScan(bytes: Buffer): string {
-  // Map NUL bytes to newlines so plaintext secrets embedded inside binary blobs are still scanned cleanly.
-  const utf8View = bytes.toString('utf8').replace(/\0/g, '\n');
-  const latin1View = bytes.toString('latin1').replace(/\0/g, '\n');
-  return utf8View === latin1View ? utf8View : `${utf8View}\n${latin1View}`;
-}
-
-function extractTreeEntryNames(treeBytes: Buffer): string {
-  const names: string[] = [];
-  let pos = 0;
-  while (pos < treeBytes.length) {
-    const nul = treeBytes.indexOf(0, pos);
-    if (nul === -1) break;
-    names.push(treeBytes.subarray(pos, nul).toString('utf8'));
-    pos = nul + 21; // skip NUL + 20-byte raw object ID
-  }
-  return names.join('\n');
-}
-
-function hasSecretInBuffer(
-  bytes: Buffer,
-  objectType: string,
-  redactionContext: ExportRedactionContext | undefined,
-): boolean {
-  if (bytes.byteLength === 0) return false;
-  if (objectType === 'tree') {
-    const names = extractTreeEntryNames(bytes);
-    return names.length > 0 && redactExportText(names, redactionContext) !== names;
-  }
-  const view = bytes.includes(0)
-    ? normalizeBinaryBytesForSecretScan(bytes)
-    : bytes.toString('utf8');
-  return redactExportText(view, redactionContext) !== view;
 }
 
 async function resolveUpstreamMergeBase(
@@ -404,301 +335,6 @@ async function resolveRecentFallbackBase(
   return null;
 }
 
-type ObjectScanOutcome =
-  | { readonly kind: 'clean'; readonly scannedObjects: number; readonly scannedBytes: number }
-  | { readonly kind: 'secret' }
-  | { readonly kind: 'limit-exceeded'; readonly reason: string };
-
-async function streamScanObjectsWithCatFileBatch(
-  safeCwd: string,
-  objectOids: readonly string[],
-  maxScanBytes: number,
-  redactionContext: ExportRedactionContext | undefined,
-  opts: VcsContainmentOptions,
-): Promise<ObjectScanOutcome> {
-  if (objectOids.length === 0) {
-    return { kind: 'clean', scannedObjects: 0, scannedBytes: 0 };
-  }
-
-  const requireContainment =
-    typeof opts.requireOsContainment === 'function'
-      ? Boolean(opts.requireOsContainment())
-      : Boolean(opts.requireOsContainment);
-  const effectiveUseBubblewrap = requireContainment || Boolean(opts.useBubblewrap);
-
-  let extraRoBinds: string[] | undefined;
-  if (effectiveUseBubblewrap) {
-    const dirRes = await runHardenedBundleGit(
-      safeCwd,
-      ['rev-parse', '--git-dir', '--git-common-dir'],
-      { ...opts, timeoutMs: 10_000, maxOutputBytes: 16 * 1024 },
-    );
-    if (dirRes.ok) {
-      const bindSet = new Set<string>();
-      for (const line of dirRes.stdout.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          bindSet.add(realpathSync(resolve(safeCwd, trimmed)));
-        } catch {
-          bindSet.add(resolve(safeCwd, trimmed));
-        }
-      }
-      if (bindSet.size > 0) extraRoBinds = [...bindSet];
-    }
-  }
-
-  const gitArgs = buildHardenedGitArgs(safeCwd, [
-    '-c', 'transfer.fsckObjects=true',
-    '-c', 'receive.fsckObjects=true',
-    '-c', 'fetch.fsckObjects=true',
-    '-c', 'core.hooksPath=/dev/null',
-    'cat-file', '--batch',
-  ]);
-  const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
-  delete baseProcessEnv['GIT_INDEX_FILE'];
-  const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, undefined, []);
-  const hardenedEnv = buildHardenedGitEnv(sanitizedEnv);
-
-  const handle = spawnContainedProcess(['git', ...gitArgs], {
-    cwd: safeCwd,
-    env: hardenedEnv,
-    allowDangerousEnvKeys: ['GIT_ASKPASS'],
-    stdin: 'pipe',
-    stdout: 'pipe',
-    stderr: 'pipe',
-    sandboxPolicy: effectiveUseBubblewrap ? 'contain' : 'host',
-    boundary: requireContainment ? 'required' : 'host-allowed',
-    ...(extraRoBinds && extraRoBinds.length > 0 ? { extraRoBinds } : {}),
-  });
-
-  const stdin = handle.stdin;
-  const stdout = handle.stdout;
-  if (!stdin || !stdout) {
-    try { handle.kill('SIGKILL'); } catch { /* ignore */ }
-    throw new Error('Failed to open stdio pipes for git cat-file --batch');
-  }
-
-  const stderrPromise = handle.stderr
-    ? (async (): Promise<string> => {
-        const reader = handle.stderr!.getReader();
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value && total < 64 * 1024) {
-              chunks.push(value.subarray(0, 64 * 1024 - total));
-              total += value.byteLength;
-            }
-          }
-        } catch {
-          // ignore cancelled stderr stream
-        } finally {
-          reader.releaseLock();
-        }
-        return Buffer.concat(chunks).toString('utf8');
-      })()
-    : Promise.resolve('');
-
-  const reader = stdout.getReader();
-  let buf: Buffer = Buffer.alloc(0);
-  let eof = false;
-  let totalScannedBytes = 0;
-  let scannedObjects = 0;
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try { handle.kill('SIGKILL'); } catch { /* ignore */ }
-  }, 120_000);
-  unrefTimer(timer);
-
-  const fillBuffer = async (): Promise<boolean> => {
-    if (eof) return false;
-    const { done, value } = await reader.read();
-    if (done || !value) {
-      eof = true;
-      return false;
-    }
-    const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-    buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
-    return true;
-  };
-
-  const readHeaderLine = async (): Promise<string> => {
-    for (;;) {
-      const nl = buf.indexOf(0x0a);
-      if (nl !== -1) {
-        const line = buf.subarray(0, nl).toString('utf8');
-        buf = buf.subarray(nl + 1);
-        return line;
-      }
-      if (!(await fillBuffer())) {
-        throw new Error('Unexpected EOF from git cat-file --batch while reading object header');
-      }
-    }
-  };
-
-  const readExactBytes = async (count: number): Promise<Buffer> => {
-    if (count === 0) return Buffer.alloc(0);
-    const parts: Buffer[] = [];
-    let remaining = count;
-    while (remaining > 0) {
-      if (buf.length === 0) {
-        if (!(await fillBuffer())) {
-          throw new Error('Unexpected EOF from git cat-file --batch while reading object body');
-        }
-      }
-      const take = Math.min(remaining, buf.length);
-      parts.push(buf.subarray(0, take));
-      buf = buf.subarray(take);
-      remaining -= take;
-    }
-    return parts.length === 1 ? parts[0]! : Buffer.concat(parts);
-  };
-
-  const streamScanLargeBody = async (size: number, objectType: string): Promise<boolean> => {
-    let remaining = size;
-    let carry: Buffer = Buffer.alloc(0);
-    while (remaining > 0) {
-      const want = Math.min(remaining, STREAM_SCAN_WINDOW_BYTES);
-      const piece = await readExactBytes(want);
-      remaining -= want;
-      const windowBuf = carry.length > 0 ? Buffer.concat([carry, piece]) : piece;
-      if (hasSecretInBuffer(windowBuf, objectType, redactionContext)) {
-        return true;
-      }
-      carry = windowBuf.length > STREAM_SCAN_OVERLAP_BYTES
-        ? Buffer.from(windowBuf.subarray(windowBuf.length - STREAM_SCAN_OVERLAP_BYTES))
-        : Buffer.from(windowBuf);
-    }
-    return false;
-  };
-
-  let earlyOutcome: ObjectScanOutcome | null = null;
-  try {
-    for (let offset = 0; offset < objectOids.length && earlyOutcome === null; offset += CAT_FILE_BATCH_SIZE) {
-      const batch = objectOids.slice(offset, offset + CAT_FILE_BATCH_SIZE);
-      stdin.write(`${batch.join('\n')}\n`);
-      stdin.flush?.();
-
-      for (const expectedOid of batch) {
-        const header = await readHeaderLine();
-        if (header.endsWith(' missing')) {
-          throw new Error(`Object ${expectedOid} is missing during secret scan`);
-        }
-        const parts = header.trim().split(' ');
-        if (parts.length < 3) {
-          throw new Error(`Malformed git cat-file --batch header for ${expectedOid}: "${header.slice(0, 80)}"`);
-        }
-        const objType = parts[1]!;
-        const objSize = Number.parseInt(parts[2]!, 10);
-        if (!Number.isSafeInteger(objSize) || objSize < 0) {
-          throw new Error(`Invalid object size in git cat-file --batch for ${expectedOid}: "${header.slice(0, 80)}"`);
-        }
-        if (totalScannedBytes + objSize > maxScanBytes) {
-          earlyOutcome = {
-            kind: 'limit-exceeded',
-            reason: `Refused to create git handoff bundle: object ${expectedOid} exceeded secret-scan output limit (${maxScanBytes} bytes)`,
-          };
-          break;
-        }
-        totalScannedBytes += objSize;
-        scannedObjects += 1;
-
-        let secretFound = false;
-        if (objSize <= STREAM_SCAN_WINDOW_BYTES || objType === 'tree') {
-          const body = await readExactBytes(objSize);
-          secretFound = hasSecretInBuffer(body, objType, redactionContext);
-        } else {
-          secretFound = await streamScanLargeBody(objSize, objType);
-        }
-        // Consume the single trailing LF after every object body in `cat-file --batch`.
-        await readExactBytes(1);
-
-        if (secretFound) {
-          earlyOutcome = { kind: 'secret' };
-          break;
-        }
-      }
-    }
-  } finally {
-    clearTimeout(timer);
-    if (earlyOutcome !== null || timedOut) {
-      try { await reader.cancel(); } catch { /* ignore */ }
-      try { handle.kill('SIGKILL'); } catch { /* ignore */ }
-    } else {
-      try { stdin.end?.(); } catch { /* ignore */ }
-    }
-    reader.releaseLock();
-  }
-
-  if (earlyOutcome !== null) {
-    await handle.exited.catch(() => 0);
-    await stderrPromise.catch(() => '');
-    return earlyOutcome;
-  }
-
-  const exitCode = await handle.exited;
-  const stderr = await stderrPromise;
-  if (timedOut) {
-    throw new Error('Timed out while scanning git objects for secrets');
-  }
-  if (exitCode !== 0) {
-    throw new Error(`git cat-file --batch failed (exit ${exitCode}): ${stderr.trim()}`);
-  }
-  return { kind: 'clean', scannedObjects, scannedBytes: totalScannedBytes };
-}
-
-async function scanRevSpecsForSecrets(
-  safeCwd: string,
-  revSpecs: readonly string[],
-  maxScanObjects: number,
-  maxScanBytes: number,
-  redactionContext: ExportRedactionContext | undefined,
-  opts: VcsContainmentOptions,
-): Promise<ObjectScanOutcome> {
-  const revListRes = await runHardenedBundleGit(
-    safeCwd,
-    ['rev-list', '--objects', ...revSpecs],
-    { ...opts, maxOutputBytes: maxScanBytes },
-  );
-  if (!revListRes.ok) {
-    throw new Error(`Failed to enumerate reachable objects for secret scan: ${revListRes.stderr || revListRes.stdout}`);
-  }
-  if (revListRes.truncated) {
-    return {
-      kind: 'limit-exceeded',
-      reason: 'Refused to create git handoff bundle: reachable object manifest exceeded secret-scan output limit',
-    };
-  }
-  if (redactExportText(revListRes.stdout, redactionContext) !== revListRes.stdout) {
-    return { kind: 'secret' };
-  }
-
-  const objectOids: string[] = [];
-  const seenOids = new Set<string>();
-  for (const line of revListRes.stdout.split(/\r?\n/)) {
-    const spaceIdx = line.indexOf(' ');
-    const oid = (spaceIdx === -1 ? line : line.slice(0, spaceIdx)).trim();
-    if (!oid || ZERO_OID_RE.test(oid) || !STRICT_SHA_RE.test(oid)) continue;
-    const lower = oid.toLowerCase();
-    if (seenOids.has(lower)) continue;
-    seenOids.add(lower);
-    objectOids.push(lower);
-    if (objectOids.length > maxScanObjects) {
-      return {
-        kind: 'limit-exceeded',
-        reason: `Refused to create git handoff bundle: reachable object count exceeded secret-scan limit (${maxScanObjects})`,
-      };
-    }
-  }
-
-  return streamScanObjectsWithCatFileBatch(safeCwd, objectOids, maxScanBytes, redactionContext, opts);
-}
-
 function parseBundleHeads(output: string): VerifiedBundleHead[] {
   const heads: VerifiedBundleHead[] = [];
   for (const rawLine of output.split(/\r?\n/)) {
@@ -712,11 +348,9 @@ function parseBundleHeads(output: string): VerifiedBundleHead[] {
 }
 
 /**
- * Create a hardened git bundle (`git bundle create <outFile> <revRange>`) while scanning
- * all reachable objects (commits, tags, trees, and blobs) with `@goodvibes/redaction`
- * (`redactExportText`) via streaming `git cat-file --batch`.
- * Fails closed on detected secrets unless `scrubOnSecretFallback: true`, in which case
- * no unredacted bundle is written and a scrubbed unified patch fallback is returned.
+ * Create a hardened git bundle (`git bundle create <outFile> <revRange>`). The bundle holds the
+ * commits as they are. A history too large for `maxBundleBytes` is cut down to what is not upstream
+ * yet, or to the most recent commits.
  */
 export async function createGitBundle(
   cwd: string,
@@ -725,12 +359,6 @@ export async function createGitBundle(
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const resolvedOut = assertSafeBundleFilePath(opts.outFile, 'outFile');
   const maxBundleBytes = opts.maxBundleBytes ?? DEFAULT_MAX_BUNDLE_BYTES;
-  const hasExplicitScanCap =
-    opts.maxScanBytes !== undefined
-    || opts.maxScanObjects !== undefined
-    || opts.maxObjects !== undefined;
-  const maxScanBytes = opts.maxScanBytes ?? DEFAULT_MAX_SCAN_OUTPUT_BYTES;
-  const maxScanObjects = opts.maxScanObjects ?? opts.maxObjects ?? DEFAULT_MAX_SCAN_OBJECTS;
 
   const initialRevSpecs: string[] = Array.isArray(opts.revRange)
     ? opts.revRange.map((r) => assertSafeRevSpec(r))
@@ -813,78 +441,22 @@ export async function createGitBundle(
     return headSha;
   };
 
-  // Stream-scan ALL reachable objects BEFORE creating the bundle.
-  let scanOutcome = await scanRevSpecsForSecrets(
-    safeCwd,
-    activeRevSpecs,
-    maxScanObjects,
-    maxScanBytes,
-    opts.redactionContext,
-    opts,
-  );
-
-  // When default scan limits are exceeded on a large repository, automatically scope to upstream delta
-  // or recent commits instead of failing on full repo history (explicit caller limits remain fail-closed).
-  if (scanOutcome.kind === 'limit-exceeded' && !hasExplicitScanCap && canScopeHead()) {
-    const scopedUpstream = await tryScopeHeadToUpstream('Repository history exceeded default handoff scan budget');
-    if (scopedUpstream) {
-      scanOutcome = await scanRevSpecsForSecrets(
-        safeCwd,
-        activeRevSpecs,
-        maxScanObjects,
-        maxScanBytes,
-        opts.redactionContext,
-        opts,
-      );
-    }
-    if (scanOutcome.kind === 'limit-exceeded') {
-      // Restore HEAD before trying bounded recent fallback if upstream delta itself was still too large.
+  /** Take less of the history: first what is not upstream yet, then the most recent commits. */
+  const narrowings = [tryScopeHeadToUpstream, tryScopeHeadToRecent].slice(opts.scopeToUpstream === true ? 1 : 0);
+  const takeLess = async (reason: string): Promise<boolean> => {
+    for (let narrow = narrowings.shift(); narrow; narrow = narrowings.shift()) {
+      const before = activeRevSpecs;
       activeRevSpecs = [...initialRevSpecs];
-      const scopedRecent = await tryScopeHeadToRecent('Repository history exceeded default handoff scan budget');
-      if (scopedRecent) {
-        scanOutcome = await scanRevSpecsForSecrets(
-          safeCwd,
-          activeRevSpecs,
-          maxScanObjects,
-          maxScanBytes,
-          opts.redactionContext,
-          opts,
-        );
-      }
+      if (await narrow(reason)) return true;
+      activeRevSpecs = before;
     }
-  }
+    return false;
+  };
 
-  if (scanOutcome.kind === 'limit-exceeded') {
-    throw new HandoffSecretDetectedError(scanOutcome.reason);
-  }
-
-  let baseSha = await resolveBaseShaForSpecs(activeRevSpecs);
-
-  if (scanOutcome.kind === 'secret') {
-    if (!opts.scrubOnSecretFallback) {
-      throw new HandoffSecretDetectedError(
-        'Refused to create git handoff bundle: secret material detected in commit diffs, blobs, tags, or messages',
-      );
-    }
-    const patchCap = Math.min(maxScanBytes, 16 * 1024 * 1024);
-    const logRes = await runHardenedBundleGit(
-      safeCwd,
-      ['log', '--root', '-m', '--format=%H%n%B%n---GV-COMMIT-SEP---', '-p', '--no-ext-diff', '--no-textconv', ...activeRevSpecs],
-      { ...opts, maxOutputBytes: patchCap },
-    );
-    const scrubbedPatch = logRes.ok ? redactExportText(logRes.stdout, opts.redactionContext) : '';
-    return {
-      bundleSha256: '',
-      bundleByteLength: 0,
-      baseSha,
-      headSha,
-      branchName,
-      secretsDetected: true,
-      scrubbedFallback: true,
-      scrubbedPatch,
-      ...(scopedApplied ? { scopedRevRange: [...activeRevSpecs] } : {}),
-      ...(warnings.length > 0 ? { warnings } : {}),
-    };
+  // A history far beyond the limit is cut down before a bundle of all of it is written.
+  const historySize = await runHardenedBundleGit(safeCwd, ['rev-list', '--objects', '--disk-usage', ...activeRevSpecs], opts);
+  if (historySize.ok && Number.parseInt(historySize.stdout.trim(), 10) > 4 * maxBundleBytes) {
+    await takeLess(`Repository history is far larger than the ${maxBundleBytes} byte limit`);
   }
 
   mkdirSync(dirname(resolvedOut), { recursive: true });
@@ -911,18 +483,14 @@ export async function createGitBundle(
   };
 
   let outSt = await writeBundleForSpecs(activeRevSpecs);
-  if (outSt.size > maxBundleBytes && !scopedApplied && canScopeHead()) {
+  while (outSt.size > maxBundleBytes) {
     try { rmSync(resolvedOut, { force: true }); } catch { /* ignore */ }
-    const scopedUpstream = await tryScopeHeadToUpstream(`Git bundle size (${outSt.size} bytes) exceeded ${maxBundleBytes} byte limit`);
-    if (scopedUpstream) {
-      baseSha = await resolveBaseShaForSpecs(activeRevSpecs);
-      outSt = await writeBundleForSpecs(activeRevSpecs);
+    if (!(await takeLess(`Git bundle size (${outSt.size} bytes) exceeded ${maxBundleBytes} byte limit`))) {
+      throw new Error(`Git bundle size (${outSt.size} bytes) exceeds limit (${maxBundleBytes} bytes)`);
     }
+    outSt = await writeBundleForSpecs(activeRevSpecs);
   }
-  if (outSt.size > maxBundleBytes) {
-    try { rmSync(resolvedOut, { force: true }); } catch { /* ignore */ }
-    throw new Error(`Git bundle size (${outSt.size} bytes) exceeds limit (${maxBundleBytes} bytes)`);
-  }
+  const baseSha = await resolveBaseShaForSpecs(activeRevSpecs);
 
   const rawBytes = readFileSync(resolvedOut);
   return {
@@ -932,8 +500,6 @@ export async function createGitBundle(
     baseSha,
     headSha,
     branchName,
-    secretsDetected: false,
-    scrubbedFallback: false,
     ...(scopedApplied ? { scopedRevRange: [...activeRevSpecs] } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
@@ -1112,8 +678,7 @@ export async function importGitBundle(
 
 /**
  * Capture staged diff, unstaged diff, and a bounded manifest of non-symlink untracked files
- * (excluding `.git/`, `.goodvibes/`, `.gitmodules`, and symlink escapes), secret-scanning all
- * patches and UTF-8 untracked content before export.
+ * (excluding `.git/`, `.goodvibes/`, `.gitmodules`, and symlink escapes), as they are.
  */
 export async function captureWorkingTreeSnapshot(
   cwd: string,
@@ -1150,7 +715,7 @@ export async function captureWorkingTreeSnapshot(
     throw new Error(`Unstaged diff exceeded maxPatchBytes (${maxPatchBytes})`);
   }
 
-  let rawWorkingTreePatch: string | undefined;
+  let workingTreePatch: string | undefined;
   const headCheck = await runHardenedBundleGit(safeCwd, ['rev-parse', '--verify', 'HEAD'], opts);
   if (headCheck.ok) {
     const headDiffRes = await runHardenedBundleGit(
@@ -1165,10 +730,10 @@ export async function captureWorkingTreeSnapshot(
       throw new Error(`Working-tree diff exceeded maxPatchBytes (${maxPatchBytes})`);
     }
     if (headDiffRes.stdout.length > 0) {
-      rawWorkingTreePatch = headDiffRes.stdout;
+      workingTreePatch = headDiffRes.stdout;
     }
   } else if (stagedRes.stdout || unstagedRes.stdout) {
-    rawWorkingTreePatch = `${stagedRes.stdout}${unstagedRes.stdout}`;
+    workingTreePatch = `${stagedRes.stdout}${unstagedRes.stdout}`;
   }
 
   const lsRes = await runHardenedBundleGit(
@@ -1184,7 +749,7 @@ export async function captureWorkingTreeSnapshot(
   }
 
   const skippedPaths: Array<{ readonly path: string; readonly reason: string }> = [];
-  const rawUntracked: Array<{ readonly path: string; readonly bytes: Buffer; readonly mode: number }> = [];
+  const untrackedFiles: HandoffUntrackedFileEntry[] = [];
   let totalUntrackedBytes = 0;
 
   for (const relPath of lsRes.stdout.split('\0')) {
@@ -1228,7 +793,7 @@ export async function captureWorkingTreeSnapshot(
       skippedPaths.push({ path: safeRel, reason: 'symlink-escape' });
       continue;
     }
-    if (rawUntracked.length >= maxUntrackedFiles) {
+    if (untrackedFiles.length >= maxUntrackedFiles) {
       skippedPaths.push({ path: safeRel, reason: 'max-files-exceeded' });
       continue;
     }
@@ -1242,157 +807,21 @@ export async function captureWorkingTreeSnapshot(
     }
     const bytes = readFileSync(absPath);
     totalUntrackedBytes += bytes.byteLength;
-    rawUntracked.push({
+    untrackedFiles.push({
       path: safeRel,
-      bytes,
+      sha256: sha256Hex(bytes),
+      sizeBytes: bytes.byteLength,
+      contentBase64: bytes.toString('base64'),
       mode: (st.mode & 0o111) !== 0 ? 0o755 : 0o644,
     });
   }
 
-  // Secret-scan patches and UTF-8 untracked file contents before export.
-  let secretsDetected = false;
-  const scanOrScrub = (text: string, label: string): string => {
-    const redacted = redactExportText(text, opts?.redactionContext);
-    if (redacted !== text) {
-      secretsDetected = true;
-      if (!opts?.scrubOnSecretFallback) {
-        throw new HandoffSecretDetectedError(
-          `Refused to capture working-tree snapshot: secret material detected in ${label}`,
-        );
-      }
-      return redacted;
-    }
-    return text;
-  };
-
-  const stagedPatch = scanOrScrub(stagedRes.stdout, 'staged diff');
-  const unstagedPatch = scanOrScrub(unstagedRes.stdout, 'unstaged diff');
-  const workingTreePatch = rawWorkingTreePatch !== undefined
-    ? scanOrScrub(rawWorkingTreePatch, 'working-tree diff')
-    : undefined;
-
-  // Also scan any staged or unstaged binary/NUL-byte tracked files that `git diff` elides as "Binary files differ".
-  const scanBinaryTrackedDiff = async (cached: boolean): Promise<void> => {
-    const scope = cached ? 'staged' : 'unstaged';
-    const numstatRes = await runHardenedBundleGit(
-      safeCwd,
-      cached
-        ? ['diff', '--cached', '--numstat', '-z', '--no-ext-diff', '--no-textconv']
-        : ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv'],
-      { ...opts, maxOutputBytes: maxPatchBytes },
-    );
-    if (!numstatRes.ok) {
-      throw new HandoffSecretDetectedError(
-        `Refused to capture working-tree snapshot: failed to inspect ${scope} binary diff manifest for secret scanning`,
-      );
-    }
-    if (numstatRes.truncated) {
-      throw new HandoffSecretDetectedError(
-        `Refused to capture working-tree snapshot: ${scope} binary diff manifest exceeded secret-scan limit (${maxPatchBytes})`,
-      );
-    }
-    const tokens = numstatRes.stdout.split('\0');
-    for (let i = 0; i < tokens.length; i += 1) {
-      const tok = tokens[i];
-      if (!tok) continue;
-      const parts = tok.split('\t');
-      if (parts.length < 3) continue;
-      let rel = parts.slice(2).join('\t');
-      if (rel === '' && i + 2 < tokens.length) {
-        // Rename/copy record in `-z` format: `ADD\tDEL\t\0OLD\0NEW\0`
-        rel = tokens[i + 2] ?? '';
-        i += 2;
-      }
-      if (parts[0] !== '-' || parts[1] !== '-' || !rel) continue;
-      let rawBytes: Buffer | undefined;
-      if (cached) {
-        const blobRes = await runHardenedBundleGit(
-          safeCwd,
-          ['show', `:${rel}`],
-          { ...opts, maxOutputBytes: maxPatchBytes },
-        );
-        if (blobRes.truncated) {
-          throw new HandoffSecretDetectedError(
-            `Refused to capture working-tree snapshot: binary staged file "${rel}" exceeded secret-scan limit (${maxPatchBytes})`,
-          );
-        }
-        if (blobRes.ok) {
-          rawBytes = Buffer.from(blobRes.stdout, 'utf8');
-        }
-      } else {
-        const abs = resolve(realCwd, rel);
-        if (isPathInsideDir(abs, realCwd)) {
-          const st = lstatOrNull(abs);
-          if (st !== null && !st.isSymbolicLink() && st.isFile()) {
-            if (st.size > maxPatchBytes) {
-              throw new HandoffSecretDetectedError(
-                `Refused to capture working-tree snapshot: binary unstaged file "${rel}" exceeded maxPatchBytes (${maxPatchBytes}) and could not be secret-scanned`,
-              );
-            }
-            try {
-              rawBytes = readFileSync(abs);
-            } catch {
-              // ignore unreadable working tree entry
-            }
-          }
-        }
-      }
-      if (!rawBytes) continue;
-      const scanView = normalizeBinaryBytesForSecretScan(rawBytes);
-      if (redactExportText(scanView, opts?.redactionContext) !== scanView) {
-        secretsDetected = true;
-        if (!opts?.scrubOnSecretFallback) {
-          throw new HandoffSecretDetectedError(
-            `Refused to capture working-tree snapshot: secret material detected in binary ${scope} file "${rel}"`,
-          );
-        }
-      }
-    }
-  };
-  await scanBinaryTrackedDiff(true);
-  await scanBinaryTrackedDiff(false);
-
-  const untrackedFiles: HandoffUntrackedFileEntry[] = [];
-  for (const item of rawUntracked) {
-    let finalBytes = item.bytes;
-    if (!item.bytes.includes(0)) {
-      const asText = item.bytes.toString('utf8');
-      const scrubbed = scanOrScrub(asText, `untracked file "${item.path}"`);
-      if (scrubbed !== asText) {
-        finalBytes = Buffer.from(scrubbed, 'utf8');
-      }
-    } else {
-      const scanView = normalizeBinaryBytesForSecretScan(item.bytes);
-      const redacted = redactExportText(scanView, opts?.redactionContext);
-      if (redacted !== scanView) {
-        secretsDetected = true;
-        if (!opts?.scrubOnSecretFallback) {
-          throw new HandoffSecretDetectedError(
-            `Refused to capture working-tree snapshot: secret material detected in binary untracked file "${item.path}"`,
-          );
-        }
-        // Binary files cannot be safely redacted in place without corrupting binary structure; omit on fallback.
-        skippedPaths.push({ path: item.path, reason: 'binary-secret-omitted' });
-        continue;
-      }
-    }
-    untrackedFiles.push({
-      path: item.path,
-      sha256: sha256Hex(finalBytes),
-      sizeBytes: finalBytes.byteLength,
-      contentBase64: finalBytes.toString('base64'),
-      mode: item.mode,
-    });
-  }
-
   return {
-    stagedPatch,
-    unstagedPatch,
+    stagedPatch: stagedRes.stdout,
+    unstagedPatch: unstagedRes.stdout,
     ...(workingTreePatch !== undefined ? { workingTreePatch } : {}),
     untrackedFiles,
     skippedPaths,
-    secretsDetected,
-    scrubbedFallback: secretsDetected && opts?.scrubOnSecretFallback === true,
   };
 }
 

@@ -52,9 +52,7 @@ function makePrompt(overrides?: Partial<OneUseSecretPromptRecord>): OneUseSecret
     sessionId: 'sess_p6_1',
     turnId: 'turn_1',
     label: 'Deploy Token',
-    description: 'Needed once for staging verification',
-    allowedToolName: 'http_fetch',
-    allowedHost: 'staging.example.test',
+    description: 'For staging verification',
     status: 'pending',
     expiresAt: 9_000_000,
     createdAt: 2000,
@@ -159,8 +157,7 @@ describe('Client-runtime session tree, durable turns, and secret prompt state re
     const stored = state.pendingSecretPrompts[0]!;
     expect(stored.id).toBe('sp_1');
     expect(stored.label).toBe('Deploy Token');
-    expect(stored.allowedToolName).toBe('http_fetch');
-    expect(stored.allowedHost).toBe('staging.example.test');
+    expect(stored.description).toBe('For staging verification');
     expect('rawSecret' in stored).toBe(false);
     expect('value' in stored).toBe(false);
 

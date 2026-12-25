@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -63,7 +63,7 @@ function assertResolvedToken(raw: string | undefined, envKey: string): string {
 function assertSlug(raw: string, label: string): string {
   const s = raw.trim();
   if (!SLUG_RE.test(s) || s === '.' || s === '..') {
-    throw new Error(`Invalid Forgejo ${label}: "${redactLocalText(raw)}"`);
+    throw new Error(`Invalid Forgejo ${label}: "${raw}"`);
   }
   return encodeURIComponent(s);
 }
@@ -77,7 +77,7 @@ function assertRef(raw: string): string {
     || s.startsWith('-')
     || s.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
   ) {
-    throw new Error(`Invalid git ref: "${redactLocalText(raw)}"`);
+    throw new Error(`Invalid git ref: "${raw}"`);
   }
   return encodeURIComponent(s);
 }
@@ -128,7 +128,7 @@ export class ForgejoService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  /** `readPage` picks what is needed out of a page of a list. */
   private async request<T>(
     path: string,
     init?: { readonly method?: string; readonly body?: unknown },
@@ -211,9 +211,9 @@ export class ForgejoService {
         throw new Error(`Forgejo API failed: HTTP ${resp.status}`);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
-      return redactValue(readPage ? readPage(json, resp.headers) : json, 'local', { secretValues: [token] }) as T;
+      return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }
 
@@ -221,7 +221,7 @@ export class ForgejoService {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
-      throw new Error(`Invalid Forgejo pull request state: "${redactLocalText(String(state))}"`);
+      throw new Error(`Invalid Forgejo pull request state: "${String(state)}"`);
     }
     const path = `/api/v1/repos/${o}/${r}/pulls?state=${encodeURIComponent(state)}&limit=50`;
     return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (rows, headers) => ({
@@ -294,7 +294,7 @@ export class ForgejoService {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
-      throw new Error(`Invalid Forgejo issue state: "${redactLocalText(String(state))}"`);
+      throw new Error(`Invalid Forgejo issue state: "${String(state)}"`);
     }
     const rows = await this.request<unknown>(`/api/v1/repos/${o}/${r}/issues?state=${encodeURIComponent(state)}&type=issues`);
     return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((row) => ({
@@ -455,9 +455,8 @@ export function createForgejoModule(
           state: z.enum(['open', 'closed', 'all']).optional(),
         }),
         activityLabel: (i) =>
-          redactLocalText(
-            `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`,
-          ).slice(0, 120),
+          `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`
+            .slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';

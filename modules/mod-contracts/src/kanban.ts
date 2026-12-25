@@ -5,7 +5,7 @@ import type { ModuleContext } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactValue } from '@goodvibes/redaction';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { triageInboundForgeItem, type ForgeTriageScreener } from './triage.ts';
 import { buildHostExportRedactionContext } from './types.ts';
@@ -72,7 +72,6 @@ interface RawKanbanCardRow {
 export interface KanbanBoardOptions {
   readonly defaultWipCap?: number | undefined;
   readonly defaultLeaseTtlMs?: number | undefined;
-  readonly declaredSecrets?: (() => readonly string[]) | undefined;
   readonly now?: (() => number) | undefined;
 }
 
@@ -241,13 +240,11 @@ function normalizeLeaseTtlMs(raw: number | undefined, fallback: number): number 
 export class KanbanBoardStore {
   readonly defaultWipCap: number;
   private readonly defaultLeaseTtlMs: number;
-  private readonly declaredSecrets?: (() => readonly string[]) | undefined;
   private readonly nowFn: () => number;
 
   constructor(private readonly db: Database, options?: KanbanBoardOptions) {
     this.defaultWipCap = normalizeWipCap(options?.defaultWipCap, DEFAULT_WIP_CAP);
     this.defaultLeaseTtlMs = normalizeLeaseTtlMs(options?.defaultLeaseTtlMs, DEFAULT_LEASE_TTL_MS);
-    this.declaredSecrets = options?.declaredSecrets;
     this.nowFn = options?.now ?? (() => Date.now());
     runSchemaMigrations(this.db, 'mod-contracts', MOD_CONTRACTS_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -297,21 +294,18 @@ export class KanbanBoardStore {
   createCard(input: CreateKanbanCardInput): KanbanCardRecord {
     const projectId = input.projectId.trim();
     if (!projectId) throw new Error('projectId is required');
-    const extraSecrets = this.declaredSecrets?.();
-    const title = redactLocalText(input.title.trim(), extraSecrets).slice(0, MAX_TITLE_CHARS);
+    const title = input.title.trim().slice(0, MAX_TITLE_CHARS);
     if (!title) throw new Error('Kanban card title is required');
-    const description = redactLocalText((input.description ?? '').trim(), extraSecrets).slice(0, MAX_DESCRIPTION_CHARS);
+    const description = (input.description ?? '').trim().slice(0, MAX_DESCRIPTION_CHARS);
     const quarantined = Boolean(input.quarantined);
     const status: KanbanCardStatus = quarantined ? 'blocked' : (input.status ?? 'backlog');
     const priority = Math.max(-100, Math.min(100, Math.floor(input.priority ?? 0)));
     const wipGroup = (input.wipGroup?.trim() || 'default').slice(0, 128);
     const contractId = input.contractId?.trim() || null;
-    const sourceRef = input.sourceRef?.trim() ? redactLocalText(input.sourceRef.trim(), extraSecrets).slice(0, 512) : null;
+    const sourceRef = input.sourceRef?.trim().slice(0, 512) || null;
     const tainted = Boolean(input.tainted || quarantined);
     const exposed = Boolean(input.exposed || quarantined);
-    const quarantineReason = input.quarantineReason?.trim()
-      ? redactLocalText(input.quarantineReason.trim(), extraSecrets).slice(0, 512)
-      : null;
+    const quarantineReason = input.quarantineReason?.trim().slice(0, 512) || null;
     const turnInputParty = input.turnInputParty ?? (tainted ? 'other' : null);
     const id = `kcard_${randomUUID().slice(0, 12)}`;
     const now = this.nowFn();
@@ -756,11 +750,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
   const shouldRedactExport = (): boolean =>
     deps.isPeer() || Boolean(deps.shouldStripHostPaths?.()) || !deps.isAdmin?.();
   const redactCardExport = (card: KanbanCardRecord): KanbanCardRecord =>
-    redactValue(
-      card,
-      'export',
-      buildHostExportRedactionContext(deps.declaredSecrets?.()),
-    ) as KanbanCardRecord;
+    redactValue(card, 'export', buildHostExportRedactionContext()) as KanbanCardRecord;
 
   ctx.registerRpc({
     method: 'kanban.cards.list',
@@ -779,11 +769,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       const cards = deps.getBoard().listCards(p);
       return {
         cards: shouldRedactExport()
-          ? (redactValue(
-              cards,
-              'export',
-              buildHostExportRedactionContext(deps.declaredSecrets?.()),
-            ) as KanbanCardRecord[])
+          ? (redactValue(cards, 'export', buildHostExportRedactionContext()) as KanbanCardRecord[])
           : cards,
       };
     },

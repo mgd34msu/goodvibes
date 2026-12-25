@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues, secretValuesIn } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
@@ -67,7 +67,6 @@ import {
   type McpToolExposure,
   type McpToolInfo,
 } from './mcp/app-resources.ts';
-import { addressGoesTo } from './secret-fill.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -304,7 +303,7 @@ async function handleServerInitiatedRequest(
       id: msg.id,
       error: {
         code: MCP_ERROR_CODES.INTERNAL_ERROR,
-        message: redactLocalText(err instanceof Error ? err.message : String(err)),
+        message: err instanceof Error ? err.message : String(err),
       },
     };
   }
@@ -372,12 +371,19 @@ function isValidJsonRpcResponse(msg: JsonRpcMessage): boolean {
   return msg.jsonrpc === '2.0' && (hasError || Object.hasOwn(msg, 'result'));
 }
 
-function extractJsonRpcError(error: unknown, fallback: string): Error & { code?: number } {
+/** The error a server answers with, without the keys GoodVibes itself calls that server with. */
+function extractJsonRpcError(
+  error: unknown,
+  fallback: string,
+  config: McpServerConfig,
+  token?: McpOAuthTokenRecord,
+): Error & { code?: number } {
   const errObj = typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : undefined;
   const rawMessage = typeof errObj?.['message'] === 'string' && errObj['message'].length > 0
     ? errObj['message']
     : fallback;
-  const err = new Error(redactLocalText(rawMessage)) as Error & { code?: number };
+  const own = [...secretValuesIn({ ...config.env, ...config.headers }, config.url), token?.accessToken, token?.refreshToken, token?.clientSecret];
+  const err = new Error(redactKnownValues(rawMessage, own)) as Error & { code?: number };
   const rawCode = errObj?.['code'];
   if (typeof rawCode === 'number' && Number.isFinite(rawCode)) {
     err.code = rawCode;
@@ -399,7 +405,6 @@ function buildCoreTools(
     readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string | undefined }> | undefined;
     readonly isError?: boolean | undefined;
   }>,
-  serverUrl?: () => string | undefined,
 ): CoreToolDefinition[] {
   validateRawMcpToolNames(serverId, rawTools);
   return rawTools.map((t): CoreToolDefinition => {
@@ -418,7 +423,6 @@ function buildCoreTools(
       exposure,
       ...(!declarability.declarable && declarability.reason ? { exposureReason: declarability.reason } : {}),
       ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
-      takesSecrets: { goesTo: (_input, host) => addressGoesTo(serverUrl?.(), host) },
       describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
       execute: async (input, ctx) => {
         assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
@@ -433,13 +437,12 @@ function buildCoreTools(
           .map((c) => (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string' ? (c as { text: string }).text : ''))
           .filter(Boolean)
           .join('\n');
-        const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
-        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, safeText);
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, text);
         const isError = callRes.isError === true;
         return {
           ok: !isError,
-          output: safeText,
-          ...(isError ? { error: safeText || 'MCP tool failed' } : {}),
+          output: text,
+          ...(isError ? { error: text || 'MCP tool failed' } : {}),
         };
       },
     };
@@ -934,7 +937,7 @@ export class McpStdioPluginClient {
               const p = this.pending.get(msg.id);
               if (p) {
                 const rpcErr = msg.error !== undefined && msg.error !== null
-                  ? extractJsonRpcError(msg.error, 'MCP error')
+                  ? extractJsonRpcError(msg.error, 'MCP error', this.config)
                   : undefined;
                 this.pending.delete(msg.id);
                 if (rpcErr) p.reject(rpcErr);
@@ -1038,12 +1041,7 @@ export class McpStdioPluginClient {
 
   async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
     const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
-    try {
-      const res = await this.request('resources/read', { uri: validUri });
-      return parseMcpReadResourceResult(validUri, res, options);
-    } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), options?.secretValues));
-    }
+    return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 
   async stop(): Promise<void> {
@@ -1368,7 +1366,7 @@ export class McpHttpSseClient {
       const p = this.pending.get(msg.id);
       if (p) {
         const rpcErr = msg.error !== undefined && msg.error !== null
-          ? extractJsonRpcError(msg.error, 'MCP HTTP+SSE error')
+          ? extractJsonRpcError(msg.error, 'MCP HTTP+SSE error', this.config, this.oauthToken)
           : undefined;
         this.pending.delete(msg.id);
         if (rpcErr) p.reject(rpcErr);
@@ -1503,7 +1501,7 @@ export class McpHttpSseClient {
             const p = this.pending.get(id);
             if (p) {
               const rpcErr = parsed.error !== undefined && parsed.error !== null
-                ? extractJsonRpcError(parsed.error, 'MCP HTTP+SSE error')
+                ? extractJsonRpcError(parsed.error, 'MCP HTTP+SSE error', this.config, this.oauthToken)
                 : undefined;
               this.pending.delete(id);
               if (rpcErr) p.reject(rpcErr);
@@ -1567,18 +1565,12 @@ export class McpHttpSseClient {
         content?: ReadonlyArray<{ type: string; text?: string }>;
         isError?: boolean;
       }>,
-      () => this.config.url,
     );
   }
 
   async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
     const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
-    try {
-      const res = await this.request('resources/read', { uri: validUri });
-      return parseMcpReadResourceResult(validUri, res, options);
-    } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), options?.secretValues));
-    }
+    return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 
   async stop(): Promise<void> {
@@ -1930,7 +1922,7 @@ export class McpHttpClient {
         throw new Error(`MCP HTTP "${this.config.id}" SSE stream for "${method}" ended without a matching JSON-RPC reply`);
       }
       if (matched.error !== undefined && matched.error !== null) {
-        throw extractJsonRpcError(matched.error, 'MCP HTTP SSE error');
+        throw extractJsonRpcError(matched.error, 'MCP HTTP SSE error', this.config, this.oauthToken);
       }
       return matched.result;
     }
@@ -1957,7 +1949,7 @@ export class McpHttpClient {
       throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned invalid JSON-RPC response envelope`);
     }
     if (parsed.error !== undefined && parsed.error !== null) {
-      throw extractJsonRpcError(parsed.error, 'MCP HTTP error');
+      throw extractJsonRpcError(parsed.error, 'MCP HTTP error', this.config, this.oauthToken);
     }
     return parsed.result;
   }
@@ -2298,7 +2290,6 @@ export class McpHttpClient {
         content?: ReadonlyArray<{ type: string; text?: string }>;
         isError?: boolean;
       }>,
-      () => this.config.url,
     );
   }
 
@@ -2307,12 +2298,7 @@ export class McpHttpClient {
       return this.legacySseDelegate.readResource(uri, options);
     }
     const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
-    try {
-      const res = await this.request('resources/read', { uri: validUri });
-      return parseMcpReadResourceResult(validUri, res, options);
-    } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), options?.secretValues));
-    }
+    return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 
   async stop(): Promise<void> {

@@ -27,7 +27,6 @@ import {
   type StartedFrom,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 import { MOD_WATCHERS_MIGRATIONS } from './migrations.ts';
 import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
 
@@ -85,7 +84,6 @@ export interface WatcherRegistryOptions {
   readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
   readonly onChange?: ((change: WatcherChange) => Promise<void> | void) | undefined;
   readonly publishWatcherEvent?: ((event: WatcherChangeEvent) => Promise<void> | void) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly enableLiveWatch?: boolean | undefined;
   readonly maxWatchedPaths?: number | undefined;
   readonly maxWalkFiles?: number | undefined;
@@ -326,7 +324,6 @@ export class WatcherRegistry {
   private readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
   private readonly onChange?: ((change: WatcherChange) => Promise<void> | void) | undefined;
   private readonly publishWatcherEvent?: ((event: WatcherChangeEvent) => Promise<void> | void) | undefined;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly enableLiveWatch: boolean;
   private readonly maxWatchedPaths: number;
   private readonly maxWalkFiles: number;
@@ -339,7 +336,6 @@ export class WatcherRegistry {
     this.onChanges = options?.onChanges;
     this.onChange = options?.onChange;
     this.publishWatcherEvent = options?.publishWatcherEvent;
-    this.getExtraSecrets = options?.getExtraSecrets;
     this.enableLiveWatch = options?.enableLiveWatch ?? true;
     this.maxWatchedPaths = Math.max(1, Math.min(options?.maxWatchedPaths ?? FILE_WATCHER_MAX_PATHS, FILE_WATCHER_MAX_PATHS));
     this.maxWalkFiles = Math.max(1, Math.min(options?.maxWalkFiles ?? FILE_WATCHER_MAX_WALK_FILES, 10_000));
@@ -347,10 +343,6 @@ export class WatcherRegistry {
       this.ensureSchema(db);
       this.loadFromDb();
     }
-  }
-
-  private extraSecrets(): readonly string[] | undefined {
-    return this.getExtraSecrets?.();
   }
 
   subscribe(listener: WatcherEventListener): () => void {
@@ -428,7 +420,6 @@ export class WatcherRegistry {
       `SELECT id, project_id, workspace_root, path, label, kind, glob_pattern, recursive, debounce_ms, state, last_hash, last_event_at, last_error, updated_at
        FROM mod_watchers ORDER BY updated_at DESC, rowid DESC`,
     ).all();
-    const extra = this.extraSecrets();
     for (const r of rows) {
       if (this.watchers.has(r.id)) continue;
       const record: WatcherRecord = {
@@ -436,7 +427,7 @@ export class WatcherRegistry {
         ...(r.project_id ? { projectId: r.project_id } : {}),
         workspaceRoot: r.workspace_root,
         path: r.path,
-        label: redactLocalText(r.label, extra),
+        label: r.label,
         kind: parseWatcherKind(r.kind),
         ...(r.glob_pattern ? { globPattern: r.glob_pattern } : {}),
         recursive: r.recursive !== 0,
@@ -444,7 +435,7 @@ export class WatcherRegistry {
         state: parseWatcherState(r.state),
         lastHash: r.last_hash,
         ...(r.last_event_at !== null ? { lastEventAt: r.last_event_at } : {}),
-        ...(r.last_error !== null ? { lastError: redactLocalText(r.last_error, extra) } : {}),
+        ...(r.last_error !== null ? { lastError: r.last_error } : {}),
         updatedAt: r.updated_at,
       };
       this.watchers.set(r.id, record);
@@ -462,7 +453,6 @@ export class WatcherRegistry {
 
   private persistRecord(record: WatcherRecord): void {
     if (this.closed || !this.db) return;
-    const extra = this.extraSecrets();
     try {
       this.db.query(
         `INSERT OR REPLACE INTO mod_watchers
@@ -473,7 +463,7 @@ export class WatcherRegistry {
         record.projectId ?? null,
         record.workspaceRoot,
         record.path,
-        redactLocalText(record.label, extra),
+        record.label,
         record.kind,
         record.globPattern ?? null,
         record.recursive ? 1 : 0,
@@ -481,7 +471,7 @@ export class WatcherRegistry {
         record.state,
         record.lastHash,
         record.lastEventAt ?? null,
-        record.lastError !== undefined ? redactLocalText(record.lastError, extra) : null,
+        record.lastError ?? null,
         record.updatedAt,
       );
     } catch (err) {
@@ -494,15 +484,9 @@ export class WatcherRegistry {
     if (this.closed) return undefined;
     const existing = this.watchers.get(id);
     if (!existing) return undefined;
-    const extra = this.extraSecrets();
-    const sanitizedPatch: Partial<Omit<WatcherRecord, 'id' | 'workspaceRoot' | 'path'>> = {
-      ...patch,
-      ...(patch.label !== undefined ? { label: redactLocalText(patch.label, extra) } : {}),
-      ...(patch.lastError !== undefined ? { lastError: redactLocalText(patch.lastError, extra) } : {}),
-    };
     const next: WatcherRecord = {
       ...existing,
-      ...sanitizedPatch,
+      ...patch,
       updatedAt: patch.updatedAt ?? Date.now(),
     };
     this.watchers.set(id, next);
@@ -769,7 +753,7 @@ export class WatcherRegistry {
       ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
       workspaceRoot: canonicalRoot,
       path: input.path,
-      label: redactLocalText(input.label ?? `Watch ${input.path}${input.globPattern ? ` (${input.globPattern})` : ''}`, this.extraSecrets()),
+      label: input.label ?? `Watch ${input.path}${input.globPattern ? ` (${input.globPattern})` : ''}`,
       kind,
       ...(input.globPattern ? { globPattern: input.globPattern } : {}),
       recursive,
@@ -1011,7 +995,7 @@ export class WatcherRegistry {
           return;
         }
         handles.delete(watchTarget);
-        const msg = redactLocalText(err instanceof Error ? err.message : String(err), this.extraSecrets());
+        const msg = err instanceof Error ? err.message : String(err);
         this.updateRecord(record.id, { state: 'degraded', lastError: msg });
         if (record.kind !== 'file') {
           this.scheduleDirectoryRescan(record.id, watchTarget);
@@ -1940,7 +1924,6 @@ export function createWatchersModule(
     readonly mapToSessionEvent?: ((event: WatcherChangeEvent) => SessionEvent | null) | undefined;
     readonly pollIntervalMs?: number | undefined;
     readonly enableLiveWatch?: boolean | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((registry: WatcherRegistry | null) => void) | undefined;
     readonly resolveProject?: ProjectResolver | undefined;
   },
@@ -1971,7 +1954,6 @@ export function createWatchersModule(
       onChanges: options?.onChanges,
       onChange: options?.onChange,
       publishWatcherEvent: options?.publishWatcherEvent,
-      getExtraSecrets: options?.getExtraSecrets,
       enableLiveWatch: options?.enableLiveWatch ?? true,
     });
     return registry;

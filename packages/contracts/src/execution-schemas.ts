@@ -138,8 +138,6 @@ export const OneUseSecretPromptRecordSchema = z.object({
   turnId: z.string().min(1).optional(),
   label: z.string().min(1),
   description: z.string().optional(),
-  allowedToolName: z.string().min(1).optional(),
-  allowedHost: z.string().min(1).optional(),
   status: OneUseSecretPromptStatusSchema.default('pending'),
   expiresAt: z.number().int(),
   createdAt: z.number().int(),

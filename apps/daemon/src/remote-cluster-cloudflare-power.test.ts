@@ -359,7 +359,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     }
   });
 
-  test('vault secrets persist strictly in EncryptedSecretsStore (never SQLite), wire into getExtraSecrets redaction, and are blocked from browser secretFill', async () => {
+  test('vault secrets persist strictly in EncryptedSecretsStore (never SQLite) and are blocked from browser secretFill', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mj5-vault-'));
     const dataDir = join(dir, 'data');
     const daemon = await startDaemon({
@@ -457,15 +457,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expect(serialized.includes(syntheticCfTunnelToken)).toBe(false);
       }
 
-      // 5. Verify daemon getExtraSecrets redacts stored vault tokens inside mod-cluster node labels
-      const regNode = await callRpc<{ label: string }>(daemon.url, daemon.token, 'cluster.registerNode', {
-        label: `worker-with-${syntheticCfOpToken}-leak`,
-        endpoint: 'http://127.0.0.1:4999',
-      });
-      expect(regNode.ok).toBe(true);
-      expect(regNode.result!.label.includes(syntheticCfOpToken)).toBe(false);
-
-      // 6. Verify all remote/cluster/cloudflare/power vault keys are declared `daemon-needed` and blocked from browser secretFill
+      // 5. Verify all remote/cluster/cloudflare/power vault keys are declared `daemon-needed` and blocked from browser secretFill
       const allRemoteModuleSecretKeys = [
         RELAY_IDENTITY_SECRET_KEY,
         CLUSTER_GROUP_MATERIAL_SECRET_KEY,

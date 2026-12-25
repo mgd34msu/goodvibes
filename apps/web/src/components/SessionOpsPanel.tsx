@@ -51,7 +51,6 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
   const [handoffTargetUrl, setHandoffTargetUrl] = useState('');
   const [handoffTargetBearerToken, setHandoffTargetBearerToken] = useState('');
   const [handoffIncludeGit, setHandoffIncludeGit] = useState(true);
-  const [handoffScrubSecrets, setHandoffScrubSecrets] = useState(false);
   const [handoffPayloadJson, setHandoffPayloadJson] = useState('');
   const [useChunkedV2, setUseChunkedV2] = useState(false);
 
@@ -348,14 +347,6 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 />
                 Include Git state
               </label>
-              <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={handoffScrubSecrets}
-                  onChange={(e) => setHandoffScrubSecrets(e.target.checked)}
-                />
-                Scrub secrets on fallback
-              </label>
             </div>
             <button
               type="button"
@@ -374,7 +365,6 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                           : { targetUrl: handoffTargetUrl.trim(), targetBearerToken: tokenSnapshot }),
                         includeDiff: handoffIncludeGit,
                         includeGit: handoffIncludeGit,
-                        scrubOnSecretFallback: handoffScrubSecrets,
                         version: 2,
                       });
                     } finally {

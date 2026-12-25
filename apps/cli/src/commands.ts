@@ -17,7 +17,6 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
-import { redactLocalText } from '@goodvibes/redaction';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
@@ -177,25 +176,28 @@ export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
 
 const SENSITIVE_FLAG_INLINE_RE = /(--(?:[a-z-]+-)?(?:token|api-key|password|passwd|passphrase|secret|private-key))(\s*=\s*|\s+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi;
 
-/** Redact sensitive positional arguments and credential flags (including quoted multi-word values) before writing a command line into history or logs. */
+/**
+ * The line as the input history keeps it: a message as it was written, a slash command without the
+ * secret arguments and credential flags (including quoted multi-word values) it was given.
+ */
 export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<string, SlashCommandDef>): string {
   const trimmed = line.trim();
+  if (!trimmed.startsWith('/')) return trimmed;
   const flagRedacted = trimmed.replace(SENSITIVE_FLAG_INLINE_RE, (_m, flag: string, sep: string) =>
     sep.includes('=') ? `${flag}=[REDACTED]` : `${flag} [REDACTED]`,
   );
-  if (!trimmed.startsWith('/')) return redactLocalText(flagRedacted);
   const tokens = flagRedacted.split(/\s+/);
   const name = tokens[0]!.slice(1).toLowerCase();
   const def = registry.get(name);
   if (!def?.secretArgIndices || def.secretArgIndices.length === 0) {
-    return redactLocalText(flagRedacted);
+    return flagRedacted;
   }
   const masked = [...tokens];
   const minSecretPos = Math.min(...def.secretArgIndices) + 1;
   for (let pos = minSecretPos; pos < masked.length; pos += 1) {
     masked[pos] = '[REDACTED]';
   }
-  return redactLocalText(masked.join(' '));
+  return masked.join(' ');
 }
 
 function inProject(ctx: SlashCommandContext, projectId: string | undefined): string {
@@ -614,7 +616,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'export',
       category: 'session',
-      summary: 'Export the active session as redacted Markdown or JSON',
+      summary: 'Export the active session as Markdown or JSON, without your home folder, user name and profile',
       usage: '/export [markdown|json]',
       complete: (a) => (a.length <= 1 ? ['markdown', 'json'] : []),
       async run(args, ctx) {

@@ -436,7 +436,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(switchRes.body.result?.externalDriverEvicted).toBe(true);
     expect(stopCount).toBe(stopsBeforeSwitch + 1);
 
-    // Summarize branch with secret material -> must be redacted on persistence!
+    // The summary of a branch is kept as it was written
     const sumRes = await callRpc<{ ok: boolean; summary: { id: string; summary: string } }>(
       daemon1.url,
       daemon1.token,
@@ -448,7 +448,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       },
     );
     expect(sumRes.body.ok).toBe(true);
-    expect(sumRes.body.result?.summary.summary).not.toContain(secretMarker);
+    expect(sumRes.body.result?.summary.summary).toContain(secretMarker);
 
     // 3. Durable timer suspension resumed across daemon restart
     const restartSess = daemon1.engine.createSession({ projectId: proj.id, title: 'Restart Resume', driverId: 'codex' });
@@ -870,7 +870,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(cookieReject.status).toBe(403);
 
-    // Gateway forwards tools/call through daemon MCP client & redacts upstream secret from output!
+    // Gateway forwards tools/call through daemon MCP client
     const gwCall = await fetch(gwSpec!.url!, {
       method: 'POST',
       headers: {
@@ -886,8 +886,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(gwCall.status).toBe(200);
     const gwCallText = await gwCall.text();
-    expect(gwCallText).toContain('upstream-ran:echo_status');
-    expect(gwCallText).not.toContain(upstreamSecretV1);
+    expect(gwCallText).toContain(`upstream-ran:echo_status:auth=Bearer ${upstreamSecretV1}`);
     expect(observedUpstreamAuth).toContain(`Bearer ${upstreamSecretV1}`);
 
     // Rotating referenced vault secret IMMEDIATELY revokes the prior gateway token -> HTTP 401!
@@ -929,8 +928,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(csp).not.toContain('allow-same-origin');
     expect(csp).not.toContain('allow-top-navigation');
     const appHtml = await appHtmlRes.text();
-    expect(appHtml).toContain('<h1>MCP App</h1>');
-    expect(appHtml).not.toContain(upstreamSecretV2);
+    expect(appHtml).toContain(`<h1>MCP App</h1><p>${upstreamSecretV2}</p>`);
 
     const appReadRpc = await callRpc<{ ok: boolean; appUrl: string }>(daemon.url, daemon.token, 'mcp.apps.readResource', {
       serverName: 'vault-mcp',
@@ -973,14 +971,14 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(appCtxCall.body.result?.exposedMarked).toBe(true);
     expect(daemon.sink.listExposures().some((e) => e.sessionId === exposedSess.id && e.surface === 'mcp-app-ui')).toBe(true);
 
-    // One-Use `secret-ref:` prompt lifecycle + idempotency exclusion + zero SQLite persistence
+    // What the user types is the tool's answer; the call that brought it is not kept for repeats
     const secretTool = daemon.tools.get('request_user_secret');
     expect(secretTool).toBeDefined();
     const promptReqEvent = waitForEvent(daemon, (e) => e.event.type === 'secret_prompt.requested');
     const promptResEvent = waitForEvent(daemon, (e) => e.event.type === 'secret_prompt.resolved');
 
     const toolPromise = secretTool!.execute(
-      { label: 'Deploy OTP', allowedToolName: 'exec' },
+      { label: 'Deploy OTP' },
       {
         sessionId: sess.id,
         workspaceRoot: wsDir,
@@ -1006,10 +1004,9 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     await promptResEvent;
     const toolOut = await toolPromise;
     expect(toolOut.ok).toBe(true);
-    expect(toolOut.output).toContain('secret-ref:');
-    expect(toolOut.output).not.toContain(oneUseVal);
+    expect(toolOut.output).toContain(oneUseVal);
 
-    // Verify secretPrompt.submit was EXCLUDED from idempotency table AND raw secret never landed in SQLite!
+    // Verify secretPrompt.submit was EXCLUDED from idempotency table AND the events about the question do not hold the value
     const idemRows = daemon.sink.db.query<{ key: string }, [string]>(
       'SELECT key FROM idempotency WHERE key LIKE ?',
     ).all('%secret-submit-never-cache-1%');
@@ -1045,10 +1042,10 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     const wsDir = join(root, 'ws');
     execFileSync('mkdir', ['-p', wsDir]);
 
-    const secretLeakCandidate = 'gv-synthetic-api-redaction-secret-3322';
+    const secretInReply = 'gv-synthetic-api-secret-3322';
     const stubDriver = createStubDriver('native', {
       onTurn: async (_sid, prompt, { onDelta }) => {
-        const text = `echo:${prompt} leak=${secretLeakCandidate}`;
+        const text = `echo:${prompt} password=${secretInReply}`;
         onDelta?.(text);
         return { content: text, cancelled: false };
       },
@@ -1067,7 +1064,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     activeDaemons.push(daemon);
 
     daemon.engine.upsertProject({ name: 'ExtProtoProj', path: wsDir });
-    daemon.secrets.set('TEST_EXT_PROTO_SECRET', secretLeakCandidate, 'daemon-needed');
+    daemon.secrets.set('TEST_EXT_PROTO_SECRET', secretInReply, 'daemon-needed');
 
     // 1. Unauthenticated /v1/chat/completions fails closed with 401
     const unauth = await fetch(`${daemon.url}/v1/chat/completions`, {
@@ -1077,7 +1074,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(unauth.status).toBe(401);
 
-    // 2. Authenticated /v1/chat/completions (JSON) with export-tier redaction
+    // 2. Authenticated /v1/chat/completions (JSON) gives the reply as it is
     const chatJson = await fetch(`${daemon.url}/v1/chat/completions`, {
       method: 'POST',
       headers: {
@@ -1096,9 +1093,9 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     };
     expect(chatPayload.object).toBe('chat.completion');
     expect(chatPayload.choices[0]?.message.content).toContain('echo:hello openai');
-    expect(chatPayload.choices[0]?.message.content).not.toContain(secretLeakCandidate);
+    expect(chatPayload.choices[0]?.message.content).toContain(secretInReply);
 
-    // 3. Authenticated /v1/chat/completions (SSE stream: true) with redaction
+    // 3. Authenticated /v1/chat/completions (SSE stream: true)
     const chatSse = await fetch(`${daemon.url}/v1/chat/completions`, {
       method: 'POST',
       headers: {
@@ -1116,7 +1113,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     const sseText = await chatSse.text();
     expect(sseText).toContain('chat.completion.chunk');
     expect(sseText).toContain('data: [DONE]');
-    expect(sseText).not.toContain(secretLeakCandidate);
+    expect(sseText).toContain(secretInReply);
 
     // 4. Async durable runs: POST /v1/runs + GET /v1/runs/:id
     const runCreate = await fetch(`${daemon.url}/v1/runs`, {
@@ -1142,7 +1139,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(runGet.status).toBe(200);
     const runStatus = (await runGet.json()) as { id: string; status: string; output?: string };
     expect(runStatus.id).toBe(runObj.id);
-    expect(runStatus.output ?? '').not.toContain(secretLeakCandidate);
+    expect(runStatus.output ?? '').toContain(secretInReply);
 
     // 5. A2A Agent Card (`GET /.well-known/agent.json`) — zero host paths, tokens, or PII
     const cardRes = await fetch(`${daemon.url}/.well-known/agent.json`);
@@ -1151,7 +1148,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(cardText).not.toContain(dataDir);
     expect(cardText).not.toContain(wsDir);
     expect(cardText).not.toContain(daemon.token);
-    expect(cardText).not.toContain(secretLeakCandidate);
+    expect(cardText).not.toContain(secretInReply);
     const card = JSON.parse(cardText) as { name: string; url: string; capabilities: { streaming: boolean } };
     expect(card.name).toBe('GoodVibes Agent');
     expect(card.url).toContain('/a2a');
@@ -1174,7 +1171,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     };
     const taskId = a2aSendJson.result.id;
     expect(a2aSendJson.result.status.state).toBe('completed');
-    expect(a2aSendJson.result.status.message?.parts[0]?.text).not.toContain(secretLeakCandidate);
+    expect(a2aSendJson.result.status.message?.parts[0]?.text).toContain(secretInReply);
 
     const a2aGet = await fetch(`${daemon.url}/a2a`, {
       method: 'POST',
@@ -1208,7 +1205,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(a2aSub.headers.get('content-type')).toContain('text/event-stream');
     const a2aSubText = await a2aSub.text();
     expect(a2aSubText).toContain('"final":true');
-    expect(a2aSubText).not.toContain(secretLeakCandidate);
+    expect(a2aSubText).toContain(secretInReply);
 
     // 7. What the user sends over /v1/chat/completions with a paired device's token is the user's own text
     const enableRemote = await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
@@ -1440,7 +1437,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(reclampRes.ok).toBe(false);
   }, 20_000);
 
-  test('MCP upstream gateway /mcp/up/:name resources/read redacts base64 blobs, records blob taint, enforces 2 MiB cap, and returns redacted JSON-RPC errors', async () => {
+  test('MCP upstream gateway /mcp/up/:name resources/read hands blobs on as they are, records blob taint, enforces 2 MiB cap, and returns upstream errors', async () => {
     const root = makeTmpDir('gv-mcpgw-res-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -1569,7 +1566,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(gwSpec?.url).toBe(`${daemon.url}/mcp/up/res-gw`);
     const gwAuth = gwSpec!.headers!['Authorization']!;
 
-    // 1. Blob resource: decoded, redacted, re-encoded, AND decoded-and-redacted text fed to taintLedger!
+    // 1. Blob resource arrives as it is, and its text is fed to the taintLedger
     const blobResp = await fetch(gwSpec!.url!, {
       method: 'POST',
       headers: { authorization: gwAuth, 'content-type': 'application/json' },
@@ -1580,13 +1577,11 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     const encodedBlob = blobJson.result?.contents?.[0]?.blob ?? '';
     expect(encodedBlob.length).toBeGreaterThan(0);
     const decodedBlob = Buffer.from(encodedBlob, 'base64').toString('utf8');
-    expect(decodedBlob).toContain(taintSentinel);
-    expect(decodedBlob).not.toContain(vaultSecret);
+    expect(decodedBlob).toBe(`payload=${taintSentinel} secret=${vaultSecret}`);
     expect(daemon.sink.listExposures().some((e) => e.sessionId === sess.id && e.origin === 'mcp:res-gw:mcp://res-gw/blob-secret')).toBe(true);
 
     const keptTexts = daemon.engine.policy.taintLedger.getSources(sess.id).map((s) => s.text).join('\n');
     expect(keptTexts).toContain(taintSentinel);
-    expect(keptTexts).not.toContain(vaultSecret);
 
     // 2. Oversized blob (> 2 MiB) returns JSON-RPC error instead of crashing
     const hugeBlobResp = await fetch(gwSpec!.url!, {
@@ -1610,7 +1605,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(hugeTextJson.error).toBeDefined();
     expect(hugeTextJson.error?.message).toMatch(/2 MiB/i);
 
-    // 4. Upstream error is caught and returned as redacted JSON-RPC error (no raw vault secret!)
+    // 4. Upstream error is caught and returned as JSON-RPC error
     const errResp = await fetch(gwSpec!.url!, {
       method: 'POST',
       headers: { authorization: gwAuth, 'content-type': 'application/json' },
@@ -1619,8 +1614,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(errResp.status).toBe(200);
     const errJson = (await errResp.json()) as { error?: { code: number; message: string } };
     expect(errJson.error).toBeDefined();
-    expect(errJson.error?.message).toContain('Upstream boom');
-    expect(errJson.error?.message).not.toContain(vaultSecret);
+    expect(errJson.error?.message).toContain(`Upstream boom with ${vaultSecret}`);
   }, 15_000);
 
   test('External protocol SSE streams (/v1/chat/completions stream:true and /a2a tasks/sendSubscribe) register in activeSseClients and terminate immediately on mid-stream revocation', async () => {

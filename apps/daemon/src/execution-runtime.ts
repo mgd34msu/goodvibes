@@ -17,7 +17,6 @@ import {
 } from '@goodvibes/driver-core';
 import { CredentialPoolManager } from '@goodvibes/driver-native';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
@@ -232,7 +231,6 @@ export function createDaemonExecutionRuntime(
       }
     },
   });
-  daemon.tools.typedSecrets = secretRefStore;
 
   const isAutonomousSession = (sid: string): boolean =>
     (daemon.triggerOriginSessions.has(sid) || daemon.isTriggerOrigin(sid))
@@ -821,7 +819,7 @@ export function createDaemonExecutionRuntime(
       if (!resumePrompt && opts?.signalName) {
         const payloadSnippet =
           opts.signalPayload !== undefined
-            ? redactLocalText(JSON.stringify(opts.signalPayload), daemon.secretValuesProvider()).slice(0, 2_000)
+            ? JSON.stringify(opts.signalPayload).slice(0, 2_000)
             : '{}';
         resumePrompt = `[Resumed from signal "${opts.signalName}"] Payload: ${payloadSnippet}`;
       } else if (!resumePrompt && opts?.resumedBy === 'timer') {
@@ -829,9 +827,8 @@ export function createDaemonExecutionRuntime(
       }
       let turnTriggered = false;
       if (resumePrompt && sess.status === 'idle' && !daemon.pausedFleetSessions.has(sess.id)) {
-        const safePrompt = redactLocalText(resumePrompt, daemon.secretValuesProvider());
         const ov = daemon.engine.getSessionOverrides(sess.id);
-        daemon.engine.sendMessage(sess.id, safePrompt, { explicitOwnerTurn: ov?.turnInputParty?.party !== 'other' });
+        daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn: ov?.turnInputParty?.party !== 'other' });
         turnTriggered = true;
       }
       return { resumed: true, turnTriggered };
@@ -924,8 +921,7 @@ export function createDaemonExecutionRuntime(
 
   const registerExecutionTools = (): void => {
     if (!daemon.tools.get('request_user_secret')) {
-      daemon.tools.register(createRequestUserSecretTool(secretRefStore, () =>
-        daemon.tools.list().filter((tool) => tool.takesSecrets && !tool.takesSecrets.passesOn).map((tool) => tool.name)));
+      daemon.tools.register(createRequestUserSecretTool(secretRefStore));
     }
     if (!daemon.tools.get('python_ptc')) {
       daemon.tools.register(createPythonPtcTool(pythonPtc));

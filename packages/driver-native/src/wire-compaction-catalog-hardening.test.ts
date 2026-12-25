@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import { computeUsageCostUsd, resolveModelPricing } from './catalog.ts';
-import { CompactionSnapshotStore, estimateMessageTokens } from './compaction.ts';
+import { estimateMessageTokens } from './compaction.ts';
 import { NativeAgentDriver } from './index.ts';
 import {
   buildSyntheticMultiProviderModels,
@@ -14,7 +14,7 @@ import {
 } from './model-catalog-service.ts';
 import { discoverProviderModelsLive, loadCustomProviders } from './provider-discovery.ts';
 import { parseRetryAfterMs } from './retry.ts';
-import { evaluateModelLimits, evaluateModelReadiness, routeDecisionWithBattery } from './routing-batteries.ts';
+import { evaluateModelLimits, routeDecisionWithBattery } from './routing-batteries.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
 import { callOpenAiCompatible, resolveOpenAiToolCallSlot } from './wire-openai-chat.ts';
@@ -283,7 +283,7 @@ describe('driver-native wire, compaction, routing, discovery & catalog hardening
     }
   });
 
-  test('D4-M13, D4-M16 & D4-L11: routing batteries redact & bound text; estimateMessageTokens counts thinkingBlocks; CompactionSnapshotStore redacts attachments & images', async () => {
+  test('D4-M13 & D4-M16: routing batteries bound text and keep a provider key out of the reading of its error; estimateMessageTokens counts thinkingBlocks', async () => {
     const seenInputs: string[] = [];
     const stubPort = {
       ask: async (req: {
@@ -301,29 +301,18 @@ describe('driver-native wire, compaction, routing, discovery & catalog hardening
       },
     } as unknown as JudgmentPort;
 
-    const secret = 'VAULT_SUPER_SECRET_TOKEN_987654';
-    await routeDecisionWithBattery({
-      prompt: `${secret} ${'A'.repeat(10_000)}`,
-      judgmentPort: stubPort,
-      extraSecrets: [secret],
-    });
-    await evaluateModelReadiness({
-      candidateModel: { id: 'm1', contextWindow: 100_000, supportsTools: true, supportsReasoning: true },
-      taskSummary: `Task with ${secret}`,
-      judgmentPort: stubPort,
-      extraSecrets: [secret],
-    });
+    const providerKey = 'VAULT_SUPER_SECRET_TOKEN_987654';
+    await routeDecisionWithBattery({ prompt: 'A'.repeat(10_000), judgmentPort: stubPort });
     await evaluateModelLimits({
       status: 400,
-      body: `Error leaked ${secret}`,
+      body: `Error leaked ${providerKey}`,
       judgmentPort: stubPort,
-      extraSecrets: [secret],
+      secretValuesProvider: () => [providerKey],
     });
-    expect(seenInputs.length).toBeGreaterThanOrEqual(3);
-    for (const s of seenInputs) {
-      expect(s).not.toContain(secret);
-    }
+    expect(seenInputs).toHaveLength(2);
     expect(seenInputs[0]!.length).toBeLessThan(6_000);
+    expect(seenInputs[1]).toContain('Error leaked');
+    expect(seenInputs[1]).not.toContain(providerKey);
 
     // D4-M16: thinkingBlocks counted in estimateMessageTokens
     const baseTok = estimateMessageTokens({ role: 'assistant', content: 'ok' });
@@ -333,76 +322,6 @@ describe('driver-native wire, compaction, routing, discovery & catalog hardening
       thinkingBlocks: [{ thinking: 'T'.repeat(4_000) }],
     } as unknown as Parameters<typeof estimateMessageTokens>[0]);
     expect(withThink).toBeGreaterThan(baseTok + 900);
-
-    // D4-L11: CompactionSnapshotStore redacts attachments (path, name, text dataBase64) & images (path)
-    const snapDir = mkdtempSync(join(tmpdir(), 'gv-snap-red-'));
-    try {
-      const store = new CompactionSnapshotStore({
-        snapshotDir: snapDir,
-        secretValuesProvider: () => [secret],
-      });
-      const pngBytesBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
-      const saved = store.save({
-        sessionId: 's-snap',
-        timestamp: Date.now(),
-        strategy: 'autocompact',
-        trigger: 'manual',
-        messagesBefore: 1,
-        messagesAfter: 1,
-        tokensBeforeEstimate: 100,
-        tokensAfterEstimate: 50,
-        before: [{
-          role: 'user',
-          content: 'see files',
-          images: [
-            { path: `/tmp/${secret}/img.png`, mediaType: 'image/png', dataBase64: pngBytesBase64 },
-            {
-              path: `/tmp/${secret}/vector.svg`,
-              mediaType: 'image/svg+xml',
-              dataBase64: Buffer.from(`<svg><text>${secret}</text></svg>`, 'utf8').toString('base64'),
-            },
-            {
-              path: '/tmp/vector-param.svg',
-              mimeType: 'image/svg+xml; charset=utf-8',
-              dataBase64: Buffer.from(`<svg><desc>token=${secret}</desc></svg>`, 'utf8').toString('base64'),
-            },
-          ],
-          attachments: [
-            {
-              name: `${secret}.txt`,
-              path: `/tmp/${secret}.txt`,
-              mediaType: 'text/plain',
-              dataBase64: Buffer.from(`inline ${secret}`, 'utf8').toString('base64'),
-            },
-            {
-              name: 'payload.json',
-              mediaType: 'application/json; charset=utf-8',
-              dataBase64: Buffer.from(JSON.stringify({ token: secret }), 'utf8').toString('base64'),
-            },
-            {
-              name: 'api.json',
-              mimeType: 'application/vnd.api+json; charset=utf-8',
-              dataBase64: Buffer.from(JSON.stringify({ data: { secret } }), 'utf8').toString('base64'),
-            },
-          ],
-        }],
-      });
-      const diskText = readFileSync(join(snapDir, `${saved.snapshotId}.json`), 'utf8');
-      expect(diskText).not.toContain(secret);
-      const savedImages = saved.before[0]?.images as Array<{ dataBase64?: string }> | undefined;
-      // Binary raster image (image/png) remains untouched
-      expect(savedImages?.[0]?.dataBase64).toBe(pngBytesBase64);
-      // SVG images (bare and parameterized image/svg+xml; charset=utf-8) have inline base64 redacted
-      expect(Buffer.from(savedImages?.[1]?.dataBase64 ?? '', 'base64').toString('utf8')).not.toContain(secret);
-      expect(Buffer.from(savedImages?.[2]?.dataBase64 ?? '', 'base64').toString('utf8')).not.toContain(secret);
-      // Text & parameterized JSON attachments have inline base64 redacted
-      const savedAtts = saved.before[0]?.attachments as Array<{ dataBase64?: string }> | undefined;
-      expect(Buffer.from(savedAtts?.[0]?.dataBase64 ?? '', 'base64').toString('utf8')).not.toContain(secret);
-      expect(Buffer.from(savedAtts?.[1]?.dataBase64 ?? '', 'base64').toString('utf8')).not.toContain(secret);
-      expect(Buffer.from(savedAtts?.[2]?.dataBase64 ?? '', 'base64').toString('utf8')).not.toContain(secret);
-    } finally {
-      rmSync(snapDir, { recursive: true, force: true });
-    }
   });
 
   test('D4-M14, D4-M15, D4-M17, D4-L10 & D4-L12: Bedrock Mantle discovery URL, custom localOnly pricing/pooling, local cache eviction, subscription rate stripping & custom ID collision rejection', async () => {

@@ -2,7 +2,6 @@ import type { ModuleHttpRequest } from '@goodvibes/contracts';
 import { parseGitHubWebhookEvent } from '@goodvibes/forge-github';
 import type { CiCheckRun } from '@goodvibes/mod-ci-watch';
 import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
-import { redactLocalText } from '@goodvibes/redaction';
 import { PLUGIN_CHANNEL_WEBHOOK_PREFIX } from '@goodvibes/tools-core';
 import {
   isPeerPrincipal,
@@ -115,7 +114,6 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
     live,
     auth,
     githubWebhookDeduplicator,
-    secretValuesProvider,
     screenUntrustedContent,
     handleCiFailure,
   } = daemon;
@@ -715,7 +713,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       }
       const rawHeaders: Record<string, string> = {};
       req.headers.forEach((v, k) => { rawHeaders[k] = v; });
-      const headersObj = sanitizePluginChannelWebhookHeaders(rawHeaders, secretValuesProvider());
+      const headersObj = sanitizePluginChannelWebhookHeaders(rawHeaders);
       let rawBody = '';
       if (req.method !== 'GET') {
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
@@ -761,10 +759,9 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           ),
         );
       } catch (err) {
-        const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), secretValuesProvider());
         return withCors(
           Response.json(
-            { ok: false, code: 'PLUGIN_CHANNEL_ERROR', message: safeMsg },
+            { ok: false, code: 'PLUGIN_CHANNEL_ERROR', message: err instanceof Error ? err.message : String(err) },
             { status: 500, headers: securityHeaders() },
           ),
         );

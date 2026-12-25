@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -236,7 +235,7 @@ async function runHardenedGit(
         stderr: timedOut
           ? 'git command timed out'
           : hadStreamError
-            ? redactLocalText(String(stdoutRes.streamError ?? stderrRes.streamError))
+            ? String(stdoutRes.streamError ?? stderrRes.streamError)
             : exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
         exitCode: timedOut || hadStreamError ? -1 : exitCode,
         truncated: stdoutRes.truncated || stderrRes.truncated,
@@ -296,7 +295,7 @@ async function hashHardenedGitBlob(
     return {
       ok: false,
       failureCode: 'read-error',
-      reason: redactLocalText(err instanceof Error ? err.message : String(err)),
+      reason: err instanceof Error ? err.message : String(err),
     };
   }
   const hardenedEnv = buildHardenedContractGitEnv();
@@ -317,7 +316,7 @@ async function hashHardenedGitBlob(
     return {
       ok: false,
       failureCode: 'read-error',
-      reason: redactLocalText(err instanceof Error ? err.message : String(err)),
+      reason: err instanceof Error ? err.message : String(err),
     };
   }
   let timedOut = false;
@@ -403,7 +402,7 @@ async function hashHardenedGitBlob(
       return {
         ok: false,
         failureCode: 'read-error',
-        reason: `Error reading committed git blob stream: ${redactLocalText(streamError instanceof Error ? streamError.message : String(streamError))}`,
+        reason: `Error reading committed git blob stream: ${streamError instanceof Error ? streamError.message : String(streamError)}`,
       };
     }
     if (exitCode !== 0) {
@@ -562,7 +561,7 @@ export async function verifyGitHeadArtifacts(
         verified: false,
         artifacts,
         failureCode: 'read-error',
-        reason: redactLocalText(err instanceof Error ? err.message : String(err)),
+        reason: err instanceof Error ? err.message : String(err),
       };
     }
     if (!lsTreeRes.ok || lsTreeRes.truncated) {
@@ -707,7 +706,7 @@ export async function inspectGitWorktreeState(
     return {
       isGitRepo: true,
       clean: false,
-      reason: `Hardened git worktree inspection rejected: ${redactLocalText(detail)}`,
+      reason: `Hardened git worktree inspection rejected: ${detail}`,
     };
   }
   const headSha = headRes.stdout.trim();
@@ -715,7 +714,7 @@ export async function inspectGitWorktreeState(
     return {
       isGitRepo: true,
       clean: false,
-      reason: `Failed to resolve committed HEAD SHA in worktree: ${redactLocalText((headRes.stderr || headRes.stdout || 'no HEAD commit').trim())}`,
+      reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
     };
   }
   if (!statusRes.ok || statusRes.truncated) {
@@ -812,13 +811,13 @@ export async function autoCommitContractWorktree(
     const detail = err instanceof GitHardeningError
       ? err.message
       : (err instanceof Error ? err.message : String(err));
-    return { ok: false, reason: `Hardened git worktree inspection rejected: ${redactLocalText(detail)}` };
+    return { ok: false, reason: `Hardened git worktree inspection rejected: ${detail}` };
   }
   const headSha = headRes.stdout.trim();
   if (!headRes.ok || !isValidGitCommitSha(headSha)) {
     return {
       ok: false,
-      reason: `Failed to resolve committed HEAD SHA in worktree: ${redactLocalText((headRes.stderr || headRes.stdout || 'no HEAD commit').trim())}`,
+      reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
     };
   }
   if (!statusRes.ok || statusRes.truncated) {
@@ -866,7 +865,7 @@ export async function autoCommitContractWorktree(
     if (!addRes.ok) {
       return {
         ok: false,
-        reason: `Failed to stage contract attempt changes: ${redactLocalText((addRes.stderr || addRes.stdout).trim() || 'git add failed')}`,
+        reason: `Failed to stage contract attempt changes: ${(addRes.stderr || addRes.stdout).trim() || 'git add failed'}`,
       };
     }
     const [nameRes, emailRes] = await Promise.all([
@@ -892,7 +891,7 @@ export async function autoCommitContractWorktree(
     if (!commitRes.ok) {
       return {
         ok: false,
-        reason: `Failed to auto-commit contract attempt changes: ${redactLocalText((commitRes.stderr || commitRes.stdout).trim() || 'git commit failed')}`,
+        reason: `Failed to auto-commit contract attempt changes: ${(commitRes.stderr || commitRes.stdout).trim() || 'git commit failed'}`,
       };
     }
     const newHeadRes = await runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment });
@@ -905,7 +904,7 @@ export async function autoCommitContractWorktree(
     const detail = err instanceof GitHardeningError
       ? err.message
       : (err instanceof Error ? err.message : String(err));
-    return { ok: false, reason: `Auto-commit failed: ${redactLocalText(detail)}` };
+    return { ok: false, reason: `Auto-commit failed: ${detail}` };
   }
 }
 

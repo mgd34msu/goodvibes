@@ -2,7 +2,6 @@ import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { PermissionMode } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
 import { validateMeshNodeId } from './mesh-framing.ts';
 import type { ClusterSecretStore } from './mesh-types.ts';
@@ -580,7 +579,6 @@ function rowToJobLeaseRecord(row: RawJobLeaseRow): JobLeaseRecord {
 export interface ClusterJobLeaseManagerOptions {
   readonly nowFn?: (() => number) | undefined;
   readonly defaultLeaseTtlMs?: number | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly controlDispatcher?: ((frame: JobControlFrame) => void | Promise<void>) | undefined;
 }
 
@@ -600,7 +598,6 @@ function extractMeshChunkFrameKind(payload: unknown): string | undefined {
 export class ClusterJobLeaseManager {
   private readonly nowFn: () => number;
   private readonly defaultLeaseTtlMs: number;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly controlDispatcher?: ((frame: JobControlFrame) => void | Promise<void>) | undefined;
   private readonly deltaListeners = new Set<(frame: JobDeltaFrame) => void>();
   private readonly controlListeners = new Set<(frame: JobControlFrame) => void>();
@@ -614,7 +611,6 @@ export class ClusterJobLeaseManager {
   ) {
     this.nowFn = options?.nowFn ?? (() => Date.now());
     this.defaultLeaseTtlMs = clampLeaseTtl(options?.defaultLeaseTtlMs);
-    this.getExtraSecrets = options?.getExtraSecrets;
     this.controlDispatcher = options?.controlDispatcher;
     this.chunkAssembler = new MeshFrameChunkAssembler(this.nowFn);
 
@@ -908,12 +904,8 @@ export class ClusterJobLeaseManager {
       return { accepted: false, reason: `Expired lease rejected for job.delta on "${frame.jobId}"` };
     }
 
-    const safeFrame: JobDeltaFrame = {
-      ...frame,
-      content: redactLocalText(frame.content, this.getExtraSecrets?.()),
-    };
     for (const listener of [...this.deltaListeners]) {
-      listener(safeFrame);
+      listener(frame);
     }
     return { accepted: true };
   }
@@ -954,12 +946,7 @@ export class ClusterJobLeaseManager {
     }
 
     const nextStatus: JobLeaseStatus = frame.ok ? 'completed' : 'failed';
-    const serializedResult =
-      frame.result !== undefined
-        ? redactLocalText(JSON.stringify(frame.result), this.getExtraSecrets?.())
-        : null;
-    const safeError =
-      frame.error !== undefined ? redactLocalText(frame.error, this.getExtraSecrets?.()) : null;
+    const serializedResult = frame.result !== undefined ? JSON.stringify(frame.result) : null;
 
     const changes = this.db
       .query(`
@@ -967,7 +954,7 @@ export class ClusterJobLeaseManager {
         SET status = ?, result_json = ?, error = ?, updated_at = ?
         WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused') AND expires_at > ?
       `)
-      .run(nextStatus, serializedResult, safeError, now, frame.jobId, frame.workerNodeId, frame.fencingEpoch, now).changes;
+      .run(nextStatus, serializedResult, frame.error ?? null, now, frame.jobId, frame.workerNodeId, frame.fencingEpoch, now).changes;
 
     if (changes === 0) {
       return { accepted: false, reason: 'Concurrent lease state transition rejected job.result' };
@@ -1019,14 +1006,6 @@ export class ClusterJobLeaseManager {
       throw new Error('job.control action "steer" requires a non-empty steerMessage');
     }
 
-    const safeSteer =
-      input.steerMessage !== undefined
-        ? redactLocalText(input.steerMessage.trim(), this.getExtraSecrets?.())
-        : undefined;
-    const safeReason =
-      input.reason !== undefined
-        ? redactLocalText(input.reason.trim(), this.getExtraSecrets?.())
-        : undefined;
 
     const frame: JobControlFrame = {
       kind: 'job.control',
@@ -1036,8 +1015,8 @@ export class ClusterJobLeaseManager {
       targetWorkerNodeId: lease.workerNodeId,
       fencingEpoch: lease.fencingEpoch,
       action: input.action,
-      ...(safeSteer !== undefined ? { steerMessage: safeSteer } : {}),
-      ...(safeReason !== undefined ? { reason: safeReason } : {}),
+      ...(input.steerMessage !== undefined ? { steerMessage: input.steerMessage.trim() } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason.trim() } : {}),
       issuedAt: now,
     };
 

@@ -20,7 +20,7 @@ const isTyping = (dialog?: HTMLElement | null): boolean =>
   typeof document !== 'undefined' && isEditableKeyTarget(document.activeElement) && !dialog?.contains(document.activeElement);
 
 /**
- * Masked modal for one-use `secret_prompt.requested` events. While the person is typing somewhere it waits
+ * Masked modal for `secret_prompt.requested` events. While the person is typing somewhere it waits
  * as a line with a button, so that it doesn't take their keys; render it with the prompt's id as its key.
  * - Strictly keeps entered secret text in ephemeral React component state only
  *   (NEVER writes to localStorage, sessionStorage, URL, or DOM attributes).
@@ -131,7 +131,7 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
             }
           : {}),
       });
-      onNotify?.(`Submitted one-use secret for "${prompt.label}"`, 'success');
+      onNotify?.(`Sent the secret "${prompt.label}"`, 'success');
       onResolved?.('submitted');
     } catch (err) {
       if (isStepUpCancelledError(err)) {
@@ -193,7 +193,7 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
       >
         <div className="gv-modal-header">
           <strong id="gv-secret-prompt-title" className="gv-row" style={{ gap: 6 }}>
-            <KeyRound size={15} /> One-Use Secret Required
+            <KeyRound size={15} /> The agent asks for a secret
           </strong>
           <button
             type="button"
@@ -216,13 +216,11 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
 
           <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
             <span className="gv-pill">session: {prompt.sessionId}</span>
-            {prompt.allowedToolName && <span className="gv-pill">tool: {prompt.allowedToolName}</span>}
-            {prompt.allowedHost && <span className="gv-pill">host: {prompt.allowedHost}</span>}
           </div>
 
           <div className="gv-muted" style={{ fontSize: 11 }}>
             <ShieldAlert size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-            The agent never sees it. It is filled in once, when the agent uses it with a tool, and isn&apos;t kept in the conversation or in this browser.
+            The agent gets it as you type it, and it stands in the conversation from then on. It is hidden only in logs.
           </div>
 
           <label className="gv-dest-stack" style={{ gap: 4, fontSize: 12 }}>
@@ -292,7 +290,7 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
             disabled={!client || submitting || !secretValue}
             onClick={() => void handleSubmit()}
           >
-            {submitting ? 'Submitting…' : 'Submit Once'}
+            {submitting ? 'Submitting…' : 'Submit'}
           </button>
         </div>
       </div>

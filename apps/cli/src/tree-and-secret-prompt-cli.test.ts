@@ -341,7 +341,6 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
         id: 'sp_cli_1',
         sessionId: 'sess_1',
         label: 'Registry Passphrase',
-        allowedToolName: 'deploy_cli',
         status: 'pending',
         expiresAt: 9_000_000,
         createdAt: 1000,

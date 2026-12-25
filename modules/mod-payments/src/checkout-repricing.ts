@@ -1,5 +1,4 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
 import { checkoutRepriceBattery } from './batteries.ts';
 import { assertNoRawCardOrCvv } from './checkout-flow.ts';
 import { formatMinorUnits, normalizeCurrencyCode, type MinorUnits } from './money.ts';
@@ -13,7 +12,6 @@ export interface RepriceCheckoutInput {
   readonly reason: string;
   readonly maxAutoIncreaseMinor?: MinorUnits | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -38,9 +36,6 @@ export async function repriceCheckout(input: RepriceCheckoutInput): Promise<Repr
   const currency = normalizeCurrencyCode(input.currency);
   assertNoRawCardOrCvv(input.approvedItemsSummary, 'approvedItemsSummary');
   assertNoRawCardOrCvv(input.reason, 'reason');
-  const extra = input.getExtraSecrets?.();
-  const safeApprovedItems = redactLocalText(input.approvedItemsSummary, extra);
-  const safeReason = redactLocalText(input.reason, extra);
   if (
     typeof input.approvedTotalMinor !== 'number'
     || !Number.isSafeInteger(input.approvedTotalMinor)
@@ -154,8 +149,8 @@ export async function repriceCheckout(input: RepriceCheckoutInput): Promise<Repr
       {
         approvedTotal: formattedApproved,
         newTotal: formattedNew,
-        approvedItems: safeApprovedItems,
-        reason: safeReason,
+        approvedItems: input.approvedItemsSummary,
+        reason: input.reason,
       },
       { site: 'mod-payments.checkout-reprice', signal: controller.signal },
     );
@@ -168,7 +163,7 @@ export async function repriceCheckout(input: RepriceCheckoutInput): Promise<Repr
         formattedApproved,
         formattedNew,
         evaluatedBy: 'system-one',
-        reason: `Repricing within authorized intent (${formattedApproved} -> ${formattedNew}): ${safeReason}`,
+        reason: `Repricing within authorized intent (${formattedApproved} -> ${formattedNew}): ${input.reason}`,
       };
     }
     run.recordAction('reprice:reapprove');

@@ -2,7 +2,6 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertNoUnconsumedSecretRefs,
   type McpReadResourceResult,
@@ -45,48 +44,42 @@ export const MAX_MCP_SSE_PENDING_BYTES = 4 * 1024 * 1024;
 export const MAX_MCP_SSE_STREAMS_PER_SESSION = 16;
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
-export interface ReadRedactedMcpResourceOk {
+export interface ReadBoundedMcpResourceOk {
   readonly ok: true;
   readonly contents: readonly McpResourceContentItem[];
   readonly decodedTexts: readonly string[];
 }
 
-export interface ReadRedactedMcpResourceErr {
+export interface ReadBoundedMcpResourceErr {
   readonly ok: false;
   readonly code: 'PAYLOAD_TOO_LARGE' | 'UPSTREAM_ERROR';
   readonly message: string;
 }
 
 /**
- * Shared bounded, redacted MCP `resources/read` helper used by:
+ * Shared bounded MCP `resources/read` helper used by:
  * - Upstream gateway JSON-RPC `resources/read` (`/mcp/up/:name`)
  * - Opaque-origin MCP Apps HTML route (`GET /api/mcp/apps/:name`)
  * - `mcp.apps.readResource` RPC handler
  *
  * Enforces the 2 MiB cumulative payload cap across text and base64-decoded blobs
- * (with pre-decode size estimation), redacts both text and decoded blob UTF-8 content,
- * and returns all decoded-and-redacted text segments for untrusted taint tracking.
+ * (with pre-decode size estimation), and returns all text segments, decoded blobs
+ * among them, for untrusted taint tracking. `cleanText` is for callers that give the
+ * resource to a device which may not see the owner's identity.
  */
-export async function readBoundedRedactedMcpResource(input: {
+export async function readBoundedMcpResource(input: {
   readonly client: Pick<McpClientEntry['client'], 'readResource'>;
   readonly uri: string;
-  readonly redactText: (raw: string) => string;
-  readonly secretValues?: readonly string[] | undefined;
+  readonly cleanText?: ((raw: string) => string) | undefined;
   readonly maxBytes?: number | undefined;
-}): Promise<ReadRedactedMcpResourceOk | ReadRedactedMcpResourceErr> {
+}): Promise<ReadBoundedMcpResourceOk | ReadBoundedMcpResourceErr> {
   const maxBytes = input.maxBytes ?? MAX_APP_HTML_BYTES;
-  const secretValues = input.secretValues ?? [];
+  const cleanText = input.cleanText ?? ((raw: string): string => raw);
   let readRes: McpReadResourceResult;
   try {
-    readRes = await input.client.readResource(input.uri, {
-      maxBytes,
-      secretValues,
-    });
+    readRes = await input.client.readResource(input.uri, { maxBytes });
   } catch (err) {
-    const msg = redactLocalText(
-      err instanceof Error ? err.message : String(err),
-      secretValues,
-    );
+    const msg = cleanText(err instanceof Error ? err.message : String(err));
     if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
       return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
     }
@@ -105,7 +98,7 @@ export async function readBoundedRedactedMcpResource(input: {
       if (textBytes > maxBytes || totalBytes > maxBytes) {
         return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
       }
-      nextText = input.redactText(c.text);
+      nextText = cleanText(c.text);
       if (nextText.length > 0) {
         decodedTexts.push(nextText);
       }
@@ -120,11 +113,13 @@ export async function readBoundedRedactedMcpResource(input: {
       if (decodedBuf.byteLength > maxBytes || totalBytes > maxBytes) {
         return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
       }
-      const redactedDecoded = input.redactText(decodedBuf.toString('utf8'));
-      if (redactedDecoded.length > 0) {
-        decodedTexts.push(redactedDecoded);
+      const decoded = decodedBuf.toString('utf8');
+      const cleaned = cleanText(decoded);
+      if (cleaned.length > 0) {
+        decodedTexts.push(cleaned);
       }
-      nextBlob = Buffer.from(redactedDecoded, 'utf8').toString('base64');
+      // A blob is only written anew when something was taken out: one that is not text would not survive it.
+      if (cleaned !== decoded) nextBlob = Buffer.from(cleaned, 'utf8').toString('base64');
     }
     safeContents.push({
       ...c,
@@ -496,7 +491,6 @@ export class McpUpstreamGateway {
     if (!entry) {
       return new Response('Unauthorized', { status: 401 });
     }
-    const secretVals = this.daemon.secretValuesProvider();
 
     if (method === 'initialize') {
       return jsonRpcResult(id, {
@@ -515,8 +509,8 @@ export class McpUpstreamGateway {
       const rawTools = await entry.client.listRawTools();
       const safeTools = rawTools.map((t) => ({
         name: t.name,
-        ...(t.title ? { title: redactLocalText(t.title, secretVals) } : {}),
-        ...(t.description ? { description: redactLocalText(t.description, secretVals) } : {}),
+        ...(t.title ? { title: t.title } : {}),
+        ...(t.description ? { description: t.description } : {}),
         inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
         ...(t.annotations ? { annotations: t.annotations } : {}),
         ...(t._meta ? { _meta: t._meta } : {}),
@@ -587,11 +581,7 @@ export class McpUpstreamGateway {
         signal,
       });
       if (!gate.allowed) {
-        return jsonRpcError(
-          id,
-          -32001,
-          redactLocalText(`Policy blocked MCP gateway call "${requestedName}": ${gate.reason}`, secretVals),
-        );
+        return jsonRpcError(id, -32001, `Policy blocked MCP gateway call "${requestedName}": ${gate.reason}`);
       }
 
       const effectiveArgs = gate.updatedInput ?? argsObj;
@@ -612,14 +602,11 @@ export class McpUpstreamGateway {
         signal,
         exposure: this.daemon.exposure,
         taintLedger: this.daemon.policy.taintLedger,
-        secretValuesProvider: this.daemon.secretValuesProvider,
         requireOsContainment: this.daemon.policy.requiresOsContainment(),
         ...(gate.isolateNetwork === true ? { isolateNetwork: true } : {}),
       });
-      const safeSecrets = this.daemon.secretValuesProvider();
-      const safeText = redactLocalText(res.ok ? res.output : (res.error || res.output || 'MCP tool call failed'), safeSecrets);
       return jsonRpcResult(id, {
-        content: [{ type: 'text', text: safeText }],
+        content: [{ type: 'text', text: res.ok ? res.output : (res.error || res.output || 'MCP tool call failed') }],
         isError: !res.ok,
       });
     }
@@ -662,7 +649,7 @@ export class McpUpstreamGateway {
         signal,
       });
       if (!gate.allowed) {
-        return jsonRpcError(id, -32001, redactLocalText(`Policy blocked resources/read: ${gate.reason}`, secretVals));
+        return jsonRpcError(id, -32001, `Policy blocked resources/read: ${gate.reason}`);
       }
       let effectiveUri = uri;
       if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
@@ -672,13 +659,7 @@ export class McpUpstreamGateway {
         }
         effectiveUri = rewrittenUri.trim();
       }
-      const safeSecrets = this.daemon.secretValuesProvider();
-      const readOut = await readBoundedRedactedMcpResource({
-        client: entry.client,
-        uri: effectiveUri,
-        redactText: (raw) => redactLocalText(raw, safeSecrets),
-        secretValues: safeSecrets,
-      });
+      const readOut = await readBoundedMcpResource({ client: entry.client, uri: effectiveUri });
       if (!readOut.ok) {
         return jsonRpcError(
           id,
@@ -1049,9 +1030,8 @@ export class McpUpstreamGateway {
         signal: req.signal,
       });
       if (!gate.allowed) {
-        const safeReason = redactLocalText(gate.reason, this.daemon.secretValuesProvider());
         return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${safeReason}` }, { status: 403 }),
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${gate.reason}` }, { status: 403 }),
         );
       }
       if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
@@ -1093,13 +1073,7 @@ export class McpUpstreamGateway {
       );
     }
 
-    const safeSecrets = this.daemon.secretValuesProvider();
-    const readOut = await readBoundedRedactedMcpResource({
-      client: entry.client,
-      uri: effectiveUri,
-      redactText: (raw) => redactLocalText(raw, safeSecrets),
-      secretValues: safeSecrets,
-    });
+    const readOut = await readBoundedMcpResource({ client: entry.client, uri: effectiveUri });
     if (!readOut.ok) {
       if (readOut.code === 'PAYLOAD_TOO_LARGE') {
         return helpers.withCors(
@@ -1111,7 +1085,7 @@ export class McpUpstreamGateway {
       );
     }
     const first = readOut.contents[0];
-    const safeHtml = typeof first?.text === 'string'
+    const html = typeof first?.text === 'string'
       ? first.text
       : typeof first?.blob === 'string'
         ? Buffer.from(first.blob, 'base64').toString('utf8')
@@ -1125,7 +1099,7 @@ export class McpUpstreamGateway {
     };
     let hardenedHtml: string;
     try {
-      hardenedHtml = hardenMcpAppServedHtml(safeHtml, helpers.url.searchParams.get('navToken'));
+      hardenedHtml = hardenMcpAppServedHtml(html, helpers.url.searchParams.get('navToken'));
     } catch (err) {
       if (err instanceof SandboxedHtmlTooLargeError) {
         return helpers.withCors(

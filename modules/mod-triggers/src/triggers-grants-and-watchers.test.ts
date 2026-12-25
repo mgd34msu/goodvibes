@@ -247,7 +247,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     expect(stats.emitted).toBe(4);
   });
 
-  test('enforces exec riskClass on grant-capable RPCs, redacts stored secrets, prevents maxPerHour race, bounds JSONPath, splits quoted jq pipes, and dispatches stream prompts', async () => {
+  test('enforces exec riskClass on grant-capable RPCs, keeps what was observed, prevents maxPerHour race, bounds JSONPath, splits quoted jq pipes, and dispatches stream prompts', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-trig-reg-'));
     try {
@@ -296,7 +296,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       });
       expect(promptDispatches).toHaveLength(2);
 
-      // 2. Redaction of observation_sample, last_observation_json, and firing detail in SQLite
+      // 2. What was observed is kept as it came
       const engine = new TriggerEngine(db);
       const fakePass = ['super', 'secret', 'pass', '999'].join('_');
       const secretRule = engine.create({
@@ -307,14 +307,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         actionPrompt: 'Check auth',
       });
       engine.evaluate('auth.log', `login failed password=${fakePass}`);
-      const rawRuleRow = db.query<{ last_observation_json: string | null }, [string]>(
-        'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-      ).get(secretRule.id);
-      const rawFiringRow = db.query<{ observation_sample: string; detail: string | null }, [string]>(
-        'SELECT observation_sample, detail FROM mod_trigger_firings WHERE trigger_id = ? LIMIT 1',
-      ).get(secretRule.id);
-      expect(rawRuleRow?.last_observation_json).not.toContain(fakePass);
-      expect(rawFiringRow?.observation_sample).not.toContain(fakePass);
+      expect(engine.listFirings(secretRule.id, 1)[0]!.observationSample).toBe(`login failed password=${fakePass}`);
 
       // 3. Concurrent maxPerHour=1 rate-limit race protection
       const grant = engine.registerGrant({
@@ -503,103 +496,27 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regressions: redactObservationForStorage redacts before 512-char truncation while preserving exact hash, and evaluateAndExecute redacts stderr before 200-char slice', async () => {
+  test('the kept sample and the reason of a failed grant are cut, and a change behind the cut still counts', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-trig-a5r6-'));
     try {
-      const syntheticPat1 = ['ghp', '_', 'R'.repeat(36)].join('');
-      const syntheticPat2 = ['ghp', '_', 'S'.repeat(36)].join('');
-      const pat1Prefix = syntheticPat1.slice(0, 10);
-      const pat2Prefix = syntheticPat2.slice(0, 10);
-
-      // 1. Finding 1 [P1]: secret straddling 512-char OBSERVATION_SAMPLE_CHARS boundary is redacted BEFORE slicing
-      //    while observationHash(obs) preserves exact original hash for changed/transition semantics
+      // 1. The kept sample is cut at 512 characters, but a change after that still counts as a change
       const engine = new TriggerEngine(db);
-      const containsRule = engine.create({
-        name: 'Boundary secret contains',
-        eventType: 'secret.ev',
-        operator: 'contains',
-        targetValue: 'BOUNDARY',
-        actionPrompt: 'Inspect boundary event',
-        cooldownMs: 0,
-      });
       const changedRule = engine.create({
-        name: 'Boundary secret changed',
-        eventType: 'secret.ev',
+        name: 'Boundary changed',
+        eventType: 'long.ev',
         operator: 'changed',
         actionPrompt: 'Detect change',
         cooldownMs: 0,
       });
+      const longPayload = `BOUNDARY: ${'a'.repeat(600)} tail`;
+      engine.evaluateDetailed('long.ev', longPayload, 10_000);
+      expect(engine.evaluateDetailed('long.ev', longPayload, 20_000)).toHaveLength(0);
+      expect(engine.evaluateDetailed('long.ev', `${longPayload}-changed`, 30_000)).toHaveLength(1);
+      expect(engine.listFirings(changedRule.id, 5)[0]!.observationSample.length).toBeLessThanOrEqual(512);
 
-      // Secret starts at index 485 (10 + 474 + 1) and spans 485..524, crossing 512!
-      // After redaction, [REDACTED_GITHUB_TOKEN] (23 chars) sits at 485..507, cleanly inside 512.
-      const payload1 = `BOUNDARY: ${'a'.repeat(474)} ${syntheticPat1} trailing-after-512`;
-      const payload2 = `BOUNDARY: ${'a'.repeat(474)} ${syntheticPat2} trailing-after-512`;
-
-      const out1 = engine.evaluateDetailed('secret.ev', payload1, 10_000);
-      expect(out1.map((o) => o.rule.id)).toContain(containsRule.id);
-      const containsOut1 = out1.find((o) => o.rule.id === containsRule.id)!;
-      expect(containsOut1.observation.text).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(containsOut1.observation.text).not.toContain(syntheticPat1);
-      expect(containsOut1.observation.text).not.toContain(pat1Prefix);
-
-      // Verify raw persisted SQLite rows in both mod_triggers and mod_trigger_firings have zero leaked prefix
-      const rawObsRow = db.query<{ last_observation_json: string }, [string]>(
-        'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-      ).get(containsRule.id)!;
-      expect(rawObsRow.last_observation_json).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(rawObsRow.last_observation_json).not.toContain(syntheticPat1);
-      expect(rawObsRow.last_observation_json).not.toContain(pat1Prefix);
-
-      const firing1 = engine.listFirings(containsRule.id, 5)[0]!;
-      expect(firing1.observationSample).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(firing1.observationSample).not.toContain(syntheticPat1);
-      expect(firing1.observationSample).not.toContain(pat1Prefix);
-
-      // Exact hash preservation: identical payload1 must NOT fire `changed` rule
-      const outSame = engine.evaluateDetailed('secret.ev', payload1, 20_000);
-      expect(outSame.map((o) => o.rule.id)).not.toContain(changedRule.id);
-
-      // Different secret payload2 produces IDENTICAL redacted text, so `changed` MUST NOT fire
-      // (never persist or compare hashes of unredacted secrets!).
-      const outDiffSecretOnly = engine.evaluateDetailed('secret.ev', payload2, 30_000);
-      expect(outDiffSecretOnly.map((o) => o.rule.id)).not.toContain(changedRule.id);
-
-      // Non-secret change after char 512 MUST still fire `changed` because full redacted text hash differs!
-      const payload3 = `BOUNDARY: ${'a'.repeat(474)} ${syntheticPat2} trailing-after-512-changed`;
-      const outDiff = engine.evaluateDetailed('secret.ev', payload3, 35_000);
-      expect(outDiff.map((o) => o.rule.id)).toContain(changedRule.id);
-      const changedOut = outDiff.find((o) => o.rule.id === changedRule.id)!;
-      expect(changedOut.observation.text).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(changedOut.observation.text).not.toContain(syntheticPat2);
-      expect(changedOut.observation.text).not.toContain(pat2Prefix);
-
-      // Structured JSON observation with parent-context secret key + >512 chars must redact value & text before truncation
-      const jsonRule = engine.create({
-        name: 'JSON card redaction',
-        eventType: 'json.ev',
-        operator: 'contains',
-        targetValue: 'card',
-        actionPrompt: 'Inspect json',
-        cooldownMs: 0,
-      });
-      const jsonPayload = JSON.stringify({
-        card: { expiry: '12/29' },
-        pad: 'z'.repeat(495),
-        token: syntheticPat1,
-      });
-      const jsonOut = engine.evaluateDetailed('json.ev', jsonPayload, 40_000);
-      expect(jsonOut.map((o) => o.rule.id)).toContain(jsonRule.id);
-      const jsonDbRow = db.query<{ last_observation_json: string }, [string]>(
-        'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-      ).get(jsonRule.id)!;
-      expect(jsonDbRow.last_observation_json).not.toContain('12/29');
-      expect(jsonDbRow.last_observation_json).not.toContain(syntheticPat1);
-      expect(jsonDbRow.last_observation_json).not.toContain(pat1Prefix);
-
-      // 2. Finding 2 [P2]: evaluateAndExecute redacts res.stderr BEFORE slicing to 200 chars
-      //    Stderr has secret starting at offset 175 (spanning 175..214, crossing 200!)
-      const boundaryStderr = `${'e'.repeat(174)} ${syntheticPat1} stderr-tail`;
+      // 2. The reason of a failed grant holds at most 200 characters of its error output
+      const boundaryStderr = `${'e'.repeat(174)} ${'f'.repeat(40)} stderr-tail`;
       class FailingStderrGrantEngine extends TriggerEngine {
         override async executeGrant() {
           return {
@@ -614,7 +531,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const stderrEngine = new FailingStderrGrantEngine(db);
       const grant = stderrEngine.registerGrant({
         id: 'stderr-boundary-grant',
-        description: 'Fails with secret crossing stderr char 200',
+        description: 'Fails with a long error output',
         command: 'echo',
         args: ['fail'],
         cwd: ws,
@@ -635,314 +552,17 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(execOutcomes).toHaveLength(1);
       const persisted = stderrEngine.listFirings(grantRule.id, 5)[0]!;
       expect(persisted.status).toBe('grant_failed');
-      expect(persisted.detail).toBeDefined();
-      expect(persisted.detail!).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(persisted.detail!).not.toContain(syntheticPat1);
-      expect(persisted.detail!).not.toContain(pat1Prefix);
-      expect(persisted.detail!.length).toBeLessThanOrEqual('exit=2: '.length + 200);
+      expect(persisted.detail).toBe(`exit=2: ${boundaryStderr.slice(0, 200)}`);
     } finally {
       rmSync(ws, { recursive: true, force: true });
       db.close();
     }
   });
 
-  test('regressions: StreamLineProcessor redacts before slicing and TriggerEngine pre-redacts before extraction & JSON-string storage', () => {
-    const db = new Database(':memory:');
-    try {
-      const syntheticPat = ['ghp', '_', 'Z'.repeat(36)].join('');
-      const patPrefix = syntheticPat.slice(0, 10);
-      const shortSecret1 = ['short', 'secret', '999'].join('-');
-      const shortSecret2 = ['short', 'secret', 'value'].join('-');
-      const bearerSecret = ['super', 'secret', 'token', '987654'].join('_');
-
-      // 1. Finding 1 [P1]: StreamLineProcessor redacts BEFORE slicing in both processCompleteLine and oversized carry push
-      const proc = new StreamLineProcessor({
-        id: 'sw_r7',
-        eventType: 'stream.sec',
-        maxLineChars: 64,
-        dedupTtlMs: 0,
-      });
-
-      // 1a. Complete line with secret crossing maxLineChars=64 boundary (starts at offset 50, spans 50..89)
-      const completeEvents = proc.push(`ALERT ${'a'.repeat(43)} ${syntheticPat} trailing\n`, 1_000);
-      expect(completeEvents).toHaveLength(1);
-      expect(completeEvents[0]!.truncated).toBe(true);
-      expect(completeEvents[0]!.line.length).toBeLessThanOrEqual(64);
-      expect(completeEvents[0]!.line).toContain('[REDACTED');
-      expect(completeEvents[0]!.line).not.toContain(syntheticPat);
-      expect(completeEvents[0]!.line).not.toContain(patPrefix);
-
-      // 1b. Oversized newline-less carry (> maxLineChars * 2 = 128) with secret crossing maxLineChars=64 boundary
-      const oversizedCarry = `ALERT ${'b'.repeat(43)} ${syntheticPat} ${'c'.repeat(80)}`;
-      expect(oversizedCarry.length).toBeGreaterThan(128);
-      const carryEvents = proc.push(oversizedCarry, 2_000);
-      expect(carryEvents).toHaveLength(1);
-      expect(carryEvents[0]!.truncated).toBe(true);
-      expect(carryEvents[0]!.line.length).toBeLessThanOrEqual(64);
-      expect(carryEvents[0]!.line).toContain('[REDACTED');
-      expect(carryEvents[0]!.line).not.toContain(syntheticPat);
-      expect(carryEvents[0]!.line).not.toContain(patPrefix);
-
-      // 1c. Short line containing an inline secret is also redacted before emission via pushStreamChunk
-      const engine = new TriggerEngine(db);
-      engine.createStreamWatcher({
-        id: 'sw_r7_short',
-        eventType: 'stream.short',
-        maxLineChars: 64,
-        dedupTtlMs: 0,
-      });
-      const pushRes = engine.pushStreamChunk('sw_r7_short', `INFO api_key=${shortSecret1}\n`, 3_000);
-      expect(pushRes.events).toHaveLength(1);
-      expect(pushRes.events[0]!.line).toContain('[REDACTED]');
-      expect(pushRes.events[0]!.line).not.toContain(shortSecret1);
-
-      // 2. Finding 2 [P1]: Structural JSON-string redaction & pre-extraction redaction across all 4 audit reproductions
-      // 2a. Sibling key/value JSON string with regex '.*' (obs.value is a JSON string, not an object) AND jsonpath $.value
-      const rSiblingRegex = engine.create({
-        name: 'Sibling JSON regex',
-        eventType: 'r7.sibling',
-        operator: 'contains',
-        targetValue: 'api_key',
-        extractor: { kind: 'regex', pattern: '.*' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rSiblingPath = engine.create({
-        name: 'Sibling JSON path',
-        eventType: 'r7.sibling',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$.value' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const siblingPayload = JSON.stringify({ key: 'api_key', value: shortSecret1 });
-      const siblingOut = engine.evaluateDetailed('r7.sibling', siblingPayload, 10_000);
-      expect(siblingOut).toHaveLength(2);
-      for (const ruleId of [rSiblingRegex.id, rSiblingPath.id]) {
-        const out = siblingOut.find((o) => o.rule.id === ruleId)!;
-        expect(JSON.stringify(out.observation.value)).not.toContain(shortSecret1);
-        expect(out.observation.text).not.toContain(shortSecret1);
-        expect(out.observation.text).toContain('[REDACTED]');
-        const firing = engine.listFirings(ruleId, 5)[0]!;
-        expect(firing.observationSample).not.toContain(shortSecret1);
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain(shortSecret1);
-      }
-
-      // 2b. Authorization: Bearer <secret> with regex group 1 stripping the 'Bearer ' prefix
-      const rBearer = engine.create({
-        name: 'Bearer group 1',
-        eventType: 'r7.bearer',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'regex', pattern: 'Bearer (\\S+)', group: 1 },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const bearerOut = engine.evaluateDetailed('r7.bearer', `Authorization: Bearer ${bearerSecret}`, 20_000);
-      expect(bearerOut).toHaveLength(1);
-      expect(JSON.stringify(bearerOut[0]!.observation.value)).not.toContain(bearerSecret);
-      expect(bearerOut[0]!.observation.text).not.toContain(bearerSecret);
-      expect(engine.listFirings(rBearer.id, 5)[0]!.observationSample).not.toContain(bearerSecret);
-      const bearerRow = db.query<{ last_observation_json: string }, [string]>(
-        'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-      ).get(rBearer.id)!;
-      expect(bearerRow.last_observation_json).not.toContain(bearerSecret);
-
-      // 2c. $.api_key jsonpath (and .api_key jq) stripping the credential key name from {"api_key":"short-secret-value"}
-      const rJsonPathKey = engine.create({
-        name: 'JSONPath api_key',
-        eventType: 'r7.apikey',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$.api_key' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rJqKey = engine.create({
-        name: 'jq api_key',
-        eventType: 'r7.apikey',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jq', expr: '.api_key' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const apiKeyOut = engine.evaluateDetailed('r7.apikey', JSON.stringify({ api_key: shortSecret2 }), 30_000);
-      expect(apiKeyOut).toHaveLength(2);
-      for (const ruleId of [rJsonPathKey.id, rJqKey.id]) {
-        const out = apiKeyOut.find((o) => o.rule.id === ruleId)!;
-        expect(out.observation.value).toBe('[REDACTED]');
-        expect(out.observation.text).toBe('[REDACTED]');
-        expect(JSON.stringify(out.observation)).not.toContain(shortSecret2);
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).toBe('[REDACTED]');
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain(shortSecret2);
-      }
-
-      // 2d. 50,000-char SafeRegex boundary: ghp_... straddling offset 50,000 must be redacted BEFORE SafeRegex slices
-      const rBoundary50k = engine.create({
-        name: '50k regex boundary',
-        eventType: 'r7.50k',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'regex', pattern: 'MARKER (\\S+)', group: 1 },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      // Place MARKER at 49,975 so syntheticPat starts at 49,982 and crosses 50,000
-      const payload50k = `${'x'.repeat(49_975)}MARKER ${syntheticPat} tail`;
-      const out50k = engine.evaluateDetailed('r7.50k', payload50k, 40_000);
-      expect(out50k).toHaveLength(1);
-      expect(JSON.stringify(out50k[0]!.observation.value)).not.toContain(syntheticPat);
-      expect(JSON.stringify(out50k[0]!.observation.value)).not.toContain(patPrefix);
-      expect(out50k[0]!.observation.text).not.toContain(syntheticPat);
-      expect(out50k[0]!.observation.text).not.toContain(patPrefix);
-      expect(out50k[0]!.observation.text).toContain('[REDACTED');
-      const firing50k = engine.listFirings(rBoundary50k.id, 5)[0]!;
-      expect(firing50k.observationSample).not.toContain(patPrefix);
-      const row50k = db.query<{ last_observation_json: string }, [string]>(
-        'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-      ).get(rBoundary50k.id)!;
-      expect(row50k.last_observation_json).not.toContain(patPrefix);
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regression: redactObservationForStorage redacts numeric PAN and cvv2/cvc2 in value/numeric/text/DB while preserving ordinary numbers', () => {
+  test('a number read from JSON keeps its value and stays a number', () => {
     const db = new Database(':memory:');
     try {
       const engine = new TriggerEngine(db);
-      // Dynamically assemble Luhn-valid Visa PAN so credential-literals:check stays 0
-      const panStr = ['4111', '1111', '1111', '1111'].join('');
-      const panNum = Number(panStr);
-      expect(String(panNum)).toBe(panStr);
-
-      const rPanPath = engine.create({
-        name: 'numeric PAN jsonpath',
-        eventType: 'r8.pan',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$.acct' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rPanRaw = engine.create({
-        name: 'numeric PAN raw',
-        eventType: 'r8.pan',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rPanBare = engine.create({
-        name: 'bare numeric PAN',
-        eventType: 'r8.pan.bare',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-
-      const panPayload = JSON.stringify({ acct: panNum });
-      const panOutcomes = engine.evaluateDetailed('r8.pan', panPayload, 10_000);
-      expect(panOutcomes).toHaveLength(2);
-      for (const ruleId of [rPanPath.id, rPanRaw.id]) {
-        const out = panOutcomes.find((o) => o.rule.id === ruleId)!;
-        expect(out.observation.numeric).toBeNull();
-        expect(JSON.stringify(out.observation.value)).not.toContain(panStr);
-        expect(out.observation.text).not.toContain(panStr);
-        expect(out.observation.text).toContain('[REDACTED_CARD]');
-        const firing = engine.listFirings(ruleId, 5)[0]!;
-        expect(firing.observationSample).not.toContain(panStr);
-        expect(firing.observationSample).toContain('[REDACTED_CARD]');
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain(panStr);
-        expect(row.last_observation_json).toContain('[REDACTED_CARD]');
-      }
-
-      const bareOut = engine.evaluateDetailed('r8.pan.bare', panStr, 15_000);
-      expect(bareOut).toHaveLength(1);
-      expect(bareOut[0]!.observation.value).toBe('[REDACTED_CARD]');
-      expect(bareOut[0]!.observation.numeric).toBeNull();
-      expect(bareOut[0]!.observation.text).toBe('[REDACTED_CARD]');
-      expect(engine.listFirings(rPanBare.id, 5)[0]!.observationSample).not.toContain(panStr);
-
-      // cvv2 and cvc2 numeric fields must NEVER leak via raw OR jsonpath extraction
-      const rCvv2Raw = engine.create({
-        name: 'cvv2 raw',
-        eventType: 'r8.cvv2',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rCvv2Path = engine.create({
-        name: 'cvv2 jsonpath',
-        eventType: 'r8.cvv2',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$.cvv2' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rCvc2Raw = engine.create({
-        name: 'cvc2 raw',
-        eventType: 'r8.cvc2',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rCvc2Path = engine.create({
-        name: 'cvc2 jsonpath',
-        eventType: 'r8.cvc2',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$.cvc2' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-
-      const cvv2Out = engine.evaluateDetailed('r8.cvv2', JSON.stringify({ cvv2: 123 }), 20_000);
-      expect(cvv2Out).toHaveLength(2);
-      for (const ruleId of [rCvv2Raw.id, rCvv2Path.id]) {
-        const out = cvv2Out.find((o) => o.rule.id === ruleId)!;
-        expect(out.observation.numeric).toBeNull();
-        expect(JSON.stringify(out.observation.value)).not.toContain('123');
-        expect(out.observation.text).not.toContain('123');
-        expect(out.observation.text).toContain('[REDACTED');
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain('123');
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain('123');
-      }
-
-      const cvc2Out = engine.evaluateDetailed('r8.cvc2', JSON.stringify({ cvc2: 456 }), 25_000);
-      expect(cvc2Out).toHaveLength(2);
-      for (const ruleId of [rCvc2Raw.id, rCvc2Path.id]) {
-        const out = cvc2Out.find((o) => o.rule.id === ruleId)!;
-        expect(out.observation.numeric).toBeNull();
-        expect(JSON.stringify(out.observation.value)).not.toContain('456');
-        expect(out.observation.text).not.toContain('456');
-        expect(out.observation.text).toContain('[REDACTED');
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain('456');
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain('456');
-      }
-
-      // Ordinary numeric values must preserve value and numeric faithfully
       const rTemp = engine.create({
         name: 'temp gauge',
         eventType: 'r8.temp',
@@ -968,248 +588,10 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regression: redactJsonScalars redacts array-nested JSON strings (numeric PAN, card_code, cvv2) and depth-8 numeric PANs before container cutoff', () => {
+  test('regression: same-ms listFirings tie-breaks by rowid DESC', () => {
     const db = new Database(':memory:');
     try {
       const engine = new TriggerEngine(db);
-      // Dynamically assemble Luhn-valid Visa PAN so credential-literals:check stays 0
-      const panStr = ['4111', '1111', '1111', '1111'].join('');
-      const panNum = Number(panStr);
-      expect(String(panNum)).toBe(panStr);
-
-      // 1. Array-nested JSON string containing a numeric PAN
-      const rArrPanRaw = engine.create({
-        name: 'arr JSON string numeric PAN raw',
-        eventType: 'r9.arr.pan',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rArrPanPath = engine.create({
-        name: 'arr JSON string numeric PAN path',
-        eventType: 'r9.arr.pan',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$[0]' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const arrPanPayload = JSON.stringify([JSON.stringify({ acct: panNum })]);
-      const arrPanOut = engine.evaluateDetailed('r9.arr.pan', arrPanPayload, 10_000);
-      expect(arrPanOut).toHaveLength(2);
-      for (const ruleId of [rArrPanRaw.id, rArrPanPath.id]) {
-        const out = arrPanOut.find((o) => o.rule.id === ruleId)!;
-        expect(JSON.stringify(out.observation.value)).not.toContain(panStr);
-        expect(out.observation.text).not.toContain(panStr);
-        expect(out.observation.text).toContain('[REDACTED_CARD]');
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain(panStr);
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain(panStr);
-      }
-
-      // 2. Array-nested JSON string containing card_code: 123 and cvv2: 789
-      const rArrCardRaw = engine.create({
-        name: 'arr JSON string card_code raw',
-        eventType: 'r9.arr.card',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rArrCardPath = engine.create({
-        name: 'arr JSON string card_code path',
-        eventType: 'r9.arr.card',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$[0]' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const arrCardPayload = JSON.stringify([JSON.stringify({ card_code: 123, cvv2: 789 })]);
-      const arrCardOut = engine.evaluateDetailed('r9.arr.card', arrCardPayload, 20_000);
-      expect(arrCardOut).toHaveLength(2);
-      for (const ruleId of [rArrCardRaw.id, rArrCardPath.id]) {
-        const out = arrCardOut.find((o) => o.rule.id === ruleId)!;
-        expect(JSON.stringify(out.observation.value)).not.toContain('123');
-        expect(JSON.stringify(out.observation.value)).not.toContain('789');
-        expect(out.observation.text).not.toContain('123');
-        expect(out.observation.text).not.toContain('789');
-        expect(out.observation.text).toContain('[REDACTED');
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain('123');
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain('789');
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain('123');
-        expect(row.last_observation_json).not.toContain('789');
-      }
-
-      // 3. Depth-8 numeric PAN [[[[[[[[PAN]]]]]]]] (leaf number sits at depth === 8)
-      const rDepth8Raw = engine.create({
-        name: 'depth-8 numeric PAN raw',
-        eventType: 'r9.depth8.pan',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rDepth8Path = engine.create({
-        name: 'depth-8 numeric PAN path',
-        eventType: 'r9.depth8.pan',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$[0][0][0][0][0][0][0][0]' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const depth8PanPayload = JSON.stringify([[[[[[[[panNum]]]]]]]]);
-      const depth8PanOut = engine.evaluateDetailed('r9.depth8.pan', depth8PanPayload, 30_000);
-      expect(depth8PanOut).toHaveLength(2);
-      for (const ruleId of [rDepth8Raw.id, rDepth8Path.id]) {
-        const out = depth8PanOut.find((o) => o.rule.id === ruleId)!;
-        if (ruleId === rDepth8Path.id) {
-          expect(out.observation.numeric).toBeNull();
-        } else {
-          expect(out.observation.numeric).not.toBe(panNum);
-        }
-        expect(JSON.stringify(out.observation.value)).not.toContain(panStr);
-        expect(out.observation.text).not.toContain(panStr);
-        expect(out.observation.text).toContain('[REDACTED_CARD]');
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain(panStr);
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain(panStr);
-      }
-
-      // 4. Depth-9 container cutoff replaces nested container with '[...]' rather than leaking unredacted subtree
-      const rDepth9Raw = engine.create({
-        name: 'depth-9 container cutoff',
-        eventType: 'r9.depth9.pan',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const depth9Payload = JSON.stringify([[[[[[[[[{ acct: panNum }]]]]]]]]]);
-      const depth9Out = engine.evaluateDetailed('r9.depth9.pan', depth9Payload, 40_000);
-      expect(depth9Out).toHaveLength(1);
-      expect(depth9Out[0]!.observation.text).not.toContain(panStr);
-      expect(depth9Out[0]!.observation.text).toContain('[...]');
-      expect(engine.listFirings(rDepth9Raw.id, 5)[0]!.observationSample).not.toContain(panStr);
-
-      // 5. Ordinary depth-8 numeric scalar is preserved without corruption
-      const rDepth8Ok = engine.create({
-        name: 'depth-8 ordinary number',
-        eventType: 'r9.depth8.ok',
-        operator: 'gt',
-        targetValue: '40',
-        extractor: { kind: 'jsonpath', path: '$[0][0][0][0][0][0][0][0]' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const depth8OkOut = engine.evaluateDetailed('r9.depth8.ok', JSON.stringify([[[[[[[[42.5]]]]]]]]), 50_000);
-      expect(depth8OkOut).toHaveLength(1);
-      expect(depth8OkOut[0]!.rule.id).toBe(rDepth8Ok.id);
-      expect(depth8OkOut[0]!.observation.value).toBe(42.5);
-      expect(depth8OkOut[0]!.observation.numeric).toBe(42.5);
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regressions: double-encoded JSON strings unwrap and redact before regex extraction, and same-ms listFirings tie-breaks by rowid DESC', () => {
-    const db = new Database(':memory:');
-    try {
-      const engine = new TriggerEngine(db);
-      const secretPw = ['SuperSecret', 'Password99'].join('');
-
-      // 1a. Top-level double-encoded JSON string: JSON.stringify(JSON.stringify({ password: secretPw }))
-      const rTopRegex = engine.create({
-        name: 'double-encoded top regex',
-        eventType: 'r10.double.top',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'regex', pattern: '(SuperSecretPassword99)', group: 1 },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rTopRaw = engine.create({
-        name: 'double-encoded top raw',
-        eventType: 'r10.double.top',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const topPayload = JSON.stringify(JSON.stringify({ password: secretPw }));
-      const topOut = engine.evaluateDetailed('r10.double.top', topPayload, 10_000);
-      expect(topOut).toHaveLength(2);
-      for (const ruleId of [rTopRegex.id, rTopRaw.id]) {
-        const out = topOut.find((o) => o.rule.id === ruleId)!;
-        expect(JSON.stringify(out.observation.value)).not.toContain(secretPw);
-        expect(out.observation.text).not.toContain(secretPw);
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain(secretPw);
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain(secretPw);
-      }
-      expect(topOut.find((o) => o.rule.id === rTopRaw.id)!.observation.text).toContain('[REDACTED');
-
-      // 1b. Object-nested double-encoded JSON string: { inner: JSON.stringify(JSON.stringify({ password: secretPw })) }
-      const rNestedRegex = engine.create({
-        name: 'double-encoded nested regex',
-        eventType: 'r10.double.nested',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'regex', pattern: '(SuperSecretPassword99)', group: 1 },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rNestedPath = engine.create({
-        name: 'double-encoded nested jsonpath',
-        eventType: 'r10.double.nested',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$.inner' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const nestedPayload = JSON.stringify({ inner: JSON.stringify(JSON.stringify({ password: secretPw })) });
-      const nestedOut = engine.evaluateDetailed('r10.double.nested', nestedPayload, 20_000);
-      expect(nestedOut).toHaveLength(2);
-      for (const ruleId of [rNestedRegex.id, rNestedPath.id]) {
-        const out = nestedOut.find((o) => o.rule.id === ruleId)!;
-        expect(JSON.stringify(out.observation.value)).not.toContain(secretPw);
-        expect(out.observation.text).not.toContain(secretPw);
-        expect(engine.listFirings(ruleId, 5)[0]!.observationSample).not.toContain(secretPw);
-        const row = db.query<{ last_observation_json: string }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json).not.toContain(secretPw);
-      }
-      expect(nestedOut.find((o) => o.rule.id === rNestedPath.id)!.observation.text).toContain('[REDACTED');
-
-      // 1c. Invalid quoted string falls back cleanly to redactLocalText without throwing or leaking
-      const rFallback = engine.create({
-        name: 'invalid quoted fallback',
-        eventType: 'r10.double.invalid',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const invalidQuoted = `"not valid json" password=${secretPw} "`;
-      const fallbackOut = engine.evaluateDetailed('r10.double.invalid', invalidQuoted, 30_000);
-      expect(fallbackOut).toHaveLength(1);
-      expect(fallbackOut[0]!.observation.text).not.toContain(secretPw);
-      expect(engine.listFirings(rFallback.id, 5)[0]!.observationSample).not.toContain(secretPw);
-
-      // 2. Same-millisecond listFirings tie-breaker returns newest rowid first
       const rTie = engine.create({
         name: 'same-ms firings',
         eventType: 'r10.tie',
@@ -1232,151 +614,15 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regression: 5-level-deep webhook envelope with embedded JSON key/value secret redacts to [REDACTED]', () => {
-    const db = new Database(':memory:');
-    try {
-      const engine = new TriggerEngine(db);
-      const secretVal = ['s3cr3t', 'val', 'r11', '991'].join('-');
-      const rule = engine.create({
-        name: 'deep webhook payload',
-        eventType: 'webhook.r11',
-        operator: 'contains',
-        targetValue: 'password',
-        extractor: { kind: 'jsonpath', path: '$.event.data.object.metadata.payload' },
-        actionPrompt: 'Inspect webhook',
-        cooldownMs: 0,
-      });
-
-      const deepEnvelope = JSON.stringify({
-        event: {
-          data: {
-            object: {
-              metadata: {
-                payload: JSON.stringify({ key: 'password', value: secretVal }),
-              },
-            },
-          },
-        },
-      });
-
-      const outcomes = engine.evaluateDetailed('webhook.r11', deepEnvelope, 60_000);
-      expect(outcomes).toHaveLength(1);
-      const obsText = outcomes[0]!.observation.text;
-      expect(obsText).not.toContain(secretVal);
-      expect(obsText).toContain('[REDACTED]');
-
-      const firing = engine.listFirings(rule.id, 5)[0]!;
-      expect(firing.observationSample).not.toContain(secretVal);
-      expect(firing.observationSample).toContain('[REDACTED]');
-
-      const row = db.query<{ last_observation_json: string }, [string]>(
-        'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-      ).get(rule.id)!;
-      expect(row.last_observation_json).not.toContain(secretVal);
-      expect(row.last_observation_json).toContain('[REDACTED]');
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regression: oversized (>512 KB) JSON payloads fail closed without leaking sibling-key secrets and triggers.evaluate RPC enforces MAX_TRIGGER_PAYLOAD_CHARS', async () => {
+  test('regression: an oversized (>512 KB) JSON payload is not taken apart and triggers.evaluate RPC enforces MAX_TRIGGER_PAYLOAD_CHARS', async () => {
     const db = new Database(':memory:');
     try {
       expect(MAX_TRIGGER_PAYLOAD_CHARS).toBe(512_000);
-      const engine = new TriggerEngine(db);
-      const secretVal = ['r12', 'sibling', 'secret', '88421'].join('_');
-
-      // 1. Oversized (>512 KB) JSON payload with sibling-key secret cannot be parsed or leaked via any extractor
-      const oversizedJson = JSON.stringify({
-        key: 'api_key',
-        value: secretVal,
-        pad: 'x'.repeat(MAX_TRIGGER_PAYLOAD_CHARS + 4_096),
-      });
-      expect(oversizedJson.length).toBeGreaterThan(MAX_TRIGGER_PAYLOAD_CHARS);
+      const oversizedJson = JSON.stringify({ value: 'v', pad: 'x'.repeat(MAX_TRIGGER_PAYLOAD_CHARS + 4_096) });
       expect(extractValue(oversizedJson, { kind: 'jsonpath', path: '$.value' })).toBeNull();
       expect(extractValue(oversizedJson, { kind: 'jq', expr: '.value' })).toBeNull();
 
-      const rRaw = engine.create({
-        name: 'Oversized raw',
-        eventType: 'r12.oversized',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rPath = engine.create({
-        name: 'Oversized jsonpath',
-        eventType: 'r12.oversized',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'jsonpath', path: '$.value' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const rRegex = engine.create({
-        name: 'Oversized regex',
-        eventType: 'r12.oversized',
-        operator: 'contains',
-        targetValue: '',
-        extractor: { kind: 'regex', pattern: '.*' },
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-
-      const outcomes = engine.evaluateDetailed('r12.oversized', oversizedJson, 10_000);
-      expect(outcomes.length).toBeGreaterThanOrEqual(1);
-      for (const ruleId of [rRaw.id, rPath.id, rRegex.id]) {
-        const matched = outcomes.find((o) => o.rule.id === ruleId);
-        if (matched) {
-          expect(JSON.stringify(matched.observation)).not.toContain(secretVal);
-        }
-        const row = db.query<{ last_observation_json: string | null }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json ?? '').not.toContain(secretVal);
-        const firings = engine.listFirings(ruleId, 5);
-        for (const f of firings) {
-          expect(f.observationSample).not.toContain(secretVal);
-        }
-      }
-      const rawOut = outcomes.find((o) => o.rule.id === rRaw.id)!;
-      expect(rawOut.observation.text).toBe('[OVERSIZED_JSON_REDACTED]');
-
-      // 2. Oversized non-JSON text payload is safely bounded and redacted before storage
-      const rText = engine.create({
-        name: 'Oversized text',
-        eventType: 'r12.text',
-        operator: 'contains',
-        targetValue: 'ALERT',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const oversizedText = `ALERT api_key=${secretVal} ${'y'.repeat(MAX_TRIGGER_PAYLOAD_CHARS + 2_048)}`;
-      const textOut = engine.evaluateDetailed('r12.text', oversizedText, 20_000);
-      expect(textOut).toHaveLength(1);
-      expect(textOut[0]!.observation.text).not.toContain(secretVal);
-      expect(textOut[0]!.observation.text).toContain('[REDACTED]');
-      expect(engine.listFirings(rText.id, 5)[0]!.observationSample).not.toContain(secretVal);
-
-      // 3. StreamLineProcessor never leaks sibling-key secrets from oversized or truncated JSON lines
-      const proc = new StreamLineProcessor({
-        id: 'sw_r12',
-        eventType: 'r12.stream',
-        maxLineChars: 256,
-        dedupTtlMs: 0,
-      });
-      const oversizedStreamEvs = proc.push(`${oversizedJson}\n`, 30_000);
-      expect(oversizedStreamEvs).toHaveLength(1);
-      expect(oversizedStreamEvs[0]!.line).toBe('[OVERSIZED_JSON_REDACTED]');
-      expect(oversizedStreamEvs[0]!.line).not.toContain(secretVal);
-
-      const truncatedJsonLine = JSON.stringify({ key: 'api_key', value: secretVal, pad: 'z'.repeat(1_024) });
-      const truncatedStreamEvs = proc.push(`${truncatedJsonLine}\n`, 31_000);
-      expect(truncatedStreamEvs).toHaveLength(1);
-      expect(truncatedStreamEvs[0]!.line).not.toContain(secretVal);
-      expect(truncatedStreamEvs[0]!.line).toContain('[REDACTED]');
-
-      // 4. triggers.evaluate RPC inputSchema rejects payloads exceeding MAX_TRIGGER_PAYLOAD_CHARS
+      // triggers.evaluate RPC inputSchema rejects payloads exceeding MAX_TRIGGER_PAYLOAD_CHARS
       const schemas = new Map<string, { safeParse: (v: unknown) => { success: boolean } }>();
       const mod = createTriggersModule(db);
       mod.setup({
@@ -1395,170 +641,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         payloadText: 'a'.repeat(MAX_TRIGGER_PAYLOAD_CHARS + 1),
       }).success).toBe(false);
       mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regressions: stream watcher applies recursive fail-closed JSON redaction before slicing and unclosed quoted JSON fails closed', () => {
-    const db = new Database(':memory:');
-    try {
-      const engine = new TriggerEngine(db);
-      const secNested65k = ['r13', 'nested65k', 'secret', '111'].join('_');
-      const secDeep5 = ['r13', 'deep5', 'secret', '222'].join('_');
-      const secMulti3 = ['r13', 'multi3', 'secret', '333'].join('_');
-      const secCarryQuoted = ['r13', 'carryquoted', 'secret', '444'].join('_');
-      const secEvalQuoted = ['r13', 'evalquoted', 'secret', '555'].join('_');
-
-      const assertNoLeak = (ruleId: string, secret: string, emittedLine?: string): void => {
-        if (emittedLine !== undefined) {
-          expect(emittedLine).not.toContain(secret);
-        }
-        const firings = engine.listFirings(ruleId, 10);
-        expect(firings.length).toBeGreaterThanOrEqual(1);
-        for (const f of firings) {
-          expect(f.observationSample).not.toContain(secret);
-        }
-        const row = db.query<{ last_observation_json: string | null }, [string]>(
-          'SELECT last_observation_json FROM mod_triggers WHERE id = ?',
-        ).get(ruleId)!;
-        expect(row.last_observation_json ?? '').not.toContain(secret);
-      };
-
-      // 1. Nested JSON string >65 KB inside a stream line (exceeds redactValue's 65_536 unwrap cap)
-      const rNested65k = engine.create({
-        name: 'R13 stream nested >65KB',
-        eventType: 'r13.nested65k',
-        operator: 'contains',
-        targetValue: 'api_key',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      engine.createStreamWatcher({
-        id: 'sw_r13_nested65k',
-        eventType: 'r13.nested65k',
-        maxLineChars: 256,
-        dedupTtlMs: 0,
-      });
-      const nested65kLine = `${JSON.stringify({
-        outer: JSON.stringify({ key: 'api_key', value: secNested65k, pad: 'p'.repeat(70_000) }),
-      })}\n`;
-      const nested65kRes = engine.pushStreamChunk('sw_r13_nested65k', nested65kLine, 10_000);
-      expect(nested65kRes.events).toHaveLength(1);
-      expect(nested65kRes.events[0]!.truncated).toBe(true);
-      expect(nested65kRes.events[0]!.line).toContain('[REDACTED]');
-      expect(nested65kRes.outcomes.map((o) => o.rule.id)).toContain(rNested65k.id);
-      assertNoLeak(rNested65k.id, secNested65k, nested65kRes.events[0]!.line);
-
-      // 2. 5-level deep envelope inside a stream line (exceeds redactValue's depth >= 4 unwrap cap)
-      const rDeep5 = engine.create({
-        name: 'R13 stream 5-level envelope',
-        eventType: 'r13.deep5',
-        operator: 'contains',
-        targetValue: 'password',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      engine.createStreamWatcher({
-        id: 'sw_r13_deep5',
-        eventType: 'r13.deep5',
-        maxLineChars: 256,
-        dedupTtlMs: 0,
-      });
-      const deep5Line = `${JSON.stringify({
-        event: {
-          data: {
-            object: {
-              metadata: {
-                payload: JSON.stringify({ key: 'password', value: secDeep5 }),
-                pad: 'q'.repeat(512),
-              },
-            },
-          },
-        },
-      })}\n`;
-      const deep5Res = engine.pushStreamChunk('sw_r13_deep5', deep5Line, 20_000);
-      expect(deep5Res.events).toHaveLength(1);
-      expect(deep5Res.events[0]!.truncated).toBe(true);
-      expect(deep5Res.events[0]!.line).toContain('[REDACTED]');
-      expect(deep5Res.outcomes.map((o) => o.rule.id)).toContain(rDeep5.id);
-      assertNoLeak(rDeep5.id, secDeep5, deep5Res.events[0]!.line);
-
-      // 3. 3-layer multi-encoded JSON string inside a stream line
-      const rMulti3 = engine.create({
-        name: 'R13 stream 3-layer multi-encoded',
-        eventType: 'r13.multi3',
-        operator: 'contains',
-        targetValue: 'api_key',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      engine.createStreamWatcher({
-        id: 'sw_r13_multi3',
-        eventType: 'r13.multi3',
-        maxLineChars: 256,
-        dedupTtlMs: 0,
-      });
-      const multi3Line = `${JSON.stringify(
-        JSON.stringify(
-          JSON.stringify({ key: 'api_key', value: secMulti3, pad: 'r'.repeat(512) }),
-        ),
-      )}\n`;
-      const multi3Res = engine.pushStreamChunk('sw_r13_multi3', multi3Line, 30_000);
-      expect(multi3Res.events).toHaveLength(1);
-      expect(multi3Res.events[0]!.truncated).toBe(true);
-      expect(multi3Res.events[0]!.line).toContain('[REDACTED]');
-      expect(multi3Res.outcomes.map((o) => o.rule.id)).toContain(rMulti3.id);
-      assertNoLeak(rMulti3.id, secMulti3, multi3Res.events[0]!.line);
-
-      // 4. Unclosed oversized quoted JSON carry in pushStreamChunk fails closed to [OVERSIZED_JSON_REDACTED]
-      const rCarryQuoted = engine.create({
-        name: 'R13 stream unclosed quoted carry',
-        eventType: 'r13.carry.quoted',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      engine.createStreamWatcher({
-        id: 'sw_r13_carry_quoted',
-        eventType: 'r13.carry.quoted',
-        maxLineChars: 256,
-        dedupTtlMs: 0,
-      });
-      // Unclosed quoted JSON string (no trailing quote, no newline), length > maxLineChars * 2 (512)
-      const unclosedQuotedCarry = JSON.stringify(
-        JSON.stringify({ key: 'api_key', value: secCarryQuoted, pad: 's'.repeat(600) }),
-      ).slice(0, -5);
-      expect(unclosedQuotedCarry.startsWith('"')).toBe(true);
-      expect(unclosedQuotedCarry.endsWith('"')).toBe(false);
-      expect(unclosedQuotedCarry.length).toBeGreaterThan(512);
-      const carryRes = engine.pushStreamChunk('sw_r13_carry_quoted', unclosedQuotedCarry, 40_000);
-      expect(carryRes.events).toHaveLength(1);
-      expect(carryRes.events[0]!.truncated).toBe(true);
-      expect(carryRes.events[0]!.line).toBe('[OVERSIZED_JSON_REDACTED]');
-      expect(carryRes.outcomes.map((o) => o.rule.id)).toContain(rCarryQuoted.id);
-      assertNoLeak(rCarryQuoted.id, secCarryQuoted, carryRes.events[0]!.line);
-
-      // 5. Oversized (>512 KB) unclosed quoted JSON string in TriggerEngine.evaluateDetailed fails closed
-      const rEvalQuoted = engine.create({
-        name: 'R13 evaluate oversized unclosed quoted JSON',
-        eventType: 'r13.eval.quoted',
-        operator: 'contains',
-        targetValue: '',
-        actionPrompt: 'Inspect',
-        cooldownMs: 0,
-      });
-      const oversizedUnclosedQuoted = JSON.stringify(
-        JSON.stringify({ key: 'api_key', value: secEvalQuoted, pad: 't'.repeat(MAX_TRIGGER_PAYLOAD_CHARS + 2_048) }),
-      ).slice(0, -5);
-      expect(oversizedUnclosedQuoted.startsWith('"')).toBe(true);
-      expect(oversizedUnclosedQuoted.endsWith('"')).toBe(false);
-      expect(oversizedUnclosedQuoted.length).toBeGreaterThan(MAX_TRIGGER_PAYLOAD_CHARS);
-      const evalQuotedOut = engine.evaluateDetailed('r13.eval.quoted', oversizedUnclosedQuoted, 50_000);
-      expect(evalQuotedOut).toHaveLength(1);
-      expect(evalQuotedOut[0]!.observation.text).toBe('[OVERSIZED_JSON_REDACTED]');
-      assertNoLeak(rEvalQuoted.id, secEvalQuoted);
     } finally {
       db.close();
     }
@@ -1785,30 +867,23 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regression: post-dispose sync evaluate/createStreamWatcher guards and grant description/confirmedBy redaction', () => {
+  test('regression: post-dispose sync evaluate/createStreamWatcher guards, and a grant with a password in its command stays valid', () => {
     const db = new Database(':memory:');
     try {
       const engine = new TriggerEngine(db);
 
-      // 1. Grant description & confirmedBy are redacted while command/args/digest stay intact
-      const fakeTok = ['ghp', '_', 'abcdef1234567890abcdef1234567890abcd'].join('');
+      // 1. A grant whose command holds a password is still valid when it is read back
+      const password = ['Zq', 'pass', '1', 'wort'].join('');
       const grant = engine.registerGrant({
-        id: 'grant_r16_redact',
-        description: `Run hook with token ${fakeTok}`,
+        id: 'grant_r16',
+        description: `Run hook with password=${password}`,
         command: 'echo',
-        args: ['hello-world'],
-        confirmedBy: `owner-${fakeTok}`,
+        args: [`--password=${password}`],
+        confirmedBy: 'owner',
       });
-      expect(grant.description).not.toContain(fakeTok);
-      expect(grant.confirmedBy).not.toContain(fakeTok);
-      expect(grant.command).toBe('echo');
-      expect(grant.args).toEqual(['hello-world']);
-      expect(verifyActionGrant(grant, grant.digest).ok).toBe(true);
-
-      const loaded = engine.getGrant('grant_r16_redact');
-      expect(loaded).toBeDefined();
-      expect(loaded!.description).not.toContain(fakeTok);
-      expect(loaded!.confirmedBy).not.toContain(fakeTok);
+      const loaded = engine.getGrant('grant_r16');
+      expect(loaded).toEqual(grant);
+      expect(loaded!.args).toEqual([`--password=${password}`]);
       expect(verifyActionGrant(loaded, loaded!.digest).ok).toBe(true);
 
       // 2. Post-dispose sync evaluate() / evaluateDetailed() return [] and createStreamWatcher() throws

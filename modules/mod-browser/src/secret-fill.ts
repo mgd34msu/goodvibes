@@ -1,5 +1,3 @@
-import { redactLocalText } from '@goodvibes/redaction';
-
 /**
  * Shared structural guard contract between `mod-browser` and `mod-payments`.
  * When armed on `(sessionId, pageId)`, `mod-browser` refuses visual capture (`screenshot`),
@@ -23,110 +21,18 @@ const MASK_SEP_CHAR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-
 const MASK_SEP_ATOM = `(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|${MASK_SEP_CHAR})`;
 const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEP_ATOM})+$`, 'iu');
 const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEP_ATOM}{0,3}\\d)*`, 'giu');
-const MASK_SEP_RUN_RE = new RegExp(`(?:${MASK_SEP_ATOM})+`, 'giu');
-const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
 function stripPanDelimitersToDigits(raw: string): string {
   return raw.replace(PERCENT_SEP_RE, '').replace(/[^\d]/g, '');
 }
 
-function isLuhnValidPan(digits: string): boolean {
-  if (digits.length < 13 || digits.length > 19 || !/^\d+$/.test(digits)) return false;
-  let sum = 0;
-  let shouldDouble = false;
-  for (let i = digits.length - 1; i >= 0; i -= 1) {
-    let n = digits.charCodeAt(i) - 48;
-    if (shouldDouble) {
-      n *= 2;
-      if (n > 9) n -= 9;
-    }
-    sum += n;
-    shouldDouble = !shouldDouble;
-  }
-  return sum % 10 === 0;
-}
-
-interface DigitSegment {
-  readonly start: number;
-  readonly end: number;
-  readonly digits: string;
-}
-
-function splitDigitRunSegments(run: string): DigitSegment[] {
-  const segs: DigitSegment[] = [];
-  MASK_SEP_RUN_RE.lastIndex = 0;
-  let cursor = 0;
-  let m: RegExpExecArray | null;
-  while ((m = MASK_SEP_RUN_RE.exec(run)) !== null) {
-    if (m.index > cursor) {
-      const seg = run.slice(cursor, m.index);
-      if (/^\d+$/.test(seg)) {
-        segs.push({ start: cursor, end: m.index, digits: seg });
-      }
-    }
-    cursor = m.index + m[0].length;
-  }
-  if (cursor < run.length) {
-    const seg = run.slice(cursor);
-    if (/^\d+$/.test(seg)) {
-      segs.push({ start: cursor, end: run.length, digits: seg });
-    }
-  }
-  return segs;
-}
-
-function redactDigitRunPans(
-  input: string,
-  longDigitSecrets: readonly string[],
-): string {
-  const spans: Array<{ readonly start: number; readonly end: number }> = [];
-  for (const match of input.matchAll(DIGIT_RUN_RE)) {
-    const run = match[0];
-    const matchStart = match.index ?? 0;
+/** Hides the given card numbers however their digits are grouped. */
+function redactDigitRunPans(input: string, longDigitSecrets: readonly string[]): string {
+  if (longDigitSecrets.length === 0) return input;
+  return input.replace(DIGIT_RUN_RE, (run) => {
     const digits = stripPanDelimitersToDigits(run);
-    if (digits.length < 12) continue;
-    if (longDigitSecrets.some((s) => digits.includes(s))) {
-      spans.push({ start: matchStart, end: matchStart + run.length });
-      continue;
-    }
-    if (digits.length < 13) continue;
-    const segs = splitDigitRunSegments(run);
-    for (let i = 0; i < segs.length; i += 1) {
-      let accDigits = '';
-      for (let j = i; j < segs.length; j += 1) {
-        accDigits += segs[j]!.digits;
-        if (accDigits.length > 19) break;
-        if (accDigits.length >= 13) {
-          const subStart = segs[i]!.start;
-          const subEnd = segs[j]!.end;
-          const subRun = run.slice(subStart, subEnd);
-          if (!IPV4_QUAD_RE.test(subRun) && isLuhnValidPan(accDigits)) {
-            spans.push({ start: matchStart + subStart, end: matchStart + subEnd });
-          }
-        }
-      }
-    }
-  }
-  if (spans.length === 0) return input;
-  spans.sort((a, b) => a.start - b.start || a.end - b.end);
-  const merged: Array<{ start: number; end: number }> = [];
-  for (const s of spans) {
-    const prev = merged[merged.length - 1];
-    if (!prev || s.start > prev.end) {
-      merged.push({ start: s.start, end: s.end });
-    } else if (s.end > prev.end) {
-      prev.end = s.end;
-    }
-  }
-  let out = '';
-  let cursor = 0;
-  for (const iv of merged) {
-    if (iv.start > cursor) out += input.slice(cursor, iv.start);
-    out += '[REDACTED_CARD_FIELD]';
-    cursor = iv.end;
-  }
-  if (cursor < input.length) out += input.slice(cursor);
-  return out;
+    return longDigitSecrets.some((s) => digits.includes(s)) ? '[REDACTED_CARD_FIELD]' : run;
+  });
 }
 
 function safeDecodePercentRun(run: string): string {
@@ -323,7 +229,6 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
 
   redact(text: string, sessionId?: string, pageId?: string): string {
     if (!text) return text;
-    let out = redactLocalText(text);
     const secrets = this.collectSecrets(sessionId, pageId);
     const longDigitSecrets: string[] = [];
     const literalSecrets: string[] = [];
@@ -356,7 +261,7 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
       return cur;
     };
 
-    out = applyRedactionPass(out);
+    let out = applyRedactionPass(text);
     if (/%[0-9a-fA-F]{2}/.test(out)) {
       const decoded = safeDecodePercent(out);
       if (decoded !== out) {

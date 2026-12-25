@@ -51,7 +51,7 @@ function createEchoDriver(replyPrefix: string, startedModes: Array<string | unde
 }
 
 describe('daemon-channel-bridge workstream 3: project targeting, session reuse, and reply-back', () => {
-  test('routes inbound messages to configured channel projectId, reuses bound session per sender, and sends redacted reply back on turn completion', async () => {
+  test('routes inbound messages to configured channel projectId, reuses bound session per sender, and sends the reply back as written on turn completion', async () => {
     const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
     const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
     for (const k of isolatedEnvKeys) {
@@ -178,7 +178,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
 
       const firstReply = sentReplies.find((r) => r.channelId === slackChId)!;
       expect(firstReply.text).toContain('Assistant answer');
-      expect(firstReply.text).not.toContain(secretReplyValue);
+      expect(firstReply.text).toContain(secretReplyValue);
 
       // 2. Follow-up Slack message from same channel & sender MUST reuse the exact same bound session and reply back!
       const reply2Done = waitForReplies(slackChId, 2);
@@ -227,7 +227,6 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       notifyCancelTurnStarted = resolve;
     });
 
-    const failureSecret = 'gv_fail_notice_secret_987654';
     const capabilities = {
       streaming: true,
       tools: false,
@@ -265,7 +264,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
               return { content: out, cancelled: false };
             }
             if (prompt.includes('FAIL_THIS_TURN')) {
-              throw new Error(`Provider outage with secret ${failureSecret}`);
+              throw new Error('Provider outage');
             }
             if (prompt.includes('CANCEL_THIS_TURN')) {
               notifyCancelTurnStarted?.();
@@ -369,7 +368,6 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
     try {
       daemon.engine.configureOutboxWorker({ retryBaseMs: 0, retryMaxMs: 0 });
       const proj = daemon.engine.upsertProject({ name: 'Bridge Repo', path: projDir });
-      daemon.secrets.set('FAIL_NOTICE_TEST_SECRET', failureSecret);
       daemon.secrets.set('SLACK_SIGNING_SECRET', 'slack-r423-signing-key', 'daemon-needed');
 
       const enableRes = await fetch(`${daemon.url}/api/rpc`, {
@@ -443,14 +441,14 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       expect(sentChannelReplies.some((r) => r.text.includes('PRIVATE_OWNER_ANSWER'))).toBe(false);
       expect(sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('QUEUED_CHAT_QUESTION'))).toBe(true);
 
-      // 5. Failed channel turn sends sanitized failure notice (with vault secret redacted) back to chat
+      // 5. Failed channel turn sends a failure notice back to chat
       const failReplyDone = waitUntil(() =>
         sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('Turn failed')),
       );
       await sendSlackWebhook('1700001002.0003', 'FAIL_THIS_TURN');
       await failReplyDone;
       const failReply = sentChannelReplies.find((r) => r.channelId === slackChId && r.text.includes('Turn failed'))!;
-      expect(failReply.text).not.toContain(failureSecret);
+      expect(failReply.text).toContain('Provider outage');
 
       // 6. Cancelled channel turn sends cancellation notice back to chat
       const cancelReplyDone = waitUntil(() =>
@@ -489,7 +487,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
     }
   });
 
-  test('dispatches redacted scoped push notifications on turn.failed to admin and session:read devices only', async () => {
+  test('dispatches scoped push notifications on turn.failed to admin and session:read devices only', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-ch-bridge-fail-push-'));
     const projDir = join(dir, 'repo');
     mkdirSync(projDir, { recursive: true });
@@ -523,8 +521,6 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
     const origProtoDispatch = RemoteAccessService.prototype.dispatchPush;
     try {
       const proj = daemon.engine.upsertProject({ name: 'Push Repo', path: projDir });
-      const vaultSecret = 'gv_turn_failed_push_secret_99112233';
-      daemon.secrets.set('TURN_FAIL_PUSH_SECRET', vaultSecret, 'daemon-needed');
 
       expect((await callRpc('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
 
@@ -558,7 +554,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
           sessionId: sess.id,
           turnId: 'turn_fail_push_1',
           assistantMessageId: 'msg_fail_push_1',
-          error: `Provider HTTP 500 while calling upstream with ${vaultSecret} and trailing detail`,
+          error: 'Provider HTTP 500 while calling upstream',
         },
       }]);
 
@@ -570,7 +566,6 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       for (const fp of failurePushes) {
         expect(fp.title).toBe('GoodVibes turn failed');
         expect(fp.body).toContain('Provider HTTP 500');
-        expect(fp.body).not.toContain(vaultSecret);
         expect(fp.data).toEqual({
           kind: 'failure',
           sessionId: sess.id,

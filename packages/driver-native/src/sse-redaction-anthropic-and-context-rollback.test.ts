@@ -8,33 +8,10 @@ import { readSseLines, type ConversationMessage } from './wire-shared.ts';
 
 const publicDns = async (): Promise<readonly { readonly address: string }[]> => [{ address: '93.184.216.34' }];
 
-describe('Native driver boundary redaction, SSE parsing, Anthropic content_block_start & context_edit rollback', () => {
-  test('executeToolCallRound redacts PEM keys, Bearer headers, issuer tokens & vault secrets straddling the truncation boundary', async () => {
-    const pemStart = `${['-----BEGIN ', 'PRIVATE KEY-----'].join('')}`;
-    const pemEnd = `${['-----END ', 'PRIVATE KEY-----'].join('')}`;
-    const fakeGhp = `${['ghp', '_'].join('')}${'C'.repeat(36)}`;
-    const vaultSecret = 'vault-super-sensitive-value-9876543210';
-
-    // Craft output larger than MAX_TOOL_OUTPUT_CHARS (256 KiB) with secrets placed right across head/tail cut points
-    const headCutApprox = Math.floor(MAX_TOOL_OUTPUT_CHARS * 0.65);
-    const padBeforeHeadCut = 'A'.repeat(headCutApprox - 10);
-    const middlePad = 'M'.repeat(40_000);
-    const tailPad = 'T'.repeat(Math.floor(MAX_TOOL_OUTPUT_CHARS * 0.35) - 40);
-
-    // 1. Issuer token & vault secret straddling the head cut, PEM block starting in the omitted middle and ending in the tail,
-    //    and Authorization: Bearer straddling the tail start.
-    const bigOutput = [
-      padBeforeHeadCut,
-      fakeGhp,
-      middlePad,
-      `${pemStart}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtest\n`,
-      'Authorization: Bearer ',
-      `secret-bearer-token-xyz123456\n`,
-      `SUPER_BODY_DATA_FOR_PEM\n${pemEnd}\n`,
-      vaultSecret,
-      tailPad,
-    ].join('');
-    expect(bigOutput.length).toBeGreaterThan(MAX_TOOL_OUTPUT_CHARS);
+describe('Native driver tool output limit, SSE parsing, Anthropic content_block_start & context_edit rollback', () => {
+  test('executeToolCallRound cuts oversized output in the middle and passes a password in it on to the model', async () => {
+    const password = ['Zq', 'pass', '1', 'wort'].join('');
+    const bigOutput = `password: ${password}\n${'M'.repeat(MAX_TOOL_OUTPUT_CHARS)}\nDB_PASSWORD=${password}`;
 
     const tools = new ToolRegistry();
     tools.register({
@@ -63,7 +40,6 @@ describe('Native driver boundary redaction, SSE parsing, Anthropic content_block
         onToolResult: (callId, status, detail) => { results.push({ callId, status, detail }); },
         onApproval: async () => true,
       },
-      secretValuesProvider: () => [vaultSecret],
       history,
       trackedReadFiles: new Set<string>(),
       trackedModifiedFiles: new Set<string>(),
@@ -72,12 +48,8 @@ describe('Native driver boundary redaction, SSE parsing, Anthropic content_block
     expect(history).toHaveLength(1);
     const content = history[0]!.content;
     expect(content.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS);
-    expect(content).not.toContain(fakeGhp);
-    expect(content).not.toContain(fakeGhp.slice(0, 12));
-    expect(content).not.toContain(vaultSecret);
-    expect(content).not.toContain('secret-bearer-token-xyz123456');
-    expect(content).not.toContain('SUPER_BODY_DATA_FOR_PEM');
-    expect(content).not.toContain(pemEnd);
+    expect(content).toContain(`password: ${password}`);
+    expect(content).toContain(`DB_PASSWORD=${password}`);
   });
 
   test('readSseLines dispatches consecutive data: lines without blank separators, preserves [DONE], and supports multi-line JSON', async () => {

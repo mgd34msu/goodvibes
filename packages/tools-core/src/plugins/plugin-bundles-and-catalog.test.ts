@@ -214,8 +214,8 @@ describe('PluginRuntimeHost allowedPlugins policy & untrusted quarantine', () =>
   });
 });
 
-describe('Declarative Plugin UI widgets, pageSlot metadata, size bounds & redaction', () => {
-  test('bridges slot/pageSlot, description, rich widgets, and redacts secrets across every field', async () => {
+describe('Declarative Plugin UI widgets, pageSlot metadata & size bounds', () => {
+  test('bridges slot/pageSlot, description and rich widgets with the text the plugin wrote in every field', async () => {
     const work = makeTmpDir('gv-p3-widgets-');
     const ecoDir = join(work, 'ecosystem');
     const trustStorePath = join(work, 'plugin-trust.json');
@@ -286,7 +286,6 @@ describe('Declarative Plugin UI widgets, pageSlot metadata, size bounds & redact
       trustStorePath,
       workspaceRoot: work,
       callbacks: {
-        secretValuesProvider: () => [vaultSecret],
         registerPanel: (p) => registeredPanels.push(p),
       },
     });
@@ -302,39 +301,39 @@ describe('Declarative Plugin UI widgets, pageSlot metadata, size bounds & redact
       const rendered = await host.renderPanel('rich-ui:dashboard', 120, 40);
       expect(rendered.slot).toBe('page');
       expect(rendered.hasActions).toBe(true);
-      expect(rendered.description).not.toContain(vaultSecret);
-      expect(rendered.content).not.toContain(vaultSecret);
+      expect(rendered.description).toContain(vaultSecret);
+      expect(rendered.content).toContain(vaultSecret);
 
       const s = rendered.structured;
       expect(s).toBeDefined();
       expect(s?.metrics?.length).toBe(2);
       expect(s?.metrics?.[0]).toEqual({ label: 'Health', value: '99.9%', tone: 'good' });
-      expect(s?.metrics?.[1]?.label).not.toContain(vaultSecret);
-      expect(s?.metrics?.[1]?.value).not.toContain(vaultSecret);
+      expect(s?.metrics?.[1]?.label).toContain(vaultSecret);
+      expect(s?.metrics?.[1]?.value).toContain(vaultSecret);
 
-      expect(s?.table?.columns[1]).not.toContain(vaultSecret);
-      expect(s?.table?.rows[0]?.[1]).not.toContain(vaultSecret);
+      expect(s?.table?.columns[1]).toContain(vaultSecret);
+      expect(s?.table?.rows[0]?.[1]).toContain(vaultSecret);
 
       expect(s?.markdown).not.toContain('<script>');
       expect(s?.markdown).not.toContain('javascript:');
-      expect(s?.markdown).not.toContain(vaultSecret);
+      expect(s?.markdown).toContain(vaultSecret);
 
       expect(s?.progress?.[0]?.value).toBe(100); // clamped to max
-      expect(s?.progress?.[0]?.label).not.toContain(vaultSecret);
+      expect(s?.progress?.[0]?.label).toContain(vaultSecret);
 
       expect(s?.form?.actionId).toBe('save-settings');
-      expect(s?.form?.submitLabel).not.toContain(vaultSecret);
+      expect(s?.form?.submitLabel).toContain(vaultSecret);
       expect(s?.form?.fields.length).toBe(3);
-      expect(s?.form?.fields[0]?.options?.[1]).not.toContain(vaultSecret);
-      expect(s?.form?.fields[1]?.placeholder).not.toContain(vaultSecret);
-      expect(s?.form?.fields[1]?.defaultValue).not.toContain(vaultSecret);
+      expect(s?.form?.fields[0]?.options?.[1]).toContain(vaultSecret);
+      expect(s?.form?.fields[1]?.placeholder).toContain(vaultSecret);
+      expect(s?.form?.fields[1]?.defaultValue).toContain(vaultSecret);
       expect(s?.form?.fields[2]?.defaultValue).toBe(true);
 
-      expect(s?.tabs?.[0]?.label).not.toContain(vaultSecret);
+      expect(s?.tabs?.[0]?.label).toContain(vaultSecret);
       expect(s?.tabs?.[0]?.active).toBe(true);
 
       expect(s?.uiHtml).toContain('<section>');
-      expect(s?.uiHtml).not.toContain(vaultSecret);
+      expect(s?.uiHtml).toContain(vaultSecret);
     } finally {
       host.dispose();
     }

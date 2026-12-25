@@ -5,7 +5,6 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
   ensurePrivateSafeTmpCwd,
@@ -55,7 +54,6 @@ export interface SshTaintLedgerPort {
 }
 
 export interface SshServiceOptions {
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly exposure?: SshExposurePort | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
@@ -71,14 +69,14 @@ const SAFE_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
 function validateSshHost(raw: string): string {
   const host = raw.trim();
   if (!SAFE_HOST_RE.test(host) || host.startsWith('-')) {
-    throw new Error(`Invalid SSH hostname: "${redactLocalText(host)}"`);
+    throw new Error(`Invalid SSH hostname: "${host}"`);
   }
   const urlHostInput = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   let canonical: string;
   try {
     canonical = new URL(`http://${urlHostInput}/`).hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   } catch {
-    throw new Error(`Invalid SSH hostname: "${redactLocalText(host)}"`);
+    throw new Error(`Invalid SSH hostname: "${host}"`);
   }
   if (isCloudMetadataHost(canonical)) {
     throw new Error(`Blocked cloud metadata SSH host: ${canonical}`);
@@ -133,7 +131,7 @@ function isRetryableSshConnectFailure(res: {
 function validateSshUser(raw: string): string {
   const user = raw.trim();
   if (!SAFE_USER_RE.test(user)) {
-    throw new Error(`Invalid SSH username: "${redactLocalText(user)}"`);
+    throw new Error(`Invalid SSH username: "${user}"`);
   }
   return user;
 }
@@ -275,10 +273,6 @@ export class SshService {
     }
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
   hasSessionsTable(): boolean {
     try {
       const row = this.db.query<{ name: string }, []>(
@@ -360,7 +354,7 @@ export class SshService {
     this.assertNotDisposed();
     this.assertAllowed('ssh.hosts.upsert', input.sessionId);
     const id = input.id?.trim() || `ssh_${randomUUID().slice(0, 10)}`;
-    const label = redactLocalText(input.label.trim(), this.extraSecrets());
+    const label = input.label.trim();
     if (!label) throw new Error('SSH host label cannot be empty');
     const host = validateSshHost(input.host);
     const username = validateSshUser(input.username);
@@ -511,9 +505,7 @@ export class SshService {
     if (this.disposed || controller.signal.aborted || !res) {
       throw new Error('SSH service disposed');
     }
-    const extra = this.extraSecrets();
-    const stdout = redactLocalText(res.stdout, extra);
-    const stderr = redactLocalText(res.stderr, extra);
+    const { stdout, stderr } = res;
     const combinedOutput = [stdout, stderr].filter(Boolean).join('\n');
     if (cleanSessionId && combinedOutput && (!this.hasSessionVerifier() || this.isVerifiedSession(cleanSessionId))) {
       const origin = `ssh:${r.id}:${username}@${host}:${r.port}`;

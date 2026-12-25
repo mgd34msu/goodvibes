@@ -400,14 +400,6 @@ function fireInputChange(input: MiniElement, nextValue: string): void {
   }
 }
 
-function fireCheckboxChange(input: MiniElement, nextChecked: boolean): void {
-  input.checked = nextChecked;
-  const onChange = getReactProps(input)['onChange'];
-  if (typeof onChange === 'function') {
-    onChange({ target: input, currentTarget: input });
-  }
-}
-
 const origWindow = (globalThis as Record<string, unknown>)['window'];
 const origDocument = (globalThis as Record<string, unknown>)['document'];
 const origHTMLElement = (globalThis as Record<string, unknown>)['HTMLElement'];
@@ -436,7 +428,7 @@ afterEach(() => {
 });
 
 describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () => {
-  test('SessionOpsPanel requires masked Target Bearer Token for Target URL, sends git/scrub flags, and clears token after submit', async () => {
+  test('SessionOpsPanel requires masked Target Bearer Token for Target URL, sends the git flag, and clears token after submit', async () => {
     const { rootEl } = installMiniDom();
     const client = new MockUiClient({
       'session.handoff': () => ({ ok: true, handoffId: 'ho_1' }),
@@ -474,19 +466,14 @@ describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () =>
       expect(sendBtn).toBeDefined();
       expect(sendBtn!.disabled).toBe(true);
 
-      // Toggle Include Git state (default true) & Scrub secrets on fallback (default false -> true)
-      const checkboxes = rootEl.querySelectorAll('input').filter((i) => i.type === 'checkbox');
-      const includeGitCb = checkboxes[0];
-      const scrubCb = checkboxes[1];
+      const includeGitCb = rootEl.querySelectorAll('input').find((i) => i.type === 'checkbox');
       expect(includeGitCb?.checked).toBe(true);
-      expect(scrubCb?.checked).toBe(false);
-      await act(async () => { fireCheckboxChange(scrubCb!, true); });
 
       // Enter bearer token -> Send Handoff becomes enabled
       await act(async () => { fireInputChange(tokenInput!, 'synthetic-peer-bearer-val'); });
       expect(sendBtn!.disabled).toBe(false);
 
-      // Submit handoff -> passes targetBearerToken, includeGit, scrubOnSecretFallback and clears token input after submit!
+      // Submit handoff -> passes targetBearerToken, includeGit and clears token input after submit!
       await act(async () => {
         sendBtn!.click();
         await flushMicrotasks();
@@ -500,7 +487,6 @@ describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () =>
         targetBearerToken: 'synthetic-peer-bearer-val',
         includeDiff: true,
         includeGit: true,
-        scrubOnSecretFallback: true,
         version: 2,
       });
 

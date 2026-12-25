@@ -12,7 +12,7 @@ import {
 import type { PluginKvStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { PolicyGate, PolicyPackRule } from '@goodvibes/policy';
-import { putBackHidden, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactLocalText } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import {
   BARE_BEDROCK_MODEL_ID_RE,
@@ -266,12 +266,11 @@ const BLOCKED_PLUGIN_WEBHOOK_HEADERS: ReadonlySet<string> = new Set([
 
 /**
  * Strip sensitive daemon auth/session headers (`cookie`, `authorization`, `x-goodvibes-*`,
- * `cf-access-*`, etc.) and apply local secret redaction before forwarding HTTP headers to
- * third-party QuickJS plugin channel webhook handlers.
+ * `cf-access-*`, etc.) before forwarding HTTP headers to third-party QuickJS plugin channel
+ * webhook handlers.
  */
 export function sanitizePluginChannelWebhookHeaders(
   headers: Readonly<Record<string, string>>,
-  secretValues?: readonly string[] | undefined,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [rawKey, rawVal] of Object.entries(headers)) {
@@ -285,7 +284,7 @@ export function sanitizePluginChannelWebhookHeaders(
       continue;
     }
     if (typeof rawVal !== 'string') continue;
-    out[key] = redactLocalText(rawVal, secretValues);
+    out[key] = rawVal;
   }
   return out;
 }
@@ -392,13 +391,13 @@ function normalizePluginToolSchema(raw: Record<string, unknown>): JsonSchemaObje
   };
 }
 
-function formatPluginToolOutput(raw: unknown, secretValues?: readonly string[]): string {
+function formatPluginToolOutput(raw: unknown): string {
   if (raw === undefined || raw === null) return '';
-  if (typeof raw === 'string') return redactLocalText(raw, secretValues);
+  if (typeof raw === 'string') return raw;
   try {
-    return redactLocalText(JSON.stringify(raw, null, 2), secretValues);
+    return JSON.stringify(raw, null, 2);
   } catch {
-    return redactLocalText(String(raw), secretValues);
+    return String(raw);
   }
 }
 
@@ -908,24 +907,19 @@ export class DaemonPluginHost {
           this.recordLog(isDaemonSystem ? 'daemon' : sourcePluginId, 'info', `Plugin event emitted: ${eventName}`);
           if (!isDaemonSystem) {
             try {
-              const safePayload = redactValue(payload, 'local', { secretValues: this.secretValuesProvider?.() });
-              this.onPluginEvent?.(eventName, safePayload, sourcePluginId);
+              this.onPluginEvent?.(eventName, payload, sourcePluginId);
             } catch {
               // Never let event observer break plugin execution
             }
           }
         },
         uiNotify: (notification) => {
-          const safeNotification: PluginRuntimeUiNotification = {
-            ...notification,
-            message: redactLocalText(notification.message, this.secretValuesProvider?.()),
-          };
-          this.uiNotifications.push(safeNotification);
+          this.uiNotifications.push(notification);
           while (this.uiNotifications.length > MAX_RETAINED_UI_NOTIFICATIONS) {
             this.uiNotifications.shift();
           }
           try {
-            this.onUiNotify?.(safeNotification);
+            this.onUiNotify?.(notification);
           } catch {
             // Never let UI notification observer break plugin execution
           }
@@ -951,15 +945,11 @@ export class DaemonPluginHost {
           const reason = policyGate.checkNeverRun(command, cwd);
           return reason ? { blocked: true, reason } : undefined;
         },
-        secretValuesProvider: () => this.secretValuesProvider?.() ?? [],
         ...(options.storage
           ? {
               hostStorageGet: (pluginId, key) => options.storage!.get(pluginId, key),
               hostStorageSet: (pluginId, key, value) => {
-                const safeValue = redactValue(value, 'local', {
-                  secretValues: this.secretValuesProvider?.(),
-                });
-                options.storage!.set(pluginId, key, safeValue);
+                options.storage!.set(pluginId, key, value);
               },
               hostStorageDelete: (pluginId, key) => options.storage!.delete(pluginId, key),
               hostStorageList: (pluginId, prefix) => options.storage!.list(pluginId, prefix),
@@ -1031,21 +1021,20 @@ export class DaemonPluginHost {
       );
     }
     const promptId = `pprompt_${randomUUID().slice(0, 12)}`;
-    const secretVals = this.secretValuesProvider?.();
-    const safeRequest: DaemonPluginUiPromptEvent =
+    const event: DaemonPluginUiPromptEvent =
       request.kind === 'select'
         ? {
             promptId,
             pluginId: request.pluginId,
             kind: 'select',
-            prompt: redactLocalText(request.prompt, secretVals),
-            choices: request.choices.map((c) => redactLocalText(c, secretVals)),
+            prompt: request.prompt,
+            choices: request.choices,
           }
         : {
             promptId,
             pluginId: request.pluginId,
             kind: request.kind,
-            prompt: redactLocalText(request.prompt, secretVals),
+            prompt: request.prompt,
           };
     return new Promise<string | boolean | undefined>((resolvePrompt, rejectPrompt) => {
       const timer = setTimeout(() => {
@@ -1054,13 +1043,13 @@ export class DaemonPluginHost {
       }, this.uiPromptTimeoutMs);
       unrefTimer(timer);
       this.pendingUiPrompts.set(promptId, {
-        request: safeRequest,
+        request: event,
         resolve: resolvePrompt,
         reject: rejectPrompt,
         timer,
       });
       try {
-        this.onUiPrompt?.(safeRequest);
+        this.onUiPrompt?.(event);
       } catch {
         // Ignore observer errors; prompt can still be answered via plugins.respondPrompt
       }
@@ -1394,13 +1383,12 @@ export class DaemonPluginHost {
     ]);
     const riskClass: RiskClass = clampPluginToolRiskClass(tool.riskClass, grantedCaps);
 
-    const def = this.tools.register({
+    const def: CoreToolDefinition = {
       name: tool.name,
       riskClass,
       description,
       inputSchema: tool.zodSchema,
       rawJsonSchema,
-      takesSecrets: {},
       describeActivity: () => ({
         label: `Plugin ${tool.pluginId}: ${tool.name}`,
       }),
@@ -1431,16 +1419,14 @@ export class DaemonPluginHost {
                 : {}),
             }),
           );
-          const secrets = ctx.secretValuesProvider?.() ?? this.secretValuesProvider?.();
-          const safeOutput = formatPluginToolOutput(rawOut, secrets);
-          ctx.taintLedger?.recordRead(ctx.sessionId, 'plugin', pluginOrigin, safeOutput);
+          const output = formatPluginToolOutput(rawOut);
+          ctx.taintLedger?.recordRead(ctx.sessionId, 'plugin', pluginOrigin, output);
           return {
             ok: true,
-            output: safeOutput,
+            output,
           };
         } catch (err) {
-          const secrets = ctx.secretValuesProvider?.() ?? this.secretValuesProvider?.();
-          const msg = redactLocalText(err instanceof Error ? err.message : String(err), secrets);
+          const msg = err instanceof Error ? err.message : String(err);
           ctx.taintLedger?.recordRead(ctx.sessionId, 'plugin', pluginOrigin, msg);
           return {
             ok: false,
@@ -1449,7 +1435,9 @@ export class DaemonPluginHost {
           };
         }
       },
-    });
+    };
+
+    this.tools.register(def);
     this.toolOwners.set(tool.name, { pluginId: tool.pluginId, def });
     let owned = this.toolsByPlugin.get(tool.pluginId);
     if (!owned) {
@@ -1639,7 +1627,6 @@ export class DaemonPluginHost {
     }
     const registered = this.commands.get(normalizedName.toLowerCase());
     const effectiveName = registered?.name ?? normalizedName;
-    const secretVals = this.secretValuesProvider?.();
     const metadataProjectId =
       typeof ctx?.metadata?.['projectId'] === 'string' ? ctx.metadata['projectId'] : undefined;
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint({
@@ -1647,27 +1634,12 @@ export class DaemonPluginHost {
       sessionId: ctx?.sessionId,
       projectId: metadataProjectId,
     });
-    try {
-      const res = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
-        this.host.invokeCommand(effectiveName, args, {
-          ...ctx,
-          ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
-          ...(ctx?.print
-            ? { print: (line: string) => ctx.print!(redactLocalText(line, this.secretValuesProvider?.() ?? secretVals)) }
-            : {}),
-        }),
-      );
-      const postSecrets = this.secretValuesProvider?.() ?? secretVals;
-      return {
-        ...res,
-        output: res.output.map((line) => redactLocalText(line, postSecrets)),
-        ...(res.result !== undefined
-          ? { result: redactValue(res.result, 'local', { secretValues: postSecrets }) }
-          : {}),
-      };
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
+    return runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+      this.host.invokeCommand(effectiveName, args, {
+        ...ctx,
+        ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
+      }),
+    );
   }
 
   getStatus(): readonly PluginRuntimeStatus[] {
@@ -2011,24 +1983,13 @@ export class DaemonPluginHost {
       }
     }
     if (!found) return null;
-    const secretValues = this.secretValuesProvider?.();
-    const safeCtx = redactValue(
-      { modelId: trimmed, ...ctx },
-      'local',
-      { secretValues },
-    ) as Record<string, unknown>;
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint({
       cwd: typeof ctx['cwd'] === 'string' ? ctx['cwd'] : undefined,
       workspaceRoot: typeof ctx['workspaceRoot'] === 'string' ? ctx['workspaceRoot'] : undefined,
       sessionId: typeof ctx['sessionId'] === 'string' ? ctx['sessionId'] : undefined,
       projectId: typeof ctx['projectId'] === 'string' ? ctx['projectId'] : undefined,
     });
-    let raw: unknown;
-    try {
-      raw = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.route(safeCtx));
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
+    const raw: unknown = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.route({ modelId: trimmed, ...ctx }));
     let targetModel: string | undefined;
     if (typeof raw === 'string' && raw.trim()) {
       targetModel = raw.trim();
@@ -2053,7 +2014,7 @@ export class DaemonPluginHost {
       pluginId: found.pluginId,
       virtualModelId: found.id,
       targetModel,
-      raw: redactValue(raw, 'local', { secretValues: this.secretValuesProvider?.() }),
+      raw,
     };
   }
 
@@ -2174,13 +2135,7 @@ export class DaemonPluginHost {
         projectId: caller?.projectId,
       })
       ?? this.resolveWorkspaceRootFromIdentifiers(args);
-    let rawResult: unknown;
-    try {
-      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.invoke(args ?? {}));
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
-    const result = redactValue(rawResult, 'local', { secretValues: this.secretValuesProvider?.() });
+    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.invoke(args ?? {}));
     return {
       pluginId: found.pluginId,
       id: found.id,
@@ -2241,19 +2196,15 @@ export class DaemonPluginHost {
       throw new Error('DaemonPluginHost has been disposed.');
     }
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint(ctx);
-    try {
-      const rendered = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
-        this.host.renderPanel(panelId, width, height, {
-          ...(ctx?.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
-          ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
-        }),
-      );
-      const hasHtml = Boolean(rendered.structured?.uiHtml && rendered.structured.uiHtml.trim().length > 0);
-      this.panelHasUiHtml.set(`${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`, hasHtml);
-      return rendered;
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
+    const rendered = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+      this.host.renderPanel(panelId, width, height, {
+        ...(ctx?.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+        ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
+      }),
+    );
+    const hasHtml = Boolean(rendered.structured?.uiHtml && rendered.structured.uiHtml.trim().length > 0);
+    this.panelHasUiHtml.set(`${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`, hasHtml);
+    return rendered;
   }
 
   /** Detect whether a registered panel currently renders `structured.uiHtml` (cached per panel registration). */
@@ -2270,7 +2221,7 @@ export class DaemonPluginHost {
     }
   }
 
-  /** Invoke an interactive action on a plugin-registered panel using 3-tier selector precedence and secret redaction. */
+  /** Invoke an interactive action on a plugin-registered panel using 3-tier selector precedence. */
   async invokePanelAction(
     panelId: string,
     actionId: string,
@@ -2298,15 +2249,7 @@ export class DaemonPluginHost {
     const scopedWorkspaceRoot =
       this.resolveWorkspaceRootFromTrustedHint(ctx)
       ?? this.resolveWorkspaceRootFromIdentifiers(payload);
-    let rawResult: unknown;
-    try {
-      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
-        found.onAction!(trimmedAction, payload),
-      );
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
-    const result = redactValue(rawResult, 'local', { secretValues: this.secretValuesProvider?.() });
+    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.onAction!(trimmedAction, payload));
     return {
       pluginId: found.pluginId,
       panelId: found.id,
@@ -2378,18 +2321,9 @@ export class DaemonPluginHost {
     if (!found) {
       throw new Error(`Unknown plugin channel "${channelIdOrPath}".`);
     }
-    const secretValues = this.secretValuesProvider?.();
-    const safeHeaders = sanitizePluginChannelWebhookHeaders(headers, secretValues);
+    const safeHeaders = sanitizePluginChannelWebhookHeaders(headers);
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint(ctx);
-    let rawResult: unknown;
-    try {
-      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
-        found.handleWebhook(body, safeHeaders),
-      );
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
-    const result = redactValue(rawResult, 'local', { secretValues });
+    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.handleWebhook(body, safeHeaders));
     return {
       pluginId: found.pluginId,
       id: found.id,
@@ -2450,20 +2384,14 @@ export class DaemonPluginHost {
       throw new Error(`Unknown plugin channel "${channelId}".`);
     }
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromIdentifiers(payload);
-    let rawResult: unknown;
-    try {
-      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
-        typeof found.send === 'function'
-          ? found.send(payload)
-          : found.handleWebhook(
-              JSON.stringify({ kind: 'outbound', ...payload }),
-              { 'content-type': 'application/json', 'x-goodvibes-channel-action': 'send' },
-            ),
-      );
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
-    const result = redactValue(rawResult, 'local', { secretValues: this.secretValuesProvider?.() });
+    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+      typeof found.send === 'function'
+        ? found.send(payload)
+        : found.handleWebhook(
+            JSON.stringify({ kind: 'outbound', ...payload }),
+            { 'content-type': 'application/json', 'x-goodvibes-channel-action': 'send' },
+          ),
+    );
     return {
       pluginId: found.pluginId,
       id: found.id,
@@ -2489,31 +2417,18 @@ export class DaemonPluginHost {
     return false;
   }
 
-  /** Bridge a daemon `EventSink` event into subscribed & capability-authorized QuickJS plugins (with secret redaction). */
+  /** Bridge a daemon `EventSink` event into subscribed & capability-authorized QuickJS plugins. */
   async emitDaemonEvent(eventName: string, payload: unknown): Promise<PluginEventEmitResult> {
     if (this.disposed) {
       return { eventName, sourcePluginId: 'daemon', delivered: 0, dropped: true, reason: 'host_disposed', errors: [] };
     }
-    const secretVals = this.secretValuesProvider?.();
-    const safePayload = redactValue(payload, 'local', { secretValues: secretVals });
-    const scopedWorkspaceRoot = this.resolveWorkspaceRootFromEventPayload(payload);
-    try {
-      const res = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
-        this.host.emitEvent(eventName, safePayload, DAEMON_SYSTEM_EVENT_SOURCE, {
-          isSystemSource: true,
-          sourceTrustTier: 'trusted',
-        }),
-      );
-      const postSecrets = this.secretValuesProvider?.() ?? secretVals;
-      return {
-        ...res,
-        sourcePluginId: 'daemon',
-        ...(res.reason !== undefined ? { reason: redactLocalText(res.reason, postSecrets) } : {}),
-        errors: res.errors.map((e) => redactLocalText(e, postSecrets)),
-      };
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
+    const res = await runWithPluginWorkspaceRoot(this.resolveWorkspaceRootFromEventPayload(payload), () =>
+      this.host.emitEvent(eventName, payload, DAEMON_SYSTEM_EVENT_SOURCE, {
+        isSystemSource: true,
+        sourceTrustTier: 'trusted',
+      }),
+    );
+    return { ...res, sourcePluginId: 'daemon' };
   }
 
   getSurfaces(): DaemonPluginSurfacesSnapshot {
@@ -2545,14 +2460,13 @@ export class DaemonPluginHost {
       })),
       panels: [...this.panels.values()].map((p) => {
         const key = `${p.pluginId}:${p.id.trim().toLowerCase()}`;
-        const secretVals = this.secretValuesProvider?.();
         const hasUiHtml = this.panelHasUiHtml.get(key) === true;
         return {
           pluginId: p.pluginId,
           id: p.id,
-          title: redactLocalText(p.title, secretVals),
+          title: p.title,
           ...(p.slot !== undefined ? { slot: p.slot } : {}),
-          ...(p.description !== undefined ? { description: redactLocalText(p.description, secretVals) } : {}),
+          ...(p.description !== undefined ? { description: p.description } : {}),
           hasActions: Boolean(p.onAction || p.hasActions),
           ...(hasUiHtml ? { hasUiHtml: true } : {}),
         };
@@ -2596,17 +2510,6 @@ export class DaemonPluginHost {
     return this.logs.slice(-cap);
   }
 
-  private redactThrownError(err: unknown): Error {
-    const secretVals = this.secretValuesProvider?.();
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const safeMsg = redactLocalText(rawMsg, secretVals);
-    const wrapped = new Error(safeMsg);
-    if (err instanceof Error && err.name) {
-      wrapped.name = err.name;
-    }
-    return wrapped;
-  }
-
   /**
    * Run matching plugin callback hooks AND active `hook-pack` declarative rules across ALL 9
    * lifecycle stages directly on `PluginRuntimeHost` — works even when `mod-hooks` is disabled!
@@ -2618,7 +2521,6 @@ export class DaemonPluginHost {
     if (this.disposed) {
       return { stage, allowed: true, invoked: 0, results: [] };
     }
-    let res: PluginHookRunResult;
     const hasNonEmptyCwd = typeof payload['cwd'] === 'string' && payload['cwd'].trim().length > 0;
     const hasNonEmptyWorkspaceRoot = typeof payload['workspaceRoot'] === 'string' && payload['workspaceRoot'].trim().length > 0;
     const resolvedHintRoot = this.resolveWorkspaceRootFromTrustedHint({
@@ -2632,54 +2534,7 @@ export class DaemonPluginHost {
       hasNonEmptyCwd || hasNonEmptyWorkspaceRoot
         ? payload
         : { ...payload, workspaceRoot: effectiveWorkspaceRoot };
-    const preSecrets = this.secretValuesProvider?.();
-    const rawCwd = typeof effectivePayload['cwd'] === 'string' ? effectivePayload['cwd'] : undefined;
-    const rawWorkspaceRoot = typeof effectivePayload['workspaceRoot'] === 'string' ? effectivePayload['workspaceRoot'] : undefined;
-    const redactedPayloadRaw = redactValue(effectivePayload, 'local', { secretValues: preSecrets });
-    const safePayload: Readonly<Record<string, unknown>> =
-      redactedPayloadRaw && typeof redactedPayloadRaw === 'object' && !Array.isArray(redactedPayloadRaw)
-        ? {
-            ...(redactedPayloadRaw as Record<string, unknown>),
-            ...(rawCwd !== undefined ? { cwd: rawCwd } : {}),
-            ...(rawWorkspaceRoot !== undefined ? { workspaceRoot: rawWorkspaceRoot } : {}),
-          }
-        : effectivePayload;
-    try {
-      res = await runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () =>
-        this.host.runHooks(stage, safePayload),
-      );
-    } catch (err) {
-      throw this.redactThrownError(err);
-    }
-    const secretVals = this.secretValuesProvider?.();
-    const redactedResults = res.results.map((entry) => ({
-      ...entry,
-      ...(entry.result !== undefined
-        ? { result: redactValue(entry.result, 'local', { secretValues: secretVals }) }
-        : {}),
-      ...(entry.error !== undefined
-        ? { error: redactLocalText(entry.error, secretVals) }
-        : {}),
-    }));
-    // Plugins see the input with its secrets hidden, so they have to go back into what a plugin changed.
-    const updatedInput = res.updatedInput !== undefined
-      ? putBackHidden(res.updatedInput, effectivePayload['input'] ?? effectivePayload, safePayload['input'] ?? safePayload, secretVals)
-      : undefined;
-    const isUnclear = res.updatedInput !== undefined && updatedInput === undefined;
-    const reason = isUnclear && res.allowed
-      ? 'A plugin hook changed text with hidden values, and it is not clear which value belongs where.'
-      : res.reason;
-    return {
-      stage: res.stage,
-      allowed: res.allowed && !isUnclear,
-      invoked: res.invoked,
-      ...(reason !== undefined ? { reason: redactLocalText(reason, secretVals) } : {}),
-      ...(res.additionalContext !== undefined
-        ? { additionalContext: redactLocalText(res.additionalContext, secretVals) }
-        : {}),
-      ...(updatedInput !== undefined ? { updatedInput: updatedInput.value as Readonly<Record<string, unknown>> } : {}),
-      results: redactedResults,
-    };
+    return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload));
   }
 
   /**

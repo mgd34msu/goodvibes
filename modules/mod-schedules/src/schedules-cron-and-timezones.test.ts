@@ -19,7 +19,7 @@ import {
   ScheduleTicker,
 } from './index.ts';
 
-describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & lifecycle safety', () => {
+describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle safety', () => {
   test('parses POSIX DOM/DOW OR semantics, FRI-SUN ranges, stepped ranges, named months/weekdays, timezones, and rejects impossible dates', () => {
     // Stepped ranges & offset steps
     expect(isValidCron('1-5/2 * * * *')).toBe(true);
@@ -69,26 +69,25 @@ describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & l
     expect(new Date(nextUtc).toISOString()).toBe('2026-12-11T10:00:00.000Z');
   });
 
-  test('redacts secrets in schedule name/prompt/notes, cascades runs on delete, handles missed-run catchup, and stays safe on post-dispose rejection', async () => {
+  test('keeps prompt and run notes as written, cascades runs on delete, handles missed-run catchup, and stays safe on post-dispose rejection', async () => {
     const db = new Database(':memory:');
     try {
       const store = new ScheduleStore(db);
       const syntheticSecret = ['pass', 'word', '=', 'sched_secret_77'].join('');
 
-      // 1. Persisted schedule name, prompt, and run notes are redacted
+      // 1. A schedule keeps its prompt and the notes of its runs as they were written
       const created = store.create({
-        name: `Nightly ${syntheticSecret}`,
+        name: 'Nightly',
         cron: '*/5 * * * *',
         prompt: `Run audit with ${syntheticSecret}`,
       });
-      expect(created.name).not.toContain('sched_secret_77');
-      expect(created.prompt).not.toContain('sched_secret_77');
+      expect(created.prompt).toBe(`Run audit with ${syntheticSecret}`);
 
       db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(Date.parse('2026-12-11T09:50:00Z'), created.id);
       store.markRun(created.id, Date.parse('2026-12-11T10:00:00Z'), 'error', `Failed with ${syntheticSecret}`);
       const runs = store.listRuns(created.id);
       expect(runs).toHaveLength(1);
-      expect(runs[0]!.note ?? '').not.toContain('sched_secret_77');
+      expect(runs[0]!.note).toBe(`Failed with ${syntheticSecret}`);
 
       // 2. Missed-run catchup finds schedules due within the lookback window
       const missed = store.findMissed(
@@ -201,50 +200,6 @@ describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & l
       expect(allowedCreate.isError).toBeUndefined();
       expect(allowedCreate.output).toContain('Owner Weekly Cleanup');
       expect(store.list()).toHaveLength(beforeCount + 1);
-
-      mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regression: onDue rejection message is redacted BEFORE 300-char slicing', async () => {
-    const db = new Database(':memory:');
-    try {
-      const store = new ScheduleStore(db);
-      const sched = store.create({ name: 'Boundary Error Schedule', cron: '* * * * *', prompt: 'Run job' });
-      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(Date.now() - 5 * 60_000, sched.id);
-
-      // Synthetic secret starts at index 275 (spanning 275..314, crossing the 300-char slice boundary!)
-      // After redaction, [REDACTED_GITHUB_TOKEN] (23 chars) sits at 275..297, cleanly inside 300 chars.
-      const syntheticPat = ['ghp', '_', 'K'.repeat(36)].join('');
-      const patPrefix = syntheticPat.slice(0, 10);
-      const boundaryErrorMsg = `${'x'.repeat(274)} ${syntheticPat} trailing-context`;
-
-      const mod = createSchedulesModule(db, {
-        tickIntervalMs: 60_000,
-        onDue: async () => {
-          throw new Error(boundaryErrorMsg);
-        },
-      });
-      mod.setup({
-        registerRpc: () => {},
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-
-      // Flush microtask queue so the async onDue rejection handler records the error run
-      await Promise.resolve();
-      await Promise.resolve();
-      await new Promise<void>((r) => { setImmediate(r); });
-
-      const runs = store.listRuns(sched.id, 10);
-      const errRun = runs.find((r) => r.status === 'error');
-      expect(errRun).toBeDefined();
-      expect(errRun!.note).toBeDefined();
-      expect(errRun!.note!).toContain('[REDACTED_GITHUB_TOKEN]');
-      expect(errRun!.note!).not.toContain(syntheticPat);
-      expect(errRun!.note!).not.toContain(patPrefix);
-      expect(errRun!.note!.length).toBeLessThanOrEqual(300);
 
       mod.dispose?.();
     } finally {
@@ -421,7 +376,6 @@ describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & l
 
         let rejectOnDue!: (err: Error) => void;
         const pendingOnDue = new Promise<void>((_res, rej) => { rejectOnDue = rej; });
-        const syntheticSecret = ['pass', 'word', '=', 'r12_err_secret'].join('');
 
         const mod = createSchedulesModule(rejDb, {
           now: () => new Date(clockMs),
@@ -442,16 +396,16 @@ describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & l
         // Advance logical clock across the minute boundary (and Date.now() is already years/minutes ahead of startMs),
         // then reject the in-flight onDue promise!
         clockMs = nextMinuteMs;
-        rejectOnDue(new Error(`Downstream failure ${syntheticSecret}`));
+        rejectOnDue(new Error('Downstream failure'));
         await Promise.resolve();
         await Promise.resolve();
         await new Promise<void>((r) => { setImmediate(r); });
 
-        // Run row transitions to 'error' with redacted note, WITHOUT adding a duplicate run or overwriting last_run_at!
+        // Run row transitions to 'error' with the reason as note, WITHOUT adding a duplicate run or overwriting last_run_at!
         const runs = rejStore.listRuns(minutely.id, 10);
         expect(runs).toHaveLength(1);
         expect(runs[0]!.status).toBe('error');
-        expect(runs[0]!.note ?? '').not.toContain('r12_err_secret');
+        expect(runs[0]!.note).toContain('Downstream failure');
         expect(rejStore.get(minutely.id)!.lastRunAt).toBe(startMs);
 
         // Crucial proof: the next minute (10:01:05Z) MUST still be due (never silently skipped!)

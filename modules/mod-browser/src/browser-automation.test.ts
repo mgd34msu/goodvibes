@@ -91,7 +91,7 @@ describe('mod-browser', () => {
     expect(scrubbedErr.reason).not.toContain('len=16');
   });
 
-  test('buildControlSnapshot scrubs sensitive inputs and detects form-submitting actions', () => {
+  test('buildControlSnapshot hides the card GoodVibes filled in and detects form-submitting actions', () => {
     const guard = new DefaultCardFieldGuard();
     guard.arm('s1', 'p1', ['0000111122223333']);
     const snap = buildControlSnapshot({
@@ -126,7 +126,7 @@ describe('mod-browser', () => {
     expect(snap.title).not.toContain('0000111122223333');
     expect(snap.textExcerpt).not.toContain('0000111122223333');
     expect(snap.controls[0]?.sensitive).toBe(true);
-    expect(snap.controls[0]?.value).toBe('[REDACTED_SENSITIVE_INPUT]');
+    expect(snap.controls[0]?.value).toBe('[REDACTED_CARD_FIELD]');
     expect(isFormSubmittingAction(snap.controls[0]!, 'press', 'Enter')).toBe(true);
     expect(isFormSubmittingAction(snap.controls[1]!, 'click')).toBe(true);
     expect(isFormSubmittingAction(snap.controls[0]!, 'type')).toBe(false);
@@ -174,7 +174,7 @@ describe('mod-browser', () => {
     expect(provDiag.cause).toBe('disk_or_permissions');
   });
 
-  test('local browser history reader discovers Chromium & Firefox profiles, strips credentials, and records taint', () => {
+  test('local browser history reader discovers Chromium & Firefox profiles, gives links whole, and records taint', () => {
     const fakeHome = mkdtempSync(join(tmpdir(), 'gv-hist-test-'));
     try {
       // Chromium profile with History SQLite + Bookmarks JSON
@@ -233,12 +233,12 @@ describe('mod-browser', () => {
       expect(items.length).toBe(4);
 
       const docs = items.find((i) => i.domain === 'docs.example.test');
-      expect(docs?.url).toBe('https://docs.example.test/guide?page=2#sec');
+      expect(docs?.url).toBe('https://alice:pw@docs.example.test/guide?token=secret123&page=2#sec');
       expect(docs?.transition).toBe('typed');
       expect(decodeChromiumTransition(0x10000001)).toBe('typed');
 
       const bmk = chromeItems.find((i) => i.source === 'bookmark');
-      expect(bmk?.url).toBe('https://api.example.test/ref?v=1');
+      expect(bmk?.url).toBe('https://api.example.test/ref?api_key=abc&v=1');
       // P2-3: Uses real Chromium date_added instead of fabricated Date.now()
       expect(bmk?.lastVisitAt).toBe(Date.UTC(2025, 0, 1));
 
@@ -247,7 +247,7 @@ describe('mod-browser', () => {
       expect(ffBmk?.title).toBe('FF Saved Docs');
 
       const ff = items.find((i) => i.browser === 'Firefox');
-      expect(ff?.url).toBe('https://mozilla.example.test/news?topic=rust');
+      expect(ff?.url).toBe('https://mozilla.example.test/news?session=a1b2c3d4e5f6a7b8&topic=rust');
 
       // Verify BrowserController records untrusted exposure + taint when reading history
       const exposure = new ExposureTracker();
@@ -818,14 +818,11 @@ describe('mod-browser', () => {
     expect(deepResolve(mockDocument, '#outer >>> #save')).toBeNull();
 
     // 2. P1-2 & P2-5 end-to-end via live loopback CDP server:
-    //    - unscrubbed secret in ctrl.name is scrubbed BEFORE reaching judgmentPort
     //    - when secret containment is active, judgmentPort is SKIPPED completely
-    //    - browser.snapshotControls RPC returns textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' while internal ctrl.snapshotControls returns scrubbed textExcerpt
+    //    - browser.snapshotControls RPC returns textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' while internal ctrl.snapshotControls returns the text
     //    - actRef / click / type execute querySelectorDeep against nested shadow DOM
     const seenJudgmentPrompts: string[] = [];
     const seenEvalExpressions: string[] = [];
-    const fakePem = ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' ');
-    const secretVal = 'super-vault-secret-999';
     const controlPort = {
       async ask(req: { readonly state?: unknown }) {
         seenJudgmentPrompts.push(JSON.stringify(req.state ?? req));
@@ -871,9 +868,9 @@ describe('mod-browser', () => {
                     value: JSON.stringify({
                       title: 'Checkout Review',
                       href: 'https://shop.example.test/checkout',
-                      text: `Order Total: $42.00 secret=${secretVal}`,
+                      text: 'Order Total: $42.00',
                       controls: [
-                        { tag: 'input', role: 'textbox', name: `Note ${secretVal} ${fakePem}`, selector: '#outer >>> inner-card >>> input', inputType: 'text' },
+                        { tag: 'input', role: 'textbox', name: 'Note', selector: '#outer >>> inner-card >>> input', inputType: 'text' },
                         { tag: 'button', role: 'button', name: 'Shadow Save', selector: '#outer >>> inner-card >>> #save', submits: false, inForm: false },
                       ],
                     }),
@@ -927,7 +924,6 @@ describe('mod-browser', () => {
       const ctrl = new BrowserController(undefined, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        secretValuesProvider: () => [secretVal],
         judgmentPort: () => controlPort as never,
       });
 
@@ -942,13 +938,10 @@ describe('mod-browser', () => {
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r3');
       expect(ctrl.isSecretContained(page.pageId)).toBe(false);
 
-      // Before containment: judgmentPort runs on ambiguous input, and receives SCRUBBED ctrl.name (never raw secret or PEM!)
+      // Before containment: judgmentPort runs on ambiguous input
       const preSnap = await ctrl.snapshotControls(page.pageId);
       expect(seenJudgmentPrompts.length).toBe(1);
-      expect(seenJudgmentPrompts[0]).not.toContain(secretVal);
-      expect(seenJudgmentPrompts[0]).not.toContain(fakePem);
       expect(preSnap.textExcerpt).toContain('Order Total: $42.00');
-      expect(preSnap.textExcerpt).not.toContain(secretVal);
 
       // P2-5: actRef click & type against shadow-DOM controls act on shadow DOM elements, NEVER light-DOM #save!
       await ctrl.actRef(page.pageId, { ref: 'e2', action: 'click' });
@@ -978,10 +971,9 @@ describe('mod-browser', () => {
       // Public ctrl.snapshotControls redacts textExcerpt on secret-contained pages (R32 P1-1)
       expect(publicSnap.textExcerpt).toBe('[REDACTED_LIVE_SECRET_PAGE]');
 
-      // Internal observeCheckoutSnapshot enforces session ownership and returns scrubbed textExcerpt for BrowserCheckoutDriver
+      // Internal observeCheckoutSnapshot enforces session ownership and returns the text for BrowserCheckoutDriver
       const internalSnap = await ctrl.observeCheckoutSnapshot(page.pageId, 'sess-r3');
       expect(internalSnap.textExcerpt).toContain('Order Total: $42.00');
-      expect(internalSnap.textExcerpt).not.toContain(secretVal);
 
       // External RPC `browser.snapshotControls` MUST overwrite textExcerpt with '[REDACTED_LIVE_SECRET_PAGE]'
       const rpcSnap = (await rpcs.get('browser.snapshotControls')!({ pageId: page.pageId })) as { textExcerpt: string };
@@ -1904,8 +1896,8 @@ exec tail -f /dev/null
 
     let iframeMounted = true;
     const topDoc: FakeDoc = {
-      title: 'Account & Checkout Bearer tok_assess_secret_98765',
-      body: { innerText: 'Review account Bearer tok_assess_secret_98765' },
+      title: 'Account & Checkout',
+      body: { innerText: 'Review account' },
       querySelector: (sel: string) => {
         if (sel === 'form > button') return topDeleteBtn;
         if ((sel === '#checkout' || sel === 'iframe#checkout') && iframeMounted) return checkoutIframe;
@@ -1929,7 +1921,7 @@ exec tail -f /dev/null
       )(
         topDoc,
         { scrollBy: () => {} },
-        { origin: 'https://shop.example.test', protocol: 'https:', href: 'https://shop.example.test/checkout?auth=Bearer%20tok_cred_page_12345' },
+        { origin: 'https://shop.example.test', protocol: 'https:', href: 'https://shop.example.test/checkout' },
         class MockEvent { constructor(public type: string) {} },
         class MockKeyboardEvent { constructor(public type: string) {} },
       );
@@ -1948,7 +1940,7 @@ exec tail -f /dev/null
       location: {
         origin: 'https://shop.example.test',
         protocol: 'https:',
-        href: 'https://shop.example.test/checkout?auth=Bearer%20tok_cred_page_12345',
+        href: 'https://shop.example.test/checkout',
       },
     };
     const origTopQs = topDoc.querySelector;
@@ -2042,7 +2034,6 @@ exec tail -f /dev/null
         cardFieldGuard: guard,
         judgmentPort: () => recordingPort as never,
         secretResolver: (k) => (k === 'USER_SITE_LOGIN' ? 'MySitePass99!' : undefined),
-        secretValuesProvider: () => ['tok_cred_page_12345'],
       });
 
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r3-browser');
@@ -2062,17 +2053,12 @@ exec tail -f /dev/null
       await expect(ctrl.actRef(page.pageId, { ref: 'e2', action: 'click' })).rejects.toThrow(/Stale ref/i);
       expect(topDeleteBtn.clicked).toBe(false);
 
-      // --- P2 #4: assessPageSafety scrubs before judgmentPort AND skips judgmentPort under active secret containment ---
+      // --- P2 #4: assessPageSafety skips judgmentPort under active secret containment ---
       const preAssess = await ctrl.assessPageSafety(page.pageId);
       expect(preAssess.evaluatedBy).toBe('system-one');
       expect(assessPortCalls).toBe(2);
-      expect(capturedPrompts.join('\n')).not.toContain('tok_assess_secret_98765');
-
-      // secretFill scrubs liveUrl/title before browserCredentialPageBattery
-      topDoc.title = 'Login Bearer tok_cred_title_77777';
       await ctrl.secretFill(page.pageId, '#pw-field', 'USER_SITE_LOGIN', { expectedSite: 'shop.example.test' });
-      expect(capturedPrompts.join('\n')).not.toContain('tok_cred_title_77777');
-      expect(capturedPrompts.join('\n')).not.toContain('tok_cred_page_12345');
+      expect(capturedPrompts.join('\n')).not.toContain('MySitePass99!');
 
       // Now page is under active secret containment -> assessPageSafety MUST skip judgmentPort cleanly!
       const callsBeforeContained = assessPortCalls;
@@ -2080,15 +2066,6 @@ exec tail -f /dev/null
       expect(containedAssess.evaluatedBy).toBe('heuristic');
       expect(containedAssess.pageState).toBe('secret_contained');
       expect(assessPortCalls).toBe(callsBeforeContained);
-
-      // chromium-launcher diagnoseLaunchFailure & diagnoseProvisionFailure redact stderr before judgmentPort
-      const prevLen = capturedPrompts.length;
-      await diagnoseLaunchFailure('Unexpected crash with Bearer tok_launch_55555', recordingPort as never);
-      await diagnoseProvisionFailure('Unexpected install failure with Bearer tok_prov_66666', recordingPort as never);
-      const launcherPrompts = capturedPrompts.slice(prevLen).join('\n');
-      expect(launcherPrompts).not.toContain('tok_launch_55555');
-      expect(launcherPrompts).not.toContain('tok_prov_66666');
-      expect(launcherPrompts).toContain('[REDACTED_TOKEN]');
 
       ctrl.close(page.pageId);
 
@@ -2138,60 +2115,11 @@ exec tail -f /dev/null
     }
   });
 
-  test('Audit -3: BrowserController.readHistory redacts credentials and secretValuesProvider values in URLs, titles and the taint ledger', () => {
-    const synthApiKey = ['sk', 'proj', 'AbCdEf1234567890GhIjKlMnOp'].join('-');
-    const fakeHome = mkdtempSync(join(tmpdir(), 'gv-bh-r4-'));
-    const chromeDir = join(fakeHome, '.config', 'google-chrome', 'Default');
-    mkdirSync(chromeDir, { recursive: true });
-    const histPath = join(chromeDir, 'History');
-    const hdb = new Database(histPath);
-    const customSecret = 'vault_custom_secret_r4_987654321';
-    try {
-      hdb.exec(`
-        CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
-        CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, transition INTEGER);
-      `);
-      const chromeNowUs = (Date.now() + 11_644_473_600_000) * 1000;
-      hdb.query('INSERT INTO urls (id, url, title, visit_count, last_visit_time) VALUES (1, ?, ?, 3, ?)').run(
-        `https://app.example.test/dashboard/${customSecret}/view?q=${synthApiKey}`,
-        `Dashboard for ${customSecret}`,
-        chromeNowUs,
-      );
-      hdb.close();
-
-      const exposure = new ExposureTracker();
-      const taintLedger = new UntrustedContentLedger();
-      const ctrl = new BrowserController(exposure, fetch, {
-        taintLedger,
-        secretValuesProvider: () => [customSecret],
-      });
-      const res = ctrl.readHistory('chrome:Default', {
-        homeDir: fakeHome,
-        platform: 'linux',
-        sessionId: 'sess-bh-r4',
-      });
-      expect(res.items.length).toBe(1);
-      expect(res.items[0]!.url).not.toContain(customSecret);
-      expect(res.items[0]!.url).not.toContain(synthApiKey);
-      expect(res.items[0]!.title).not.toContain(customSecret);
-      expect(res.items[0]!.title).toContain('[REDACTED]');
-
-      // Taint ledger also received redacted history (never raw secret)
-      const recorded = taintLedger.getSources('sess-bh-r4').map((s) => s.text).join('\n');
-      expect(recorded).not.toContain(customSecret);
-      expect(recorded).not.toContain(synthApiKey);
-    } finally {
-      try { hdb.close(); } catch { /* already closed */ }
-      rmSync(fakeHome, { recursive: true, force: true });
-    }
-  });
-
-  test('Audit -2 & secretFill rejects unsafe input types & post-battery domain drift, and BrowserController scrubs armed secrets from URLs and readHistory', async () => {
+  test('Audit -2 & secretFill rejects unsafe input types & post-battery domain drift, and BrowserController scrubs armed secrets from URLs', async () => {
     const armedPan = '0000111122223333';
     const armedCvv = '742';
-    const extraSecret = 'vault_r5_url_secret_998877';
 
-    let currentHref = `https://login.example.test/auth?s=${extraSecret}&pan=${armedPan}`;
+    let currentHref = `https://login.example.test/auth?pan=${armedPan}`;
     let driftOnBattery = false;
     let typedCalls = 0;
 
@@ -2300,7 +2228,6 @@ exec tail -f /dev/null
       },
     });
 
-    const fakeHome = mkdtempSync(join(tmpdir(), 'gv-bh-r5-'));
     try {
       const guard = new DefaultCardFieldGuard();
       const exposure = new ExposureTracker();
@@ -2320,45 +2247,39 @@ exec tail -f /dev/null
       const ctrl = new BrowserController(exposure, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         cardFieldGuard: guard,
-        secretValuesProvider: () => [extraSecret],
         secretResolver: (k) => (k === 'USER_SITE_PASS' ? 'MySitePass!987' : undefined),
         judgmentPort: () => fakePort as never,
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
       });
 
-      // 1. tryOpenViaCdp scrubs extraSecret from page.url
+      // 1. The address reaches the agent as it is while nothing is armed
       const cdpPage = await ctrl.open('https://login.example.test/auth', 'sess-r5');
       expect(cdpPage.backend).toBe('cdp');
-      expect(cdpPage.url).not.toContain(extraSecret);
-      expect(cdpPage.url).toContain('[REDACTED]');
+      expect(cdpPage.url).toBe(currentHref);
 
       // 2. Arm live card material on page -> getLivePageUrl & snapshotControls MUST scrub armed PAN & CVV from URL AND persist scrubbed URL
       guard.arm('sess-r5', cdpPage.pageId, [armedPan, armedCvv]);
-      currentHref = `https://login.example.test/auth?pan=${armedPan}&cvv=${armedCvv}&s=${extraSecret}`;
+      currentHref = `https://login.example.test/auth?pan=${armedPan}&cvv=${armedCvv}`;
       const liveUrl = await ctrl.getLivePageUrl(cdpPage.pageId);
       expect(liveUrl).toBeDefined();
       expect(liveUrl!).not.toContain(armedPan);
       expect(liveUrl!).not.toContain(armedCvv);
-      expect(liveUrl!).not.toContain(extraSecret);
       expect(ctrl.getPageUrl(cdpPage.pageId)!).not.toContain(armedPan);
       expect(ctrl.snapshot(cdpPage.pageId).url).not.toContain(armedPan);
 
-      currentHref = `https://login.example.test/step2?pan=${armedPan}&cvv=${armedCvv}&s=${extraSecret}`;
+      currentHref = `https://login.example.test/step2?pan=${armedPan}&cvv=${armedCvv}`;
       const snap = await ctrl.snapshotControls(cdpPage.pageId);
       expect(snap.url).not.toContain(armedPan);
       expect(snap.url).not.toContain(armedCvv);
-      expect(snap.url).not.toContain(extraSecret);
       expect(ctrl.getPageUrl(cdpPage.pageId)!).not.toContain(armedPan);
       expect(ctrl.getPageUrl(cdpPage.pageId)!).not.toContain(armedCvv);
       expect(ctrl.snapshot(cdpPage.pageId).url).not.toContain(armedPan);
 
-      // 3. Static fetch open() also scrubs extraSecret & armed secrets from URL
+      // 3. Static fetch open() also scrubs armed secrets from URL
       const fetchCtrl = new BrowserController(exposure, (async () => new Response('<html><title>Hi</title><body>ok</body></html>')) as unknown as BrowserFetchLike, {
         cardFieldGuard: guard,
-        secretValuesProvider: () => [extraSecret],
       });
-      const fetchedPage = await fetchCtrl.open(`https://public.example.test/p?s=${extraSecret}&pan=${armedPan}`);
-      expect(fetchedPage.url).not.toContain(extraSecret);
+      const fetchedPage = await fetchCtrl.open(`https://public.example.test/p?pan=${armedPan}`);
       expect(fetchedPage.url).not.toContain(armedPan);
 
       // 4. Finding 2a: secretFill rejects unsafe input types & non-credential metadata
@@ -2393,50 +2314,19 @@ exec tail -f /dev/null
       expect(elements['#real-pw']!.value).toBe('');
       expect(typedCalls).toBe(1);
 
-      // 6. Finding 3c: readHistory redacts guard-armed secrets even when secretValuesProvider is NOT set
-      const chromeDir = join(fakeHome, '.config', 'google-chrome', 'Default');
-      mkdirSync(chromeDir, { recursive: true });
-      const hdb = new Database(join(chromeDir, 'History'));
-      try {
-        hdb.exec(`
-          CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
-          CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, transition INTEGER);
-        `);
-        const chromeNowUs = (Date.now() + 11_644_473_600_000) * 1000;
-        hdb.query('INSERT INTO urls (id, url, title, visit_count, last_visit_time) VALUES (1, ?, ?, 1, ?)').run(
-          `https://checkout.example.test/done?pan=${armedPan}&cvv=${armedCvv}`,
-          `Receipt ${armedPan} code ${armedCvv}`,
-          chromeNowUs,
-        );
-      } finally {
-        hdb.close();
-      }
-      const histOnlyCtrl = new BrowserController(exposure, fetch, { cardFieldGuard: guard });
-      const hist = histOnlyCtrl.readHistory('chrome:Default', {
-        homeDir: fakeHome,
-        platform: 'linux',
-        sessionId: 'sess-r5',
-      });
-      expect(hist.items.length).toBe(1);
-      expect(hist.items[0]!.url).not.toContain(armedPan);
-      expect(hist.items[0]!.url).not.toContain(armedCvv);
-      expect(hist.items[0]!.title).not.toContain(armedPan);
-      expect(hist.items[0]!.title).not.toContain(armedCvv);
-
       ctrl.close(cdpPage.pageId);
     } finally {
       server.stop(true);
-      rmSync(fakeHome, { recursive: true, force: true });
     }
   });
 
-  test('Audit -2 & buildControlSnapshot attribute scrubbing, cookies() containment & scrubbing, snapshot()/list() unconditional scrubbing, and explicit input-type allowlist', async () => {
+  test('Audit -2 & buildControlSnapshot attribute scrubbing, cookies() containment, and explicit input-type allowlist', async () => {
     // --- Finding 2a [P1]: buildControlSnapshot scrubs role, selector, inputType, autocomplete ---
     const guard = new DefaultCardFieldGuard();
     const armedPan = '0000111122223333';
     const armedCvv = '742';
     const vaultSecret = 'VaultSecretR6Token98765';
-    guard.arm('sess-r6', 'pg-r6', [armedPan, armedCvv]);
+    guard.arm('sess-r6', 'pg-r6', [armedPan, armedCvv, vaultSecret]);
 
     const snap = buildControlSnapshot({
       pageId: 'pg-r6',
@@ -2445,7 +2335,6 @@ exec tail -f /dev/null
       title: 'Checkout',
       textExcerpt: 'Total $10.00',
       guard,
-      extraSecrets: [vaultSecret],
       rawControls: [
         {
           tag: 'input',
@@ -2513,7 +2402,7 @@ exec tail -f /dev/null
       ).toBe(true);
     }
 
-    // --- Finding 2b/2c [P1] & Finding 3b [P2]: live CDP tests for cookies(), snapshot()/list(), and fillSecretBatch allowlist ---
+    // --- Finding 2b/2c [P1] & Finding 3b [P2]: live CDP tests for cookies() and fillSecretBatch allowlist ---
     type SimEl = {
       tagName: string;
       id: string;
@@ -2557,8 +2446,6 @@ exec tail -f /dev/null
       '#ok-pw': makeEl('input', 'ok-pw', { type: 'password', name: 'password', autocomplete: 'current-password' }),
     };
 
-    const synthCookieSecret = 'CookieVaultSecretR6Value555';
-    let dynamicSecrets: string[] = [];
     const server = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
@@ -2582,9 +2469,9 @@ exec tail -f /dev/null
               result: {
                 cookies: [
                   {
-                    name: `sid_${synthCookieSecret}`,
-                    domain: `sub.${synthCookieSecret}.example.test`,
-                    path: `/p/${synthCookieSecret}`,
+                    name: 'sid',
+                    domain: 'sub.example.test',
+                    path: '/p',
                     secure: true,
                   },
                 ],
@@ -2600,9 +2487,9 @@ exec tail -f /dev/null
                 result: {
                   result: {
                     value: JSON.stringify({
-                      title: `Shop ${synthCookieSecret}`,
-                      text: `Welcome ${synthCookieSecret}`,
-                      href: `https://shop.example.test/?t=${synthCookieSecret}`,
+                      title: 'Shop',
+                      text: 'Welcome',
+                      href: 'https://shop.example.test/',
                     }),
                   },
                 },
@@ -2634,31 +2521,12 @@ exec tail -f /dev/null
       const ctrl = new BrowserController(exposure, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         cardFieldGuard: new DefaultCardFieldGuard(),
-        secretValuesProvider: () => dynamicSecrets,
         dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
       });
 
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r6-cdp');
 
-      // Now register synthCookieSecret AFTER open() to verify snapshot()/list()/cookies() scrub unconditionally!
-      dynamicSecrets = [synthCookieSecret];
-
-      const snapPage = ctrl.snapshot(page.pageId);
-      expect(snapPage.url).not.toContain(synthCookieSecret);
-      expect(snapPage.title).not.toContain(synthCookieSecret);
-      expect(snapPage.textExcerpt).not.toContain(synthCookieSecret);
-
-      const listed = ctrl.list().find((p) => p.pageId === page.pageId)!;
-      expect(listed.url).not.toContain(synthCookieSecret);
-      expect(listed.title).not.toContain(synthCookieSecret);
-      expect(listed.textExcerpt).not.toContain(synthCookieSecret);
-
-      // cookies() scrubs name, domain, and path when containment is NOT active
-      const cookieRes = await ctrl.cookies(page.pageId);
-      expect(cookieRes.cookies.length).toBe(1);
-      expect(cookieRes.cookies[0]!.name).not.toContain(synthCookieSecret);
-      expect(cookieRes.cookies[0]!.domain).not.toContain(synthCookieSecret);
-      expect(cookieRes.cookies[0]!.path).not.toContain(synthCookieSecret);
+      expect((await ctrl.cookies(page.pageId)).cookies.length).toBe(1);
 
       // fillSecretBatch with requireCredentialInput rejects reset/image/time/week/datetime-local/month
       for (const badCredSel of ['#reset-pw', '#image-pw', '#time-pw', '#week-pw', '#dt-pw', '#month-pw']) {
@@ -2919,7 +2787,7 @@ exec tail -f /dev/null
     const synthCaseSecret = ['Mixed', 'Case', 'Vault', 'Secret', '9876'].join('');
 
     const guard = new DefaultCardFieldGuard();
-    guard.arm('sess-r8-tag', 'pg-r8-tag', [synthPan, synthCvv]);
+    guard.arm('sess-r8-tag', 'pg-r8-tag', [synthPan, synthCvv, synthCaseSecret]);
 
     const snap = buildControlSnapshot({
       pageId: 'pg-r8-tag',
@@ -2960,7 +2828,6 @@ exec tail -f /dev/null
         },
       ],
       guard,
-      extraSecrets: [synthCaseSecret],
     });
 
     expect(snap.controls[0]!.tag).not.toContain(synthPan);
@@ -2983,7 +2850,7 @@ exec tail -f /dev/null
     guard.disarm('sess-r8-tag', 'pg-r8-tag');
   });
 
-  test('Round-9 Area-6 audit: ancestor body tag stripping in isCardFieldControl and CVV2/CVC2/CSC/CID redaction in isSensitiveControl', () => {
+  test('Round-9 Area-6 audit: ancestor body tag stripping in isCardFieldControl and CVV2/CVC2/CSC/CID in isSensitiveControl', () => {
     // Ancestor `body` combinator paths generated by uniqueSelectorInRoot MUST NOT falsely fail card-field classification
     expect(
       isCardFieldControl({
@@ -3058,7 +2925,7 @@ exec tail -f /dev/null
       ).toBe(true);
     }
 
-    // End-to-end buildControlSnapshot marks ancestor-body card inputs and redacts CVV2 values
+    // End-to-end buildControlSnapshot marks ancestor-body card inputs, and what a person typed into them is readable
     const guard = new DefaultCardFieldGuard();
     const snap = buildControlSnapshot({
       pageId: 'pg-r9-snap',
@@ -3104,15 +2971,13 @@ exec tail -f /dev/null
 
     expect(snap.controls[0]!.cardField).toBe(true);
     expect(snap.controls[0]!.sensitive).toBe(true);
-    expect(snap.controls[0]!.value).toBe('[REDACTED_SENSITIVE_INPUT]');
 
     expect(snap.controls[1]!.cardField).toBe(true);
     expect(snap.controls[1]!.sensitive).toBe(true);
-    expect(snap.controls[1]!.value).toBe('[REDACTED_SENSITIVE_INPUT]');
 
     expect(snap.controls[2]!.cardField).toBe(false);
     expect(snap.controls[2]!.sensitive).toBe(true);
-    expect(snap.controls[2]!.value).toBe('[REDACTED_SENSITIVE_INPUT]');
+    expect(snap.controls.slice(0, 3).map((c) => c.value)).toEqual(['0000111122223333', '742', '853']);
 
     expect(snap.controls[3]!.cardField).toBe(false);
   });
@@ -3687,24 +3552,7 @@ exec tail -f /dev/null
     }
   });
 
-  test('P1/P2: HTML redaction before 32KB slice, CSSOM cssEscapeIdent fallback, and Chromium bookmark date_last_used="0" fallback', async () => {
-    // --- Finding 3 [P1]: extractTitleAndText redacts BEFORE slicing to 32KB so boundary-straddling credentials never leak ---
-    const synthGhp = ['ghp', '_', 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8'].join('');
-    const boundaryHtml = `<html><head><title>Boundary</title></head><body>${'x'.repeat(32 * 1024 - 30)} ${synthGhp} tail</body></html>`;
-    const ctrl = new BrowserController(
-      undefined,
-      (async () => new Response(boundaryHtml, {
-        status: 200,
-        headers: { 'content-type': 'text/html' },
-      })) as unknown as BrowserFetchLike,
-      {
-        dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
-      },
-    );
-    const page = await ctrl.open('https://example.test/boundary');
-    expect(page.textExcerpt).not.toContain(synthGhp.slice(0, 12));
-    expect(page.textExcerpt).toContain('[REDACTED');
-
+  test('CSSOM cssEscapeIdent fallback and Chromium bookmark date_last_used="0" fallback', () => {
     // --- Finding 7 [P2]: COLLECT_CONTROLS_CDP_SCRIPT cssEscapeIdent handles leading digits, -<digit>, and '-' ---
     const extractEscaper = (useNativeCss: boolean): ((v: string) => string) => {
       const fnMatch = /function cssEscapeIdent\(val\)\s*\{[\s\S]*?\n  \}/.exec(COLLECT_CONTROLS_CDP_SCRIPT);
@@ -5691,8 +5539,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('1///non-owner refusal on all browser tools, required expectedSite on secretFill, cross-session page ownership, and activityLabel extraSecrets redaction', async () => {
-    const extraSecret = 'vault-browser-r29-secret-882211';
+  test('1///non-owner refusal on all browser tools, required expectedSite on secretFill, and cross-session page ownership', async () => {
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
@@ -5776,7 +5623,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async (host) => (host === '127.0.0.1' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]),
         secretResolver: (k) => (k === 'site.login.password' ? 'my-r29-pass' : undefined),
-        secretValuesProvider: () => [extraSecret],
       },
     );
 
@@ -5784,7 +5630,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     const tools = new Map<
       string,
       {
-        readonly activityLabel: (input: unknown) => string;
         readonly execute: (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ output: string; isError?: boolean }>;
       }
     >();
@@ -5799,17 +5644,11 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         },
         registerTool: (t) => {
           tools.set(t.name, {
-            activityLabel: (i) => t.activityLabel?.(i) ?? '',
             execute: (i, ctx) => t.execute(i, ctx),
           });
         },
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
-
-      // P3-1: browser_open activityLabel scrubs getExtraSecrets values
-      const label = tools.get('browser_open')!.activityLabel({ url: `https://login.example.test/?tok=${extraSecret}` });
-      expect(label).not.toContain(extraSecret);
-      expect(label).toContain('[REDACTED]');
 
       // Owner session A opens a page
       const pageA = await ctrl.open('https://login.example.test/auth', 'sess-owner-a');
@@ -6239,11 +6078,10 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('snapshotControls redacts textExcerpt on secret-contained pages, observeCheckoutSnapshot serves internal checkout text, userinfo/https enforced in snapshotControls + fillSecretBatch, and tool activityLabels redact extraSecrets', async () => {
+  test('snapshotControls redacts textExcerpt on secret-contained pages, observeCheckoutSnapshot serves internal checkout text, and userinfo/https enforced in snapshotControls + fillSecretBatch', async () => {
     let liveHref = 'https://checkout.shop.test/pay';
     let pageBodyText = 'Order Total: $55.00\nTransformed card echo: 0-0-0-0 / 1-1-1-1 / 2-2-2-2 / 3-3-3-3';
     let cdpLocationOverride: { origin: string; protocol: string; href: string } | null = null;
-    const extraSecret = 'custom_browser_secret_r32_774411';
 
     const cardInput = {
       tagName: 'INPUT',
@@ -6305,7 +6143,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
                     value: JSON.stringify({
                       title: 'Checkout Review',
                       href: liveHref,
-                      text: `${pageBodyText} ${extraSecret}`,
+                      text: pageBodyText,
                       controls: [
                         { tag: 'input', role: 'textbox', name: 'Card Number', selector: '#card-num', inputType: 'text', autocomplete: 'cc-number', inForm: true, submits: false },
                       ],
@@ -6349,10 +6187,8 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     const ctrl = new BrowserController(exposure, fetch, {
       cdpBaseUrl: `http://127.0.0.1:${server.port}`,
       dnsLookupFn: async (host) => (host === '127.0.0.1' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]),
-      secretValuesProvider: () => [extraSecret],
     });
     const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-    const toolLabels = new Map<string, (input: unknown) => string>();
     const mod = createBrowserModule(ctrl);
 
     try {
@@ -6360,9 +6196,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         registerRpc: (spec) => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
-        registerTool: (t) => {
-          toolLabels.set(t.name, (i) => t.activityLabel?.(i) ?? '');
-        },
+        registerTool: () => {},
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
@@ -6456,12 +6290,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       await expect(ctrl.observeCheckoutSnapshot(page.pageId, 'sess-other')).rejects.toThrow(/another session/i);
       const internalObs = await ctrl.observeCheckoutSnapshot(page.pageId, 'sess-r32-owner');
       expect(internalObs.textExcerpt).toContain('Order Total: $55.00');
-      expect(internalObs.textExcerpt).not.toContain(extraSecret);
-
-      // P3-3: browser_act, browser_click, browser_type activityLabels redact secretValuesProvider values
-      expect(toolLabels.get('browser_act')!({ action: 'click', ref: `ref_${extraSecret}` })).not.toContain(extraSecret);
-      expect(toolLabels.get('browser_click')!({ selector: `[data-tok="${extraSecret}"]` })).not.toContain(extraSecret);
-      expect(toolLabels.get('browser_type')!({ selector: `#field-${extraSecret}` })).not.toContain(extraSecret);
     } finally {
       await mod.dispose?.();
       server.stop(true);
@@ -7019,7 +6847,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('PSL-backed validateExpectedSite, ws/wss credential rejection in evaluateCdpInterceptedRequest, browser.status admin riskClass, and ManagedChromiumManager extraSecrets redaction', async () => {
+  test('PSL-backed validateExpectedSite, ws/wss credential rejection in evaluateCdpInterceptedRequest, and browser.status admin riskClass', async () => {
     // 1. P2-3: evaluateCdpInterceptedRequest rejects ws:// and wss:// URLs with embedded credentials
     const resolvedUrls: string[] = [];
     const resolvePublic = async (url: string): Promise<URL> => {
@@ -7099,11 +6927,9 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       },
     });
 
-    const vaultSecret = 'custom-vault-chromium-secret-r37-918273';
     const ctrl = new BrowserController(new ExposureTracker(), fetch, {
       cdpBaseUrl: `http://127.0.0.1:${server.port}`,
       secretResolver: (k) => (k === 'site.store.password' ? 'my-store-pass' : undefined),
-      secretValuesProvider: () => [vaultSecret],
       dnsLookupFn: async (host) => (host === '127.0.0.1' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]),
     });
     const mod = createBrowserModule(ctrl);
@@ -7167,55 +6993,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
           sessionId: 'sess-r37-owner',
         })) as { ok: boolean };
         expect(ok.ok).toBe(true);
-      }
-
-      // 4. P3-1 (part 2): diagnoseLaunchFailure, diagnoseProvisionFailure, and ManagedChromiumManager redact extraSecrets
-      const seenJudgmentInputs: string[] = [];
-      const recordingPort = {
-        judge: async (req: { readonly prompt?: string; readonly input?: unknown }) => {
-          seenJudgmentInputs.push(JSON.stringify(req));
-          return { choice: 'other', confidence: 0.2 };
-        },
-      };
-      const launchDiag = await diagnoseLaunchFailure(
-        `Chromium crashed with custom token=${vaultSecret}`,
-        recordingPort as never,
-        [vaultSecret],
-      );
-      expect(launchDiag.summary).not.toContain(vaultSecret);
-      const provDiag = await diagnoseProvisionFailure(
-        `Provision failed with custom token=${vaultSecret}`,
-        recordingPort as never,
-        [vaultSecret],
-      );
-      expect(provDiag.summary).not.toContain(vaultSecret);
-      expect(seenJudgmentInputs.join('\n')).not.toContain(vaultSecret);
-
-      // ManagedChromiumManager threads extraSecrets into failed verifyBinary / launch diagnostics
-      class FailingVerifyChromiumManager extends ManagedChromiumManager {
-        override async verifyBinary(): Promise<{ readonly ok: boolean; readonly error?: string }> {
-          return { ok: false, error: `Unexpected verify failure carrying ${vaultSecret}` };
-        }
-      }
-      const fakeBinDir = mkdtempSync(join(tmpdir(), 'gv-r37-chromium-'));
-      const fakeBin = join(fakeBinDir, 'fake-chromium');
-      writeFileSync(fakeBin, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-      try {
-        const mgr = new FailingVerifyChromiumManager({
-          profilesRoot: join(fakeBinDir, 'profiles'),
-          extraSecrets: () => [vaultSecret],
-        });
-        let errMsg = '';
-        try {
-          await mgr.launch({ executablePath: fakeBin });
-        } catch (err) {
-          errMsg = err instanceof Error ? err.message : String(err);
-        }
-        expect(errMsg).toMatch(/verification failed/i);
-        expect(errMsg).not.toContain(vaultSecret);
-        expect(mgr.getStatus().lastError ?? '').not.toContain(vaultSecret);
-      } finally {
-        rmSync(fakeBinDir, { recursive: true, force: true });
       }
     } finally {
       await ctrl.clear();

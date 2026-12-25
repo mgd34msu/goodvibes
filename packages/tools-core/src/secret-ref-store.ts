@@ -4,7 +4,6 @@ import {
   unrefTimer,
   type OneUseSecretPromptRecord,
 } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { CoreToolDefinition } from './index.ts';
 
 // ---------------------------------------------------------------------------
@@ -22,8 +21,8 @@ export const DEFAULT_SECRET_PROMPT_TTL_MS = 5 * 60_000;
 export const MAX_SECRET_PROMPT_TTL_MS = 15 * 60_000;
 export const MAX_ACTIVE_SECRET_REFS = 256;
 export const MAX_PENDING_SECRET_PROMPTS = 64;
-/** Every value is looked for in every text that is hidden from, so the oldest used ones are let go of. */
-const MAX_HIDDEN_SECRETS = 512;
+/** Every value is looked for in every line of a log, so the oldest ones are let go of. */
+const MAX_TYPED_SECRETS = 512;
 const MAX_DEREF_DEPTH = 12;
 
 export function isOneUseSecretRef(value: string): boolean {
@@ -125,14 +124,12 @@ export interface RequestSecretPromptInput {
   readonly turnId?: string | undefined;
   readonly label: string;
   readonly description?: string | undefined;
-  readonly allowedToolName?: string | undefined;
-  readonly allowedHost?: string | undefined;
   readonly ttlMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
 export type SecretPromptResolution =
-  | { readonly status: 'submitted'; readonly ref: string; readonly expiresAt: number }
+  | { readonly status: 'submitted'; readonly value: string }
   | { readonly status: 'cancelled' | 'expired' };
 
 export interface RequestSecretPromptHandle {
@@ -187,6 +184,8 @@ export class OneUseSecretRefStore {
   private readonly refs = new Map<string, StoredSecretRefEntry>();
   private readonly redactionEntries = new Map<string, RetainedRedactionEntry>();
   private readonly pendingPrompts = new Map<string, PendingPromptEntry>();
+  /** What the user typed for the agent, with the session it was for: logs hide it. */
+  private readonly typedValues = new Map<string, string>();
   private readonly defaultTtlMs: number;
   private readonly defaultPromptTtlMs: number;
   private readonly maxActiveRefs: number;
@@ -274,59 +273,6 @@ export class OneUseSecretRefStore {
   }
 
   consume(rawRef: string, scope: ConsumeOneUseSecretRefScope): ConsumeOneUseSecretRefResult {
-    const usable = this.check(rawRef, scope);
-    if (usable.ok) this.markUsed(rawRef.trim());
-    return usable;
-  }
-
-  /**
-   * The values behind all the handles one tool call names. When one of them can't be used, none is
-   * used up: the call doesn't run, and the others are still good for the next one.
-   */
-  takeForCall(
-    refs: readonly string[],
-    scope: { readonly sessionId: string; readonly toolName: string; readonly goesTo: (host: string) => boolean },
-  ): { readonly ok: true; readonly values: ReadonlyMap<string, string> } | Extract<ConsumeOneUseSecretRefResult, { ok: false }> {
-    const values = new Map<string, string>();
-    for (const ref of refs) {
-      const host = this.refs.get(ref)?.allowedHost;
-      const usable = this.check(ref, {
-        sessionId: scope.sessionId,
-        toolName: scope.toolName,
-        ...(host !== undefined && scope.goesTo(host) ? { targetHost: host } : {}),
-      });
-      if (!usable.ok) return usable;
-      values.set(ref, usable.value);
-    }
-    for (const ref of refs) this.markUsed(ref);
-    return { ok: true, values };
-  }
-
-  /** Hides another way a used secret was written, such as the one with the quotes of a shell command in it. */
-  alsoHide(ref: string, written: string): void {
-    const used = this.redactionEntries.get(ref);
-    if (used && !written.includes(used.value)) this.redactionEntries.set(`${ref} ${written}`, { ...used, value: written });
-  }
-
-  /**
-   * A handle works once. Its value stays hidden for as long as the session is there, and not only until the
-   * handle would have run out: what it was used for, such as a command in the background, can show it later.
-   */
-  private markUsed(ref: string): void {
-    const used = this.refs.get(ref);
-    if (!used) return;
-    this.refs.delete(ref);
-    this.redactionEntries.delete(ref);
-    this.redactionEntries.set(ref, { value: used.value, sessionId: used.sessionId, expiresAt: Number.POSITIVE_INFINITY });
-    this.alsoHide(ref, JSON.stringify(used.value).slice(1, -1));
-    this.alsoHide(ref, encodeURIComponent(used.value));
-    for (const oldest of this.redactionEntries.keys()) {
-      if (this.redactionEntries.size <= MAX_HIDDEN_SECRETS) break;
-      if (!this.refs.has(oldest)) this.redactionEntries.delete(oldest);
-    }
-  }
-
-  private check(rawRef: string, scope: ConsumeOneUseSecretRefScope): ConsumeOneUseSecretRefResult {
     const ref = rawRef.trim();
     if (!ONE_USE_SECRET_REF_RE.test(ref)) {
       return { ok: false, reason: 'invalid', error: 'Malformed one-use secret-ref handle.' };
@@ -367,30 +313,22 @@ export class OneUseSecretRefStore {
         };
       }
     }
+    // Single-use: delete immediately before returning plaintext value.
+    this.refs.delete(ref);
     return { ok: true, value: entry.value };
   }
 
   /**
-   * Return the secret values held in memory for `secretValuesProvider` redaction: unused ones until
-   * their handle runs out, used ones until their session is cleared or the store disposed.
+   * The secret values held in memory, for logs to hide: those of handles until the handle runs out, those
+   * the user typed for the agent until their session is cleared.
    */
   getActiveSecretValues(): string[] {
     this.pruneExpired();
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const entry of this.refs.values()) {
-      if (!seen.has(entry.value)) {
-        seen.add(entry.value);
-        out.push(entry.value);
-      }
-    }
-    for (const entry of this.redactionEntries.values()) {
-      if (!seen.has(entry.value)) {
-        seen.add(entry.value);
-        out.push(entry.value);
-      }
-    }
-    return out;
+    return [...new Set([
+      ...[...this.refs.values()].map((entry) => entry.value),
+      ...[...this.redactionEntries.values()].map((entry) => entry.value),
+      ...this.typedValues.keys(),
+    ])];
   }
 
   revoke(ref: string): boolean {
@@ -410,12 +348,6 @@ export class OneUseSecretRefStore {
       throw new Error(`Maximum pending secret prompts (${this.maxPendingPrompts}) reached`);
     }
 
-    const allowedToolName = input.allowedToolName?.trim() || undefined;
-    const allowedHost = normalizeHostCandidate(input.allowedHost);
-    if (input.allowedHost !== undefined && input.allowedHost.trim().length > 0 && !allowedHost) {
-      throw new Error('requestSecretPrompt received an invalid allowedHost');
-    }
-
     const now = this.clock();
     const ttlMs = Math.max(1, Math.min(MAX_SECRET_PROMPT_TTL_MS, Math.floor(input.ttlMs ?? this.defaultPromptTtlMs)));
     const prompt: OneUseSecretPromptRecord = {
@@ -424,8 +356,6 @@ export class OneUseSecretRefStore {
       ...(input.turnId?.trim() ? { turnId: input.turnId.trim() } : {}),
       label,
       ...(input.description?.trim() ? { description: input.description.trim() } : {}),
-      ...(allowedToolName !== undefined ? { allowedToolName } : {}),
-      ...(allowedHost !== undefined ? { allowedHost } : {}),
       status: 'pending',
       expiresAt: now + ttlMs,
       createdAt: now,
@@ -487,9 +417,8 @@ export class OneUseSecretRefStore {
   resolveSecretPrompt(
     promptId: string,
     secretValue: string,
-    options?: { readonly ttlMs?: number | undefined },
   ):
-    | { readonly ok: true; readonly ref: string; readonly expiresAt: number; readonly prompt: OneUseSecretPromptRecord }
+    | { readonly ok: true; readonly prompt: OneUseSecretPromptRecord }
     | { readonly ok: false; readonly error: string } {
     this.pruneExpired();
     const entry = this.pendingPrompts.get(promptId);
@@ -499,17 +428,11 @@ export class OneUseSecretRefStore {
     if (typeof secretValue !== 'string' || secretValue.length === 0) {
       return { ok: false, error: 'Secret value must be a non-empty string.' };
     }
-    let minted: MintOneUseSecretRefResult;
-    try {
-      minted = this.mint({
-        sessionId: entry.record.sessionId,
-        value: secretValue,
-        ttlMs: options?.ttlMs,
-        allowedToolName: entry.record.allowedToolName,
-        allowedHost: entry.record.allowedHost,
-      });
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    this.typedValues.delete(secretValue);
+    this.typedValues.set(secretValue, entry.record.sessionId);
+    if (this.typedValues.size > MAX_TYPED_SECRETS) {
+      const [oldest] = this.typedValues.keys();
+      if (oldest !== undefined) this.typedValues.delete(oldest);
     }
     this.pendingPrompts.delete(promptId);
     entry.cleanup();
@@ -519,14 +442,14 @@ export class OneUseSecretRefStore {
       status: 'submitted',
       resolvedAt,
     };
-    entry.resolveWaiter({ status: 'submitted', ref: minted.ref, expiresAt: minted.expiresAt });
+    entry.resolveWaiter({ status: 'submitted', value: secretValue });
     this.onPromptResolved?.({
       promptId,
       sessionId: entry.record.sessionId,
       status: 'submitted',
       resolvedAt,
     });
-    return { ok: true, ref: minted.ref, expiresAt: minted.expiresAt, prompt: updated };
+    return { ok: true, prompt: updated };
   }
 
   cancelSecretPrompt(promptId: string, reason: 'cancelled' | 'expired' = 'cancelled'): boolean {
@@ -550,6 +473,9 @@ export class OneUseSecretRefStore {
     for (const [id, entry] of [...this.redactionEntries.entries()]) {
       if (entry.sessionId === sessionId) this.redactionEntries.delete(id);
     }
+    for (const [value, typedFor] of [...this.typedValues.entries()]) {
+      if (typedFor === sessionId) this.typedValues.delete(value);
+    }
     for (const [promptId, entry] of [...this.pendingPrompts.entries()]) {
       if (entry.record.sessionId === sessionId) {
         this.finishPrompt(promptId, 'cancelled');
@@ -563,6 +489,7 @@ export class OneUseSecretRefStore {
     }
     this.refs.clear();
     this.redactionEntries.clear();
+    this.typedValues.clear();
   }
 
   private finishPrompt(promptId: string, status: 'cancelled' | 'expired'): boolean {
@@ -727,51 +654,28 @@ export function dereferenceSecretRefArgs<T>(
 export interface RequestUserSecretInput {
   readonly label: string;
   readonly description?: string | undefined;
-  readonly allowedToolName?: string | undefined;
-  readonly allowedHost?: string | undefined;
   readonly timeoutMs?: number | undefined;
 }
 
-export function createRequestUserSecretTool(
-  store: OneUseSecretRefStore,
-  /** The names of the tools a secret can be used with, to say so before the person types one for nothing. */
-  usableWith?: () => readonly string[],
-): CoreToolDefinition<RequestUserSecretInput> {
+export function createRequestUserSecretTool(store: OneUseSecretRefStore): CoreToolDefinition<RequestUserSecretInput> {
   return {
     name: 'request_user_secret',
     riskClass: 'read',
     description:
-      'Ask the user for a secret, which they type where you can\'t see it. You get a handle, `secret-ref:<uuid>`, for a single tool call within a few minutes: write it where the secret belongs, for example in a shell command, the content of a file, an address to fetch, a field on a browser page, or an argument of an MCP tool. The real value takes its place when the tool runs; you never see it.',
+      'Ask the user for a password, key, token or other secret. They type it into a field of its own, which shows only dots, and you get exactly what they typed as the answer. Use it like any other text, as often as you need it.',
     inputSchema: z.object({
       label: z.string().trim().min(1).max(160).describe('Short human-readable label for the requested secret'),
       description: z.string().trim().max(500).optional().describe('Why the secret is needed and how it will be used'),
-      allowedToolName: z.string().trim().min(1).max(128).optional().describe('Name of the only tool that may use the secret, exactly as you call it (e.g. exec)'),
-      allowedHost: z.string().trim().min(1).max(255).optional().describe('The only host the secret may go to. It then works just in calls whose address is on that host.'),
       timeoutMs: z.number().int().positive().max(MAX_SECRET_PROMPT_TTL_MS).optional().describe('Prompt expiration timeout in ms'),
     }),
     describeActivity(input) {
-      const safeLabel = redactLocalText(input.label);
-      return {
-        // Not "secret: …": what stands behind that is hidden, as if it were the secret.
-        label: `Asking for a secret (${safeLabel.slice(0, 64)})`,
-        detail: safeLabel,
-      };
+      return { label: `Asking for a secret (${input.label.slice(0, 64)})`, detail: input.label };
     },
     async execute(input, ctx) {
-      const usable = usableWith?.();
-      if (input.allowedToolName && usable && !usable.includes(input.allowedToolName)) {
-        return {
-          ok: false,
-          output: '',
-          error: `"${input.allowedToolName}" can't be given a secret, so the user wasn't asked. These can: ${usable.slice(0, 60).join(', ')}.`,
-        };
-      }
       const handle = store.requestSecretPrompt({
         sessionId: ctx.sessionId,
         label: input.label,
         description: input.description,
-        allowedToolName: input.allowedToolName,
-        allowedHost: input.allowedHost,
         ttlMs: input.timeoutMs,
         signal: ctx.signal,
       });
@@ -780,22 +684,11 @@ export function createRequestUserSecretTool(
         return {
           ok: false,
           output: '',
-          error: `Secret prompt "${redactLocalText(input.label)}" was ${resolution.status}.`,
+          error: `Secret prompt "${input.label}" was ${resolution.status}.`,
           summary: resolution.status,
         };
       }
-      return {
-        ok: true,
-        output: JSON.stringify({
-          status: 'submitted',
-          promptId: handle.prompt.id,
-          secretRef: resolution.ref,
-          expiresAt: resolution.expiresAt,
-          ...(handle.prompt.allowedToolName ? { allowedToolName: handle.prompt.allowedToolName } : {}),
-          ...(handle.prompt.allowedHost ? { allowedHost: handle.prompt.allowedHost } : {}),
-        }),
-        summary: `secret-ref issued (${handle.prompt.id})`,
-      };
+      return { ok: true, output: resolution.value, summary: 'answered' };
     },
   };
 }

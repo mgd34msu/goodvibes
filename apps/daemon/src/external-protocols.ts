@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { holdsOnlyStarted, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
-import { redactExportText, redactLocalText } from '@goodvibes/redaction';
+import { redactExportText } from '@goodvibes/redaction';
 import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
@@ -127,7 +127,6 @@ export class ExternalProtocolsHandler {
 
   private persistRun(run: TrackedExternalRun): void {
     if (this.daemon.sink.isClosed()) return;
-    const secrets = this.daemon.secretValuesProvider();
     this.daemon.sink.upsertExternalProtocolRun({
       id: run.id,
       kind: run.kind,
@@ -136,8 +135,8 @@ export class ExternalProtocolsHandler {
       ...(run.model !== undefined ? { model: run.model } : {}),
       ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
       status: run.status,
-      ...(run.output !== undefined ? { output: redactLocalText(run.output, secrets) } : {}),
-      ...(run.error !== undefined ? { error: redactLocalText(run.error, secrets) } : {}),
+      ...(run.output !== undefined ? { output: run.output } : {}),
+      ...(run.error !== undefined ? { error: run.error } : {}),
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
     });
@@ -266,7 +265,6 @@ export class ExternalProtocolsHandler {
     const ctx = getPrincipalRedactionContext(
       principal,
       buildDefaultExportRedactionContext({
-        secretValues: this.daemon.secretValuesProvider(),
         profileValues: this.daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
       }),
     );
@@ -371,10 +369,9 @@ export class ExternalProtocolsHandler {
     if (!project) {
       return { ok: false, status: 400, message: 'No accessible registered project available to create session' };
     }
-    const safeTitle = redactLocalText(opts.title, this.daemon.secretValuesProvider()).slice(0, 120);
     const created = this.daemon.engine.createSession({
       projectId: project.id,
-      title: safeTitle,
+      title: opts.title.slice(0, 120),
       ...(opts.model ? { model: opts.model } : {}),
     });
     this.daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(this.daemon.live.peerLinksStore, principal));
@@ -894,8 +891,7 @@ export class ExternalProtocolsHandler {
 
       unsub = this.daemon.sink.subscribe(onEvent);
       try {
-        const safePrompt = redactLocalText(prompt, this.daemon.secretValuesProvider());
-        const res = this.daemon.engine.sendMessage(sessionId, safePrompt, { explicitOwnerTurn: true });
+        const res = this.daemon.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn: true });
         targetTurnId = res.turnId;
       } catch (err) {
         finish({
@@ -1229,14 +1225,13 @@ export class ExternalProtocolsHandler {
       this.trackRun(run);
       this.attachRunLifecycleTracker(run);
 
-      const safePrompt = redactLocalText(prompt, this.daemon.secretValuesProvider());
       if (suspendUntil !== undefined || waitForSignal !== undefined) {
         const susp = this.daemon.execution?.suspendSessionTurn({
           sessionId: session.id,
           reason: waitForSignal ? `Waiting for signal "${waitForSignal}"` : 'Durable scheduled wakeup',
           ...(suspendUntil !== undefined ? { wakeAt: suspendUntil } : {}),
           ...(waitForSignal ? { signalName: waitForSignal } : {}),
-          ...(safePrompt ? { payload: { resumePrompt: safePrompt } } : {}),
+          ...(prompt ? { payload: { resumePrompt: prompt } } : {}),
         });
         run.status = 'suspended';
         run.updatedAt = this.daemon.clockNow();
@@ -1256,7 +1251,7 @@ export class ExternalProtocolsHandler {
         );
       }
 
-      const sendRes = this.daemon.engine.sendMessage(session.id, safePrompt, { explicitOwnerTurn: true });
+      const sendRes = this.daemon.engine.sendMessage(session.id, prompt, { explicitOwnerTurn: true });
       run.turnId = sendRes.turnId;
       run.status = sendRes.queued ? 'queued' : 'running';
       run.updatedAt = this.daemon.clockNow();

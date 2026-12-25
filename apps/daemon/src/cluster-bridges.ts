@@ -38,7 +38,7 @@ import type {
   WorkflowStepDef,
   WorkflowStepRunContext,
 } from '@goodvibes/mod-workflows';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   isCloudMetadataHost,
   isRestrictedHost,
@@ -161,7 +161,6 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'secrets'
   | 'managedPolicy'
   | 'clockNow'
-  | 'secretValuesProvider'
   | 'assertDriverAllowedByManagedPolicy'
   | 'resolveTargetProject'
   | 'narrowSessionCeiling'
@@ -514,9 +513,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (daemon.live.daemonStopped || daemon.sink.isClosed()) return;
     const binding = jobBindingsByJobId.get(frame.jobId);
     if (!binding || binding.fencingEpoch !== frame.fencingEpoch) return;
-    const safeChunk = redactLocalText(frame.content, daemon.secretValuesProvider());
     if (frame.deltaKind === 'text') {
-      binding.accumulatedContent += safeChunk;
+      binding.accumulatedContent += frame.content;
       const now = daemon.clockNow();
       try {
         daemon.sink.commit([{
@@ -541,7 +539,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     try {
       daemon.fleet.recordActivity(`sub_${binding.localSessionId}`, {
         kind: frame.deltaKind === 'status' ? 'phase' : 'output-line',
-        text: safeChunk.slice(0, 160),
+        text: frame.content.slice(0, 160),
         at: frame.sentAt,
       });
     } catch {
@@ -557,16 +555,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
     showJobWaiting(binding, false);
     const now = daemon.clockNow();
-    const secretVals = daemon.secretValuesProvider();
     let finalText = binding.accumulatedContent;
     if (typeof frame.result === 'string' && frame.result.trim()) {
-      finalText = redactLocalText(frame.result, secretVals);
+      finalText = frame.result;
     } else if (frame.result && typeof frame.result === 'object' && !Array.isArray(frame.result)) {
       const rec = frame.result as Record<string, unknown>;
       if (typeof rec['output'] === 'string' && rec['output'].trim()) {
-        finalText = redactLocalText(rec['output'], secretVals);
+        finalText = rec['output'];
       } else if (typeof rec['summary'] === 'string' && rec['summary'].trim() && !finalText) {
-        finalText = redactLocalText(rec['summary'], secretVals);
+        finalText = rec['summary'];
       }
       // Monotonic taint/exposure propagation back from remote worker result
       if (rec['exposed'] === true || Array.isArray(rec['exposure'])) {
@@ -582,8 +579,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       }
     }
     if (!frame.ok && frame.error) {
-      const safeErr = redactLocalText(frame.error, secretVals);
-      finalText = finalText ? `${finalText}\n\n[Remote worker error: ${safeErr}]` : `[Remote worker error: ${safeErr}]`;
+      const note = `[Remote worker error: ${frame.error}]`;
+      finalText = finalText ? `${finalText}\n\n${note}` : note;
     }
 
     try {
@@ -646,14 +643,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           scopes: opts?.scopes ?? ['global', 'project'],
           defaultOriginNodeId: localNodeId,
           redactionContext: buildDefaultExportRedactionContext({
-            secretValues: daemon.secretValuesProvider(),
             profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
           }),
         }),
-      ingestReplicatedMemory: (entry) =>
-        memoryRt.ingestReplicatedMemory(daemon.sink.db, entry, {
-          extraSecrets: daemon.secretValuesProvider(),
-        }),
+      ingestReplicatedMemory: (entry) => memoryRt.ingestReplicatedMemory(daemon.sink.db, entry),
       ingestReplicatedTombstone: (tombstone) =>
         memoryRt.ingestReplicatedTombstone(daemon.sink.db, tombstone),
     };
@@ -806,9 +799,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (job.finished) return;
       job.finished = true;
       cleanupWorkerJob(job);
-      const safeError = error !== undefined
-        ? redactLocalText(error, daemon.secretValuesProvider())
-        : undefined;
       sendFrameToOwner({
         kind: 'job.result',
         jobId: frame.jobId,
@@ -817,7 +807,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         fencingEpoch: frame.fencingEpoch,
         ok,
         ...(result !== undefined ? { result } : {}),
-        ...(safeError !== undefined ? { error: safeError } : {}),
+        ...(error !== undefined ? { error } : {}),
         finishedAt: daemon.clockNow(),
       });
     };
@@ -916,10 +906,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           { projectId: rawProjectId, projectPath: rawProjectPath, projectName: rawProjectName },
           `execute remote cluster job "${frame.jobId}"`,
         );
-        const safeTitle = redactLocalText(rawTitle, daemon.secretValuesProvider());
         const localSess = daemon.engine.createSession({
           projectId: project.id,
-          title: safeTitle,
+          title: rawTitle,
           driverId: effectiveDriver,
           ...(rawModel ? { model: rawModel } : {}),
         });
@@ -953,13 +942,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
                 fencingEpoch: frame.fencingEpoch,
                 seq: deltaSeq,
                 deltaKind: 'text',
-                content: redactLocalText(chunk, daemon.secretValuesProvider()),
+                content: chunk,
                 sentAt: daemon.clockNow(),
               });
             }
           } else if (ev.type === 'turn.completed') {
             finishWorkerJob(true, {
-              output: redactLocalText(ev.content, daemon.secretValuesProvider()),
+              output: ev.content,
               exposed: daemon.exposure.isExposed(localSess.id),
             });
           } else if (ev.type === 'turn.failed') {
@@ -1038,7 +1027,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!clusterRt) return;
     jobLeaseManager = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, {
       nowFn: daemon.clockNow,
-      getExtraSecrets: daemon.secretValuesProvider,
     });
     sessionReplication = new clusterRt.SessionReplicationManager({
       localNodeId: svc.group.nodeId,
@@ -1272,12 +1260,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const clusterRt = daemon.live.optInRuntimes.cluster;
     if (!clusterRt) return null;
 
-    const safeTitle = redactLocalText(req.title, daemon.secretValuesProvider());
-    const safePrompt = redactLocalText(req.prompt, daemon.secretValuesProvider());
     const child = daemon.engine.createSession({
       projectId: project.id,
       ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true } : {}),
-      title: safeTitle,
+      title: req.title,
       driverId: effectiveDriver,
       ...(req.model ? { model: req.model } : {}),
     });
@@ -1343,8 +1329,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         projectId: project.id,
         projectName: project.name,
         projectPath: project.path,
-        title: safeTitle,
-        prompt: safePrompt,
+        title: req.title,
+        prompt: req.prompt,
         driverId: effectiveDriver,
         ...(req.model ? { model: req.model } : {}),
         permissionCeiling: effectiveMode,
@@ -1405,7 +1391,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       sessionId: child.id,
       kind: 'subagent',
       driverId: effectiveDriver,
-      label: safeTitle,
+      label: req.title,
       status: 'running',
       isBackgroundService: false,
       hostNodeId: targetNode.id,
@@ -1425,7 +1411,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return {
       sessionId: child.id,
       status: 'running',
-      summary: safeTitle,
+      summary: req.title,
       hostNodeId: targetNode.id,
       remoteSessionId,
       fencingToken: lease.fencingEpoch,
@@ -1516,7 +1502,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
             `Claimed cluster worker node "${nodeId}" is offline or unavailable`,
           );
         }
-        const errorSecrets = [...daemon.secretValuesProvider(), workerToken];
         try {
           const resolved = await resolveSafeServiceDestination(
             claimedNode.endpoint,
@@ -1579,7 +1564,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
             ? resultPayload
             : JSON.stringify(resultPayload ?? '');
         } catch (err) {
-          const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), errorSecrets);
+          const safeMsg = redactKnownValues(err instanceof Error ? err.message : String(err), [workerToken]);
           throw makeDisconnectError(nodeId, lease.fencingEpoch, safeMsg);
         }
       }

@@ -9,7 +9,6 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import {
   CLI_VERSION,
@@ -374,13 +373,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       const isRemoteSsh = Boolean(sshClient);
       const sanitizeShellOut = (text: string): string =>
         isRemoteSsh ? stripAllAnsi(text) : stripDangerousAnsi(text);
-      const safeStdout = res.stdout ? redactLocalText(sanitizeShellOut(res.stdout)) : '';
-      const safeStderr = res.stderr ? redactLocalText(sanitizeShellOut(res.stderr)) : '';
+      const safeStdout = res.stdout ? sanitizeShellOut(res.stdout) : '';
+      const safeStderr = res.stderr ? sanitizeShellOut(res.stderr) : '';
       if (safeStdout) hooks.out(`${safeStdout}${safeStdout.endsWith('\n') ? '' : '\n'}`);
       if (safeStderr) hooks.errOut(`${safeStderr}${safeStderr.endsWith('\n') ? '' : '\n'}`);
       if (res.exitCode !== 0) hooks.out(`[exit ${res.exitCode}]\n`);
       if (!isLocalOnly) {
-        const safeCmdAttr = redactLocalText(rawCmd)
+        const safeCmdAttr = rawCmd
           .replace(/[\r\n]+/g, ' ')
           .replace(/&/g, '&amp;')
           .replace(/"/g, '&quot;')

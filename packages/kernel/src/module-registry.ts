@@ -26,7 +26,6 @@ import {
   OUTBOX_REPLAY_CLASSES,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { EventSink } from './event-sink.ts';
 import {
   buildModuleStorageNamespace,
@@ -89,13 +88,7 @@ function isSafeToPersistIdempotentResponse(result: unknown): boolean {
   if (Buffer.byteLength(serialized, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES) {
     return false;
   }
-  if (IDEMPOTENCY_SENSITIVE_VALUE_RE.test(serialized)) {
-    return false;
-  }
-  if (redactLocalText(serialized) !== serialized) {
-    return false;
-  }
-  return true;
+  return !IDEMPOTENCY_SENSITIVE_VALUE_RE.test(serialized);
 }
 
 export interface ModuleToolBridge {

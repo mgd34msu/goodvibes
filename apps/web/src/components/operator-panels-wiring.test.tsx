@@ -104,8 +104,6 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
       sessionId: 'sess_1',
       label: 'Staging API Credential',
       description: 'Required once for verification request',
-      allowedToolName: 'http_fetch',
-      allowedHost: 'api.staging.test',
       status: 'pending',
       expiresAt: 9_000_000,
       createdAt: 1000,
@@ -119,8 +117,6 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(html).toContain('type="password"');
     expect(html.toLowerCase()).toContain('autocomplete="off"');
     expect(html).toContain('daemon-needed');
-    expect(html).toContain('tool: http_fetch');
-    expect(html).toContain('host: api.staging.test');
 
     const src = readComponentSource('components/SecretPromptModal.tsx');
     expect(src).toContain("'secretPrompt.submit'");

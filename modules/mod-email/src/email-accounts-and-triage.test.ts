@@ -1295,7 +1295,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('Audit #4 & P2 #5: ingestInbound sanitizes RFC 2047 LF headers without wedging syncInbound and diagnoseImapRefusal redacts tokens before judgmentPort', async () => {
+  test('Audit #4 & P2 #5: ingestInbound sanitizes RFC 2047 LF headers without wedging syncInbound and diagnoseImapRefusal asks the judgmentPort', async () => {
     const db = new Database(':memory:');
     try {
       const capturedPrompts: string[] = [];
@@ -1395,12 +1395,9 @@ describe('mod-email', () => {
         svc.saveDraft({ toAddr: 'victim@example.test', subject: 'Hello\r\nBcc: evil@example.test', body: 'hi' }),
       ).toThrow(/Invalid control character/i);
 
-      // P2 #4: diagnoseImapRefusal redacts Bearer tokens before invoking judgmentPort
-      const diag = await svc.diagnoseImapRefusal('A001 NO Auth failure Bearer tok_imap_refusal_99999');
+      const diag = await svc.diagnoseImapRefusal('A001 NO Auth failure');
       expect(diag.evaluatedBy).toBe('system-one');
       expect(capturedPrompts.length).toBe(1);
-      expect(capturedPrompts[0]).not.toContain('tok_imap_refusal_99999');
-      expect(capturedPrompts[0]).toContain('[REDACTED_TOKEN]');
 
       svc.dispose();
     } finally {
@@ -1440,21 +1437,12 @@ describe('mod-email', () => {
         }),
       ).toThrow(/Invalid control character/i);
 
-      // saveDraft redacts embedded secrets in inReplyTo and references
+      // An id that looks like a key stays as it is, or the answer lands in no thread
       const synthApiKey = ['sk', 'proj', 'EmailDraftSecret1234567890ab'].join('-');
-      const savedDraft = svc.saveDraft({
-        toAddr: 'bob@example.test',
-        subject: 'Clean draft',
-        body: 'hello',
-        inReplyTo: `<reply-${synthApiKey}@example.test>`,
-        references: `<ref-${synthApiKey}@example.test>`,
-      });
-      expect(savedDraft.inReplyTo).not.toContain(synthApiKey);
-      expect(savedDraft.inReplyTo).toContain('[REDACTED_API_KEY]');
-      expect(savedDraft.references).not.toContain(synthApiKey);
-      expect(savedDraft.references).toContain('[REDACTED_API_KEY]');
+      const threading = { inReplyTo: `<reply-${synthApiKey}@example.test>`, references: `<ref-${synthApiKey}@example.test>` };
+      expect(svc.saveDraft({ toAddr: 'bob@example.test', subject: 'Clean draft', body: 'hello', ...threading })).toMatchObject(threading);
 
-      // 2. ingestInbound strips CRLF/NUL and redacts secrets in messageId, inReplyTo, and references
+      // 2. ingestInbound strips CRLF/NUL in messageId, inReplyTo, and references
       const inbound = svc.ingestInbound({
         fromAddr: 'alice@example.test',
         toAddr: 'me@example.test',
@@ -1467,9 +1455,9 @@ describe('mod-email', () => {
       expect(/[\r\n\0]/.test(inbound.messageId ?? '')).toBe(false);
       expect(/[\r\n\0]/.test(inbound.inReplyTo ?? '')).toBe(false);
       expect(/[\r\n\0]/.test(inbound.references ?? '')).toBe(false);
-      expect(inbound.messageId).not.toContain(synthApiKey);
-      expect(inbound.inReplyTo).not.toContain(synthApiKey);
-      expect(inbound.references).not.toContain(synthApiKey);
+      expect(inbound.messageId).toContain(`<mid-${synthApiKey}@example.test>`);
+      expect(inbound.inReplyTo).toContain(`<parent-${synthApiKey}@example.test>`);
+      expect(inbound.references).toContain(`<r1-${synthApiKey}@example.test>`);
 
       // 3. sendViaMicrosoftGraph directly rejects CRLF/NUL in to, subject, inReplyTo, and references BEFORE fetchImpl
       svc.accounts.registerAccount({
@@ -1530,9 +1518,8 @@ describe('mod-email', () => {
   test('Audit -7: EmailService.send passes sanitized attachment metadata to sender, RFC5322 composer, MS Graph, and SQLite storage', async () => {
     const db = new Database(':memory:');
     try {
-      const synthApiKey = ['sk', 'proj', 'R5AttachSecretLeak1234567890'].join('-');
       const rawAtt = {
-        filename: `  invoice-${synthApiKey}.pdf  `,
+        filename: '  invoice-7.pdf  ',
         contentType: '',
         contentBase64: ' SGVs\nbG8g\r\nV29ybGQ= ',
       };
@@ -1550,8 +1537,7 @@ describe('mod-email', () => {
         attachments: [rawAtt],
       });
       expect(capturedSenderAttachments).toHaveLength(1);
-      expect(capturedSenderAttachments![0]!.filename).not.toContain(synthApiKey);
-      expect(capturedSenderAttachments![0]!.filename).toContain('[REDACTED_API_KEY]');
+      expect(capturedSenderAttachments![0]!.filename).toBe('invoice-7.pdf');
       expect(capturedSenderAttachments![0]!.contentType).toBe('application/octet-stream');
       expect(capturedSenderAttachments![0]!.contentBase64).toBe('SGVsbG8gV29ybGQ=');
       const storedAtts = senderSvc.listEmailAttachments(sent1.id);
@@ -1601,8 +1587,7 @@ describe('mod-email', () => {
         body: 'Attached',
         attachments: [rawAtt],
       });
-      expect(gmailRawDecoded).not.toContain(synthApiKey);
-      expect(gmailRawDecoded).toContain('[REDACTED_API_KEY]');
+      expect(gmailRawDecoded).toContain('invoice-7.pdf');
       expect(gmailRawDecoded).toContain('application/octet-stream');
 
       await transportSvc.send({
@@ -1612,8 +1597,7 @@ describe('mod-email', () => {
         body: 'Attached',
         attachments: [rawAtt],
       });
-      expect(graphBodyText).not.toContain(synthApiKey);
-      expect(graphBodyText).toContain('[REDACTED_API_KEY]');
+      expect(graphBodyText).toContain('"name":"invoice-7.pdf"');
       expect(graphBodyText).toContain('"contentType":"application/octet-stream"');
       expect(graphBodyText).toContain('"contentBytes":"SGVsbG8gV29ybGQ="');
       transportSvc.dispose();
@@ -2507,7 +2491,7 @@ describe('mod-email', () => {
       expect(exposure.isExposed('sess-r21-sent')).toBe(false);
       expect(taintLedger.getSources('sess-r21-sent').length).toBe(0);
 
-      // P3-3: appendDraftViaImap redacts config.pass & bearer secrets from both continuation rejection and tagged APPEND errors
+      // P3-3: appendDraftViaImap hides the password of the account in both continuation rejection and tagged APPEND errors
       const connectErrImap = () => new Promise<net.Socket>((resolve, reject) => {
         const s = net.connect({ host: '127.0.0.1', port: imapErrPort }, () => resolve(s));
         s.once('error', reject);
@@ -2530,7 +2514,6 @@ describe('mod-email', () => {
       }
       expect(contErr).toContain('IMAP APPEND rejected:');
       expect(contErr).not.toContain(secretPass);
-      expect(contErr).not.toContain('tok_r21a8b7c6d5e4f3a2b1c');
       expect(contErr).toContain('[REDACTED');
 
       mode = 'fail-append';
@@ -2550,72 +2533,12 @@ describe('mod-email', () => {
       }
       expect(failErr).toContain('IMAP APPEND failed:');
       expect(failErr).not.toContain(secretPass);
-      expect(failErr).not.toContain('tok_r21a8b7c6d5e4f3a2b1c');
       expect(failErr).toContain('[REDACTED');
 
       svc.dispose();
       await mod.dispose?.();
     } finally {
       imapErrServer.close();
-      db.close();
-    }
-  });
-
-  test('getExtraSecrets redacts custom unprefixed vault secrets across email.send, ingestInbound, and saveDraft', async () => {
-    const db = new Database(':memory:');
-    const customSecret = 'UNPREFIXED_EMAIL_VAULT_SECRET_R25';
-    const outboundCaptured: Array<{ to: string; subject: string; body: string }> = [];
-    const svc = new EmailService(
-      db,
-      undefined,
-      async (msg) => {
-        outboundCaptured.push({ to: msg.to, subject: msg.subject, body: msg.body });
-        return { messageId: `<sent-${customSecret}@acme.test>` };
-      },
-      { getExtraSecrets: () => [customSecret] },
-    );
-
-    try {
-      const sent = await svc.send({
-        to: 'partner@example.test',
-        subject: `Report ${customSecret}`,
-        body: `Body containing ${customSecret} should be scrubbed`,
-      });
-      expect(outboundCaptured.length).toBe(1);
-      expect(outboundCaptured[0]!.subject).not.toContain(customSecret);
-      expect(outboundCaptured[0]!.body).not.toContain(customSecret);
-      expect(outboundCaptured[0]!.body).toContain('[REDACTED]');
-      expect(sent.subject).not.toContain(customSecret);
-      expect(sent.body).not.toContain(customSecret);
-      expect(sent.relayMessageId).not.toContain(customSecret);
-
-      const inbound = svc.ingestInbound({
-        fromAddr: 'sender@example.test',
-        toAddr: 'me@example.test',
-        subject: `Inbound ${customSecret}`,
-        body: `Leaked ${customSecret}`,
-      });
-      expect(inbound.subject).not.toContain(customSecret);
-      expect(inbound.body).not.toContain(customSecret);
-      expect(inbound.body).toContain('[REDACTED]');
-
-      const draft = svc.saveDraft({
-        toAddr: 'partner@example.test',
-        subject: `Draft ${customSecret}`,
-        body: `Draft body ${customSecret}`,
-      });
-      expect(draft.subject).not.toContain(customSecret);
-      expect(draft.body).not.toContain(customSecret);
-      expect(draft.body).toContain('[REDACTED]');
-
-      // Verify raw SQLite table has zero occurrences of the custom secret
-      const rawAll = db.query<{ subject: string; body: string }, []>('SELECT subject, body FROM mod_emails').all();
-      for (const row of rawAll) {
-        expect(row.subject).not.toContain(customSecret);
-        expect(row.body).not.toContain(customSecret);
-      }
-    } finally {
-      svc.dispose();
       db.close();
     }
   });
@@ -2823,15 +2746,13 @@ describe('mod-email', () => {
     }
   });
 
-  test('email_send refuses non-owner sessions and getExtraSecrets redacts account/expectation/activityLabel fields', async () => {
+  test('email_send refuses non-owner sessions', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
-    const extraSecret = 'vault-email-r29-secret-773311';
     let sentCount = 0;
     const tools = new Map<
       string,
       {
-        readonly activityLabel: (input: unknown) => string;
         readonly execute: (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ output: string; isError?: boolean }>;
       }
     >();
@@ -2844,7 +2765,6 @@ describe('mod-email', () => {
       },
       {
         isNonOwnerSession: (sid) => sid === 'sess-peer-non-owner',
-        getExtraSecrets: () => [extraSecret],
       },
     );
     try {
@@ -2852,7 +2772,6 @@ describe('mod-email', () => {
         registerRpc: () => {},
         registerTool: (t) => {
           tools.set(t.name, {
-            activityLabel: (i) => t.activityLabel?.(i) ?? '',
             execute: (i, ctx) => t.execute(i, ctx),
           });
         },
@@ -2860,11 +2779,6 @@ describe('mod-email', () => {
       });
 
       const sendTool = tools.get('email_send')!;
-
-      // P3-1: email_send activityLabel redacts extra secrets
-      const label = sendTool.activityLabel({ to: `user+${extraSecret}@example.test` });
-      expect(label).not.toContain(extraSecret);
-      expect(label).toContain('[REDACTED]');
 
       // P1-1: non-owner session MUST be refused before invoking sender
       const deniedSend = await sendTool.execute(
@@ -2882,24 +2796,6 @@ describe('mod-email', () => {
       );
       expect(okSend.isError).toBeUndefined();
       expect(sentCount).toBe(1);
-
-      // P3-1: EmailService passes getExtraSecrets into accounts & supervisor
-      const svc = new EmailService(db, exposure, undefined, { getExtraSecrets: () => [extraSecret] });
-      const acc = svc.accounts.registerAccount({
-        label: `Work ${extraSecret}`,
-        provider: 'imap-smtp',
-        emailAddress: `owner+${extraSecret}@example.test`,
-        imapHost: 'imap.example.test',
-        imapPort: 993,
-      });
-      expect(acc.label).not.toContain(extraSecret);
-      expect(acc.emailAddress).not.toContain(extraSecret);
-      expect(acc.label).toContain('[REDACTED]');
-
-      const exp = svc.supervisor.addExpectation({ label: `Waiting for ${extraSecret}`, subjectPattern: 'receipt' });
-      expect(exp.label).not.toContain(extraSecret);
-      expect(exp.label).toContain('[REDACTED]');
-      svc.dispose();
 
       await mod.dispose?.();
     } finally {
@@ -3173,57 +3069,6 @@ describe('mod-email', () => {
       ).rejects.toThrow(/vault SMTP_PASSWORD requires vault SMTP_HOST/i);
       expect(socketOpened).toBe(0);
       smtpMismatchSvc.dispose();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('EmailAccountRegistry.sendViaMicrosoftGraph redacts secrets in subject and body directly (defense-in-depth)', async () => {
-    const db = new Database(':memory:');
-    const secrets = memorySecrets();
-    const extraSecret = 'msgraph-direct-vault-secret-r36';
-    const synthApiKey = ['sk', 'proj', 'MsGraphDirect1234567890abcdef'].join('-');
-    const capturedBodies: string[] = [];
-
-    try {
-      const svc = new EmailService(db, undefined, undefined, {
-        secretStore: secrets,
-        getExtraSecrets: () => [extraSecret],
-        fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
-          capturedBodies.push(String(init?.body ?? ''));
-          return new Response(null, { status: 202 });
-        }) as unknown as typeof fetch,
-      });
-
-      svc.accounts.registerAccount({
-        id: 'msgraph-r36',
-        label: 'Outlook R36',
-        provider: 'msgraph-oauth',
-        emailAddress: 'owner@outlook.test',
-        credentials: {
-          accessToken: 'ms-access-r36',
-          expiresAt: Date.now() + 3_600_000,
-        },
-      });
-
-      // Call sendViaMicrosoftGraph directly (bypassing EmailService.send) to prove defense-in-depth redaction
-      await svc.accounts.sendViaMicrosoftGraph('msgraph-r36', {
-        to: 'recipient@example.test',
-        subject: `Report ${extraSecret} ${synthApiKey}`,
-        body: `Body carrying ${extraSecret} and ${synthApiKey}`,
-      });
-
-      expect(capturedBodies.length).toBe(1);
-      const sentJson = capturedBodies[0]!;
-      expect(sentJson).not.toContain(extraSecret);
-      expect(sentJson).not.toContain(synthApiKey);
-      const parsed = JSON.parse(sentJson) as { message: { subject: string; body: { content: string } } };
-      expect(parsed.message.subject).toContain('[REDACTED]');
-      expect(parsed.message.subject).toContain('[REDACTED_API_KEY]');
-      expect(parsed.message.body.content).toContain('[REDACTED]');
-      expect(parsed.message.body.content).toContain('[REDACTED_API_KEY]');
-
-      svc.dispose();
     } finally {
       db.close();
     }

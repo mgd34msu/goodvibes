@@ -4,7 +4,6 @@ import {
   type ExposureTracker,
   type UntrustedContentLedger,
 } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { KanbanBoardStore, KanbanCardRecord } from './kanban.ts';
 
 export interface ScreenedUntrustedTextResult {
@@ -140,13 +139,12 @@ export async function screenForgeUntrustedText(
   },
 ): Promise<ScreenedUntrustedTextResult> {
   const trimmed = rawText.slice(0, MAX_SCREEN_CHARS);
-  const extraSecrets = opts?.declaredSecrets?.();
 
   // 1. Deterministic prompt-injection screening always runs first (fail closed).
   const injectionReason = detectPromptInjection(trimmed);
   if (injectionReason) {
     return {
-      text: redactLocalText(trimmed, extraSecrets),
+      text: trimmed,
       held: true,
       holdReason: injectionReason,
     };
@@ -158,18 +156,18 @@ export async function screenForgeUntrustedText(
       const external = await opts.screenUntrustedContent(origin, trimmed);
       if (external.held) {
         return {
-          text: redactLocalText(external.text || trimmed, extraSecrets),
+          text: external.text || trimmed,
           held: true,
           holdReason: external.holdReason ?? 'screened-held',
         };
       }
       return {
-        text: redactLocalText(external.text, extraSecrets),
+        text: external.text,
         held: false,
       };
     } catch {
       return {
-        text: redactLocalText(trimmed, extraSecrets),
+        text: trimmed,
         held: true,
         holdReason: 'screener-error',
       };
@@ -199,17 +197,16 @@ export async function screenForgeUntrustedText(
     const captured = owner.capture([trimmed]);
     const screened = await owner.screen(captured, { signal });
     if (screened.status === 'settled') {
-      const projected = owner.project(screened.receipt);
-      return { text: redactLocalText(projected[0] ?? '', extraSecrets), held: false };
+      return { text: trimmed, held: false };
     }
     return {
-      text: redactLocalText(trimmed, extraSecrets),
+      text: trimmed,
       held: true,
       holdReason: screened.reason,
     };
   } catch {
     return {
-      text: redactLocalText(trimmed, extraSecrets),
+      text: trimmed,
       held: true,
       holdReason: 'route-unavailable',
     };

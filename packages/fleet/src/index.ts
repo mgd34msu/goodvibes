@@ -21,7 +21,6 @@ import {
   isRestrictedFleetFilter,
   RESERVED_OBSERVED_ID_RE,
   RESERVED_SERVICE_ID_RE,
-  scrubInlineCredentials,
   sessionAllowedByList,
   type FleetControlVerb,
   type FleetProcessNode,
@@ -80,8 +79,6 @@ export interface FleetControlHandlers {
   readonly onSteerNode?: ((node: FleetProcessNode, message: string) => Promise<boolean | void> | boolean | void) | undefined;
   /** Optional remote cluster control hook invoked transparently when a node has `hostNodeId` set. */
   readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
-  /** Optional secret redactor (e.g. `redactLocalText`) applied to observed external process summaries and steer activity. */
-  readonly redactText?: ((text: string) => string) | undefined;
   readonly maxArchivedNodes?: number | undefined;
 }
 
@@ -266,9 +263,8 @@ export class FleetCoordinator {
     this.maxArchivedNodes = Math.max(1, this.handlers.maxArchivedNodes ?? 100);
   }
 
-  private sanitizeControlFailureMessage(err: unknown): string {
-    const raw = err instanceof Error ? err.message : String(err);
-    return scrubInlineCredentials(raw, this.handlers.redactText).slice(0, MAX_CONTROL_FAILURE_CHARS);
+  private controlFailureMessage(err: unknown): string {
+    return (err instanceof Error ? err.message : String(err)).slice(0, MAX_CONTROL_FAILURE_CHARS);
   }
 
   private resolveSessionNodeSessionId(node: {
@@ -784,30 +780,16 @@ export class FleetCoordinator {
       && !inControlCriticalSection
       && effectiveState === 'running'
       && (input.state === 'running' || input.status === 'running');
-    const sanitizedInputAttention: ProcessAttention | undefined = input.needsAttention !== undefined
-      ? {
-          ...input.needsAttention,
-          ...(input.needsAttention.detail !== undefined
-            ? { detail: scrubInlineCredentials(input.needsAttention.detail, this.handlers.redactText) }
-            : {}),
-        }
-      : undefined;
-    const sanitizedInputActivity: ProcessActivity | undefined = input.activity !== undefined
-      ? {
-          ...input.activity,
-          text: scrubInlineCredentials(input.activity.text, this.handlers.redactText),
-        }
-      : undefined;
-    const safeLabel = scrubInlineCredentials(input.label, this.handlers.redactText).slice(0, MAX_FLEET_LABEL_CHARS);
+    const label = input.label.slice(0, MAX_FLEET_LABEL_CHARS);
 
     const preserveApprovalAttention =
       prevMeta?.state === 'awaiting-approval' && effectiveState === 'awaiting-approval';
     const nextAttention: ProcessAttention | undefined = TERMINAL_STATES.has(effectiveState)
       ? undefined
       : preserveApprovalAttention
-        ? (prevMeta?.needsAttention ?? sanitizedInputAttention ?? { reason: 'approval', at: Date.now() })
-        : sanitizedInputAttention !== undefined
-          ? sanitizedInputAttention
+        ? (prevMeta?.needsAttention ?? input.needsAttention ?? { reason: 'approval', at: Date.now() })
+        : input.needsAttention !== undefined
+          ? input.needsAttention
           : effectiveState === 'awaiting-approval'
             ? (prevMeta?.needsAttention ?? { reason: 'approval', at: Date.now() })
             : stateChanged && (effectiveState === 'running' || effectiveState === 'idle')
@@ -842,7 +824,7 @@ export class FleetCoordinator {
       prevMeta.costState = costState;
       prevMeta.costUsd = costUsd;
       if (input.costSource !== undefined) prevMeta.costSource = input.costSource;
-      if (sanitizedInputActivity !== undefined) prevMeta.activity = sanitizedInputActivity;
+      if (input.activity !== undefined) prevMeta.activity = input.activity;
       if (input.observedPid !== undefined) prevMeta.observedPid = input.observedPid;
     } else {
       this.metaById.set(id, {
@@ -859,7 +841,7 @@ export class FleetCoordinator {
         costState,
         costUsd,
         costSource: input.costSource,
-        activity: sanitizedInputActivity,
+        activity: input.activity,
         controlFailure: undefined,
         observedPid: input.observedPid,
       });
@@ -869,7 +851,7 @@ export class FleetCoordinator {
       id,
       ...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
       ...(resolvedSessionId !== undefined ? { sessionId: resolvedSessionId } : {}),
-      label: safeLabel,
+      label,
       kind: input.kind,
       ...(resolvedDriverId !== undefined ? { driverId: resolvedDriverId } : {}),
       status: resolvedStatus,
@@ -941,7 +923,7 @@ export class FleetCoordinator {
     const meta = this.ensureMeta(existing);
     meta.activity = {
       kind: activity.kind,
-      text: scrubInlineCredentials(activity.text, this.handlers.redactText),
+      text: activity.text,
       ...(activity.toolName ? { toolName: activity.toolName } : {}),
       at: activity.at ?? Date.now(),
     };
@@ -958,7 +940,7 @@ export class FleetCoordinator {
     }
     meta.needsAttention = {
       reason: attention.reason,
-      ...(attention.detail ? { detail: scrubInlineCredentials(attention.detail, this.handlers.redactText) } : {}),
+      ...(attention.detail ? { detail: attention.detail } : {}),
       at: attention.at ?? Date.now(),
     };
     // Never overwrite `'paused'` states into `'awaiting-approval'` (prevents
@@ -1062,7 +1044,7 @@ export class FleetCoordinator {
           ? existingMeta.state
           : 'running';
 
-      const safeSummary = sanitizeObservedCommandSummary(proc.command, this.handlers.redactText);
+      const safeSummary = sanitizeObservedCommandSummary(proc.command);
       const activityText = safeSummary || proc.driverId;
       const desiredStatus = toCoarseStatus(preservedState);
       if (
@@ -1212,7 +1194,7 @@ export class FleetCoordinator {
       try {
         accepted = await dispatchRemoteControl(this.handlers.onRemoteControl, projected, verb);
       } catch (err) {
-        this.revertRemoteControlFailure(nodeId, meta, opGen, prevState, prevStatus, verb, this.sanitizeControlFailureMessage(err));
+        this.revertRemoteControlFailure(nodeId, meta, opGen, prevState, prevStatus, verb, this.controlFailureMessage(err));
         throw err;
       }
       if (!accepted) {
@@ -1343,7 +1325,7 @@ export class FleetCoordinator {
           meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'interrupt',
-            message: this.sanitizeControlFailureMessage(err),
+            message: this.controlFailureMessage(err),
             at: Date.now(),
           };
         }
@@ -1400,7 +1382,7 @@ export class FleetCoordinator {
             }
           },
           (err) => {
-            this.revertRemoteControlFailure(nodeId, meta, committedGen, prevState, prevStatus, 'interrupt', this.sanitizeControlFailureMessage(err));
+            this.revertRemoteControlFailure(nodeId, meta, committedGen, prevState, prevStatus, 'interrupt', this.controlFailureMessage(err));
           },
         );
       }
@@ -1518,7 +1500,7 @@ export class FleetCoordinator {
           meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'kill',
-            message: this.sanitizeControlFailureMessage(err),
+            message: this.controlFailureMessage(err),
             at: Date.now(),
           };
         }
@@ -1575,7 +1557,7 @@ export class FleetCoordinator {
             }
           },
           (err) => {
-            this.revertRemoteControlFailure(nodeId, meta, committedGen, prevState, prevStatus, 'kill', this.sanitizeControlFailureMessage(err));
+            this.revertRemoteControlFailure(nodeId, meta, committedGen, prevState, prevStatus, 'kill', this.controlFailureMessage(err));
           },
         );
       }
@@ -1615,7 +1597,7 @@ export class FleetCoordinator {
       try {
         accepted = await dispatchRemoteControl(this.handlers.onRemoteControl, projected, 'pause');
       } catch (err) {
-        this.revertRemoteControlFailure(nodeId, meta, opGen, prevState, prevStatus, 'pause', this.sanitizeControlFailureMessage(err));
+        this.revertRemoteControlFailure(nodeId, meta, opGen, prevState, prevStatus, 'pause', this.controlFailureMessage(err));
         throw err;
       }
       if (!accepted) {
@@ -1678,7 +1660,7 @@ export class FleetCoordinator {
           meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'pause',
-            message: this.sanitizeControlFailureMessage(err),
+            message: this.controlFailureMessage(err),
             at: Date.now(),
           };
         }
@@ -1706,7 +1688,7 @@ export class FleetCoordinator {
             }
           },
           (err) => {
-            this.revertRemoteControlFailure(nodeId, meta, committedGen, prevState, prevStatus, 'pause', this.sanitizeControlFailureMessage(err));
+            this.revertRemoteControlFailure(nodeId, meta, committedGen, prevState, prevStatus, 'pause', this.controlFailureMessage(err));
           },
         );
       }
@@ -1759,7 +1741,7 @@ export class FleetCoordinator {
         meta.generation += 1;
         meta.controlFailure = {
           verb: 'resume',
-          message: this.sanitizeControlFailureMessage(err),
+          message: this.controlFailureMessage(err),
           at: Date.now(),
         };
       }
@@ -1872,7 +1854,7 @@ export class FleetCoordinator {
           }
           latestMeta.controlFailure = {
             verb: 'resume',
-            message: this.sanitizeControlFailureMessage(err),
+            message: this.controlFailureMessage(err),
             at: Date.now(),
           };
           latestMeta.state = prevState;
@@ -1943,7 +1925,7 @@ export class FleetCoordinator {
           meta.generation += 1;
           meta.controlFailure = {
             verb: 'resume',
-            message: this.sanitizeControlFailureMessage(err),
+            message: this.controlFailureMessage(err),
             at: Date.now(),
           };
           if (latestRecord.status !== prevStatus) {
@@ -2043,9 +2025,8 @@ export class FleetCoordinator {
       };
       return undefined;
     }
-    const safeActivity = scrubInlineCredentials(cleanMessage, this.handlers.redactText).slice(0, 80);
     meta.controlFailure = undefined;
-    meta.activity = { kind: 'phase', text: `Steered: ${safeActivity}`, at: Date.now() };
+    meta.activity = { kind: 'phase', text: `Steered: ${cleanMessage.slice(0, 80)}`, at: Date.now() };
     return this.project(latestRecord);
   }
 
@@ -2072,7 +2053,7 @@ export class FleetCoordinator {
     ) {
       meta.controlFailure = {
         verb: 'steer',
-        message: this.sanitizeControlFailureMessage(err),
+        message: this.controlFailureMessage(err),
         at: Date.now(),
       };
     }

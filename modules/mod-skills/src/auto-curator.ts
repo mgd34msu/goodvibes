@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { EventEnvelope, ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 
 export type SkillProposalStatus = 'proposed' | 'promoted' | 'rejected';
@@ -55,7 +54,6 @@ export interface CurateFromTurnInput {
 }
 
 export interface SkillAutoCuratorOptions {
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
@@ -81,51 +79,6 @@ const MAX_PROPOSAL_BODY_CHARS = 32_768;
 const MAX_PROPOSAL_NAME_CHARS = 96;
 const MAX_PROPOSAL_DESC_CHARS = 240;
 const MIN_CURATABLE_CONTENT_CHARS = 24;
-
-/**
- * Extra defense-in-depth credential-literal patterns scrubbed in addition to `redactLocalText`.
- * Ensures no raw tokens, inline credential assignments, or env exports persist in `mod_skill_proposals`.
- */
-const EXTRA_CREDENTIAL_SCRUB_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly replacement: string }> = [
-  {
-    re: /\b(export\s+[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|PAT|CREDENTIAL)[A-Z0-9_]*\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n]+)/gi,
-    replacement: '$1[REDACTED_SECRET]',
-  },
-  {
-    re: /((?:token|secret|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|webhook[_-]?secret|client[_-]?secret|pat)\s*[:=]\s*)(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s,;'"\r\n]{4,})/gi,
-    replacement: '$1[REDACTED_SECRET]',
-  },
-  {
-    re: /(?<![A-Za-z0-9])(?:xox[baprs]|xapp)-[A-Za-z0-9-]{12,}(?![A-Za-z0-9-])/g,
-    replacement: '[REDACTED_SLACK_TOKEN]',
-  },
-  {
-    re: /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g,
-    replacement: '[REDACTED_GITHUB_TOKEN]',
-  },
-  {
-    re: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])/g,
-    replacement: '[REDACTED_AWS_KEY]',
-  },
-  {
-    re: /\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*/gi,
-    replacement: '$1[REDACTED_BEARER]',
-  },
-  {
-    re: /\b(Basic\s+)[A-Za-z0-9+/]{8,}=*/gi,
-    replacement: '$1[REDACTED_BASIC]',
-  },
-];
-
-export function scrubSkillProposalText(rawText: string, extraSecrets?: readonly string[]): string {
-  let scrubbed = redactLocalText(rawText, extraSecrets);
-  for (const rule of EXTRA_CREDENTIAL_SCRUB_PATTERNS) {
-    scrubbed = scrubbed.replace(rule.re, rule.replacement);
-  }
-  // Re-run redactLocalText to ensure zero residual literals after regex normalization
-  scrubbed = redactLocalText(scrubbed, extraSecrets);
-  return scrubbed;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -154,12 +107,12 @@ function rowToProposal(row: RawSkillProposalRow): SkillProposalRecord {
 }
 
 function deriveProposalMetadata(
-  scrubbedContent: string,
+  content: string,
   turnId?: string,
   suggestedName?: string,
   suggestedDescription?: string,
 ): { readonly name: string; readonly description: string; readonly body: string } {
-  const lines = scrubbedContent.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const headingLine = lines.find((l) => /^#{1,3}\s+\S/.test(l))?.replace(/^#{1,3}\s+/, '').trim();
   const rawName = (suggestedName?.trim() || headingLine || `curated-skill-${(turnId ?? randomUUID().slice(0, 8))}`)
     .toLowerCase()
@@ -174,7 +127,7 @@ function deriveProposalMetadata(
     '',
     '<!-- Auto-curated skill proposal; requires explicit owner review before activation. -->',
     '',
-    scrubbedContent.trim(),
+    content.trim(),
   ].join('\n').slice(0, MAX_PROPOSAL_BODY_CHARS);
   return { name: rawName, description, body };
 }
@@ -197,7 +150,7 @@ export class SkillAutoCurator {
 
   /**
    * Generate and persist a strictly quarantined `status = 'proposed'` draft from a completed turn.
-   * NEVER auto-activates into `mod_skills`, and unconditionally scrubs all secrets & credentials.
+   * NEVER auto-activates into `mod_skills`.
    */
   curateFromTurn(input: CurateFromTurnInput): SkillProposalRecord | null {
     const sessionId = input.sessionId.trim();
@@ -205,26 +158,12 @@ export class SkillAutoCurator {
     const rawContent = input.content.trim();
     if (rawContent.length < MIN_CURATABLE_CONTENT_CHARS) return null;
 
-    const extraSecrets = this.options?.getExtraSecrets?.();
-    const scrubbedContent = scrubSkillProposalText(rawContent, extraSecrets);
-    const scrubbedSuggestedName = input.suggestedName
-      ? scrubSkillProposalText(input.suggestedName, extraSecrets)
-      : undefined;
-    const scrubbedSuggestedDesc = input.suggestedDescription
-      ? scrubSkillProposalText(input.suggestedDescription, extraSecrets)
-      : undefined;
-
     const { name, description, body } = deriveProposalMetadata(
-      scrubbedContent,
+      rawContent,
       input.turnId,
-      scrubbedSuggestedName,
-      scrubbedSuggestedDesc,
+      input.suggestedName,
+      input.suggestedDescription,
     );
-
-    // Final invariant check: never persist unredacted local secrets
-    const safeName = scrubSkillProposalText(name, extraSecrets).slice(0, MAX_PROPOSAL_NAME_CHARS) || 'curated-skill';
-    const safeDesc = scrubSkillProposalText(description, extraSecrets).slice(0, MAX_PROPOSAL_DESC_CHARS);
-    const safeBody = scrubSkillProposalText(body, extraSecrets).slice(0, MAX_PROPOSAL_BODY_CHARS);
 
     const nonOwner = Boolean(this.options?.isNonOwnerSession?.(sessionId));
     const sourceExposed = Boolean(input.exposed || this.options?.isSessionExposed?.(sessionId) || nonOwner);
@@ -237,9 +176,9 @@ export class SkillAutoCurator {
 
     const record: SkillProposalRecord = {
       id,
-      name: safeName,
-      description: safeDesc,
-      body: safeBody,
+      name,
+      description,
+      body,
       status: 'proposed',
       sourceSessionId: sessionId,
       sourceTurnId: input.turnId?.trim() || null,
@@ -350,10 +289,9 @@ export class SkillAutoCurator {
     if (this.options?.isNonOwnerCaller?.()) {
       throw new Error('Refused skills.promoteProposal: only the local owner may promote auto-curated skill proposals.');
     }
-    const extraSecrets = this.options?.getExtraSecrets?.();
     const wantApproved = Boolean(input.approveAndEnable);
     const now = this.nowFn();
-    const safeReason = input.reason?.trim() ? scrubSkillProposalText(input.reason.trim(), extraSecrets).slice(0, 500) : null;
+    const safeReason = input.reason?.trim().slice(0, 500) || null;
 
     if (this.db) {
       this.db.exec('BEGIN IMMEDIATE');
@@ -366,12 +304,12 @@ export class SkillAutoCurator {
           throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}" and cannot be promoted.`);
         }
 
-        const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets).trim();
+        const finalName = (input.name ?? existing.name).trim();
         if (!finalName) {
           throw new Error('Skill name cannot be empty or whitespace-only.');
         }
-        const finalDesc = scrubSkillProposalText((input.description ?? existing.description).trim(), extraSecrets);
-        const finalBody = scrubSkillProposalText(existing.body, extraSecrets);
+        const finalDesc = (input.description ?? existing.description).trim();
+        const finalBody = existing.body;
 
         const cas = this.db.query(
           `UPDATE mod_skill_proposals
@@ -419,12 +357,12 @@ export class SkillAutoCurator {
       throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}" and cannot be promoted.`);
     }
 
-    const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets).trim();
+    const finalName = (input.name ?? existing.name).trim();
     if (!finalName) {
       throw new Error('Skill name cannot be empty or whitespace-only.');
     }
-    const finalDesc = scrubSkillProposalText((input.description ?? existing.description).trim(), extraSecrets);
-    const finalBody = scrubSkillProposalText(existing.body, extraSecrets);
+    const finalDesc = (input.description ?? existing.description).trim();
+    const finalBody = existing.body;
 
     const createdSkill = target.upsertSkill({
       name: finalName,
@@ -460,8 +398,7 @@ export class SkillAutoCurator {
       throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}".`);
     }
     const now = this.nowFn();
-    const extraSecrets = this.options?.getExtraSecrets?.();
-    const safeReason = input.reason?.trim() ? scrubSkillProposalText(input.reason.trim(), extraSecrets).slice(0, 500) : null;
+    const safeReason = input.reason?.trim().slice(0, 500) || null;
     const updated: SkillProposalRecord = {
       ...existing,
       status: 'rejected',
@@ -514,8 +451,6 @@ export function wireSkillAutoCurator(
     const ev = envelope.event;
     const sessionId = ev.sessionId.trim();
     if (!sessionId || ev.content.trim().length < MIN_CURATABLE_CONTENT_CHARS) return;
-    const extraSecrets = deps.options?.getExtraSecrets?.();
-    const preScrubbed = scrubSkillProposalText(ev.content, extraSecrets).slice(0, MAX_PROPOSAL_BODY_CHARS);
     const nonOwner = Boolean(deps.options?.isNonOwnerSession?.(sessionId));
     const exposed = Boolean(deps.options?.isSessionExposed?.(sessionId) || nonOwner);
     const tainted = Boolean(deps.options?.isSessionTainted?.(sessionId) || exposed);
@@ -523,7 +458,7 @@ export function wireSkillAutoCurator(
       sessionId,
       turnId: ev.turnId,
       assistantMessageId: ev.assistantMessageId,
-      content: preScrubbed,
+      content: ev.content.slice(0, MAX_PROPOSAL_BODY_CHARS),
       exposed,
       tainted,
     };

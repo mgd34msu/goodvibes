@@ -18,9 +18,6 @@
       "path": "../../packages/policy"
     },
     {
-      "path": "../../packages/redaction"
-    },
-    {
       "path": "../../packages/sandbox"
     }
   ]

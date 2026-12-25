@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   pinnedHttpRequestAnyAddress,
@@ -98,7 +97,6 @@ export class BrowserController {
   private configuredCdpBaseUrl?: string | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   private readonly taintLedger?: BrowserTaintLedgerPort | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
@@ -114,7 +112,6 @@ export class BrowserController {
       readonly cdpBaseUrl?: string | undefined;
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-      readonly secretValuesProvider?: (() => readonly string[]) | undefined;
       readonly taintLedger?: BrowserTaintLedgerPort | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       /** Whether a session's level runs an action without asking the user or the decision model. */
@@ -133,7 +130,6 @@ export class BrowserController {
     this.configuredCdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
     this.secretResolver = options?.secretResolver;
     this.secretResolverAsync = options?.secretResolverAsync;
-    this.secretValuesProvider = options?.secretValuesProvider;
     this.taintLedger = options?.taintLedger;
     this.judgmentPort = options?.judgmentPort;
     this.runsWithoutAsking = options?.runsWithoutAsking;
@@ -142,7 +138,6 @@ export class BrowserController {
     this.guard = options?.cardFieldGuard ?? new DefaultCardFieldGuard();
     this.chromiumManager = options?.chromiumManager ?? new ManagedChromiumManager({
       fetchImpl: this.fetchImpl as typeof fetch,
-      ...(this.secretValuesProvider ? { extraSecrets: this.secretValuesProvider } : {}),
       ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
       ...(options?.isNeverRun ? { isNeverRun: options.isNeverRun } : {}),
     });
@@ -208,8 +203,7 @@ export class BrowserController {
     const clean = new URL(url.toString());
     clean.username = '';
     clean.password = '';
-    const redacted = redactLocalText(clean.toString(), this.secretValuesProvider?.());
-    return this.guard.redact(redacted, sessionId);
+    return this.guard.redact(clean.toString(), sessionId);
   }
 
   private resolveInternalSelector(pageId: string, ctrl: BrowserControlSnapshot): string {
@@ -497,9 +491,9 @@ export class BrowserController {
     return pageSessionId;
   }
 
+  /** Hides the stored keys and card data that GoodVibes itself filled into the page, and nothing else. */
   private scrubForPage(text: string, pageId: string, sessionId?: string): string {
-    let out = redactLocalText(text, this.secretValuesProvider?.());
-    out = this.guard.redact(out, sessionId, pageId);
+    let out = this.guard.redact(text, sessionId, pageId);
     const armedSids = this.armedSessionsByPage.get(pageId);
     if (armedSids) {
       for (const sid of armedSids) {
@@ -513,7 +507,6 @@ export class BrowserController {
     return this.chromiumManager.launch({
       ...options,
       judgmentPort: this.judgmentPort?.(),
-      ...(this.secretValuesProvider && !options?.extraSecrets ? { extraSecrets: this.secretValuesProvider } : {}),
     });
   }
 
@@ -534,7 +527,7 @@ export class BrowserController {
       this.browserStartFailure = null;
     } catch (err) {
       if (gen !== this.clearGen) return;
-      const reason = redactLocalText(err instanceof Error ? err.message : String(err), this.secretValuesProvider?.());
+      const reason = err instanceof Error ? err.message : String(err);
       this.browserStartFailure = { reason, at: Date.now() };
     }
   }
@@ -662,7 +655,6 @@ export class BrowserController {
       fetchImpl: this.fetchImpl,
       secretResolver: this.secretResolver,
       secretResolverAsync: this.secretResolverAsync,
-      secretValuesProvider: this.secretValuesProvider,
       judgmentPort: this.judgmentPort,
       runsWithoutAsking: this.runsWithoutAsking,
       dnsLookupFn: this.dnsLookupFn,
@@ -759,10 +751,6 @@ export class BrowserController {
           : `Refused browser access to page "${pageId}": unowned operator page cannot be accessed by a session-scoped caller.`,
       );
     }
-  }
-
-  redactActivityText(text: string): string {
-    return redactLocalText(text, this.secretValuesProvider?.());
   }
 
   /** Capture a ref-indexed interactive control tree (`e1`, `e2`, ...), scrubbed via `CardFieldGuard`. */

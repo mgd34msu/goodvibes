@@ -1,7 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import {
   changedFinalAcceptancePolicy,
@@ -106,10 +105,10 @@ export class ContractEngine {
     readonly maxFixRounds?: number | undefined;
   }): WorkContractRecord {
     const id = `ctr_${randomUUID().slice(0, 10)}`;
-    const title = redactLocalText(input.title.trim());
-    const goal = redactLocalText(input.goal.trim());
+    const title = input.title.trim();
+    const goal = input.goal.trim();
     if (!title || !goal) throw new Error('Contract title and goal are required');
-    const criteria = (input.criteria ?? []).map((c) => redactLocalText(c.trim())).filter(Boolean);
+    const criteria = (input.criteria ?? []).map((c) => c.trim()).filter(Boolean);
     const expectedArtifacts = [...new Set((input.expectedArtifacts ?? []).map((p) => p.trim()).filter(Boolean))];
     const structuredCriteria: StructuredCriterion[] = criteria.map((text, idx) => ({
       id: `crit_${idx + 1}`,
@@ -256,7 +255,7 @@ export class ContractEngine {
   }): ContractAmendmentRecord {
     const dropSet = new Set(input.dropIds ?? []);
     const amendmentId = `amd_${randomUUID().slice(0, 10)}`;
-    const safeInstruction = redactLocalText(input.instruction.trim());
+    const instruction = input.instruction.trim();
 
     return this.db.transaction(() => {
       const currentRow = this.db.query<RawContractRow, [string]>(
@@ -287,7 +286,7 @@ export class ContractEngine {
         const hasReword = input.reword !== undefined && Object.prototype.hasOwnProperty.call(input.reword, crit.id);
         const reworded = hasReword ? input.reword[crit.id] : undefined;
         if (typeof reworded === 'string') {
-          const clean = redactLocalText(reworded.trim());
+          const clean = reworded.trim();
           if (clean && clean !== crit.text) {
             notes.push(`Reworded ${crit.id}: "${crit.text}" -> "${clean}"`);
             after.push({ ...crit, text: clean, origin: 'owner', status: 'unread' });
@@ -305,7 +304,7 @@ export class ContractEngine {
       }, 0) + 1;
       const usedIds = new Set(after.map((c) => c.id));
       for (const rawAdd of input.add ?? []) {
-        const clean = redactLocalText(rawAdd.trim());
+        const clean = rawAdd.trim();
         if (!clean) continue;
         while (usedIds.has(`crit_${nextIdx}`)) nextIdx += 1;
         const cid = `crit_${nextIdx++}`;
@@ -349,7 +348,7 @@ export class ContractEngine {
       `).run(
         amendmentId,
         input.contractId,
-        safeInstruction,
+        instruction,
         JSON.stringify(notes),
         JSON.stringify(before),
         JSON.stringify(after),
@@ -359,7 +358,7 @@ export class ContractEngine {
       return {
         id: amendmentId,
         contractId: input.contractId,
-        instruction: safeInstruction,
+        instruction,
         notes,
         beforeCriteria: before,
         afterCriteria: after,
@@ -413,7 +412,6 @@ export class ContractEngine {
     }
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
-    const safeReceipt = redactValue(input.receipt, 'local') as Record<string, unknown>;
     this.db.query(`
       INSERT INTO mod_contract_checks (
         id, contract_id, scope, target_id, result, policy_json, decision_ids_json, evidence_digest, receipt_json, created_at
@@ -428,10 +426,10 @@ export class ContractEngine {
       JSON.stringify(input.policy),
       JSON.stringify(input.decisionIds),
       input.evidenceDigest ?? null,
-      JSON.stringify(safeReceipt),
+      JSON.stringify(input.receipt),
       createdAt,
     );
-    return { ...input, receipt: safeReceipt, id, createdAt };
+    return { ...input, id, createdAt };
   }
 
   listChecks(contractId: string, limit = 50): ContractCheckReceipt[] {
@@ -530,7 +528,7 @@ export class ContractEngine {
       throw new Error(`Contract "${input.contractId}" is already completed and cannot add tasks`);
     }
     const id = `tsk_${randomUUID().slice(0, 10)}`;
-    const title = redactLocalText(input.title.trim());
+    const title = input.title.trim();
     if (!title) throw new Error('Task title cannot be empty');
     const dependsOn = [...new Set((input.dependsOn ?? []).map((d) => d.trim()).filter(Boolean))];
     const now = Date.now();
@@ -553,9 +551,8 @@ export class ContractEngine {
       'SELECT t.contract_id, c.status FROM mod_contract_tasks t JOIN mod_contracts c ON c.id = t.contract_id WHERE t.id = ?',
     ).get(input.taskId);
     if (!row || isTerminalContractStatus(row.status)) return false;
-    const safeEvidence = input.evidence !== undefined ? redactLocalText(input.evidence) : null;
     return this.db.query('UPDATE mod_contract_tasks SET status = ?, evidence = COALESCE(?, evidence), updated_at = ? WHERE id = ?')
-      .run(input.status, safeEvidence, Date.now(), input.taskId).changes > 0;
+      .run(input.status, input.evidence ?? null, Date.now(), input.taskId).changes > 0;
   }
 
 
@@ -703,10 +700,10 @@ export class ContractEngine {
             verified_head_sha = NULL
         WHERE id = ? AND contract_id = ?
       `).run(
-        patch?.summary !== undefined ? redactLocalText(patch.summary) : null,
-        patch?.answer !== undefined ? redactLocalText(patch.answer) : null,
-        patch?.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
-        patch?.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
+        patch?.summary ?? null,
+        patch?.answer ?? null,
+        patch?.diffStat ?? null,
+        patch?.unifiedDiff ?? null,
         attemptId,
         contractId,
       );
@@ -728,7 +725,7 @@ export class ContractEngine {
       const row = this.db.query<{ contract_id: string }, [string, string]>(`
         UPDATE mod_contract_attempts SET verification_status = 'failed', verified_head_sha = NULL, summary = ?
         WHERE id = ? AND verification_status = 'pending' RETURNING contract_id
-      `).get(redactLocalText(why).slice(0, 600), attemptId);
+      `).get(why.slice(0, 600), attemptId);
       if (!row) return false;
       settleContract(this.db, row.contract_id, 'stopped');
       this.bumpAttemptEpoch(attemptId);
@@ -849,7 +846,6 @@ export class ContractEngine {
       getAttemptBySession: (sessionId) => this.getAttemptBySession(sessionId),
       updateAttempt: (attemptId, patch) => this.updateAttempt(attemptId, patch),
       isExpectedLaunchSession: (sessionId, now) => this.attempts.isExpectedLaunchSession(sessionId, now),
-      sanitizePostTurnForBuffer: (input) => this.attempts.sanitizePostTurnForBuffer(input),
       isOsContainmentRequired: () => this.isOsContainmentRequired(),
       getAttemptEpoch: (attemptId) => this.getAttemptEpoch(attemptId),
       bumpAttemptEpoch: (attemptId) => this.bumpAttemptEpoch(attemptId),

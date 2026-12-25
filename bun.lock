@@ -227,7 +227,6 @@
       "version": "4.2.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -238,7 +237,6 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/forge-github": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -360,7 +358,6 @@
         "@goodvibes/judgment": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/policy": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -426,7 +423,6 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -437,7 +433,6 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/policy": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -447,7 +442,6 @@
       "version": "4.2.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -468,7 +462,6 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -478,7 +471,6 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -499,7 +491,6 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -510,7 +501,6 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -768,7 +758,6 @@
       "version": "4.2.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },

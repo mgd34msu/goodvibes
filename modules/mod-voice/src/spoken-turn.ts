@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
 
 /**
  * Streaming spoken-turn pipeline lifted from v3 `platform/voice/spoken-turn/`:
  * - `StreamingCodeFenceFilter`: strips ``` fenced code blocks across streaming chunk boundaries
  * - `stripMarkdownForSpeech`: turns headings, links, bold/italic, tables, and inline code into natural speech
- * - `TtsTextChunker`: accumulates streaming deltas, flushes clean sentence chunks, and scrubs secrets BEFORE TTS
+ * - `TtsTextChunker`: accumulates streaming deltas and flushes clean sentence chunks
  * - `StreamingVoiceSessionManager`: bounded 2-slot synthesis pipeline with immediate `interrupt()` (barge-in)
  */
 
@@ -89,36 +88,22 @@ export function stripMarkdownForSpeech(raw: string): string {
 
 export class TtsTextChunker {
   private readonly fenceFilter = new StreamingCodeFenceFilter();
-  private readonly scrubber: StreamingSecretScrubber;
   private buffer = '';
-
-  constructor(private readonly extraSecrets?: () => readonly string[]) {
-    this.scrubber = new StreamingSecretScrubber({
-      ...(extraSecrets ? { getSecretValues: extraSecrets } : {}),
-    });
-  }
 
   push(delta: string): string[] {
     const filtered = this.fenceFilter.push(delta);
     if (!filtered) return [];
-    const safe = this.scrubber.push(filtered);
-    if (!safe) return [];
-    this.buffer += safe;
+    this.buffer += filtered;
     return this.extractChunks(false);
   }
 
   flush(): string[] {
-    const tail = this.fenceFilter.flush();
-    const safeTail = tail ? this.scrubber.push(tail) : '';
-    const flushed = this.scrubber.flush();
-    this.buffer += safeTail + flushed;
+    this.buffer += this.fenceFilter.flush();
     return this.extractChunks(true);
   }
 
   private extractChunks(final: boolean): string[] {
     const chunks: string[] = [];
-    // `this.buffer` receives only already-scrubbed safe prefixes from `StreamingSecretScrubber`,
-    // never mutating incomplete secrets or PEM blocks in place across chunk boundaries.
     const sentenceRe = final ? /[.!?](?:\s+|$)/ : /[.!?]\s+/;
     while (true) {
       const match = sentenceRe.exec(this.buffer);
@@ -126,7 +111,7 @@ export class TtsTextChunker {
         const endIdx = match.index + 1;
         const rawSentence = this.buffer.slice(0, endIdx);
         this.buffer = this.buffer.slice(match.index + match[0].length);
-        const clean = this.prepareForSpeech(rawSentence);
+        const clean = stripMarkdownForSpeech(rawSentence);
         if (clean) chunks.push(clean);
         continue;
       }
@@ -147,22 +132,18 @@ export class TtsTextChunker {
         if (idx === -1) break;
         const rawPart = this.buffer.slice(0, idx);
         this.buffer = this.buffer.slice(idx).trimStart();
-        const clean = this.prepareForSpeech(rawPart);
+        const clean = stripMarkdownForSpeech(rawPart);
         if (clean) chunks.push(clean);
         continue;
       }
       break;
     }
     if (final && this.buffer.trim()) {
-      const clean = this.prepareForSpeech(this.buffer);
+      const clean = stripMarkdownForSpeech(this.buffer);
       this.buffer = '';
       if (clean) chunks.push(clean);
     }
     return chunks;
-  }
-
-  private prepareForSpeech(alreadyScrubbed: string): string {
-    return redactLocalText(stripMarkdownForSpeech(alreadyScrubbed), this.extraSecrets?.());
   }
 }
 
@@ -287,7 +268,6 @@ export class StreamingVoiceSessionManager {
 
   constructor(
     private readonly synthesizeChunk: ChunkSynthesizerFn,
-    private readonly extraSecrets?: () => readonly string[],
     private readonly hooks?: {
       readonly assertActive?: (() => void) | undefined;
       readonly validateProvider?: ((provider: string | undefined) => string | undefined) | undefined;
@@ -327,7 +307,7 @@ export class StreamingVoiceSessionManager {
       turnId: requestedTurnId || id,
       ...(voice ? { voice } : {}),
       ...(provider ? { provider } : {}),
-      chunker: new TtsTextChunker(this.extraSecrets),
+      chunker: new TtsTextChunker(),
       chunks: [],
       pending: [],
       abortController: new AbortController(),

@@ -22,7 +22,7 @@ import {
   type ExposureTracker,
   type PolicyGate,
 } from '@goodvibes/policy';
-import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactValue } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
@@ -216,13 +216,9 @@ export function createDaemonChannelBridge(deps: {
 
   const deliverChannelReply = (entry: PendingChannelReply, rawText: string, turnId: string): void => {
     if (live.daemonStopped || sink.isClosed()) return;
-    const exportCtx = buildDefaultExportRedactionContext({
-      secretValues: secretValuesProvider(),
-      profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-    });
-    const safeReply = redactExportText(rawText, exportCtx).trim();
-    if (safeReply.length === 0) return;
-    const boundedReply = safeReply.length > 3_800 ? `${safeReply.slice(0, 3_797)}...` : safeReply;
+    const reply = rawText.trim();
+    if (reply.length === 0) return;
+    const boundedReply = reply.length > 3_800 ? `${reply.slice(0, 3_797)}...` : reply;
 
     if (entry.channelId.startsWith('plugin:')) {
       const pluginSelector = entry.channelId.slice('plugin:'.length).trim();
@@ -313,21 +309,10 @@ export function createDaemonChannelBridge(deps: {
     try {
       const captured = owner.capture([trimmed]);
       const screened = await owner.screen(captured, { signal: daemonShutdownAbort.signal });
-      if (screened.status === 'settled') {
-        const projected = owner.project(screened.receipt);
-        return { text: projected[0] ?? '', held: false };
-      }
-      return {
-        text: redactLocalText(trimmed, secretValuesProvider()),
-        held: true,
-        holdReason: screened.reason,
-      };
+      if (screened.status === 'settled') return { text: trimmed, held: false };
+      return { text: trimmed, held: true, holdReason: screened.reason };
     } catch {
-      return {
-        text: redactLocalText(trimmed, secretValuesProvider()),
-        held: true,
-        holdReason: 'route-unavailable',
-      };
+      return { text: trimmed, held: true, holdReason: 'route-unavailable' };
     } finally {
       await owner.close().catch(() => {});
     }
@@ -337,7 +322,6 @@ export function createDaemonChannelBridge(deps: {
     const remote = live.remoteAccessService;
     if (!remote || live.daemonStopped || sink.isClosed()) return;
     const exportCtx = buildDefaultExportRedactionContext({
-      secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
     const safeTitle = redactExportText(input.title, exportCtx);
@@ -373,7 +357,7 @@ export function createDaemonChannelBridge(deps: {
       project = undefined;
     }
     const checkDetails = checks && checks.length > 0
-      ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks, secretValuesProvider()) ?? '')
+      ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '')
       : '';
     const rawSummary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
     void (async () => {
@@ -416,7 +400,6 @@ export function createDaemonChannelBridge(deps: {
           watchId: target.id,
           failingChecks: projectedChecks,
           logs: summary,
-          extraSecrets: secretValuesProvider(),
           expectedPolicyRevision: target.policyRevision,
           ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
           ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
@@ -517,8 +500,7 @@ export function createDaemonChannelBridge(deps: {
     const outside = fromOutside ? await screenOutsideMessage(msg) : undefined;
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
     const text = outside?.text ?? msg.content;
-    const safeSender = outside?.sender
-      ?? (redactLocalText(msg.sender, secretValuesProvider()).replace(/[\r\n]+/g, ' ').trim() || 'you');
+    const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
     let targetSessionId: string | undefined;
     let isNewlyBoundSession = false;
     let wasAlreadyChannelBound = false;
@@ -561,7 +543,7 @@ export function createDaemonChannelBridge(deps: {
         project = undefined;
       }
       if (project) {
-        const channelTitle = redactLocalText(`Channel: ${safeSender.slice(0, 32)}`, secretValuesProvider());
+        const channelTitle = `Channel: ${safeSender.slice(0, 32)}`;
         try {
           await runPreSessionHooks({
             projectId: project.id,
@@ -893,10 +875,9 @@ export function createDaemonChannelBridge(deps: {
           if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
           const project = projectOfRule(outcome.rule) ?? eventProject;
           if (!project) continue;
-          const sanitizedRawPath = redactLocalText(
-            resolvedChangePath.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ').trim(),
-            secretValuesProvider(),
-          );
+          const sanitizedRawPath = resolvedChangePath
+            .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ')
+            .trim();
           const screenedPath = await screenUntrustedContent(`watcher-path:${ch.watcherId}`, sanitizedRawPath);
           if (
             live.daemonStopped
@@ -992,10 +973,8 @@ export function createDaemonChannelBridge(deps: {
       throw new Error('Daemon shutting down');
     }
     const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
-    const safeConvId = redactLocalText(
-      (req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
-      secretValuesProvider(),
-    ).slice(0, 64) || 'assist';
+    const safeConvId =
+      (req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 64) || 'assist';
     const haTitle = `Home Assistant: ${safeConvId}`;
     await runPreSessionHooks({
       projectId: project.id,
@@ -1158,21 +1137,17 @@ export function createDaemonChannelBridge(deps: {
         return;
       }
       if (ev.type === 'approval.requested') {
-        const safeApprovalSummary = redactLocalText(ev.approval.summary, secretValuesProvider());
         for (const fn of fleet.listNodes(false)) {
           if (fn.sessionId === ev.approval.sessionId) {
-            fleet.setAttention(fn.id, { reason: 'approval', detail: safeApprovalSummary });
+            fleet.setAttention(fn.id, { reason: 'approval', detail: ev.approval.summary });
           }
         }
       } else if (ev.type === 'approval.resolved') {
         const remainingApproval = sink.listApprovals(true).find((a) => a.sessionId === ev.approval.sessionId);
-        const safeRemainingSummary = remainingApproval
-          ? redactLocalText(remainingApproval.summary, secretValuesProvider())
-          : undefined;
         for (const fn of fleet.listNodes(false)) {
           if (fn.sessionId === ev.approval.sessionId) {
             if (remainingApproval) {
-              fleet.setAttention(fn.id, { reason: 'approval', detail: safeRemainingSummary });
+              fleet.setAttention(fn.id, { reason: 'approval', detail: remainingApproval.summary });
             } else {
               fleet.clearAttention(fn.id);
             }
@@ -1261,7 +1236,6 @@ export function createDaemonChannelBridge(deps: {
           });
         } else if (ev.type === 'turn.completed') {
           const exportCtx = buildDefaultExportRedactionContext({
-            secretValues: secretValuesProvider(),
             profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
           });
           const safeContent = redactExportText(ev.content, exportCtx).trim();
@@ -1277,7 +1251,6 @@ export function createDaemonChannelBridge(deps: {
           });
         } else if (ev.type === 'turn.failed') {
           const exportCtx = buildDefaultExportRedactionContext({
-            secretValues: secretValuesProvider(),
             profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
           });
           const safeError = redactExportText(ev.error.trim(), exportCtx).trim();

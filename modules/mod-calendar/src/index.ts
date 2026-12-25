@@ -5,7 +5,6 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -1301,7 +1300,6 @@ export class CalendarStore {
       readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly secretStore?: CalendarSecretStorePort | undefined;
-      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly exposure?: ExposureTracker | undefined;
@@ -1319,7 +1317,6 @@ export class CalendarStore {
       this.options?.secretStore,
       this.options?.fetchImpl ?? fetch,
       this.options?.dnsLookupFn,
-      this.options?.getExtraSecrets,
       this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync,
       this.disposeController.signal,
     );
@@ -1468,10 +1465,6 @@ export class CalendarStore {
     return envRes.value;
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
   /** The owner's time zone: the one in their profile, else that of this computer. */
   localTimeZone(): string {
     const zone = this.options?.getTimeZone?.()?.trim();
@@ -1517,7 +1510,7 @@ export class CalendarStore {
     const cleanSessionId = normalizeCalendarSessionId(sessionId);
     if (!cleanSessionId || !this.isVerifiedSession(cleanSessionId)) return;
     if (ev.untrustedExternal || ev.organizer) {
-      const origin = ev.organizer ? `calendar:${this.hideSecrets(ev.organizer)}` : `calendar:${ev.calendarId}`;
+      const origin = ev.organizer ? `calendar:${ev.organizer}` : `calendar:${ev.calendarId}`;
       this.options?.exposure?.record(cleanSessionId, 'calendar', origin);
       const taintText = [
         ev.title,
@@ -1526,17 +1519,8 @@ export class CalendarStore {
         ev.organizer,
         ...(ev.attendees ?? []).flatMap((a) => [a.name, a.email]),
       ].filter(Boolean).join('\n');
-      this.options?.taintLedger?.recordRead(cleanSessionId, 'calendar', origin, this.hideSecrets(taintText));
+      this.options?.taintLedger?.recordRead(cleanSessionId, 'calendar', origin, taintText);
     }
-  }
-
-  /** Text for a model to read, or written by one: without credentials and without the secrets stored in the vault. */
-  hideSecrets(text: string): string {
-    return redactLocalText(text, this.extraSecrets());
-  }
-
-  private storedCalendarId(calendarId: string | undefined): string {
-    return redactLocalText(calendarId?.trim() || 'primary', this.extraSecrets());
   }
 
   upsert(input: {
@@ -1574,7 +1558,7 @@ export class CalendarStore {
     }
     const id = input.id?.trim() || `cal_${randomUUID().slice(0, 10)}`;
     if (/[\r\n\0]/.test(id)) throw new Error('Calendar event id cannot contain control characters');
-    const calendarId = this.storedCalendarId(input.calendarId);
+    const calendarId = input.calendarId?.trim() || 'primary';
     // What a person writes is stored as written. It is hidden where a model reads it (`calendar_range`).
     const title = input.title.trim();
     if (!title) throw new Error('Calendar event title cannot be empty');
@@ -1902,7 +1886,6 @@ export class CalendarStore {
     readonly password: string;
     readonly fetchImpl: typeof fetch | undefined;
     readonly dnsLookupFn: DnsLookupFn | undefined;
-    readonly extraSecrets: readonly string[] | undefined;
     readonly signal: AbortSignal;
   }> {
     if (acc.provider !== 'caldav') {
@@ -1927,7 +1910,6 @@ export class CalendarStore {
       password: creds?.password ?? pinnedGlobal?.password ?? '',
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
-      extraSecrets: this.extraSecrets(),
       signal: this.disposeController.signal,
     };
   }
@@ -2103,7 +2085,7 @@ export class CalendarStore {
         WHERE untrusted_external = 1 AND account_id IS ? AND calendar_id = ? AND substr(id, 1, ?) = ? AND end_ms > ? AND start_ms < ?`,
     ).all(
       accountId ?? null,
-      this.storedCalendarId(calendarId),
+      calendarId?.trim() || 'primary',
       idPrefix.length,
       idPrefix,
       Math.max(fromMs, -MAX_SAFE_DATE_MS),
@@ -2242,7 +2224,6 @@ export class CalendarStore {
       password: resolvedPass,
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
-      extraSecrets: this.extraSecrets(),
       signal: this.disposeController.signal,
     });
   }
@@ -2495,7 +2476,6 @@ export class CalendarStore {
         password: pass,
         fetchImpl,
         dnsLookupFn: this.options?.dnsLookupFn,
-        extraSecrets: this.extraSecrets(),
         signal: this.disposeController.signal,
       },
       { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
@@ -3003,12 +2983,12 @@ export class CalendarStore {
         seriesIds.add(seriesId);
         id = `${seriesId}${mark}`;
       }
-      const place = ev.location ? ` (${this.hideSecrets(ev.location)})` : '';
-      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${this.hideSecrets(ev.title)}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]`);
+      const place = ev.location ? ` (${ev.location})` : '';
+      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]`);
     }
     for (const seriesId of seriesIds) {
       const series = this.get(seriesId);
-      if (series) lines.push(`Series ${seriesId}: "${this.hideSecrets(series.title)}", ${series.rrule ?? 'listed dates'}, first date ${describeWhen(series, zone)}`);
+      if (series) lines.push(`Series ${seriesId}: "${series.title}", ${series.rrule ?? 'listed dates'}, first date ${describeWhen(series, zone)}`);
     }
     return lines.join('\n');
   }
@@ -3049,13 +3029,13 @@ export class CalendarStore {
 
     const hasText = (text: string | undefined): text is string => text !== undefined && text.trim() !== '';
     const { location: oldLocation, notes: oldNotes, rrule: oldRrule, allDay: _allDay, timeZone: oldZone, ...rest } = before;
-    const location = this.keepOwnWords('location', oldLocation, changes.location);
-    const notes = this.keepOwnWords('notes', oldNotes, changes.notes);
+    const location = changes.location ?? oldLocation;
+    const notes = changes.notes ?? oldNotes;
     const rrule = changes.rrule ?? oldRrule;
     const timeZone = changes.timeZone ?? oldZone ?? (changes.rrule ? this.localTimeZone() : undefined);
     const next = {
       ...rest,
-      title: this.keepOwnWords('title', before.title, changes.title)!,
+      title: changes.title,
       startIso: new Date(startMs).toISOString(),
       endIso: new Date(endMs).toISOString(),
       ...(allDay ? { allDay } : {}),
@@ -3137,19 +3117,6 @@ export class CalendarStore {
       ...(text ? { notes: text } : {}),
     };
   }
-
-  /** A text the agent gives for an event. It reads the event with secrets hidden, and must not write that over what you wrote. */
-  private keepOwnWords(field: string, before: string | undefined, given: string | undefined): string | undefined {
-    if (given === undefined) return before;
-    if (before !== undefined) {
-      const shown = this.hideSecrets(before);
-      if (shown.trim() === given.trim()) return before;
-      if (shown !== before && given.includes('[REDACTED')) {
-        throw new Error(`Part of the ${field} is hidden from you. Leave ${field} out to keep it as it is.`);
-      }
-    }
-    return this.hideSecrets(given);
-  }
 }
 
 /** A time the agent gives: a moment, or for an all-day event a date (in the form those are stored in). */
@@ -3174,7 +3141,6 @@ export function createCalendarModule(
     readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly secretStore?: CalendarSecretStorePort | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly exposure?: ExposureTracker | undefined;
@@ -3572,7 +3538,7 @@ export function createCalendarModule(
         }),
         activityLabel: (input) => {
           const { id, title } = input as { id?: string; title?: string };
-          return `${id?.trim() ? 'Changing' : 'Scheduling'} ${redactLocalText(title ?? 'event', options?.getExtraSecrets?.())}`;
+          return `${id?.trim() ? 'Changing' : 'Scheduling'} ${title ?? 'event'}`;
         },
         execute: async (input, toolCtx) => {
           const active = requireStore();
@@ -3608,19 +3574,19 @@ export function createCalendarModule(
             const was = describeWhen(before, zone);
             const now = describeWhen(after, zone);
             const when = was === now ? now : `was ${was}; now ${now}`;
-            return { output: `Changed ${after.id}: ${active.hideSecrets(after.title)} (${when})`, detail: after.id };
+            return { output: `Changed ${after.id}: ${after.title} (${when})`, detail: after.id };
           }
           if (!start || !end) throw new Error('A new event needs startIso and endIso. To change an existing one, pass its id.');
           // A repeating event stays at its time on the clock, also when the clocks change.
           const timeZone = p.timeZone ?? (p.rrule ? zone : undefined);
           const ev = active.upsert({
-            title: active.hideSecrets(p.title),
+            title: p.title,
             startIso: new Date(start.ms).toISOString(),
             endIso: new Date(end.ms).toISOString(),
             ...(start.isDate ? { allDay: true } : {}),
             ...(timeZone !== undefined ? { timeZone } : {}),
-            ...(p.location !== undefined ? { location: active.hideSecrets(p.location) } : {}),
-            ...(p.notes !== undefined ? { notes: active.hideSecrets(p.notes) } : {}),
+            ...(p.location !== undefined ? { location: p.location } : {}),
+            ...(p.notes !== undefined ? { notes: p.notes } : {}),
             ...(p.rrule !== undefined ? { rrule: p.rrule } : {}),
           });
           return { output: `Scheduled ${ev.id}: ${ev.title} (${describeWhen(ev, zone)})`, detail: ev.id };

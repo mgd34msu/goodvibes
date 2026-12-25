@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort, JsonValue } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactValue } from '@goodvibes/redaction';
 import { KanbanBoardStore, registerKanbanRpcs } from './kanban.ts';
 import type { ForgeTriageScreener } from './triage.ts';
 import {
@@ -107,7 +107,7 @@ export function createContractsModule(
   };
   const getBoard = (): KanbanBoardStore => {
     if (!kanbanBoard) {
-      kanbanBoard = new KanbanBoardStore(db, { declaredSecrets: options?.declaredSecrets });
+      kanbanBoard = new KanbanBoardStore(db);
     }
     return kanbanBoard;
   };
@@ -226,7 +226,7 @@ export function createContractsModule(
           const contracts = assertActive().listContracts(p?.limit ?? 100);
           return {
             contracts: shouldStripPaths()
-              ? (redactValue(contracts, 'export', buildHostExportRedactionContext(options?.declaredSecrets?.())) as WorkContractRecord[])
+              ? (redactValue(contracts, 'export', buildHostExportRedactionContext()) as WorkContractRecord[])
               : contracts,
           };
         },
@@ -239,7 +239,7 @@ export function createContractsModule(
         handler: async (p) => {
           const d = assertActive().getContractDetail(p.contractId);
           if (!d) throw new Error(`Contract not found: ${p.contractId}`);
-          return shouldStripPaths() ? sanitizeContractDetailForPeer(d, options?.declaredSecrets?.()) : d;
+          return shouldStripPaths() ? sanitizeContractDetailForPeer(d) : d;
         },
       });
       ctx.registerRpc({
@@ -278,7 +278,7 @@ export function createContractsModule(
           const checks = eng.listChecks(p.contractId, p.limit ?? 50);
           return {
             checks: shouldStripPaths()
-              ? (redactValue(checks, 'export', buildHostExportRedactionContext(options?.declaredSecrets?.())) as ContractCheckReceipt[])
+              ? (redactValue(checks, 'export', buildHostExportRedactionContext()) as ContractCheckReceipt[])
               : checks,
             needsRecheckForPolicy: eng.needsRecheckForPolicy(p.contractId),
           };
@@ -292,7 +292,7 @@ export function createContractsModule(
         handler: async (p) => {
           const proofs = assertActive().listProofs(p.contractId, p.limit ?? 50);
           return {
-            proofs: shouldStripPaths() ? sanitizeProofsForPeer(proofs, options?.declaredSecrets?.()) : proofs,
+            proofs: shouldStripPaths() ? sanitizeProofsForPeer(proofs) : proofs,
           };
         },
       });
@@ -314,7 +314,7 @@ export function createContractsModule(
             const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
             if (!sessProjectId || sessProjectId !== detail.contract.projectId) {
               throw new Error(
-                `Forbidden: session "${redactLocalText(p.sessionId)}" does not belong to contract project "${detail.contract.projectId}"`,
+                `Forbidden: session "${p.sessionId}" does not belong to contract project "${detail.contract.projectId}"`,
               );
             }
           }
@@ -365,7 +365,7 @@ export function createContractsModule(
             const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
             if (!sessProjectId || sessProjectId !== detail.contract.projectId) {
               throw new Error(
-                `Forbidden: session "${redactLocalText(p.sessionId)}" does not belong to contract project "${detail.contract.projectId}"`,
+                `Forbidden: session "${p.sessionId}" does not belong to contract project "${detail.contract.projectId}"`,
               );
             }
           }
@@ -782,9 +782,9 @@ export function createContractsModule(
             const selection = await selector.select(
               port,
               {
-                title: redactLocalText(detail.contract.title),
-                goal: redactLocalText(detail.contract.goal),
-                acceptanceCriteria: detail.contract.criteria.map((c) => redactLocalText(c)),
+                title: detail.contract.title,
+                goal: detail.contract.goal,
+                acceptanceCriteria: [...detail.contract.criteria],
               },
               candidates,
               {
@@ -944,9 +944,9 @@ export function createContractsModule(
             const run = await groupJudgeBattery.run(
               port,
               {
-                criteria: redactLocalText(p.criteria),
-                attemptA: redactValue(p.attemptA, 'local') as JsonValue,
-                attemptB: redactValue(p.attemptB, 'local') as JsonValue,
+                criteria: p.criteria,
+                attemptA: p.attemptA as JsonValue,
+                attemptB: p.attemptB as JsonValue,
               },
               { site: 'mod-contracts.judge-group', signal: controller.signal },
             );
@@ -1048,7 +1048,7 @@ export function createContractsModule(
           try {
             for (const item of p.citations) {
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
-              const excerpt = excerptCitedLines(redactLocalText(item.evidenceContent), {
+              const excerpt = excerptCitedLines(item.evidenceContent, {
                 startLine: item.startLine,
                 endLine: item.endLine,
                 contextLines: 1,
@@ -1065,7 +1065,7 @@ export function createContractsModule(
               }
               const run = await evidenceCitationBattery.run(
                 port,
-                { claim: redactLocalText(item.claim), evidenceExcerpt: excerpt },
+                { claim: item.claim, evidenceExcerpt: excerpt },
                 { site: 'mod-contracts.verify-citations', signal: controller.signal },
               );
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
@@ -1226,24 +1226,21 @@ export function createContractsModule(
           }
           const { controller, cleanup } = createLinkedController(15_000, 'Deliverable judge timed out');
           try {
-            const safeCriteria = rawCriteria.map((c) => redactLocalText(c));
-            const safeSummary = redactLocalText(p.summary);
-            const safeEvidence = redactLocalText(p.evidence);
-            const safeTools = (p.observedToolResults ?? [p.evidence]).map((s) => redactLocalText(s));
-            const safeFinal = redactLocalText(p.finalAnswer ?? p.summary);
+            const observedToolResults = p.observedToolResults ?? [p.evidence];
+            const finalAnswer = p.finalAnswer ?? p.summary;
 
             if (stakes === 'critical') {
               const [critRun, finalRun] = await Promise.all([
                 criticalDeliverableJudgeBattery.run(
                   port,
-                  { acceptanceCriteria: safeCriteria, summary: safeSummary, evidence: safeEvidence },
+                  { acceptanceCriteria: [...rawCriteria], summary: p.summary, evidence: p.evidence },
                   { site: 'mod-contracts.judge-deliverable.critical', signal: controller.signal },
                 ),
                 finalAnswerReviewBattery.run(
                   port,
                   {
-                    observedToolResults: safeTools,
-                    finalAnswer: safeFinal,
+                    observedToolResults,
+                    finalAnswer,
                   },
                   { site: 'mod-contracts.judge-deliverable.final-answer', signal: controller.signal },
                 ),
@@ -1324,11 +1321,11 @@ export function createContractsModule(
             const run = await composedDeliverableReviewBattery.run(
               port,
               {
-                acceptanceCriteria: safeCriteria,
-                summary: safeSummary,
-                evidence: safeEvidence,
-                observedToolResults: safeTools,
-                finalAnswer: safeFinal,
+                acceptanceCriteria: [...rawCriteria],
+                summary: p.summary,
+                evidence: p.evidence,
+                observedToolResults,
+                finalAnswer,
               },
               { site: 'mod-contracts.judge-deliverable', signal: controller.signal },
             );
@@ -1414,7 +1411,7 @@ export function createContractsModule(
                 isError: true,
               };
             }
-            const list = redactValue(eng.listContracts(parsed.limit ?? 20, projectId), 'export', buildHostExportRedactionContext(options?.declaredSecrets?.())) as WorkContractRecord[];
+            const list = redactValue(eng.listContracts(parsed.limit ?? 20, projectId), 'export', buildHostExportRedactionContext()) as WorkContractRecord[];
             return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
           }
           const list = eng.listContracts(parsed.limit ?? 20);
@@ -1450,7 +1447,7 @@ export function createContractsModule(
         execute: async (input, toolCtx) => {
           assertActive();
           const parsed = input as { claim: string; evidenceContent: string; startLine?: number; endLine?: number };
-          const excerpt = excerptCitedLines(redactLocalText(parsed.evidenceContent), {
+          const excerpt = excerptCitedLines(parsed.evidenceContent, {
             startLine: parsed.startLine,
             endLine: parsed.endLine,
           });
@@ -1466,7 +1463,7 @@ export function createContractsModule(
           try {
             const run = await evidenceCitationBattery.run(
               port,
-              { claim: redactLocalText(parsed.claim), evidenceExcerpt: excerpt },
+              { claim: parsed.claim, evidenceExcerpt: excerpt },
               { site: 'mod-contracts.tool.verify-citations', signal: controller.signal },
             );
             if (disposed || gen !== generation) throw new Error('Contracts module disposed');

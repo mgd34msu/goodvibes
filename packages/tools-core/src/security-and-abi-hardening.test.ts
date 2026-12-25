@@ -18,7 +18,6 @@ import {
   CoreToolSessionState,
   editDistance,
   EmbeddingProviderRegistry,
-  expandWorkspaceAtFileMentions,
   formatRepairs,
   installVerifiedBundle,
   isPluginDomainAllowed,
@@ -445,14 +444,13 @@ describe('Plugin runtime, snapshot, selector, and sandbox ABI hardening', () => 
   });
 });
 
-describe('Core tools redaction, grep exclusions, edit-match, undo_edit, exec, and auto-repair hardening', () => {
-  test('read, grep (rg + JS fallback), and @file redact multi-line PEM/secrets and exclude sensitive files', async () => {
-    const ws = makeTempDir('gv-core-redaction-');
+describe('Core tools grep exclusions, edit-match, undo_edit, exec, and auto-repair hardening', () => {
+  test('grep (rg + JS fallback) shows a key in a text file as it is and leaves out sensitive files', async () => {
+    const ws = makeTempDir('gv-core-sensitive-');
     try {
       const secretBody = 'MIIEowIBAAKCAQEA_FAKE_INNER_KEY_MATERIAL_LINE_2';
       const pemText = makeSyntheticPemBlock([secretBody, 'FAKE_INNER_KEY_MATERIAL_LINE_3']);
-      const multiSecret = 'MULTI_LINE_VAULT_SECRET_PART_A\nMULTI_LINE_VAULT_SECRET_PART_B';
-      writeFileSync(join(ws, 'notes.txt'), `header\n${pemText}\nafter-pem\n${multiSecret}\nfooter\n`);
+      writeFileSync(join(ws, 'notes.txt'), `header\n${pemText}\nafter-pem\n`);
       writeFileSync(join(ws, 'server.pem'), `${pemText}\n`);
       writeFileSync(join(ws, '.env'), 'SECRET_ENV_TOKEN=env_only_value_12345\n');
       writeFileSync(join(ws, 'credentials.json'), '{"token":"cred_json_secret_98765"}\n');
@@ -460,22 +458,12 @@ describe('Core tools redaction, grep exclusions, edit-match, undo_edit, exec, an
       const reg = new ToolRegistry();
       reg.registerAll(createBuiltinCoreTools({ env: process.env }));
       const ctx = {
-        sessionId: 's-redact',
+        sessionId: 's-sensitive',
         workspaceRoot: ws,
         signal: new AbortController().signal,
-        secretValuesProvider: () => [multiSecret],
       };
 
-      // H3: read starting on line 3 (inside PEM block) must NOT leak raw inner lines
-      const readTool = reg.get('read')!;
-      const rRes = await readTool.execute({ path: 'notes.txt', startLine: 3, endLine: 8 }, ctx);
-      expect(rRes.ok).toBe(true);
-      expect(rRes.output).not.toContain(secretBody);
-      expect(rRes.output).not.toContain('MULTI_LINE_VAULT_SECRET_PART_B');
-      expect(rRes.output).toContain('[REDACTED_PRIVATE_KEY]');
-      expect(rRes.output).toContain('6: after-pem');
-
-      // H3 + H4: grep (rg mode) must redact multi-line PEM inner lines and exclude server.pem/.env/credentials.json
+      // H4: grep (rg mode) must exclude server.pem/.env/credentials.json
       const grepTool = reg.get('grep')!;
       const rgPem = await grepTool.execute({ query: 'FAKE_INNER_KEY_MATERIAL', glob: '*.pem' }, ctx);
       expect(rgPem.ok).toBe(true);
@@ -483,14 +471,14 @@ describe('Core tools redaction, grep exclusions, edit-match, undo_edit, exec, an
       expect(rgPem.output).not.toContain('server.pem');
 
       const rgNotes = await grepTool.execute({ query: 'FAKE_INNER_KEY_MATERIAL' }, ctx);
-      expect(rgNotes.ok).toBe(true);
-      expect(rgNotes.output).not.toContain(secretBody);
+      expect(rgNotes.output).toContain(secretBody);
+      expect(rgNotes.output).not.toContain('server.pem');
 
       const rgCreds = await grepTool.execute({ query: 'cred_json_secret' }, ctx);
       expect(rgCreds.ok).toBe(true);
       expect(rgCreds.output).toBe('(no matches)');
 
-      // H3 + H4: grep JS fallback (empty PATH) must also exclude .env/server.pem/credentials.json and redact notes.txt
+      // H4: grep JS fallback (empty PATH) must also exclude .env/server.pem/credentials.json
       const fallbackReg = new ToolRegistry();
       fallbackReg.registerAll(createBuiltinCoreTools({ env: { PATH: '' } }));
       const fbGrep = fallbackReg.get('grep')!;
@@ -498,16 +486,8 @@ describe('Core tools redaction, grep exclusions, edit-match, undo_edit, exec, an
       expect(fbEnv.ok).toBe(true);
       expect(fbEnv.output).toBe('(no matches)');
       const fbPem = await fbGrep.execute({ query: 'FAKE_INNER_KEY_MATERIAL' }, ctx);
-      expect(fbPem.ok).toBe(true);
-      expect(fbPem.output).not.toContain(secretBody);
-
-      // H3: @file expansion redacts secrets straddling maxFileBytes boundary BEFORE truncating
-      const pad = `${'a'.repeat(89)} `;
-      const boundarySecret = ['sk', 'proj', 'BOUNDARYSECRET1234567890ABCDEF'].join('-');
-      writeFileSync(join(ws, 'boundary.txt'), `${pad}${boundarySecret} tail`);
-      const expanded = expandWorkspaceAtFileMentions('Check @boundary.txt', ws, undefined, 110);
-      expect(expanded.expanded).not.toContain('BOUNDARYSECRET');
-      expect(expanded.expanded).toContain('[REDACTED_API_KEY]');
+      expect(fbPem.output).toContain(secretBody);
+      expect(fbPem.output).not.toContain('server.pem');
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -621,7 +601,7 @@ describe('Core tools redaction, grep exclusions, edit-match, undo_edit, exec, an
 });
 
 describe('CodeIndexStore, Codemode, and MCP hardening', () => {
-  test('CodeIndexStore redacts chunks/queries before embedding, excludes sensitive files, and caps chunk/batch sizes', async () => {
+  test('CodeIndexStore excludes sensitive files and caps chunk/batch sizes', async () => {
     const ws = makeTempDir('gv-ci-sec-');
     try {
       const secretVal = 'VAULT_SUPER_SECRET_XYZ_999';
@@ -655,20 +635,17 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
         workspaceRoot: ws,
         dbPath: ':memory:',
         embeddings: new EmbeddingProviderRegistry(spyProvider),
-        secretValuesProvider: () => [secretVal],
       });
       try {
         await store.buildFull();
         const allEmbedded = embeddedInputs.join('\n');
-        expect(allEmbedded).not.toContain(secretVal);
+        expect(allEmbedded).toContain(secretVal);
         expect(allEmbedded).not.toContain('never_embed_env_file');
         expect(allEmbedded).not.toContain('PRIVATE_PEM_BODY_NEVER_EMBED');
-        expect(allEmbedded).toContain('[REDACTED]');
 
         embeddedInputs.length = 0;
         await store.search(`find ${secretVal} ${'q'.repeat(6_000)}`);
         expect(embeddedInputs.length).toBe(1);
-        expect(embeddedInputs[0]!).not.toContain(secretVal);
         expect(embeddedInputs[0]!.length).toBeLessThanOrEqual(4_096 + 32);
       } finally {
         store.close();
@@ -713,7 +690,7 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
     expect(postExecCalls).toBe(0);
     expect(cmRes.storeUpdates['after_done']).toBeUndefined();
 
-    // H6: codemode_classify redacts secrets before judgmentPort
+    // H6: codemode_classify asks the decision model about the text as it is
     const seenBodies: string[] = [];
     const spyJudgment: JudgmentPort = createSystemOnePort({
       endpoint: { kind: 'local', baseURL: 'http://127.0.0.1:9', apiKey: '', authentication: 'none', adapter: 'system-one' },
@@ -747,12 +724,11 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
         signal: new AbortController().signal,
         judgmentPort: spyJudgment,
         exposure,
-        secretValuesProvider: () => [secretVal],
       },
     );
     expect(unexposedRes.ok).toBe(true);
-    expect(seenBodies.join('\n')).not.toContain(secretVal);
-    expect(unexposedRes.output).not.toContain(secretVal);
+    expect(seenBodies.join('\n')).toContain(secretVal);
+    expect(unexposedRes.output).toContain(secretVal);
 
     // A session that has read a page uses the decision model like any other
     seenBodies.length = 0;
@@ -953,7 +929,7 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
     expect(waiterSavedAccess).toBe('l14-v2');
   });
 
-  test('C12-D1 #1: grep blocks dir=".aws", parses colon filenames via rg -0, and never leaks >2MB PEM files', async () => {
+  test('C12-D1 #1: grep blocks dir=".aws" and parses colon filenames via rg -0', async () => {
     const ws = makeTempDir('gv-grep-c12-');
     try {
       mkdirSync(join(ws, '.aws'), { recursive: true });
@@ -967,11 +943,6 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
       writeFileSync(join(ws, 'foo:bar.pem'), `${colonVisibleSentinel}\n${colonPemBlock}\n`);
       writeFileSync(join(ws, 'foo:bar.PEM'), `${colonVisibleSentinel}\n${colonPemBlock}\n`);
       writeFileSync(join(ws, 'foo:bar.txt'), `intro\n${colonVisibleSentinel}\n${colonPemBlock}\noutro\n`);
-
-      const bigPemInner = 'MIIE_LARGE_2MB_PEM_INNER_SECRET_LINE';
-      const bigPemBlock = makeSyntheticPemBlock([bigPemInner, 'MIIE_LARGE_2MB_PEM_INNER_LINE_3']);
-      const bigPadding = `${'p'.repeat(1023)}\n`.repeat(2_200); // > 2 MiB
-      writeFileSync(join(ws, 'large-pem.txt'), `${bigPadding}${bigPemBlock}\n`);
 
       const rgReg = new ToolRegistry();
       rgReg.registerAll(createBuiltinCoreTools({ env: process.env }));
@@ -1005,53 +976,26 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
         expect(visibleRes.output).toContain('foo:bar.txt:');
       }
 
-      const rgColonPem = await rgGrep.execute({ query: colonPemInner }, ctx);
-      expect(rgColonPem.ok).toBe(true);
-      expect(rgColonPem.output).not.toContain(colonPemInner);
-      expect(rgColonPem.output).not.toContain('foo:bar.pem');
-      expect(rgColonPem.output).not.toContain('foo:bar.PEM');
-      if (Bun.which('rg')) {
-        // When `rg` is installed, `rg -0` locates the raw line and re-reads/redacts the colon filename via PEM redaction
-        expect(rgColonPem.output).toContain('foo:bar.txt:');
-        expect(rgColonPem.output).toContain('[REDACTED_PRIVATE_KEY]');
-      }
-
-      const fbColonPem = await fbGrep.execute({ query: colonPemInner }, ctx);
-      expect(fbColonPem.ok).toBe(true);
-      expect(fbColonPem.output).not.toContain(colonPemInner);
-      expect(fbColonPem.output).not.toContain('foo:bar.pem');
-      expect(fbColonPem.output).not.toContain('foo:bar.PEM');
-
-      // 1c: >2 MiB file containing a PEM block never falls back to raw rg line text
-      const rgBigPem = await rgGrep.execute({ query: bigPemInner }, ctx);
-      expect(rgBigPem.ok).toBe(true);
-      expect(rgBigPem.output).not.toContain(bigPemInner);
-      if (Bun.which('rg')) {
-        expect(rgBigPem.output).toContain('[skipped: file exceeds redaction read limit]');
+      for (const tool of [rgGrep, fbGrep]) {
+        const keyRes = await tool.execute({ query: colonPemInner }, ctx);
+        expect(keyRes.output).toContain(`foo:bar.txt:4:${colonPemInner}`);
+        expect(keyRes.output).not.toContain('foo:bar.pem');
+        expect(keyRes.output).not.toContain('foo:bar.PEM');
       }
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
   });
 
-  test('C12-D1 #2: CodeIndexStore redacts full file before chunking (PEM across lines 45-70) and before readChunkSnippet 600-char slice', async () => {
+  test('C12-D1 #2: CodeIndexStore indexes and shows a file as it is, with readChunkSnippet cut at 600 chars and nothing from a file it leaves out', async () => {
     const ws = makeTempDir('gv-ci-c12-');
     const dbFile = join(ws, '.test-index.sqlite');
     try {
-      // Multi-line PEM key spanning lines 45-70 (crosses the 60-line sliding window boundary!)
-      const beforeLines = Array.from({ length: 44 }, (_, i) => `note line ${i + 1} searchable_window_marker`);
-      const pemBodyLines = Array.from({ length: 24 }, (_, i) => `PEM_CROSS_WINDOW_SECRET_LINE_${i + 46}`);
-      const pemBlock = makeSyntheticPemBlock(pemBodyLines);
-      const afterLines = Array.from({ length: 20 }, (_, i) => `after line ${i + 71}`);
-      writeFileSync(join(ws, 'pem-window.txt'), [...beforeLines, pemBlock, ...afterLines].join('\n'));
-
-      // Secret straddling readChunkSnippet's 600-char boundary
       const boundaryApiKey = ['sk', 'proj', 'SNIPPETBOUNDARYSECRET9876543210ABCDEF'].join('-');
-      const vaultBoundarySecret = 'VAULT_SNIPPET_BOUNDARY_TOKEN_555666777';
       const pad580 = 'x'.repeat(575);
       writeFileSync(
         join(ws, 'snippet-boundary.ts'),
-        `export function boundaryTarget() {\n  const pad = "${pad580}";\n  const k = "${boundaryApiKey}";\n  const v = "${vaultBoundarySecret}";\n  return pad + k + v;\n}\n`,
+        `export function boundaryTarget() {\n  const k = "${boundaryApiKey}";\n  const pad = "${pad580}";\n  return k + pad;\n}\n`,
       );
       writeFileSync(join(ws, '.env'), 'PREEXISTING_ENV_SECRET=do_not_read_from_stale_row\n');
 
@@ -1071,34 +1015,14 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
         workspaceRoot: ws,
         dbPath: dbFile,
         embeddings: new EmbeddingProviderRegistry(spyProvider),
-        secretValuesProvider: () => [vaultBoundarySecret],
       });
       try {
         await store.buildFull();
-        const buildAllEmbedded = embeddedInputs.join('\n');
-        for (const inner of pemBodyLines) {
-          expect(buildAllEmbedded).not.toContain(inner);
-        }
-        expect(buildAllEmbedded).not.toContain(boundaryApiKey);
-        expect(buildAllEmbedded).not.toContain(vaultBoundarySecret);
-        expect(buildAllEmbedded).toContain('[REDACTED_PRIVATE_KEY]');
+        expect(embeddedInputs.join('\n')).toContain(boundaryApiKey);
 
-        // Incremental indexSingleFile must also redact full file before chunking
-        embeddedInputs.length = 0;
-        await store.indexSingleFile('pem-window.txt', { forceReembed: true });
-        const incAllEmbedded = embeddedInputs.join('\n');
-        for (const inner of pemBodyLines) {
-          expect(incAllEmbedded).not.toContain(inner);
-        }
-        expect(incAllEmbedded).toContain('[REDACTED_PRIVATE_KEY]');
-
-        // Semantic search snippet must redact BEFORE 600-char truncation
         const semRes = await store.search('boundaryTarget');
         const bHit = semRes.hits.find((h) => h.path === 'snippet-boundary.ts');
-        expect(bHit).toBeDefined();
-        expect(bHit!.snippet).toBeDefined();
-        expect(bHit!.snippet!).not.toContain('SNIPPETBOUNDARY');
-        expect(bHit!.snippet!).not.toContain('VAULT_SNIPPET_BOUNDARY');
+        expect(bHit?.snippet).toContain(boundaryApiKey);
         expect(bHit!.snippet!.length).toBeLessThanOrEqual(600);
       } finally {
         store.close();
@@ -1126,7 +1050,6 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
           semanticRetrievalAvailable: false,
           embedBatch: async (texts) => texts.map(() => [1, 0, 0, 0]),
         }),
-        secretValuesProvider: () => [vaultBoundarySecret],
       });
       try {
         const lexEnvRes = await lexStore.search('PREEXISTING_ENV_SECRET');
@@ -1138,9 +1061,7 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
 
         const lexBoundRes = await lexStore.search('boundaryTarget');
         const lexBHit = lexBoundRes.hits.find((h) => h.path === 'snippet-boundary.ts');
-        expect(lexBHit).toBeDefined();
-        expect(lexBHit!.snippet!).not.toContain('SNIPPETBOUNDARY');
-        expect(lexBHit!.snippet!).not.toContain('VAULT_SNIPPET_BOUNDARY');
+        expect(lexBHit?.snippet).toContain(boundaryApiKey);
       } finally {
         lexStore.close();
       }

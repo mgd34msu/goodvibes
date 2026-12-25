@@ -1,5 +1,3 @@
-export { redactTextPreservingLines } from '@goodvibes/redaction';
-
 const ALLOWED_ENV_TEMPLATE_NAMES = new Set([
   '.env.example',
   '.env.sample',

@@ -231,7 +231,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('enforces draft initial status, Best-of-N passing filter, run race buffering, empty-proof & fix-round exhaustion, structured judgeGroup redaction, contract-bound criteria updates, and proofs listing', async () => {
+  test('enforces draft initial status, Best-of-N passing filter, run race buffering, empty-proof & fix-round exhaustion, structured judgeGroup attempts, contract-bound criteria updates, and proofs listing', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-reg-'));
     try {
@@ -342,7 +342,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         attemptB: { summary: 'B', api_key: pw },
       }) as { evaluatedBy: string; winner: string };
       expect(groupRes.evaluatedBy).toBe('system-one');
-      expect(JSON.stringify(seenSubjects.at(-1))).not.toContain(pw);
+      expect(JSON.stringify(seenSubjects.at(-1))).toContain(pw);
 
       // 5. contracts.judgeDeliverable binds to persisted contract criteria & updates structuredCriteria[].status
       const delivRes = await rpcs.get('contracts.judgeDeliverable')!({
@@ -1362,143 +1362,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('regressions: bestOfNSelector and packSelectionCandidates redact contract title/goal/criteria and attempt label/model from raw DB rows before judgmentPort', async () => {
-    const db = new Database(':memory:');
-    try {
-      let engineRef: ContractEngine | null = null;
-      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
-      const capturedStates: unknown[] = [];
-      let callCount = 0;
-
-      const stubPort: JudgmentPort = {
-        model: 'stub-r5-contracts',
-        recorder: {
-          recordReadings: () => {},
-          recordAction: () => {},
-          recordTruth: () => {},
-        },
-        ask: async <const Q extends Questions>(req: {
-          readonly state: unknown;
-          readonly questions: Q;
-        }): Promise<JudgmentResult<Q>> => {
-          callCount += 1;
-          capturedStates.push(req.state);
-          const answers: Record<string, unknown> = {};
-          for (const [key, q] of Object.entries(req.questions)) {
-            if (q.type === 'choice') {
-              const labels = Object.keys(q.criteria);
-              const pick = labels.find((l) => l !== 'none') ?? labels[0]!;
-              const probs: Record<string, number> = {};
-              for (const l of labels) probs[l] = l === pick ? 0.95 : 0.05 / Math.max(1, labels.length - 1);
-              answers[key] = { type: 'choice', choice: pick, confidence: 0.95, probabilities: probs };
-            } else if (q.type === 'noul') {
-              answers[key] = { type: 'noul', noul: 0.9 };
-            }
-          }
-          return {
-            requestedModel: 'stub-r5-contracts',
-            model: 'stub-r5-contracts',
-            answers: answers as JudgmentResult<Q>['answers'],
-            usage: { inputTokens: 12, outputTokens: 2 },
-            latencyMs: 1,
-            requestId: `req_r5_con_${callCount}`,
-            decisionId: `dec_r5_con_${callCount}`,
-          };
-        },
-      };
-
-      const mod = createContractsModule(db, {
-        judgmentPort: () => stubPort,
-        onReady: (e) => { engineRef = e; },
-      });
-      mod.setup({
-        registerRpc: (def) => { rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>); },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-
-      const eng = engineRef!;
-      const syntheticPat = ['ghp', '_', 'F'.repeat(36)].join('');
-      const syntheticJwt = [
-        'eyJhbGciOiJIUzI1NiJ9',
-        'eyJzdWIiOiIxMjM0NTY3ODkwIn0',
-        'G'.repeat(43),
-      ].join('.');
-
-      // 1. Direct packSelectionCandidates redacts attempt label and model
-      const packed = packSelectionCandidates([
-        {
-          id: 'att_direct',
-          label: `Attempt label ${syntheticPat}`,
-          driverId: 'native',
-          model: `custom-model-${syntheticJwt}`,
-          summary: 'Clean summary',
-          verificationStatus: 'passed',
-        },
-      ]);
-      const packedJson = JSON.stringify(packed.candidates);
-      expect(packedJson).not.toContain(syntheticPat);
-      expect(packedJson).not.toContain(syntheticJwt);
-      expect(packedJson).toContain('[REDACTED');
-
-      // 2. End-to-end contracts.judgeBestOfN with raw DB rows containing secrets in contract & attempts
-      const c = eng.createContract({
-        projectId: 'proj-r5',
-        title: 'Clean contract title',
-        goal: 'Clean contract goal',
-        criteria: ['Clean criterion'],
-      });
-      const att1 = eng.addAttempt({
-        contractId: c.id,
-        label: 'Attempt A',
-        driverId: 'native',
-        model: 'model-a',
-        summary: 'Implemented feature A',
-        verificationStatus: 'passed',
-      });
-      const att2 = eng.addAttempt({
-        contractId: c.id,
-        label: 'Attempt B',
-        driverId: 'native',
-        model: 'model-b',
-        summary: 'Implemented feature B',
-        verificationStatus: 'passed',
-      });
-
-      // Inject raw secrets directly into SQLite tables to simulate legacy/unredacted rows
-      db.query('UPDATE mod_contracts SET title = ?, goal = ?, criteria_json = ? WHERE id = ?').run(
-        `Title ${syntheticPat}`,
-        `Goal ${syntheticJwt}`,
-        JSON.stringify([`Criterion ${syntheticPat} ${syntheticJwt}`]),
-        c.id,
-      );
-      db.query('UPDATE mod_contract_attempts SET label = ?, model = ? WHERE id = ?').run(
-        `Label A ${syntheticPat}`,
-        `model-${syntheticJwt}`,
-        att1.id,
-      );
-      db.query('UPDATE mod_contract_attempts SET label = ?, model = ? WHERE id = ?').run(
-        `Label B ${syntheticJwt}`,
-        `model-${syntheticPat}`,
-        att2.id,
-      );
-
-      await rpcs.get('contracts.attempts.judgeBestOfN')!({
-        contractId: c.id,
-        autoPick: false,
-      });
-
-      expect(capturedStates.length).toBeGreaterThan(0);
-      const serialized = JSON.stringify(capturedStates);
-      expect(serialized).not.toContain(syntheticPat);
-      expect(serialized).not.toContain(syntheticJwt);
-      expect(serialized).toContain('[REDACTED');
-
-      mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
   test('regression: gated async judgeDeliverable and judgeBestOfN reject mid-flight amendContract without mutating criteria, picking winner, or recording stale pass check', async () => {
     const db = new Database(':memory:');
     try {
@@ -1871,7 +1734,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('regression: recordCheck validates contract existence, redacts receipt, and dispose() clears pendingSessionPatches', () => {
+  test('regression: recordCheck validates contract existence, keeps the receipt as it is, and dispose() clears pendingSessionPatches', () => {
     const db = new Database(':memory:');
     try {
       const eng = new ContractEngine(db);
@@ -1890,15 +1753,14 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         }),
       ).toThrow(/Contract not found: ctr_does_not_exist/);
 
-      // 2. Receipt is redacted both in return value and in SQLite storage
+      // 2. Receipt is the same in the return value and in SQLite storage
       const c = eng.createContract({
         projectId: 'p-r16',
-        title: 'Receipt redaction contract',
-        goal: 'Ensure secrets in check receipts are scrubbed',
-        criteria: ['No secret leaks'],
+        title: 'Receipt contract',
+        goal: 'Keep check receipts',
+        criteria: ['Receipt kept'],
       });
-      const fakeTok = ['ghp', '_', '1234567890abcdef1234567890abcdef1234'].join('');
-      const secretPw = ['super', 'secret', 'pass', '99'].join('-');
+      const receipt = { note: 'All green', api_key: ['super', 'secret', 'pass', '99'].join('-') };
       const recorded = eng.recordCheck({
         contractId: c.id,
         scope: 'deliverable',
@@ -1906,20 +1768,13 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         result: 'pass',
         policy,
         decisionIds: ['dec_r16'],
-        receipt: {
-          note: `Authorization: Bearer ${fakeTok}`,
-          api_key: secretPw,
-          nested: { token: fakeTok },
-        },
+        receipt,
       });
-      expect(JSON.stringify(recorded.receipt)).not.toContain(fakeTok);
-      expect(JSON.stringify(recorded.receipt)).not.toContain(secretPw);
-      expect(recorded.receipt['api_key']).toBe('[REDACTED]');
+      expect(recorded.receipt).toEqual(receipt);
 
       const persisted = eng.listChecks(c.id, 10);
       expect(persisted).toHaveLength(1);
-      expect(JSON.stringify(persisted[0]!.receipt)).not.toContain(fakeTok);
-      expect(JSON.stringify(persisted[0]!.receipt)).not.toContain(secretPw);
+      expect(persisted[0]!.receipt).toEqual(receipt);
 
       // 3. ContractEngine.dispose() clears pendingSessionPatches
       eng.updateAttemptBySession('sess_r16_orphan', {
@@ -2125,68 +1980,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         expect(d.contract.structuredCriteria[0]!.status).toBe('unread');
       }
     } finally {
-      db.close();
-    }
-  });
-
-  test('regression: verifyExecutionProof redacts workspaceRoot, attemptId, and decisionIds before persisting mod_contract_proofs', () => {
-    const db = new Database(':memory:');
-    const baseDir = mkdtempSync(join(tmpdir(), 'gv-contract-r18-'));
-    const fakePat = ['ghp_', '9'.repeat(36)].join('');
-    const fakeAttemptToken = ['ghp_', '8'.repeat(36)].join('');
-    const fakeDecisionToken = ['ghp_', '7'.repeat(36)].join('');
-    const secretWs = join(baseDir, `ws-${fakePat}`);
-    mkdirSync(secretWs, { recursive: true });
-    writeFileSync(join(secretWs, 'out.txt'), 'verified output\n');
-    try {
-      const eng = new ContractEngine(db);
-      const c = eng.createContract({
-        projectId: 'p-r18',
-        title: 'Proof redaction contract',
-        goal: 'Ensure secrets in proof metadata are redacted',
-        criteria: ['Artifact exists'],
-      });
-      const realDecisionId = `dec-${fakeDecisionToken}`;
-      const attemptIdWithSecret = `att-${fakeAttemptToken}`;
-      db.query(`
-        INSERT INTO mod_contract_attempts (id, contract_id, label, driver_id, summary, winner, created_at)
-        VALUES (?, ?, 'candidate-secret', 'native', 'seeded attempt', 0, ?)
-      `).run(attemptIdWithSecret, c.id, Date.now());
-      const res = eng.verifyExecutionProof({
-        contractId: c.id,
-        attemptId: attemptIdWithSecret,
-        workspaceRoot: secretWs,
-        touchedPaths: ['out.txt'],
-        decisionIds: [realDecisionId],
-        hasDecisionId: (did) => did === realDecisionId,
-      });
-
-      expect(res.record.proof.verified).toBe(true);
-      expect(res.record.workspaceRoot).not.toContain(fakePat);
-      expect(res.record.attemptId).not.toContain(fakeAttemptToken);
-      expect(res.record.decisionIds[0]).not.toContain(fakeDecisionToken);
-
-      const row = db.query<{ workspace_root: string; attempt_id: string | null; decision_ids_json: string }, [string]>(
-        'SELECT workspace_root, attempt_id, decision_ids_json FROM mod_contract_proofs WHERE id = ?',
-      ).get(res.record.id)!;
-      expect(row.workspace_root).not.toContain(fakePat);
-      expect(row.attempt_id ?? '').not.toContain(fakeAttemptToken);
-      expect(row.decision_ids_json).not.toContain(fakeDecisionToken);
-
-      // Unknown decisionId failure reason is also redacted
-      const unknownDecisionId = `dec-missing-${fakeDecisionToken}`;
-      const failed = eng.verifyExecutionProof({
-        contractId: c.id,
-        workspaceRoot: secretWs,
-        touchedPaths: ['out.txt'],
-        decisionIds: [unknownDecisionId],
-        hasDecisionId: () => false,
-      });
-      expect(failed.record.proof.verified).toBe(false);
-      expect(failed.record.proof.reason ?? '').not.toContain(fakeDecisionToken);
-      expect(failed.record.decisionIds[0]).not.toContain(fakeDecisionToken);
-    } finally {
-      rmSync(baseDir, { recursive: true, force: true });
       db.close();
     }
   });
@@ -3102,7 +2895,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(forged.verificationStatus).toBe('pending');
       expect(forged.answer).toBeUndefined();
 
-      // Early post-turn during an active contracts.run launch DOES buffer & replay onto the launched attempt (with redaction),
+      // Early post-turn during an active contracts.run launch DOES buffer & replay onto the launched attempt,
       // while any unrelated session completing during the launch window is purged on launch exit!
       const cRunScope = activeEng!.createContract({
         projectId: 'proj_inv',
@@ -3132,8 +2925,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
       const launchedAtt = activeEng!.getAttempt(runRes.launched[0]!.attemptId)!;
       expect(launchedAtt.verificationStatus).toBe('passed');
-      expect(launchedAtt.answer).toContain('Fast contract result');
-      expect(launchedAtt.answer).not.toContain(sensitiveToken);
+      expect(launchedAtt.answer).toBe(`Fast contract result with ${sensitiveToken}`);
       // Unrelated concurrent session buffer was purged immediately when contracts.run finished!
       expect(internalBuffers.pendingPostTurns.size).toBe(0);
       const lateForged = (await rpcs.get('contracts.attempts.add')!({

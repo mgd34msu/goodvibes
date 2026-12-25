@@ -1027,7 +1027,7 @@ describe('mod-power: work signals, remote policy, battery/AC, TTL leases & lazy 
     await mgr.dispose();
   });
 
-  test('strictly lazy defineModule allocates zero resources while disabled, serves full RPC surface with redaction & Zod validation, and cleans up on dispose', async () => {
+  test('strictly lazy defineModule allocates zero resources while disabled, serves full RPC surface with Zod validation, and cleans up on dispose', async () => {
     const fakeSeam = createFakeSeam('ac');
     const fakeTimers = createFakeTimers();
     const mgr = new PowerManager({
@@ -1088,14 +1088,14 @@ describe('mod-power: work signals, remote policy, battery/AC, TTL leases & lazy 
     // Zod rejects TTL > 24h
     expect(() => rpcs.get('power.keepAwake.acquire')!.inputSchema.parse({ ttlMs: MAX_LEASE_TTL_MS + 1 })).toThrow();
 
-    // Acquire lease with sensitive Bearer value in reason -> redacted via @goodvibes/redaction
+    // Acquire lease
     const acquired = (await callRpc('power.keepAwake.acquire', {
       leaseId: 'rpc-1',
-      reason: 'Deploying with Authorization: Bearer supersecretvalue12345',
+      reason: 'Deploying',
       ttlMs: 60_000,
     })) as { lease: { reason: string }; status: { active: boolean } };
     expect(acquired.status.active).toBe(true);
-    expect(acquired.lease.reason).not.toContain('supersecretvalue12345');
+    expect(acquired.lease.reason).toBe('Deploying');
 
     const listed = (await callRpc('power.keepAwake.list')) as { leases: ReadonlyArray<{ id: string }> };
     expect(listed.leases).toHaveLength(1);

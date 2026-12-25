@@ -1,7 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
 import { contentRankBattery, scopeSelectionBattery } from './batteries.ts';
 import type { KnowledgeEdgeProvenance, KnowledgeGraphStore, KnowledgeNode } from './index.ts';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -110,8 +109,8 @@ const UNTRUSTED_WRAPPER_TOKENS = Math.ceil(
   / 4,
 );
 
-function sanitizeInlineInjectionText(raw: string, maxChars: number, extraSecrets?: readonly string[]): string {
-  return redactLocalText(raw, extraSecrets)
+function sanitizeInlineInjectionText(raw: string, maxChars: number): string {
+  return raw
     .replace(/[\r\n\u2028\u2029\t]+/g, ' ')
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .replace(/\s{2,}/g, ' ')
@@ -273,7 +272,6 @@ export interface BuildTurnInjectionOptions {
   readonly includeBrowserHistory?: boolean | undefined;
   readonly ownerPrivateAllowed?: boolean | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly history?: TurnInjectionHistory | undefined;
 }
 
@@ -305,12 +303,6 @@ export async function buildTurnKnowledgeInjection(
   const rankConcurrency = Math.max(1, Math.min(8, Math.floor(rawRankConcurrency)));
   const trimmedQuery = opts.query.trim();
   const trimmedSessionId = opts.sessionId.trim();
-  const resolveExtraSecrets = (): readonly string[] | undefined => {
-    const explicit = opts.getExtraSecrets?.();
-    const fromStore = opts.knowledgeStore?.getExtraSecretsValues();
-    if (explicit && fromStore) return [...explicit, ...fromStore];
-    return explicit ?? fromStore;
-  };
 
   const emptyRecord = (scopeSelected: 'workspace' | 'global' | 'both' | 'none'): TurnInjectionRecord => ({
     sessionId: opts.sessionId,
@@ -365,7 +357,7 @@ export async function buildTurnKnowledgeInjection(
     try {
       const run = await scopeSelectionBattery.run(
         opts.judgmentPort,
-        { prompt: redactLocalText(trimmedQuery, resolveExtraSecrets()).slice(0, 800) },
+        { prompt: trimmedQuery.slice(0, 800) },
         { site: 'daemon.turn-injection.scope', signal: controller.signal },
       );
       if (opts.signal?.aborted) {
@@ -576,8 +568,7 @@ export async function buildTurnKnowledgeInjection(
           }
         }
       } else {
-        const extraSecrets = resolveExtraSecrets();
-        const safeQuery = redactLocalText(trimmedQuery, extraSecrets).slice(0, 600);
+        const query = trimmedQuery.slice(0, 600);
         const rankController = new AbortController();
         const onExternalAbort = (): void => {
           rankController.abort(opts.signal?.reason ?? new Error('Relevance rank aborted'));
@@ -607,8 +598,8 @@ export async function buildTurnKnowledgeInjection(
               const run = await contentRankBattery.run(
                 judgmentPort,
                 {
-                  query: safeQuery,
-                  candidate: `${redactLocalText(cand.title, extraSecrets)}: ${redactLocalText(cand.body, extraSecrets).slice(0, 360)}`,
+                  query,
+                  candidate: `${cand.title}: ${cand.body.slice(0, 360)}`,
                 },
                 { site: 'daemon.turn-injection.rank', signal: rankController.signal },
               );
@@ -667,14 +658,13 @@ export async function buildTurnKnowledgeInjection(
   let usedTokens = 0;
   let truncated = false;
 
-  const renderSecrets = resolveExtraSecrets();
   for (const { candidate, relevance } of scored) {
     const safeId = sanitizeProvenanceToken(candidate.id);
     const safeCls = sanitizeProvenanceToken(candidate.cls);
     const safeTrust = sanitizeProvenanceToken(candidate.trustTier);
     const safeReview = sanitizeProvenanceToken(candidate.reviewState);
-    const safeTitle = sanitizeInlineInjectionText(candidate.title, MAX_INJECTED_TITLE_CHARS, renderSecrets);
-    const excerpt = sanitizeInlineInjectionText(candidate.body, MAX_INJECTED_EXCERPT_CHARS, renderSecrets);
+    const safeTitle = sanitizeInlineInjectionText(candidate.title, MAX_INJECTED_TITLE_CHARS);
+    const excerpt = sanitizeInlineInjectionText(candidate.body, MAX_INJECTED_EXCERPT_CHARS);
     const line = `- [${safeId} | ${safeCls} | ${safeTrust} | ${safeReview}] ${safeTitle}: ${excerpt}`;
     const lineTokens = Math.max(1, Math.ceil((line.length + 1) / 4));
     const isUntrustedItem = candidate.trustTier !== 'owner'

@@ -2673,6 +2673,7 @@ export function createWorkflowsModule(
           priorOutputs: z.record(z.string()).optional(),
           timeoutMs: z.number().int().min(MIN_WORKFLOW_STEP_TIMEOUT_MS).max(MAX_WORKFLOW_STEP_TIMEOUT_MS).optional(),
           fencingEpoch: z.number().int().positive().optional(),
+          continueIn: z.string().trim().min(1).max(128).optional(),
         }),
         handler: async (p) => {
           assertActive();
@@ -2691,6 +2692,7 @@ export function createWorkflowsModule(
             workflowId: p.workflowId ?? p.runId,
             ...(p.projectId ? { projectId: p.projectId } : {}),
             ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
+            ...(p.continueIn && stepDef.kind === 'prompt' ? { continueIn: p.continueIn } : {}),
             priorOutputs,
           };
           if (stepDef.kind === 'tool') {

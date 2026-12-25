@@ -121,7 +121,14 @@ export {
   bundleLimitedPluginSource,
   VIRTUAL_PLUGIN_SDK_SPECIFIER,
 } from './bundler.ts';
-export { pathInStyleSheet } from './style-sheets.ts';
+export {
+  addressInStyleSheet,
+  isStyleSheetImport,
+  leftOutLines,
+  STYLE_SHEET_FILE_TYPES,
+  StyleSheetAddresses,
+  type LeftOutAddress,
+} from './style-sheets.ts';
 
 export { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 export { loadLimitedPluginInWorker } from './worker-proxy.ts';

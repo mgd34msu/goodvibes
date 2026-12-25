@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readlinkSync, realpathSync, symlinkSync, type Dirent } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, type Dirent } from 'node:fs';
 import { chmod, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Mount } from './mounts.ts';
@@ -48,6 +48,47 @@ export function shareSessionFolder(sessionId: string, agentSessionId: string, da
   }
 }
 
+/**
+ * What the commands of a session have in the real `/tmp`, under Landlock: nothing can take its place there. `names` is the
+ * list of what they have made in it. `pool` and `poolInTmp` are where the helper for Landlock keeps what they make next.
+ */
+export interface SharedTmp {
+  readonly path: string;
+  readonly names: string;
+  readonly pool: string;
+  readonly poolInTmp: string | null;
+}
+
+const TMP = '/tmp';
+const NS = 1_000_000_000n;
+
+const diskOf = (path: string): number | null => statSync(path, { throwIfNoEntry: false })?.dev ?? null;
+
+export const sharedTmp = (folder: string): SharedTmp => ({
+  path: TMP,
+  names: join(folder, 'tmp-names'),
+  pool: join(folder, 'new'),
+  poolInTmp: diskOf(folder) === diskOf(TMP) ? null : join(TMP, `.goodvibes-${process.getuid?.() ?? 0}`),
+});
+
+/** Deletes what the commands of a session have left in `/tmp`, unless something else has its name by now. */
+async function removeFromTmp(folder: string): Promise<void> {
+  let lines: string[];
+  try {
+    if (lstatSync(folder).isSymbolicLink()) return;
+    lines = readFileSync(sharedTmp(folder).names, 'utf8').split('\n');
+  } catch {
+    return;
+  }
+  for (const line of new Set(lines)) {
+    const [, id, name] = /^(\S+) (.+)$/.exec(line) ?? [];
+    if (!id || !name) continue;
+    const path = join(TMP, name.replace(/\\(.)/g, (_, char: string) => (char === 'n' ? '\n' : char)));
+    const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (st && dirname(path) === TMP && `${st.ino}.${st.birthtimeNs / NS}.${st.birthtimeNs % NS}` === id) await removeWithContents(path);
+  }
+}
+
 /** The folders that `links` lead to. */
 const sharedBy = (all: string, links: readonly Dirent[]): ReadonlySet<string> =>
   new Set(links.flatMap((link) => {
@@ -59,25 +100,29 @@ const sharedBy = (all: string, links: readonly Dirent[]): ReadonlySet<string> =>
   }));
 
 /** Deletes a folder with what commands have left in it, also where they have made folders read-only, as Go does. */
-export async function removeWithContents(folder: string): Promise<void> {
-  const open = async (path: string): Promise<void> => {
-    await chmod(path, 0o700);
-    for (const entry of await readdir(path, { withFileTypes: true })) {
-      if (entry.isDirectory()) await open(join(path, entry.name));
+async function removeWithContents(path: string): Promise<void> {
+  const open = async (folder: string): Promise<void> => {
+    await chmod(folder, 0o700);
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
+      if (entry.isDirectory()) await open(join(folder, entry.name));
     }
   };
-  await rm(folder, { recursive: true, force: true }).catch(async () => {
-    await open(folder);
-    await rm(folder, { recursive: true, force: true });
+  await rm(path, { recursive: true, force: true }).catch(async () => {
+    await open(path);
+    await rm(path, { recursive: true, force: true });
   });
+}
+
+/** Deletes a folder of `sessionFolder`, with all that its commands have left. */
+async function deleteSessionFolder(folder: string): Promise<void> {
+  await removeFromTmp(folder);
+  await removeWithContents(folder);
 }
 
 /** Deletes the folder of a session that has been deleted, unless an agent it started still has it. */
 export async function removeSessionFolder(sessionId: string, dataDir?: string): Promise<void> {
   const all = allSessions(dataDir);
-  if (sessionId && !sharedBy(all, entriesOf(all)).has(nameOf(sessionId))) {
-    await removeWithContents(join(all, nameOf(sessionId)));
-  }
+  if (sessionId && !sharedBy(all, entriesOf(all)).has(nameOf(sessionId))) await deleteSessionFolder(join(all, nameOf(sessionId)));
 }
 
 /** Deletes the folders that belong to none of the sessions there are. */
@@ -90,7 +135,7 @@ export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<stri
   const shared = sharedBy(all, entries.filter((entry) => !old.includes(entry)));
   for (const { name } of old) {
     // One that can't be deleted keeps no other one from it.
-    if (!shared.has(name)) await removeWithContents(join(all, name)).catch(() => {});
+    if (!shared.has(name)) await deleteSessionFolder(join(all, name)).catch(() => {});
   }
 }
 

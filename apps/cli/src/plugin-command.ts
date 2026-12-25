@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
@@ -17,10 +17,12 @@ import {
   BundlePinRefusal,
   fetchAndVerifyBundle,
   installVerifiedBundle,
+  leftOutLines,
   listInstalledBundles,
   MAX_MARKETPLACE_INDEX_BYTES,
   type PinnedBundleSource,
   planBundleActivation,
+  pluginLogFile,
   PLUGIN_NAME_RE,
   PluginTrustStore,
   type PluginTrustTier,
@@ -67,7 +69,7 @@ function splitQualifiedTrustId(rawId: string): { readonly kind?: string | undefi
   return { bareId: rawId };
 }
 
-/** What the service does when it runs: removes a bundle, its trust, and what a plugin has stored with `api.storage`. */
+/** What the service does when it runs: removes a bundle, its trust, its log, and what a plugin has stored with `api.storage`. */
 function uninstallWithoutService(dataDir: string, id: string, trustStore: PluginTrustStore): boolean {
   const ecosystemDir = join(dataDir, 'ecosystem');
   const homeLock = acquireHomeSingleWriterLock(dataDir);
@@ -76,6 +78,7 @@ function uninstallWithoutService(dataDir: string, id: string, trustStore: Plugin
     if (!uninstallBundle(ecosystemDir, id, { trustStore })) return false;
     const left = listInstalledBundles(ecosystemDir);
     const gone = before.find((one) => !left.some((other) => other.id === one.id && other.kind === one.kind));
+    if (gone && !left.some((other) => other.id === gone.id)) rmSync(pluginLogFile(dataDir, gone.id), { force: true });
     const dbPath = join(dataDir, 'goodvibes.db');
     if (gone?.kind === 'plugin' && existsSync(dbPath)) {
       const db = new Database(dbPath);
@@ -1261,9 +1264,10 @@ export async function handlePluginSubcommand(input: {
       const othersNote = others.length > 0
         ? `Left as it was in that folder: ${sanitizeDisplayText(others.slice(0, 8).join(', '))}${others.length > 8 ? ` and ${others.length - 8} more` : ''}.\n`
         : '';
+      const leftOutNote = leftOutLines(built.leftOut).map((line) => `${sanitizeDisplayText(line)}\n`).join('');
       emit(
         { ok: true, ...built, ...(bundleNpm ? { warnings: [BUNDLE_NPM_SUPPLY_CHAIN_WARNING] } : {}) },
-        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled${bundleNpm ? ', --bundle-npm' : ''}).\n${othersNote}`,
+        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled${bundleNpm ? ', --bundle-npm' : ''}).\n${leftOutNote}${othersNote}`,
       );
       return 0;
     } catch (err) {

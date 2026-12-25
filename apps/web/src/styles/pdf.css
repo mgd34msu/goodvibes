@@ -1,0 +1,60 @@
+/* The pages of a PDF: each is a picture, with its words unseen on it to be selected, copied and found */
+.gv-pdf-pages {
+  height: 70vh;
+  overflow: auto;
+  padding-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  /* Only the words can be selected, not what is between them. */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.gv-pdf-page {
+  position: relative;
+  margin: 10px auto 0;
+  overflow: hidden;
+  background: #fff;
+  content-visibility: auto;
+}
+
+.gv-pdf-page > img {
+  position: absolute;
+  inset: 0 auto auto 0;
+  max-width: none;
+}
+
+.gv-pdf-problem {
+  margin: 16px;
+  color: #444;
+}
+
+.gv-pdf-words {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform-origin: 0 0;
+  color: transparent;
+  font-family: sans-serif;
+  text-align: start;
+  text-size-adjust: none;
+  -webkit-text-size-adjust: none;
+}
+
+.gv-pdf-words > span {
+  position: absolute;
+  transform-origin: 0 0;
+  white-space: pre;
+  cursor: text;
+}
+
+.gv-pdf-words > span,
+.gv-pdf-problem {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.gv-pdf-words ::selection {
+  color: transparent;
+  background: rgb(0 90 255 / 0.3);
+}

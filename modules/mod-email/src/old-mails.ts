@@ -82,7 +82,7 @@ function takeOver(db: Database, id: string, found: FoundMail): void {
     now.to || stored.to,
     found.replyTo ?? null,
     subject,
-    subject !== stored.subject && isThreadOfSubject ? localThread(stored.account, bareSubject(subject) || id) : stored.thread,
+    isThreadOfSubject ? localThread(stored.account, bareSubject(subject) || id) : stored.thread,
     id,
   );
 }

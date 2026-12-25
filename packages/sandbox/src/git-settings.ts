@@ -74,6 +74,9 @@ function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) 
   const saved: Settings = new Map();
   const refused: string[] = [];
   const hasSettings = (branch: string): boolean => [...now.keys()].some((key) => ofBranch(key)?.[0] === branch);
+  // A remote that the command has added or renamed isn't saved, so no branch may lead to it either.
+  const hasRemote = (settings: Settings, name: string): boolean => [...settings.keys()].some((key) => key.startsWith(`remote.${name}.`));
+  const isOnlyInCopy = (values: readonly (string | null)[]): boolean => values.some((name) => name !== null && hasRemote(now, name) && !hasRemote(before, name));
   const gone = new Map<string, boolean>();
   const isGone = (branch: string): boolean => {
     const known = gone.get(branch) ?? (!hasSettings(branch) && !hasBranch(branch));
@@ -85,7 +88,7 @@ function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) 
     if (sameValues(before.get(key), values)) continue;
     const [branch, name] = ofBranch(key) ?? [];
     const isSaved = branch !== undefined && name !== undefined && !key.includes('\uFFFD') && (
-      isAboutRemoteBranch(name, values)
+      (isAboutRemoteBranch(name, values) && !(/remote$/.test(name) && isOnlyInCopy(values)))
       // A deleted branch takes all its settings with it, and a renamed one keeps them.
       || (values.length === 0
         ? isGone(branch)
@@ -177,7 +180,7 @@ export class GitSettingsCopy {
   private refused: readonly string[] = [];
   private isShown = false;
   /** The folder that the command sees. What it doesn't see lies beside it, under the same name with an ending. */
-  private readonly folder: string;
+  readonly folder: string;
   private readonly copy: string;
 
   constructor(dir: string, private readonly index: number, readonly file: string) {
@@ -205,15 +208,20 @@ export class GitSettingsCopy {
   }
 
   /** Makes the copy for the next command, or leaves the one of the last command if it is still right. */
-  begin(): readonly Mount[] {
+  prepare(): boolean {
     this.isShown = false;
     try {
       if (!this.isRight()) this.write();
     } catch {
       this.remove();
-      return [];
+      return false;
     }
     this.isShown = true;
+    return true;
+  }
+
+  begin(): readonly Mount[] {
+    if (!this.prepare()) return [];
     return [
       { kind: 'bind', source: this.folder, path: `${SHOWN_AT}/${this.index}`, folder: true },
       { kind: 'link', source: `${this.folder}.link`, path: this.file, folder: false },
@@ -268,7 +276,7 @@ export class GitSettingsCopy {
   }
 
   remove(): void {
-    for (const ending of ['', '.of', '.before', '.link', '.next']) rmSync(`${this.folder}${ending}`, { recursive: true, force: true });
+    for (const ending of ['', '.of', '.before', '.link', '.next', '.never', '.hooks']) rmSync(`${this.folder}${ending}`, { recursive: true, force: true });
   }
 
   private save(): void {

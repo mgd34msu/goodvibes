@@ -80,6 +80,7 @@ import type {
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
+import { removeUnheldFiles } from './seen-files.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
@@ -359,7 +360,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const undelivered = new UndeliveredMessages(sink);
   sink.subscribe(({ event }) => {
     if (event.type === 'session.deleted') {
-      void removeAttachmentFiles(dataDir, event.sessionId).catch(() => {});
+      void removeAttachmentFiles(dataDir, event.sessionId).then(() => removeUnheldFiles(dataDir)).catch(() => {});
       void removeSessionFolder(event.sessionId, dataDir).catch(() => {});
     } else if (event.type === 'session.created' && event.agent && event.session.parentSessionId) {
       shareSessionFolder(event.session.parentSessionId, event.session.id, dataDir);
@@ -1836,7 +1837,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, ctx.session.id, ctx.turnId)) }
+            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId)) }
             : await earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
@@ -2378,7 +2379,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           /** Keeps what the model was given, so that the session can be opened with it again. */
           const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, summaryId) => {
             if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
-            keepConversation(sink, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
+            keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
             isConversationKept = true;
             program.seenThrough = ctx.assistantMessageId;
           };

@@ -97,11 +97,6 @@ export class ChannelReplies {
     return undefined;
   }
 
-  /** Whether a chat waits for the reply to this message. */
-  isAwaited(sessionId: string, messageId: string): boolean {
-    return this.chatOf(sessionId, messageId) !== undefined;
-  }
-
   /** The reply to this message was cut off by a restart and does not go on: the chat that waits for it is told. */
   tellCutOff(sessionId: string, messageId: string, turnId: string): void {
     const chat = this.chatOf(sessionId, messageId);

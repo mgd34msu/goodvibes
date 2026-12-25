@@ -11,7 +11,6 @@ import {
   parseSafeZipArchive,
   parseXlsxDocument,
 } from '../lib/document-parsers.ts';
-import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
 import {
   createTerminalBackend,
@@ -101,22 +100,6 @@ function bytesToBase64(bytes: Uint8Array): string {
     bin += String.fromCharCode(bytes[i]!);
   }
   return btoa(bin);
-}
-
-function buildMinimalPdf(lines: readonly string[]): Uint8Array {
-  const escaped = lines.map((line) =>
-    line.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)'),
-  );
-  const streamBody = `BT\n/F1 12 Tf\n${escaped.map((l) => `(${l}) Tj T*`).join('\n')}\nET`;
-  const pdf = [
-    '%PDF-1.4',
-    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
-    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
-    '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj',
-    `4 0 obj << /Length ${streamBody.length} >>\nstream\n${streamBody}\nendstream\nendobj`,
-    '%%EOF',
-  ].join('\n');
-  return new TextEncoder().encode(pdf);
 }
 
 describe('Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () => {
@@ -354,25 +337,9 @@ describe('TerminalBackend (libghostty WASM + xterm fallback) & Tauri CSP', () =>
   });
 });
 
-describe('Self-hosted PDF & sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
-  test('parses PDF, DOCX, XLSX, and PPTX safely, rejects path traversal, and escapes XSS payloads in React output', async () => {
-    const xssPayload = '<script>alert("xss")</script><img src=x onerror=alert(1)>';
-
-    // 1. PDF parse + XSS-safe React rendering
-    const pdfBytes = buildMinimalPdf(['Quarterly Report', xssPayload]);
-    const parsedPdf = await parsePdfDocument(pdfBytes);
-    expect(parsedPdf.kind).toBe('pdf');
-    expect(parsedPdf.pages.length).toBe(1);
-    expect(parsedPdf.pages[0]?.lines).toContain('Quarterly Report');
-    const pdfHtml = renderToStaticMarkup(
-      <DocumentArtifactViewer kind="pdf" title="report.pdf" preParsed={parsedPdf} />,
-    );
-    expect(pdfHtml).toContain('Quarterly Report');
-    expect(pdfHtml).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
-    expect(pdfHtml).not.toContain('<script>');
-    expect(pdfHtml).not.toContain('<img src=x');
-
-    // 2. DOCX parse + XSS-safe React rendering
+describe('Sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
+  test('parses DOCX, XLSX, and PPTX safely, rejects path traversal, and escapes XSS payloads in React output', async () => {
+    // 1. DOCX parse + XSS-safe React rendering
     const docxZip = buildStoredZip({
       'word/document.xml': `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Architecture Spec</w:t></w:r></w:p><w:p><w:r><w:t>&lt;script&gt;alert("docx")&lt;/script&gt;</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Col A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Col B</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>`,
     });
@@ -386,7 +353,7 @@ describe('Self-hosted PDF & sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safe
     expect(docxHtml).toContain('&lt;script&gt;alert(&quot;docx&quot;)&lt;/script&gt;');
     expect(docxHtml).not.toContain('<script>');
 
-    // 3. XLSX parse + XSS-safe React rendering
+    // 2. XLSX parse + XSS-safe React rendering
     const xlsxZip = buildStoredZip({
       'xl/workbook.xml': `<workbook><sheets><sheet name="Metrics" sheetId="1"/></sheets></workbook>`,
       'xl/sharedStrings.xml': `<sst><si><t>Latency</t></si><si><t>&lt;img src=x onerror=alert(2)&gt;</t></si></sst>`,
@@ -402,7 +369,7 @@ describe('Self-hosted PDF & sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safe
     expect(xlsxHtml).toContain('12.5');
     expect(xlsxHtml).not.toContain('<img src=x');
 
-    // 4. PPTX parse + XSS-safe React rendering
+    // 3. PPTX parse + XSS-safe React rendering
     const pptxZip = buildStoredZip({
       'ppt/slides/slide1.xml': `<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:t>Release Roadmap</a:t></a:p><a:p><a:t>&lt;script&gt;evil()&lt;/script&gt;</a:t></a:p></p:sld>`,
     });
@@ -414,13 +381,13 @@ describe('Self-hosted PDF & sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safe
     expect(pptxHtml).toContain('Release Roadmap');
     expect(pptxHtml).not.toContain('<script>');
 
-    // 5. ZIP path-traversal attack MUST fail closed
+    // 4. ZIP path-traversal attack MUST fail closed
     const traversalZip = buildStoredZip({
       '../escape.xml': '<evil/>',
     });
     await expect(parseSafeZipArchive(traversalZip)).rejects.toThrow(/unsafe archive path/i);
 
-    // 6. ArtifactsPanel recognizes PDF & Office attachments cleanly
+    // 5. ArtifactsPanel recognizes PDF & Office attachments cleanly
     expect(detectDocumentKind('application/pdf', 'a.pdf')).toBe('pdf');
     expect(detectDocumentKind('', 'notes.docx')).toBe('docx');
     expect(detectDocumentKind('', 'budget.xlsx')).toBe('xlsx');
@@ -439,8 +406,8 @@ describe('Self-hosted PDF & sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safe
           id: 'att_pdf',
           name: 'report.pdf',
           mimeType: 'application/pdf',
-          sizeBytes: pdfBytes.length,
-          dataBase64: bytesToBase64(pdfBytes),
+          sizeBytes: 9,
+          dataBase64: btoa('%PDF-1.4\n'),
         },
         {
           id: 'att_docx',

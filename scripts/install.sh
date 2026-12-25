@@ -85,6 +85,9 @@ EOF
   fi
 
   mkdir -p "$INSTALL_DIR" "$BIN_DIR"
+  # The commands are links to the programs, which only work from everywhere with a full path.
+  INSTALL_DIR="$(CDPATH='' cd "$INSTALL_DIR" && pwd)"
+  BIN_DIR="$(CDPATH='' cd "$BIN_DIR" && pwd)"
   # Beside the programs, on their disk: from there they only have to be renamed. The name is the one the built-in
   # update uses: should a power cut leave it there, the next update removes it.
   WORK_DIR="${INSTALL_DIR}/.goodvibes-update-stage.$$.$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"

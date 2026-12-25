@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isSignInOver, unrefTimer, type SignInMethod } from '@goodvibes/contracts';
+import { isSignInOver, isThisComputer, unrefTimer, type SignInMethod } from '@goodvibes/contracts';
 import {
   resolveHarnessBinary,
   resolveSafeProbeCwd,
@@ -149,7 +149,7 @@ export async function logoutClaudeAuth(
 /** The sign-in page hands its result to a port of this machine, so there is no code to paste. */
 function comesBackByItself(link: string): boolean {
   const back = new URL(link).searchParams.get('redirect_uri');
-  return back !== null && URL.canParse(back) && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(back).hostname);
+  return back !== null && URL.canParse(back) && isThisComputer(new URL(back).hostname);
 }
 
 /** The links of a printed text. One that reaches its end is left out while more of the line may come. */

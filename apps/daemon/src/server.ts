@@ -101,8 +101,8 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
-import { letGoOfFormerAccounts, takeOverNamedAccounts } from './former-accounts.ts';
-import { keepOneKeyEach } from './former-keys.ts';
+import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
+import { FormerKeys } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
@@ -1032,11 +1032,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
-    // The version before still needs all it had when a start that only checks fails.
-    if (!options.checkStartOnly) takeOverNamedAccounts({ dataDir, secrets, sink });
+    const formerKeys = new FormerKeys({ dataDir, secrets, sink });
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
-        keepOneKeyEach({ dataDir, secrets, sink });
+        takeOverSecretsOfNamedAccounts({ secrets, sink });
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] The stored values of a program are brought along at the next start: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        formerKeys.useOneEach();
       } catch (err) {
         console.warn(`[goodvibes-daemon] The keys of providers that had several are sorted out at the next start: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1771,15 +1775,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)
     // so an update that boots and crashes seconds later retains its failed-start record and triggers rollback.
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
-      bootRollback.scheduleHealthyBootCommit(undefined, () => { void checkout?.settle(dataDir).catch(() => {}); });
-    }
-    const bootTiming = bootTimer.finish();
-    if (!options.checkStartOnly) {
-      letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
-        if (live.daemonStopped) return;
-        console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared at the next start: ${err instanceof Error ? err.message : String(err)}`);
+      bootRollback.scheduleHealthyBootCommit(undefined, () => {
+        void checkout?.settle(dataDir).catch(() => {});
+        // Until now the version before could have come back, and it still needed these.
+        try {
+          formerKeys.removeOthers();
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
+          if (live.daemonStopped) return;
+          console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        });
       });
     }
+    const bootTiming = bootTimer.finish();
 
     const rawStopDaemon = createDaemonStopper({
       options,

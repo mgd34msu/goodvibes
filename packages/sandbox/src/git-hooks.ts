@@ -1,6 +1,7 @@
 import {
   accessSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
@@ -8,11 +9,14 @@ import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment, quote } from './git-filters.ts';
 import { explainHookName } from './git-identity.ts';
 import { isPathAtOrInside, listStandInRoots } from './paths.ts';
-import { foldersOfPerson, removeWithContents, sessionFolder } from './session-folder.ts';
+import { foldersOfPerson, removeSessionFolder, sessionFolder } from './session-folder.ts';
 import { runContained, unrefTimer } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
+
+/** All hooks of a commit see the same `/tmp`. In the private folder of the commit it has this name. */
+const FOR_ONE_COMMIT = 'commit';
 
 /** The hooks Git runs around a commit, in its order. Every other hook of a repository stays off. */
 export const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'] as const;
@@ -201,7 +205,7 @@ export class CommitHookRun {
     this.folder = this.ownFolder;
     try {
       if (contained) this.folder = mkdtempSync(join(gitDir, 'gv-hooks-'));
-      const forNow = sessionFolder('commit', this.ownFolder);
+      const forNow = sessionFolder(FOR_ONE_COMMIT, this.ownFolder);
       if (!forNow) throw new Error('no folder could be made for their temporary files');
       this.sessionFolder = forNow;
       const inSight = [worktree, gitFolder, ...foldersOfPerson(realpathSync(homeFolder()))];
@@ -387,8 +391,7 @@ rm -f ${at('running')}
     this.isOver = true;
     for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
     if (this.folder !== this.ownFolder) rmSync(this.folder, { recursive: true, force: true });
-    // Nobody waits for that. What is left is removed before the next commit.
-    void removeWithContents(this.ownFolder).catch(() => {});
+    removePrivateFolder(this.ownFolder);
   }
 }
 
@@ -439,6 +442,11 @@ function makePrivateFolder(): string {
   return mkdtempSync(join(root, `${process.pid}-`));
 }
 
+/** Nobody waits for that. What is still left goes before a later commit. */
+const removePrivateFolder = (folder: string): void => {
+  void removeSessionFolder(FOR_ONE_COMMIT, folder).then(() => rm(folder, { recursive: true, force: true })).catch(() => {});
+};
+
 const isRunning = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
@@ -458,6 +466,6 @@ function clearAbandoned(root: string): void {
     } catch {
       // It never came to the commit.
     }
-    if (!git || !isRunning(git)) void removeWithContents(join(root, entry)).catch(() => {});
+    if (!git || !isRunning(git)) removePrivateFolder(join(root, entry));
   }
 }

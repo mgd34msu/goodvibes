@@ -1378,6 +1378,7 @@ export function PlacesView(props: {
                       type="checkbox"
                       aria-label={`Toggle schedule ${s.name}`}
                       checked={s.enabled}
+                      disabled={s.kind === 'at' && s.lastRunAt !== undefined && !s.enabled}
                       onChange={async (e) => {
                         const reqClient = client;
                         if (!reqClient) return;

@@ -45,6 +45,8 @@ interface JobHere {
   readonly detach: Array<() => void>;
   /** The session of an agent; a workflow step has none that can be paused. */
   agentSessionId?: string | undefined;
+  /** The session a restart interrupted a workflow step in. */
+  continueIn?: string | undefined;
   /** What the agent has written, by message. */
   readonly written: Map<string, string>;
   sentText: string;
@@ -59,7 +61,7 @@ interface JobHere {
   isStopped: boolean;
   /** The other machine was away and has missed something. */
   isBehind: boolean;
-  /** GoodVibes ended while the agent worked, and it has not been decided yet whether it goes on. */
+  /** GoodVibes ended while this was worked on, and it has not gone on yet. */
   isCutOff: boolean;
   /** What the other machine wanted meanwhile. */
   readonly waitingControls: JobControlFrame[];
@@ -90,10 +92,10 @@ export class JobsHere {
     if (this.daemon.cutOffWork.hasStarted) this.goOn();
   }
 
-  /** Goes on with the agents that a restart cut off, once GoodVibes has started. */
+  /** Goes on with what a restart cut off, once GoodVibes has started. */
   goOn(): void {
     for (const job of [...this.jobs.values()]) {
-      if (job.isCutOff) void this.goOnWith(job, RESTARTED);
+      if (job.isCutOff) void (isStep(job.frame) ? this.goOnWithStep(job) : this.goOnWith(job, RESTARTED));
     }
   }
 
@@ -120,7 +122,7 @@ export class JobsHere {
     } catch {
       // This machine gave the job to itself, so the lease is there already.
     }
-    if (frame.method === 'delegate.spawn' && this.isForAnother(frame)) this.leases.keepClaim(frame);
+    if (this.isForAnother(frame)) this.leases.keepClaim(frame);
     await this.start(job);
   }
 
@@ -128,14 +130,14 @@ export class JobsHere {
     const { method } = job.frame;
     try {
       if (method === 'delegate.spawn') await this.beginAgent(job);
-      else if (method === 'workflows.executeStep') await this.runStep(job);
+      else if (isStep(job.frame)) await this.runStep(job);
       else this.finish(job, false, undefined, `Unsupported cluster job method: "${method}"`);
     } catch (err) {
       this.finish(job, false, undefined, err instanceof Error ? err.message : String(err));
     }
   }
 
-  /** Takes up an agent that was not over when GoodVibes ended; `goOn` decides what becomes of it. */
+  /** Takes up an agent or a step that was not over when GoodVibes ended; `goOn` decides what becomes of it. */
   private takeUp(frame: JobClaimFrame, sessionId: string | undefined): void {
     const job = this.add(frame);
     job.isCutOff = true;
@@ -143,6 +145,10 @@ export class JobsHere {
     job.isBehind = true;
     this.leases.keepOwnLease(frame.jobId, frame.workerNodeId);
     if (sessionId === undefined) return;
+    if (isStep(frame)) {
+      job.continueIn = sessionId;
+      return;
+    }
     for (const message of this.daemon.sink.listMessages(sessionId)) {
       if (message.role === 'assistant') job.written.set(message.id, message.content);
       else if (goesOnAfterRestart(message)) job.restarts += 1;
@@ -150,6 +156,16 @@ export class JobsHere {
     job.hasSeveralTurns = job.written.size > 1;
     job.isPaused = this.daemon.pausedFleetSessions.has(sessionId);
     this.followAgent(job, sessionId);
+  }
+
+  /** A step goes on as in a workflow of this machine: in the session it was in, or it is begun again when it is only a tool. */
+  private async goOnWithStep(job: JobHere): Promise<void> {
+    job.isCutOff = false;
+    const toolName = textOf(paramsOf(job.frame)['toolName']);
+    await this.daemon.whenToolsReady(toolName ? [toolName] : [], job.abort.signal);
+    if (job.isOver || this.isClosing()) return;
+    if (job.isStopped) this.finishStopped(job, 'Stopped');
+    else await this.start(job);
   }
 
   /** Has an agent go on that nothing goes on with by itself, or says why it can't: `otherwise` when nothing better is known. */
@@ -220,7 +236,7 @@ export class JobsHere {
     if (!job || job.frame.fencingEpoch !== frame.fencingEpoch || job.frame.ownerNodeId !== frame.senderNodeId || this.isClosing()) return;
     if (frame.action === 'kill' || frame.action === 'interrupt') {
       this.stopWork(job, frame.action);
-      if (!this.isReplying(job) && job.agentSessionId) this.finishStopped(job, 'Stopped');
+      if (!this.isReplying(job) && (job.agentSessionId || job.isCutOff)) this.finishStopped(job, 'Stopped');
     } else if (job.isCutOff) {
       // The agent goes on first.
       job.waitingControls.push(frame);
@@ -459,6 +475,7 @@ export class JobsHere {
         ...(priorOutputs ? { priorOutputs } : {}),
         ...(typeof timeoutMs === 'number' && Number.isInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
         fencingEpoch: frame.fencingEpoch,
+        ...(job.continueIn ? { continueIn: job.continueIn } : {}),
       }),
     );
     if (invoked.ok) this.finish(job, true, invoked.result);
@@ -691,6 +708,8 @@ const restartsOf = ({ restarts }: JobHere): { readonly restarts?: number } => (r
 function paramsOf({ params }: JobClaimFrame): Readonly<Record<string, unknown>> {
   return params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
 }
+
+const isStep = ({ method }: JobClaimFrame): boolean => method === 'workflows.executeStep';
 
 /** Whether GoodVibes started the agent by itself on the other machine. */
 const isOfSchedule = (frame: JobClaimFrame): boolean => paramsOf(frame)['origin'] === 'schedule';

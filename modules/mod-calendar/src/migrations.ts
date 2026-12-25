@@ -57,6 +57,15 @@ const MOD_CALENDAR_V2_ACCOUNT_EVENTS = `
    WHERE account_id IS NOT NULL AND account_id NOT IN (SELECT id FROM mod_calendar_accounts);
 `;
 
+// The events the user deleted that their feed still has: `dates_json` lists the deleted dates of a series, NULL is the whole event.
+const MOD_CALENDAR_V4_DELETED_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_calendar_deleted (
+    event_id TEXT PRIMARY KEY,
+    calendar_id TEXT NOT NULL,
+    dates_json TEXT
+  );
+`;
+
 export function hasTable(db: Database, name: string): boolean {
   return db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
@@ -102,6 +111,14 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CALENDAR_READ_FEEDS_AGAIN,
     up(db: Database): void {
       if (hasTable(db, 'mod_calendar_subscriptions')) db.exec(MOD_CALENDAR_READ_FEEDS_AGAIN);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_calendar_v4_deleted_feed_events',
+    checksumSource: MOD_CALENDAR_V4_DELETED_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CALENDAR_V4_DELETED_DDL);
     },
   },
 ];

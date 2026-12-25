@@ -2037,7 +2037,8 @@ export class CalendarStore {
     await inSlices(() => {
       const next = lines.next();
       if (next.done) return false;
-      const ev = read(next.value);
+      const inFile = read(next.value);
+      const ev = inFile && subscriptionId ? this.withoutDeleted(inFile) : inFile;
       if (!ev) return true;
       if (ev.id) storedIds.add(ev.id);
       try {
@@ -2054,6 +2055,37 @@ export class CalendarStore {
       return true;
     }, (run) => this.storeSlice(run, subscriptionId));
     return { imported, storedIds };
+  }
+
+  /** The id of the series a changed date belongs to; any other event has its own. */
+  private static seriesIdOf(ev: { readonly id: string; readonly recurrenceId?: string | undefined }): string {
+    const mark = ev.recurrenceId ? ev.id.lastIndexOf('@') : -1;
+    return mark > 0 ? ev.id.slice(0, mark) : ev.id;
+  }
+
+  /** Remember that the user deleted an event of a feed, or with `dateIso` one date of it: the feed still has it. */
+  private rememberDeleted(ev: CalendarEventRecord, dateIso?: string): void {
+    if (!ev.subscriptionId) return;
+    this.db.query(
+      `INSERT INTO mod_calendar_deleted (event_id, calendar_id, dates_json) VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN NULL ELSE json_array(?3) END)
+       ON CONFLICT(event_id) DO UPDATE SET
+         dates_json = CASE WHEN ?3 IS NULL OR dates_json IS NULL THEN NULL ELSE json_insert(dates_json, '$[#]', ?3) END`,
+    ).run(CalendarStore.seriesIdOf(ev), ev.calendarId, dateIso ?? null);
+  }
+
+  /** An event of a feed without what the user deleted of it. Undefined when nothing is left. */
+  private withoutDeleted(inFeed: ParsedIcsEvent): ParsedIcsEvent | undefined {
+    // An event without a UID is known by what it says, so that it can be told apart at the next sync.
+    const ev = { ...inFeed, id: inFeed.id ?? icsEventId(inFeed.calendarId, JSON.stringify(inFeed)) };
+    const deleted = this.db.query<{ dates_json: string | null }, [string]>(
+      'SELECT dates_json FROM mod_calendar_deleted WHERE event_id = ?',
+    ).get(CalendarStore.seriesIdOf(ev));
+    if (!deleted) return ev;
+    if (deleted.dates_json === null) return undefined;
+    const dates = JSON.parse(deleted.dates_json) as string[];
+    if (!ev.recurrenceId && (ev.rrule || ev.rdates)) return { ...ev, exdates: [...(ev.exdates ?? []), ...dates] };
+    const dateMs = Date.parse(ev.recurrenceId ?? ev.startIso);
+    return dates.some((iso) => Date.parse(iso) === dateMs) ? undefined : ev;
   }
 
   /** One stretch of a long store: all of it or nothing, and not into a calendar that is gone by now. */
@@ -2917,6 +2949,7 @@ export class CalendarStore {
       }
     }
     this.db.transaction(() => {
+      this.rememberDeleted(stored, dateIso);
       if (changed) this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
       const current = series ? this.get(series.id) : null;
       if (!current) return;
@@ -2947,16 +2980,19 @@ export class CalendarStore {
       await this.accounts.deleteGoogleEvent(acc.id, seriesUid ?? CalendarStore.extractGoogleRemoteEventId(stored), stored.calendarId || 'primary');
     }
     this.assertNotDisposed();
-    if (seriesUid) {
-      this.db.query('DELETE FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ?')
-        .run(seriesUid, stored.calendarId, stored.accountId ?? null);
-    }
-    if (withItsSeries) {
-      for (const changed of this.changedDatesOf(stored)) {
-        this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+    return this.db.transaction(() => {
+      this.rememberDeleted(stored);
+      if (seriesUid) {
+        this.db.query('DELETE FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ?')
+          .run(seriesUid, stored.calendarId, stored.accountId ?? null);
       }
-    }
-    return this.delete(stored.id) || seriesUid !== undefined;
+      if (withItsSeries) {
+        for (const changed of this.changedDatesOf(stored)) {
+          this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+        }
+      }
+      return this.delete(stored.id) || seriesUid !== undefined;
+    })();
   }
 
   /** The other calendar an event is kept in, when it is not kept here: only there can it be changed. */
@@ -3186,6 +3222,7 @@ export function createCalendarModule(
         'mod_calendar_events',
         'mod_calendar_accounts',
         'mod_calendar_subscriptions',
+        'mod_calendar_deleted',
       ]);
       disposed = false;
       generation += 1;

@@ -1185,6 +1185,14 @@ export class CalendarAccountRegistry {
     const removed = this.db.transaction(() => {
       if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE subscription_id = ?').run(id);
       this.readSharedFeedsAgain(id);
+      // What was deleted counts as long as a feed fills that calendar.
+      if (hasTable(this.db, 'mod_calendar_deleted')) {
+        this.db.query(
+          `DELETE FROM mod_calendar_deleted
+            WHERE calendar_id = (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id = ?)
+              AND calendar_id NOT IN (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id <> ?)`,
+        ).run(id, id);
+      }
       return this.db.query('DELETE FROM mod_calendar_subscriptions WHERE id = ?').run(id).changes > 0;
     })();
     if (removed) {

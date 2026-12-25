@@ -2268,7 +2268,7 @@ export function ChatView(props: {
               )}
             </div>
 
-            <div className="gv-row" style={{ gap: 6 }}>
+            <div className="gv-composer-choices">
               <select
                 aria-label="Session harness"
                 className="gv-composer-harness-select"
@@ -2363,31 +2363,33 @@ export function ChatView(props: {
                   <ChevronDown size={13} />
                 </button>
               )}
-              {isTurnActive && activeSessionId && (
-                <>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    style={{ padding: '4px 9px', fontSize: 12 }}
-                    disabled={isSending || (!composer.trim() && attachments.length === 0)}
-                    title="Interrupt active turn and steer immediately (Ctrl+Enter)"
-                    onClick={() => void handleSend(true)}
-                  >
-                    <Zap size={13} /> Steer
-                  </button>
-                  <StopButton isStopping={isBeingStopped} title="Stop active turn (Esc)" onStop={stopSession} />
-                </>
-              )}
-              <button
-                type="button"
-                className="gv-send-circle"
-                aria-label={isTurnActive ? 'Queue message' : 'Send message'}
-                title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
-                disabled={isSending || (!composer.trim() && attachments.length === 0)}
-                onClick={() => void handleSend(false)}
-              >
-                <ArrowUp size={16} />
-              </button>
+              <div className="gv-composer-actions">
+                {isTurnActive && activeSessionId && (
+                  <>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      style={{ padding: '4px 9px', fontSize: 12 }}
+                      disabled={isSending || (!composer.trim() && attachments.length === 0)}
+                      title="Interrupt active turn and steer immediately (Ctrl+Enter)"
+                      onClick={() => void handleSend(true)}
+                    >
+                      <Zap size={13} /> Steer
+                    </button>
+                    <StopButton isStopping={isBeingStopped} title="Stop active turn (Esc)" onStop={stopSession} />
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="gv-send-circle"
+                  aria-label={isTurnActive ? 'Queue message' : 'Send message'}
+                  title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
+                  disabled={isSending || (!composer.trim() && attachments.length === 0)}
+                  onClick={() => void handleSend(false)}
+                >
+                  <ArrowUp size={16} />
+                </button>
+              </div>
             </div>
           </div>
         </div>

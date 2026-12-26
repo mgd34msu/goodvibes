@@ -11,6 +11,7 @@ import {
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
   sessionAutonomyLevel,
+  SharedQuestion,
   spawnExternalProgram,
   type AgentDriver,
   type DriverAuthFlowSnapshot,
@@ -22,6 +23,7 @@ import {
   type DriverUsageLimits,
   type DriverUsageWindow,
   type ProgramInstaller,
+  type ProgramQuestion,
   type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
@@ -89,6 +91,10 @@ export interface ClaudeCodeDriverOptions {
 }
 
 const SIGNED_IN_KEPT_MS = 5 * 60_000;
+/** How long the list of programs waits for one of them. */
+const SIGN_IN_WAIT_MS = 8_000;
+/** How long the limits are waited for before what the replies said of them is shown. */
+const USAGE_WAIT_MS = 25_000;
 
 /** The id of a conversation to reopen, trimmed; one that starts like an option is refused. */
 export function normalizeClaudeResumeSessionId(raw: string): string | undefined {
@@ -119,13 +125,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
   private lastLimits: readonly DriverUsageWindow[] = [];
   /** The model a streamed "overage included" limit is about, as the last full check named it. */
   private overageModel: string | undefined;
-  private runningCheck: Promise<ClaudeCapabilitiesSnapshot> | undefined;
+  /** What Claude Code says about its account. Models and limits asked for at once come from one start of it. */
+  private readonly capabilityCheck = new SharedQuestion((signal) => this.askForCapabilities(signal));
   private readonly slowServers = new SlowMcpServers();
   private readonly toldAboutServers = new Set<string>();
   private readonly stoppedWork = new Map<string, readonly DriverBackgroundWork[]>();
   private readonly authFlows: ClaudeAuthFlowManager;
   private signedInUntil = 0;
-  private signInCheck: Promise<boolean> | undefined;
+  private readonly signInCheck = new SharedQuestion((signal) => this.askWhetherSignedIn(signal));
   readonly installer: ProgramInstaller | undefined;
 
   constructor(private readonly options: ClaudeCodeDriverOptions = {}) {
@@ -151,8 +158,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
 
   private forgetSignedIn(): void {
     this.signedInUntil = 0;
-    this.signInCheck = undefined;
-    this.runningCheck = undefined;
+    this.signInCheck.stop();
+    this.capabilityCheck.stop();
   }
 
   private installedBinary(): string | null | undefined {
@@ -160,43 +167,35 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return this.options.spawnImpl ? bin : resolveHarnessBinary(bin, { env: this.options.env });
   }
 
-  /** What Claude Code says about its account. Models and limits asked for at once come from one start of it. */
-  private check(binaryPath: string): Promise<ClaudeCapabilitiesSnapshot> {
-    if (this.runningCheck) return this.runningCheck;
-    const check: Promise<ClaudeCapabilitiesSnapshot> = probeClaudeCapabilities({
-      binaryPath,
+  private async askForCapabilities(signal: AbortSignal): Promise<ClaudeCapabilitiesSnapshot> {
+    const snapshot = await probeClaudeCapabilities({
+      signal,
+      binaryPath: this.installedBinary() ?? 'claude',
       claudeConfigDir: this.options.configDir,
       requireOsContainment: this.options.requireOsContainment,
       env: this.options.env,
       stateDir: this.options.stateDir,
       spawnImpl: this.options.spawnImpl,
       spawnContainedImpl: this.options.spawnContainedImpl,
-    }).then((answer) => {
-      if (answer.overageModel || answer.usage) this.overageModel = answer.overageModel;
-      return answer;
-    }).finally(() => {
-      if (this.runningCheck === check) this.runningCheck = undefined;
     });
-    this.runningCheck = check;
-    return check;
+    if (snapshot.overageModel || snapshot.usage) this.overageModel = snapshot.overageModel;
+    return snapshot;
   }
 
   /**
-   * Whether Claude Code says it is signed in. A signed-in answer is kept for 5 minutes and callers
-   * share a running check; a signed-out answer is never kept, so signing in shows at the next look.
+   * Whether Claude Code says it is signed in. A signed-in answer is kept for 5 minutes; a signed-out one
+   * is not, so signing in shows at the next look. Undefined while Claude Code is still starting.
    */
-  private isSignedIn(): Promise<boolean> {
-    if (Date.now() < this.signedInUntil) return Promise.resolve(true);
-    if (this.signInCheck) return this.signInCheck;
-    const check = this.authStatus().then((status) => status.loggedIn, () => false);
-    this.signInCheck = check;
-    void check.then((loggedIn) => {
-      // A sign-in or sign-out since the check began makes its answer stale.
-      if (this.signInCheck !== check) return;
-      this.signInCheck = undefined;
-      if (loggedIn) this.signedInUntil = Date.now() + SIGNED_IN_KEPT_MS;
-    });
-    return check;
+  private async isSignedIn(): Promise<boolean | undefined> {
+    if (Date.now() < this.signedInUntil) return true;
+    return (await this.signInCheck.within(SIGN_IN_WAIT_MS))?.answer;
+  }
+
+  private async askWhetherSignedIn(signal: AbortSignal): Promise<boolean> {
+    const { loggedIn } = await this.authStatus({ signal });
+    // A sign-in or sign-out since the check began makes its answer stale.
+    if (loggedIn && !signal.aborted) this.signedInUntil = Date.now() + SIGNED_IN_KEPT_MS;
+    return loggedIn;
   }
 
   recordFolders(): ProgramRecordFolders {
@@ -205,8 +204,9 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return { account: configDir ?? own, others: [own] };
   }
 
-  async authStatus(): Promise<DriverAuthStatus> {
+  async authStatus({ signal }: ProgramQuestion = {}): Promise<DriverAuthStatus> {
     return checkClaudeAuthStatus({
+      signal,
       binaryPath: this.options.binaryPath,
       claudeConfigDir: this.options.configDir,
       env: this.options.env,
@@ -260,6 +260,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
   }
 
   dispose(): void {
+    this.forgetSignedIn();
     void this.authFlows.dispose();
   }
 
@@ -272,17 +273,17 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       id: 'claude-code',
       displayName: this.displayName,
       installed: Boolean(found),
-      authenticated,
+      authenticated: authenticated === true,
+      ...(authenticated === undefined ? { signInUnknown: true } : {}),
       ...(found ? { binaryPath: found } : {}),
       models: [],
       capabilities: this.capabilities,
     };
   }
 
-  async probeModels(): Promise<DriverModelList> {
-    const found = this.installedBinary();
-    if (!found) throw new Error('Claude Code is not installed.');
-    const answer = await this.check(found);
+  async probeModels({ signal }: ProgramQuestion = {}): Promise<DriverModelList> {
+    if (!this.installedBinary()) throw new Error('Claude Code is not installed.');
+    const answer = await this.capabilityCheck.answered(signal);
     if (!answer.signedIn) throw new ProgramSignInNeededError('Claude Code is not signed in.');
     return { models: answer.models, options: answer.options, account: answer.account.email };
   }
@@ -300,7 +301,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     const found = this.installedBinary();
     if (found) {
       try {
-        const { usage } = await this.check(found);
+        const { usage } = await this.capabilityCheck.answered(AbortSignal.timeout(USAGE_WAIT_MS));
         if (usage?.available) return usage;
       } catch {
         // Fall through to cached partial windows if available

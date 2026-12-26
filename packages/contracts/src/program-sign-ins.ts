@@ -86,6 +86,8 @@ export interface ProgramAccountStatus {
   readonly version?: string | undefined;
   /** `unknown`: the program cannot say it, and no sign-in was seen yet. `not-needed`: it works without one. */
   readonly state: 'signed-in' | 'signed-out' | 'not-needed' | 'unknown' | 'not-installed';
+  /** The program has not answered yet. Who asks again gets its answer as soon as it is there. */
+  readonly isStarting?: boolean | undefined;
   readonly email?: string | undefined;
   readonly plan?: string | undefined;
   /** How it is signed in when that is not an account with an email, or why it is not. */

@@ -18,11 +18,13 @@ import {
   resolveSafeProbeCwd,
   saveJsonFile,
   sanitizeDriverErrorText,
+  SharedQuestion,
   SignInFlows,
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
   type DriverSignInOptions,
   type ProgramAccount,
+  type ProgramQuestion,
   type SignInRun,
   type SignInStage,
 } from '@goodvibes/driver-core';
@@ -31,7 +33,7 @@ import { asRecord } from './protocol.ts';
 import { AcpShortRun } from './short-run.ts';
 
 const MAX_METHODS = 32;
-const SIGN_OUT_TIMEOUT_MS = 60_000;
+const SIGN_OUT_LIMIT_MS = 5 * 60_000;
 /** Of what a program printed in its terminal before it gave up. */
 const TOLD_LINES = 5;
 const TOLD_CHARS = 500;
@@ -126,7 +128,8 @@ function lastWords(printed: string): string {
 
 export class AcpAccounts {
   private readonly records = new Map<string, AgentRecord>();
-  private readonly opening = new Map<string, Promise<AgentRecord>>();
+  /** The agents that are being started for what they say about themselves. */
+  private readonly openings = new Map<string, SharedQuestion<AgentRecord>>();
   private readonly signIns = new SignInFlows();
 
   constructor(private readonly options: AcpAccountsOptions) {
@@ -225,16 +228,14 @@ export class AcpAccounts {
   }
 
   /** Starts the agent for its ways to sign in, unless they are known of this program already. */
-  private async about(account: ProgramAccount, driver: AcpAgentDriver): Promise<AgentRecord> {
+  private async about(account: ProgramAccount, driver: AcpAgentDriver, signal?: AbortSignal): Promise<AgentRecord> {
     const key = this.key(account);
-    const command = driver.command();
-    const program = digest(command, await programIdentity(driver.program()));
+    const program = digest(driver.command(), await programIdentity(driver.program()));
     const known = this.records.get(key);
     if (known?.program === program) return known;
-    const running = this.opening.get(key);
-    if (running) return running;
-    const opening = this.shortly(driver, async (run) => {
-      const answer = await run.open();
+    const asked = `${key} ${program}`;
+    const opening = this.openings.get(asked) ?? new SharedQuestion(async (stopped) => this.shortly(driver, async (run) => {
+      const answer = await orAborted(run.open(), stopped);
       const auth = asRecord(asRecord(answer['agentCapabilities'])?.['auth']);
       this.update(account, {
         program,
@@ -243,9 +244,9 @@ export class AcpAccounts {
         canLogOut: Boolean(auth?.['logout']),
       });
       return this.records.get(key) ?? {};
-    }).finally(() => this.opening.delete(key));
-    this.opening.set(key, opening);
-    return opening;
+    }).finally(() => this.openings.delete(asked)));
+    this.openings.set(asked, opening);
+    return opening.answered(signal);
   }
 
   private async shortly<T>(
@@ -261,12 +262,12 @@ export class AcpAccounts {
     }
   }
 
-  async authStatus(account: ProgramAccount): Promise<DriverAuthStatus> {
+  async authStatus(account: ProgramAccount & ProgramQuestion): Promise<DriverAuthStatus> {
     const driver = this.driver(account);
     const name = driver.displayName;
     let about: AgentRecord;
     try {
-      about = await this.about(account, driver);
+      about = await this.about(account, driver, account.signal);
     } catch (err) {
       return {
         driverId: 'acp',
@@ -448,15 +449,24 @@ export class AcpAccounts {
   async signOut(account: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
     await account.stopSessions?.();
     const driver = this.driver(account);
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), SIGN_OUT_LIMIT_MS);
     try {
-      if ((await this.about(account, driver)).canLogOut) {
+      if ((await this.about(account, driver, limit.signal)).canLogOut) {
         await this.shortly(driver, async (run) => {
-          await run.open();
-          await run.request('logout', {}, SIGN_OUT_TIMEOUT_MS);
+          await orAborted(run.open(), limit.signal);
+          await orAborted(run.request('logout', {}), limit.signal);
         });
       }
     } catch (err) {
-      return { ok: false, detail: sanitizeDriverErrorText(err) };
+      return {
+        ok: false,
+        detail: limit.signal.aborted
+          ? `${driver.displayName} did not finish signing out within ${SIGN_OUT_LIMIT_MS / 60_000} minutes.`
+          : sanitizeDriverErrorText(err),
+      };
+    } finally {
+      clearTimeout(timer);
     }
     this.forgetValues(account);
     this.noteSignIn(account, false);
@@ -470,6 +480,7 @@ export class AcpAccounts {
   }
 
   dispose(): void {
+    for (const opening of this.openings.values()) opening.stop();
     void this.signIns.dispose();
   }
 }

@@ -35,7 +35,7 @@ import {
 } from './sign-in-link.ts';
 
 const SIGN_IN_LIMIT_MS = 5 * 60_000;
-const SIGN_OUT_LIMIT_MS = 90_000;
+const SIGN_OUT_LIMIT_MS = 5 * 60_000;
 /** A start usually takes a few seconds. After this long the user is told why it takes longer. */
 const SLOW_START_MS = 90_000;
 const SLOW_PAGE_MS = 30_000;
@@ -439,7 +439,7 @@ export class AntigravityAuthFlowManager {
       });
       if (failure === undefined) return;
       throw new AntigravityError(`Antigravity is still signed in. ${signal.aborted && !stopped.aborted
-        ? `It did not answer within ${SIGN_OUT_LIMIT_MS / 1_000} seconds.`
+        ? `It did not answer within ${SIGN_OUT_LIMIT_MS / 60_000} minutes.`
         : failure}`);
     } finally {
       signal.removeEventListener('abort', end);

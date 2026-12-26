@@ -33,7 +33,14 @@ export const CLAUDE_SIGN_IN_METHODS: readonly (SignInMethod & { readonly id: Cla
 
 export type ClaudeCommandRunner = (
   argv: readonly string[],
-  opts: { readonly cwd: string; readonly env: Record<string, string>; readonly timeoutMs: number; readonly maxOutputBytes: number },
+  opts: {
+    readonly cwd: string;
+    readonly env: Record<string, string>;
+    /** Without it Claude Code has all the time it needs, until `signal` ends it. */
+    readonly timeoutMs?: number | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly maxOutputBytes: number;
+  },
 ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly timedOut: boolean }>;
 
 type SignInProgram = Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
@@ -43,7 +50,7 @@ export type ClaudeAuthSpawnFn = (
   opts: { readonly cwd: string; readonly env: Record<string, string> },
 ) => SignInProgram;
 
-const ANSWER_TIMEOUT_MS = 30_000;
+const SIGN_OUT_TIMEOUT_MS = 5 * 60_000;
 const MAX_ANSWER_BYTES = 64 * 1024;
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 /** How long the outcome of a sign-in can still be asked for. */
@@ -74,8 +81,8 @@ interface ClaudeAuthCommandOptions {
   readonly runImpl?: ClaudeCommandRunner | undefined;
 }
 
-const runOnThisMachine: ClaudeCommandRunner = async (argv, { cwd, env, timeoutMs }) => {
-  const { exitCode, stdout, stderr, stopped } = await runCommand(argv, { cwd, env, timeoutMs });
+const runOnThisMachine: ClaudeCommandRunner = async (argv, { cwd, env, timeoutMs, signal }) => {
+  const { exitCode, stdout, stderr, stopped } = await runCommand(argv, { cwd, env, timeoutMs, signal });
   return { exitCode, stdout, stderr, timedOut: stopped !== undefined };
 };
 
@@ -83,12 +90,16 @@ function claudeBinary(options: Pick<ClaudeAuthCommandOptions, 'binaryPath' | 'en
   return options.binaryPath ?? resolveHarnessBinary('claude', { env: options.env }) ?? 'claude';
 }
 
-async function runAuthCommand(args: readonly string[], options: ClaudeAuthCommandOptions): ReturnType<ClaudeCommandRunner> {
+async function runAuthCommand(
+  args: readonly string[],
+  options: ClaudeAuthCommandOptions,
+  until: Pick<Parameters<ClaudeCommandRunner>[1], 'timeoutMs' | 'signal'>,
+): ReturnType<ClaudeCommandRunner> {
   const env = buildClaudeCodeEnv(options.env ?? process.env, options.claudeConfigDir);
   return (options.runImpl ?? runOnThisMachine)([claudeBinary(options), 'auth', ...args], {
     cwd: resolveSafeProbeCwd(env['HOME'] ?? homedir()),
     env,
-    timeoutMs: ANSWER_TIMEOUT_MS,
+    ...until,
     maxOutputBytes: MAX_ANSWER_BYTES,
   });
 }
@@ -97,8 +108,10 @@ function told(raw: unknown): string {
   return sanitizeDriverErrorText(raw, MAX_ERROR_LENGTH);
 }
 
-/** Who Claude Code says is signed in. Whatever goes wrong counts as signed out, with the reason. */
-export async function checkClaudeAuthStatus(options: ClaudeAuthCommandOptions = {}): Promise<DriverAuthStatus> {
+/** Who Claude Code says is signed in. Whatever goes wrong counts as signed out, with the reason. `signal` ends the question. */
+export async function checkClaudeAuthStatus(
+  options: ClaudeAuthCommandOptions & { readonly signal?: AbortSignal | undefined } = {},
+): Promise<DriverAuthStatus> {
   const signedOut = (detail?: string): DriverAuthStatus => ({
     driverId: 'claude-code',
     loggedIn: false,
@@ -106,8 +119,9 @@ export async function checkClaudeAuthStatus(options: ClaudeAuthCommandOptions = 
     ...(detail ? { detail } : {}),
   });
   try {
-    const { exitCode, stdout, stderr, timedOut } = await runAuthCommand(['status', '--json'], options);
-    if (timedOut) return signedOut(`Claude Code did not say within ${ANSWER_TIMEOUT_MS / 1_000} seconds whether it is signed in.`);
+    const { signal } = options;
+    const { exitCode, stdout, stderr } = await runAuthCommand(['status', '--json'], options, { signal });
+    if (signal?.aborted) return { ...signedOut(), isUnknown: true };
     let answer: Readonly<Record<string, unknown>> | null = null;
     try {
       answer = asPlainRecord(JSON.parse(stdout));
@@ -137,8 +151,8 @@ export async function logoutClaudeAuth(
   options: ClaudeAuthCommandOptions = {},
 ): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
   try {
-    const { exitCode, stderr, timedOut } = await runAuthCommand(['logout'], options);
-    if (timedOut) return { ok: false, detail: `Claude Code did not finish signing out within ${ANSWER_TIMEOUT_MS / 1_000} seconds.` };
+    const { exitCode, stderr, timedOut } = await runAuthCommand(['logout'], options, { timeoutMs: SIGN_OUT_TIMEOUT_MS });
+    if (timedOut) return { ok: false, detail: `Claude Code did not finish signing out within ${SIGN_OUT_TIMEOUT_MS / 60_000} minutes.` };
     if (exitCode === 0) return { ok: true, detail: 'Claude Code is signed out.' };
     return { ok: false, detail: told(stderr) || `Claude Code could not sign out (exit code ${exitCode}).` };
   } catch (err) {
@@ -185,6 +199,8 @@ const DISPOSED = 'GoodVibes is stopping: sign-ins to Claude Code are disposed of
 class SignIn {
   snapshot: DriverAuthFlowSnapshot;
   private readonly reading = new AbortController();
+  /** Aborted when it is ended before it is known what came of it. */
+  private readonly over = new AbortController();
   private readonly expiry: ReturnType<typeof setTimeout>;
   private watcher: FSWatcher | undefined;
   private printed: string | undefined;
@@ -202,7 +218,7 @@ class SignIn {
     readonly folder: string;
     /** The browser script is in the folder, and the page it notes comes before a printed one. */
     readonly hasBrowser: boolean;
-    readonly check: () => Promise<DriverAuthStatus>;
+    readonly check: (signal: AbortSignal) => Promise<DriverAuthStatus>;
     /** The program is gone; the account can be another one now, even after a failure. */
     readonly onEnded: () => void;
     readonly onOutcome: () => void;
@@ -355,7 +371,7 @@ class SignIn {
       return;
     }
     this.checking(WHAT_TO_DO.ending);
-    const { loggedIn, detail } = await this.input.check();
+    const { loggedIn, detail } = await this.input.check(this.over.signal);
     if (loggedIn) this.settle('signed-in');
     else this.settle('failed', `The sign-in ended, but Claude Code is still signed out.${detail ? ` ${detail}` : ''}`);
   }
@@ -374,6 +390,7 @@ class SignIn {
       return false;
     }
     this.settle(status, error);
+    this.over.abort();
     this.quieten();
     this.stopping = stopChildGracefully(this.input.program, { graceMs: STOP_GRACE_MS })
       .catch(() => {})
@@ -502,7 +519,7 @@ export class ClaudeAuthFlowManager {
       program,
       folder,
       hasBrowser,
-      check: () => checkClaudeAuthStatus({ binaryPath, claudeConfigDir, env, runImpl }),
+      check: (signal) => checkClaudeAuthStatus({ binaryPath, claudeConfigDir, env, runImpl, signal }),
       onEnded: () => {
         if (this.disposed) return;
         try {

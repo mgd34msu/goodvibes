@@ -9,6 +9,7 @@ import {
   AskedProgram,
   CannotListConversationsError,
   describeTaskList,
+  orAborted,
   ProgramRefusalError,
   ProgramSignInNeededError,
   readTaskList,
@@ -21,7 +22,6 @@ import {
 import type { AcpSubprocessLike } from './index.ts';
 import {
   ACP_AUTH_REQUIRED_CODE,
-  ACP_HANDSHAKE_TIMEOUT_MS,
   acpInitializeParams,
   asRecord,
   extractAcpPlainText,
@@ -35,10 +35,6 @@ type Json = Readonly<Record<string, unknown>>;
 
 /** The empty folder an agent is started in to see which models it has. */
 export const MODEL_LIST_FOLDER = 'goodvibes-models-';
-const LIST_TIMEOUT_MS = 30_000;
-/** An agent can take long to read a conversation before it hands it over. */
-export const ACP_REOPEN_TIMEOUT_MS = 90_000;
-const REPLAY_LIMIT_MS = 2 * 60_000;
 /** Some agents answer first and hand the conversation over after that. It has to begin within this time, */
 const REPLAY_START_MS = 3_000;
 /** and it is over when nothing has come for this long. */
@@ -53,11 +49,12 @@ const isFolderPath = (value: unknown): value is string => typeof value === 'stri
 export interface AskedAcpAgent {
   readonly program: AcpSubprocessLike;
   readonly name: string;
-  readonly handshakeTimeoutMs?: number | undefined;
+  /** Ends the start, and the agent with it. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** Asks an agent that was just started which conversations it has. It takes the agent over, and ends it. */
-export async function openAcpConversations({ program, name, handshakeTimeoutMs }: AskedAcpAgent): Promise<StoredConversations> {
+export async function openAcpConversations({ program, name, signal }: AskedAcpAgent): Promise<StoredConversations> {
   const listeners = new Map<string, (update: Json) => void>();
   const agent = new AskedProgram(program, {
     notice: (method, params) => {
@@ -70,10 +67,10 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs }
   /** When each conversation was used last, which is all an agent tells of its times. */
   const lastUsed = new Map<string, number>();
 
-  const request = async (method: string, params: Json, timeoutMs: number): Promise<unknown> => {
+  const request = async (method: string, params: Json): Promise<unknown> => {
     const sent = isVersion2 ? requestToVersion2(method, params, (command) => command) : { method, params };
     try {
-      return await agent.request(sent.method, sent.params, timeoutMs);
+      return await agent.request(sent.method, sent.params);
     } catch (err) {
       if (!(err instanceof ProgramRefusalError)) throw err;
       if (err.code === ACP_AUTH_REQUIRED_CODE) throw new ProgramSignInNeededError(`${name} is not signed in.`);
@@ -106,7 +103,8 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs }
 
   try {
     const opening = acpInitializeParams({ version: GOODVIBES_VERSION, readsFiles: false, promptSuggestions: false });
-    const answer = asRecord(await request('initialize', opening, handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS));
+    const opened = request('initialize', opening);
+    const answer = asRecord(await orAborted(opened, signal));
     isVersion2 = speaksVersion2(answer);
     const abilities = asRecord((answer && isVersion2 ? answerFromVersion2(answer) : answer)?.['agentCapabilities']);
     const sessions = asRecord(abilities?.['sessionCapabilities']);
@@ -122,7 +120,7 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs }
     return {
       isWithoutHistory,
       list: async ({ cwd, cursor }): Promise<StoredConversationPage> => {
-        const page = asRecord(await request('session/list', { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) }, LIST_TIMEOUT_MS));
+        const page = asRecord(await request('session/list', { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) }));
         const next = words(page?.['nextCursor']);
         const rows = (Array.isArray(page?.['sessions']) ? page['sessions'] : []).map((entry: unknown) => row(asRecord(entry)));
         return {
@@ -132,17 +130,16 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs }
       },
       read: async ({ id, cwd, additionalFolders = [] }): Promise<StoredConversation> => {
         const replay = new Replay(cwd, lastUsed.get(id), isVersion2 ? new ReportsFromVersion2() : undefined);
-        const until = Date.now() + REPLAY_LIMIT_MS;
         const folders = { cwd, ...(takesFolders && additionalFolders.length > 0 ? { additionalDirectories: additionalFolders } : {}) };
         listeners.set(id, (update) => replay.take(update));
         try {
-          const setup = await request(loads ? 'session/load' : 'session/resume', { sessionId: id, ...folders, mcpServers: [] }, ACP_REOPEN_TIMEOUT_MS);
+          const setup = await request(loads ? 'session/load' : 'session/resume', { sessionId: id, ...folders, mcpServers: [] });
           const answeredAt = Date.now();
           while (!isWithoutHistory) {
             const { heardAt } = replay;
             const isOverAt = heardAt === undefined ? answeredAt + REPLAY_START_MS : Math.max(heardAt, answeredAt) + REPLAY_QUIET_MS;
-            const left = Math.min(isOverAt, until) - Date.now();
-            if (left <= 0) break;
+            const left = isOverAt - Date.now();
+            if (left <= 0 || agent.isOver) break;
             await new Promise<void>((done) => { unrefTimer(setTimeout(done, Math.min(left, REPLAY_QUIET_MS))); });
           }
           const read = replay.finish(offeredModels(asRecord(isVersion2 ? setupFromVersion2(setup) : setup) ?? {}).current);
@@ -152,7 +149,7 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs }
         }
       },
       ...(announces(sessions, 'delete')
-        ? { delete: async ({ id }: { readonly id: string }) => { await request('session/delete', { sessionId: id }, LIST_TIMEOUT_MS); } }
+        ? { delete: async ({ id }: { readonly id: string }) => { await request('session/delete', { sessionId: id }); } }
         : {}),
       isOver: () => agent.isOver,
       close: () => agent.close(),
@@ -183,9 +180,9 @@ export class Replay {
   ) {}
 
   take(update: Json): void {
-    this.heardAt = Date.now();
     const kind = String(update['sessionUpdate']);
     if (kind === 'user_message_chunk' || kind === 'user_message') {
+      this.heardAt = Date.now();
       this.takeRequest(update, kind === 'user_message');
       return;
     }
@@ -200,6 +197,9 @@ export class Replay {
     if (shown === 'agent_message_chunk' || shown === 'agent_thought_chunk') this.piece(shown, messageChunkText(report), update['messageId']);
     else if (shown === 'tool_call' || shown === 'tool_call_update') this.call(report);
     else if (shown === 'plan') this.steps(report['entries']);
+    // Its commands, its use of tokens and the like can go on coming; they are not part of what was said.
+    else return;
+    this.heardAt = Date.now();
   }
 
   finish(model: string | undefined): StoredConversation {

@@ -1027,7 +1027,7 @@ export function createDaemonDrivers(deps: {
       openConversations: async (asked) => acpAccounts.driver(allowed(asked)).openConversations(asked),
       probeModels: async (account = {}) => {
         try {
-          const list = await acpAccounts.driver(allowed(account)).probeModels();
+          const list = await acpAccounts.driver(allowed(account)).probeModels(account);
           acpAccounts.noteSignIn(account, true);
           return list;
         } catch (err) {

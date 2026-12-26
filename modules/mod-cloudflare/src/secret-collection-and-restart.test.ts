@@ -530,7 +530,7 @@ describe('mod-cloudflare', () => {
       const afterRestartFail = restartConnector.status();
       expect(afterRestartFail.state).toBe('failed');
       expect(afterRestartFail.tunnelId).toBe('tun-r9-restart');
-      expect(afterRestartFail.detail).toContain('cloudflared restart failed:');
+      expect(afterRestartFail.detail).toContain('could not be started again:');
       expect(afterRestartFail.detail).not.toContain(restartTok);
       const lastWorkDir = restartConnector.getLastWorkingDir();
       if (lastWorkDir) {

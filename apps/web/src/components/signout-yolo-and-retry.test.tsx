@@ -736,7 +736,7 @@ describe('#5: monotonic deep-link nonce for #/phone and #/work', () => {
     expect(resolveTabDeepLink(secondTrigger)).toEqual({ tab: 'phone', seq: 2 });
     expect(resolveTabDeepLink(secondTrigger).seq).not.toBe(resolveTabDeepLink(firstTrigger).seq);
 
-    // PlacesView activates the Phone Node tab when passed a monotonic TabDeepLinkRequest
+    // PlacesView opens the Phone tab when passed a monotonic TabDeepLinkRequest
     const placesHtml = renderToStaticMarkup(
       <PlacesView
         client={null}
@@ -745,8 +745,7 @@ describe('#5: monotonic deep-link nonce for #/phone and #/work', () => {
         onNotify={noop}
       />,
     );
-    expect(placesHtml).toContain('gv-btn gv-btn-accent');
-    expect(placesHtml).toContain('Phone Node');
+    expect(placesHtml).toContain('Notifications here');
 
     // WorkView activates the Approvals tab when passed a monotonic TabDeepLinkRequest
     const workHtml = renderToStaticMarkup(

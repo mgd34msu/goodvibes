@@ -12,18 +12,18 @@ import {
   isEditableKeyTarget,
 } from '../lib/keyboard-shortcut-guards.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
+import { READ } from '../lib/readings.ts';
 import { StepUpCancelledError, type StepUpChallengePrompt, type StepUpRpcClient } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
-import { InfraView } from './InfraView.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
 import { LibraryView } from './LibraryView.tsx';
 import { ModelPicker, resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConnectionGate, ShortcutsModal, ToastStack } from './Overlays.tsx';
 import { PersonalView } from './PersonalView.tsx';
-import { PhoneNodeView, resolveSelectedPushDeviceId } from './PhoneNodeView.tsx';
+import { deviceOfBrowser } from './PhoneNodeView.tsx';
 import { PlacesView } from './PlacesView.tsx';
 import { ProgramModelPicker } from './ProgramModelPicker.tsx';
 import { SettingsModal } from './SettingsModal.tsx';
@@ -808,6 +808,7 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
       if (method === 'permissions.neverRun.list') return { patterns: [] };
       if (method === 'voice.providers') return { providers: [] };
       if (method === 'drivers.usage') return { usage: [] };
+      if (method === 'acp.agents.list') return { agents: [], presets: [] };
       return {};
     });
 
@@ -940,25 +941,12 @@ describe('H4: ConnectionGate Passkey Step-Up Dismiss button & defensive non-stri
 });
 
 describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDevices', () => {
-  test('resolveSelectedPushDeviceId preserves saved deviceId on empty/403 list and clears when all listed devices are revoked', () => {
-    expect(
-      resolveSelectedPushDeviceId({
-        devices: [],
-        savedDeviceId: 'dev-phone-1',
-        previousDeviceId: '',
-      }),
-    ).toBe('dev-phone-1');
-
-    expect(
-      resolveSelectedPushDeviceId({
-        devices: [{ id: 'dev-phone-1', name: 'Phone', principalId: 'p1', scopes: ['session:read'], revokedAt: 123 }],
-        savedDeviceId: 'dev-phone-1',
-        previousDeviceId: 'dev-phone-1',
-      }),
-    ).toBe('');
+  test('a browser stays the device it was paired as while the list of devices is refused, and no longer once it was removed', () => {
+    expect(deviceOfBrowser({ devices: [], reading: { isShown: false, isRefused: true } }, 'dev-phone-1')).toBe('dev-phone-1');
+    expect(deviceOfBrowser({ devices: [], reading: READ }, 'dev-phone-1')).toBe('');
   });
 
-  test('PlacesView Phone Node & Remote tabs stay rendered with saved paired deviceId on 403 remote.listDevices', async () => {
+  test('the Phone tab of Places keeps its controls for this device, without an error, where the list of devices is refused', async () => {
     const { doc, rootEl } = installMiniDom();
     const notifications: Array<{ msg: string; tone?: string | undefined }> = [];
     const client = makeMockClient(async (method) => {
@@ -983,24 +971,11 @@ describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDe
         await flushMicrotasks();
       });
 
-      // Phone Node tab MUST render controls & saved device ID (never blank, zero error toasts)
       const phoneText = doc.body.textContent;
-      expect(phoneText).toContain('Mobile PWA & Phone Node Capabilities');
-      expect(phoneText).toContain('Local Phone-as-Node Runtime');
-      expect(phoneText).toContain('dev-phone-99');
-      expect(phoneText).toContain('owner/admin permissions');
-      expect(notifications.filter((n) => n.tone === 'error')).toEqual([]);
-
-      // Switch to Remote tab — must also render cleanly with saved deviceId & restriction notice
-      const remoteTabBtn = findButton(doc.body, 'Remote & Pairing');
-      await act(async () => {
-        remoteTabBtn.click();
-        await flushMicrotasks();
-      });
-      const remoteText = doc.body.textContent;
-      expect(remoteText).toContain('Remote Device Pairing');
-      expect(remoteText).toContain('dev-phone-99');
-      expect(remoteText).toContain('owner/admin permissions');
+      expect(phoneText).toContain('Notifications here');
+      expect(phoneText).toContain('The agent on this device');
+      expect(phoneText).not.toContain('Pair this device first');
+      expect(phoneText).not.toContain('Connect a phone or another computer');
       expect(notifications.filter((n) => n.tone === 'error')).toEqual([]);
     } finally {
       act(() => root.unmount());
@@ -1304,7 +1279,7 @@ describe('L12: BranchCompareDrawer reports session.detail loading & error instea
   });
 });
 
-describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, and PersonalView', () => {
+describe('L13: Mutation list/panel refreshes across AutomationView and PersonalView', () => {
   test('AutomationView refreshes Linear and Jira issue lists immediately after create', async () => {
     const { doc, rootEl } = installMiniDom();
     const linearIssues: Array<{ id: string; identifier: string; title: string; state: string; url: string }> = [];
@@ -1393,56 +1368,6 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
       await create('Jira');
       expect(doc.body.textContent).toContain('ENG-202');
       expect(doc.body.textContent).toContain('Audit mobile layout');
-    } finally {
-      act(() => root.unmount());
-    }
-  });
-
-  test('InfraView refreshes Cloudflare tunnels list immediately after tunnel create', async () => {
-    const { doc, rootEl } = installMiniDom();
-    const tunnels: Array<{ id: string; name: string; status: string }> = [];
-
-    const client = makeMockClient(async (method, params) => {
-      if (method === 'modules.list') {
-        return { modules: [{ id: 'mod-cloudflare', enabled: true }] };
-      }
-      if (method === 'cloudflare.tunnels.create') {
-        tunnels.push({ id: 'tun-1', name: String(params?.['name'] ?? ''), status: 'healthy' });
-        return { id: 'tun-1' };
-      }
-      if (method === 'cloudflare.tunnels.list') {
-        return { tunnels: [...tunnels] };
-      }
-      return {};
-    });
-
-    const root = createRoot(rootEl as unknown as HTMLElement);
-    try {
-      await act(async () => {
-        root.render(
-          <InfraView
-            client={client}
-            state={EMPTY_STATE}
-            onNotify={noop}
-          />,
-        );
-        await flushMicrotasks();
-      });
-      await act(async () => {
-        findButton(doc.body, 'Cloudflare').click();
-        await flushMicrotasks();
-      });
-
-      await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'Account ID'), 'acct-123');
-        fireInputChange(findInputByPlaceholder(doc.body, 'New tunnel name'), 'edge-dev');
-      });
-      await act(async () => {
-        findButton(doc.body, 'Create Tunnel').click();
-        await flushMicrotasks();
-      });
-      expect(doc.body.textContent).toContain('edge-dev');
-      expect(doc.body.textContent).toContain('tun-1');
     } finally {
       act(() => root.unmount());
     }
@@ -1619,42 +1544,8 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
   });
 });
 
-// Keep PhoneNodeView referenced directly in standalone restricted-list regression check
-describe('H5 standalone PhoneNodeView 403 fallback', () => {
+describe('Skills in the library', () => {
   const mountMiniRoot = (el: ReturnType<typeof installMiniDom>['rootEl']) => createRoot(el as unknown as HTMLElement);
-
-  test('standalone PhoneNodeView degrades cleanly without error toast when remote.listDevices returns 403', async () => {
-    const { doc, rootEl } = installMiniDom();
-    const errors: string[] = [];
-    const client = makeMockClient(async (method) => {
-      if (method === 'remote.listDevices') {
-        throw new RefusedError('FORBIDDEN', 'Paired device "dev-solo-1" lacks "admin" scope required for "remote.listDevices"');
-      }
-      return {};
-    });
-    savePushDeviceId('dev-solo-1', client);
-
-    const root = mountMiniRoot(rootEl);
-    try {
-      await act(async () => {
-        root.render(
-          <PhoneNodeView
-            client={client}
-            onNotify={(msg, tone) => {
-              if (tone === 'error') errors.push(msg);
-            }}
-          />,
-        );
-        await flushMicrotasks();
-      });
-
-      expect(doc.body.textContent).toContain('dev-solo-1');
-      expect(doc.body.textContent).toContain('owner/admin permissions');
-      expect(errors).toEqual([]);
-    } finally {
-      act(() => root.unmount());
-    }
-  });
 
   test('LibraryView skills tab renders governance badges, previews with allowUnapproved, and invokes skills.governance', async () => {
     const { doc, rootEl } = installMiniDom();

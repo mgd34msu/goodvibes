@@ -199,7 +199,7 @@ function FieldsForm(props: {
             autoComplete="off"
             autoCapitalize="off"
             spellCheck={false}
-            placeholder={field.isStored ? 'Stored. Leave it empty to keep it.' : ''}
+            placeholder={field.isStored ? 'Stored' : ''}
             value={values[field.name] ?? ''}
             onText={(value) => setValues((typed) => ({ ...typed, [field.name]: value }))}
           />

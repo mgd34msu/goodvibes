@@ -24,7 +24,7 @@ self.onmessage = ({ data }) => {
   };
   const { file } = data;
   void (typeof file === 'string' ? inBackground(() => readFile(file)) : Promise.resolve(file)).then(
-    (bytes) => officeText(data.kind, bytes).then((text) => self.postMessage({ text }), fail(true)),
+    (bytes) => officeText(data.kind, bytes, inBackground).then((text) => self.postMessage({ text }), fail(true)),
     fail(false),
   );
 };

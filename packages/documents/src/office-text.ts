@@ -18,7 +18,6 @@ export const OFFICE_ARCHIVE: ArchiveOptions = {
 };
 
 const LIMITS: OfficeLimits = {
-  archive: OFFICE_ARCHIVE,
   maxBlocks: 10_000,
   maxRows: 10_000,
   maxColumns: 512,
@@ -43,21 +42,21 @@ function docxBlock(block: DocxBlock): string {
   return block.listLevel === undefined ? block.text : `${'  '.repeat(block.listLevel)}- ${block.text}`;
 }
 
-async function sectionsOf(kind: OfficeKind, bytes: Uint8Array): Promise<{ readonly sections: readonly string[]; readonly isCut: boolean; readonly remarks: readonly string[] }> {
+async function sectionsOf(kind: OfficeKind, bytes: Uint8Array, limits: OfficeLimits): Promise<{ readonly sections: readonly string[]; readonly isCut: boolean; readonly remarks: readonly string[] }> {
   if (kind === 'docx') {
-    const { blocks, notes = [], isCut } = await parseDocxDocument(bytes, LIMITS);
+    const { blocks, notes = [], isCut } = await parseDocxDocument(bytes, limits);
     const said = notes.map((note) => `${noteMark(note.kind, note.id)}: ${note.author ? `${note.author}: ` : ''}${note.text}`);
     return { sections: [...blocks.map(docxBlock), ...said], isCut: isCut === true, remarks: [] };
   }
   if (kind === 'xlsx') {
-    const { sheets, hasMissingResults } = await parseXlsxDocument(bytes, LIMITS);
+    const { sheets, hasMissingResults } = await parseXlsxDocument(bytes, limits);
     return {
       sections: sheets.filter((sheet) => sheet.rows.length > 0).flatMap((sheet) => [`## ${sheet.name}`, table(sheet.rows)]),
       isCut: sheets.some((sheet) => sheet.isCut),
       remarks: hasMissingResults ? ['[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]'] : [],
     };
   }
-  const { slides } = await parsePptxDocument(bytes, LIMITS);
+  const { slides } = await parsePptxDocument(bytes, limits);
   const hasText = slides.some((slide) => slide.paragraphs.length > 0 || slide.notes);
   return {
     sections: !hasText ? [] : slides.flatMap((slide) => [
@@ -70,9 +69,9 @@ async function sectionsOf(kind: OfficeKind, bytes: Uint8Array): Promise<{ readon
   };
 }
 
-/** Throws when the file is not what its name says, unpacks to more than 64 MB, or holds no text. */
-export async function officeText(kind: OfficeKind, bytes: Uint8Array): Promise<string> {
-  const { sections, isCut, remarks } = await sectionsOf(kind, bytes);
+/** Throws when the file is not what its name says, unpacks to more than 64 MB, or holds no text. `inBackground`: see `ArchiveOptions`. */
+export async function officeText(kind: OfficeKind, bytes: Uint8Array, inBackground?: ArchiveOptions['inBackground']): Promise<string> {
+  const { sections, isCut, remarks } = await sectionsOf(kind, bytes, { ...LIMITS, archive: { ...OFFICE_ARCHIVE, inBackground } });
   const text = sections.join('\n\n').trimEnd();
   if (!text.trim()) throw new Error('There is no text in this file.');
   const isLong = text.length > MAX_OUTPUT_CHARS;

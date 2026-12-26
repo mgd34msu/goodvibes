@@ -200,6 +200,13 @@ async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: Changes
   let problem: string | undefined;
   try {
     files = await loadChangesModalFiles(tui, scope);
+    // Whether a large file is still as it was reviewed shows only in all of its lines
+    const reviewed = new Set(wm.files.filter((file) => file.reviewed && !file.isCut).map(({ path }) => path));
+    if (files.some((file) => file.isCut && reviewed.has(file.path))) {
+      files = await Promise.all(files.map((file) => (file.isCut && reviewed.has(file.path)
+        ? loadCutFile((method, params) => tui.client.call(method, params), sessionFolder(tui), scope, file)
+        : file)));
+    }
   } catch (err) {
     problem = describeChangesError(err);
   }
@@ -225,12 +232,14 @@ export function showSelectedChange(tui: TuiSessionState, actions: Screen, wm: Ch
   actions.renderNow();
   const file = wm.files[wm.selectedIndex];
   if (!file?.isCut) return;
+  const readAs = tui.changesLoadSeq;
   void loadCutFile((method, params) => tui.client.call(method, params), sessionFolder(tui), wm.scope, file)
     .catch((err: unknown): ChangedFileEntry => ({ ...file, isCut: undefined, noLines: describeChangesError(err) }))
     .then((whole) => {
-      const at = wm.files.indexOf(file);
-      if (tui.closed || tui.activeWorkspaceModal !== wm || at < 0) return;
-      wm.files[at] = whole;
+      const at = wm.files.findIndex(({ path }) => path === file.path);
+      // Files that were read again get their lines again
+      if (tui.closed || tui.activeWorkspaceModal !== wm || tui.changesLoadSeq !== readAs || at < 0) return;
+      wm.files[at] = { ...whole, reviewed: wm.files[at]?.reviewed };
       actions.renderNow();
     });
 }

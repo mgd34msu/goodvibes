@@ -33,11 +33,13 @@ export async function resolveSafeMailDestination(
   host: string,
   label: string,
   dnsLookupFn?: DnsLookupFn,
+  signal?: AbortSignal,
 ): Promise<{ readonly host: string; readonly addresses: readonly string[] }> {
   const clean = host.trim();
   if (!clean || /[\s/\\@:?#]/.test(clean)) throw notAMailServer(clean, label);
   const dest = await resolveSafeServiceDestination(`https://${clean}`, `${label} host`, {
     ...(dnsLookupFn ? { dnsLookupFn } : {}),
+    signal,
   });
   return { host: dest.url.hostname, addresses: dest.addresses };
 }
@@ -243,7 +245,7 @@ async function ask(
   const parsed = assertSafePublicHttpsUrl(rawUrl);
   const shouldResolve = fetchImpl === fetch || dnsLookupFn !== undefined;
   const dest = shouldResolve
-    ? await resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true })
+    ? await resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true, signal: init.signal })
     : { url: parsed, addresses: [] as readonly string[] };
   if (fetchImpl === fetch && dest.addresses.length > 0) {
     const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, isPacked: true, isOpenEnded });

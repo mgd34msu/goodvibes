@@ -578,13 +578,14 @@ export class BrowserController {
     path: string,
     init: { readonly method: 'GET' | 'PUT'; readonly timeoutMs: number },
   ): Promise<{ readonly resp: Response; readonly resolvedBase: string }> {
+    const signal = AbortSignal.timeout(init.timeoutMs);
     const dest = await resolveSafeServiceDestination(rawBaseUrl, 'GOODVIBES_BROWSER_CDP_URL', {
       ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
       ...(this.fetchImpl !== fetch && !this.dnsLookupFn ? { allowUnresolvedDns: true } : {}),
+      signal,
     });
     const resolvedBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
     const targetUrl = new URL(`${resolvedBase}${path}`);
-    const signal = AbortSignal.timeout(init.timeoutMs);
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
       const resp = await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
         method: init.method,

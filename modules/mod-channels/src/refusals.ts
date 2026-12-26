@@ -1,6 +1,6 @@
 /** Why a channel's service did not take a message, or gave none, in a plain sentence and with the service's own words. */
 import { firstChars } from '@goodvibes/contracts';
-import { NoAnswerError, readBoundedTextStream, wasNeverSent } from '@goodvibes/sandbox';
+import { NoAnswerError, readBoundedTextStream, wasNeverSent, type ResolvedDestination } from '@goodvibes/sandbox';
 
 type Reason = 'token' | 'address' | 'forbidden' | 'tooMany' | 'tooLong' | 'fault';
 
@@ -136,8 +136,21 @@ export interface NoAnswer {
   readonly isEndUnknown: boolean;
 }
 
+/** It was stopped while the name of the service was still looked up. */
+class StoppedBeforeError extends Error {}
+
+/** Waits for the address a message goes to. When `stop` ends that, nothing of the message has gone out. */
+export async function lookedUp(address: Promise<ResolvedDestination>, stop: AbortSignal | undefined): Promise<ResolvedDestination> {
+  try {
+    return await address;
+  } catch (err) {
+    throw stop?.aborted ? new StoppedBeforeError('It was stopped.', { cause: err }) : err;
+  }
+}
+
 /** What an error says when it means that no answer came; none for any other error. */
 export function noAnswerOf(service: string, err: unknown): NoAnswer | undefined {
+  if (err instanceof StoppedBeforeError) return { text: err.message, isEndUnknown: false };
   if (wasNeverSent(err)) return { text: `${service} could not be reached. ${err instanceof Error ? err.message : ''}`, isEndUnknown: false };
   if (err instanceof NoAnswerError) return { text: err.message, isEndUnknown: true };
   return err instanceof Error && err.name === 'TimeoutError' ? { text: `${err.message}.`, isEndUnknown: true } : undefined;

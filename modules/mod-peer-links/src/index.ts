@@ -341,6 +341,7 @@ export class PeerLinkStore {
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
     readonly allowInsecureHttp?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{
     readonly url: URL;
     readonly rpcUrl: URL;
@@ -363,6 +364,7 @@ export class PeerLinkStore {
         : !usePinnedTransport
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
+      signal: input.signal,
     });
     if (dest.url.protocol === 'http:' && !allowInsecureHttp) {
       for (const addr of dest.addresses) {

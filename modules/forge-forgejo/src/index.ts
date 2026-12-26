@@ -147,6 +147,7 @@ export class ForgejoService {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
       return resolveSafeServiceDestination(safeBase, 'Forgejo API base', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+        signal: this.options?.stop,
       });
     }
     return { url: new URL(safeBase), addresses: [] };

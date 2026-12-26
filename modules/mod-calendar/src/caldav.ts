@@ -363,8 +363,7 @@ export function assertSafeCaldavBaseUrl(
 
 async function resolveCaldavDestination(
   rawUrl: string,
-  fetchImpl: typeof fetch,
-  dnsLookupFn?: DnsLookupFn,
+  { fetchImpl = fetch, dnsLookupFn, signal }: CaldavConfig,
 ): Promise<ResolvedDestination> {
   // Always enforce synchronous metadata/scheme/credential validation even when fetchImpl is injected
   const normalized = assertSafeCaldavBaseUrl(rawUrl);
@@ -372,6 +371,7 @@ async function resolveCaldavDestination(
     ? await resolveSafeServiceDestination(normalized, 'CalDAV URL', {
         preserveTrailingSlash: true,
         ...(dnsLookupFn ? { dnsLookupFn } : {}),
+        signal,
       })
     : { url: new URL(normalized), addresses: [] };
   if (dest.url.protocol === 'http:') {
@@ -462,7 +462,7 @@ function validateDiscoveredCaldavHref(baseUrl: URL, rawHref: string): URL | null
 
 export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<CaldavCollection[]> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const dest = await resolveCaldavDestination(cfg.baseUrl, fetchImpl, cfg.dnsLookupFn);
+  const dest = await resolveCaldavDestination(cfg.baseUrl, cfg);
   const body = `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
@@ -504,7 +504,7 @@ const CHECK_SIGN_IN = 'Connect this calendar again with the right address, user 
  */
 export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | null> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const dest = await resolveCaldavDestination(cfg.baseUrl, fetchImpl, cfg.dnsLookupFn);
+  const dest = await resolveCaldavDestination(cfg.baseUrl, cfg);
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'PROPFIND',
     headers: authHeaders(cfg, { depth: '0', 'content-type': 'application/xml; charset=utf-8' }),
@@ -654,7 +654,7 @@ export async function reportCaldavEvents(
   onEvents: OnCaldavEvents,
   params?: { readonly fromIso?: string | undefined; readonly toIso?: string | undefined },
 ): Promise<CaldavListing> {
-  const dest = await resolveCaldavDestination(cfg.baseUrl, cfg.fetchImpl ?? fetch, cfg.dnsLookupFn);
+  const dest = await resolveCaldavDestination(cfg.baseUrl, cfg);
   const fmtIcsUtc = (iso: string, label: string): string => {
     const ms = Date.parse(iso);
     if (Number.isNaN(ms)) {
@@ -776,15 +776,10 @@ export function resolveContainedCaldavResourceUrl(baseUrl: string, resourceUrl: 
   return candidate;
 }
 
-async function resolveSameOriginCaldavResourceDest(
-  baseUrl: string,
-  resourceUrl: string,
-  fetchImpl: typeof fetch,
-  dnsLookupFn?: DnsLookupFn,
-): Promise<ResolvedDestination> {
-  const safeBase = await resolveCaldavDestination(baseUrl, fetchImpl, dnsLookupFn);
+async function resolveSameOriginCaldavResourceDest(cfg: CaldavConfig, resourceUrl: string): Promise<ResolvedDestination> {
+  const safeBase = await resolveCaldavDestination(cfg.baseUrl, cfg);
   const candidate = resolveContainedCaldavResourceUrl(safeBase.url.toString(), resourceUrl);
-  const safeResource = await resolveCaldavDestination(candidate.toString(), fetchImpl, dnsLookupFn);
+  const safeResource = await resolveCaldavDestination(candidate.toString(), cfg);
   // Re-verify origin + collection prefix after destination normalization
   resolveContainedCaldavResourceUrl(safeBase.url.toString(), safeResource.url.toString());
   return safeResource;
@@ -801,7 +796,7 @@ export class CaldavHttpError extends Error {
 
 async function askForCaldavEvent(cfg: CaldavConfig, resourceUrl: string): Promise<Response> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const dest = await resolveSameOriginCaldavResourceDest(cfg.baseUrl, resourceUrl, fetchImpl, cfg.dnsLookupFn);
+  const dest = await resolveSameOriginCaldavResourceDest(cfg, resourceUrl);
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'GET',
     headers: authHeaders(cfg, { accept: 'text/calendar, */*' }),
@@ -856,7 +851,7 @@ export async function putCaldavEvent(
   ifMatchEtag?: string,
 ): Promise<{ readonly ok: boolean; readonly etag?: string | undefined }> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const dest = await resolveSameOriginCaldavResourceDest(cfg.baseUrl, resourceUrl, fetchImpl, cfg.dnsLookupFn);
+  const dest = await resolveSameOriginCaldavResourceDest(cfg, resourceUrl);
   const safeIfMatch = sanitizeHttpHeaderValue(ifMatchEtag);
   const headers = authHeaders(cfg, {
     'content-type': 'text/calendar; charset=utf-8',
@@ -879,7 +874,7 @@ export async function deleteCaldavEvent(
   ifMatchEtag?: string,
 ): Promise<{ readonly deleted: boolean }> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const dest = await resolveSameOriginCaldavResourceDest(cfg.baseUrl, resourceUrl, fetchImpl, cfg.dnsLookupFn);
+  const dest = await resolveSameOriginCaldavResourceDest(cfg, resourceUrl);
   const safeIfMatch = sanitizeHttpHeaderValue(ifMatchEtag);
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'DELETE',

@@ -195,8 +195,7 @@ export class SlackSocketModeClient {
     try {
       let resp: Response;
       if (fetchImpl === fetch) {
-        const dest = await resolveSafePublicDestination(openApiUrl, this.options.dnsLookupFn, { requireHttps: true });
-        if (ac.signal.aborted) throw new Error('Slack apps.connections.open aborted');
+        const dest = await resolveSafePublicDestination(openApiUrl, this.options.dnsLookupFn, { requireHttps: true, signal: ac.signal });
         resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, signal: ac.signal });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
@@ -226,8 +225,7 @@ export class SlackSocketModeClient {
       const parsed = socketAddress('Slack', data.url, ['slack-msgs.com', 'slack.com']);
       if (!this.options.webSocketFactory || this.options.dnsLookupFn !== undefined) {
         const httpsEquivalent = `https://${parsed.host}${parsed.pathname}${parsed.search}`;
-        await assertSafePublicHttpsUrlResolved(httpsEquivalent, this.options.dnsLookupFn);
-        if (ac.signal.aborted) throw new Error('Slack apps.connections.open aborted');
+        await assertSafePublicHttpsUrlResolved(httpsEquivalent, this.options.dnsLookupFn, { signal: ac.signal });
       }
       return parsed.toString();
     } finally {

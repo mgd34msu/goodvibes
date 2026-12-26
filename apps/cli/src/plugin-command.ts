@@ -859,14 +859,14 @@ export async function handlePluginSubcommand(input: {
           const signal = AbortSignal.timeout(MARKETPLACE_FETCH_TIMEOUT_MS);
           let resp: Response;
           if (usePinnedSocket) {
-            const dest = await resolveSafePublicDestination(target, input.dnsLookupFn);
+            const dest = await resolveSafePublicDestination(target, input.dnsLookupFn, { signal });
             resp = await pinnedReq(dest.url, dest.addresses, {
               method: 'GET',
               signal,
             });
           } else {
             const safeUrl = input.dnsLookupFn
-              ? (await resolveSafePublicDestination(target, input.dnsLookupFn)).url
+              ? (await resolveSafePublicDestination(target, input.dnsLookupFn, { signal })).url
               : assertSafePublicHttpUrl(target);
             resp = await fetchFn(safeUrl.toString(), {
               method: 'GET',

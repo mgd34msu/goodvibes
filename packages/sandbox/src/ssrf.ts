@@ -1,4 +1,3 @@
-import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { pipeline, type Readable } from 'node:stream';
@@ -6,8 +5,10 @@ import { createGunzip, type Gunzip } from 'node:zlib';
 import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo } from './connection-checks.ts';
+import { lookUpName, type FoundAddresses } from './name-lookup.ts';
 import { Pace } from './pace.ts';
 import { unrefTimer } from './spawn.ts';
+import { abortReason, keepRunning, withinLimit } from './within-limit.ts';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',
@@ -318,7 +319,7 @@ export function assertSafeServiceBaseUrl(
   return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
 }
 
-export type DnsLookupFn = (hostname: string) => Promise<ReadonlyArray<{ readonly address: string }>>;
+export type DnsLookupFn = (hostname: string, signal?: AbortSignal) => Promise<FoundAddresses>;
 
 const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
 
@@ -332,7 +333,7 @@ export interface ResolvedDestination {
  * minute to fail. Whoever connects to the address looks the name up again and checks where it leads.
  */
 export const ONLY_TO_SAVE = {
-  dnsLookupFn: (host: string) => withinLimit(dnsLookup(host, { all: true }), AbortSignal.timeout(2_000)),
+  dnsLookupFn: (host: string) => lookUpName(host, AbortSignal.timeout(2_000)),
   allowUnresolvedDns: true,
 } as const;
 
@@ -352,6 +353,8 @@ export async function resolveSafeServiceDestination(
     readonly preserveTrailingSlash?: boolean | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly allowUnresolvedDns?: boolean | undefined;
+    /** Ends the waiting for the name at once. */
+    readonly signal?: AbortSignal | undefined;
   },
 ): Promise<ResolvedDestination> {
   const normalized = assertSafeServiceBaseUrl(raw, label, options);
@@ -363,11 +366,12 @@ export async function resolveSafeServiceDestination(
   if (host === 'localhost') {
     return { url: parsed, addresses: ['127.0.0.1', '::1'] };
   }
-  const lookupFn = options?.dnsLookupFn ?? ((h: string) => dnsLookup(h, { all: true }));
-  let records: ReadonlyArray<{ readonly address: string }>;
+  const lookupFn = options?.dnsLookupFn ?? lookUpName;
+  let records: FoundAddresses;
   try {
-    records = await lookupFn(host);
+    records = await withinLimit(lookupFn(host, options?.signal), options?.signal);
   } catch (err) {
+    if (options?.signal?.aborted) throw abortReason(options.signal);
     if (options?.allowUnresolvedDns) return { url: parsed, addresses: [] };
     const failure = inWords(err, parsed, true);
     throw failure instanceof NoAnswerError
@@ -396,6 +400,7 @@ export async function assertSafeServiceBaseUrlResolved(
     readonly preserveTrailingSlash?: boolean | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly allowUnresolvedDns?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
   },
 ): Promise<string> {
   const normalized = assertSafeServiceBaseUrl(raw, label, options);
@@ -500,19 +505,24 @@ export async function readBoundedJsonStrict(resp: Response, maxBytes: number, la
 /**
  * Verify a URL is a public HTTP/HTTPS target AND resolve DNS (fail-closed)
  * returning both the parsed URL and its verified IP addresses for pinned connection establishment.
- * `allowUnresolvedDns` is for saving an address only, never for connecting to it.
+ * `allowUnresolvedDns` is for saving an address only, never for connecting to it. `signal` ends the waiting at once.
  */
 export async function resolveSafePublicDestination(
   raw: string,
-  lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
-  options?: { readonly requireHttps?: boolean | undefined; readonly allowUnresolvedDns?: boolean | undefined },
+  lookupFn: DnsLookupFn = lookUpName,
+  options?: {
+    readonly requireHttps?: boolean | undefined;
+    readonly allowUnresolvedDns?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
 ): Promise<ResolvedDestination> {
   const parsed = options?.requireHttps ? assertSafePublicHttpsUrl(raw) : assertSafePublicHttpUrl(raw);
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   if (IP_LITERAL_RE.test(host)) {
     return { url: parsed, addresses: [host] };
   }
-  const records = await lookupFn(host).catch((err: unknown) => {
+  const records = await withinLimit(lookupFn(host, options?.signal), options?.signal).catch((err: unknown) => {
+    if (options?.signal?.aborted) throw abortReason(options.signal);
     if (options?.allowUnresolvedDns) return [];
     throw inWords(err, parsed, true);
   });
@@ -536,7 +546,7 @@ export async function resolveSafePublicDestination(
  */
 export async function assertSafePublicHttpUrlResolved(
   raw: string,
-  lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
+  lookupFn: DnsLookupFn = lookUpName,
 ): Promise<URL> {
   const dest = await resolveSafePublicDestination(raw, lookupFn);
   return dest.url;
@@ -544,8 +554,8 @@ export async function assertSafePublicHttpUrlResolved(
 
 export async function assertSafePublicHttpsUrlResolved(
   raw: string,
-  lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
-  options?: { readonly allowUnresolvedDns?: boolean | undefined },
+  lookupFn: DnsLookupFn = lookUpName,
+  options?: { readonly allowUnresolvedDns?: boolean | undefined; readonly signal?: AbortSignal | undefined },
 ): Promise<URL> {
   const dest = await resolveSafePublicDestination(raw, lookupFn, { requireHttps: true, ...options });
   return dest.url;
@@ -559,38 +569,6 @@ function stripSensitiveHeadersForCrossOrigin(headers: Record<string, string>): R
     out[k] = v;
   }
   return out;
-}
-
-/** The signals that have their lasting listener. */
-const keptRunning = new WeakSet<AbortSignal>();
-const listenOn = (): void => {};
-
-/**
- * Bun ends a time limit when the last listener is taken off its signal, and a listener added later never hears of it.
- * One that stays has the limit go on over further addresses and redirects. It does not keep the program running.
- */
-function keepRunning(signal: AbortSignal): void {
-  if (keptRunning.has(signal)) return;
-  keptRunning.add(signal);
-  signal.addEventListener('abort', listenOn, { once: true });
-}
-
-function abortReason(signal: AbortSignal | undefined): Error {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const err = new Error('The operation was aborted.');
-  err.name = 'AbortError';
-  return err;
-}
-
-/** Looking an address up can't be stopped, but nothing waits for it longer than `signal` allows. */
-function withinLimit<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  keepRunning(signal);
-  return new Promise<T>((resolve, reject) => {
-    const stop = (): void => reject(abortReason(signal));
-    if (signal.aborted) stop();
-    else signal.addEventListener('abort', stop, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
-  });
 }
 
 export interface PinnedRequestInit {
@@ -920,17 +898,16 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
 
   const resolveDest = async (target: string): Promise<ResolvedDestination> => {
     if (options.dnsLookupFn) {
-      return resolveSafePublicDestination(target, options.dnsLookupFn, { requireHttps: options.requireHttps });
+      return resolveSafePublicDestination(target, options.dnsLookupFn, { requireHttps: options.requireHttps, signal });
     }
     if (!usePinnedRealSocket) {
       const parsed = options.requireHttps ? assertSafePublicHttpsUrl(target) : assertSafePublicHttpUrl(target);
       return { url: parsed, addresses: [] };
     }
-    return resolveSafePublicDestination(target, undefined, { requireHttps: options.requireHttps });
+    return resolveSafePublicDestination(target, undefined, { requireHttps: options.requireHttps, signal });
   };
 
-  const lookUp = (target: string): Promise<ResolvedDestination> => withinLimit(resolveDest(target), signal);
-  let current = await lookUp(rawUrl);
+  let current = await resolveDest(rawUrl);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
   let activeHeaders: Record<string, string> = { ...(options.isPacked ? {} : { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` }), ...options.headers };
@@ -957,7 +934,7 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
       const location = resp.headers.get('location');
       await resp.body?.cancel().catch(() => {});
       if (!location) return { url: url.toString(), response: new Response(null, { status: resp.status, headers: resp.headers }) };
-      const next = await lookUp(new URL(location, url).toString());
+      const next = await resolveDest(new URL(location, url).toString());
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
         throw new Error(`Redirect loop detected at ${nextKey}`);
@@ -998,7 +975,7 @@ export async function pinnedHttpsFetch(
   const usePinnedRealSocket = options?.fetchImpl === undefined;
   const signal = options?.signal ?? AbortSignal.timeout(30_000);
   const dest: ResolvedDestination = options?.dnsLookupFn || usePinnedRealSocket
-    ? await withinLimit(resolveSafePublicDestination(rawUrl, options?.dnsLookupFn, { requireHttps: true }), signal)
+    ? await resolveSafePublicDestination(rawUrl, options?.dnsLookupFn, { requireHttps: true, signal })
     : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
 
   const fetchBody: BodyInit | undefined =

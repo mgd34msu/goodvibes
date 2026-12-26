@@ -701,9 +701,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       level?.autonomyLevel
         ?? (level?.permissionMode ? permissionModeToAutonomyLevel(level.permissionMode) : daemon.sink.getAutonomyLevel()),
     );
-    const depth = (req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0) + 1;
-    daemon.markDelegatedChild(child.id, depth);
-
     const jobId = `cjob_${randomUUID().slice(0, 12)}`;
     const ownerNodeId = clusterService.group.nodeId;
     const lease = jobLeaseManager.claimJob({
@@ -728,6 +725,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       askedAt: 0,
       ...(run ? { onEnd: run.onEnd } : {}),
     };
+    // Only one that begins takes the place of an agent.
+    const depth = (req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0) + 1;
+    daemon.markDelegatedChild(child.id, depth);
     jobsElsewhere.begin(agent, req.title, req.parentSessionId ? `session:${req.parentSessionId}` : undefined);
 
     const claimFrame: JobClaimFrame = {

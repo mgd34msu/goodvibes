@@ -1395,8 +1395,9 @@ export function wrapContainedCommand(
     const gitSettingsFile = gitIdentity ? join(gitIdentity, '0') : '/dev/null';
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
     // Git saves which remote branch belongs to a branch in the settings, which are closed. So it gets a copy of them.
-    const writableGitFolders = isOfSession && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
     const hasHelper = !seatbelt && Boolean(landlockHelper);
+    const isAlone = !seatbelt && !hasHelper;
+    const writableGitFolders = (isOfSession || isAlone) && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
     // Where no helper decides what a command does with the worktrees of its repositories, GoodVibes looks after them.
     const worktrees = !hasHelper && gitFolders.some((git) => git.writable) ? findWorktrees() : null;
     const gitCopies = writableGitFolders.length > 0 || (worktrees && !options.noOtherPrograms) ? StandInFolders.open(rawHome, []) : null;
@@ -1411,7 +1412,7 @@ export function wrapContainedCommand(
       real: git.path,
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
-    })), gitSettingsFile);
+    })), gitSettingsFile, isAlone);
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
     const command = gitCommand ? withNamedGits(named, gitCommand) : named;
     gitCopies?.begin([], [], true);

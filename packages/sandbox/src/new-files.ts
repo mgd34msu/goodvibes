@@ -20,7 +20,7 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
+import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
@@ -381,16 +381,18 @@ export class StandInFolders {
   /**
    * The same where nothing can be mounted and nobody helps: a `git` for the command that uses these copies. For each
    * repository, its Git folder, the names in there that a command must not change, and a folder with files of its own.
-   * `gitSettings` are the settings of the person for the command.
+   * `gitSettings` are the settings of the person for the command. `isAlone`: it can make no file in a folder with something
+   * closed in it, such as a Git folder.
    */
   makeGitCommand(
     repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[],
     gitSettings: string,
+    isAlone: boolean,
   ): GitCommand | null {
     this.gitFolders = repositories.flatMap(({ real, never, top }, i) => {
       const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, i, join(real, 'config')), real, never);
       try {
-        return copy.begin(top) ? [copy] : [];
+        return copy.begin(top, isAlone) ? [copy] : [];
       } catch {
         copy.settings.remove();
         return [];
@@ -398,8 +400,16 @@ export class StandInFolders {
     });
     this.gitSettings = this.gitFolders.map(({ settings }) => settings);
     if (this.gitFolders.length === 0) return null;
-    this.gitReports = new GitReports(this.dir, this.gitSettings);
-    return writeGitCommand(this.dir, this.gitFolders, this.gitReports, gitSettings);
+    const reports = new GitReports(this.dir, this.gitSettings, isAlone ? watchGits(this.gitFolders) : undefined);
+    const command = writeGitCommand(this.dir, this.gitFolders, reports, gitSettings);
+    if (command) {
+      this.gitReports = reports;
+      return command;
+    }
+    reports.finish();
+    for (const settings of this.gitSettings) settings.remove();
+    [this.gitFolders, this.gitSettings] = [[], []];
+    return null;
   }
 
   /** Has the worktrees of the command's repositories looked after as well, where no helper does. */
@@ -886,7 +896,9 @@ export class StandInFolders {
           continue;
         }
         try {
-          for (const note of StandInFolders.finishAbandonedIn(dir)) console.warn(`[goodvibes:sandbox] ${note}`);
+          const notes = StandInFolders.finishAbandonedIn(dir);
+          for (const note of notes ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+          if (!notes) checkedForAbandoned.delete(root);
         } catch (err) {
           // No reason for the next command not to start.
           console.warn(`[goodvibes:sandbox] What an earlier command has left in ${dir} could not all be saved (${messageOf(err)}).`);
@@ -895,7 +907,11 @@ export class StandInFolders {
     }
   }
 
-  private static finishAbandonedIn(dir: string): readonly string[] {
+  /** Returns what the person should know, or nothing if a Git of the command still works. */
+  private static finishAbandonedIn(dir: string): readonly string[] | undefined {
+    const gitSettings = [...GitSettingsCopy.leftIn(dir)];
+    const gitFolders = GitFolderCopy.leftIn(dir, gitSettings);
+    if (!gitFolders) return undefined;
     let folders: StandInFolder[] = [];
     try {
       folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);
@@ -913,8 +929,8 @@ export class StandInFolders {
     const left = new StandInFolders(dir, null, folders);
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME));
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
-    left.gitSettings = [...GitSettingsCopy.leftIn(dir)];
-    left.gitFolders = [...GitFolderCopy.leftIn(left.gitSettings)];
+    left.gitSettings = gitSettings;
+    left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);
     return left.finish();
   }

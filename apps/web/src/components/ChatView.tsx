@@ -1,4 +1,4 @@
-import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type MouseEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -21,11 +21,14 @@ import {
   approvalKind,
   approvedText,
   backgroundWorkLine,
+  begunMention,
   chooseProgramModel,
+  completeMention,
   createInitialClientState,
   elsewhereLine,
   GoodVibesRpcError,
   isStopping,
+  mentionOf,
   newIdempotencyKey,
   nameOfProgram,
   programState,
@@ -173,6 +176,18 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 };
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
+
+/** A click in the list above the message box leaves the keyboard in the box. */
+const keepFocus = (e: MouseEvent): void => e.preventDefault();
+
+/** Scrolls that list, and nothing else, to the row the arrow keys have got to. */
+function intoView(row: HTMLElement | null): void {
+  const list = row?.parentElement;
+  if (!row || !list) return;
+  const below = row.offsetTop + row.offsetHeight - list.clientHeight;
+  if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
+  else if (below > list.scrollTop) list.scrollTop = below;
+}
 
 /** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
 const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
@@ -929,7 +944,7 @@ export function ChatView(props: {
     const trimmed = composer.trimStart();
     if (!trimmed.startsWith('/') || trimmed.includes('\n')) return [];
     const lower = trimmed.toLowerCase();
-    return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower)).slice(0, 8);
+    return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower));
   }, [allSlashSuggestions, composer]);
   const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer);
 
@@ -938,20 +953,17 @@ export function ChatView(props: {
   }, [slashMatches.length, composer]);
 
   // Detect trailing @file mention token
-  const mentionQuery = useMemo(() => {
-    const m = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(composer);
-    return m ? (m[1] ?? '') : null;
-  }, [composer]);
+  const mentionQuery = useMemo(() => begunMention(composer), [composer]);
 
   useEffect(() => {
-    if (mentionQuery === null || !client || connection !== 'connected') {
+    if (mentionQuery === undefined || !client || connection !== 'connected') {
       setMentionFiles([]);
       return undefined;
     }
     let cancelled = false;
     const timer = setTimeout(() => {
       void client
-        .call<{ files: string[] }>('workspace.files', { cwd: activeCwd || '.', query: mentionQuery, limit: 10 })
+        .call<{ files: string[] }>('workspace.files', { cwd: activeCwd || '.', query: mentionQuery.replace(/^"/, ''), limit: 100 })
         .then((res) => {
           if (cancelled) return;
           setMentionFiles(res.files ?? []);
@@ -968,7 +980,7 @@ export function ChatView(props: {
   }, [mentionQuery, client, connection, activeCwd]);
 
   const applyMention = (filePath: string): void => {
-    setComposer((prev) => prev.replace(/(^|\s)@[A-Za-z0-9._/-]*$/, `$1@${filePath} `));
+    setComposer((prev) => completeMention(prev, mentionOf(filePath)));
     setMentionFiles([]);
   };
 
@@ -2087,10 +2099,11 @@ export function ChatView(props: {
         {isSending && <MessagesOnTheWay sending={draft.sending} files={draft.onTheWay} />}
         <div className="gv-composer">
           {(slashMatches.length > 0 || arePluginCommandsMissing) && (
-            <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
+            <div className="gv-slash-popup" role="listbox" aria-label="Slash commands" onMouseDown={keepFocus}>
               {slashMatches.map((item, i) => (
                 <button
                   key={item.command}
+                  ref={i === slashIndex ? intoView : undefined}
                   type="button"
                   className={`gv-slash-item ${i === slashIndex ? 'active' : ''}`}
                   onClick={() => {
@@ -2117,10 +2130,11 @@ export function ChatView(props: {
           )}
 
           {mentionFiles.length > 0 && slashMatches.length === 0 && (
-            <div className="gv-slash-popup" role="listbox" aria-label="Files of the project">
+            <div className="gv-slash-popup" role="listbox" aria-label="Files of the project" onMouseDown={keepFocus}>
               {mentionFiles.map((filePath, i) => (
                 <button
                   key={filePath}
+                  ref={i === mentionIndex ? intoView : undefined}
                   type="button"
                   className={`gv-slash-item gv-mention-item ${i === mentionIndex ? 'active' : ''}`}
                   onClick={() => applyMention(filePath)}
@@ -2243,9 +2257,11 @@ export function ChatView(props: {
                   setMentionIndex((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
                   return;
                 }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                const chosen = mentionFiles[mentionIndex] ?? mentionFiles[0]!;
+                // Enter sends once the whole name stands there.
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && mentionOf(chosen) !== mentionQuery)) {
                   e.preventDefault();
-                  applyMention(mentionFiles[mentionIndex] ?? mentionFiles[0]!);
+                  applyMention(chosen);
                   return;
                 }
               }

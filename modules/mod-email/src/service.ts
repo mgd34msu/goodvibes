@@ -270,7 +270,14 @@ function describeAccount(account: EmailAccountRecord): string {
   return `${account.label} (${account.emailAddress})`;
 }
 
+const signInMissing = (account: EmailAccountRecord): Error => (
+  new Error(`The mail server, the user name or the password of ${describeAccount(account)} is missing. Connect this mailbox again.`)
+);
+
 const SETTINGS_MAILBOX = 'the mailbox set up in the settings';
+
+/** So many mailboxes are asked together, and the next when one has answered. One that does not answer leaves room for the others. */
+const ASKED_AT_ONCE = 3;
 
 /** A mailbox on an IMAP server. */
 interface ImapSource {
@@ -358,6 +365,8 @@ export class EmailService {
     readonly bytes: Buffer; readonly isSentWhole: boolean; readonly timer: ReturnType<typeof setTimeout>;
   }>();
   private readonly pollingAccounts = new Set<string>();
+  /** Those that were due at the last look and have not been asked yet. */
+  private dueAccounts: Iterator<string> = [].values();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly goneDrafts: GoneDrafts;
   private readonly keptFiles: KeptFiles;
@@ -459,7 +468,7 @@ export class EmailService {
     if (this.disposed) return;
     const clampedInterval = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
     this.pollIntervalMs = clampedInterval;
-    // Every account goes on for as long as its server answers. Nothing waits for it, and none is asked twice at a time.
+    // Every account goes on for as long as its server answers, and none is asked twice at a time.
     this.supervisor.startPolling(clampedInterval, async () => {
       const mailboxes = [...this.accounts.listAccounts().map(({ id }) => id), 'default'];
       for (const staleId of [...this.accountPollBackoff.keys(), ...this.problems.keys()].filter((id) => !mailboxes.includes(id))) {
@@ -471,9 +480,18 @@ export class EmailService {
       // When nothing works it is probably the network, and that can be back at any moment. A refused sign-in stays refused.
       const isAnyDueAccount = due.some((id) => id !== 'default');
       const asked = isAnyDueAccount ? due : mailboxes.filter((id) => due.includes(id) || !this.accountPollBackoff.get(id)?.isRefused);
-      for (const id of asked) void this.pollAccount(id);
-    });
+      this.dueAccounts = asked.values();
+      for (let begun = 0; begun < ASKED_AT_ONCE; begun += 1) void this.pollDueAccounts();
+    }, this.transport?.whenStarted?.());
     this.isPolling = true;
+  }
+
+  /** Asks one after the other of those that are due, until none is left. What is much goes on by itself after its first part. */
+  private async pollDueAccounts(): Promise<void> {
+    for (let next = this.dueAccounts.next(); !next.done && !this.disposed; next = this.dueAccounts.next()) {
+      const accountId = next.value;
+      await new Promise<void>((resolve) => { void this.pollAccount(accountId, resolve); });
+    }
   }
 
   /** Why the last sync of a mailbox failed; `default` is the one set up in the settings. */
@@ -509,9 +527,15 @@ export class EmailService {
     }
   }
 
-  /** Fetches everything that came in for an account, or for the mailbox set up in the settings (`default`). */
-  private async pollAccount(accountId: string): Promise<void> {
-    if (this.pollingAccounts.has(accountId)) return;
+  /**
+   * Fetches everything that came in for an account, or for the mailbox set up in the settings (`default`). Tells
+   * `onAnswer` when the first part is here, or none comes.
+   */
+  private async pollAccount(accountId: string, onAnswer: () => void = () => {}): Promise<void> {
+    if (this.pollingAccounts.has(accountId)) {
+      onAnswer();
+      return;
+    }
     this.pollingAccounts.add(accountId);
     const gen = this.accounts.getAccountGeneration(accountId);
     const isStillThatOne = (): boolean => gen === this.accounts.getAccountGeneration(accountId);
@@ -519,6 +543,7 @@ export class EmailService {
       let goesOn: boolean | undefined = true;
       while (goesOn && !this.disposed) {
         ({ goesOn } = accountId === 'default' ? await this.syncInbound(20) : await this.syncAccount(accountId, 20));
+        onAnswer();
       }
       this.accountPollBackoff.delete(accountId);
     } catch (err) {
@@ -532,6 +557,7 @@ export class EmailService {
       }
     } finally {
       this.pollingAccounts.delete(accountId);
+      onAnswer();
     }
     // Connected again while it was at it.
     if (!isStillThatOne() && this.accounts.getAccount(accountId)) await this.pollAccount(accountId);
@@ -1334,7 +1360,7 @@ export class EmailService {
       }
       const creds = await this.accounts.readCredentialsAsync(targetAccountId);
       if (!account.imapHost || !creds?.username || !creds.password) {
-        throw new Error(`IMAP credentials incomplete for account "${targetAccountId}"`);
+        throw signInMissing(account);
       }
       host = account.imapHost;
       port = account.imapPort ?? 993;
@@ -1684,7 +1710,7 @@ export class EmailService {
     };
     if (account.provider !== 'imap-smtp') return { ...common, kind: account.provider === 'gmail-oauth' ? 'gmail' : 'outlook' };
     const source = await this.imapMailboxOf(account.id);
-    if (!source) throw new Error(`IMAP credentials incomplete for account "${account.id}"`);
+    if (!source) throw signInMissing(account);
     return { ...common, kind: 'imap', source };
   }
 
@@ -2535,7 +2561,7 @@ export class EmailService {
         } else {
           const creds = await this.accounts.readCredentialsAsync(targetAccount.id);
           if (!targetAccount.smtpHost || !creds?.username || !creds.password) {
-            throw new Error(`SMTP credentials incomplete for account "${targetAccount.id}"`);
+            throw signInMissing(targetAccount);
           }
           result = await sendOverSmtp(targetAccount.smtpHost, targetAccount.smtpPort ?? 587, creds.username, creds.password);
         }

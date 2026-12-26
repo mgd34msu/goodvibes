@@ -12,6 +12,7 @@ import {
   type GmailRequest,
 } from './gmail.ts';
 import { replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
+import { notGiven } from './mail-handover.ts';
 import { KEEP_AFTER_MS, MAX_LIST_BYTES, noteMissing } from './mail-text.ts';
 import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
 import { isSafeRemotePathSegment } from './pinned-transport.ts';
@@ -93,9 +94,9 @@ async function readHistory(
       `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(since)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved&maxResults=500${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
     );
     if (!resp.ok) {
+      if (resp.status !== 404 || pageToken !== undefined) throw await notGiven('Gmail', 'the list of new mails', resp);
       await resp.body?.cancel().catch(() => {});
-      if (resp.status === 404 && pageToken === undefined) return undefined;
-      throw new Error(`Gmail history sync failed: HTTP ${resp.status}`);
+      return undefined;
     }
     const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail history')) as {
       readonly historyId?: string;

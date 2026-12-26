@@ -47,6 +47,9 @@ const codeOf = (err: unknown): unknown => (err !== null && typeof err === 'objec
 
 export const isRefused = (err: unknown, code: RefusalCode): boolean => codeOf(err) === code;
 
+/** What `isRefused` goes by, to be kept when the error is gone. A newer service may give one that isn't in the list. */
+export const refusalOf = (err: unknown): RefusalCode | undefined => codeOf(err) as RefusalCode | undefined;
+
 /** The service has no such call: the module that brings it is off, or that GoodVibes is older than what is asked of it. */
 export function isUnknownMethod(err: unknown): boolean {
   const code = codeOf(err);

@@ -16,7 +16,7 @@ import {
 import { FilesTakenOut } from './ics-files.ts';
 import { inMegabytes, MAX_CALENDAR_BYTES } from './ics-parts.ts';
 import { createIcsTimeReader } from './ics-times.ts';
-import { asSyncError, refusedSync, whyRequestFailed, type CalendarSyncError } from './sync-errors.ts';
+import { asSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed, type CalendarSyncError } from './sync-errors.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
@@ -411,7 +411,7 @@ async function caldavRequest(
     const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...request, isPacked, isOpenEnded });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`CalDAV redirect rejected (HTTP ${resp.status})`);
+      throw movedAway('The CalDAV server', resp, 'Connect this calendar with the address it has now.', dest.url);
     }
     return resp;
   };
@@ -483,7 +483,7 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
   }, cfg);
   if (!resp.ok && resp.status !== 207) {
     await resp.body?.cancel().catch(() => {});
-    throw new Error(`CalDAV PROPFIND failed: HTTP ${resp.status}`);
+    throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
   }
   const answer = new ArrivingAnswer(resp);
   const out: CaldavCollection[] = [];
@@ -812,8 +812,7 @@ async function askForCaldavEvent(cfg: CaldavConfig, resourceUrl: string): Promis
     headers: authHeaders(cfg, { accept: 'text/calendar, */*' }),
   }, cfg);
   if (resp.ok) return resp;
-  await resp.body?.cancel().catch(() => {});
-  throw new CaldavHttpError(resp.status, `CalDAV GET failed: HTTP ${resp.status}`);
+  throw new CaldavHttpError(resp.status, (await refusedChange('The CalDAV server', resp, true)).message);
 }
 
 const etagOf = (resp: Response): string | undefined => sanitizeHttpHeaderValue(resp.headers.get('etag') ?? undefined);
@@ -873,11 +872,9 @@ export async function putCaldavEvent(
     headers,
     body: icsBody,
   }, cfg);
+  if (!resp.ok) throw await refusedChange('The CalDAV server', resp);
   const etag = etagOf(resp);
   await resp.body?.cancel().catch(() => {});
-  if (!resp.ok) {
-    throw new Error(`CalDAV PUT failed: HTTP ${resp.status}`);
-  }
   return { ok: true, ...(etag ? { etag } : {}) };
 }
 
@@ -893,11 +890,10 @@ export async function deleteCaldavEvent(
     method: 'DELETE',
     headers: authHeaders(cfg, safeIfMatch ? { 'if-match': safeIfMatch } : {}),
   }, cfg);
+  const alreadyGone = resp.status === 404 || resp.status === 410;
+  if (!resp.ok && !alreadyGone) throw await refusedChange('The CalDAV server', resp);
   await resp.body?.cancel().catch(() => {});
-  if (!resp.ok && resp.status !== 404 && resp.status !== 410) {
-    throw new Error(`CalDAV DELETE failed: HTTP ${resp.status}`);
-  }
-  return { deleted: resp.status !== 404 && resp.status !== 410 };
+  return { deleted: !alreadyGone };
 }
 
 export type RsvpStatus = 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';

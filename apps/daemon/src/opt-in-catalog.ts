@@ -61,6 +61,7 @@ import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
+import type { ForgeAddresses } from '@goodvibes/vcs-git';
 import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
@@ -624,6 +625,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
   readonly githubForge?: GitHubForgeService | undefined;
   readonly findRepository?: RepositoryFinder | undefined;
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
@@ -1090,6 +1092,7 @@ export function createDefaultOptInCatalog(deps: {
             meaningOfFailure,
             newestCommit,
             sessions: deps.ciRepairSessions,
+            forgeAddresses: deps.forgeAddresses,
           },
         ),
         {
@@ -1282,6 +1285,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
+        whenStarted: deps.whenStarted,
         ...(deps.onEmailTriageNotice ? {
           onTriageNotice: (notice) => {
             void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});

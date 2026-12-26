@@ -58,7 +58,7 @@ export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
 export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
-export { findRemoteRepository, findRepository, listRemotes, readProjectRemotes, type ForgeAddresses, type GitRemote } from './forge-repositories.ts';
+export { findRemoteRepository, findRepository, listRemotes, readProjectRemotes, serverAddress, type ForgeAddresses, type GitRemote } from './forge-repositories.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;

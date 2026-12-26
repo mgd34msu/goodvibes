@@ -16,7 +16,7 @@ mod tests;
 
 pub use daemon::{
     collect_daemon_boot_diagnostics_in, daemon_binary_candidates, daemon_boot_log_path,
-    prepare_daemon_boot_log, read_daemon_boot_log_tail, terminate_live_local_daemon_in,
+    newest_first, prepare_daemon_boot_log, read_daemon_boot_log_tail, terminate_live_local_daemon_in,
     DaemonBootDiagnostics, DaemonBootErrorPayload, DaemonReadyPayload, DaemonRestartResult,
     DaemonWaitingPayload,
 };

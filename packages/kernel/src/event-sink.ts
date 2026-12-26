@@ -60,6 +60,7 @@ import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
 import {
   AUTONOMY_LEVELS,
+  CUT_OFF_REPLIES,
   foldedSearchTerms,
   foldSearchText,
   holdsEveryTerm,
@@ -180,18 +181,23 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
   return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
 }
 
+function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked'> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = value as Record<string, unknown>;
+  if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
+  return {
+    sessionId,
+    turnId,
+    assistantMessageId,
+    explicitOwnerTurn: explicitOwnerTurn === true,
+    isStopped: isStopped === true,
+    continuation: readTurnContinuation(continuation),
+  };
+}
+
 function parseRunTurn(json: string): Omit<CutOffTurn, 'asked'> | undefined {
   try {
-    const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = JSON.parse(json) as Record<string, unknown>;
-    if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
-    return {
-      sessionId,
-      turnId,
-      assistantMessageId,
-      explicitOwnerTurn: explicitOwnerTurn === true,
-      isStopped: isStopped === true,
-      continuation: readTurnContinuation(continuation),
-    };
+    return readRunTurn(JSON.parse(json));
   } catch {
     return undefined;
   }
@@ -621,13 +627,20 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       (s) => s.status === 'suspended' && s.activeTurnId !== null && !preservedSessionIds.has(s.id),
     );
     const activeTurnBySession = new Map<string, string | null>(stuckSessions.map((s) => [s.id, s.activeTurnId]));
-    const cutOffTurns = this.db.query<{ payload_json: string }, []>(
+    const cutOffNow = this.db.query<{ payload_json: string }, []>(
       "SELECT payload_json FROM outbox WHERE kind = 'run_turn' AND status = 'running'",
     ).all().flatMap((row): CutOffTurn[] => {
       const payload = parseRunTurn(row.payload_json);
       if (!payload || activeTurnBySession.get(payload.sessionId) !== payload.turnId) return [];
       return [{ ...payload, asked: sessionsWithPendingApproval.get(payload.sessionId) }];
     });
+    // With those of an earlier end, when GoodVibes ended again before they went on. Kept before the turns end below.
+    const cutOffTurns = [
+      ...this.keptCutOffTurns().filter(({ sessionId, assistantMessageId }) =>
+        sessionById.get(sessionId)?.status === 'idle' && this.listMessages(sessionId).at(-1)?.id === assistantMessageId),
+      ...cutOffNow,
+    ];
+    this.keepCutOffTurns(cutOffTurns);
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string },
       []
@@ -725,6 +738,26 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       unknownOutbox: outboxRecovery.unknown,
       cutOffTurns,
     };
+  }
+
+  private keptCutOffTurns(): CutOffTurn[] {
+    const kept = this.getSetting<unknown>(CUT_OFF_REPLIES, []);
+    return (Array.isArray(kept) ? kept as readonly unknown[] : []).flatMap((value) => {
+      const turn = readRunTurn(value);
+      if (!turn) return [];
+      const { asked } = value as { readonly asked?: unknown };
+      return [{ ...turn, asked: typeof asked === 'string' ? asked : undefined }];
+    });
+  }
+
+  private keepCutOffTurns(turns: readonly CutOffTurn[]): void {
+    if (turns.length > 0) this.setSetting(CUT_OFF_REPLIES, turns);
+    else this.deleteSetting(CUT_OFF_REPLIES);
+  }
+
+  /** The turn that was cut off goes on, or whoever waits for it knows that it doesn't: no later start takes it up. */
+  settleCutOffTurn(turnId: string): void {
+    this.keepCutOffTurns(this.keptCutOffTurns().filter((turn) => turn.turnId !== turnId));
   }
 
   listPermissionRules(): Array<{

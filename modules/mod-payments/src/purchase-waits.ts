@@ -55,6 +55,8 @@ export interface CutOffOrder {
   readonly windowId: string;
   readonly forAgent: string;
   readonly forUser: string;
+  /** Call together with what tells the user: until then the next start tells of the order again. */
+  readonly noteTold: () => void;
 }
 
 export interface PurchaseQuestion {

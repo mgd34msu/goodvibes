@@ -12,7 +12,11 @@ describe('mod-knowledge', () => {
       expect(n1v2.id).toBe(n1.id);
       expect(n1v2.revision).toBe(2);
       const n2 = store.upsertNode({ space: 'eng', title: 'WS Hub', body: 'Cursor replay' });
-      store.link(n1.id, n2.id, 'feeds');
+      // As a person types it, as an agent sends it, and as 4.4.0 stored what it got
+      const { id } = store.link(n1.id, n2.id, 'Feeds into');
+      expect(store.link(n1.id, n2.id, 'feeds_into').id).toBe(id);
+      db.query('INSERT INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)').run('ke_old', n1.id, n2.id, 'feeds-into', 1);
+      expect(store.withConnections([n2])[0]!.links.map(({ relation }) => relation)).toEqual(['feeds_into']);
       expect(store.getNode(n1.id)?.edges.length).toBe(1);
       expect(store.search('outbox', 'eng')[0]?.id).toBe(n1.id);
       const graph = store.getGraph({ limit: 10 });

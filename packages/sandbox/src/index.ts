@@ -39,6 +39,7 @@ export {
   verifyHomeCustody,
   writeFileAtomic,
 } from './fs-safety.ts';
+export { fileAsItWas } from './file-as-it-was.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';

@@ -386,7 +386,7 @@ describe('Subcommand Safety, Journal Validation & Plugin RPC Parity (M9, M12, M1
       out: () => {},
       errOut: (s) => { authWarn += s; },
     });
-    expect(authWarn).toMatch(/argv exposes them/i);
+    expect(authWarn).toContain('stays in the history of your shell');
 
     // M15: read-only module inspection commands MUST NOT call modules.setEnabled
     rpcCalls.length = 0;

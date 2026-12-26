@@ -1,6 +1,6 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { approvalChoices, approvalDetailLabel, formatElapsed } from '@goodvibes/client-runtime';
+import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -1290,7 +1290,7 @@ export function buildScreenFrame(
     ? sanitizeDisplayText(state.header.failoverNote)
     : sanitizeDisplayText(state.header.where ?? 'this computer');
   const lowerWhere = whereText.toLowerCase();
-  const isOnlineHost = !state.header.failoverNote && (lowerWhere.endsWith('· online') || lowerWhere.includes('daemon connected'));
+  const isOnlineHost = !state.header.failoverNote && lowerWhere.endsWith('· online');
   const isWarningHost = !state.header.failoverNote && (lowerWhere.endsWith('· sleeping') || lowerWhere.endsWith('· waking') || lowerWhere.endsWith('· reconnecting'));
   const rightStr = state.header.failoverNote
     ? `${fg(tokens.warning, { bold: true })}▲ ${whereText}${rst}`
@@ -1343,7 +1343,7 @@ export function buildScreenFrame(
     const fillW = Math.max(10, cols - 5);
     const innerW = Math.max(6, fillW - 4);
     const availW = colorOn ? innerW : Math.max(6, cols - 5);
-    const safeRisk = singleLine(a.riskClass);
+    const safeRisk = singleLine(approvalKind(a));
     const safeTool = singleLine(a.toolName);
     const isHighRisk = a.riskClass === 'admin' || a.riskClass === 'exec';
     const barHex = isHighRisk ? tokens.error : tokens.warning;
@@ -1351,7 +1351,7 @@ export function buildScreenFrame(
     const elemBg = bg(tokens.backgroundElement);
     const riskFg = fg(isHighRisk ? tokens.error : tokens.warning, { bold: true });
 
-    // Place `[riskClass]` BEFORE `toolName` so long tool/MCP names can never push riskClass off-screen.
+    // The kind stands before the tool, so a long name of a tool can't push it off the screen.
     const riskBadge = `[${safeRisk}]`;
     const cardTitle = a.askedBy ? `${singleLine(a.askedBy)} asks` : 'Approval';
     const fullHeaderPrefixPlain = colorOn ? `▲ ${cardTitle} ${riskBadge}: ` : `${cardTitle} ${riskBadge}: `;
@@ -1384,19 +1384,12 @@ export function buildScreenFrame(
     ].filter(Boolean).join('\n');
     const hasDetail = detailText.length > 0;
     const detailWrapped = hasDetail ? wrapApprovalText(detailText, availW) : [];
-    const destSuffix = a.detectedDestinations && a.detectedDestinations.length > 0
-      ? ` · Destinations: ${a.detectedDestinations.join(', ')}`
-      : '';
     const networkKind: 'network-isolated' | 'network-unavailable' | null = a.networkIsolated
       ? 'network-isolated'
       : a.networkIsolationUnavailable
         ? 'network-unavailable'
         : null;
-    const networkNoticeText = networkKind === 'network-isolated'
-      ? `Network isolated by default${destSuffix}`
-      : networkKind === 'network-unavailable'
-        ? `External agent / unconfined host — GoodVibes cannot isolate network for this command${destSuffix}`
-        : undefined;
+    const networkNoticeText = approvalNetworkText(a);
     const networkWrapped = networkNoticeText ? wrapApprovalText(networkNoticeText, availW) : [];
     const hasNetwork = networkWrapped.length > 0;
 
@@ -1460,8 +1453,8 @@ export function buildScreenFrame(
       ? [{ key: 'y', label: 'once', color: tokens.success }]
       : [];
     const lastingActions = [
-      ...(choices.includes('session') ? [{ key: 'a', label: 'session', color: tokens.primary }] : []),
-      ...(choices.includes('workspace') ? [{ key: 'w', label: 'workspace', color: tokens.primary }] : []),
+      ...(choices.includes('session') ? [{ key: 'a', label: 'this chat', color: tokens.primary }] : []),
+      ...(choices.includes('workspace') ? [{ key: 'w', label: 'this project', color: tokens.primary }] : []),
       ...(choices.includes('always') ? [{ key: 'A', label: 'always', color: tokens.primary }] : []),
     ];
     const denyAndDetails = [
@@ -1558,17 +1551,17 @@ export function buildScreenFrame(
               ? `${fg(tokens.error)}✕${rst}`
               : `${fg(tokens.textFaint)}○${rst}`;
           const content = fitDisplayWidth(
-            `${dot} ${fg(tokens.text, { bold: n.status === 'running' })}${singleLine(n.label)}${rst}  ${fg(tokens.brand)}${singleLine(n.driverId ?? n.kind)}${rst}  ${fg(tokens.textFaint)}${singleLine(n.status)}${rst}`,
+            `${dot} ${fg(tokens.text, { bold: n.status === 'running' })}${singleLine(n.label)}${rst}  ${fg(tokens.brand)}${singleLine(n.driverId ? nameOfProgram(n.driverId) : AGENT_WORDS[n.kind])}${rst}  ${fg(tokens.textFaint)}${singleLine(stateWords(n.status))}${rst}`,
             innerW,
           );
-          footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${content}  ${rst}` : `  ┃  ${singleLine(n.label)} [${singleLine(n.status)}]`, cols));
+          footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${content}  ${rst}` : `  ┃  ${singleLine(n.label)} [${singleLine(stateWords(n.status))}]`, cols));
         }
       }
       if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╹${rst}${capFg}${'▀'.repeat(fillW)}${rst}`, cols));
     } else if (fleetBudget >= 1) {
       footerPreRows.push(
         fitDisplayWidth(
-          `   ${fg(tokens.primary)}▸ Fleet (${state.fleetNodes.length})${rst} ${fg(tokens.textFaint)}expand terminal height to view details${rst}`,
+          `   ${fg(tokens.primary)}▸ Fleet (${state.fleetNodes.length})${rst} ${fg(tokens.textFaint)}make the window higher to see them${rst}`,
           cols,
         ),
       );
@@ -1765,7 +1758,7 @@ export function buildScreenFrame(
   }
 
   const safeBranch = state.header.gitBranch ? sanitizeDisplayText(state.header.gitBranch) : '';
-  const safeModelLabel = sanitizeDisplayText(state.header.model || state.header.driverId);
+  const safeModelLabel = sanitizeDisplayText(state.header.model || nameOfProgram(state.header.driverId));
   const rightCandidates: Array<{ readonly priority: number; readonly rendered: string }> = [];
   if (safeBranch) {
     const dirtySuffix = state.header.gitDirty ? `${fg(tokens.warning)}, changed${rst}` : '';
@@ -2106,7 +2099,7 @@ export function buildScreenFrame(
         - trimmedBottomCount
         - trimmedTopCount;
       const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
-      for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['A', 'always'], ['n', 'deny'], ['Alt+D', 'details'], ['d', 'details']] as const) {
+      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['n', 'deny'], ['Alt+D', 'details'], ['d', 'details']] as const) {
         const needle = `${key}  ${label}`;
         const altNeedle = `[${key}] ${label}`;
         const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;

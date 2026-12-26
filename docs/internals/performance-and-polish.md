@@ -32,7 +32,7 @@ Keyboard handling across the WebUI and TUI is governed by declarative registries
 | WebUI global `window.addEventListener('keydown', ...)` AST guard | Strictly allowlisted to centralized dispatchers only (`modal-portal.ts`, `App.tsx`, `ChatView.tsx`) | `bun scripts/shortcuts-check.ts` |
 | Modal focus-trap & `inert` isolation | Opening any modal marks `#root` and lower modals `inert`; `Tab`/`Shift+Tab` stay trapped inside the topmost dialog | `apps/web/e2e/perf-and-polish.e2e.ts` |
 | Stacked `Escape` dismissal | Pressing `Escape` dismisses strictly the topmost dialog layer (e.g., confirm alertdialog before Settings) and restores focus | `apps/web/e2e/perf-and-polish.e2e.ts` |
-| xterm key passthrough | While focus is inside `.gv-xterm-host` / `[data-terminal-surface="true"]`, global chords (`Ctrl+B`, `Ctrl+K`, etc.) pass through to the PTY without toggling the sidebar or opening Command Palette | `apps/web/e2e/perf-and-polish.e2e.ts` |
+| xterm key passthrough | While focus is inside `.gv-xterm-host` / `[data-terminal-surface="true"]`, global chords (`Ctrl+B`, `Ctrl+K`, etc.) pass through to the PTY without toggling the sidebar or opening Search and Actions | `apps/web/e2e/perf-and-polish.e2e.ts` |
 
 ## 3. Tauri v2 Desktop Shell Integrity & Cold-Paint Budgets
 

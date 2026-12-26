@@ -27,6 +27,9 @@ import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace-trust-question.ts';
 
+const onlyOwnAgent = ({ id, driverId }: SessionRecord): string =>
+  `--ssh works only with GoodVibes' own agent. This chat (${id}) is with ${nameOfProgram(driverId)}, which would work on this computer.`;
+
 export const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
   'permissions.',
   'autonomy.',
@@ -165,7 +168,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       return {
         kind: 'exit',
         exitCode: emitUsageError(
-          `Refused transient -c "${ov.key}" against a shared daemon: global security/permission settings can affect concurrent sessions or persist on abrupt termination. Use --standalone or session-scoped flags (--mode / --autonomy).`,
+          `-c ${ov.key} is refused here: it would change this setting for all chats of the running GoodVibes service. Use --standalone with it, or --mode and --autonomy for this chat alone.`,
           parsed.output,
           out,
           errOut,
@@ -271,7 +274,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
         return {
           kind: 'exit',
           exitCode: emitUsageError(
-            `Cannot resume session "${target.id}" (driver "${target.driverId}") with --ssh: only "native" driver sessions can execute tools over SSH.`,
+            onlyOwnAgent(target),
             parsed.output,
             out,
             errOut,
@@ -286,14 +289,14 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (!existingSessions[0]) {
       return {
         kind: 'exit',
-        exitCode: emitUsageError(`No prior session exists to --continue${host ? ` on “${sanitizeDisplayText(host.label)}”` : ''}`, parsed.output, out, errOut),
+        exitCode: emitUsageError(`There is no earlier chat to --continue${host ? ` on “${sanitizeDisplayText(host.label)}”` : ''}`, parsed.output, out, errOut),
       };
     }
     if (parsed.sshTarget && existingSessions[0].driverId !== 'native') {
       return {
         kind: 'exit',
         exitCode: emitUsageError(
-          `Cannot --continue session "${existingSessions[0].id}" (driver "${existingSessions[0].driverId}") with --ssh: only "native" driver sessions can execute tools over SSH.`,
+          onlyOwnAgent(existingSessions[0]),
           parsed.output,
           out,
           errOut,
@@ -328,7 +331,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     return {
       kind: 'exit',
       exitCode: emitUsageError(
-        `--ssh works only with GoodVibes' own agent. This chat (${session.id}) is with ${nameOfProgram(session.driverId)}, which would work on this computer.`,
+        onlyOwnAgent(session),
         parsed.output,
         out,
         errOut,

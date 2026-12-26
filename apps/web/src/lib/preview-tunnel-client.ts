@@ -98,11 +98,11 @@ export function buildPreviewTunnelWsUrl(
   ticketOrOptions?: string | PreviewTunnelUrlOptions,
 ): string {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid preview tunnel port "${String(port)}" (expected integer 1..65535).`);
+    throw new Error(`${String(port)} is not a port. Ports go from 1 to 65535.`);
   }
   const parsed = parseSafeDaemonUrl(daemonBaseUrl);
   if (!parsed) {
-    throw new Error('Invalid daemon base URL for preview tunnel.');
+    throw new Error('The address of the service is not valid.');
   }
   const wsProto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'wss:' : 'ws:';
   const basePath = parsed.pathname.replace(/\/+$/, '').replace(/\/ws$/, '');
@@ -458,7 +458,7 @@ export function openPreviewTunnelClient(
   };
 
   const onError = (): void => {
-    handlers.onError?.(new Error('Preview tunnel WebSocket error'));
+    handlers.onError?.(new Error('The connection to the dev server did not come up.'));
   };
 
   const onClose = (ev: CloseEvent): void => {

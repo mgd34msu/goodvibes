@@ -131,7 +131,7 @@ export async function handleMcpAddCommand(input: {
     return refuse('Say what is to change.');
   }
   if (secrets.some(({ value }) => value && !REFERENCE_RE.test(value))) {
-    errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer --key or --secret NAME without the value: you are asked for it, or give it with --stdin.\n');
+    errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Give --key or --secret NAME without the value: you are asked for it, or give it with --stdin.\n');
   }
   const problem = await readSecrets(secrets.filter(({ value }) => !value), input);
   if (problem === 'stopped') return 130;

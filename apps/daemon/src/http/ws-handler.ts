@@ -11,7 +11,7 @@ import { WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { closeRunningBrowsers } from '@goodvibes/sandbox';
 import { describeStepUpRefusal } from '../opt-in-ports.ts';
-import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
+import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
 import {
   authorizePrincipalSessionScope,
   getPrincipalRedactionContext,
@@ -539,7 +539,6 @@ export function createBunWebsocketHandler(
           if (authzDenied) {
             return { code: 'FORBIDDEN', message: authzDenied, status: 403 };
           }
-          const transportLabel = wsIsRelayed ? 'relayed mutations' : 'remote mutations';
           if (!live.remoteAccessService) {
             const guidance = describeStepUpRefusal('no-credentials-registered');
             return {
@@ -547,7 +546,7 @@ export function createBunWebsocketHandler(
               refusalCode: 'no-credentials-registered',
               nextAction: guidance.nextAction,
               next: guidance.next,
-              message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+              message: PASSKEYS_ARE_OFF,
               status: 428,
             };
           }
@@ -588,7 +587,7 @@ export function createBunWebsocketHandler(
               detachAndClose(1001, 'Daemon shutting down');
               return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
             }
-            return { code: 'STEP_UP_REQUIRED', message: 'Step-up verification failed.', status: 428 };
+            return { code: 'STEP_UP_REQUIRED', message: PASSKEY_NOT_CHECKED, status: 428 };
           }
           const postCheckFailure = checkWsSessionAndRelayAlive();
           if (postCheckFailure) {
@@ -626,7 +625,7 @@ export function createBunWebsocketHandler(
               code: 'STEP_UP_REQUIRED',
               refusalCode: 'no-credentials-registered',
               ...describeStepUpRefusal('no-credentials-registered'),
-              message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+              message: PASSKEYS_ARE_OFF,
               status: 428,
             };
           }
@@ -637,7 +636,7 @@ export function createBunWebsocketHandler(
                 code: 'STEP_UP_REQUIRED',
                 refusalCode: 'binding-mismatch',
                 ...describeStepUpRefusal('binding-mismatch'),
-                message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+                message: RELAY_KEY_IS_NEW,
                 status: 428,
               };
             }

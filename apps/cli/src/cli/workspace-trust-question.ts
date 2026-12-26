@@ -190,7 +190,7 @@ export async function askWorkspaceTrust(input: {
     || existsSync(join(folder, '.agents', 'skills'));
   if (!isRealTtyInput && !hasRepoLocalSkills) return { isRefused: false };
 
-  const question = `Trust workspace ${sanitizeDisplayText(folder)}${host ? ` on ${sanitizeDisplayText(host.label)}` : ''}? [Y/n] `;
+  const question = `Do you trust the folder ${sanitizeDisplayText(folder)}${host ? ` on ${sanitizeDisplayText(host.label)}` : ''}? [Y/n] `;
   let typed: YesNoAnswer;
   if (!typedAhead && inputStream.readableEnded) {
     out(question);
@@ -207,8 +207,8 @@ export async function askWorkspaceTrust(input: {
   if (!parsed.quiet) {
     out(
       trusted
-        ? `Trusted workspace ${sanitizeDisplayText(folder)} (repo-local skills enabled, Git hooks run on commits).\n`
-        : `Kept workspace ${sanitizeDisplayText(folder)} restricted (repo-local skills and Git hooks inactive).\n`,
+        ? `GoodVibes trusts ${sanitizeDisplayText(folder)} now: its skills are on, and its Git hooks run when you commit.\n`
+        : `GoodVibes doesn't trust ${sanitizeDisplayText(folder)}: its skills stay off, and its Git hooks don't run.\n`,
     );
   }
   return hasEnded || inputStream.readableEnded ? { exitCode: 0 } : { isRefused: !trusted };

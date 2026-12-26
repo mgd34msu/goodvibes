@@ -313,7 +313,7 @@ export async function readChangesAsText(call: Call, cwd: string): Promise<string
     ...(counts ? [`… The diff is longer than this. ${counts.length.toLocaleString('en-US')} files changed; /diff lists all of them.`] : []),
     ...unreadable.map((path) => `Git cannot read this file: ${sanitizeDisplayText(path)}`),
   ].filter(Boolean).join('\n');
-  return text ? `${text}\n` : 'Working tree clean.\n';
+  return text ? `${text}\n` : 'Nothing has changed.\n';
 }
 
 /** The changed files of a folder as text, for where there is no window for them. */

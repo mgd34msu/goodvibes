@@ -63,14 +63,14 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
       <div className="gv-row-between">
         <label className="gv-check-label" style={{ fontSize: 12 }}>
           <input type="checkbox" checked={stageAll} onChange={(e) => onStageAll(e.target.checked)} />
-          Stage all modified files on commit
+          Commit everything, also what is not staged
         </label>
       </div>
       <div className="gv-row">
         <input
           className="gv-input"
           style={{ flex: 1 }}
-          placeholder="Commit message..."
+          placeholder="What you changed"
           value={message}
           onChange={(e) => onMessage(e.target.value)}
         />
@@ -116,7 +116,7 @@ function CommitReport({ outcome, wasFollowed, onDismiss }: {
     <div className="gv-commit-report">
       <div className="gv-row-between">
         <strong role={isRefused ? 'alert' : wasFollowed ? 'status' : undefined} className={isBad ? 'gv-text-danger' : undefined}>{head || 'The hooks printed:'}</strong>
-        <button type="button" className="gv-icon-btn" aria-label="Dismiss" onClick={onDismiss}><X size={13} /></button>
+        <button type="button" className="gv-icon-btn" aria-label="Close" onClick={onDismiss}><X size={13} /></button>
       </div>
       {output && <pre className="gv-commit-output" tabIndex={0}>{output}</pre>}
     </div>

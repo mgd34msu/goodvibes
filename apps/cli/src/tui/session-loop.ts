@@ -1,5 +1,13 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, isUnknownMethod, loadConnections, loadDecisionModel, whyNotLoaded } from '@goodvibes/client-runtime';
+import {
+  approvalDetailLabel,
+  approvalKind,
+  approvalNetworkText,
+  isUnknownMethod,
+  loadConnections,
+  loadDecisionModel,
+  whyNotLoaded,
+} from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -425,7 +433,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const picking = openModalPicker({
       title: `${programTitle(program)}: models of your account`,
       items: programModelItems(program, session, undefined, true),
-      placeholder: 'Filter models...',
+      placeholder: 'Search the models',
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void =>
@@ -448,7 +456,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         autonomyLevel: getCurrentAutonomyLevel(tui),
         pick: async (title, items, selectedIndex) => {
           if (tui.closed || tui.hostGen !== hostGen) return null;
-          const option = await openModalPicker({ title, items, selectedIndex, placeholder: 'Filter options...' });
+          const option = await openModalPicker({ title, items, selectedIndex, placeholder: 'Type to search' });
           return tui.closed || tui.hostGen !== hostGen ? null : option;
         },
         say: setTransientStatus,
@@ -501,7 +509,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const picked = await openModalPicker({
       title: 'Language You Speak',
       items,
-      placeholder: 'Filter languages...',
+      placeholder: 'Search the languages',
       selectedIndex: Math.max(0, items.findIndex(({ id }) => id === chosen)),
     });
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
@@ -553,19 +561,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         target.push(safe ? `  ${safe}` : '');
       }
     };
+    const networkText = approvalNetworkText(approval);
     const bodyLines: string[] = [
       ...(approval.askedBy ? [`Asked by:    ${sanitizeDisplayText(approval.askedBy)}`] : []),
       `Tool:        ${sanitizeDisplayText(approval.toolName)}`,
-      `Risk class:  ${sanitizeDisplayText(approval.riskClass)}`,
-      `Approval ID: ${sanitizeDisplayText(approval.id)}`,
-      ...(approval.networkIsolated
-        ? ['Network:     Network isolated by default']
-        : approval.networkIsolationUnavailable
-          ? ['Network:     External agent / unconfined host — GoodVibes cannot isolate network for this command']
-          : []),
-      ...(approval.detectedDestinations && approval.detectedDestinations.length > 0
-        ? [`Destinations: ${approval.detectedDestinations.map((d) => sanitizeDisplayText(d)).join(', ')}`]
-        : []),
+      `Kind:        ${sanitizeDisplayText(approvalKind(approval))}`,
+      ...(networkText ? [`Network:     ${sanitizeDisplayText(networkText)}`] : []),
+      `ID:          ${sanitizeDisplayText(approval.id)}`,
       '',
     ];
     if (approval.questions?.length) {
@@ -576,7 +578,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (approval.detail && approval.detail.trim().length > 0) {
       bodyLines.push('');
-      pushSection(bodyLines, approval.detailKind ? `${approvalDetailLabel(approval.detailKind)}:` : 'Detail / Executed Command:', approval.detail);
+      pushSection(bodyLines, `${approvalDetailLabel(approval.detailKind)}:`, approval.detail);
     }
     if (approval.folder) {
       bodyLines.push('');
@@ -590,10 +592,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       bodyLines.push('');
       pushSection(bodyLines, 'Longer answers cover:', approval.covers);
     }
-    bodyLines.push('', 'Close this modal (Esc / Enter) to return to the approval prompt.');
+    bodyLines.push('', 'Esc or Enter goes back to the question.');
     tui.modal = {
       kind: 'surface',
-      title: `Approval Details [${sanitizeDisplayText(approval.riskClass)}]`,
+      title: 'What You Are Asked',
       query: '',
       items: [],
       selectedIndex: 0,
@@ -2306,8 +2308,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const choice = await openModalPicker({
         title,
         items: [
-          { id: 'deny', label: 'Deny — cancel action', category: 'Safe', ...(detail ? { detail } : {}) },
-          { id: 'allow', label: 'Allow — run once', category: 'Confirm', ...(detail ? { detail } : {}) },
+          { id: 'deny', label: "Don't do it", category: 'No', ...(detail ? { detail } : {}) },
+          { id: 'allow', label: 'Do it this once', category: 'Yes', ...(detail ? { detail } : {}) },
         ],
       });
       return choice?.id === 'allow';
@@ -2538,7 +2540,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     ];
 
     const picked = await openModalPicker({
-      title: 'Command Palette',
+      title: 'Search and Actions',
       items,
       placeholder: 'Search screens and /commands…',
     });
@@ -2668,9 +2670,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openHistorySearch = async (): Promise<void> => {
     const prompts = [...tui.liveHistory];
     const picked = await openModalPicker({
-      title: 'Reverse History Search (Ctrl+R)',
+      title: 'What You Wrote Before (Ctrl+R)',
       ...promptsToPick(prompts),
-      placeholder: 'Search previous prompts & commands...',
+      placeholder: 'Search what you wrote',
     });
     const prompt = picked && prompts[Number(picked.id)];
     if (prompt) {
@@ -2833,7 +2835,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          setTransientStatus(`Answer failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
+          setTransientStatus(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
         })
         .finally(() => {
           if (tui.hostGen !== hostGen) return;
@@ -2869,8 +2871,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           showNote(
             tui,
             parsedAnswer.cancelled
-              ? `[plugin:${activePrompt.pluginId}] Cancelled prompt`
-              : `[plugin:${activePrompt.pluginId}] Responded to prompt`,
+              ? `The plugin ${activePrompt.pluginId} got no answer`
+              : `The plugin ${activePrompt.pluginId} has your answer`,
           );
           if (tui.pendingPluginPrompts.length > 0) {
             appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
@@ -2881,7 +2883,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
           showNote(
             tui,
-            `[plugin:${activePrompt.pluginId}] Prompt response failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
+            `Your answer to the plugin ${activePrompt.pluginId} didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
             true,
           );
           if (tui.pendingPluginPrompts.length > 0) {
@@ -2905,7 +2907,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, () => deps.executeLine(targetLine, hooksFor(line)), () => (trimmed === ':wq' ? 'after-commands' : 'at-once'))
         .catch((err) => {
           if (trimmed === ':wq') {
-            const reason = `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
+            const reason = `Not committed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
             showNote(tui, reason, true, undefined, line.sessionId);
             renderNow();
           } else {
@@ -2946,7 +2948,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const expanded = tui.composer.getExpandedText();
     const images = tui.composer.getImages();
     if (images.length > 0 && (isAnswering(tui) || /^\s*[/!]/.test(expanded))) {
-      setTransientStatus('Images go with a message, not a command or an answer — remove the image or send it as a message');
+      setTransientStatus('A picture goes with a message, not with a command or an answer. Remove it, or send it as a message');
       renderNow();
       return;
     }

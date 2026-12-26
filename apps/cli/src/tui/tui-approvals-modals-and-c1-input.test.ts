@@ -385,14 +385,14 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
 
       const inlineUnavail = renderApprovalCard(unavailableApproval, theme);
       const unwrappedUnavail = inlineUnavail.replace(/\n│ /g, ' ');
-      expect(unwrappedUnavail).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+      expect(unwrappedUnavail).toContain("GoodVibes can't keep this command off the network.");
       expect(inlineUnavail).toContain('api.github.com');
       expect(inlineUnavail).toContain('[y] once');
       expect(inlineUnavail).not.toContain('(offline)');
-      expect(inlineUnavail).not.toContain('Network isolated by default');
+      expect(inlineUnavail).not.toContain('This command runs without the network.');
 
       const inlineIso = renderApprovalCard(isolatedApproval, theme);
-      expect(inlineIso).toContain('Network isolated by default');
+      expect(inlineIso).toContain('This command runs without the network.');
       expect(inlineIso).toContain('registry.npmjs.org');
       expect(inlineIso).toContain('[y] once (offline)');
 
@@ -432,9 +432,9 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         noColor: true,
       });
       const screenUnavail = frameUnavail.rows.join('\n');
-      expect(screenUnavail).toContain('GoodVibes cannot isolate network');
+      expect(screenUnavail).toContain("GoodVibes can't keep this command off the network.");
       expect(screenUnavail).toContain('api.github.com');
-      expect(screenUnavail).not.toContain('Network isolated by default');
+      expect(screenUnavail).not.toContain('This command runs without the network.');
       expect(frameUnavail.visibleApprovalId).toBe('apr-net-unavail');
 
       const frameIso = tui.compositor.render({
@@ -457,7 +457,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         noColor: true,
       });
       const screenIso = frameIso.rows.join('\n');
-      expect(screenIso).toContain('Network isolated by default');
+      expect(screenIso).toContain('This command runs without the network.');
       expect(screenIso).toContain('registry.npmjs.org');
       expect(frameIso.visibleApprovalId).toBe('apr-net-iso');
     } finally {
@@ -522,7 +522,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
           resumeIn.end();
           const code = await resumePromise;
           expect(code).toBe(0);
-          expect(resumeOut).toContain('Resolved approval');
+          expect(resumeOut).toContain('Denied: ');
         } finally {
           Date.now = origDateNow;
           if (origHome === undefined) delete process.env['GOODVIBES_HOME'];
@@ -717,7 +717,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       await flushMicrotasks();
       await flushMicrotasks();
       const frame2 = historyText();
-      expect(frame2).toContain('Prompt response failed');
+      expect(frame2).toContain("Your answer to the plugin acme didn't arrive");
       expect(frame2).toContain('Second prompt?');
 
       // Simulate reconnect resync -> p-2 MUST still be visible!

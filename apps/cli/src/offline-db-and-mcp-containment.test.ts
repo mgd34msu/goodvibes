@@ -50,7 +50,7 @@ describe('Offline SQLite safety, --ssh fallback pre-seeding, import-v3 lock rele
       });
       expect(code).toBe(0);
       expect(err).toBe('');
-      expect(out).toContain('Lifecycle Hooks: 2 registered hook rule(s)');
+      expect(out).toContain('Hooks: 2 (');
 
       const epochAfter = sink.db.query<{ value_int: number }, [string]>(
         'SELECT value_int FROM runtime_meta WHERE key = ?',

@@ -46,7 +46,7 @@ import {
   probeRelayReachability,
   type RelayReachabilitySnapshot,
 } from './relay-reachability.ts';
-import { StepUpService } from './step-up-service.ts';
+import { PASSKEY_NOT_OFFERED, PASSKEY_NOT_OVER_RELAY, StepUpService } from './step-up-service.ts';
 import { decodeCosePublicKey } from './step-up-webauthn.ts';
 
 export * from './handoff-posture.ts';
@@ -845,7 +845,7 @@ export class RemoteAccessService {
     readonly passkey?: { readonly credentialId: string; readonly publicKeyCoseBase64Url: string; readonly label?: string | undefined } | undefined;
   }): { readonly device: PairedDeviceRecord; readonly bearerToken: string; readonly passkeyRegistered: boolean } {
     if (input.passkey && input.viaRelay) {
-      throw new Error('Refused passkey registration during relayed pairing handoff — register passkeys on a direct local connection only.');
+      throw new Error(PASSKEY_NOT_OVER_RELAY);
     }
     // Validate passkey inputs up front BEFORE consuming the pairing code or writing to SQLite
     if (input.passkey) {
@@ -2154,7 +2154,7 @@ export function createRemoteAccessModule(
           if (caller && caller.kind !== 'owner') {
             const callerDeviceId = requireCallerDeviceId(caller);
             if (!svc.stepUp.hasValidRegistrationOffer(callerDeviceId)) {
-              throw new Error('Forbidden: paired device does not have a valid passkey registration offer');
+              throw new Error(PASSKEY_NOT_OFFERED);
             }
             return svc.stepUp.mintRegistrationChallenge({
               principalId: callerDeviceId,
@@ -2194,7 +2194,7 @@ export function createRemoteAccessModule(
           if (isNonOwner && caller) {
             callerDeviceId = requireCallerDeviceId(caller);
             if (!svc.stepUp.hasValidRegistrationOffer(callerDeviceId)) {
-              throw new Error('Forbidden: paired device does not have a valid passkey registration offer');
+              throw new Error(PASSKEY_NOT_OFFERED);
             }
           }
           const policy = options?.resolveWebAuthnPolicy?.();

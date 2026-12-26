@@ -47,7 +47,7 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
   readonly pendingPrompt: StepUpChallengePrompt | null;
   readonly handleVerified: (assertion: string, verifiedPromptId?: string) => Promise<void>;
   readonly handleCancel: (cancelledPromptId?: string) => void;
-  readonly cancelAll: (reason?: string) => void;
+  readonly cancelAll: (reason: string) => void;
 } {
   const rawClient = client ? unwrapStepUpRawClient(client) : null;
   const [pending, setPending] = useState<PendingStepUpCall | null>(null);
@@ -89,14 +89,14 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
   }, []);
 
   useEffect(() => {
-    drainQueueWithCancel('Connection changed before passkey step-up completed.', rawClient);
+    drainQueueWithCancel('The connection changed before the passkey was used.', rawClient);
   }, [rawClient, drainQueueWithCancel]);
 
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      drainQueueWithCancel('View closed before passkey step-up completed.');
+      drainQueueWithCancel('The view was closed before the passkey was used.');
     };
   }, [drainQueueWithCancel]);
 
@@ -116,10 +116,10 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
         throw err;
       }
       if (unmountedRef.current) {
-        throw new StepUpCancelledError('View closed before passkey step-up completed.', { cause: err });
+        throw new StepUpCancelledError('The view was closed before the passkey was used.', { cause: err });
       }
       if (latestClientRef.current !== reqClient) {
-        throw new StepUpCancelledError('Connection changed before passkey step-up completed.', { cause: err });
+        throw new StepUpCancelledError('The connection changed before the passkey was used.', { cause: err });
       }
       const paramSessionId = typeof params?.['sessionId'] === 'string' ? params['sessionId'] : undefined;
       const binding = resolveStepUpRpcBinding(reqClient, method, paramSessionId);
@@ -133,11 +133,11 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
       }
       return new Promise<TResult>((resolve, reject) => {
         if (unmountedRef.current) {
-          reject(new StepUpCancelledError('View closed before passkey step-up completed.'));
+          reject(new StepUpCancelledError('The view was closed before the passkey was used.'));
           return;
         }
         if (latestClientRef.current !== reqClient) {
-          reject(new StepUpCancelledError('Connection changed before passkey step-up completed.'));
+          reject(new StepUpCancelledError('The connection changed before the passkey was used.'));
           return;
         }
         const promptId = nextStepUpPromptId();
@@ -184,7 +184,7 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
         queueRef.current.splice(idx, 1);
       }
       if (!unmountedRef.current) setPending(queueRef.current[0] ?? null);
-      current.reject(new StepUpCancelledError('Connection changed before passkey step-up completed.'));
+      current.reject(new StepUpCancelledError('The connection changed before the passkey was used.'));
       return;
     }
     let result: Promise<unknown> | undefined;
@@ -219,7 +219,7 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
     current.reject(new StepUpCancelledError());
   }, []);
 
-  const cancelAll = useCallback((reason = 'Passkey step-up cancelled.'): void => {
+  const cancelAll = useCallback((reason: string): void => {
     drainQueueWithCancel(reason);
   }, [drainQueueWithCancel]);
 

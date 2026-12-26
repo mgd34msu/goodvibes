@@ -454,7 +454,7 @@ export function handleThemeModalKey(
     if (chosen) {
       actions.setThemeId(chosen.id);
       void tui.client.call('settings.set', { key: 'display.theme', value: chosen.id }).catch(() => {});
-      actions.setTransientStatus(`Theme set to "${chosen.name}"`);
+      actions.setTransientStatus(`Theme: ${chosen.name}`);
     }
   }
   return;
@@ -896,7 +896,7 @@ export function handleOnboardingModalKey(
 
     if (saveTasks.length === 0) {
       actions.closeModal(null);
-      actions.setTransientStatus('No onboarding changes to save');
+      actions.setTransientStatus('Nothing was changed');
       return;
     }
 

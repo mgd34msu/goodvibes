@@ -241,8 +241,11 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                     return { done: true, value: undefined };
                   }
                   return { done: false, value };
-                } catch {
+                } catch (err) {
+                  const wasEnded = closed || signal.aborted;
                   closeReader();
+                  // Otherwise the client would take what it has got for all of it.
+                  if (!wasEnded) throw err;
                   return { done: true, value: undefined };
                 }
               },

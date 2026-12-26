@@ -3,6 +3,7 @@ import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, op
 import { basename, dirname, join } from 'node:path';
 import { onSchemaMigrated, runSchemaMigrations, type SchemaMigrated } from '@goodvibes/kernel';
 import { syncDirectoryBestEffort } from '@goodvibes/sandbox';
+import { NOT_TAKEN_OVER_TABLE } from '@goodvibes/secrets';
 import type { KnownDatabase } from './known-databases.ts';
 
 /*
@@ -14,7 +15,7 @@ import type { KnownDatabase } from './known-databases.ts';
  */
 
 /** In the kept database: what is only there. One entry for each row. */
-const LEFT = 'goodvibes_not_taken_over';
+const LEFT = NOT_TAKEN_OVER_TABLE;
 /**
  * `new`: the whole row, of a table the older version does not have. `added`: the whole row, which the older version did
  * not take. `changed`: these columns of it. `gone`: the updates of the newer version make this row, and it was deleted

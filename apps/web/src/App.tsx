@@ -15,7 +15,7 @@ import {
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, sendDesktopNotification, subscribeDesktopMenuEvents,
+  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
@@ -27,9 +27,10 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import { isMobileViewport, safeGetLocalStorage,safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
+import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
@@ -260,7 +261,7 @@ export function App() {
   const clientRef = useRef<GoodVibesClient | null>(null);
   const activeEnvIdRef = useRef<string>('default');
   const hostEpochRef = useRef<number>(1);
-  const prevApprovalsRef = useRef<number>(0);
+  const toldApprovalsRef = useRef(new Set<string>());
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const deepLinkSeqRef = useRef<number>(1);
   const initialPairPendingRef = useRef<boolean>(false);
@@ -541,7 +542,6 @@ export function App() {
     setActiveEnvId,
     setHostEpoch,
     recentlyCreatedSessionRef,
-    prevApprovalsRef,
     initialPairPendingRef,
     pendingPair,
     setPendingPair,
@@ -873,15 +873,29 @@ export function App() {
     }
   }, [activeSessionId, connection, sessions]);
 
-  // Trigger desktop notification when a new approval arrives
   useEffect(() => {
-    if (approvals.length > prevApprovalsRef.current) {
-      const latest = approvals[0];
-      if (latest) {
-        void sendDesktopNotification('GoodVibes Asks for Your Approval', latest.summary);
-      }
+    const say = (): void => sayWhatIsShown({
+      scope: resolvePushHostScope(clientRef.current),
+      sessionId: destination === 'chat' ? activeSessionId : undefined,
+      hasFocus: document.hasFocus(),
+    });
+    say();
+    window.addEventListener('focus', say);
+    window.addEventListener('blur', say);
+    return () => {
+      window.removeEventListener('focus', say);
+      window.removeEventListener('blur', say);
+    };
+  }, [activeClientState, activeSessionId, connection, destination]);
+
+  useEffect(() => {
+    for (const approval of approvals) {
+      if (toldApprovalsRef.current.has(approval.id)) continue;
+      toldApprovalsRef.current.add(approval.id);
+      if (document.hasFocus()) continue;
+      const scope = resolvePushHostScope(clientRef.current);
+      void loadPart(() => import('./lib/notes.ts')).then(({ tellOfApproval }) => tellOfApproval(approval, scope)).catch(() => {});
     }
-    prevApprovalsRef.current = approvals.length;
   }, [approvals]);
 
   useEffect(() => {

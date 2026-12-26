@@ -141,7 +141,6 @@ export interface UseClientPoolParams {
   readonly setActiveEnvId: Dispatch<SetStateAction<string>>;
   readonly setHostEpoch: Dispatch<SetStateAction<number>>;
   readonly recentlyCreatedSessionRef: RefObject<{ readonly id: string; readonly hostEpoch: number } | null>;
-  readonly prevApprovalsRef: RefObject<number>;
   readonly initialPairPendingRef: RefObject<boolean>;
   readonly pendingPair: PendingPairInfo | null;
   readonly setPendingPair: Dispatch<SetStateAction<PendingPairInfo | null>>;
@@ -252,7 +251,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setActiveEnvId,
     setHostEpoch,
     recentlyCreatedSessionRef,
-    prevApprovalsRef,
     initialPairPendingRef,
     pendingPair,
     setPendingPair,
@@ -1386,7 +1384,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         clientRef.current = null;
         activeConnectionTargetRef.current = null;
         setActiveClientState(null);
-        prevApprovalsRef.current = 0;
         reconciledPushRef.current = false;
         return prevClient;
       },
@@ -1445,7 +1442,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     initialPairPendingRef,
     notify,
     onSignOutResetUi,
-    prevApprovalsRef,
     rawClientRef,
     recentlyCreatedSessionRef,
     setActiveClientState,

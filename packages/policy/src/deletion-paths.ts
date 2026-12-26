@@ -45,7 +45,6 @@ const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash', 'zsh', 'dash', 'ash',
 /** `uv run python …`: these run the program named after `run`. */
 const PROJECT_RUNNERS: ReadonlySet<string> = new Set(['uv', 'poetry', 'pipenv', 'pdm', 'rye', 'hatch', 'pixi', 'conda', 'mamba']);
 const INTERPRETER_RE = /^(?:python[\d.]*|node|bun|perl|ruby|php)$/;
-const MAX_PATHS = 50;
 
 /** Most commands delete nothing: this keeps them from being read a second time. */
 const mayDelete = (text: string): boolean =>
@@ -280,7 +279,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
   }
   for (const code of req.inlineCode) readCode(code, req.cwd, true);
   if (req.rawInput) readFileOps(req.rawInput, 0);
-  return { refused, rootOrHome, paths: [...paths].slice(0, MAX_PATHS) };
+  return { refused, rootOrHome, paths: [...paths] };
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

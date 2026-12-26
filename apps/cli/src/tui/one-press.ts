@@ -112,6 +112,8 @@ export interface PlaceOnScreen {
   /** What stands there, for telling whether it is still the same. */
   readonly what?: string | undefined;
   readonly isSelected?: boolean | undefined;
+  /** It comes up without anybody having asked for it, so also where nothing to click was before, it isn't known at once. */
+  readonly comesByItself?: boolean | undefined;
 }
 
 interface Standing {
@@ -141,13 +143,13 @@ export class RowsOnScreen {
   /** To be called with each frame that is drawn. */
   drawn(targets: readonly PlaceOnScreen[]): void {
     const since = this.isByPerson ? -Infinity : Date.now();
-    const now = (before: Standing | undefined, what: string): Standing =>
-      (before?.what === what ? before : { what, since: before ? since : -Infinity });
+    const now = (before: Standing | undefined, what: string, isNew = before !== undefined): Standing =>
+      (before?.what === what ? before : { what, since: isNew ? since : -Infinity });
     const places = new Map<string, Standing>();
     let selected = '';
-    for (const { id, x, y, what = id, isSelected } of targets) {
+    for (const { id, x, y, what = id, isSelected, comesByItself } of targets) {
       const place = `${x}:${y}`;
-      places.set(place, now(this.places.get(place), what));
+      places.set(place, now(this.places.get(place), what, comesByItself));
       if (isSelected) selected += `${what}\n`;
     }
     this.places = places;

@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { AuthorityEntry } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
-import type { ClusterRoleName, SurfaceElectionSnapshot } from './election.ts';
+import type { ClusterRoleName, ElectionMessage, SurfaceElectionSnapshot } from './election.ts';
 import type { NodeKeyBundle } from './group-crypto.ts';
 import { MAX_DATAGRAM_SKEW_MS, MAX_ENVELOPE_BYTES, type KeyEpochEntry } from './protocol-envelope.ts';
 
@@ -237,6 +237,16 @@ export interface ClusterGroupRuntimeOptions {
   readonly isDisconnected?: ((nodeId: string) => boolean) | undefined;
   /** The answer to a machine that connects to this one and doesn't know yet who is no longer in the group (see `farewells.ts`). */
   readonly farewellFor?: ((attempt: InboundAuthAttempt) => InboundAuthDecision | undefined) | undefined;
+}
+
+/** What the election has to mind about single machines (see `earlier-machines.ts`). */
+export interface LeadRules {
+  /** What each linked machine is told instead of this, undefined for nothing; undefined when all are told the same. */
+  tells(message: ElectionMessage): ReadonlyMap<string, ElectionMessage | undefined> | undefined;
+  mayLead(surfaceId: string): boolean;
+  mayHandOn(surfaceId: string, nodeId: string): boolean;
+  /** How much this machine counts as having to do when it is settled who leads that surface; undefined for what it has. */
+  holdingsFor(surfaceId: string): number | undefined;
 }
 
 /** Why a machine is no longer in a group that it left itself. */

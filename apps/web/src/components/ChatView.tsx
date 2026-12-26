@@ -1849,6 +1849,7 @@ export function ChatView(props: {
               onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={signInToProgram}
+              onOpenSettings={onOpenSettings}
             />
           );
         })()}

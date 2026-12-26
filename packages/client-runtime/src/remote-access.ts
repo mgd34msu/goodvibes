@@ -1,0 +1,150 @@
+/** How other devices reach this computer, as both apps show and change it: pairing them, the relay, and what is paired. */
+import { isLoopbackHostName } from './host-address.ts';
+import type { ProgramRpcCall } from './program-models.ts';
+
+export const REMOTE_ACCESS_MODULE = 'mod-remote-access';
+
+/** How long a code that was made is shown, and works. */
+export const CODE_SHOWN_MS = 5 * 60_000;
+
+/** What a paired device may do, as the service calls it. */
+export const PAIRING_RIGHTS = {
+  all: ['session:read', 'session:write', 'admin'],
+  chats: ['session:read', 'session:write'],
+} as const;
+
+export function rightsLine(scopes: readonly string[]): string {
+  if (scopes.includes('admin')) return 'It may do everything you can.';
+  if (scopes.includes('session:write') || scopes.includes('*')) return 'It may read and write in chats.';
+  return 'It may read chats.';
+}
+
+export interface PairedDevice {
+  readonly id: string;
+  readonly name: string;
+  readonly scopes: readonly string[];
+  readonly createdAt?: number | undefined;
+}
+
+export interface PairingCode {
+  readonly code: string;
+  readonly url: string;
+  readonly svg: string;
+  /** The picture made of characters, for a terminal. */
+  readonly ascii: string;
+}
+
+export interface RelayStatus {
+  readonly enabled: boolean;
+  readonly status: string;
+  readonly relayUrl: string;
+  /** How it stands, as a sentence. */
+  readonly words: string;
+}
+
+export interface RelayCode {
+  readonly id: string;
+  readonly deviceId: string;
+  readonly name: string;
+}
+
+export interface MadeRelayCode {
+  readonly text: string;
+  readonly svg: string;
+  readonly ascii: string;
+  /** What a device that isn't paired yet is paired with. */
+  readonly pairingCode?: string | undefined;
+  readonly said: string;
+}
+
+export const RELAY_WORDS = {
+  about: 'A relay passes on what a device and this computer say to each other when they can\'t reach each other directly. It can\'t read any of it.',
+  own: 'You can run one yourself, on any computer both can reach:',
+  ownCommand: 'goodvibes relay serve',
+  example: 'wss://relay.example.com/ws',
+  isOn: 'GoodVibes connects to the relay now.',
+  isOff: 'The relay is no longer used. What was connected through it is disconnected.',
+  codeEnded: 'The code no longer works.',
+} as const;
+
+export const PAIRING_WORDS = {
+  code: 'The code works once, within the next five minutes.',
+  address: 'As the other device reaches it: from Tailscale, Cloudflare Tunnel or your own network.',
+  onlyHere: 'Another device can\'t reach this address, since there it means that device itself. Enter the one from Tailscale, Cloudflare Tunnel or your own network.',
+  noAddress: 'Enter an address that begins with https:// or http://, without a name and password in it.',
+  withoutEncryption: 'This works in your own network. Notifications, the camera and the wake word need an address with https://, such as the one from Tailscale or Cloudflare Tunnel.',
+} as const;
+
+/** Where another device opens this computer, as it was typed or as this app reaches it. Undefined when it is no such address. */
+export function addressForDevices(typed: string): { readonly address: string; readonly warning?: string | undefined } | undefined {
+  const text = typed.trim().replace(/^ws(?=s?:\/\/)/i, 'http');
+  if (!URL.canParse(text)) return undefined;
+  const { protocol, username, password, origin, hostname, pathname } = new URL(text);
+  if (!/^https?:$/.test(protocol) || username || password) return undefined;
+  const isOnlyHere = isLoopbackHostName(hostname) || /^(127\.[\d.]+|0\.0\.0\.0|\[::\]|.*\.localhost)$/i.test(hostname);
+  return {
+    address: `${origin}${pathname.replace(/\/ws\/?$/i, '').replace(/\/+$/, '')}`,
+    warning: isOnlyHere ? PAIRING_WORDS.onlyHere : protocol === 'http:' ? PAIRING_WORDS.withoutEncryption : undefined,
+  };
+}
+
+export const aboutRemovingDevice = (name: string): string => `"${name}" is signed out at once, and its codes for the relay end. To use it again, pair it again.`;
+export const aboutEndingCode = (name: string): string => `"${name}" can't connect through the relay with it any more. It stays paired.`;
+
+/** A device gets only itself. */
+export async function readPairedDevices(call: ProgramRpcCall): Promise<{ readonly devices: readonly PairedDevice[]; readonly isOnlyOwn?: boolean | undefined }> {
+  return await call('remote.listDevices', {}) as { readonly devices: readonly PairedDevice[]; readonly isOnlyOwn?: boolean };
+}
+
+export async function readRelay(call: ProgramRpcCall): Promise<{ readonly status: RelayStatus; readonly codes: readonly RelayCode[] }> {
+  const [status, { codes }] = await Promise.all([
+    call('relay.reachability.status', {}) as Promise<RelayStatus>,
+    call('relay.codes.list', {}) as Promise<{ readonly codes: readonly RelayCode[] }>,
+  ]);
+  return { status, codes };
+}
+
+export async function saveRelayAddress(call: ProgramRpcCall, address: string): Promise<void> {
+  await call('settings.set', { key: 'remote.relayUrl', value: address.trim() || null });
+}
+
+export async function turnRelay(call: ProgramRpcCall, on: boolean): Promise<string> {
+  await call('settings.set', { key: 'remote.relayEnabled', value: on });
+  return on ? RELAY_WORDS.isOn : RELAY_WORDS.isOff;
+}
+
+/** A code with which a device reaches this computer through the relay. Without a device it is for a new one, and pairs it too. */
+export async function makeRelayCode(call: ProgramRpcCall, relayUrl: string, device: Pick<PairedDevice, 'id' | 'name'> | undefined): Promise<MadeRelayCode> {
+  const pairing = device ? undefined : await call('remote.createPairingCode', { ttlMs: CODE_SHOWN_MS, scopes: PAIRING_RIGHTS.all }) as { readonly id: string; readonly code: string };
+  const { payload, qr } = await call('relay.pairing.mint', { deviceId: device?.id ?? pairing?.id, name: device?.name ?? 'New device', relayUrl }) as {
+    readonly payload: string;
+    readonly qr?: { readonly svg?: string; readonly ascii?: string };
+  };
+  return {
+    text: payload,
+    svg: qr?.svg ?? '',
+    ascii: qr?.ascii ?? '',
+    pairingCode: pairing?.code,
+    said: `The code for ${device?.name ?? 'the new device'} is shown for five minutes.`,
+  };
+}
+
+export async function endRelayCode(call: ProgramRpcCall, id: string): Promise<string> {
+  await call('relay.codes.revoke', { id });
+  return RELAY_WORDS.codeEnded;
+}
+
+/** `baseUrl` is where the other device opens this computer. */
+export async function makePairingCode(call: ProgramRpcCall, baseUrl: string, mayDoAll: boolean): Promise<PairingCode> {
+  return await call('remote.pairingQr', { baseUrl, ttlMs: CODE_SHOWN_MS, scopes: mayDoAll ? PAIRING_RIGHTS.all : PAIRING_RIGHTS.chats }) as PairingCode;
+}
+
+export async function renameDevice(call: ProgramRpcCall, { id }: Pick<PairedDevice, 'id'>, name: string): Promise<string> {
+  await call('remote.renameDevice', { deviceId: id, name: name.trim() });
+  return `It is called "${name.trim()}" now.`;
+}
+
+export async function removeDevice(call: ProgramRpcCall, { id, name }: Pick<PairedDevice, 'id' | 'name'>): Promise<string> {
+  await call('remote.revokeDevice', { deviceId: id });
+  return `"${name}" is removed.`;
+}

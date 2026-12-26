@@ -1,0 +1,61 @@
+/**
+ * The turns the user has added to a thread in Codex itself. While a program of GoodVibes has the thread open, Codex lets no
+ * other write in it: it is asked once each time it is opened, or a Codex that only reads.
+ */
+import { hasNewTurn, StoredMessages, type AddedMessages, type KnownPosition } from '@goodvibes/driver-core';
+import { Pace } from '@goodvibes/sandbox';
+import type { Fields } from './fields.ts';
+import { putTurn } from './stored-turns.ts';
+import { newestTurnIn, recordOf } from './thread-record.ts';
+import { time, turnsOf, type AskCodex } from './thread-turns.ts';
+
+const endOf = (turn: Fields): number => time(turn['completedAt']) ?? time(turn['startedAt']) ?? 0;
+
+/** The place in the thread where this turn is the last. `readAt`: when Codex had last written what was read. */
+export const positionOf = (turn: Fields, readAt: number | undefined): KnownPosition => ({
+  lastId: String(turn['id']),
+  at: Math.max(endOf(turn), readAt ?? 0),
+});
+
+export async function readAddedTurns({
+  ask, threadId, cwd, known, readAt, isKnown,
+}: {
+  readonly ask: AskCodex;
+  readonly threadId: string;
+  readonly cwd: string;
+  readonly known: KnownPosition;
+  readonly readAt: number | undefined;
+  /** Whether GoodVibes has the turn already. */
+  readonly isKnown: (turnId: string) => boolean;
+}): Promise<AddedMessages> {
+  const newestFirst: Fields[] = [];
+  // Codex gives whole seconds. Only without an id to look for does the time alone decide.
+  const oldest = known.lastId === undefined ? known.at : known.at - 1000;
+  for await (const turn of turnsOf(ask, threadId, { from: 'newest', atFirst: 1 })) {
+    if (turn['id'] === known.lastId || endOf(turn) <= oldest) break;
+    newestFirst.push(turn);
+  }
+  const added = newestFirst.toReversed().filter(({ id }) => !isKnown(String(id)));
+  // What was left out for its size here would never be seen.
+  const said = new StoredMessages(Number.POSITIVE_INFINITY);
+  const pace = new Pace();
+  for (const turn of added) await putTurn(said, turn, cwd, pace);
+  const { messages } = said.finish({ cwd });
+  const newest = newestFirst[0];
+  // A Codex that only reads calls a turn interrupted that another one is still at.
+  if (newest && newest === added.at(-1) && time(newest['completedAt']) === undefined) {
+    const before = newestFirst[1];
+    // One that was added to the reply has the id of the turn in front of its own.
+    const unfinished = messages.flatMap(({ role, nativeId }) => (role === 'user' && nativeId?.split(' ', 1)[0] === newest['id'] ? nativeId : []));
+    return { messages, unfinished, position: before ? positionOf(before, undefined) : known };
+  }
+  return {
+    messages,
+    unfinished: [],
+    position: newest ? positionOf(newest, readAt) : { ...known, at: Math.max(known.at, readAt ?? 0) },
+  };
+}
+
+/** Whether the thread has gone on since, by Codex' record of it. One that has no record there is read when it is opened. */
+export const hasGoneOn = async (codexHome: string, threadId: string, known: KnownPosition): Promise<boolean> =>
+  hasNewTurn(await recordOf(codexHome, threadId), known, newestTurnIn);

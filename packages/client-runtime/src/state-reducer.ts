@@ -876,12 +876,23 @@ const endTurn = (sessions: readonly SessionRecord[], sessionId: string, turnId: 
 /** A message as the service stores it: what is left out in `item` stays as it was. */
 function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): MessageRecord[] {
   const idx = list.findIndex((x) => x.id === item.id);
-  if (idx === -1) return [...list, item];
+  if (idx === -1) {
+    // One the user wrote in the program's own app can be from before what stands at the end.
+    const at = list.findLastIndex(({ createdAt }) => createdAt <= item.createdAt) + 1;
+    return [...list.slice(0, at), item, ...list.slice(at)];
+  }
   const copy = [...list];
   const { tools: _tools, ...before } = list[idx]!;
   copy[idx] = { ...before, ...item };
   return copy;
 }
+
+/** A piece of a running reply came that goes on after something that is missing here. */
+const withTextToLoad = (state: ClientRuntimeState, sessionId: string): ClientRuntimeState => ({
+  ...state,
+  needsResync: true,
+  resyncSessionIds: addResyncSessionId(state.resyncSessionIds, sessionId),
+});
 
 function mergeDeltaText(existing: string, delta: string, offset?: number, isEphemeral = false): string {
   if (offset === undefined || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
@@ -1286,22 +1297,18 @@ export function applySessionEvent(
     }
     case 'turn.delta': {
       const prev = getOwn(state.messagesBySession, ev.sessionId);
-      if (!prev) return state;
-      let changed = false;
-      const updated = prev.map((m) => {
-        if (m.id === ev.assistantMessageId && m.deliveryState === 'streaming') {
-          changed = true;
-          const content = mergeDeltaText(m.content, ev.delta, ev.offset, isEphemeral);
-          return {
+      const reply = prev?.find((m) => m.id === ev.assistantMessageId && m.deliveryState === 'streaming');
+      if (!prev || !reply) return state;
+      if (!isEphemeral && (ev.offset ?? 0) > reply.content.length) return withTextToLoad(state, ev.sessionId);
+      const content = mergeDeltaText(reply.content, ev.delta, ev.offset, isEphemeral);
+      const updated = prev.map((m) => (m === reply
+        ? {
             ...withParts(m, (parts) => addTextPart(parts, m.content.length, content.slice(m.content.length), effectiveTs)),
             content,
             deliveryState: 'streaming' as const,
             updatedAt: Math.max(m.updatedAt, effectiveTs),
-          };
-        }
-        return m;
-      });
-      if (!changed) return state;
+          }
+        : m));
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       return {
         ...state,
@@ -1321,6 +1328,7 @@ export function applySessionEvent(
         return state;
       }
       const prev = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? existingMsg?.thinking ?? '';
+      if (existingMsg && !isEphemeral && (ev.offset ?? 0) > prev.length) return withTextToLoad(state, ev.sessionId);
       const thinking = mergeDeltaText(prev, ev.delta, ev.offset, isEphemeral);
       const nextMsg = existingMsg && withParts(existingMsg, (parts) => addThinkingPart(parts, prev.length, thinking.slice(prev.length), effectiveTs));
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
@@ -1341,13 +1349,7 @@ export function applySessionEvent(
         if (prev === undefined) return state;
         const msg = prev.find((m) => m.id === ev.assistantMessageId);
         if (msg && msg.deliveryState !== 'streaming') return state;
-        if (!msg || msg.content.length < expectedEnd) {
-          return {
-            ...state,
-            needsResync: true,
-            resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId),
-          };
-        }
+        if (!msg || msg.content.length < expectedEnd) return withTextToLoad(state, ev.sessionId);
         const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
         return nextMsgCursors
           ? { ...state, messageCursorById: nextMsgCursors }
@@ -1358,13 +1360,7 @@ export function applySessionEvent(
       const hasThinkingTracking = prev !== undefined || hasOwn(state.thinkingByMessage, ev.assistantMessageId);
       if (!hasThinkingTracking) return state;
       const currentThinking = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? existingMsg?.thinking ?? '';
-      if (currentThinking.length < expectedEnd) {
-        return {
-          ...state,
-          needsResync: true,
-          resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId),
-        };
-      }
+      if (currentThinking.length < expectedEnd) return withTextToLoad(state, ev.sessionId);
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       return nextMsgCursors
         ? { ...state, messageCursorById: nextMsgCursors }

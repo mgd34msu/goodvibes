@@ -214,7 +214,7 @@ export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.t
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
-export { requestFromService, whyServiceFailed } from './service-request.ts';
+export { mayHaveArrived, requestFromService, requestsToOther, whyServiceFailed } from './service-request.ts';
 export {
   hasRoom,
   IncomingMessage,

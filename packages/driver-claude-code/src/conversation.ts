@@ -20,6 +20,7 @@ import {
   doneOrAborted,
   drainStream,
   formatHandoffPrefix,
+  idsOfTurns,
   isListedModel,
   isRateLimitOrQuotaError,
   limitResetText,
@@ -38,6 +39,9 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   STOPPED_ON_FAILURE_NOTE,
+  withAdded,
+  type AddedMessages,
+  type AddedTurn,
   type DriverAttachedSize,
   type DriverBackgroundWork,
   type DriverChoice,
@@ -46,9 +50,11 @@ import {
   type DriverSession,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
+  type DriverTurnPoint,
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type KnownPosition,
   type RequestTokens,
   type SignInRun,
   type StderrRingBuffer,
@@ -67,7 +73,7 @@ import {
   ULTRACODE_OPTION,
 } from './capabilities.ts';
 import { askClaude, openClaudeQuery, type ClaudeQuery, type ClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
-import { claudeResumePoint, hasUnseenMessages, readClaudeHistory, type ClaudeResumePoint } from './history.ts';
+import { claudeResumePoint, hasGoneOn, hasUnseenMessages, readClaudeAdditions, readClaudeHistory, type ClaudeResumePoint } from './history.ts';
 import {
   adoptClaudeTaskList,
   answeredWithin,
@@ -398,11 +404,15 @@ export class ClaudeConversation implements DriverSession {
 
   private claudeSessionId: string | undefined;
   /** The turns of the conversation, oldest first; `nativeId` is the last message of the turn's reply, empty without one. */
-  private turnPoints: ReadonlyArray<Turn['point']>;
+  private turnPoints: ReadonlyArray<DriverTurnPoint & { readonly isAdded?: boolean | undefined }>;
   /** Turns before the first of these are no longer known. */
   private readonly hasForgottenTurns: boolean;
   /** Where a rewound conversation goes on, until Claude has answered there. */
   private resumeAt: string | undefined;
+  /** The newest message GoodVibes has of what Claude Code stored. */
+  private known: KnownPosition | undefined;
+  /** What the user added behind that has not been read yet. */
+  private isBehind = false;
   private lastTotalCostUsd: number | undefined;
   /** What Claude has begun by itself and is not shown yet. */
   private ownReply: OwnReply<Running> | undefined;
@@ -454,6 +464,7 @@ export class ClaudeConversation implements DriverSession {
     this.turnPoints = isReopened ? (session.resumeTurns ?? []).map((turn) => ({ ...turn })) : [];
     this.hasForgottenTurns = this.turnPoints.length >= MAX_KEPT_TURNS;
     this.resumeAt = isReopened ? session.resumeHeadId : undefined;
+    this.known = isReopened ? session.resumeKnown : undefined;
     this.lastTotalCostUsd = isReopened ? session.resumeTotalCostUsd : 0;
     this.budget = new ClaudeAttachmentBudget(isReopened ? session.resumeAttached : undefined);
     this.appliedTitle = isReopened ? session.resumeTitle : undefined;
@@ -508,11 +519,38 @@ export class ClaudeConversation implements DriverSession {
       ...(this.lastTotalCostUsd !== undefined ? { totalCostUsd: this.lastTotalCostUsd } : {}),
       turns: this.turnPoints,
       ...(this.resumeAt !== undefined ? { headId: this.resumeAt } : {}),
+      known: this.known,
       ...(this.appliedTitle !== undefined ? { title: this.appliedTitle } : {}),
       attached: this.budget.used,
       backgroundWork: [...this.lostWork, ...(this.running?.work.list ?? [])],
       ...(this.stoppedOnFailure ? { stoppedOnFailure: true } : {}),
     };
+  }
+
+  /** What the user added in a terminal. Behind a place the conversation has gone back to, it is no longer part of it. */
+  async readAdded(): Promise<AddedMessages | undefined> {
+    const { known, claudeSessionId: sessionId, running, setup: { env, session: { cwd } } } = this;
+    if (this.closed || this.turn || !known || sessionId === undefined || this.resumeAt !== undefined || this.hasBackgroundWork()) return undefined;
+    const transcript = running?.transcript ?? await findClaudeTranscript(claudeProjectsDir(env, cwd), sessionId);
+    if (running) running.transcript = transcript;
+    const hasMore = transcript !== undefined && (this.isBehind || await hasGoneOn(transcript, known, running?.knownUuids));
+    if (!hasMore) return { messages: [], unfinished: [], position: known };
+    this.isBehind = true;
+    const ours = [...idsOfTurns(this.turnPoints), ...(running?.sentUuids ?? [])];
+    const added = await readClaudeAdditions({ sessionId, cwd, known, ours }, env);
+    if (added.messages.length === 0) this.isBehind = false;
+    return added;
+  }
+
+  noteAdded(turns: readonly AddedTurn[], position: KnownPosition): void {
+    this.turnPoints = withAdded(this.turnPoints, turns, (turn) => ({ ...turn, isAdded: true }));
+    this.known = position;
+    this.isBehind = false;
+  }
+
+  /** What stands before it is known too, unless there is something that could not be read. */
+  private noteKnown(uuid: string): void {
+    if (!this.isBehind) this.known = { lastId: uuid, at: Date.now() };
   }
 
   // --- The program -----------------------------------------------------------------------------
@@ -963,6 +1001,7 @@ export class ClaudeConversation implements DriverSession {
     const withHandoff = Boolean(this.handoffPrefix && !running.hasHandoff && !programCommand(prompt.text));
     running.sentUuids.add(uuid);
     running.knownUuids.add(uuid);
+    this.noteKnown(uuid);
     const takesNotes = !isSteer && !programCommand(prompt.text);
     const lost = takesNotes ? [...this.lostWork, ...this.stoppedWork] : [];
     if (lost.length > 0) this.toldLostWork = lost;
@@ -1065,7 +1104,7 @@ export class ClaudeConversation implements DriverSession {
     if (running.knownUuids.size === 0 || this.claudeSessionId === undefined) return false;
     try {
       running.transcript ??= await findClaudeTranscript(claudeProjectsDir(env, session.cwd), this.claudeSessionId);
-      return running.transcript !== undefined && await hasUnseenMessages(running.transcript, running.knownUuids);
+      return running.transcript !== undefined && await hasUnseenMessages(running.transcript, ({ uuid }) => running.knownUuids.has(uuid));
     } catch {
       return false;
     }
@@ -1114,7 +1153,10 @@ export class ClaudeConversation implements DriverSession {
       this.hear(running);
     }
     if (isInit) this.noteInit(running, frame);
-    if (isRoot && (type === 'assistant' || type === 'user') && typeof frame['uuid'] === 'string') running.knownUuids.add(frame['uuid']);
+    if (isRoot && (type === 'assistant' || type === 'user') && typeof frame['uuid'] === 'string') {
+      running.knownUuids.add(frame['uuid']);
+      this.noteKnown(frame['uuid']);
+    }
     if (type === 'rate_limit_event') {
       this.noteLimit(asPlainRecord(frame['rate_limit_info']));
       return;
@@ -1317,6 +1359,7 @@ export class ClaudeConversation implements DriverSession {
     if (running.isInitSeen && this.claudeSessionId !== undefined && isNew) {
       this.turnPoints = this.turn ? [this.turn.point] : [];
       this.resumeAt = undefined;
+      this.isBehind = false;
       this.budget = new ClaudeAttachmentBudget();
       this.history.length = 0;
       this.sessionAnswers.clear();
@@ -1716,6 +1759,8 @@ export class ClaudeConversation implements DriverSession {
   private restartWithoutResume(turn: Turn): void {
     this.claudeSessionId = undefined;
     this.resumeAt = undefined;
+    this.known = undefined;
+    this.isBehind = false;
     this.turnPoints = [];
     this.tasks = undefined;
     this.lostWork = [];
@@ -2004,6 +2049,8 @@ export class ClaudeConversation implements DriverSession {
     const uuid = randomUUID();
     turn.steerUuids.add(uuid);
     turn.pendingSteers.set(uuid, { text: prompt, attachments, isTyped, size: this.write(running, { text: prompt, attachments }, uuid, true) });
+    // Should GoodVibes end now, the message is still known as its own.
+    isolated(() => { this.setup.session.onConversationNamed?.(); });
     turn.moves.move();
   }
 
@@ -2124,12 +2171,14 @@ export class ClaudeConversation implements DriverSession {
     this.setup.stoppedWork.delete(this.sessionId);
     this.stoppedOnFailure = false;
     // Before the first turn the history is already that of the rewound transcript.
-    let removed = this.lastCallbacks ? this.turnPoints.length - index : 0;
+    let removed = this.lastCallbacks ? this.turnPoints.slice(index).filter(({ isAdded }) => !isAdded).length : 0;
     while (removed > 0 && this.history.length > 0) {
       if (this.history.pop()?.role === 'user') removed -= 1;
     }
     this.turnPoints = this.turnPoints.slice(0, index);
     this.resumeAt = headId;
+    this.isBehind = false;
+    this.noteKnown(headId);
     return true;
   }
 

@@ -56,16 +56,16 @@ test('Word: the text as it reads with its changes accepted, and what was noted o
   expect(text).toBe('## Plan\n\nShip soon[^2]\n\n  - test[^comment-0]\n\n| a\\|b | c |\n| --- | --- |\n\n[^2]: In May.\n\n[^comment-0]: Kim: How?');
 });
 
-test('Excel: the sheets in their order, dates as dates, and formulas without a result named', async () => {
+test('Excel: the sheets in their order, dates as dates, lengths of time whole, and formulas without a result named', async () => {
   const sheet = (rows: string): string => `<worksheet><sheetData>${rows}</sheetData></worksheet>`;
   const text = await officeText('xlsx', archive({
     'xl/workbook.xml': '<workbook><sheets><sheet name="Second &amp; last" sheetId="1" r:id="rA"/><sheet name="Dates" sheetId="2" r:id="rB"/></sheets></workbook>',
     'xl/_rels/workbook.xml.rels': relations({ rA: ['worksheet', 'worksheets/sheet2.xml'], rB: ['worksheet', 'worksheets/sheet1.xml'] }),
-    'xl/styles.xml': '<styleSheet><numFmts><numFmt numFmtId="170" formatCode="[Red]yyyy\\-mm hh:mm"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="170"/></cellXfs></styleSheet>',
-    'xl/worksheets/sheet1.xml': sheet('<row r="1"><c r="A1" s="1"><v>46380</v></c><c r="B1" s="2"><v>46380.5</v></c><c r="D1" t="b"><v>1</v></c></row>'),
+    'xl/styles.xml': '<styleSheet><numFmts><numFmt numFmtId="170" formatCode="[Red]yyyy\\-mm hh:mm"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="170"/><xf numFmtId="46"/></cellXfs></styleSheet>',
+    'xl/worksheets/sheet1.xml': sheet('<row r="1"><c r="A1" s="1"><v>46380</v></c><c r="B1" s="2"><v>46380.5</v></c><c r="D1" t="b"><v>1</v></c><c r="E1" s="3"><v>1.5625</v></c></row>'),
     'xl/worksheets/sheet2.xml': sheet('<row r="1"><c r="A1"/><c r="B1"><f>A1+1</f></c><c r="C1"><v>46380</v></c></row>'),
   }));
-  expect(text).toBe('## Second & last\n\n|  |  | 46380 |\n| --- | --- | --- |\n\n## Dates\n\n| 2026-12-24 | 2026-12-24 12:00:00 |  | TRUE |\n| --- | --- | --- | --- |\n\n[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]');
+  expect(text).toBe('## Second & last\n\n|  |  | 46380 |\n| --- | --- | --- |\n\n## Dates\n\n| 2026-12-24 | 2026-12-24 12:00:00 |  | TRUE | 37:30:00 |\n| --- | --- | --- | --- | --- |\n\n[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]');
 });
 
 test('PowerPoint: the slides in the order they are shown, with their tables and the speaker\'s notes', async () => {

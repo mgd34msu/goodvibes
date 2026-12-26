@@ -129,7 +129,7 @@ export interface RowFacts {
 interface LaneName extends RowFacts {
   readonly id: string;
   readonly label: string;
-  /** What it was asked to do. */
+  /** What an agent was asked to do, or the machine a workflow step runs on. */
   readonly note?: string | undefined;
   /** The session it works in, which opens from its row. */
   readonly agentId?: string | undefined;

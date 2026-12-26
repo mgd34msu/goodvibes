@@ -540,10 +540,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const reservationId = `pending_${randomUUID()}`;
     pendingDelegateReservations.add(reservationId);
     try {
-      if ((req.targetNodeId || req.placement) && daemon.clusterBridges) {
-        const remoteSpawned = await daemon.clusterBridges.trySpawnRemoteDelegatedSession(req);
-        if (remoteSpawned) return remoteSpawned;
-      }
+      const elsewhere = req.targetNodeId || req.placement ? await daemon.clusterBridges?.trySpawnRemoteDelegatedSession(req) : undefined;
+      if (elsewhere && 'sessionId' in elsewhere) return elsewhere;
+      const whyHere = elsewhere?.whyHere;
       const parent = req.parentSessionId ? sink.getSession(req.parentSessionId) : undefined;
       const project = resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn delegated subagent');
       const projectId = project.id;
@@ -660,9 +659,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         });
         const prompt = req.longTexts?.length ? await withLongTexts(dataDir, child, req.prompt, req.longTexts) : req.prompt;
         const sent = engine.sendMessage(child.id, prompt, { explicitOwnerTurn: false });
-        const resultSummary = worktreeWarning
-          ? `${req.title} — Warning: ${worktreeWarning}`
-          : req.title;
+        const resultSummary = [req.title, worktreeWarning && `Warning: ${worktreeWarning}`, whyHere].filter(Boolean).join(' — ');
         const delegateResult: SpawnDelegatedSessionResult & { readonly warning?: string | undefined } = {
           sessionId: child.id,
           turnId: sent.turnId,
@@ -671,6 +668,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
           ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
           ...(worktreeWarning ? { warning: worktreeWarning } : {}),
+          ...(whyHere ? { whyHere } : {}),
         };
         return delegateResult;
       } catch (err) {

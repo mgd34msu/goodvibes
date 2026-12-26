@@ -405,18 +405,18 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
           prompt: 'do remote work',
           placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
         }),
-      ).rejects.toThrow(/not in an active cluster mesh group/i);
+      ).rejects.toThrow('This machine is not in a group with others.');
       expect(daemon.sink.listSessions().length).toBe(sessionsBefore);
       expect(markedChildren.length).toBe(0);
 
-      // With fallbackLocal: true, returns null cleanly
+      // With fallbackLocal: true, it is to run here, and says why
       const fallbackRes = await bridges.trySpawnRemoteDelegatedSession({
         projectId: proj.id,
         title: 'Fallback Local',
         prompt: 'fallback',
         placement: { requiredCapabilities: ['gpu'], fallbackLocal: true },
       });
-      expect(fallbackRes).toBeNull();
+      expect(fallbackRes).toEqual({ whyHere: 'This machine is not in a group with others, so it runs here.' });
 
       // 2. Pair owner & worker into an active mesh group
       const created = await ownerCluster.group.createGroup({ name: 'life-mesh' });
@@ -458,8 +458,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         prompt: 'run task 1',
         targetNodeId: 'worker-node-life',
       });
-      expect(spawned1).not.toBeNull();
-      const child1Id = spawned1!.sessionId;
+      if (!spawned1 || !('sessionId' in spawned1)) throw new Error('It did not start on the other machine.');
+      const child1Id = spawned1.sessionId;
       expect(daemon.sink.getSession(child1Id)?.status).toBe('running');
       expect(markedChildren).toContain(child1Id);
 
@@ -485,8 +485,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         prompt: 'run task 2',
         targetNodeId: 'worker-node-life',
       });
-      expect(spawned2).not.toBeNull();
-      const child2Id = spawned2!.sessionId;
+      if (!spawned2 || !('sessionId' in spawned2)) throw new Error('It did not start on the other machine.');
+      const child2Id = spawned2.sessionId;
       expect(daemon.sink.getSession(child2Id)?.status).toBe('running');
 
       mesh.setPartition('owner-node-life', 'worker-node-life', true);
@@ -715,7 +715,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
           prompt: 'verify-project-identity',
           targetNodeId: 'worker-proj-node',
         });
-        expect(spawned).not.toBeNull();
+        expect(spawned).toHaveProperty('sessionId');
         await waitForCondition(() => capturedClaims.some((c) => c.method === 'delegate.spawn'));
         const emittedClaim = capturedClaims.find((c) => c.method === 'delegate.spawn')!;
         const emittedParams = emittedClaim.params as Record<string, unknown> | undefined;

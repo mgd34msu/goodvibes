@@ -1600,6 +1600,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(spawned.branchName ? { branchName: spawned.branchName } : {}),
         ...(spawnedWarning ? { warning: spawnedWarning } : {}),
         ...(!hideTopology && spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId, hostName: spawned.hostName } : {}),
+        ...(!hideTopology && spawned.whyHere ? { whyHere: spawned.whyHere } : {}),
         ...(!hideTopology && spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),
         ...(!hideTopology && spawned.fencingToken !== undefined ? { fencingToken: spawned.fencingToken } : {}),
       };

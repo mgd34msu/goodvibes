@@ -55,7 +55,7 @@ describe('TUI display width & vaporwave splash', () => {
     expect(plain).toContain(TAGLINE);
     expect(plain).toContain('openai/gpt-5 (native)  ·  16 tools');
     expect(plain).toContain('/tmp/workspace');
-    expect(plain).toContain('/resume sess_prev');
+    expect(plain).toContain('Your last chat is in the menu, under Chats');
 
     const plainLines = renderSplashAnsi(100, { noColor: true, version: '4.0.0' }, {});
     expect(plainLines.join('\n')).not.toContain('\x1b[');

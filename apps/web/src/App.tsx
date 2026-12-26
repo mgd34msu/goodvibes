@@ -403,7 +403,8 @@ export function App() {
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     aboutToChange();
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    const isSame = (toast: ToastItem): boolean => toast.message === message && toast.tone === tone;
+    setToasts((prev) => [...prev.filter((toast) => !isSame(toast)).slice(-3), { id, message, tone }]);
     const timer = setTimeout(() => {
       aboutToChange();
       toastTimersRef.current.delete(id);

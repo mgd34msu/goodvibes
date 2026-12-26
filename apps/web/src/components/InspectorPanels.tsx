@@ -16,7 +16,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { describeLeftAlone, elsewhereLine, fleetNodeStatus, type ClientRuntimeState, type GoodVibesClient, type RestoreAnswer } from '@goodvibes/client-runtime';
+import {
+  describeLeftAlone,
+  elsewhereLine,
+  fleetNodeStatus,
+  newIdempotencyKey,
+  type ClientRuntimeState,
+  type GoodVibesClient,
+  type RestoreAnswer,
+} from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
@@ -996,9 +1004,10 @@ export function InspectorPanels(props: {
                           const targetLabel = node.label;
                           steeringNodeIdsRef.current.add(targetNodeId);
                           setSteeringNodeIds((p) => ({ ...p, [targetNodeId]: true }));
+                          const sendKey = newIdempotencyKey();
                           void (node.hostNodeId
-                            ? reqClient.call('fleet.steer', { nodeId: node.id, message: steerText })
-                            : reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText })
+                            ? reqClient.call('fleet.steer', { nodeId: node.id, message: steerText }, sendKey)
+                            : reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText }, sendKey)
                           ).then(() => {
                               if (isCurrentHost(reqClient, reqHostGen)) {
                                 setFleetSteerById((p) => ({ ...p, [targetNodeId]: '' }));

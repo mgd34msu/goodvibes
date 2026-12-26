@@ -85,6 +85,12 @@ function normalizeMailHost(raw?: string | null): string | null {
   return clean || null;
 }
 
+/** Where no port is named, it is the usual one. */
+const isOtherPort = (kind: 'imap' | 'smtp', before: number | undefined, now: number | null): boolean => {
+  const usual = kind === 'imap' ? 993 : 587;
+  return (before ?? usual) !== (now ?? usual);
+};
+
 function validateMailPort(port: number | undefined, label: string): number | null {
   if (port === undefined) return null;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -312,9 +318,9 @@ export class EmailAccountRegistry {
       const changed: string[] = [];
       if (existing.provider !== input.provider) changed.push('provider');
       if (normalizeMailHost(existing.imapHost) !== normalizeMailHost(validatedImapHost)) changed.push('imapHost');
-      if ((existing.imapPort ?? null) !== validatedImapPort) changed.push('imapPort');
+      if (isOtherPort('imap', existing.imapPort, validatedImapPort)) changed.push('imapPort');
       if (normalizeMailHost(existing.smtpHost) !== normalizeMailHost(validatedSmtpHost)) changed.push('smtpHost');
-      if ((existing.smtpPort ?? null) !== validatedSmtpPort) changed.push('smtpPort');
+      if (isOtherPort('smtp', existing.smtpPort, validatedSmtpPort)) changed.push('smtpPort');
       if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
       if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
       if (changed.length > 0) {
@@ -367,7 +373,7 @@ export class EmailAccountRegistry {
           existing.provider !== input.provider
           || existing.emailAddress.trim().toLowerCase() !== emailAddress.trim().toLowerCase()
           || normalizeMailHost(existing.imapHost) !== normalizeMailHost(validatedImapHost)
-          || (existing.imapPort ?? null) !== validatedImapPort
+          || isOtherPort('imap', existing.imapPort, validatedImapPort)
           || (existing.tokenEndpoint ?? null) !== validatedTokenEndpoint
           || (existing.tenantId?.trim() || null) !== normalizedTenantId
         ),

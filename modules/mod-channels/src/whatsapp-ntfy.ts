@@ -335,9 +335,19 @@ export class NtfySubscriber {
       readonly reconnectDelayMs?: number | undefined;
       readonly connectTimeoutMs?: number | undefined;
       readonly idleTimeoutMs?: number | undefined;
+      /** From when on ntfy sends what it has kept, in seconds, each time the stream begins; without it only what is new. */
+      readonly since?: (() => number | undefined) | undefined;
+      /** The stream has begun, at this time of the ntfy server in seconds. */
+      readonly onOpen?: ((time: number) => void) | undefined;
+      /** The server no longer lets it in, and it has given up. */
+      readonly onRefused?: (() => void) | undefined;
       readonly onMessage: (ev: NtfyInboundEvent) => void;
     },
   ) {}
+
+  isMadeWith(token: string | undefined): boolean {
+    return this.options.accessToken === token;
+  }
 
   private async openStream(gen: number): Promise<Response | null> {
     const accessToken = this.options.accessToken?.trim();
@@ -350,6 +360,8 @@ export class NtfySubscriber {
     if (!parsedTopic.pathname.endsWith('/json')) {
       parsedTopic.pathname = `${parsedTopic.pathname.replace(/\/$/, '')}/json`;
     }
+    const since = this.options.since?.();
+    if (since !== undefined) parsedTopic.searchParams.set('since', String(since));
     const streamUrl = parsedTopic.toString();
     const dest = fetchImpl === fetch || this.options.dnsLookupFn
       ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps })
@@ -431,6 +443,16 @@ export class NtfySubscriber {
     unrefTimer(this.idleTimer);
   }
 
+  /** Reset reconnect backoff only once a valid JSON NDJSON frame (open/keepalive/message) arrives. */
+  private noteFrame(line: string): void {
+    try {
+      const obj = JSON.parse(line) as { readonly event?: unknown; readonly time?: unknown } | null;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+      this.reconnectAttempts = 0;
+      if (obj.event === 'open' && typeof obj.time === 'number') this.options.onOpen?.(obj.time);
+    } catch { /* ignore invalid JSON */ }
+  }
+
   private async pumpStream(resp: Response, gen: number): Promise<void> {
     if (!resp.body) return;
     if (this.stopped || gen !== this.startGen) {
@@ -458,12 +480,7 @@ export class NtfySubscriber {
           if (!this.stopped && gen === this.startGen) {
             const trimmedTail = carry.trim();
             if (trimmedTail) {
-              try {
-                const obj = JSON.parse(trimmedTail) as unknown;
-                if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-                  this.reconnectAttempts = 0;
-                }
-              } catch { /* ignore invalid JSON */ }
+              this.noteFrame(trimmedTail);
               const ev = parseNtfyNdjsonLine(carry);
               if (ev) this.options.onMessage(ev);
             }
@@ -488,15 +505,7 @@ export class NtfySubscriber {
           const line = carry.slice(0, nl);
           carry = carry.slice(nl + 1);
           const trimmedLine = line.trim();
-          if (trimmedLine) {
-            // Reset reconnect backoff only once a valid JSON NDJSON frame (open/keepalive/message) arrives.
-            try {
-              const obj = JSON.parse(trimmedLine) as unknown;
-              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-                this.reconnectAttempts = 0;
-              }
-            } catch { /* ignore invalid JSON */ }
-          }
+          if (trimmedLine) this.noteFrame(trimmedLine);
           const ev = parseNtfyNdjsonLine(line);
           if (ev) this.options.onMessage(ev);
           if (this.stopped || gen !== this.startGen) break;
@@ -546,6 +555,7 @@ export class NtfySubscriber {
         .catch((err) => {
           if (err instanceof NtfyFatalAuthError) {
             this.stopped = true;
+            this.options.onRefused?.();
             return;
           }
           if (!this.stopped && gen === this.startGen) this.scheduleReconnect();

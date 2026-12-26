@@ -520,7 +520,7 @@ export class BrowserController {
     const gen = this.clearGen;
     try {
       await this.chromiumManager.launch().catch((err: unknown) => {
-        // A browser left over from a crash keeps the usual profile locked: use a second one.
+        // A browser of the user's own keeps the usual profile locked: use a second one.
         if (err instanceof Error && err.message.includes('profile_locked')) return this.chromiumManager.launch({ profileName: 'spare' });
         throw err;
       });
@@ -538,6 +538,11 @@ export class BrowserController {
     if (this.configuredCdpBaseUrl) return 'The browser at GOODVIBES_BROWSER_CDP_URL did not open this page.';
     if (this.effectiveCdpBaseUrl()) return 'A browser is running now: open the page again to use it.';
     return 'No browser was running when it was opened.';
+  }
+
+  /** Ends the browser that a killed GoodVibes left behind. */
+  endLeftBrowsers(): Promise<void> {
+    return this.chromiumManager.endLeft();
   }
 
   getManagedChromiumStatus(): ManagedChromiumStatus {

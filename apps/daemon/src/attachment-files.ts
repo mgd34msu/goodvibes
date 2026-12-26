@@ -181,18 +181,22 @@ export interface ShownPicture {
   readonly pageCount: number;
 }
 
-/** One page of an attached picture, counted from 1, as a PNG or JPEG that every browser shows. */
-export async function pictureToShow(
-  dataDir: string,
-  sessionId: string,
-  { name, dataBase64 }: AttachmentRecord,
-  page: number,
-): Promise<ShownPicture> {
-  const bytes = Buffer.from(dataBase64 ?? '', 'base64');
-  const { picture, pageCount } = await picturePage(keptPath(dataDir, sessionId, name, bytes), bytes, page);
+/** One page of the picture kept at `path`, counted from 1, as a PNG or JPEG that every browser shows. */
+async function pageToShow(path: string, bytes: Uint8Array, page: number): Promise<ShownPicture> {
+  const { picture, pageCount } = await picturePage(path, bytes, page);
   if (!picture) throw new Error(`It has only ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}.`);
   const [shown] = await picturesWithin(picture.bytes, { alsoTakes: ['image/webp', 'image/gif'], maxSide: SHOWN_SIDE });
   return { mimeType: shown!.mimeType, dataBase64: Buffer.from(shown!.bytes).toString('base64'), pageCount };
+}
+
+export async function pictureToShow(dataDir: string, sessionId: string, { name, dataBase64 }: AttachmentRecord, page: number): Promise<ShownPicture> {
+  const bytes = Buffer.from(dataBase64 ?? '', 'base64');
+  return pageToShow(keptPath(dataDir, sessionId, name, bytes), bytes, page);
+}
+
+export async function mailPictureToShow(dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>, page: number): Promise<ShownPicture> {
+  const path = await shownMailFile(dataDir, id, fetchFile);
+  return pageToShow(path, await readFile(path), page);
 }
 
 /** A message for an outside program: it names the file of everything attached, and holds the short texts. */

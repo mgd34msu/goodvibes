@@ -66,12 +66,14 @@ interface Sent {
 interface Reason {
   readonly model: string;
   readonly user: string;
+  /** No model could be shown it. */
+  readonly isOfFile?: boolean | undefined;
 }
 
 const NO_ROOM: Reason = { model: 'No more pictures fit into one request.', user: 'No more pictures fit into one request.' };
 const READS_NONE: Reason = { model: 'The model in use cannot look at such files; the user can.', user: 'It reads only text.' };
 
-const notShown = (problem: string): Shown => ({ parts: [], missing: { model: `It cannot be shown to you. ${problem}`, user: problem } });
+const notShown = (problem: string): Shown => ({ parts: [], missing: { model: `It cannot be shown to you. ${problem}`, user: problem, isOfFile: true } });
 
 /** What becomes of a file in a request. */
 interface Shown {
@@ -212,6 +214,17 @@ function howMany(files: readonly ModelFile[]): string {
 }
 
 const quoted = (files: readonly ModelFile[]): string => files.map((file) => `"${nameOf(file)}"`).join(', ');
+
+const MAX_NAMED = 5;
+
+/** Pictures for the user. Pasted ones and those of a tool often have the same name, or none. */
+function namedOrCounted(files: readonly ModelFile[]): string {
+  const names = [...new Set(files.map(nameOf).filter(Boolean))].slice(0, MAX_NAMED).map((name) => `"${name}"`);
+  const others = files.length - names.length;
+  if (others === 0) return names.join(', ');
+  const count = `${others} ${names.length > 0 ? 'other ' : ''}${others === 1 ? 'picture' : 'pictures'}`;
+  return names.length > 0 ? `${names.join(', ')} and ${count}` : count;
+}
 
 /** The files among `files` that are missing, those with the same reason together. */
 function missingAmong(files: readonly ModelFile[], shown: ReadonlyMap<ModelFile, Shown>): Array<{ readonly why: Reason; readonly files: ModelFile[] }> {
@@ -467,6 +480,8 @@ export class ModelFiles {
         // Of a tool's files the agent says itself what it could not read.
         ...missingAmong(news.filter((file) => 'name' in file), shown).map(({ why, files: missing }) => `${quoted(missing)} did not go to the model. ${why.user}`),
         ...news.flatMap((file) => shown.get(file)?.notes ?? []),
+        ...missingAmong(earlier.filter(isPicture), shown).flatMap(({ why, files: missing }) =>
+          (why.isOfFile ? [] : [`${namedOrCounted(missing)} from earlier in the chat did not go to this model. ${why.user}`])),
         ...earlier.flatMap((file) => shown.get(file)?.noteOnScans ?? []),
       ],
       pictures: most.pictures - left.pictures,

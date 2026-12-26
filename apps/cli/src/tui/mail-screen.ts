@@ -16,7 +16,7 @@ type MailModal = Extract<ActiveWorkspaceModal, { kind: 'mail' }>;
 const LISTED = { limit: 200, previewChars: 180 };
 
 /** What the desktop has apps for. A program is not among them: it would run. */
-const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|heic|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
+const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|hei[cf]|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
 
 /** A longer text is read better in the saved file. */
 const MAX_TEXT_CHARS = 1_000_000;

@@ -923,7 +923,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       const db = new Database(':memory:');
       const store = new ScheduleStore(db);
       const { id } = store.create({ name: 'Backup', cron, prompt: 'Back up' });
-      db.query('UPDATE mod_schedules SET last_fired_slot_key = ?, made_in_zone = NULL, created_at = ? WHERE id = ?')
+      db.query('UPDATE mod_schedules SET last_fired_slot_key = ?, created_at = ? WHERE id = ?')
         .run(lastSlotKey, Date.parse('2027-01-11T06:00:00Z'), id);
       store.settleClocks(undefined);
       const ran: string[] = [];

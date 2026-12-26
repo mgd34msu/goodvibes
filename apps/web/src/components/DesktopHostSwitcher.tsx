@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
+import { switchDesktopHost } from '../lib/desktop-actions.ts';
 import {
   isDesktopShell,
   listDesktopHosts,
   subscribeDesktopMenuEvents,
-  switchDesktopHost,
   type DesktopHostsStore,
 } from '../lib/desktop-bridge.ts';
 

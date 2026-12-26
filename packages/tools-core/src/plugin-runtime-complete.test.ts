@@ -242,7 +242,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           id: 'signed-trusted-plugin',
           trustTier: 'untrusted',
           state: 'quarantined',
-          reason: 'tampered_files',
+          reason: expect.stringMatching(/^Its files have changed/),
           tools: [],
         });
         expect(tools.size).toBe(0);
@@ -670,7 +670,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
         expect(disabledStatus).toMatchObject({
           id: 'omni-plugin',
           state: 'disabled',
-          reason: 'unloaded_by_owner',
+          reason: expect.stringMatching(/^It was unloaded/),
           tools: [],
           commands: [],
           hooks: [],
@@ -980,7 +980,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           kind: 'skill',
           state: 'quarantined',
           trustTier: 'untrusted',
-          reason: 'tampered_files',
+          reason: expect.stringMatching(/^Its files have changed/),
         });
         expect(activatedSkills.size).toBe(0);
         expect(deactivated).toContain('skill:code-review-skill');

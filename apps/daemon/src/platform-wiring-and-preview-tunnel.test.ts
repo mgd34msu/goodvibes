@@ -228,7 +228,7 @@ describe('Daemon platform wiring, plugin runtime host, webhooks, and authenticat
       expect(lockedStatus.ok).toBe(true);
       expect(lockedStatus.result?.allowThirdPartyPlugins).toBe(false);
       expect(lockedStatus.result?.plugins[0]?.state).toBe('quarantined');
-      expect(lockedStatus.result?.plugins[0]?.reason).toBe('managed_policy_disabled');
+      expect(lockedStatus.result?.plugins[0]?.reason).toBe('The managed policy of this computer allows no plugins.');
       expect(lockedDaemon.tools.get('plugin_greet')).toBeUndefined();
     } finally {
       await lockedDaemon.stop();

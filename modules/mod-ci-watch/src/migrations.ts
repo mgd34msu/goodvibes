@@ -56,6 +56,9 @@ const MOD_CI_WATCH_V3_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN failure
 /** The newest GitLab pipeline of the branch and of each merge request. Watches from before learn it with the next answer. */
 const MOD_CI_WATCH_V4_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN newest_pipelines_json TEXT;';
 
+/** The runs whose failure is known. A watch from before that is failing learns the present one with the next answer. */
+const MOD_CI_WATCH_V5_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN failed_runs_json TEXT;';
+
 const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
@@ -108,6 +111,14 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CI_WATCH_V4_DDL,
     up(db: Database): void {
       db.exec(MOD_CI_WATCH_V4_DDL);
+    },
+  },
+  {
+    version: 5,
+    name: 'mod_ci_watch_v5_failed_runs',
+    checksumSource: MOD_CI_WATCH_V5_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CI_WATCH_V5_DDL);
     },
   },
 ];

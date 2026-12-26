@@ -51,9 +51,11 @@ export function cloudflareContextFits(bytes: number, questions: number): boolean
 export function validateBackendInput(endpoint: JudgmentEndpoint, model: string, request: Pick<SystemOneRequest<Questions>, 'questions'>, bytes: number): void {
   const adapter = judgmentAdapter(endpoint);
   const questions = Object.keys(request.questions);
-  if (endpoint.maxInputBytes !== undefined && bytes > endpoint.maxInputBytes
-    || endpoint.maxQuestions !== undefined && questions.length > endpoint.maxQuestions) {
-    throw new JudgmentError('invalid-request', 'the complete judgment input exceeds this target deployment capability', { reason: 'target-capability' });
+  if (endpoint.maxInputBytes !== undefined && bytes > endpoint.maxInputBytes) {
+    throw new JudgmentError('invalid-request', 'the complete judgment input exceeds this target deployment capability', { reason: 'input-too-long' });
+  }
+  if (endpoint.maxQuestions !== undefined && questions.length > endpoint.maxQuestions) {
+    throw new JudgmentError('invalid-request', 'the questions exceed this target deployment capability', { reason: 'target-capability' });
   }
   if (adapter === 'cloudflare-workers-ai') {
     if (!['clef', 'clef-flash'].includes(model) || !new URL(endpoint.baseURL).pathname.replace(/\/+$/, '').endsWith(`/${model}`)) {
@@ -67,7 +69,7 @@ export function validateBackendInput(endpoint: JudgmentEndpoint, model: string, 
     // with additional room for rendering and per-question template tokens.
     // Text/JSON only: no media token accounting is implied by this adapter.
     if (!cloudflareContextFits(bytes, questions.length)) {
-      throw new JudgmentError('invalid-request', 'the complete input exceeds the conservative Cloudflare context budget; partition the evidence', { reason: 'target-capability' });
+      throw new JudgmentError('invalid-request', 'the complete input exceeds the conservative Cloudflare context budget; partition the evidence', { reason: 'input-too-long' });
     }
   }
 }

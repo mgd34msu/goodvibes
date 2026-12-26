@@ -605,7 +605,7 @@ export async function verifyGitHeadArtifacts(
         verified: false,
         artifacts,
         failureCode: 'missing-committed-artifact',
-        reason: `Expected artifact is not committed as a regular file at HEAD (${headSha}): ${canonicalRelPath}`,
+        reason: `The file "${canonicalRelPath}" is expected, but no such file was committed.`,
       };
     }
     const entry = entries[0]!;

@@ -349,7 +349,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         throw new BootRollbackTriggeredError(bootAttempt.receipt.message);
       }
       if (noted) {
-        console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing without the module`);
+        console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing with this one`);
         mayGoBack = false;
         try {
           bootRollback.dropNotedUndo();

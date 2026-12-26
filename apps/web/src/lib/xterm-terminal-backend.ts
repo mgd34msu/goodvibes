@@ -1,7 +1,8 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { openExternalUrl, parseSafeDaemonUrl } from './desktop-bridge.ts';
+import { openExternalUrl } from './desktop-actions.ts';
+import { parseSafeDaemonUrl } from './desktop-bridge.ts';
 import type {
   TerminalBackend,
   TerminalBackendCreateOptions,

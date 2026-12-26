@@ -231,6 +231,12 @@ export interface JudgmentPort {
   readonly health?: () => readonly JudgmentEndpointHealth[];
   /** The longest one call can take, with every target taking its turn. */
   readonly callLimitMs?: number | undefined;
+  /**
+   * Whether a request is within the limits known beforehand of a target that
+   * is asked now. A target can still refuse it: only its server counts tokens
+   * exactly. Asks nothing and records nothing.
+   */
+  readonly takes?: ((request: Pick<JudgmentRequest<Questions>, 'state' | 'questions' | 'sharedContext' | 'withoutSharedContext'>) => boolean) | undefined;
   /** Moves up when what decides this port's answers changes (targets, models, credentials); `judge` keys cached answers by it. */
   readonly revision?: (() => number) | undefined;
   /** Optional calibrated yes/no confidence bands applied automatically when reading battery answers on this port. */
@@ -310,6 +316,7 @@ export function withCalibratedBands(
     ...(port.recorder !== undefined ? { recorder: port.recorder } : {}),
     ...(port.health !== undefined ? { health: () => port.health!() } : {}),
     ...(port.callLimitMs !== undefined ? { callLimitMs: port.callLimitMs } : {}),
+    ...(port.takes !== undefined ? { takes: port.takes } : {}),
     ...(port.revision !== undefined ? { revision: () => port.revision!() } : {}),
     calibratedBands: normalized,
   };

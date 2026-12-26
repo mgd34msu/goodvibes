@@ -660,6 +660,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
   };
 
   const onSecretChanged: DaemonExecutionRuntime['onSecretChanged'] = (rawKey) => {
+    daemon.live.channelManager?.secretChanged(rawKey.trim());
     const affectedServers = mcpServersOfValue(daemon, rawKey.trim());
     if (affectedServers.length === 0) return;
 

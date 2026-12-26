@@ -3,7 +3,7 @@ import { checkEachFixture, decisionHeader, fixtureCheck, type FixtureCheck, type
 import { noul, toJson, type EntryType, type JsonValue, type JudgmentPort, type JudgmentResult, type NoulQuestion, type NoulResponse } from '../port/types.ts';
 import { assertBand, type Outcome, type YesNoBand } from '../readings/bands.ts';
 import { readYesNo, type YesNoReading } from '../readings/readings.ts';
-import { JudgmentContextLimitError, JudgmentError } from '../port/errors.ts';
+import { isTooLongToRead, JudgmentError } from '../port/errors.ts';
 import { askAs, recordAction, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
 import { hashState } from '../log/types.ts';
 
@@ -203,7 +203,7 @@ export function defineJudge(spec: JudgeSpec): Judge {
         }
         catch (error) {
           const entries = Object.entries(questions);
-          if (!(error instanceof JudgmentContextLimitError) || !spec.partitionOnContextLimit || entries.length < 2) throw error;
+          if (!isTooLongToRead(error) || !spec.partitionOnContextLimit || entries.length < 2) throw error;
           const middle = Math.ceil(entries.length / 2);
           const first = await read(Object.fromEntries(entries.slice(0, middle)));
           const rest = await read(Object.fromEntries(entries.slice(middle)));

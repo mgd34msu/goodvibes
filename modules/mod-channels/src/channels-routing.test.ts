@@ -461,19 +461,21 @@ describe('mod-channels', () => {
       expect(() => mgr.ingestWhatsAppWebhook(waDisabled.id, waPayload, waSig)).toThrow(/disabled/i);
 
       // 4. pollTelegramUpdates catches duplicate-message errors so durable offset still advances past duplicates
-      const tgCh = mgr.upsertProfile({ kind: 'telegram', label: 'Owner TG', target: '999' });
-      const p1 = await mgr.pollTelegramUpdates(tgCh.id);
+      const mgrTg = new ChannelManager(db, undefined, undefined, { secretResolver: (k) => secrets[k], fetchImpl: fakeFetch });
+      const tgCh = mgrTg.upsertProfile({ kind: 'telegram', label: 'Owner TG', target: '999' });
+      const p1 = await mgrTg.pollTelegramUpdates(tgCh.id);
       expect(p1.length).toBe(1);
-      expect(mgr.offsets.getOffset(tgCh.id)).toBe(101);
+      expect(mgrTg.offsets.getOffset(tgCh.id)).toBe(101);
       // Replay update_id 100 along with new update_id 101 -> dup 100 skipped cleanly, 101 ingested, offset advances to 102!
       tgUpdatesResponse = [
         { update_id: 100, message: { chat: { id: 999 }, from: { id: 999, username: 'owner' }, text: 'First msg' } },
         { update_id: 101, message: { chat: { id: 999 }, from: { id: 999, username: 'owner' }, text: 'Second msg' } },
       ];
-      const p2 = await mgr.pollTelegramUpdates(tgCh.id);
+      const p2 = await mgrTg.pollTelegramUpdates(tgCh.id);
       expect(p2.length).toBe(1);
       expect(p2[0]?.content).toBe('Second msg');
-      expect(mgr.offsets.getOffset(tgCh.id)).toBe(102);
+      expect(mgrTg.offsets.getOffset(tgCh.id)).toBe(102);
+      mgrTg.dispose();
 
       // 5. Failed startSlackSocketMode does NOT register stale client; stop RPCs exist and work cleanly
       const mgrWs = new ChannelManager(db, undefined, undefined, {
@@ -1403,6 +1405,11 @@ describe('mod-channels', () => {
       const taintLedger = new UntrustedContentLedger();
       const dispatchedInbound: ChannelInboundMessage[] = [];
       const offeredReplies: string[] = [];
+      const setup = new ChannelManager(db);
+      const ch = setup.upsertProfile({ kind: 'telegram', label: 'Owner R20', target: '900' });
+      // Stopped by hand, so that only the poll below asks Telegram.
+      setup.stopTelegramPolling(ch.id);
+      setup.dispose();
 
       const mod = createChannelsModule(db, exposure, undefined, {
         taintLedger,
@@ -1438,12 +1445,6 @@ describe('mod-channels', () => {
         },
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
-
-      const ch = (await rpcs.get('channels.upsertProfile')!({
-        kind: 'telegram',
-        label: 'Owner R20',
-        target: '900',
-      })) as { id: string };
 
       const pollRes = (await rpcs.get('channels.pollTelegram')!({
         channelId: ch.id,

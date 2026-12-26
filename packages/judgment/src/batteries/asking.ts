@@ -1,4 +1,5 @@
 import { toJson, type DecisionContext, type EntryType, type JudgmentPort, type JudgmentRequest, type JudgmentResult, type Questions } from '../port/types.ts';
+import { askWithinLimits, type ShorterState } from '../port/long-state.ts';
 import type { PatternHeader } from './decision.ts';
 
 export type { PatternHeader } from './decision.ts';
@@ -40,8 +41,9 @@ export interface CallOptions {
   readonly site?: string;
   /** The calibration fixture the call runs, recorded in the decision log. */
   readonly fixture?: string;
+  /** For a state that can be longer than a decision model reads at once. Without it, such a call fails. */
+  readonly shorter?: ShorterState | undefined;
 }
-
 
 /** A call's decision log entry, when the port keeps a log. */
 type DecisionIdOf = JudgmentResult<Questions>['decisionId'];
@@ -93,7 +95,7 @@ export function askAs<const Q extends Questions>(
   questions: Q,
   options: CallOptions & Pick<DecisionContext, 'commitments'> = {},
 ): Promise<JudgmentResult<Q>> {
-  return port.ask({
+  const request: JudgmentRequest<Q> = {
     state,
     questions,
     ...sharedContextFor(header, Object.keys(questions)),
@@ -103,7 +105,8 @@ export function askAs<const Q extends Questions>(
     ...(options.beforeAsyncAttempt === undefined ? {} : { beforeAsyncAttempt: options.beforeAsyncAttempt }),
     ...(options.onRetry === undefined ? {} : { onRetry: options.onRetry }),
     context: contextFor(header, pattern, options),
-  });
+  };
+  return options.shorter === undefined ? port.ask(request) : askWithinLimits(port, request, options.shorter);
 }
 
 /**

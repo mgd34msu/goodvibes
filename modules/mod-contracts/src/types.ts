@@ -6,7 +6,7 @@ import type {
   WorkspaceArtifactProof,
 } from './evidence.ts';
 
-export type ContractStatus = 'draft' | 'running' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+export type ContractStatus = 'draft' | 'running' | 'stopped' | 'verifying' | 'completed' | 'failed' | 'cancelled';
 export type ContractTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
 export interface StructuredCriterion {
@@ -503,16 +503,17 @@ export function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): C
   );
 }
 
+export function sanitizeAttemptsForPeer(attempts: readonly ContractAttemptRecord[]): ContractAttemptRecord[] {
+  const ctx = buildHostExportRedactionContext();
+  return attempts.map(({ worktreePath: _wt, ...rest }) => redactValue(rest, 'export', ctx) as ContractAttemptRecord);
+}
+
 export function sanitizeContractDetailForPeer(detail: ContractDetailBundle): ContractDetailBundle {
   const ctx = buildHostExportRedactionContext();
-  const sanitizedAttempts: ContractAttemptRecord[] = detail.attempts.map((att) => {
-    const { worktreePath: _wt, ...rest } = att;
-    return redactValue(rest, 'export', ctx) as ContractAttemptRecord;
-  });
   return {
     contract: redactValue(detail.contract, 'export', ctx) as WorkContractRecord,
     tasks: redactValue(detail.tasks, 'export', ctx) as ContractTaskRecord[],
-    attempts: sanitizedAttempts,
+    attempts: sanitizeAttemptsForPeer(detail.attempts),
     checks: redactValue(detail.checks, 'export', ctx) as ContractCheckReceipt[],
     amendments: redactValue(detail.amendments, 'export', ctx) as ContractAmendmentRecord[],
     proofs: sanitizeProofsForPeer(detail.proofs),

@@ -18,17 +18,6 @@ export function fileText(bytes: Uint8Array, type = ''): string | undefined {
   }
 }
 
-/** The kinds of picture every provider reads, told by how they begin: the type a file is sent with can be wrong. */
-export function pictureType(bytes: Uint8Array): string | undefined {
-  const holds = (at: number, ...codes: number[]): boolean => codes.every((code, i) => bytes[at + i] === code);
-  if (holds(0, 0x89, 0x50, 0x4e, 0x47)) return 'image/png';
-  if (holds(0, 0xff, 0xd8, 0xff)) return 'image/jpeg';
-  if (holds(0, 0x47, 0x49, 0x46, 0x38)) return 'image/gif';
-  // RIFF…WEBP
-  if (holds(0, 0x52, 0x49, 0x46, 0x46) && holds(8, 0x57, 0x45, 0x42, 0x50)) return 'image/webp';
-  return undefined;
-}
-
 export function fileSizeText(bytes: number): string {
   if (bytes < 1_024) return `${bytes} bytes`;
   if (bytes < 1_024 * 1_024) return `${Math.round(bytes / 1_024)} KB`;

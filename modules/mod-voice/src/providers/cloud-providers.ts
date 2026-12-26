@@ -5,10 +5,14 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { wavHeader } from '../capture/noise-suppression.ts';
 
 export type CloudVoiceFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
+/** Sound that is not compressed takes about ten times the room. */
+export const MAX_WAV_BYTES = 16 * 1024 * 1024;
+const GEMINI_SAMPLE_RATE = 24_000;
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_GOOGLE_TTS_JSON_BYTES = Math.ceil((MAX_AUDIO_BYTES * 4) / 3) + MAX_JSON_BYTES;
 const MAX_CLOUD_AUDIO_B64_CHARS = 5_500_000;
@@ -49,7 +53,8 @@ export function sanitizeTtsResponseMimeType(raw: string | null | undefined, fall
 
 function validateStrictBase64Audio(raw: string, label: string, maxDecodedBytes = MAX_AUDIO_BYTES): string {
   const clean = raw.replace(/\s+/g, '');
-  if (!clean || clean.length > MAX_CLOUD_AUDIO_B64_CHARS || clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
+  const maxChars = Math.max(MAX_CLOUD_AUDIO_B64_CHARS, Math.ceil((maxDecodedBytes * 4) / 3) + 4);
+  if (!clean || clean.length > maxChars || clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
     throw new Error(`${label} returned or received malformed base64 audio`);
   }
   const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
@@ -227,7 +232,7 @@ export async function synthesizeElevenLabs(params: {
         },
         body: JSON.stringify({
           text: params.text,
-          model_id: params.modelId ?? 'eleven_turbo_v2_5',
+          model_id: params.modelId ?? 'eleven_flash_v2_5',
         }),
         signal: buildVoiceSignal(params.signal),
       },
@@ -361,6 +366,64 @@ export async function synthesizeGoogleCloud(params: {
     }
     const cleanB64 = validateStrictBase64Audio(audioContent, 'Google Cloud TTS', MAX_AUDIO_BYTES);
     return { mimeType: 'audio/mpeg', audioBase64: cleanB64 };
+  } catch (err) {
+    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
+  }
+}
+
+/** The pieces of sound in an answer of the Gemini API: `{ steps: [{ type: 'model_output', content: [{ type: 'audio', data }] }] }`. */
+function geminiSound(answer: unknown): string[] {
+  const listAt = (raw: unknown, name: string): readonly unknown[] => {
+    const value = raw && typeof raw === 'object' ? Object.entries(raw).find(([key]) => key === name)?.[1] : undefined;
+    return Array.isArray(value) ? value : [];
+  };
+  return listAt(answer, 'steps').flatMap((step) => listAt(step, 'content')).flatMap((item) =>
+    item && typeof item === 'object' && 'type' in item && item.type === 'audio' && 'data' in item && typeof item.data === 'string' ? [item.data] : []);
+}
+
+/**
+ * Reads aloud with a voice of Gemini, for the languages Google Cloud has no voice for. It takes the language from the text.
+ * Inside Google Cloud the same voices don't go with a plain API key.
+ */
+export async function synthesizeGemini(params: {
+  readonly apiKey: string;
+  readonly model: string;
+  readonly text: string;
+  readonly fetchImpl?: CloudVoiceFetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google API key');
+  try {
+    const resp = await cloudVoicePost(
+      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      params.fetchImpl ?? fetch,
+      params.dnsLookupFn,
+      {
+        headers: { 'x-goog-api-key': apiKey, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: params.model,
+          input: [{ type: 'user_input', content: [{ type: 'text', text: params.text }] }],
+          response_format: { type: 'audio' },
+          generation_config: { speech_config: [{ voice: 'Kore' }] },
+          store: false,
+        }),
+        signal: buildVoiceSignal(params.signal),
+      },
+    );
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Google Gemini TTS failed: HTTP ${resp.status}`);
+    }
+    const bytes = await readBoundedBytesStrict(resp, Math.ceil((MAX_WAV_BYTES * 4) / 3) + MAX_JSON_BYTES, 'Google Gemini TTS response');
+    const sound = geminiSound(JSON.parse(new TextDecoder().decode(bytes))).at(-1);
+    if (!sound) throw new Error('Google Gemini TTS returned no sound');
+    const audio = Buffer.from(validateStrictBase64Audio(sound, 'Google Gemini TTS', MAX_WAV_BYTES), 'base64');
+    const isWav = audio.toString('latin1', 0, 4) === 'RIFF';
+    return {
+      mimeType: 'audio/wav',
+      audioBase64: (isWav ? audio : Buffer.concat([wavHeader(audio.length, GEMINI_SAMPLE_RATE), audio])).toString('base64'),
+    };
   } catch (err) {
     throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }

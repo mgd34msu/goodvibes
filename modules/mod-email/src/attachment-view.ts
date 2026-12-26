@@ -1,4 +1,5 @@
-import { fileSizeText, fileText, pictureType, textPiece } from '@goodvibes/contracts';
+import { fileSizeText, fileText, textPiece } from '@goodvibes/contracts';
+import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import type { EmailTransportOptions } from './headers-and-attachments.ts';
 
 export interface OpenedFile {
@@ -19,7 +20,7 @@ export async function attachmentView(
   officeText: EmailTransportOptions['officeText'],
 ): Promise<{ readonly output: string; readonly images?: ReadonlyArray<{ readonly mimeType: string; readonly dataBase64: string; readonly path: string }> }> {
   const head = `${filename} (${contentType}, ${fileSizeText(bytes.length)})`;
-  const seen = pictureType(bytes) ?? (bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf' : undefined);
+  const seen = mediaTypeOf(bytes);
   if (seen && bytes.length <= MAX_SHOWN_BYTES) {
     return { output: head, images: [{ mimeType: seen, dataBase64: bytes.toString('base64'), path: filename }] };
   }

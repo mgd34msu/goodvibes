@@ -237,8 +237,9 @@ class MiniElement extends MiniNode {
   set type(v: string) { this.attrs.set('type', v); }
   get name(): string { return this.attrs.get('name') ?? ''; }
   set name(v: string) { this.attrs.set('name', v); }
-  get srcdoc(): string { return this.attrs.get('srcdoc') ?? ''; }
-  set srcdoc(v: string) { this.attrs.set('srcdoc', String(v)); }
+  /** What the web app gave the frame's own page (`takeFramePage`). */
+  framePage = '';
+  framePort: MessagePort | undefined;
 
   setAttribute(k: string, v: string): void {
     const lk = k.toLowerCase();
@@ -376,6 +377,21 @@ function clickElement(el: MiniElement): void {
       currentTarget: el,
     });
   }
+}
+
+/** Stands in for `public/frame.htm`: says that it is there and takes the page that the web app gives it. */
+async function takeFramePage(win: MiniWindow, iframe: MiniElement): Promise<void> {
+  const frameWindow = {
+    postMessage: (said: { readonly framePage: string }, _to: string, ports: readonly MessagePort[]) => {
+      iframe.framePage = said.framePage;
+      iframe.framePort = ports[0];
+    },
+  };
+  iframe.contentWindow = frameWindow;
+  await act(async () => {
+    win.dispatchEvent(new MiniEvent('message', { origin: 'null', source: frameWindow, data: { framePageReady: true } }));
+    await flushMicrotasks();
+  });
 }
 
 function changeInput(el: MiniElement, value: string): void {
@@ -576,15 +592,7 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
     expect(html).toContain('Apply Config');
     expect(html).toContain('data-plugin-panel-actions="2"');
 
-    // Opaque-origin sandboxed iframe: strictly `allow-scripts`, NEVER `allow-forms`, `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or raw `uiHtml`!
-    expect(html).toContain('data-plugin-panel-iframe="ops-suite:dashboard"');
-    expect(html).toContain('sandbox="allow-scripts"');
-    expect(html).not.toContain('allow-forms');
-    expect(html).not.toContain('allow-same-origin');
-    expect(html).not.toContain('allow-top-navigation');
-    expect(html).not.toContain('allow-popups');
-    expect(html).toContain('src="http://127.0.0.1:4878/api/plugins/panel-html/ops-suite/dashboard"');
-    expect(html).not.toContain('srcdoc=');
+    // The raw `uiHtml` never stands in the web app's own page.
     expect(html).not.toContain('window.pwned');
     expect(html).not.toContain('Custom Frame');
 
@@ -593,7 +601,7 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
     expect(rendererSrc).not.toContain('dangerouslySetInnerHTML');
   });
 
-  test('srcDoc plugin view locks sandbox strictly to allow-scripts, injects strict meta CSP, and immediately revokes frame on pagehide/beforeunload beacon', async () => {
+  test('fetched plugin view locks sandbox strictly to allow-scripts, injects strict meta CSP, and closes the frame when its page is left', async () => {
     const { rootEl, win } = installMiniDom();
     const prevFetch = globalThis.fetch;
     globalThis.fetch = Object.assign(
@@ -624,40 +632,21 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
         await flushMicrotasks();
       });
 
-      const iframe = rootEl.querySelector('iframe');
+      const iframe = rootEl.querySelector('iframe')!;
       expect(iframe).not.toBeNull();
-      expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts');
-      expect(iframe?.srcdoc).toContain('<meta http-equiv="Content-Security-Policy"');
-      expect(iframe?.srcdoc).toContain("form-action 'none'");
-      expect(iframe?.srcdoc).toContain("connect-src 'none'");
-      expect(iframe?.srcdoc).toContain("frame-src 'none'");
-      expect(iframe?.srcdoc).toContain("base-uri 'none'");
-      expect(iframe?.srcdoc).toContain('img-src data:');
+      expect(iframe.getAttribute('sandbox')).toBe('allow-scripts');
+      await takeFramePage(win, iframe);
+      expect(iframe.framePage).toContain('<meta http-equiv="Content-Security-Policy"');
+      expect(iframe.framePage).toContain("form-action 'none'");
+      expect(iframe.framePage).toContain("connect-src 'none'");
+      expect(iframe.framePage).toContain("frame-src 'none'");
+      expect(iframe.framePage).toContain("base-uri 'none'");
+      expect(iframe.framePage).toContain('img-src data:');
 
-      const tokenMatch = /__gvMcpFrameUnloading:"([0-9a-f]{64})"/.exec(iframe?.srcdoc ?? '');
-      expect(tokenMatch?.[1]).toBeTruthy();
-      const activeToken = tokenMatch![1]!;
-      const fakeFrameWin = { postMessage: () => {} };
-      iframe!.contentWindow = fakeFrameWin;
-
-      // Spoofed token does not tear down the frame
+      // The frame goes when the page says that it is left, before anything else is shown in it.
       await act(async () => {
-        win.dispatchEvent(new MiniEvent('message', {
-          origin: 'null',
-          source: fakeFrameWin,
-          data: { __gvMcpFrameUnloading: 'wrong-token' },
-        }));
-        await flushMicrotasks();
-      });
-      expect(rootEl.querySelector('iframe')).not.toBeNull();
-
-      // Authentic capture-phase unload beacon immediately tears down iframe before navigation completes
-      await act(async () => {
-        win.dispatchEvent(new MiniEvent('message', {
-          origin: 'null',
-          source: fakeFrameWin,
-          data: { __gvMcpFrameUnloading: activeToken },
-        }));
+        iframe.framePort!.postMessage('left');
+        await new Promise<void>((resolve) => { setImmediate(() => { setImmediate(resolve); }); });
         await flushMicrotasks();
       });
       expect(rootEl.querySelector('iframe')).toBeNull();
@@ -699,7 +688,6 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
     expect(buildPluginPanelHtmlUrl('javascript:alert(1)', 'a/b', 'c:d')).toBe(
       '/api/plugins/panel-html/a%2Fb/c%3Ad',
     );
-    expect(html).toContain('src="/api/plugins/panel-html/evil-plugin/xss-panel"');
     expect(html).not.toContain('javascript:');
   });
 

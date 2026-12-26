@@ -2,7 +2,8 @@ import { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, FileCode2, FolderOpen, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
-import { isDesktopShell, openWorkspaceFile, revealInFileManager } from '../lib/desktop-bridge.ts';
+import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
+import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import {
   decodeBase64Bytes,
   detectDocumentKind,

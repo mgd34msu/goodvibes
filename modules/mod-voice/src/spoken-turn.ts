@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spokenText } from '@goodvibes/contracts';
+import { NoVoiceError } from './providers/voices.ts';
 
 /**
  * Streaming spoken-turn pipeline lifted from v3 `platform/voice/spoken-turn/`:
@@ -94,7 +95,8 @@ export class TtsTextChunker {
 
   private extractChunks(final: boolean): string[] {
     const chunks: string[] = [];
-    const sentenceRe = final ? /[.!?](?:\s+|$)/ : /[.!?]\s+/;
+    // A blank line ends a piece too: what follows "Here is the translation:" may be in another language.
+    const sentenceRe = final ? /[.!?](?:\s+|$)|\n\s*\n/ : /[.!?]\s+|\n\s*\n/;
     while (true) {
       const match = sentenceRe.exec(this.buffer);
       if (match) {
@@ -166,6 +168,15 @@ export interface StreamingVoiceSession {
   readonly chunks: readonly SpokenAudioChunk[];
   /** Pieces of the text the speech service failed at. They are missing in `chunks`. */
   readonly failedChunks: number;
+  /** Pieces in a language no speech service that is set up has a voice for. They are missing in `chunks` as well. */
+  readonly withoutVoice: readonly UnspokenPiece[];
+}
+
+export interface UnspokenPiece {
+  readonly index: number;
+  readonly text: string;
+  /** By its name: "Persian". */
+  readonly language: string;
 }
 
 export interface SpokenTurnStatus {
@@ -211,6 +222,7 @@ interface InternalSpokenSession {
   finishing: boolean;
   nextIndex: number;
   failedChunks: number;
+  readonly withoutVoice: UnspokenPiece[];
   totalChars: number;
   bufferedAudioBytes: number;
   lastActivityAt: number;
@@ -321,6 +333,7 @@ export class StreamingVoiceSessionManager {
       finishing: false,
       nextIndex: 0,
       failedChunks: 0,
+      withoutVoice: [],
       totalChars: 0,
       bufferedAudioBytes: 0,
       lastActivityAt: now,
@@ -390,9 +403,22 @@ export class StreamingVoiceSessionManager {
     s.chunks.sort((a, b) => a.index - b.index);
   }
 
-  private speakPiece(s: InternalSpokenSession, text: string): ReturnType<ChunkSynthesizerFn> {
+  private queuePiece(s: InternalSpokenSession, text: string): void {
+    const index = s.nextIndex++;
     s.message = `${s.message} ${text}`.trimStart().slice(-MAX_MESSAGE_CHARS);
-    return this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language });
+    const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language })
+      .then((res) => {
+        this.bufferChunkOrFail(s, index, text, res);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof NoVoiceError) s.withoutVoice.push({ index, text, language: err.language });
+        else s.failedChunks += 1;
+      })
+      .finally(() => {
+        const pos = s.pending.indexOf(task);
+        if (pos !== -1) s.pending.splice(pos, 1);
+      });
+    s.pending.push(task);
   }
 
   async pushDelta(sessionId: string, delta: string): Promise<number> {
@@ -439,18 +465,8 @@ export class StreamingVoiceSessionManager {
           this.abortSession(s, err.message);
           throw err;
         }
-        const idx = s.nextIndex++;
         queued += 1;
-        const task = this.speakPiece(s, text)
-          .then((res) => {
-            this.bufferChunkOrFail(s, idx, text, res);
-          })
-          .catch(() => { s.failedChunks += 1; })
-          .finally(() => {
-            const pos = s.pending.indexOf(task);
-            if (pos !== -1) s.pending.splice(pos, 1);
-          });
-        s.pending.push(task);
+        this.queuePiece(s, text);
       }
       if (s.bufferError) throw s.bufferError;
       return queued;
@@ -501,17 +517,7 @@ export class StreamingVoiceSessionManager {
             this.abortSession(s, err.message);
             break;
           }
-          const idx = s.nextIndex++;
-          const task = this.speakPiece(s, text)
-            .then((res) => {
-              this.bufferChunkOrFail(s, idx, text, res);
-            })
-            .catch(() => { s.failedChunks += 1; })
-            .finally(() => {
-              const pos = s.pending.indexOf(task);
-              if (pos !== -1) s.pending.splice(pos, 1);
-            });
-          s.pending.push(task);
+          this.queuePiece(s, text);
         }
       }
       await Promise.allSettled(s.pending);
@@ -522,6 +528,7 @@ export class StreamingVoiceSessionManager {
         interrupted: s.interrupted,
         chunks: [...s.chunks],
         failedChunks: s.failedChunks,
+        withoutVoice: s.withoutVoice.sort((a, b) => a.index - b.index),
       };
     } finally {
       this.releaseSessionChunks(s);

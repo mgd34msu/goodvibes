@@ -280,6 +280,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'email.attachments.get': 'ui',
   'email.attachments.list': 'agent',
   'email.attachments.pdf': 'ui',
+  'email.attachments.picture': 'ui',
   'email.diagnoseRefusal': 'agent',
   'email.drafts.delete': 'agent',
   'email.drafts.save': 'agent',

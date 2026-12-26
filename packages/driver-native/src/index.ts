@@ -826,6 +826,8 @@ export class NativeAgentDriver implements AgentDriver {
 
     let lastWarmEndpoint: { ep: NativeProviderEndpoint; model: string } | null = null;
     let lastAnswering: string | undefined;
+    /** The models that answered since another one was chosen. Of those that take over for it, each is new only once. */
+    const answeredFor = { chosen: undefined as string | undefined, models: new Set<string>() };
     // Always instantiate the lightweight PromptCacheWarmer (allocates zero timers when `enabled: false`)
     // so toggling `promptCache.warming.enabled` from false -> true or updating `budgetAlertUsd` activates
     // live warming on already-running sessions immediately.
@@ -1251,8 +1253,13 @@ export class NativeAgentDriver implements AgentDriver {
         };
 
         const modelBefore = callbacks.lastModel ?? lastAnswering;
+        if (answeredFor.chosen !== activeModel) {
+          answeredFor.chosen = activeModel;
+          answeredFor.models.clear();
+        }
         const isNewModel = (mdl: string): boolean =>
-          modelBefore !== undefined && mdl !== modelBefore && !(activeModel === modelBefore && expandedActive.includes(mdl));
+          modelBefore !== undefined && mdl !== modelBefore && !answeredFor.models.has(mdl)
+            && !(activeModel === modelBefore && expandedActive.includes(mdl));
         const saidNotes = new Set<string>();
         const sayNote = (note: string): void => {
           if (saidNotes.has(note)) return;
@@ -1391,6 +1398,7 @@ export class NativeAgentDriver implements AgentDriver {
               }
               if (status < 200 || status >= 300) return;
               lastAnswering = mdl;
+              answeredFor.models.add(mdl);
               // What another form of the files would have left out is not said.
               for (const note of notesOnFiles) sayNote(note);
             },

@@ -10,7 +10,7 @@ import {
   unrefTimer,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { hasSignInName, normalizeAlias } from './alias.ts';
+import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
@@ -1031,7 +1031,7 @@ export class KnowledgeGraphStore {
     readonly signal?: AbortSignal | undefined;
   }): Promise<{
     readonly resolved: boolean;
-    readonly via: 'alias-table' | 'exact-title' | 'system-one' | 'none';
+    readonly via: 'alias-table' | 'exact-title' | 'without-signs' | 'system-one' | 'none';
     readonly node?: KnowledgeNode | undefined;
     readonly confidence: number;
   }> {
@@ -1059,7 +1059,11 @@ export class KnowledgeGraphStore {
         || (normalizeAlias(c.slug) === norm && !(hasSignInName(c.title) && c.slug === toSlug(c.title))));
     if (exact) return { resolved: true, via: 'exact-title', node: exact, confidence: 1 };
 
-    // 3. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline
+    // 3. The name but for its signs, when that is the name of one entry only
+    const meant = this.nodeNamedWithoutSigns(norm, space);
+    if (meant) return { resolved: true, via: 'without-signs', node: meant, confidence: 1 };
+
+    // 4. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline
     if (input.judgmentPort) {
       const pool = candidates.length > 0 ? candidates : this.search('', space, 12);
       const deadlineMs = Date.now() + RESOLVE_ALIAS_TOTAL_BUDGET_MS;
@@ -1107,6 +1111,23 @@ export class KnowledgeGraphStore {
     }
 
     return { resolved: false, via: 'none', confidence: 0 };
+  }
+
+  private nodeNamedWithoutSigns(norm: string, space: string): KnowledgeNode | undefined {
+    const ids = new Set<string>();
+    for (const { id, title } of this.db.query<{ id: string; title: string }, [string]>(
+      'SELECT id, title FROM mod_knowledge_nodes WHERE space = ?',
+    ).iterate(space)) {
+      if (isSameWithoutSigns(norm, normalizeAlias(title))) ids.add(id);
+    }
+    for (const { id, alias } of this.db.query<{ id: string; alias: string }, [string]>(
+      'SELECT canonical_node_id AS id, alias_norm AS alias FROM mod_knowledge_aliases WHERE space = ?',
+    ).iterate(space)) {
+      if (isSameWithoutSigns(norm, alias)) ids.add(id);
+    }
+    const [id, ...others] = ids;
+    const node = id === undefined || others.length > 0 ? undefined : this.getNode(id)?.node;
+    return node?.space === space ? node : undefined;
   }
 
   // -------------------------------------------------------------------------

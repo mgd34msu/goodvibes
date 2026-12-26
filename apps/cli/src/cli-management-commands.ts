@@ -33,6 +33,7 @@ import {
   keyHoldLine,
   modelSettingKey,
   programVersionLine,
+  readListPage,
   type AutonomyLevel,
   type EventEnvelope,
   type KeyHold,
@@ -833,8 +834,14 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes work show <contractId>', parsed.output, out, errOut);
       }
       await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
-      const res = await client.call('contracts.detail', { contractId: parsed.subArgs[1] });
-      out(`${JSON.stringify(res, null, 2)}\n`);
+      const contractId = parsed.subArgs[1];
+      const { nextAttempts, attempts, ...about } = await client.call<{ attempts: ReadonlyArray<{ id: string }>; nextAttempts?: string }>('contracts.detail', { contractId });
+      const { items: all } = await readListPage(undefined, async (cursor) => {
+        if (!cursor) return { items: attempts, nextCursor: nextAttempts };
+        const page = await client.call<{ attempts: typeof attempts; nextCursor?: string }>('contracts.attempts.list', { contractId, cursor });
+        return { items: page.attempts, nextCursor: page.nextCursor };
+      }, ({ id }) => id);
+      out(`${JSON.stringify({ ...about, attempts: all }, null, 2)}\n`);
       return 0;
     }
     if (sub === 'create') {
@@ -851,8 +858,11 @@ export async function handleDaemonManagementCommand(input: {
       return emitUsageError(`Unknown work subcommand "${sub}". Usage: goodvibes work [list|show <contractId>|create <title> <goal>]`, parsed.output, out, errOut);
     }
     await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
-    const res = await client.call('contracts.list', {});
-    out(`${JSON.stringify(res, null, 2)}\n`);
+    const { items: contracts } = await readListPage(undefined, async (cursor) => {
+      const page = await client.call<{ contracts: ReadonlyArray<{ id: string }>; nextCursor?: string }>('contracts.list', cursor ? { cursor } : {});
+      return { items: page.contracts, nextCursor: page.nextCursor };
+    }, ({ id }) => id);
+    out(`${JSON.stringify({ contracts }, null, 2)}\n`);
     return 0;
   }
 

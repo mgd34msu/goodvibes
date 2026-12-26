@@ -355,6 +355,7 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
     ...(inner.revision ? { revision: () => inner.revision!() } : {}),
     ...(inner.health ? { health: () => inner.health!() } : {}),
     ...(inner.callLimitMs === undefined ? {} : { callLimitMs: inner.callLimitMs }),
+    ...(inner.takes === undefined ? {} : { takes: inner.takes }),
     ...(inner.calibratedBands === undefined ? {} : { calibratedBands: inner.calibratedBands }),
     recorder: {
       recordReadings: (id, readings) => note(id, { kind: 'readings', readings }),

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { ArrowUpRight, Check, Pencil, RotateCcw, Square, Trash2, X } from 'lucide-react';
-import type { DesktopScreenshotResult } from '../lib/desktop-bridge.ts';
+import type { DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 
 export type AnnotatorTool = 'pen' | 'rect' | 'arrow';

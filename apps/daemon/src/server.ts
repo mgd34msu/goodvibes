@@ -747,6 +747,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      shareSignIns: {
+        restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
+        forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
+      },
       isUserPrincipalActive: (uid, ep, opts) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep, opts) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({

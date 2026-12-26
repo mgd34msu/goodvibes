@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   ExternalLink,
@@ -32,6 +32,7 @@ import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, r
 import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
   extractPreviewTargetPort,

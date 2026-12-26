@@ -1,7 +1,8 @@
 /** How the service does: what it runs with, who is connected, how fast it answers and which providers it leaves alone. */
-import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, useEffect, useState, type ReactNode } from 'react';
 import { Activity, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { lazy } from '../lib/lazy-part.ts';
 import { useReadings } from '../lib/readings.ts';
 import { ReadingLine } from './ReadingLine.tsx';
 

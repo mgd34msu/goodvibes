@@ -1,6 +1,8 @@
 /** The messaging channels, as the apps show and change them. */
 import type { ProgramRpcCall } from './program-models.ts';
 import { isRefused } from './rpc-error.ts';
+import { filledIn, type AccessField } from './sign-in-fields.ts';
+import { storeKeys } from './stored-keys.ts';
 
 export interface MessagingChannel {
   readonly id: string;
@@ -25,10 +27,188 @@ export interface MessagingChannel {
   readonly accountCode?: string | undefined;
 }
 
+/** A messaging service, and what a channel of it leads to. */
+export interface ChannelKind {
+  readonly name: string;
+  readonly target: string;
+  readonly example: string;
+  /** What has to be there for it, in whole sentences. */
+  readonly help: string;
+}
+
+/** By the `kind` of a channel, in the order they are offered. */
+export const CHANNEL_KINDS: Readonly<Record<string, ChannelKind>> = {
+  webhook: { name: 'Webhook', target: 'Address', example: 'https://example.com/hook', help: 'GoodVibes only sends there.' },
+  slack: {
+    name: 'Slack',
+    target: 'Channel ID',
+    example: 'C0123456789',
+    help: 'It uses the sign-in for Slack. With an address at hooks.slack.com GoodVibes only sends.',
+  },
+  discord: {
+    name: 'Discord',
+    target: 'Channel ID',
+    example: '123456789',
+    help: 'It uses the sign-in for Discord. With the address of a webhook GoodVibes only sends.',
+  },
+  telegram: {
+    name: 'Telegram',
+    target: 'Chat ID',
+    example: '123456789',
+    help: 'It uses the sign-in for Telegram. In a group, only the accounts you add can write to GoodVibes.',
+  },
+  whatsapp: {
+    name: 'WhatsApp',
+    target: 'ID of the phone number, and your number',
+    example: '1234567890:15551234567',
+    help: `The ID is the one WhatsApp Business gives the number. With * for your number, several accounts can write. It uses the sign-in for WhatsApp.`,
+  },
+  ntfy: {
+    name: 'ntfy',
+    target: 'Address of the topic',
+    example: 'https://ntfy.sh/my-topic',
+    help: 'A topic that needs a sign-in uses the one for ntfy.',
+  },
+  homeassistant: {
+    name: 'Home Assistant',
+    target: 'Notify service',
+    example: 'notify.mobile_app_phone',
+    help: 'Or persistent_notification, which shows it in Home Assistant itself.',
+  },
+  matrix: {
+    name: 'Matrix',
+    target: 'Server and room',
+    example: 'https://server|!room',
+    help: 'Matrix shows the ID of a room in the settings of the room. All of it belongs here, such as !abc:example.com. It uses the sign-in for Matrix.',
+  },
+  teams: { name: 'Microsoft Teams', target: 'Address of the incoming webhook', example: 'https://…', help: 'Teams shows it where you add the webhook.' },
+  mattermost: {
+    name: 'Mattermost',
+    target: 'Server and channel ID',
+    example: 'https://server|channel',
+    help: 'It uses the sign-in for Mattermost. With the address of an incoming webhook GoodVibes only sends.',
+  },
+  irc: {
+    name: 'IRC',
+    target: 'Server and channel',
+    example: 'ircs://server:6697/#room',
+    help: 'Only with encryption, so the address begins with ircs://. A server that wants a password uses the sign-in for IRC.',
+  },
+};
+
+export const channelKindName = (kind: string): string => CHANNEL_KINDS[kind]?.name ?? kind;
+
+/** Where a channel leads to, as it is shown: the service puts a mark where it leaves out what others could write there with. */
+export const channelAddress = (target: string): string => target.replace(/\[REDACTED(?:_[A-Z]+)*\]/g, '…');
+
+/** The calls that begin and end listening to a channel. */
 export interface ChannelListener {
   readonly start: string;
   readonly stop: string;
   readonly label: string;
+}
+
+/** A service whose channels need a sign-in of its own, by the kind of the channel. */
+export interface ChannelSignIn {
+  readonly kind: string;
+  readonly name: string;
+  readonly fields: readonly AccessField[];
+  /** Each field is stored under its `key`. Without it the channels save them, together with the server they are for. */
+  readonly isStoredByKey?: true | undefined;
+}
+
+/** What is saved with a server is only ever sent to that one. */
+export const CHANNEL_SIGN_INS: readonly ChannelSignIn[] = [
+  {
+    kind: 'slack',
+    name: 'Slack',
+    isStoredByKey: true,
+    fields: [
+      { key: 'SLACK_BOT_TOKEN', label: 'Bot token', isSecret: true, help: 'With it GoodVibes writes there. It begins with xoxb-.' },
+      { key: 'SLACK_APP_TOKEN', label: 'App-level token', isSecret: true, help: 'With it GoodVibes reads what is written. It begins with xapp-.' },
+      { key: 'SLACK_SIGNING_SECRET', label: 'Signing secret', isSecret: true, help: 'Only when Slack sends what is written by webhook.' },
+    ],
+  },
+  {
+    kind: 'discord',
+    name: 'Discord',
+    isStoredByKey: true,
+    fields: [{ key: 'DISCORD_BOT_TOKEN', label: 'Bot token', isSecret: true, help: 'Discord shows it once, under Bot in the settings of your app.' }],
+  },
+  {
+    kind: 'telegram',
+    name: 'Telegram',
+    isStoredByKey: true,
+    fields: [{ key: 'TELEGRAM_BOT_TOKEN', label: 'Bot token', isSecret: true, help: 'You get it from @BotFather in Telegram.' }],
+  },
+  {
+    kind: 'whatsapp',
+    name: 'WhatsApp',
+    fields: [
+      { key: 'whatsappAccessToken', label: 'Access token', isSecret: true },
+      { key: 'whatsappAppSecret', label: 'App secret', isSecret: true, help: 'GoodVibes knows by it that a message comes from WhatsApp.' },
+      { key: 'whatsappVerifyToken', label: 'Verify token', isSecret: true, help: 'The same as in the settings of the webhook at WhatsApp.' },
+    ],
+  },
+  {
+    kind: 'ntfy',
+    name: 'ntfy',
+    fields: [
+      { key: 'ntfyServerUrl', label: 'Server', help: 'As https://ntfy.sh, or your own.' },
+      { key: 'ntfyAccessToken', label: 'Access token', isSecret: true },
+    ],
+  },
+  {
+    kind: 'matrix',
+    name: 'Matrix',
+    fields: [
+      { key: 'matrixHomeserverUrl', label: 'Server', help: 'As https://matrix.example.com.' },
+      { key: 'matrixAccessToken', label: 'Access token', isSecret: true },
+    ],
+  },
+  {
+    kind: 'teams',
+    name: 'Microsoft Teams',
+    fields: [
+      { key: 'teamsServiceUrl', label: 'Server', help: 'As https://smba.trafficmanager.net.' },
+      { key: 'teamsBotToken', label: 'Bot token', isSecret: true },
+      { key: 'teamsWebhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when Teams sends webhooks to GoodVibes.' },
+    ],
+  },
+  {
+    kind: 'mattermost',
+    name: 'Mattermost',
+    fields: [
+      { key: 'mattermostServerUrl', label: 'Server', help: 'As https://chat.example.com.' },
+      { key: 'mattermostToken', label: 'Access token', isSecret: true },
+      { key: 'mattermostWebhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when Mattermost sends webhooks to GoodVibes.' },
+    ],
+  },
+  {
+    kind: 'irc',
+    name: 'IRC',
+    fields: [
+      { key: 'ircServerUrl', label: 'Server', help: 'As ircs://irc.example.com:6697.' },
+      { key: 'ircPassword', label: 'Password', isSecret: true },
+    ],
+  },
+];
+
+/**
+ * Saves what was typed; a field that is empty stays as it is saved. The answer says what still keeps it from being used,
+ * as a saved token that is for another server than the new one.
+ */
+export async function saveChannelSignIn(
+  call: ProgramRpcCall,
+  { isStoredByKey }: Pick<ChannelSignIn, 'isStoredByKey'>,
+  typed: Readonly<Record<string, string>>,
+): Promise<readonly string[]> {
+  if (isStoredByKey) {
+    await storeKeys(call, filledIn(typed));
+    return [];
+  }
+  const { problems = [] } = await call('channels.extended.configure', filledIn(typed)) as { readonly problems?: readonly string[] };
+  return problems;
 }
 
 /** How GoodVibes listens to a channel; missing where the service brings the messages by itself. */
@@ -55,7 +235,12 @@ export function typedAccountIds(kind: string, text: string): string[] {
 export async function changeChannel(
   call: ProgramRpcCall,
   channelId: string,
-  change: { readonly enabled?: boolean; readonly projectId?: string | null; readonly allowedSenderIds?: readonly string[] | null },
+  change: {
+    readonly enabled?: boolean;
+    readonly projectId?: string | null;
+    readonly allowedSenderIds?: readonly string[] | null;
+    readonly quarantineNonOwner?: boolean;
+  },
 ): Promise<void> {
   const { profiles } = await call('channels.listProfiles', {}) as { readonly profiles: readonly MessagingChannel[] };
   const now = profiles.find(({ id }) => id === channelId);
@@ -123,7 +308,7 @@ export async function undeliveredMessages(call: ProgramRpcCall, part: WaitingPar
     readonly items: readonly UndeliveredMessage[];
     readonly total?: number;
   };
-  return waitingMessages(items, total, channelId);
+  return waitingMessages(items.map((message) => ({ ...message, originalTarget: channelAddress(message.originalTarget) })), total, channelId);
 }
 
 /** Of one channel, or of all of them. `isFromBackup` takes only those of a backup, or only those of unknown senders. */

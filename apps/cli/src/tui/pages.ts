@@ -3,6 +3,7 @@
  * a row may open another page or a line to type in, and Esc goes back the way that was taken.
  */
 import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failure, saysAway } from './modals/notice.ts';
@@ -344,6 +345,9 @@ const CHANGES = {
   calendar: ({ calendarChanges }: ClientRuntimeState) => calendarChanges,
   dates: ({ occasionChanges }: ClientRuntimeState) => occasionChanges,
   machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
+  devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
+  board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
+  proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
 };
 export type ChangeKind = keyof typeof CHANGES;
 const CHANGE_KINDS = Object.keys(CHANGES) as ChangeKind[];
@@ -383,6 +387,9 @@ export function forgetAway(open: TuiSessionState['activeWorkspaceModal']): void 
   else if (open && 'statusNotice' in open && isLeftOver(open.statusNotice)) open.statusNotice = undefined;
 }
 
+/** More than fits into a row of the widest window. */
+const ROW_CHARS = 200;
+
 /** Something that is filled in on a page. */
 export interface Field {
   readonly id: string;
@@ -392,6 +399,8 @@ export interface Field {
   /** What stands there while it is empty. */
   readonly whenEmpty?: string | undefined;
   readonly isSecret?: boolean | undefined;
+  /** It may have several lines. */
+  readonly isLong?: boolean | undefined;
 }
 
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
@@ -420,22 +429,23 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   /** The row for something that is filled in. */
-  field({ id, label, value, help, whenEmpty = 'missing', isSecret = false }: Field, save: (text: string) => void): Row<unknown> {
+  field({ id, label, value, help, whenEmpty = 'missing', isSecret = false, isLong = false }: Field, save: (text: string) => void): Row<unknown> {
+    const editor = {
+      label,
+      help,
+      isHidden: isSecret,
+      before: value,
+      save: (_: unknown, text: string): void => {
+        this.screen.editor = undefined;
+        save(isLong ? text : text.trim());
+        this.renderNow();
+      },
+    };
     return {
       id,
       label,
-      detail: value === '' ? whenEmpty : isSecret ? 'filled in' : value,
-      run: () => this.edit({
-        label,
-        help,
-        isHidden: isSecret,
-        before: value,
-        save: (_, text) => {
-          this.screen.editor = undefined;
-          save(text.trim());
-          this.renderNow();
-        },
-      }),
+      detail: value.trim() === '' ? whenEmpty : isSecret ? 'filled in' : isLong ? firstChars(value.trim(), ROW_CHARS).replace(/\s+/g, ' ') : value,
+      run: () => (isLong ? this.write(editor) : this.edit(editor)),
     };
   }
 

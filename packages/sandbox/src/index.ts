@@ -61,7 +61,17 @@ export { exchangePaths } from './exchange-paths.ts';
 export { writeOut } from './write-out.ts';
 export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
-export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
+export {
+  fillMessageIndex,
+  giveMessageIndexUp,
+  keepMessageIndex,
+  leaveOutOfIndex,
+  leftOutOfIndex,
+  NO_CHAT,
+  renewMessageIndex,
+  takeIntoIndex,
+  UNINDEXED_ROWS,
+} from './message-index.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,

@@ -12,6 +12,7 @@ import {
   withReason,
 } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
+import { ChatChanges, deleteUnlessAdded, isAside } from './chat-changes.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
@@ -312,6 +313,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
   private readonly stepwise: StepwiseWrites;
+  /** Takes many messages into a chat or out of it. */
+  readonly chatChanges: ChatChanges;
   readonly pluginValues: PluginValues;
   private closed = false;
 
@@ -395,6 +398,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       syncLog: () => this.inTurn(longWorker, (worker) => worker.syncLog()),
       checkpoint: () => this.inTurn(longWorker, (worker) => worker.checkpoint()),
     });
+    this.chatChanges = new ChatChanges(this.db, this.stepwise, (message) => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt));
     this.pluginValues = new PluginValues(this.db, this.stepwise, dbPath === ':memory:' ? undefined : dirname(dbPath), () => this.closed);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
@@ -1283,6 +1287,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.eventsSincePrune += plan.events.length;
     });
     this.runTransaction(tx);
+    this.chatChanges.settleLater();
     if (committed.length === 0) return committed;
     for (const env of committed) {
       if (env.event.type === 'session.deleted' || env.event.type === 'session.rewound') {
@@ -1391,6 +1396,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
     if (entries.some(({ event }) => bringsVeryLongText(event))) this.stepwise.runLarge(() => this.runTransaction(tx));
     else this.runTransaction(tx);
+    this.chatChanges.settleLater();
     onAfterTx?.();
 
     // Chunked event-log retention runs off the hot commit transaction so active turns and writes stay fast.
@@ -1414,7 +1420,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query('DELETE FROM sessions WHERE id = ?').run(sessionId);
     this.db.query('INSERT OR IGNORE INTO deleted_sessions (id) VALUES (?)').run(sessionId);
     this.db.query('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?').run(sessionId);
-    this.db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
+    this.chatChanges.takeOut(sessionId);
     this.db.query('DELETE FROM queued_messages WHERE session_id = ?').run(sessionId);
     this.db.query('DELETE FROM approvals WHERE session_id = ?').run(sessionId);
     this.db.query('DELETE FROM checkpoints WHERE session_id = ?').run(sessionId);
@@ -1505,7 +1511,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.deleteSessionProjections(event.sessionId);
         break;
       case 'session.rewound':
-        treeDurable.applySessionRewoundInDb(this.db, event.sessionId, event, now);
+        treeDurable.applySessionRewoundInDb(this.db, event.sessionId, event, now, (messageIds) => this.chatChanges.takeOut(event.sessionId, messageIds));
         this.transcript.forget();
         break;
       case 'session.noted':
@@ -1517,6 +1523,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'message.upserted': {
         const m = event.message;
         this.transcript.restarted(m.id);
+        this.chatChanges.makeWayFor(m.id);
         this.db.query(`
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2467,22 +2474,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** Takes away what was stored ahead for a session that was never added. */
   async clearImport(sessionId: string): Promise<void> {
-    const tables = ['messages', 'tool_outputs', 'conversation_parts', 'session_notes', 'branch_summaries', 'context_edits'] as const;
-    const removals = tables.map((table) => this.db.query(
-      `DELETE FROM ${table} WHERE rowid = (SELECT rowid FROM ${table} WHERE session_id = ?1 LIMIT 1) AND ?1 NOT IN (SELECT id FROM sessions)`,
-    ));
-    await this.stepwise.run((function* () {
-      for (const removeOne of removals) while (removeOne.run(sessionId).changes > 0) yield;
-    })());
-  }
-
-  /** Give a session's copy the tool outputs of the turns it was copied with. */
-  copyToolOutputs(fromSessionId: string, toSessionId: string): void {
-    this.db.query(`
-      INSERT OR IGNORE INTO tool_outputs (session_id, turn_id, call_id, body)
-      SELECT ?, turn_id, call_id, body FROM tool_outputs
-      WHERE session_id = ? AND turn_id IN (SELECT turn_id FROM messages WHERE session_id = ?)
-    `).run(toSessionId, fromSessionId, toSessionId);
+    await this.stepwise.run(deleteUnlessAdded(this.db, sessionId));
   }
 
   /** Direct message lookup by ID across all branches (never filtered by `active_leaf_id`). */
@@ -2494,7 +2486,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>(
       'SELECT * FROM messages WHERE id = ?',
     ).get(messageId);
-    return row ? treeDurable.rowToMessageWithTree(row) : undefined;
+    return row && !isAside(row.session_id) ? treeDurable.rowToMessageWithTree(row) : undefined;
   }
 
   /** A reply as far as it is written, also what is not stored yet. Unlike `getMessage` it stores nothing, so a piece on its way can ask for what came before it. */
@@ -2830,15 +2822,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const kept: SessionNote = { ...note, ...(afterMessageId ? { afterMessageId } : {}), createdAt: Date.now() };
     this.commit([{ event: { type: 'session.noted', note: kept }, sessionId: note.sessionId }]);
     return kept;
-  }
-
-  /** Give a session's copy the notes shown after the messages it was copied with. */
-  copyNotes(fromSessionId: string, toSessionId: string, messageIds: ReadonlyMap<string, string>): void {
-    for (const note of listNotes(this.db, fromSessionId)) {
-      const afterMessageId = note.afterMessageId ? messageIds.get(note.afterMessageId) : undefined;
-      if (note.afterMessageId && !afterMessageId) continue;
-      this.transcript.addNote({ ...note, sessionId: toSessionId, afterMessageId });
-    }
   }
 
   /**

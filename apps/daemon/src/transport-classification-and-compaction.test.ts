@@ -13,7 +13,8 @@ import type { AgentDriver } from '@goodvibes/driver-core';
 import { describeSummary, type CompactableMessage } from '@goodvibes/driver-native';
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
-import { addSummary, packLeft } from './conversation-summary.ts';
+import { addSummary } from './conversation-summary.ts';
+import { packPiece } from './left-chat.ts';
 import { createBrowserSecretResolver } from './opt-in-catalog.ts';
 import { startDaemon } from './server.ts';
 
@@ -135,7 +136,7 @@ describe('regressions', () => {
     }
   });
 
-  test('compaction.restore emits session.rewound(clearAll) + message.upserted as it was + session.updated through EventSink and updates client-runtime cleanly', async () => {
+  test('compaction.restore brings the messages back as they were, and a client that shows the chat loads them again', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r11-compaction-'));
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -223,7 +224,7 @@ describe('regressions', () => {
         tokensBeforeEstimate: 500,
         tokensAfterEstimate: 120,
       }, before);
-      addSummary(daemon.sink, snap, packLeft({ model: before }));
+      addSummary(daemon.sink, snap, [packPiece({ model: before })]);
 
       const captured: EventEnvelope[] = [];
       const unsub = daemon.sink.subscribe((env) => {
@@ -241,19 +242,10 @@ describe('regressions', () => {
       expect(restoreRes.ok).toBe(true);
       expect(restoreRes.result?.restoredMessages).toBe(2);
 
-      // Verify exact EventSink sequence: session.rewound(clearAll:true) -> message.upserted x2 -> session.updated
-      expect(captured.map((e) => e.event.type)).toEqual([
-        'session.rewound',
-        'message.upserted',
-        'message.upserted',
-        'session.updated',
+      // One event says that the chat shows other messages from now on
+      expect(captured.map((e) => e.event)).toMatchObject([
+        { type: 'session.updated', session: { id: sess.id }, branchSwitched: true, isShortened: false },
       ]);
-      const rewindEv = captured[0]!.event;
-      expect(rewindEv.type).toBe('session.rewound');
-      if (rewindEv.type === 'session.rewound') {
-        expect(rewindEv.clearAll).toBe(true);
-        expect(rewindEv.removedCount).toBe(2);
-      }
 
       // The messages come back as they were, with the secret in the text and in the tool's output
       const persisted = daemon.sink.listMessages(sess.id);
@@ -263,10 +255,11 @@ describe('regressions', () => {
       expect(persisted[1]!.tools).toHaveLength(1);
       expect(persisted[1]!.tools![0]!.detail).toContain(customSecret);
 
-      // Apply all envelopes to @goodvibes/client-runtime and confirm stale messages & thinking are cleared
+      // What the client had before is not among the messages it loads again
       for (const env of captured) {
         clientState = applyEnvelope(clientState, env);
       }
+      clientState = applySessionDetail(clientState, daemon.sink.getSessionDetail(sess.id)!);
       const clientMsgs = clientState.messagesBySession[sess.id] ?? [];
       expect(clientMsgs).toHaveLength(2);
       expect(clientMsgs.map((m) => m.id)).toEqual([

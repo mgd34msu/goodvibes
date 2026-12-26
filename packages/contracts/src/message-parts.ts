@@ -1,4 +1,4 @@
-import type { AttachmentRecord, ToolActivitySummary } from './core-records.ts';
+import type { AttachmentRecord, MessageRecord, ToolActivitySummary } from './core-records.ts';
 import type { MessagePart, ReplyDivision } from './transcript.ts';
 
 /**
@@ -133,13 +133,25 @@ export function settleParts(parts: Parts, streamed: string, final: string | unde
   return ended.map((p) => (p.kind === 'text' ? { ...p, text: texts.get(p) ?? '' } : p));
 }
 
-/** Parts for a copy of a session. A workflow under way goes on only in the session it was started in. */
-export function endRunsInCopy(parts: Parts, now: number): Parts {
+function endRuns(parts: Parts, now: number): MessagePart[] {
   return parts.map((p) => {
     if (p.kind !== 'workflow' || (p.run.status !== 'running' && p.run.status !== 'waiting_approval')) return p;
     const steps = p.run.steps.map((s) => (s.status === 'waiting_approval' ? { ...s, status: 'pending' as const } : s));
     return { ...p, run: { ...p.run, status: 'interrupted' as const, finishedAt: now, steps } };
   });
+}
+
+/** What of a message says how far it is. */
+type Underway = Pick<MessageRecord, 'content' | 'deliveryState' | 'tools' | 'parts'>;
+
+/** The same of the message in a copy of its session: a reply, its calls and its workflows go on only where they were started. */
+export function endedInCopy({ content, deliveryState, tools, parts }: Underway, now: number): Omit<Underway, 'content'> {
+  const isWritten = deliveryState === 'streaming';
+  return {
+    deliveryState: isWritten ? 'cancelled' : deliveryState,
+    ...(tools ? { tools: tools.map((call) => (call.status === 'running' ? { ...withProgress(call), status: 'cancelled', finishedAt: now } : call)) } : {}),
+    ...(parts ? { parts: endRuns(isWritten ? settleParts(parts, content, content, now) : parts, now) } : {}),
+  };
 }
 
 interface OrderedMessage {

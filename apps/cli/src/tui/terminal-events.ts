@@ -9,6 +9,7 @@ import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprova
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { keepChoice } from '../limited-rights.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
+import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
@@ -1732,7 +1733,7 @@ export function handleDaemonEvent(
   }
 
   if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
-    actions.resyncActiveSession('This is another branch of the chat now');
+    actions.resyncActiveSession(otherMessagesText(env.event.isShortened));
   }
 
   if (env.event.type === 'session.deleted') {

@@ -7,7 +7,7 @@ import {
   APPROVAL_SCOPES,
   boundToolOutput,
   describeToolOutput,
-  endRunsInCopy,
+  endedInCopy,
   MAX_SESSION_NOTE_CHARS,
   modelSettingKey,
   OptionValueSchema,
@@ -61,7 +61,7 @@ import {
 } from '@goodvibes/policy';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
-import { copyModelConversation } from './model-conversation.ts';
+import { copyContextEdits, copyTurns, keysOfTurns } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 
@@ -107,6 +107,20 @@ function answeredQuestions(
 function withDeletedPaths(words: string, paths: readonly string[] | undefined): string {
   const missing = (paths ?? []).filter((path) => !words.includes(path));
   return missing.length > 0 ? `${words} (deletes ${missing.join(', ')})` : words;
+}
+
+interface NewSession {
+  readonly projectId: string;
+  readonly parentSessionId?: string | undefined;
+  readonly title?: string | undefined;
+  readonly driverId?: DriverId | undefined;
+  readonly model?: string | undefined;
+  readonly options?: readonly OptionValue[] | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
+  readonly acpAgentId?: string | undefined;
+  /** A reply of the parent session starts it, as an agent. */
+  readonly agent?: boolean | undefined;
 }
 
 type NewSessionOptions = (session: {
@@ -775,19 +789,14 @@ export class SessionEngine {
   // Sessions
   // -------------------------------------------------------------------------
 
-  createSession(input: {
-    readonly projectId: string;
-    readonly parentSessionId?: string | undefined;
-    readonly title?: string | undefined;
-    readonly driverId?: DriverId | undefined;
-    readonly model?: string | undefined;
-    readonly options?: readonly OptionValue[] | undefined;
-    readonly worktreePath?: string | undefined;
-    readonly branchName?: string | undefined;
-    readonly acpAgentId?: string | undefined;
-    /** A reply of the parent session starts it, as an agent. */
-    readonly agent?: boolean | undefined;
-  }): SessionRecord {
+  createSession(input: NewSession): SessionRecord {
+    const session = this.newSession(input);
+    this.sink.commit([{ event: { type: 'session.created', session, ...(input.agent ? { agent: true } : {}) }, sessionId: session.id }]);
+    return session;
+  }
+
+  /** The record of a session that is not stored yet. */
+  private newSession(input: NewSession): SessionRecord {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
     const acpAgentId = input.acpAgentId ?? (driverId === 'acp' ? acpSelection(input.model).acpAgentId : undefined);
@@ -797,7 +806,7 @@ export class SessionEngine {
     // An app that has been open for long may name a conversation that was deleted.
     const parentSessionId = !input.parentSessionId || this.sink.getSession(input.parentSessionId) ? input.parentSessionId
       : input.agent ? undefined : branchLeftOf(this.sink.db, input.parentSessionId, input.projectId, title);
-    const session: SessionRecord = {
+    return {
       id: randomUUID(),
       projectId: input.projectId,
       ...(parentSessionId ? { parentSessionId } : {}),
@@ -812,8 +821,6 @@ export class SessionEngine {
       createdAt: now,
       updatedAt: now,
     };
-    this.sink.commit([{ event: { type: 'session.created', session, ...(input.agent ? { agent: true } : {}) }, sessionId: session.id }]);
-    return session;
   }
 
   /** The session the user writes in: for an agent the one that started it, for any other session itself. */
@@ -2338,8 +2345,11 @@ export class SessionEngine {
     return resolved;
   }
 
-  /** Fork an existing session (copying messages up to an optional anchor message ID) into a true child branch session. */
-  forkSession(
+  /**
+   * Fork an existing session (copying messages up to an optional anchor message ID) into a true child branch session.
+   * The copy is made beside everything else, of what is there now, and there is no such session before all of it is stored.
+   */
+  async forkSession(
     sourceSessionId: string,
     options?: {
       readonly title?: string | undefined;
@@ -2348,11 +2358,12 @@ export class SessionEngine {
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
-  ): SessionRecord {
-    const src = this.sink.getSession(sourceSessionId);
+  ): Promise<SessionRecord> {
+    const { sink } = this;
+    const src = sink.getSession(sourceSessionId);
     if (!src) throw new Error(`Session not found: ${sourceSessionId}`);
-    this.sink.flushStreamingDeltas();
-    const srcMessages = this.sink.listMessages(sourceSessionId);
+    sink.flushStreamingDeltas();
+    const srcMessages = sink.listMessages(sourceSessionId);
     let anchorIdx = srcMessages.length - 1;
     if (options?.upToMessageId === null) {
       anchorIdx = -1;
@@ -2362,7 +2373,7 @@ export class SessionEngine {
     }
     const resolvedWorktreePath = options?.worktreePath !== undefined ? options.worktreePath.trim() : src.worktreePath;
     const resolvedBranchName = options?.branchName !== undefined ? options.branchName.trim() : src.branchName;
-    const forked = this.createSession({
+    const fresh = this.newSession({
       projectId: src.projectId,
       parentSessionId: src.id,
       title: options?.title?.trim() || `${src.title} (fork)`,
@@ -2382,36 +2393,40 @@ export class SessionEngine {
       const { parentId: _oldParent, ...rest } = m;
       copied.push({
         ...rest,
+        ...endedInCopy(m, fresh.createdAt),
         id: newId,
-        sessionId: forked.id,
+        sessionId: fresh.id,
         ...(remappedParentId ? { parentId: remappedParentId } : {}),
-        ...(m.parts ? { parts: [...endRunsInCopy(m.parts, forked.createdAt)] } : {}),
-        deliveryState: m.deliveryState === 'streaming' ? 'cancelled' : m.deliveryState,
       });
     }
-    const attached = this.sink.listSessionWorkspaces(sourceSessionId).filter((root) => root.role === 'attached');
-    for (const root of attached) this.sink.attachSessionWorkspace(forked.id, root);
+    const attached = sink.listSessionWorkspaces(sourceSessionId).filter((root) => root.role === 'attached');
     const activeLeafId = src.activeLeafId && copied.at(-1)?.id;
-    const forkedResult: SessionRecord = {
-      ...forked,
-      ...(attached.length > 0 ? { workspaceRoots: this.sink.listSessionWorkspaces(forked.id) } : {}),
+    const forked: SessionRecord = {
+      ...fresh,
+      ...(attached.length > 0 ? { workspaceRoots: attached } : {}),
       ...(activeLeafId ? { activeLeafId } : {}),
     };
-    const forkEvents: Array<Parameters<EventSink['commit']>[0][number]> =
-      copied.map((message) => ({ event: { type: 'message.upserted', message }, sessionId: forked.id }));
-    if (activeLeafId || attached.length > 0) forkEvents.push({ event: { type: 'session.updated', session: forkedResult }, sessionId: forked.id });
-    if (forkEvents.length > 0) this.sink.commit(forkEvents);
-    if (copied.length > 0) {
-      this.sink.copyToolOutputs(sourceSessionId, forked.id);
-      copyModelConversation(this.sink.db, sourceSessionId, forked.id, idMap);
-      this.sink.copyNotes(sourceSessionId, forked.id, idMap);
-    }
-    // Propagate untrusted-content exposure, retained taint ledger, AND security sessionOverrides (including monotonic turnInputParty pin & permissionMode)
-    const srcOverrides = this.getSessionOverrides(sourceSessionId);
-    if (srcOverrides && Object.keys(srcOverrides).length > 0) this.setSessionOverrides(forked.id, srcOverrides);
-    this.policy.exposure.inherit(sourceSessionId, forked.id);
-    this.policy.taintLedger.inherit(sourceSessionId, forked.id);
-    return forkedResult;
+    const ofTurns = keysOfTurns(sink.db, sourceSessionId, new Set(copied.map((m) => m.turnId)));
+    const notes = copied.length === 0 ? [] : sink.listNotes(sourceSessionId).flatMap((note): SessionNote[] => {
+      const afterMessageId = note.afterMessageId && idMap.get(note.afterMessageId);
+      return note.afterMessageId && !afterMessageId ? [] : [{ ...note, sessionId: forked.id, afterMessageId }];
+    });
+    await sink.chatChanges.during(forked.id, async () => {
+      await sink.chatChanges.store(forked.id, copied, (function* () {
+        yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap);
+        for (const note of notes) yield sink.storeNote(note);
+      })());
+      if (!sink.getSession(sourceSessionId)) throw new Error(`Session not found: ${sourceSessionId}`);
+      const overrides = this.getSessionOverrides(sourceSessionId);
+      sink.importSessions({ sessions: [{ session: forked }] }, () => {
+        if (copied.length > 0) copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);
+        // Propagate security sessionOverrides (including monotonic turnInputParty pin & permissionMode), untrusted-content exposure AND retained taint ledger
+        if (overrides && Object.keys(overrides).length > 0) sink.setSetting(`session.overrides.${forked.id}`, overrides);
+        this.policy.exposure.inherit(sourceSessionId, forked.id);
+        this.policy.taintLedger.inherit(sourceSessionId, forked.id);
+      });
+    });
+    return forked;
   }
 
   /** Keep text the app showed in a session. */

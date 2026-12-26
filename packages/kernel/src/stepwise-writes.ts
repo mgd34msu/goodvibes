@@ -48,11 +48,20 @@ export class StepwiseWrites {
   ) {}
 
   /** `writes` does one small piece each time it is asked. When it throws, the earlier steps stay written. */
-  run(writes: Iterator<void>): Promise<void> {
+  async run(writes: Iterator<void>): Promise<void> {
+    await this.enqueue(() => this.steps(writes));
+  }
+
+  /** The same for what nobody waits for: a job that comes later goes on before the rest of it. */
+  async runBehind(writes: Iterator<void>): Promise<void> {
+    while (!await this.enqueue(() => this.steps(writes, () => this.jobs > 1)));
+  }
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
     clearTimeout(this.ending);
     this.ending = undefined;
     this.jobs += 1;
-    const job = this.last.then(() => this.steps(writes));
+    const job = this.last.then(work);
     this.last = job.catch(() => {}).then(() => {
       this.jobs -= 1;
       this.endLater();
@@ -102,19 +111,24 @@ export class StepwiseWrites {
     unrefTimer(this.ending);
   }
 
-  private async steps(writes: Iterator<void>): Promise<void> {
+  /** Says whether all of it is written. With `isEnough` it may stop after a step. */
+  private async steps(writes: Iterator<void>, isEnough: () => boolean = () => false): Promise<boolean> {
     if (!this.isClosed()) this.holdLog();
-    for (let isDone = false; !isDone;) {
+    for (;;) {
       await rest();
       if (this.stepsInLog >= STEPS_TO_CHECKPOINT) await this.emptyLog();
       // When it fails, the disk writes all of it when the log is emptied.
       else if (this.stepsInLog > 0 && this.stepsInLog % STEPS_TO_SYNC === 0) await this.log?.syncLog().catch(() => {});
       if (this.isClosed()) throw new Error('GoodVibes is stopping.');
       const until = performance.now() + STEP_MS;
-      this.db.transaction(() => {
-        do isDone = writes.next().done === true; while (!isDone && performance.now() < until);
+      const isDone = this.db.transaction(() => {
+        for (;;) {
+          if (writes.next().done) return true;
+          if (performance.now() >= until) return false;
+        }
       })();
       this.stepsInLog += 1;
+      if (isDone || isEnough()) return isDone;
     }
   }
 

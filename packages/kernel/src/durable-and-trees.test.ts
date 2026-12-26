@@ -373,7 +373,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       expect(asstMsg.parentId).toBe(sent.messageId);
 
       // Fork branched session: copied messages MUST have valid internal parentId links and forked activeLeafId
-      const forked = engine.forkSession(sess.id);
+      const forked = await engine.forkSession(sess.id);
       expect(forked.activeLeafId).toBeDefined();
       const forkedMsgs = sink.listMessages(forked.id);
       expect(forkedMsgs).toHaveLength(4);
@@ -636,7 +636,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       expect(sink.listMessages(sess.id).map((m) => m.id)).toEqual([u1.id, a1.id, u2.id, a2.id]);
       expect(sink.getSessionDetail(sess.id)?.messages.map((m) => m.id)).toEqual([u1.id, a1.id, u2.id, a2.id]);
 
-      const forked = engine.forkSession(sess.id);
+      const forked = await engine.forkSession(sess.id);
       const forkedMsgs = sink.listMessages(forked.id);
       expect(forkedMsgs.map((m) => m.content)).toEqual([
         'first prompt',
@@ -661,7 +661,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       // Must preserve la1 via prefixIds while still excluding branched sibling lb1!
       expect(sink.listMessages(leg.id).map((m) => m.id)).toEqual(['lu1', 'la1', 'lu2', 'la2']);
       expect(sink.getSessionDetail(leg.id)?.messages.map((m) => m.id)).toEqual(['lu1', 'la1', 'lu2', 'la2']);
-      const forkedLeg = engine.forkSession(leg.id);
+      const forkedLeg = await engine.forkSession(leg.id);
       const forkedLegMsgs = sink.listMessages(forkedLeg.id);
       expect(forkedLegMsgs.map((m) => m.content)).toEqual(['q1', 'a1', 'q2', 'a2']);
       for (let i = 1; i < forkedLegMsgs.length; i += 1) {

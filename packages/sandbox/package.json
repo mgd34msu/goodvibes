@@ -7,6 +7,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./free-memory": {
+      "types": "./src/free-memory.ts",
+      "default": "./src/free-memory.ts"
+    },
     "./in-thread": {
       "types": "./src/in-thread.ts",
       "default": "./src/in-thread.ts"

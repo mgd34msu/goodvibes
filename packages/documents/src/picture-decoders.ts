@@ -1,16 +1,21 @@
 /** Reads the pictures `Bun.Image` does not read on every system. Loaded only by the worker that does it. */
 import avifWasm from '@jsquash/avif/codec/dec/avif_dec.wasm' with { type: 'file' };
 import heifWasm from 'libheif-js/libheif-wasm/libheif.wasm' with { type: 'file' };
-import { avifOrientation } from './avif-orientation.ts';
+import { whatAvifSays, type AvifPieces, type AvifSaid } from './avif-file.ts';
+import { heicPixels } from './heif.ts';
 import { partOfProgram } from './packed-files.ts';
 import type { Picture, PicturePage } from './pictures.ts';
-import { latin1 } from './picture-types.ts';
-import { checkSize, ofUnknownKind, UnreadablePicture, type Pixels } from './pixels.ts';
+import { doesWebpMove, isPhoto, orientationOf } from './picture-types.ts';
+import { ANY_SIZE, checkSize, KeptPixels, keptOf, ofUnknownKind, TooLargePicture, UnreadablePicture, type Pixels } from './pixels.ts';
 import { tiffPages } from './tiff-pages.ts';
 import { turned } from './turned-pictures.ts';
 import { bmpPixels, iconPicture } from './windows-pictures.ts';
 
 const JPEG_QUALITY = 90;
+/** What a pixel of an AVIF takes: what its decoder notes about it, how it is stored, how it is shown, and a copy of that. */
+const AVIF_BYTES = 22;
+/** The decoder can have 2 GB of memory. That is always enough for a piece with so many pixels; the format allows half as many. */
+const MOST_IN_ONE_PIECE = 70_000_000;
 
 /** The checksum of two parts out of that of each. */
 function adlerOfBoth(a: number, b: number, lengthOfB: number): number {
@@ -70,53 +75,87 @@ function isSeeThrough(rgba: Uint8Array): boolean {
   return false;
 }
 
-/** A photo becomes a JPEG, everything else and what one can see through a PNG. */
-async function pictureOf(pixels: Pixels, isPhoto: boolean, orientation = 1): Promise<Picture> {
-  const image = await turned(new Bun.Image(plainPng(pixels)), orientation);
-  return isPhoto && !isSeeThrough(pixels.rgba)
-    ? { mimeType: 'image/jpeg', bytes: await image.jpeg({ quality: JPEG_QUALITY }).bytes() }
-    : { mimeType: 'image/png', bytes: await image.png().bytes() };
+/** The picture with no more than `maxSide` pixels a side. A photo becomes a JPEG, everything else and what one can see through a PNG. */
+async function drawn(image: Bun.Image, longest: number, maxSide: number, isOfPhoto: boolean): Promise<Picture> {
+  const sized = longest > maxSide ? image.resize(maxSide, maxSide, { fit: 'inside' }) : image;
+  return isOfPhoto
+    ? { mimeType: 'image/jpeg', bytes: await sized.jpeg({ quality: JPEG_QUALITY }).bytes() }
+    : { mimeType: 'image/png', bytes: await sized.png().bytes() };
 }
 
-/** Says that a HEIF holds H.264, H.266, a JPEG, JPEG 2000 or bare pixels: a phone writes H.265. */
-const OTHER_HEIF = /infe.{8,10}(?:avc1|vvc1|jpeg|j2k1|unci)/s;
+const pictureOf = async (pixels: Pixels, maxSide: number, isOfPhoto: boolean, orientation = 1): Promise<Picture> =>
+  drawn(await turned(new Bun.Image(plainPng(pixels)), orientation), Math.max(pixels.width, pixels.height), maxSide, isOfPhoto && !isSeeThrough(pixels.rgba));
 
-async function heic(bytes: Uint8Array): Promise<Picture[]> {
+/** What `Bun.Image` takes to make a picture smaller. Of a JPEG it reads only a part of the pixels, when it is to become much smaller. */
+function neededFor(type: string, width: number, height: number, maxSide: number): number {
+  const longest = Math.max(width, height);
+  const share = Math.min(1, maxSide / longest);
+  if (type !== 'image/jpeg') return width * height * 8;
+  return width * height * (4 / Math.min(8, Math.max(1, 1 / share / 1.5)) ** 2 + 12 * share ** 2);
+}
+
+/** A large picture of a kind that `Bun.Image` reads by itself. Here it doesn't take the memory of the service. */
+const large = (type: string) => async (bytes: Uint8Array, maxSide: number): Promise<Picture[]> => {
+  const { width, height } = await new Bun.Image(bytes, ANY_SIZE).metadata();
+  checkSize(width, height, neededFor(type, width, height, maxSide));
+  // A JPEG is turned when it is read.
+  const image = await turned(new Bun.Image(bytes, ANY_SIZE), type === 'image/jpeg' ? 1 : orientationOf(type, bytes));
+  return [await drawn(image, Math.max(width, height), maxSide, isPhoto(type, bytes))];
+};
+
+async function heic(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
   const { default: start } = await import('libheif-js/libheif-wasm/libheif.js');
-  const { HeifDecoder } = await start({ wasmBinary: await partOfProgram(heifWasm) });
-  const images = new HeifDecoder().decode(bytes);
-  const image = images.find((one) => one.is_primary()) ?? images[0];
-  if (!image) throw new UnreadablePicture('There is no picture in it.');
-  const width = image.get_width();
-  const height = image.get_height();
-  checkSize(width, height);
-  const shown = await new Promise<Uint8ClampedArray>((resolve, reject) => {
-    image.display({ data: new Uint8ClampedArray(width * height * 4), width, height }, (done) => {
-      if (done) resolve(done.data);
-      else reject(OTHER_HEIF.test(latin1(bytes, 0, 4_096)) ? ofUnknownKind() : new UnreadablePicture('It is damaged.'));
-    });
-  });
-  return [await pictureOf({ width, height, rgba: new Uint8Array(shown.buffer) }, true)];
+  return [await pictureOf(heicPixels(await start({ wasmBinary: await partOfProgram(heifWasm) }), bytes, maxSide), maxSide, true)];
 }
 
-async function avif(bytes: Uint8Array): Promise<Picture[]> {
+/** Reads a large AVIF, which is made of pieces, one row of them after the other. */
+async function avifOfPieces({ width, height, pieces }: AvifSaid & { readonly pieces: AvifPieces }, decode: (file: Uint8Array) => Promise<Pixels>, maxSide: number): Promise<Pixels> {
+  const { columns, rows, pieceWidth, pieceHeight } = pieces;
+  const kept = new KeptPixels(width, height, { maxSide, otherBytes: pieceWidth * pieceHeight * AVIF_BYTES + width * pieceHeight * 4 });
+  for (let row = 0; row < rows && row * pieceHeight < height; row += 1) {
+    const count = Math.min(pieceHeight, height - row * pieceHeight);
+    const lines = kept.next(count);
+    for (let column = 0; column < columns && column * pieceWidth < width; column += 1) {
+      const piece = await decode(pieces.file(row * columns + column));
+      if (piece.width !== pieceWidth || piece.height !== pieceHeight) throw new UnreadablePicture('It is damaged.');
+      const left = column * pieceWidth;
+      const size = Math.min(pieceWidth, width - left) * 4;
+      for (let line = 0; line < count; line += 1) {
+        const from = line * pieceWidth * 4;
+        lines.set(piece.rgba.subarray(from, from + size), (line * width + left) * 4);
+      }
+    }
+    kept.add(lines);
+  }
+  return kept.pixels;
+}
+
+async function avif(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
   const { default: decode, init } = await import('@jsquash/avif/decode.js');
   await init(await WebAssembly.compile(await partOfProgram(avifWasm)));
-  const image = await decode(bytes.slice().buffer);
-  if (!image) throw new UnreadablePicture('It is damaged.');
-  const { width, height, data } = image;
-  checkSize(width, height);
-  return [await pictureOf({ width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }, true, avifOrientation(bytes))];
+  const read = async (file: Uint8Array): Promise<Pixels> => {
+    const { width, height, data } = await decode(file.slice().buffer);
+    return { width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) };
+  };
+  const said: AvifSaid = whatAvifSays(bytes) ?? { width: 1, height: 1, orientation: 1 };
+  const { pieces } = said;
+  if (pieces) return [await pictureOf(await avifOfPieces({ ...said, pieces }, read, maxSide), maxSide, true, said.orientation)];
+  checkSize(said.width, said.height, said.width * said.height * AVIF_BYTES);
+  const whole = await read(bytes).catch((err: unknown) => {
+    if (said.width * said.height <= MOST_IN_ONE_PIECE) throw err;
+    throw new UnreadablePicture(`It has ${said.width.toLocaleString('en-US')} x ${said.height.toLocaleString('en-US')} pixels in one piece, more than can be read of an AVIF.`, { cause: err });
+  });
+  return [await pictureOf(keptOf(whole, { maxSide }), maxSide, true, said.orientation)];
 }
 
 const reasonOf = (err: unknown): string => (err instanceof UnreadablePicture ? err.message : 'It is damaged.');
 
 /** One page after another, since a page can be large. */
-async function tiff(bytes: Uint8Array): Promise<PicturePage[]> {
+async function tiff(bytes: Uint8Array, maxSide: number): Promise<PicturePage[]> {
   const { default: UTIF } = await import('utif2');
   const made: PicturePage[] = [];
-  for (const read of tiffPages(UTIF, bytes)) {
-    made.push(await read().then(({ pixels, isPhoto, orientation }) => pictureOf(pixels, isPhoto, orientation)).catch((err: unknown) => ({ problem: reasonOf(err) })));
+  for (const read of tiffPages(UTIF, bytes, maxSide)) {
+    made.push(await read().then((page) => pictureOf(page.pixels, maxSide, page.isPhoto, page.orientation)).catch((err: unknown) => ({ problem: reasonOf(err) })));
   }
   const [first] = made;
   if (!first) throw new UnreadablePicture('There is no picture in it.');
@@ -126,13 +165,13 @@ async function tiff(bytes: Uint8Array): Promise<PicturePage[]> {
   return image ? [{ mimeType: 'image/png', bytes: image }, ...made.slice(1)] : made;
 }
 
-async function icon(bytes: Uint8Array): Promise<Picture[]> {
-  const picture = iconPicture(bytes);
-  return ['png' in picture ? { mimeType: 'image/png', bytes: picture.png } : await pictureOf(picture, false)];
+async function icon(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
+  const picture = iconPicture(bytes, maxSide);
+  return ['png' in picture ? { mimeType: 'image/png', bytes: picture.png } : await pictureOf(picture, maxSide, false)];
 }
 
 /** The first picture of a WebP that moves, which `Bun.Image` does not read on every system. */
-async function movingWebp(bytes: Uint8Array): Promise<Picture[]> {
+async function movingWebp(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
   const file = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let at = 12; at + 8 <= file.length;) {
     const size = file.readUInt32LE(at + 4);
@@ -141,35 +180,39 @@ async function movingWebp(bytes: Uint8Array): Promise<Picture[]> {
       continue;
     }
     const frame = file.subarray(at + 8, at + 8 + size);
-    const isPhoto = frame.toString('latin1', 16, 20) === 'VP8 ';
+    const isLossy = frame.toString('latin1', 16, 20) === 'VP8 ';
     const head = Buffer.from('RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0', 'latin1');
     head.writeUInt32LE(head.length - 8 + frame.length - 16, 4);
-    head[20] = isPhoto ? 0 : 0x10;
+    head[20] = isLossy ? 0 : 0x10;
     head.set(frame.subarray(6, 12), 24);
-    const image = new Bun.Image(Buffer.concat([head, frame.subarray(16)]));
-    return [isPhoto
-      ? { mimeType: 'image/jpeg', bytes: await image.jpeg({ quality: JPEG_QUALITY }).bytes() }
-      : { mimeType: 'image/png', bytes: await image.png().bytes() }];
+    return large('image/webp')(Buffer.concat([head, frame.subarray(16)]), maxSide);
   }
   throw new UnreadablePicture('It is damaged.');
 }
 
-const DECODERS: Readonly<Record<string, (bytes: Uint8Array) => Promise<PicturePage[]>>> = {
+const DECODERS: Readonly<Record<string, (bytes: Uint8Array, maxSide: number) => Promise<PicturePage[]>>> = {
+  'image/png': large('image/png'),
+  'image/jpeg': large('image/jpeg'),
+  'image/gif': large('image/gif'),
   'image/heic': heic,
   'image/avif': avif,
   'image/tiff': tiff,
   'image/x-icon': icon,
-  'image/bmp': async (bytes) => [await pictureOf(bmpPixels(bytes), false)],
-  'image/webp': movingWebp,
+  'image/bmp': async (bytes, maxSide) => [await pictureOf(bmpPixels(bytes, maxSide), maxSide, false)],
+  'image/webp': async (bytes, maxSide) => (doesWebpMove(bytes) ? movingWebp : large('image/webp'))(bytes, maxSide),
 };
 
-/** The pictures in a file, as PNG or JPEG: more than one when it has pages, with the reason in the place of one that can't be read. */
-export async function decodePictures(mimeType: string, bytes: Uint8Array): Promise<PicturePage[]> {
+/**
+ * The pictures in a file, as PNG or JPEG: more than one when it has pages, with the reason in the place of one that can't be
+ * read. None has more than `maxSide` pixels a side.
+ */
+export async function decodePictures(mimeType: string, bytes: Uint8Array, maxSide: number): Promise<PicturePage[]> {
   try {
     const decode = DECODERS[mimeType];
     if (!decode) throw ofUnknownKind();
-    return await decode(bytes);
+    return await decode(bytes, maxSide);
   } catch (err) {
+    if (err instanceof TooLargePicture) throw err;
     // macOS and Windows read some kinds themselves.
     const image = await new Bun.Image(bytes).png().bytes().catch(() => undefined);
     if (image) return [{ mimeType: 'image/png', bytes: image }];

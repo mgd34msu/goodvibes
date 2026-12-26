@@ -715,7 +715,6 @@ export const mcpFormGenMap = new WeakMap<ActiveWorkspaceModal, number>();
 export const mcpConfirmRemoveExpiresMap = new WeakMap<ActiveWorkspaceModal, number>();
 
 export const DESTRUCTIVE_CONFIRM_MS = 5_000;
-export const MCP_REDACTED_MARKER_RE = /\[REDACTED(?::[^\]]*)?\]/;
 
 export function redactMcpTargetForDisplay(transport: 'stdio' | 'http' | 'sse', rawTarget: string): string {
   if (transport !== 'stdio') {

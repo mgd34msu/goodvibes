@@ -231,7 +231,9 @@ export async function createQuickJsVmSession(
         if (tooLarge || !onlyTooLarge) missing ??= what;
       },
     });
-    if (missing !== undefined) throw new Error(`The value can't be passed on whole: it contains ${missing}.`);
+    if (missing !== undefined) {
+      throw new Error(`${onlyTooLarge ? 'What the plugin returned' : 'The value'} can't be passed on whole: it contains ${missing}.`);
+    }
     return value;
   };
   const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, false);

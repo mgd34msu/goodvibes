@@ -45,6 +45,7 @@ import {
   drawList,
   drawTabs,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -332,28 +333,22 @@ export function buildMcpWorkspaceModal(input: {
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.confirmRemoveId && curTop <= frame.bottom) {
-      const confirmBanner = `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`;
-      frame.canvas.put(frame.l, curTop, clipText(confirmBanner, innerW), { fg: tokens.error, bold: true });
-      curTop += 1;
-    }
-    for (const { text, style } of notices.map((notice) => noticeLine(notice, tokens))) {
-      if (curTop > frame.bottom) break;
-      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
-      curTop += 1;
-    }
-    const say = (text: string, fg: TuiThemeTokens['text']): void => {
+    const say = ({ text, style }: InsetLine): void => {
       // Two rows stay for the list.
       const room = Math.max(1, frame.bottom - curTop - 1);
-      for (const line of wrapLines(sanitizeModalInput(text), innerW).slice(0, room)) {
+      for (const line of firstLines(text, innerW, room)) {
         if (curTop > frame.bottom) break;
-        frame.canvas.put(frame.l, curTop, clipText(line, innerW), { fg });
+        frame.canvas.put(frame.l, curTop, line, style);
         curTop += 1;
       }
     };
-    if (focused && signInLine) say(`${focused.id}: ${signInLine}`, signInFg);
-    if (focused && nextLine) say(`${focused.id}: ${nextLine}`, tokens.brand);
-    if (focused && lastError) say(`✕ ${focused.id}: ${redactLocalText(lastError)}`, tokens.error);
+    if (input.confirmRemoveId) {
+      say({ text: `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`, style: { fg: tokens.error, bold: true } });
+    }
+    for (const notice of notices) say(noticeLine(notice, tokens));
+    if (focused && signInLine) say({ text: sanitizeModalInput(`${focused.id}: ${signInLine}`), style: { fg: signInFg } });
+    if (focused && nextLine) say({ text: `${focused.id}: ${nextLine}`, style: { fg: tokens.brand } });
+    if (focused && lastError) say({ text: sanitizeModalInput(`✕ ${focused.id}: ${redactLocalText(lastError)}`), style: { fg: tokens.error } });
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }

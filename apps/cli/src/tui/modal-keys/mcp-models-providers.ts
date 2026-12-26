@@ -1,5 +1,17 @@
 import { whyNotLoaded } from '@goodvibes/client-runtime';
-import { deletedKeyNote, isMcpServerConnected, mcpServerSignInLine, offersSignIn, splitCommandLine, type DeletedKey, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
+import {
+  deletedKeyNote,
+  hiddenPartLine,
+  isMcpServerConnected,
+  mcpNotKeptLine,
+  mcpServerSignInLine,
+  offersSignIn,
+  splitCommandLine,
+  type DeletedKey,
+  type DriverId,
+  type McpNotKept,
+  type McpServerSignIn,
+} from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -44,7 +56,6 @@ import {
   mcpFormGenMap,
   mcpConfirmRemoveExpiresMap,
   DESTRUCTIVE_CONFIRM_MS,
-  MCP_REDACTED_MARKER_RE,
   redactMcpTargetForDisplay,
   isModalInFlight,
   setModalInFlight,
@@ -64,9 +75,7 @@ function editMcpServer(actions: TuiSessionActions, wm: McpScreen, server: McpWor
   wm.editingId = server.id;
   wm.form = mcpFormOf(server);
   wm.formField = server.needsKey ? mcpFormFields(wm.form).indexOf('key') : 0;
-  wm.statusNotice = MCP_REDACTED_MARKER_RE.test(server.target)
-    ? 'A secret in it is not shown here. Type it in full if you change it'
-    : undefined;
+  wm.statusNotice = hiddenPartLine(server.target, server.transport === 'stdio');
   actions.renderNow();
 }
 
@@ -224,8 +233,9 @@ export function handleMcpModalKey(
           else actions.renderNow();
           return;
         }
-        if (targetChanged && MCP_REDACTED_MARKER_RE.test(target)) {
-          tellOutcome(tui, actions, wm, failedNotice, 'A secret in it is not shown here. Type the whole command or address before you save it');
+        const hidden = targetChanged ? hiddenPartLine(target, isProgram) : undefined;
+        if (hidden) {
+          tellOutcome(tui, actions, wm, failedNotice, hidden);
           return;
         }
         const hostGen = tui.hostGen;
@@ -242,13 +252,13 @@ export function handleMcpModalKey(
           ...access,
         };
         // The old connection is kept until the new one works; one that doesn't run is saved and started.
-        void tui.client.call<{ notKept?: readonly string[]; isStarting?: boolean } & McpServerSignIn>('mcp.servers.add', {
+        void tui.client.call<{ notKept?: readonly McpNotKept[]; isStarting?: boolean } & McpServerSignIn>('mcp.servers.add', {
           ...rpcPayload,
           ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
           waitForStart: false,
         })
           .then(async (saved) => {
-            const notKept = saved?.notKept ?? [];
+            const notKept = mcpNotKeptLine(saved?.notKept);
             if (tui.closed || tui.hostGen !== hostGen) return;
             const read = await readMcpServers(tui);
             if (tui.closed || tui.hostGen !== hostGen) return;
@@ -256,8 +266,8 @@ export function handleMcpModalKey(
             const isStarting = saved?.isStarting;
             const done = editingId || need || isStarting ? 'Saved' : 'Connected and saved';
             const msg = `${done} "${id}" for ${mcpProjectText({ scope, otherProject })}${
-              notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old address and were removed` : ''
-            }${need ? `. ${need}` : ''}`;
+              notKept || need ? `. ${[notKept, need].filter(Boolean).join(' ')}` : ''
+            }`;
             if (tui.activeWorkspaceModal === wm) {
               showMcpServers(wm, read);
               if (!read.servers) {

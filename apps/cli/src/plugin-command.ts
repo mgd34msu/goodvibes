@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { panelWithRows, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
+import { panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import {
@@ -412,8 +412,23 @@ export function reloadedPluginsLine({ count, failedCount, quarantinedCount, deta
   ].filter(Boolean).join(' ');
 }
 
-const stoppedPluginsLine = (stopped: readonly string[]): string =>
-  stopped.length > 0 ? `Stopped: ${stopped.join(', ')}.` : 'No plugin was running.';
+/** What became of the one plugin (`id` or `kind:id`) that `plugins.reload` was to load. */
+export function loadedPluginText(res: Record<string, unknown>, id: string, shownName = id): { readonly isRunning: boolean; readonly text: string } {
+  const plugins = Array.isArray(res['plugins']) ? (res['plugins'] as Array<Record<string, unknown>>) : [];
+  const own = plugins.filter((p) => p['id'] === id || `${String(p['kind'] ?? 'plugin')}:${String(p['id'])}` === id);
+  if (own.length === 0) return { isRunning: false, text: `"${sanitizeDisplayText(shownName)}" is not installed.` };
+  const other = own.find((p) => p['state'] !== 'active');
+  const reason = typeof other?.['reason'] === 'string' ? other['reason'].trim() : '';
+  return { isRunning: !other, text: sanitizeDisplayText(pluginStateSentence(shownName, String((other ?? own[0]!)['state']), reason)) };
+}
+
+/** What `plugins.unload` ended: `id` alone, or all of them. */
+function stoppedPluginsLine(stopped: readonly string[], id: string | undefined): string {
+  if (stopped.length > 0) return `Stopped: ${stopped.join(', ')}.`;
+  return id ? `"${sanitizeDisplayText(id)}" was not running.` : 'No plugin was running.';
+}
+
+const NEEDS_SERVICE = 'GoodVibes has to be running for this.';
 
 /**
  * Local CLI handler for `goodvibes plugin ...` and `goodvibes plugin bundles ...`.
@@ -522,10 +537,10 @@ export async function handlePluginSubcommand(input: {
   };
 
   /** Tell what was changed with the installed plugins, once a running service goes by it. */
-  const emitPluginChange = async (value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
+  const emitPluginChange = async (id: string, value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
     let warning = '';
     try {
-      await input.callRunningService?.('plugins.reload', {});
+      await input.callRunningService?.('plugins.reload', { id });
     } catch (err) {
       warning = `The running service does not go by it yet (${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}). Run "goodvibes plugin reload".`;
     }
@@ -551,7 +566,7 @@ export async function handlePluginSubcommand(input: {
         '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>] [--pubkey <ed25519.pub.pem>] [--yes]',
         '  goodvibes plugin trust list | revoke <id>',
         '  goodvibes plugin status [--json]',
-        '  goodvibes plugin reload [--json]',
+        '  goodvibes plugin reload [<id>] [--json]',
         '  goodvibes plugin run|invoke <command-name> [args...] [--json]',
         '  goodvibes plugin panel [<panelId> [actionId]] [--width <n>] [--height <n>] [--json]',
         '  goodvibes plugin unload <id>|--all [--json]',
@@ -563,16 +578,16 @@ export async function handlePluginSubcommand(input: {
 
   if (action === 'status') {
     if (!hasDaemonRpc) {
-      return emitError('Plugin status requires a daemon RPC connection.', 1, 'daemon_unavailable');
+      return emitError(NEEDS_SERVICE, 1, 'daemon_unavailable');
     }
     try {
       const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>('plugins.status', {}));
       const pluginsList = Array.isArray(res['plugins']) ? (res['plugins'] as Array<Record<string, unknown>>) : [];
       const lines = pluginsList.length === 0
-        ? 'No runtime plugins loaded.\n'
+        ? 'No plugins are installed.\n'
         : `${pluginsList.map((p) => {
             const pid = sanitizeDisplayText(String(p['id'] ?? p['name'] ?? 'unknown'));
-            const st = sanitizeDisplayText(String(p['state'] ?? p['status'] ?? (p['enabled'] === false ? 'disabled' : 'loaded')));
+            const st = sanitizeDisplayText(pluginStateLabel(String(p['state'] ?? p['status'] ?? (p['enabled'] === false ? 'disabled' : 'loaded'))));
             const ver = p['version'] ? `@${sanitizeDisplayText(String(p['version']))}` : '';
             const tier = p['trustTier'] ? ` tier=${sanitizeDisplayText(String(p['trustTier']))}` : '';
             const reason = typeof p['reason'] === 'string' && p['reason'].trim()
@@ -593,11 +608,14 @@ export async function handlePluginSubcommand(input: {
 
   if (action === 'reload') {
     if (!hasDaemonRpc) {
-      return emitError('Plugin reload requires a daemon RPC connection.', 1, 'daemon_unavailable');
+      return emitError(NEEDS_SERVICE, 1, 'daemon_unavailable');
     }
+    const id = positionalArgs(rest, VALUE_FLAGS)[0]?.trim();
     try {
-      const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>('plugins.reload', {}));
-      emit({ ok: true, ...res }, `${reloadedPluginsLine(summarizePluginsReloadResponse(res))}\n`);
+      const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>('plugins.reload', id ? { id } : {}));
+      const { isRunning, text } = id ? loadedPluginText(res, id) : { isRunning: true, text: reloadedPluginsLine(summarizePluginsReloadResponse(res)) };
+      if (!isRunning) return emitError(text, 1, 'plugin_reload_failed');
+      emit({ ok: true, ...res }, `${text}\n`);
       return 0;
     } catch (err) {
       return emitError(
@@ -612,7 +630,7 @@ export async function handlePluginSubcommand(input: {
     const policyRefusal = enforceThirdPartyPluginsAllowed('plugin run');
     if (policyRefusal !== null) return policyRefusal;
     if (!hasDaemonRpc) {
-      return emitError('Plugin command invocation requires a daemon RPC connection.', 1, 'daemon_unavailable');
+      return emitError(NEEDS_SERVICE, 1, 'daemon_unavailable');
     }
     const filteredArgs: string[] = [];
     let afterSeparator = false;
@@ -661,7 +679,7 @@ export async function handlePluginSubcommand(input: {
 
   if (action === 'panel' || action === 'panels') {
     if (!hasDaemonRpc) {
-      return emitError('Plugin panels require a daemon RPC connection.', 1, 'daemon_unavailable');
+      return emitError(NEEDS_SERVICE, 1, 'daemon_unavailable');
     }
     const rawWidth = readFlag(rest, '--width');
     const rawHeight = readFlag(rest, '--height');
@@ -749,7 +767,7 @@ export async function handlePluginSubcommand(input: {
 
   if (action === 'unload') {
     if (!hasDaemonRpc) {
-      return emitError('Plugin unload requires a daemon RPC connection.', 1, 'daemon_unavailable');
+      return emitError(NEEDS_SERVICE, 1, 'daemon_unavailable');
     }
     const allFlag = readBooleanFlag(rest, ['--all']);
     if (allFlag.error) {
@@ -768,7 +786,7 @@ export async function handlePluginSubcommand(input: {
       const unloaded = Array.isArray(res['unloaded'])
         ? (res['unloaded'] as unknown[]).map((id) => sanitizeDisplayText(String(id)))
         : [];
-      emit({ ok: true, ...res }, `${stoppedPluginsLine(unloaded)}\n`);
+      emit({ ok: true, ...res }, `${stoppedPluginsLine(unloaded, pluginId)}\n`);
       return 0;
     } catch (err) {
       return emitError(
@@ -784,11 +802,15 @@ export async function handlePluginSubcommand(input: {
     const subRest = rest.slice(1);
 
     if (sub === 'list') {
-      const installed = listInstalledBundles(ecosystemDir);
+      // The receipt holds the trust at the install, which is always "untrusted".
+      const installed = listInstalledBundles(ecosystemDir).map((b) => {
+        const { effectiveTier } = trustStore.tierFor(b.id, b.installDir, undefined, b.kind);
+        return { ...b, trustTier: effectiveTier, quarantined: effectiveTier === 'untrusted' };
+      });
       const lines =
         installed.length === 0
           ? 'No capability bundles installed.\n'
-          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}) sha256=${sanitizeDisplayText(b.sha256.slice(0, 12))} tier=${b.trustTier}${b.quarantined ? ' [QUARANTINED]' : ''}`).join('\n')}\n`;
+          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}) sha256=${sanitizeDisplayText(b.sha256.slice(0, 12))} tier=${b.trustTier}${b.quarantined ? " [doesn't run until it is limited or trusted]" : ''}`).join('\n')}\n`;
       emit({ ok: true, bundles: installed }, lines);
       return 0;
     }
@@ -934,17 +956,13 @@ export async function handlePluginSubcommand(input: {
         const plan = planBundleActivation(unpacked.manifest, { trustTier });
 
         if (!confirmYes) {
-          const safeRuntime = plan.activeCapabilities.runtime.map((c) => sanitizeDisplayText(c)).join(', ') || '(none)';
-          const safeRevoked = plan.quarantine.revokedCapabilities.map((c) => sanitizeDisplayText(c)).join(', ');
-          const safeReason = sanitizeDisplayText(plan.quarantine.reason ?? '');
+          const wanted = plan.manifest.capabilities.runtime.map((c) => sanitizeDisplayText(c)).join(', ') || '(none)';
           const previewText = [
             `Bundle preview: ${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)})`,
             `  SHA-256 verified: ${sanitizeDisplayText(verified.sha256)}`,
-            `  Trust tier: ${plan.trustTier}`,
-            `  Active runtime caps: ${safeRuntime}`,
-            plan.quarantine.required
-              ? `  QUARANTINE REQUIRED: withheld [${safeRevoked}] — ${safeReason}`
-              : '  Quarantine: none',
+            `  Asks for: ${wanted}`,
+            ...(plan.quarantine.required ? [`  ${sanitizeDisplayText(plan.quarantine.reason)}`] : []),
+            `  Trust tier: ${plan.trustTier}. It doesn't run until you set its trust.`,
             'Re-run with --yes to commit this verified install.',
             '',
           ].join('\n');
@@ -959,8 +977,8 @@ export async function handlePluginSubcommand(input: {
           ecosystemDir,
           trustTier,
         });
-        const text = `Installed bundle "${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" to ${sanitizeDisplayText(receipt.installDir)}${receipt.quarantined ? ' [QUARANTINED]' : ''}.`;
-        await emitPluginChange({ ok: true, installed: true, receipt }, text);
+        const text = `Installed bundle "${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" to ${sanitizeDisplayText(receipt.installDir)}. It doesn't run until you set its trust: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} limited`;
+        await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1165,7 +1183,7 @@ export async function handlePluginSubcommand(input: {
           ` * virtual module inside the QuickJS-WASM sandbox and kept external by \`goodvibes plugin build\`).`,
           ` *`,
           ` * Trust tiers:`,
-          ` * - untrusted: strictly quarantined (never activated until granted \`limited\` or verified \`trusted\`)`,
+          ` * - untrusted: never runs, until its trust is set to \`limited\` or \`trusted\``,
           ` * - limited:   isolated QuickJS-WASM sandbox (register.panel, filesystem.read, register.command, register.tool, register.hook, register.provider, register.gateway, register.channel)`,
           ` * - trusted:   + filesystem.write, network.outbound, shell.exec, events:read`,
           ` */`,
@@ -1475,7 +1493,7 @@ export async function handlePluginSubcommand(input: {
         if (!removed) {
           return emitError(`No trust record for "${sanitizeDisplayText(pos[1])}".`, 1, 'not_found');
         }
-        await emitPluginChange({ ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
+        await emitPluginChange(pos[1], { ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
         return 0;
       } catch (err) {
         return emitError(`Failed to revoke trust: ${err instanceof Error ? err.message : String(err)}`, 1, 'trust_revoke_failed');
@@ -1697,6 +1715,7 @@ export async function handlePluginSubcommand(input: {
         ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
       await emitPluginChange(
+        id,
         { ok: true, record },
         `Set trust for "${sanitizeDisplayText(id)}" to "${tier}"${record.contentDigest ? ` (bound ${sanitizeDisplayText(record.contentDigest.slice(0, 19))})` : ''}.`,
       );
@@ -1720,12 +1739,12 @@ export async function runPluginsSlashCommand(args: readonly string[], ctx: Slash
     const res = await ctx.client.call<Record<string, unknown>>('plugins.status', {});
     const list = Array.isArray(res['plugins']) ? (res['plugins'] as Array<Record<string, unknown>>) : [];
     if (list.length === 0) {
-      ctx.write('No runtime plugins loaded. Use `goodvibes plugin init` or `/plugins reload`.\n');
+      ctx.write('No plugins are installed. You start one of your own with `goodvibes plugin init`.\n');
       return;
     }
     ctx.write(`Plugins (${list.length}):\n${list.map((p) => {
       const id = sanitizeDisplayText(String(p['id'] ?? p['name'] ?? 'unknown'));
-      const state = sanitizeDisplayText(String(p['state'] ?? p['status'] ?? 'loaded'));
+      const state = sanitizeDisplayText(pluginStateLabel(String(p['state'] ?? p['status'] ?? 'loaded')));
       const tier = p['trustTier'] ? ` tier=${sanitizeDisplayText(String(p['trustTier']))}` : '';
       const reason = typeof p['reason'] === 'string' && p['reason'].trim() ? ` (${sanitizeDisplayText(p['reason'].trim())})` : '';
       return `  ${id} [${state}]${tier}${reason}`;
@@ -1737,19 +1756,19 @@ export async function runPluginsSlashCommand(args: readonly string[], ctx: Slash
       ctx.write(`${PLUGINS_OVER_SSH}\n`);
       return;
     }
+    const targetId = args[1]?.trim();
     if (sub === 'reload') {
-      const summary = summarizePluginsReloadResponse(await ctx.client.call<Record<string, unknown>>('plugins.reload', {}));
+      const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', targetId ? { id: targetId } : {});
       await ctx.onPluginsReloaded?.();
       ctx.refreshStatus?.();
-      ctx.write(`${reloadedPluginsLine(summary)}\n`);
+      ctx.write(`${targetId ? loadedPluginText(res, targetId).text : reloadedPluginsLine(summarizePluginsReloadResponse(res))}\n`);
       return;
     }
-    const targetId = args[1]?.trim();
     const res = await ctx.client.call<Record<string, unknown>>('plugins.unload', targetId && targetId !== '--all' ? { id: targetId } : {});
     const unloaded = Array.isArray(res['unloaded']) ? (res['unloaded'] as unknown[]).map((v) => sanitizeDisplayText(String(v))) : [];
     await ctx.onPluginsReloaded?.();
-    ctx.write(`${stoppedPluginsLine(unloaded)}\n`);
+    ctx.write(`${stoppedPluginsLine(unloaded, targetId === '--all' ? undefined : targetId)}\n`);
     return;
   }
-  ctx.write('Usage: /plugins [status|reload|unload <id>]\n');
+  ctx.write('Usage: /plugins [status|reload [<id>]|unload <id>]\n');
 }

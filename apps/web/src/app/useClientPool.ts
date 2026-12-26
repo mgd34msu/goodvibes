@@ -662,6 +662,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
         forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
+      } else if (evType === 'plugin.changed' && rawEv?.['reason'] === 'ended') {
+        const isOthers = ({ pluginId }: { readonly pluginId: string }): boolean => pluginId !== rawEv['pluginId'];
+        setPluginStatuses((prev) => prev.filter(isOthers));
+        setPluginWidgets((prev) => prev.filter(isOthers));
       } else if (evType === 'plugin.notify' && rawEv) {
         const parsed = parsePluginNotifyEvent(rawEv);
         if (parsed?.kind === 'status') {

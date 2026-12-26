@@ -3,6 +3,7 @@ import type {
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
+  McpNotKept,
   McpServerSignIn,
   ModuleManifest,
   OptionValue,
@@ -378,8 +379,6 @@ export interface McpConnectConfig {
   /** Ends the start of its new connection. One that runs goes on as it was. */
   readonly stop?: AbortSignal | undefined;
 }
-
-export type McpNotKept = 'headers' | 'variables' | 'sign-in';
 
 export interface McpConnectResult {
   readonly id: string;

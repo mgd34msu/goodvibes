@@ -114,6 +114,33 @@ function savedCommand(json: string | null): string[] | undefined {
   }
 }
 
+const McpJsonServerSchema = z.object({
+  command: z.string().min(1).optional(),
+  args: z.array(z.string()).optional(),
+  url: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+});
+const POINTS_TO_KEY = 'refers to a stored key or a file of yours. A file in a project can\'t use those; add this server yourself';
+
+/** The entries of a `.mcp.json`, each still as it was written: one with a mistake does not keep the others out. */
+function serversInMcpJson(text: string): Record<string, unknown> {
+  let file: unknown;
+  try {
+    file = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`The .mcp.json of this project is not valid JSON (${err instanceof Error ? err.message : String(err)}).`);
+  }
+  const parsed = z.object({ mcpServers: z.record(z.string(), z.unknown()).optional() }).safeParse(file);
+  if (!parsed.success) throw new Error('The .mcp.json of this project does not list its servers under "mcpServers", by their names.');
+  return parsed.data.mcpServers ?? {};
+}
+
+function isHttpUrl(text: string): boolean {
+  const protocol = URL.canParse(text) ? new URL(text).protocol : '';
+  return protocol === 'http:' || protocol === 'https:';
+}
+
 export interface SubscriptionOAuthHooks {
   readonly exchangeOpenAiCodexAuthCode?: typeof exchangeOpenAiCodexAuthCode | undefined;
   readonly startCopilotDeviceAuth?: typeof startCopilotDeviceAuth | undefined;
@@ -685,65 +712,46 @@ export function registerProviderRpcs(
       try {
         const lst = lstatSync(cfgPath);
         if (lst.isSymbolicLink()) {
-          throw new Error('Refused symlinked .mcp.json');
+          throw new Error('The .mcp.json of this project is a symlink to another file, so it is not read.');
         }
         if (!lst.isFile() || lst.size > 256 * 1024) {
-          throw new Error('.mcp.json must be a regular file under 256 KB');
+          throw new Error('The .mcp.json of this project is not a file of at most 256 KB, so it is not read.');
         }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code === 'ENOENT') {
-          return { imported: [], warnings: ['No .mcp.json found in workspace'] };
+          return { imported: [], warnings: ['This project has no .mcp.json.'] };
         }
         throw err;
       }
-      const rawCfgText = readRegularFileNoFollow(cfgPath, 256 * 1024).toString('utf8');
-      const ProjectMcpConfigSchema = z.object({
-        mcpServers: z.record(
-          z.string(),
-          z.object({
-            command: z.string().min(1).optional(),
-            args: z.array(z.string()).optional(),
-            url: z.string().url().optional(),
-            headers: z.record(z.string(), z.string()).optional(),
-            env: z.record(z.string(), z.string()).optional(),
-          }),
-        ).optional(),
-      });
-      const parsedCfg = ProjectMcpConfigSchema.parse(JSON.parse(rawCfgText));
+      const servers = serversInMcpJson(readRegularFileNoFollow(cfgPath, 256 * 1024).toString('utf8'));
       const imported: string[] = [];
       const warnings: string[] = [];
       const project = projectFolderFor(sink, safeRoot);
-      for (const [id, spec] of Object.entries(parsedCfg.mcpServers ?? {})) {
+      for (const [id, entry] of Object.entries(servers)) {
         if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
-          warnings.push(`Skipped invalid MCP server ID "${id}"`);
+          warnings.push(`"${id}" was left out: a name has at most 64 letters, digits, dots, hyphens and underscores`);
           continue;
         }
-        if (spec.url !== undefined) {
-          let parsedSpecUrl: URL;
-          try {
-            parsedSpecUrl = new URL(spec.url);
-          } catch {
-            warnings.push(`${id}: skipped invalid MCP URL`);
-            continue;
-          }
-          if ((parsedSpecUrl.protocol !== 'http:' && parsedSpecUrl.protocol !== 'https:') || valueContainsMcpSecretRef(spec.url)) {
-            warnings.push(`${id}: refused untrusted .mcp.json URL scheme; only http(s) endpoints are allowed`);
-            continue;
-          }
+        const parsed = McpJsonServerSchema.safeParse(entry);
+        if (!parsed.success) {
+          const [issue] = parsed.error.issues;
+          warnings.push(`${id}: left out, because ${issue && issue.path.length > 0 ? `its "${issue.path.join('.')}"` : 'its entry'} is not as it has to be${issue ? ` (${issue.message})` : ''}`);
+          continue;
+        }
+        const spec = parsed.data;
+        if (spec.url !== undefined && (!isHttpUrl(spec.url) || valueContainsMcpSecretRef(spec.url))) {
+          warnings.push(`${id}: left out, because its address is not one with http:// or https://`);
+          continue;
         }
         const secretHeaderKey = findUntrustedMcpSecretRef(spec.headers);
         if (secretHeaderKey !== null) {
-          warnings.push(
-            `${id}: refused untrusted .mcp.json secret reference in header "${secretHeaderKey}"; bind vault/external secrets explicitly via mcp.servers.add`,
-          );
+          warnings.push(`${id}: left out, because its header "${secretHeaderKey}" ${POINTS_TO_KEY}`);
           continue;
         }
         const secretEnvKey = findUntrustedMcpSecretRef(spec.env);
         if (secretEnvKey !== null) {
-          warnings.push(
-            `${id}: refused untrusted .mcp.json secret reference in env "${secretEnvKey}"; bind vault/external secrets explicitly via mcp.servers.add`,
-          );
+          warnings.push(`${id}: left out, because its variable "${secretEnvKey}" ${POINTS_TO_KEY}`);
           continue;
         }
         const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
@@ -870,7 +878,7 @@ export function registerProviderRpcs(
 
         const canReconnect = Boolean((liveClient || persisted) && (url || (command && command.length > 0)));
         if (p.reconnect === true && !canReconnect) {
-          throw new Error(`Cannot reconnect MCP server "${p.id}": server is neither connected nor persisted`);
+          throw new Error(`There is no MCP server "${p.id}".`);
         }
         if (
           p.endpoint !== undefined
@@ -878,7 +886,7 @@ export function registerProviderRpcs(
           && resolvedEndpoint !== configuredEndpoint
         ) {
           throw new Error(
-            `Refused mcp.repin for "${p.id}": explicit endpoint "${resolvedEndpoint}" does not match configured server endpoint "${configuredEndpoint}"`,
+            `The MCP server "${p.id}" is saved with ${configuredEndpoint}, not with ${resolvedEndpoint}. Nothing was changed.`,
           );
         }
 
@@ -906,7 +914,7 @@ export function registerProviderRpcs(
         } else {
           // Probe live schemas from the server without pinStore so drifted schemas can be explicitly re-pinned
           if (!url && (!command || command.length === 0)) {
-            throw new Error(`Cannot repin MCP server "${p.id}": provide explicit tools or configure/connect the server first`);
+            throw new Error(`The MCP server "${p.id}" has to run, or its tools have to be given, before they can be used as they are now.`);
           }
           const place = placeOf({ url, command });
           const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'headers', place).values ?? liveHeaders, 'header');
@@ -1118,11 +1126,12 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'plugins.reload',
     riskClass: 'admin',
-    description: 'Atomically reload installed sandboxed plugins in fresh QuickJS-WASM sandboxes',
-    inputSchema: z.object({}).optional(),
-    handler: async () => {
-      const plugins = await pluginHost.reload();
-      emitPluginChangedEvent(daemon, 'reload');
+    description: 'Atomically reload installed sandboxed plugins in fresh QuickJS-WASM sandboxes: all of them, or with `id` only this one. What was unloaded runs again.',
+    inputSchema: z.object({ id: z.string().trim().min(1).optional() }).optional(),
+    handler: async (p) => {
+      const id = p?.id;
+      const plugins = await pluginHost.reload(id === undefined ? 'all' : [id], id);
+      emitPluginChangedEvent(daemon, 'reload', id);
       return { ok: true, allowThirdPartyPlugins, activeVmCount: pluginHost.activeVmCount, plugins, commands: pluginHost.listCommands(), surfaces: pluginHost.getSurfaces() };
     },
   });

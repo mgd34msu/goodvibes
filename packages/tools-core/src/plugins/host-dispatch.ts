@@ -149,7 +149,7 @@ export async function renderPluginPanel(
     ?? (invokeCtx?.sessionId
       ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(invokeCtx.sessionId))
       : undefined);
-  const { content, structured }: PluginPanelRenderedOutput = await runWithPluginWorkspaceRoot(scopedRoot, () =>
+  const { content, structured, styleSheet }: PluginPanelRenderedOutput = await runWithPluginWorkspaceRoot(scopedRoot, () =>
     found.renderStructured
       ? found.renderStructured(safeW, safeH)
       : found.render(safeW, safeH).then((text) => ({ content: text })),
@@ -162,6 +162,7 @@ export async function renderPluginPanel(
     ...(found.description !== undefined ? { description: found.description } : {}),
     content,
     ...(structured !== undefined ? { structured } : {}),
+    ...(styleSheet !== undefined ? { styleSheet } : {}),
     hasActions: Boolean(
       found.onAction
       || found.hasActions

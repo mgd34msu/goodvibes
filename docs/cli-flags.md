@@ -121,7 +121,8 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 ```sh
 goodvibes plugin status [--json]
-goodvibes plugin reload [--json]
+goodvibes plugin reload [<id>] [--json]
+goodvibes plugin unload <id> [--json]
 goodvibes plugin panel [<panelId> [actionId]] [--json]
 goodvibes plugin bundles browse <index-url-or-file>
 goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]

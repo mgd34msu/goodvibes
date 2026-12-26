@@ -393,9 +393,9 @@ export interface PluginStructuredPanelContent {
   readonly form?: PluginPanelForm | undefined;
   readonly tabs?: readonly PluginPanelTab[] | undefined;
   /**
-   * Optional bounded HTML fragment (<= 128 KiB), served ONLY via the daemon
-   * opaque-origin sandboxed route and NEVER rendered raw in the parent DOM.
-   * The style sheets the plugin imports are put into it, with the pictures and fonts they use.
+   * A page of the panel's own, of 2 MB at most. It is shown in the web app and the desktop app, in a frame that can't
+   * reach the app around it. The style sheets the plugin imports are put into it, with the pictures and fonts they use,
+   * which don't count towards its size.
    */
   readonly uiHtml?: string | undefined;
 }

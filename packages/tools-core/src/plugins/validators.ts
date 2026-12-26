@@ -69,7 +69,6 @@ export const MAX_PLUGIN_STORAGE_KEY_CHARS = 256;
 export const MAX_PLUGIN_STORAGE_VALUE_BYTES = 64 * 1024;
 export const MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN = 500;
 export const MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN = 2 * 1024 * 1024;
-export const MAX_PANEL_UI_HTML_BYTES = 128 * 1024;
 export const MAX_PANEL_DESCRIPTION_CHARS = 512;
 export const MAX_REFUSAL_REGISTRY_ENTRIES = 64;
 export const MAX_SANDBOX_REGISTRATIONS_PER_SURFACE = 64;
@@ -650,23 +649,14 @@ export function hookTimeout(raw: unknown): { readonly timeoutMs?: number } {
 export interface PluginPanelRenderedOutput {
   readonly content: string;
   readonly structured?: PluginStructuredPanelContent | undefined;
+  /** The plugin's own style sheet, when the panel has a page. GoodVibes adds it. */
+  readonly styleSheet?: string | undefined;
 }
 
 export function normalizePanelSlot(raw: unknown): PluginPanelSlot | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   return VALID_PANEL_SLOTS.has(trimmed) ? (trimmed as PluginPanelSlot) : undefined;
-}
-
-function truncateUtf8Bytes(input: string, maxBytes: number): string {
-  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
-  const buf = Buffer.from(input, 'utf8');
-  let end = maxBytes;
-  // Back off UTF-8 continuation bytes (10xxxxxx) so we never split a multibyte char
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return buf.subarray(0, end).toString('utf8');
 }
 
 /**
@@ -896,10 +886,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
       }
     }
 
-    const uiHtml =
-      typeof rec['uiHtml'] === 'string'
-        ? truncateUtf8Bytes(rec['uiHtml'].replace(/\u0000/g, ''), MAX_PANEL_UI_HTML_BYTES)
-        : undefined;
+    const uiHtml = typeof rec['uiHtml'] === 'string' ? rec['uiHtml'].replace(/\u0000/g, '') : undefined;
 
     const structured: PluginStructuredPanelContent = {
       ...(title !== undefined ? { title } : {}),

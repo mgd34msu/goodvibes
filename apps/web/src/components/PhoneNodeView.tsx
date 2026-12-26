@@ -49,7 +49,9 @@ import {
 } from '../lib/pwa.ts';
 import { errMsg, isRpcForbidden } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 
 export interface PairedDeviceRow {
@@ -215,6 +217,7 @@ export function PhoneNodeView(props: {
   );
   const [grants, setGrants] = useState<DeviceGrants>(() => executor.getGrants());
   const [activity, setActivity] = useState<readonly PhoneNodeActivity[]>(() => executor.getActivity());
+  const [drawnActivity, setDrawnActivity] = useState(LIST_PAGE_ROWS);
   const [executedCount, setExecutedCount] = useState<number>(() => executor.getExecutedCount());
   const [runningCap, setRunningCap] = useState<DeviceCapabilityId | null>(null);
   const [confirmUnbindNode, setConfirmUnbindNode] = useState<PhoneNodeIdentity | null>(null);
@@ -835,16 +838,23 @@ export function PhoneNodeView(props: {
               No local device capability executions recorded in this session yet.
             </div>
           ) : (
-            activity.slice(0, 12).map((entry) => (
-              <div key={entry.workId} className="gv-row-between" style={{ fontSize: 12 }}>
-                <span className="gv-truncate">
-                  <strong>{entry.capability}</strong> · {entry.detail}
-                </span>
-                <span className={`gv-pill ${entry.ok ? 'gv-pill-ok' : 'gv-pill-danger'}`}>
-                  {entry.ok ? 'ok' : 'denied/err'}
-                </span>
-              </div>
-            ))
+            <div className="gv-long-list" style={{ maxHeight: 320 }}>
+              {activity.slice(0, drawnActivity).map((entry) => (
+                <div key={entry.workId} className="gv-row-between" style={{ fontSize: 12 }}>
+                  <span style={{ minWidth: 0 }}>
+                    <strong>{entry.capability}</strong> · {entry.detail}
+                  </span>
+                  <span className={`gv-pill ${entry.ok ? 'gv-pill-ok' : 'gv-pill-danger'}`} style={{ flexShrink: 0 }}>
+                    {entry.ok ? 'ok' : 'denied/err'}
+                  </span>
+                </div>
+              ))}
+              <ListEnd
+                shown={drawnActivity}
+                hasMore={drawnActivity < activity.length}
+                onMore={() => setDrawnActivity((n) => n + LIST_PAGE_ROWS)}
+              />
+            </div>
           )}
         </div>
       </div>

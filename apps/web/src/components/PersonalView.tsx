@@ -15,6 +15,7 @@ import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar
 import { CALENDAR_SYNC_TIMEOUT_MS, importIcs, loadCalendarEvents } from '../lib/calendar-load.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { CardBudget } from './CardBudget.tsx';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
@@ -139,7 +140,7 @@ export function PersonalView(props: {
   /** What is typed over the stored one and not saved yet. */
   const [typedPurchaseWait, setTypedPurchaseWait] = useState<string | null>(null);
   const purchaseWait = typedPurchaseWait ?? storedPurchaseWait;
-  const [budgetView, setBudgetView] = useState<{ profileLabel: string; dailySpentUsd: number; monthlySpentUsd: number; recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number; unconfirmed?: boolean }> } | null>(null);
+  const [budgetView, setBudgetView] = useState<{ readonly profileId: string; readonly label: string } | null>(null);
   const [addrLabel, setAddrLabel] = useState('');
   const [addrRecipient, setAddrRecipient] = useState('');
   const [addrStreet, setAddrStreet] = useState('');
@@ -208,7 +209,6 @@ export function PersonalView(props: {
   } | null>(null);
   const loadGenRef = useRef(0);
   const payCheckGenRef = useRef(0);
-  const budgetGenRef = useRef(0);
   const giftsGenRef = useRef(0);
   const notesGenRef = useRef(0);
   const callingHaServiceRef = useRef(false);
@@ -232,7 +232,6 @@ export function PersonalView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       payCheckGenRef.current += 1;
-      budgetGenRef.current += 1;
       giftsGenRef.current += 1;
       callingHaServiceRef.current = false;
     };
@@ -260,7 +259,6 @@ export function PersonalView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       payCheckGenRef.current += 1;
-      budgetGenRef.current += 1;
       giftsGenRef.current += 1;
       callingHaServiceRef.current = false;
       setCallingHaService(false);
@@ -422,7 +420,6 @@ export function PersonalView(props: {
       giftsGenRef.current += 1;
     }
     payCheckGenRef.current += 1;
-    budgetGenRef.current += 1;
     if (state.connection === 'connected') void loadTab();
     return () => {
       loadGenRef.current += 1;
@@ -1657,24 +1654,7 @@ export function PersonalView(props: {
                       <button
                         type="button"
                         className="gv-btn"
-                        onClick={async () => {
-                          const reqClient = client;
-                          if (!reqClient) return;
-                          const reqHostGen = hostGenRef.current;
-                          const reqGen = ++budgetGenRef.current;
-                          try {
-                            const status = await reqClient.call<{
-                              dailySpentUsd: number;
-                              monthlySpentUsd: number;
-                              recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number; unconfirmed?: boolean }>;
-                            }>('payments.budgetStatus', { profileId: c.id });
-                            if (reqGen === budgetGenRef.current && activeTabRef.current === 'payments' && isCurrentHost(reqClient, reqHostGen)) {
-                              setBudgetView({ profileLabel: c.label, ...status });
-                            }
-                          } catch (err) {
-                            if (reqGen === budgetGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                          }
-                        }}
+                        onClick={() => setBudgetView({ profileId: c.id, label: c.label })}
                       >
                         Budget
                       </button>
@@ -1690,7 +1670,6 @@ export function PersonalView(props: {
                           run: () => runGuardedMutation(
                             (reqClient) => reqClient.call('payments.deleteProfile', { id: c.id }),
                             async () => {
-                              budgetGenRef.current += 1;
                               payCheckGenRef.current += 1;
                               setBudgetView(null);
                               setPayCheckResult('');
@@ -1723,25 +1702,14 @@ export function PersonalView(props: {
                 ))}
                 {payCheckResult &&<div className="gv-pill">{payCheckResult}</div>}
                 {budgetView && (
-                  <div className="gv-card">
-                    <div className="gv-row-between">
-                      <strong>Budget Status: {budgetView.profileLabel}</strong>
-                      <button type="button" className="gv-btn" onClick={() => setBudgetView(null)}>Close</button>
-                    </div>
-                    <div className="gv-muted" style={{ fontSize: 12 }}>
-                      Daily spent: ${budgetView.dailySpentUsd.toFixed(2)} · Monthly spent: ${budgetView.monthlySpentUsd.toFixed(2)}
-                    </div>
-                    {budgetView.recent.length === 0 ? (
-                      <div className="gv-muted" style={{ fontSize: 12 }}>No recorded purchases yet.</div>
-                    ) : (
-                      budgetView.recent.slice(0, 5).map((r) => (
-                        <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                          <span>{r.merchant}{r.unconfirmed ? ' (not confirmed)' : ''}</span>
-                          <span>${r.amountUsd.toFixed(2)}</span>
-                        </div>
-                      ))
-                    )}
-                  </div>
+                  <CardBudget
+                    key={budgetView.profileId}
+                    client={client}
+                    profileId={budgetView.profileId}
+                    label={budgetView.label}
+                    onClose={() => setBudgetView(null)}
+                    onError={notifyRpcErr}
+                  />
                 )}
 
                 <form

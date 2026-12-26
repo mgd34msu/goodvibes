@@ -1,5 +1,5 @@
 /** What the terminal app offers on a connection that may not do everything. GoodVibes refuses the rest there, so none of it is offered. */
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { LimitedRights } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from './commands.ts';
 
@@ -9,6 +9,15 @@ type Rights = LimitedRights | undefined;
 export async function keepChoice(client: Pick<GoodVibesClient, 'call' | 'getState'>, key: string, value: unknown): Promise<void> {
   if (client.getState().rights === undefined) await client.call('settings.set', { key, value });
 }
+
+const ONLY_HERE = {
+  'drivers.default': 'Only in this chat: it could not be saved for new ones',
+  'display.theme': 'Only until you close this window: it could not be saved',
+};
+
+/** The same for what counts here already. Answers what is to be said when it could not be kept. */
+export const keepOrSay = async (client: Pick<GoodVibesClient, 'call' | 'getState'>, key: keyof typeof ONLY_HERE, value: string): Promise<string | undefined> =>
+  await keepChoice(client, key, value).then(() => undefined, (err: unknown) => whyNotDone(ONLY_HERE[key], err));
 
 /** For the chats themselves, and for this window. */
 const COMMANDS: ReadonlySet<string> = new Set([

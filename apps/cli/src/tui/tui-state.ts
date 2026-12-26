@@ -568,6 +568,7 @@ export interface FullScreenTuiDeps {
   readonly cliVersion: string;
   readonly initialSession: SessionRecord;
   readonly initialAgentPaneOpen: boolean;
+  readonly initialScreen?: WorkspaceModalKind | undefined;
   readonly initialThemeId: string;
   readonly initialModeOverride: PermissionMode | undefined;
   readonly initialAutonomyLevel?: AutonomyLevel | undefined;

@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import type {
   ApprovalRecord,
@@ -12,7 +13,7 @@ import type {
   AutonomyLevel,
 } from '@goodvibes/contracts';
 import { foldedSearchTerms, foldSearchText, holdsEveryTerm, type FoundChats } from '@goodvibes/contracts/search-text';
-import { unrefTimer } from '@goodvibes/sandbox';
+import { endWithout, unrefTimer } from '@goodvibes/sandbox';
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
 
@@ -76,18 +77,13 @@ export type ReadWorkerRequest =
       readonly sessionId?: string | undefined;
     }
   | {
-      readonly kind: 'shellSnapshot';
-      readonly id: number;
-      readonly dbPath: string;
-    }
-  | {
       readonly kind: 'sessionDetail';
       readonly id: number;
       readonly dbPath: string;
       readonly sessionId: string;
       readonly part: SessionPart | undefined;
     }
-  | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly dbPath: string };
+  | { readonly kind: 'shellSnapshot' | 'syncLog' | 'checkpoint' | 'quickCheck'; readonly id: number; readonly dbPath: string };
 
 export type ReadWorkerResponse =
   | {
@@ -130,6 +126,12 @@ export type ReadWorkerResponse =
       readonly result: SessionDetailSnapshot | undefined;
     }
   | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly ok: true }
+  | {
+      readonly kind: 'quickCheck';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: string;
+    }
   | {
       readonly kind: 'closed';
     }
@@ -233,6 +235,15 @@ export function sessionsWithTitle(
   return sessions.filter((s) => holdsEveryTerm(foldSearchText(s.title), terms)).slice(0, limit).map((s) => s.id);
 }
 
+/** Reads the whole file and says "ok", or the first thing that is damaged. */
+export function quickCheck(db: Database): string {
+  try {
+    return db.query<{ quick_check: string | null }, []>('PRAGMA quick_check(1)').get()?.quick_check?.trim() || 'ok';
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 interface PendingJob {
   readonly resolve: (resp: ReadWorkerResponse) => void;
   readonly reject: (err: Error) => void;
@@ -246,13 +257,6 @@ function setWorkerRef(worker: Worker, ref: boolean): void {
   }
 }
 
-/**
- * Main-thread client managing a dedicated readonly Bun Worker for WAL SQLite queries.
- *
- * - Only instantiated for file-backed WAL databases (never `:memory:` or `DELETE` mode).
- * - A query takes as long as it takes. A search ends with the signal of its caller.
- * - `close()` terminates the worker cleanly and rejects any pending calls before DB close.
- */
 const BUNDLED_READ_WORKER_PATH = '/$bunfs/root/packages/kernel/src/sqlite-read-worker-entry.js';
 
 function resolveReadWorkerSpecifier(): string | URL {
@@ -266,6 +270,11 @@ function resolveReadWorkerSpecifier(): string | URL {
   return new URL('./sqlite-read-worker-entry.ts', import.meta.url);
 }
 
+/**
+ * A thread that reads a WAL database, one request after the other. It is only for a database in a file, and it starts with
+ * the first request. How long one takes depends on the size of the database and on the disk, so there is no limit. A
+ * search ends with the signal of its caller.
+ */
 export class SqliteReadWorkerClient {
   private worker: Worker | null = null;
   private nextId = 1;
@@ -331,6 +340,7 @@ export class SqliteReadWorkerClient {
     this.pending.clear();
     for (const job of jobs) job.reject(reason);
     if (active !== null) {
+      if (jobs.length > 0) endWithout(active);
       try {
         active.postMessage({ kind: 'close' } satisfies ReadWorkerRequest);
       } catch {
@@ -348,10 +358,13 @@ export class SqliteReadWorkerClient {
   private drop(id: number, reason: unknown): void {
     const job = this.pending.get(id);
     if (!job) return;
-    this.pending.delete(id);
     const err = reason instanceof Error ? reason : new Error(String(reason));
+    if (this.pending.size === 1) {
+      this.resetWorker(err);
+      return;
+    }
+    this.pending.delete(id);
     job.reject(err);
-    if (this.pending.size === 0) this.resetWorker(err);
   }
 
   private dispatch(
@@ -456,14 +469,23 @@ export class SqliteReadWorkerClient {
     await this.dispatch((id) => ({ kind: 'checkpoint', id, dbPath: this.dbPath }));
   }
 
+  async quickCheck(): Promise<string> {
+    const resp = await this.dispatch((id) => ({ kind: 'quickCheck', id, dbPath: this.dbPath }));
+    if (resp.kind !== 'quickCheck') {
+      throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    }
+    return resp.result;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
     this.resetWorker(new SqliteReadWorkerClosedError());
   }
 
-  async closeAsync(ackTimeoutMs = 500): Promise<void> {
-    if (this.closed) return;
+  /** Says whether the thread has let go of the database. One that is in a long read does that when it is done with it. */
+  async closeAsync(ackTimeoutMs = 500): Promise<boolean> {
+    if (this.closed) return true;
     this.closed = true;
     const active = this.worker;
     this.worker = null;
@@ -471,28 +493,27 @@ export class SqliteReadWorkerClient {
     const jobs = [...this.pending.values()];
     this.pending.clear();
     for (const job of jobs) job.reject(closedErr);
-    if (active === null) return;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = (): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(ackTimer);
-        resolve();
-      };
-      const ackTimer = setTimeout(done, Math.max(20, ackTimeoutMs));
+    if (active === null) return true;
+    const hasLetGo = await new Promise<boolean>((resolve) => {
+      const ackTimer = setTimeout(() => resolve(false), Math.max(20, ackTimeoutMs));
       unrefTimer(ackTimer);
-      this.closeAckResolvers.push(done);
+      this.closeAckResolvers.push(() => {
+        clearTimeout(ackTimer);
+        resolve(true);
+      });
       try {
         active.postMessage({ kind: 'close' } satisfies ReadWorkerRequest);
       } catch {
-        done();
+        clearTimeout(ackTimer);
+        resolve(true);
       }
     });
+    if (!hasLetGo) endWithout(active);
     try {
       active.terminate();
     } catch {
       // ignore terminate failure
     }
+    return hasLetGo;
   }
 }

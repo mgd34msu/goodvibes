@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { unrefTimer } from '@goodvibes/contracts';
 import { spawnContainedProcess, stopChildGracefully } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
+import { processorTime } from './processes.ts';
 
 /** How long output may still arrive after the command has ended: something it started can hold it open. */
 const LATE_OUTPUT_MS = 1_000;
@@ -14,6 +15,8 @@ export interface CommandOptions {
   /** The home folder when absent. */
   readonly cwd?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  /** Ends it when it has done nothing for this long. A command that works may take any time. */
+  readonly stuckAfterMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onLine?: ((line: string) => void) | undefined;
 }
@@ -28,6 +31,28 @@ export interface CommandResult {
 }
 
 export type CommandRunner = (argv: readonly string[], options: CommandOptions) => Promise<CommandResult>;
+
+/** A program that only waits wakes up now and then, too. One that reads or writes uses far more than this. */
+const WORKING_SHARE = 1 / 600;
+
+/** Calls `onStuck` when a process has used next to no processor time for so long. Returns how to end the watch. */
+function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () => void {
+  let usedBefore = 0;
+  let since = performance.now();
+  const timer = setInterval(() => {
+    void processorTime(pid).catch(() => undefined).then((used = usedBefore) => {
+      const now = performance.now();
+      if (used - usedBefore >= stuckAfterMs * WORKING_SHARE) {
+        usedBefore = used;
+        since = now;
+      } else if (now - since >= stuckAfterMs) {
+        onStuck();
+      }
+    });
+  }, stuckAfterMs / 20);
+  unrefTimer(timer);
+  return () => clearInterval(timer);
+}
 
 class Output {
   text = '';
@@ -82,6 +107,7 @@ export const runCommand: CommandRunner = async (argv, options) => {
   options.signal?.addEventListener('abort', cancel, { once: true });
   const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.timeoutMs);
   if (timer) unrefTimer(timer);
+  const endWatch = options.stuckAfterMs === undefined ? undefined : watchWork(child.pid, options.stuckAfterMs, () => stop('timeout'));
   const stdout = new Output(options.onLine);
   const stderr = new Output(options.onLine);
   const read = Promise.all([stdout.read(child.stdout), stderr.read(child.stderr)]).catch(() => {});
@@ -93,6 +119,7 @@ export const runCommand: CommandRunner = async (argv, options) => {
   } finally {
     clearTimeout(late);
     clearTimeout(timer);
+    endWatch?.();
     options.signal?.removeEventListener('abort', cancel);
   }
 };

@@ -134,6 +134,7 @@ import {
   registerCoreAndBuiltinModules,
   runningOptInModules,
 } from './daemon-module-loader.ts';
+import { isDaemonSupervised } from './daemon-cli.ts';
 import {
   cleanupFailedStartup,
   createDaemonStopper,
@@ -164,6 +165,7 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
+import { completeServiceEntry } from './service-entry.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
@@ -250,7 +252,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
-    cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir);
+    cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
   }
   bootTimer.endPhase('lockMs');
@@ -1847,6 +1849,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
         { mode: 0o600, ensurePrivateParent: true },
       );
+    }
+    if (!options.checkStartOnly) {
+      cleanupRefs.homeLock?.noteService('running');
+      void sink.checkIntegrity();
+      if (isDaemonSupervised()) {
+        completeServiceEntry().catch((err: unknown) => {
+          console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
     }
 
     // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)

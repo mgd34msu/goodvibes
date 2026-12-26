@@ -68,7 +68,7 @@ A Slack, Discord, or Telegram channel listens as soon as you add it or turn it o
 
 A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time. When there is no project for a message, GoodVibes says so in the chat, and what to do.
 
-You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off.
+You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off. While one of them can't be reached, the others can't know whether it still runs, so the first to take a message shows it in the chat service: with an 👀 reaction in Slack and Discord (in Discord after a short message that disappears again, and in both with a short message that stays if the bot is not allowed to react), and with a note in a separate topic on ntfy. Telegram has no such mark, so the first message after one of them went off can wait for up to a minute there.
 
 In the web app, the project, the code and the account ID field of a channel are under **Places** → **Channels**. In the terminal app, open `/channels` and press `Enter` on the channel. There you choose its project, make a code, enter your account IDs, start and stop listening, turn it on and off, and send a message. A new code replaces the old one.
 

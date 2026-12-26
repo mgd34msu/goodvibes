@@ -17,6 +17,7 @@ import type { WorkflowEngine, WorkflowStepRunContext } from '@goodvibes/mod-work
 import { z } from 'zod';
 import { shortenAgentText } from './after-restart.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
+import { machineName } from './mesh-asker.ts';
 import { noteReadOutside } from './workflow-sources.ts';
 
 /** So long the other machines have to be heard of again after this one was off, asleep or frozen. */
@@ -409,9 +410,7 @@ export class JobsElsewhere {
   }
 
   labelOf(nodeId: string): string {
-    return this.svc.coordinator.listNodes().find((n) => n.id === nodeId)?.label
-      ?? this.svc.group.listMembers().find((m) => m.nodeId === nodeId)?.label
-      ?? nodeId;
+    return machineName(this.svc, nodeId);
   }
 
   /** This machine was asleep or frozen itself: nothing could be heard of the others meanwhile. */

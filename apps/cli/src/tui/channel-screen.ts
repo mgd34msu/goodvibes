@@ -1,11 +1,9 @@
 /** A messaging channel as pages of the terminal app, opened from the list of channels: its project, the accounts that can write there, and a message to send. */
 import { changeChannel, channelListener, missingSecretsText, sendToChannel, typedAccountIds, type MessagingChannel } from '@goodvibes/client-runtime';
-import { showItems, type InspectorModal } from './modal-keys/inspector-items.ts';
+import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
   channelAccountLines,
   channelProjectText,
-  inspectorRefreshTicketMap,
-  loadResourceInspector,
   needsAccount,
   waitingCode,
   type ModalKeyEvent,
@@ -51,16 +49,7 @@ function whileShown(tui: TuiSessionState, list: InspectorModal): () => boolean {
   };
 }
 
-/** Reads the channels again. When they are being read once more by then, that counts and this answers `false`. */
-async function reload(tui: TuiSessionState, list: InspectorModal): Promise<boolean> {
-  const isShown = whileShown(tui, list);
-  const ticket = (inspectorRefreshTicketMap.get(list) ?? 0) + 1;
-  inspectorRefreshTicketMap.set(list, ticket);
-  const fresh = await loadResourceInspector(tui, 'channels');
-  if (!isShown() || inspectorRefreshTicketMap.get(list) !== ticket) return false;
-  showItems(list, fresh);
-  return true;
-}
+const reload = (tui: TuiSessionState, list: InspectorModal): Promise<boolean> => reloadList(tui, list, whileShown(tui, list));
 
 /** Something about the channels changed, or may have while there was no connection: what is shown of them is read again. */
 export function refreshChannels(tui: TuiSessionState, actions: Actions): void {

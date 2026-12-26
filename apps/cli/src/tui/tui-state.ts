@@ -101,6 +101,7 @@ import {
 } from './palette-probe.ts';
 import type { ChannelScreen } from './channel-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
+import type { PagesModal } from './pages.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
 import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
@@ -133,6 +134,7 @@ export type ActiveWorkspaceModal =
   | ConnectionScreen
   | ChannelScreen
   | PurchaseScreen
+  | PagesModal
   | ContractChangeScreen
   | {
       readonly kind: 'context';

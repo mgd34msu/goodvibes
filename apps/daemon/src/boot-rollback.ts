@@ -5,7 +5,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { canCloneIn, removeTreeSync, withReason } from '@goodvibes/sandbox';
 import { copyNeeds, DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
 import { installPackage, packageFile } from './desktop-package.ts';
-import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
+import { assertNobodyHas, keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
 import {
   CRASH_LOOP_FAILED_START_THRESHOLD,
@@ -38,6 +38,7 @@ import {
   writePreviousVersionSidecar,
   type Place,
 } from './program-places.ts';
+import { versionOfData } from './version-of-data.ts';
 
 export { CRASH_LOOP_FAILED_START_THRESHOLD, normalizeVersion, writePreviousVersionSidecar, type LifecycleMarker };
 
@@ -518,8 +519,10 @@ export class BootRollbackCoordinator {
       && normalizeVersion(fromCandidate) !== normalizeVersion(this.currentVersion);
     const copy = async (backup: DatabaseBackup, isNeeded: (db: Database) => boolean, whileWriting?: Parameters<DatabaseBackup['make']>[2]): Promise<boolean> => {
       if (!opts?.always && backup.meta()?.toVersion === normalizeVersion(this.currentVersion)) return false;
+      // When this version has already run here, data that it has to change came in a backup.
+      const cameWith = (): string | undefined => (versionUpgraded || !this.mainBackup ? undefined : versionOfData(this.mainBackup.database.path));
       const meta = (): DatabaseBackupMeta => ({
-        fromVersion: normalizeVersion(fromCandidate ?? marker.versionBefore ?? marker.version),
+        fromVersion: normalizeVersion(cameWith() ?? fromCandidate ?? marker.versionBefore ?? marker.version),
         toVersion: normalizeVersion(this.currentVersion),
         createdAt: this.now(),
       });
@@ -1083,16 +1086,19 @@ export class BootRollbackCoordinator {
 
   /**
    * Puts the databases back as they were before the update to this version, with what was done since, for a person who
-   * wants an older version again. Nothing may have them open. Gives back nothing when there is no copy of them any more.
+   * wants an older version again. While another program has one of them open, nothing is changed and it fails. Gives back
+   * nothing when there is no copy of them any more.
    */
   putDataBack(): { readonly to: string; readonly databases: readonly PutBack[] } | undefined {
     const meta = this.mainBackup?.meta();
     if (meta?.toVersion !== normalizeVersion(this.currentVersion)) return undefined;
     const { fromVersion: to } = meta;
-    const databases = this.allBackups().flatMap((backup) => {
+    const backups = this.allBackups().flatMap((backup) => {
       const { toVersion, createdAt } = backup.meta() ?? {};
-      return toVersion === meta.toVersion && createdAt !== undefined ? [backup.putBack(this.currentVersion, createdAt)] : [];
+      return toVersion === meta.toVersion && createdAt !== undefined ? [{ backup, createdAt }] : [];
     });
+    for (const { backup } of backups) assertNobodyHas(backup.database.path);
+    const databases = backups.map(({ backup, createdAt }) => backup.putBack(this.currentVersion, createdAt));
     const { undoNext: _noMore, versionBefore: _thatOne, startUnderway: _none, ...marker } = this.readMarker();
     this.writeMarker({ ...marker, version: to, lastStartedVersion: to, failedStartTimestamps: [] });
     // Until then this can be done once more, should it be cut off.

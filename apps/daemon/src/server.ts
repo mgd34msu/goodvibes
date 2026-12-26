@@ -210,6 +210,7 @@ import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.t
 import { forgetDrafts } from './unsent-drafts.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
+import { noteVersionOfData } from './version-of-data.ts';
 import { readPlan } from './whole-checkout.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
@@ -511,6 +512,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
     });
     runDaemonMigrations(sink);
+    noteVersionOfData(sink.db, DAEMON_VERSION);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash
     const { cutOffTurns } = sink.recoverInterruptedWork();

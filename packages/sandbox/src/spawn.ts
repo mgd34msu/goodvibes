@@ -25,6 +25,7 @@ import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
+import { endToldPrograms, processesOfGroups, type SayWaiting } from './told-to-end.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -252,36 +253,77 @@ const COMMAND_GRACE_MS = 1_500;
 const KILLED_MS = 1_000;
 const LOOK_AGAIN_MS = 10;
 
-/** Those that were told to end not long ago. */
-const endingCommands = new Set<OwnGroupProcess>();
+interface EndOptions {
+  readonly sandboxedWithBwrap: boolean;
+  readonly onForced?: (() => void) | undefined;
+}
+
+/** Those that were told to end and were not ended by force yet. */
+const endingCommands = new Map<OwnGroupProcess, EndOptions>();
+/** How many times GoodVibes ends in this process: then a command has as long as it works. */
+let ends = 0;
 
 /**
  * Ends a command with everything in its process group: gently first, and after 1.5 s by force. Then `onForced` is called,
  * since something that has left the group may still hold its output open.
  */
-export function endCommand(
-  proc: OwnGroupProcess,
-  options: { readonly sandboxedWithBwrap: boolean; readonly onForced?: (() => void) | undefined },
-): void {
+export function endCommand(proc: OwnGroupProcess, options: EndOptions): void {
   signalCommand(proc, 'SIGTERM', options.sandboxedWithBwrap);
-  endingCommands.add(proc);
+  endingCommands.set(proc, options);
   unrefTimer(setTimeout(() => {
-    signalCommand(proc, 'SIGKILL', options.sandboxedWithBwrap);
-    endingCommands.delete(proc);
-    options.onForced?.();
+    if (ends === 0 || !isThere(proc)) endByForce(proc);
   }, COMMAND_GRACE_MS));
 }
 
+function endByForce(proc: OwnGroupProcess): void {
+  const options = endingCommands.get(proc);
+  if (!options) return;
+  endingCommands.delete(proc);
+  signalCommand(proc, 'SIGKILL', options.sandboxedWithBwrap);
+  options.onForced?.();
+}
+
+const isThere = (proc: OwnGroupProcess): boolean => (process.platform === 'win32' ? proc.exitCode === null : signalGroup(proc.pid, 0));
+
+/** Commands that were told to end, and have their process group for themselves, are not told again. */
+export function endingGroups(): ReadonlySet<number> {
+  return new Set([...endingCommands.keys()].map(({ pid }) => pid));
+}
+
 /**
- * For when GoodVibes itself ends: settles when the commands that were told to end have ended, those that didn't do so by
- * themselves by force. One that hangs in the system is not waited for.
+ * For when GoodVibes itself ends: from now on a command that is told to end has as long as it goes on working, and one
+ * that does nothing is ended by force. The function it returns is called once nothing more is told to end, and settles
+ * when all have ended. One that hangs in the system is not waited for.
  */
-export async function commandsEnded(): Promise<void> {
-  const giveUpAt = Date.now() + COMMAND_GRACE_MS + KILLED_MS;
-  const isThere = (proc: OwnGroupProcess): boolean => (process.platform === 'win32' ? proc.exitCode === null : signalGroup(proc.pid, 0));
-  for (let left = [...endingCommands].filter(isThere); left.length > 0 && Date.now() < giveUpAt; left = left.filter(isThere)) {
-    await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
-  }
+export function letCommandsFinish(say: SayWaiting): () => Promise<void> {
+  ends += 1;
+  const allTold = new AbortController();
+  const forced: OwnGroupProcess[] = [];
+  const ended = endToldPrograms({
+    left: async () => {
+      const there = [...endingCommands.keys()].filter(isThere);
+      return there.length > 0 ? processesOfGroups(there.map(({ pid }) => pid)) : new Map();
+    },
+    kill: (programs) => {
+      for (const proc of [...endingCommands.keys()].filter(({ pid }) => programs.has(pid))) {
+        forced.push(proc);
+        endByForce(proc);
+      }
+    },
+    say,
+    allTold: allTold.signal,
+  });
+  // Awaited only at the end. Until then, a failure must not end GoodVibes while that still stores what it has.
+  ended.catch(() => {});
+  return async () => {
+    allTold.abort();
+    await ended;
+    ends -= 1;
+    for (const proc of [...endingCommands.keys()].filter((one) => !isThere(one))) endingCommands.delete(proc);
+    for (const giveUpAt = Date.now() + KILLED_MS; Date.now() < giveUpAt && forced.some(isThere);) {
+      await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
+    }
+  };
 }
 
 /**

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import '../../daemon/src/whole-checkout.ts';
+import '../../daemon/src/after-a-crash.ts';
 
 const argv = process.argv.slice(2);
 if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v' || argv[0] === '-V' || argv[0] === 'version')) {

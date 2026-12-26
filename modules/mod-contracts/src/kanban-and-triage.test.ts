@@ -521,7 +521,7 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
           status: 'in_progress',
           wipGroup: 'core',
         }),
-      ).rejects.toThrow(/WIP cap/i);
+      ).rejects.toThrow('No more than 3 cards can be in progress at once');
 
       const fourthReady = await harness.call('kanban.cards.create', {
         projectId: 'proj_wip_clamp',

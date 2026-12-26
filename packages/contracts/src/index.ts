@@ -327,6 +327,10 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('purchases.updated') }),
   /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
   z.object({ type: z.literal('mail.updated') }),
+  /** A card on the board of a project came, moved or was taken. A screen that shows the board loads it again. Not stored. */
+  z.object({ type: z.literal('board.updated'), projectId: z.string() }),
+  /** A skill was proposed, taken or turned down. A screen that shows the proposals loads them again. Not stored. */
+  z.object({ type: z.literal('skill-proposals.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -466,6 +470,8 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'channels.updated':
     case 'purchases.updated':
     case 'mail.updated':
+    case 'board.updated':
+    case 'skill-proposals.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':

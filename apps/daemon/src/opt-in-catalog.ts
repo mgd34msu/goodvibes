@@ -531,6 +531,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
   readonly hasDecisionId?: ((id: string) => boolean) | undefined;
   readonly onContractsReady?: ((engine: ContractEngine | null) => void) | undefined;
+  readonly onBoardChanged?: ((projectId: string) => void) | undefined;
   readonly defaultTriggerCwd?: (() => string | undefined) | string | undefined;
   readonly workflowStepRunner?: WorkflowStepRunner | undefined;
   readonly workflowToolRunner?: WorkflowToolRunner | undefined;
@@ -548,6 +549,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly getProjectRoot?: (() => string | undefined) | undefined;
   readonly getProjectRoots?: (() => readonly string[]) | undefined;
   readonly onSkillsReady?: ((registry: SkillRegistry | null) => void) | undefined;
+  readonly onSkillProposalsChanged?: (() => void) | undefined;
   readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
@@ -1173,6 +1175,7 @@ export function createDefaultOptInCatalog(deps: {
         getProjectRoots: getSortedProjectRoots,
         projectOf: deps.projectFolderOf,
         projectFor: deps.projectFolderFor,
+        onProposalsChanged: deps.onSkillProposalsChanged,
         ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
       };
       const skillsReg = new SkillRegistry(deps.db, skillOpts);
@@ -1924,6 +1927,7 @@ export function createDefaultOptInCatalog(deps: {
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.getExtraSecrets,
         onReady: deps.onContractsReady,
+        onBoardChanged: deps.onBoardChanged,
       });
     }),
     entry('mod-power', async () => {

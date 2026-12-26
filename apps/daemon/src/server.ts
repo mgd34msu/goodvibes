@@ -8,6 +8,7 @@ import {
   firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
+  placesOfOlderKeys,
   PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
@@ -21,6 +22,7 @@ import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
+  clearWaiting,
   CORE_MIGRATIONS,
   EventSink,
   KernelWsHub,
@@ -51,8 +53,10 @@ import {
   hasOsContainmentBackend,
   isDiskFull,
   isSandboxBeingTried,
+  keepBrowserFoldersIn,
   markWhatIsStarted,
   removeUnfinishedFiles,
+  sessionFolder,
   setTrustedFolderCheck,
   shortenCrashFile,
   StandInFolders,
@@ -147,7 +151,9 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
+import { serverOfToken } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
+import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -175,7 +181,9 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
+import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import { completeServiceEntry } from './service-entry.ts';
+import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
@@ -263,6 +271,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     throw new Error(postCreateCustodyRefusal);
   }
   markWhatIsStarted(dataDir);
+  keepBrowserFoldersIn(join(dataDir, 'browser-folders', 'list'));
   shortenCrashFile();
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
@@ -271,6 +280,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
+  let serviceId: string | undefined;
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     options.start?.handOver();
@@ -278,8 +288,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       clearBackupLeftovers(dataDir);
       // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
       removeUnfinishedFiles(dataDir);
+      clearWaiting(dataDir);
       rmSync(discoveryPath, { force: true });
       cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+      serviceId = readServiceId(dataDir);
     }
   }
   bootTimer.endPhase('lockMs');
@@ -454,11 +466,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath, { dataDir });
+    const sink = new EventSink(dbPath, { dataDir, serviceId });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {
-      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId);
+      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
     });
     runDaemonMigrations(sink);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
@@ -642,7 +654,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       });
     });
 
-    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {
@@ -766,6 +778,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeDriverSessions,
       (driverId) => isDriverAllowedByManagedPolicy(driverId, managedPolicy),
       async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
+      dataDir,
     );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
@@ -1315,7 +1328,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
-      let answering: DriverId | undefined;
+      let answering: DriverId;
       try {
         const { driver } = await resolveTurnDriver({ sink, drivers, pluginHost }, {
           sessionDriverId: session.driverId,
@@ -1324,15 +1337,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           sessionId: session.id,
           cwd: resolveSessionCwd(session.id) ?? dataDir,
         });
-        assertDriverAllowedByManagedPolicy(driver.id);
         answering = driver.id;
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('Managed policy (')) {
-          throw err;
-        }
+      } catch {
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
+        return;
       }
-      if (answering === undefined || answering === 'native') return;
+      assertDriverAllowedByManagedPolicy(answering);
+      if (answering === 'native') return;
       const program = { driverId: answering, acpAgentId: modelChoices.programOf(session).acpAgentId };
       // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);
@@ -1403,8 +1414,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
+    if (!options.checkStartOnly) {
+      noteWhatKeysAreFor(secrets, placesOfOlderKeys((name) => secrets.get(name), (name) => process.env[name]));
+    }
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
       requireOsContainment: () => policy.requiresOsContainment(),
     });
 
@@ -1866,6 +1881,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     bootTimer.endPhase('listenMs');
     cleanupRefs.server = server;
     preview.setDaemonServedPort(server.port ?? requestedPort);
+    if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     if (
       managedPolicy?.limits?.allowRemoteAccess !== false
@@ -1947,6 +1963,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       void sink.mendTexts().then((hasMended) => {
         if (hasMended) hub.startAllOver();
       });
+      void sink.fillSearchIndex();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {

@@ -293,6 +293,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const mgmtResult = await handleDaemonManagementCommand({
         parsed,
         cwd,
+        dataDir,
         wsUrl,
         client: activeClient,
         snapshot,

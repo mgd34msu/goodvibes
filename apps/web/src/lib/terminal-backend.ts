@@ -144,7 +144,7 @@ export async function createTerminalBackend(
       fallbackReason = 'WebAssembly unavailable in current runtime';
     } else {
       try {
-        const mod = await import('./ghostty-terminal-backend.ts');
+        const mod = await loadPart(() => import('./ghostty-terminal-backend.ts'));
         const ghostty = await mod.createGhosttyWasmTerminalBackend(options);
         if (ghostty) {
           return { backend: ghostty };

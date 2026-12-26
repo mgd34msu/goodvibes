@@ -1,5 +1,15 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, loadConnections, loadDecisionModel, whyNotLoaded } from '@goodvibes/client-runtime';
+import {
+  approvalDetailLabel,
+  approvalKind,
+  approvalNetworkText,
+  begunMention,
+  completeMention,
+  isUnknownMethod,
+  loadConnections,
+  loadDecisionModel,
+  whyNotLoaded,
+} from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -9,6 +19,7 @@ import {
   isSignInLink,
   isSwitchOn,
   parseAutonomyLevel,
+  PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
@@ -61,9 +72,10 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { completeAtFileCandidates, withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
-import { completeAtFileCandidates, expandAtFileMentions } from '../tui-helpers.ts';
+import { folderOfSessionHere } from '../session-folder.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
@@ -135,12 +147,13 @@ import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
-import { copyToClipboard } from './selection-clipboard.ts';
-import { isModuleSwitchOn, MODE_MEANINGS, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
+import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
+  forgetDeletedSessions,
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
@@ -156,10 +169,11 @@ import {
   dropSentPrompt,
   showSentPrompt,
   type SentPrompt,
+  takeBackEntered,
   updateSentPrompt,
   createInitialTuiState,
+  drawsAtOnce,
   extractTranscriptActionBlocks,
-  formatCopyReceipt,
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
@@ -206,13 +220,17 @@ const AUTOMATIC_LANGUAGE = 'Automatic';
 /** The service of a host that doesn't know a call this app makes. */
 const OLDER_SERVICE = 'An older GoodVibes runs on this host. Update it to have this.';
 
+/** Copying more rows than this takes a moment, and says so. */
+const LONG_COPY_ROWS = 2_000;
+
 /** How often what a running command writes is drawn at most. */
 const COMMAND_REFRESH_MS = 100;
 
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
   const tui = createInitialTuiState(deps);
-  const syncRender = deps.syncRender ?? Boolean(deps.onReadyController || deps.subscribeStdin || deps.writeStdout);
+  const syncRender = drawsAtOnce(deps);
+  let againTimer: ReturnType<typeof setTimeout> | undefined;
   const frameScheduler = createFrameScheduler(() => {
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
@@ -222,6 +240,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     endLeftSearch(tui);
     syncSpinner();
     noteUnsent(tui);
+    // Keys that were pressed meanwhile come first.
+    clearTimeout(againTimer);
+    if (tui.drawsAgainIn !== undefined) againTimer = setTimeout(renderNow, Math.ceil(tui.drawsAgainIn));
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
   // What the user does is drawn at once. What the service sends often comes many at a time, and only the last of the
@@ -414,7 +435,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const picking = openModalPicker({
       title: `${programTitle(program)}: models of your account`,
       items: programModelItems(program, session, undefined, true),
-      placeholder: 'Filter models...',
+      placeholder: 'Search the models',
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void =>
@@ -437,7 +458,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         autonomyLevel: getCurrentAutonomyLevel(tui),
         pick: async (title, items, selectedIndex) => {
           if (tui.closed || tui.hostGen !== hostGen) return null;
-          const option = await openModalPicker({ title, items, selectedIndex, placeholder: 'Filter options...' });
+          const option = await openModalPicker({ title, items, selectedIndex, placeholder: 'Type to search' });
           return tui.closed || tui.hostGen !== hostGen ? null : option;
         },
         say: setTransientStatus,
@@ -490,7 +511,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const picked = await openModalPicker({
       title: 'Language You Speak',
       items,
-      placeholder: 'Filter languages...',
+      placeholder: 'Search the languages',
       selectedIndex: Math.max(0, items.findIndex(({ id }) => id === chosen)),
     });
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
@@ -542,19 +563,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         target.push(safe ? `  ${safe}` : '');
       }
     };
+    const networkText = approvalNetworkText(approval);
     const bodyLines: string[] = [
       ...(approval.askedBy ? [`Asked by:    ${sanitizeDisplayText(approval.askedBy)}`] : []),
       `Tool:        ${sanitizeDisplayText(approval.toolName)}`,
-      `Risk class:  ${sanitizeDisplayText(approval.riskClass)}`,
-      `Approval ID: ${sanitizeDisplayText(approval.id)}`,
-      ...(approval.networkIsolated
-        ? ['Network:     Network isolated by default']
-        : approval.networkIsolationUnavailable
-          ? ['Network:     External agent / unconfined host — GoodVibes cannot isolate network for this command']
-          : []),
-      ...(approval.detectedDestinations && approval.detectedDestinations.length > 0
-        ? [`Destinations: ${approval.detectedDestinations.map((d) => sanitizeDisplayText(d)).join(', ')}`]
-        : []),
+      `Kind:        ${sanitizeDisplayText(approvalKind(approval))}`,
+      ...(networkText ? [`Network:     ${sanitizeDisplayText(networkText)}`] : []),
+      `ID:          ${sanitizeDisplayText(approval.id)}`,
       '',
     ];
     if (approval.questions?.length) {
@@ -565,7 +580,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (approval.detail && approval.detail.trim().length > 0) {
       bodyLines.push('');
-      pushSection(bodyLines, approval.detailKind ? `${approvalDetailLabel(approval.detailKind)}:` : 'Detail / Executed Command:', approval.detail);
+      pushSection(bodyLines, `${approvalDetailLabel(approval.detailKind)}:`, approval.detail);
     }
     if (approval.folder) {
       bodyLines.push('');
@@ -579,10 +594,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       bodyLines.push('');
       pushSection(bodyLines, 'Longer answers cover:', approval.covers);
     }
-    bodyLines.push('', 'Close this modal (Esc / Enter) to return to the approval prompt.');
+    bodyLines.push('', 'Esc or Enter goes back to the question.');
     tui.modal = {
       kind: 'surface',
-      title: `Approval Details [${sanitizeDisplayText(approval.riskClass)}]`,
+      title: 'What You Are Asked',
       query: '',
       items: [],
       selectedIndex: 0,
@@ -761,8 +776,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       })
       .catch(async (err) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-        if (msg.includes('unknown') || msg.includes('not found')) {
+        if (isUnknownMethod(err)) {
           const fallback = await discoverModelsViaLegacyRpcs();
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
           if (fallback.models.length > 0) {
@@ -1042,12 +1056,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ) {
           return;
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes('unknown') || msg.toLowerCase().includes('not found')) {
-          wm.statusNotice = failedNotice(OLDER_SERVICE);
-        } else {
-          wm.statusNotice = failedNotice(`The sign-in did not begin: ${msg}`);
-        }
+        wm.statusNotice = failedNotice(isUnknownMethod(err) ? OLDER_SERVICE : `The sign-in did not begin: ${err instanceof Error ? err.message : String(err)}`);
         renderNow();
       });
   };
@@ -2048,18 +2057,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const before = line.slice(0, cursor);
     const after = line.slice(cursor);
 
-    const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(before);
-    if (atMatch) {
+    const partial = begunMention(before);
+    if (partial !== undefined) {
       if (tui.deps.sshActive) {
         setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
         return;
       }
-      const partial = atMatch[1] ?? '';
       const entries = completeAtFileCandidates(partial, sessionFolderHere(tui), { rejectUnsafe: false });
       if (entries.length === 1) {
-        const safeEntry = stripAllAnsi(entries[0]!);
-        const suffix = safeEntry.endsWith('/') ? '' : ' ';
-        const nextBefore = `${before.slice(0, before.length - partial.length)}${safeEntry}${suffix}`;
+        const nextBefore = completeMention(before, stripAllAnsi(entries[0]!));
         tui.composer.setValue(`${nextBefore}${after}`, nextBefore.length);
         renderNow();
       } else if (entries.length > 1) {
@@ -2301,8 +2307,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const choice = await openModalPicker({
         title,
         items: [
-          { id: 'deny', label: 'Deny — cancel action', category: 'Safe', ...(detail ? { detail } : {}) },
-          { id: 'allow', label: 'Allow — run once', category: 'Confirm', ...(detail ? { detail } : {}) },
+          { id: 'deny', label: "Don't do it", category: 'No', ...(detail ? { detail } : {}) },
+          { id: 'allow', label: 'Do it this once', category: 'Yes', ...(detail ? { detail } : {}) },
         ],
       });
       return choice?.id === 'allow';
@@ -2533,7 +2539,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     ];
 
     const picked = await openModalPicker({
-      title: 'Command Palette',
+      title: 'Search and Actions',
       items,
       placeholder: 'Search screens and /commands…',
     });
@@ -2579,7 +2585,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: m,
           label: m,
           category: 'Mode',
-          detail: MODE_MEANINGS[m],
+          detail: PERMISSION_MODE_MEANINGS[m],
         })),
       });
       if (tui.closed || tui.hostGen !== hostGen) return;
@@ -2663,9 +2669,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openHistorySearch = async (): Promise<void> => {
     const prompts = [...tui.liveHistory];
     const picked = await openModalPicker({
-      title: 'Reverse History Search (Ctrl+R)',
+      title: 'What You Wrote Before (Ctrl+R)',
       ...promptsToPick(prompts),
-      placeholder: 'Search previous prompts & commands...',
+      placeholder: 'Search what you wrote',
     });
     const prompt = picked && prompts[Number(picked.id)];
     if (prompt) {
@@ -2740,20 +2746,25 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return { sent, onSend };
   };
 
-  /** Put a message that could not be sent back where it was written, unless something else is being written there. */
-  const putBackDraft = (sessionId: string, draft: ComposerDraft, sent: SentPrompt | undefined): void => {
+  /** Put a command that could not be begun back where it was written, unless something else is being written there. */
+  const putBackCommand = (sessionId: string, draft: ComposerDraft): void => {
     if (sessionId !== tui.activeSessionId) {
       if (!tui.drafts.get(sessionId)?.text) keepDraft(tui, sessionId, draft);
     } else if (!tui.composer.getDraft().text) {
       tui.composer.setDraft(draft);
-      if (sent) dropSentPrompt(tui, sent);
     }
   };
 
+  /** How messages that are on their way are shown in the conversation. */
+  const shownAs = new WeakMap<EnteredLine, SentPrompt>();
+  const takenBack = new WeakSet<EnteredLine>();
+
   /** What happens when a message can't be sent. */
   const messageHooksFor = (line: EnteredLine, draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
+    if (sent) shownAs.set(line, sent);
     return {
       onQueued: () => noteEntered(tui, line, { isQueued: true }),
+      isTakenBack: () => takenBack.has(line),
       onBegun: (unanswered) => noteEntered(tui, line, { unanswered }),
       onSent: () => noteEntered(tui, line, undefined),
       onFiles: (files) => {
@@ -2762,22 +2773,25 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       },
       onFailed: (err) => {
         const { sessionId } = line;
+        const isMessage = tui.entered.some((message) => message.line === line);
         // It is kept with what else is not sent.
-        if (tui.closed && tui.entered.some((message) => message.line === line)) return;
-        noteEntered(tui, line, undefined);
-        if (draft) putBackDraft(sessionId, draft, sent);
+        if (tui.closed && isMessage) return;
+        if (draft && isMessage) {
+          for (const one of takeBackEntered(tui, line, draft)) {
+            takenBack.add(one);
+            const shown = shownAs.get(one);
+            if (shown) dropSentPrompt(tui, shown);
+          }
+        } else if (draft) {
+          putBackCommand(sessionId, draft);
+        }
         if (tui.closed) return;
         if (err instanceof SendingStoppedError) {
           setTransientStatus('Stopped. The message was not sent.');
           return;
         }
-        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
-        if (sessionId === tui.activeSessionId) {
-          showNote(tui, failureText(err), true);
-        } else {
-          const title = tui.client.getState().sessions.find((session) => session.id === sessionId)?.title;
-          setTransientStatus(`A message was not sent${title ? ` in ${sanitizeDisplayText(title)}` : ''}: ${reason}`);
-        }
+        // In its own chat, also when another one is open now
+        showNote(tui, failureText(err), true, undefined, sessionId);
         renderNow();
       },
     };
@@ -2820,7 +2834,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          setTransientStatus(`Answer failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
+          setTransientStatus(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
         })
         .finally(() => {
           if (tui.hostGen !== hostGen) return;
@@ -2856,8 +2870,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           showNote(
             tui,
             parsedAnswer.cancelled
-              ? `[plugin:${activePrompt.pluginId}] Cancelled prompt`
-              : `[plugin:${activePrompt.pluginId}] Responded to prompt`,
+              ? `The plugin ${activePrompt.pluginId} got no answer`
+              : `The plugin ${activePrompt.pluginId} has your answer`,
           );
           if (tui.pendingPluginPrompts.length > 0) {
             appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
@@ -2868,7 +2882,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
           showNote(
             tui,
-            `[plugin:${activePrompt.pluginId}] Prompt response failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
+            `Your answer to the plugin ${activePrompt.pluginId} didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
             true,
           );
           if (tui.pendingPluginPrompts.length > 0) {
@@ -2892,7 +2906,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, () => deps.executeLine(targetLine, hooksFor(line)), () => (trimmed === ':wq' ? 'after-commands' : 'at-once'))
         .catch((err) => {
           if (trimmed === ':wq') {
-            const reason = `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
+            const reason = `Not committed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
             showNote(tui, reason, true, undefined, line.sessionId);
             renderNow();
           } else {
@@ -2918,11 +2932,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     renderNow();
     void tui.lines
-      .add(line, (hasBegun) => deps.executeLine(trimmed, {
-        ...hooksFor(line, hasBegun),
-        ...(sending ? { onSend: sending.onSend } : {}),
-        messageHooks,
-      }, images), kindOf)
+      .add(line, async (hasBegun) => {
+        if (takenBack.has(line)) return;
+        await deps.executeLine(trimmed, {
+          ...hooksFor(line, hasBegun),
+          ...(sending ? { onSend: sending.onSend } : {}),
+          messageHooks,
+        }, images);
+      }, kindOf)
       .then(() => endLine(line), messageHooks.onFailed);
   };
 
@@ -2930,7 +2947,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const expanded = tui.composer.getExpandedText();
     const images = tui.composer.getImages();
     if (images.length > 0 && (isAnswering(tui) || /^\s*[/!]/.test(expanded))) {
-      setTransientStatus('Images go with a message, not a command or an answer — remove the image or send it as a message');
+      setTransientStatus('A picture goes with a message, not with a command or an answer. Remove it, or send it as a message');
       renderNow();
       return;
     }
@@ -2939,19 +2956,26 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     submitPromptText(expanded, images, draft);
   };
 
-  const copyActiveSelection = (): boolean => {
+  /** What is being copied. The next copy takes its place. */
+  let copying: AbortController | undefined;
+  const copyActiveSelection = (): void => {
     const frame = tui.compositor.getLastFrame();
-    if (!frame || !tui.selection.hasSelection()) return false;
-    const text = tui.selection.getSelectedText(frame.historyLines);
-    if (!text) return false;
-    void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-      .then((outcome) => {
-        setTransientStatus(formatCopyReceipt(outcome, text.length));
-      })
-      .catch(() => {
-        setTransientStatus(formatCopyReceipt('failed', text.length));
-      });
-    return true;
+    const selected = tui.selection.hasSelection() ? tui.selection.getNormalized() : null;
+    if (!frame || !selected) return;
+    const isLong = selected.end.row - selected.start.row > LONG_COPY_ROWS;
+    if (isLong) setTransientStatus('Copying…', 60 * 60_000);
+    const saysSo = isLong || copying !== undefined;
+    copying?.abort();
+    const own = new AbortController();
+    copying = own;
+    void (async () => {
+      const text = await tui.selection.getSelectedText(frame.historyLines, own.signal);
+      const outcome = text ? await copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }) : undefined;
+      if (own.signal.aborted) return;
+      copying = undefined;
+      if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
+      else if (saysSo) setTransientStatus('There is no text in what you selected');
+    })().catch((err: unknown) => setTransientStatus(`Could not copy: ${err instanceof Error ? err.message : String(err)}`));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3071,6 +3095,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
       resyncActiveSession();
+      void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
     if (st.approvals !== prevState.approvals) noteAsked(tui);
@@ -3210,6 +3235,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const onResize = (): void => {
     borrower?.onResize();
+    // The rows have other numbers on a window of another width, so other text would be marked.
+    tui.selection.clear();
+    tui.kbSelCursor = null;
     redrawStreamedReply(tui);
     rebuildTranscriptLines(tui);
     tui.compositor.invalidate();
@@ -3312,6 +3340,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
+    void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({
       getLastFrame: () => tui.compositor.getLastFrame(),
@@ -3342,24 +3371,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       void tui.lines
         .add(line, async () => {
           if (tui.closed) return;
-          let contentToSend = promptText;
-          if (tui.deps.sshActive) {
-            if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
-            }
-          } else {
-            const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
-            for (const w of expanded.warnings) {
-              errOut(`${stripAllAnsi(w)}\n`);
-            }
-            contentToSend = expanded.expanded;
-          }
-          onSend(contentToSend);
-          await sendMessage(tui.client, 'turn.send', { sessionId, content: contentToSend }, {
+          const folder = tui.deps.sshActive ? undefined : folderOfSessionHere(tui.client, sessionId, tui.cwd);
+          const { content } = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`));
+          onSend(content);
+          await sendMessage(tui.client, 'turn.send', { sessionId, content }, {
             ...messageHooks,
             onSent: (messageId) => {
               messageHooks.onSent?.(messageId);
-              onSend(contentToSend, messageId);
+              onSend(content, messageId);
             },
           });
         })
@@ -3403,6 +3422,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.closed = true;
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
+    clearTimeout(againTimer);
+    copying?.abort();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }
@@ -3450,6 +3471,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
     await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
+    // Without the app the program for the clipboard would only get a part of the text
+    await copyEnded();
     keepAllUnsent(tui, kept);
   });
 }

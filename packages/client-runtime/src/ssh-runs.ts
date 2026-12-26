@@ -1,10 +1,10 @@
 /** Commands on SSH hosts, which run in the service until they are done or stopped, whoever looks at them. */
 import { fileSizeText } from '@goodvibes/contracts';
-import { SSH_RUNS_CHANGED, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
+import { SSH_RUNS_CHANGED, sshHostKeyText, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import { formatRunning } from './call-times.ts';
 import type { GoodVibesClient } from './client.ts';
 import { linesAsDrawn } from './drawn-lines.ts';
-import { isUnknownMethod } from './usage-machines.ts';
+import { isUnknownMethod } from './rpc-error.ts';
 
 type Caller = Pick<GoodVibesClient, 'call'>;
 
@@ -52,6 +52,34 @@ export function followSshRuns(
 export async function startSshCommand(client: Caller, hostId: string, command: string): Promise<SshRun> {
   const { run } = await client.call<{ readonly run?: SshRun }>('ssh.exec', { hostId, command, wait: false });
   if (!run) throw new Error(`The command has run. ${TOO_OLD}`);
+  return run;
+}
+
+async function aboutKey<T>(client: Caller, method: string, params: Readonly<Record<string, unknown>>, options?: Parameters<Caller['call']>[2]): Promise<T> {
+  try {
+    return await client.call<T>(method, params, options);
+  } catch (err) {
+    throw isUnknownMethod(err) ? new Error('GoodVibes on that computer is too old to trust the key of an SSH host from here. Update it there first.') : err;
+  }
+}
+
+/** Connects to a host. Gives back the key it shows when that isn't one that is known for it, and fails when it can't be reached. */
+export const checkSshHost = async (client: Caller, hostId: string, signal?: AbortSignal): Promise<SshHostKey | undefined> =>
+  (await aboutKey<{ readonly hostKey?: SshHostKey }>(client, 'ssh.hosts.check', { hostId }, { isRepeatable: true, isShown: true, signal })).hostKey;
+
+/** From now on the host is known by the key it has shown. */
+export const trustSshKey = (client: Caller, hostId: string, { name, key }: SshHostKey): Promise<unknown> =>
+  aboutKey(client, 'ssh.hosts.trust', { hostId, name, key });
+
+/** Forgets the key that is known for a host, which shows its new one as an unknown one then. */
+export const forgetSshKey = (client: Caller, hostId: string): Promise<unknown> => aboutKey(client, 'ssh.hosts.forgetKey', { hostId });
+
+/** Trusts the key that has kept a command from running, and runs it now. The agent runs its own commands again itself. */
+export async function trustKeyAndRun(client: Caller, { id, hostId, command, sessionId, hostKey }: SshRun): Promise<SshRun | undefined> {
+  if (hostKey) await trustSshKey(client, hostId, hostKey);
+  if (sessionId !== undefined) return undefined;
+  const run = await startSshCommand(client, hostId, command);
+  await client.call('ssh.forget', { runId: id });
   return run;
 }
 
@@ -133,8 +161,8 @@ export async function showSshRun(client: Caller, runId: string, onWindow: (shown
 }
 
 /** Whether it runs and since when, or how it ended. */
-export const sshRunState = ({ state, startedAt, ending = 'Ended.' }: SshRun, now: number): string =>
-  state === 'ended' ? ending : state === 'stopping' ? 'Being stopped' : `Running for ${formatRunning(now - startedAt)}`;
+export const sshRunState = ({ state, startedAt, host, hostKey, ending = 'Ended.' }: SshRun, now: number): string =>
+  hostKey ? `Nothing was run. ${sshHostKeyText(host, hostKey)}` : state === 'ended' ? ending : state === 'stopping' ? 'Being stopped' : `Running for ${formatRunning(now - startedAt)}`;
 
 /** What is missing of the output, because there was no room for it. */
 export const sshOutputMissing = ({ state, bytes, kept }: SshRun): string | undefined =>

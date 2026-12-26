@@ -8,7 +8,8 @@
   position: relative;
 }
 
-.gv-chat-root.dragging {
+.gv-chat-root.dragging,
+.gv-takes-files {
   outline: 2px dashed var(--accent);
   outline-offset: -6px;
 }
@@ -479,6 +480,24 @@ pre.gv-reply-note {
   }
 }
 
+/* A long message is one line here, and many messages leave the conversation in view */
+.gv-on-the-way {
+  max-height: 20vh;
+  overflow-y: auto;
+}
+
+.gv-on-the-way .gv-truncate {
+  white-space: nowrap;
+}
+
+.gv-read-out {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .gv-composer {
   position: relative;
   max-width: var(--reading-width);
@@ -767,7 +786,8 @@ pre.gv-reply-note {
   flex-wrap: wrap;
 }
 
-.gv-attach-chip { gap: 4px; padding-right: 4px; }
+.gv-attach-chip { gap: 4px; padding-right: 4px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.gv-attach-chip > * { flex: none; }
 
 .gv-md-image-guard {
   display: inline-flex;

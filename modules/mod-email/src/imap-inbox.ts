@@ -10,8 +10,10 @@ import {
   FIRST_TEXT_BYTES,
   mailDate,
   NEXT_TEXT_BYTES,
+  NO_SIGN_IN,
   parseHeaderBlock,
   readSectionPiece,
+  refusedByServer,
   shownHeaders,
   type ImapFetchedMessage,
   type ImapMailbox,
@@ -81,9 +83,9 @@ async function inboxOpener(mailbox: ImapMailbox): Promise<() => Promise<Inbox>> 
     };
     try {
       const login = await ask(io, 'A1', `LOGIN ${quoteImapString(user, 'user')} ${quoteImapString(pass, 'pass')}`, pass);
-      if (!login.isOk) throw new Error(`IMAP LOGIN failed: ${login.status}`);
+      if (!login.isOk) throw new Error(refusedByServer(NO_SIGN_IN, login.status));
       const selected = await ask(io, 'A2', 'SELECT INBOX', pass);
-      if (!selected.isOk) throw new Error(`IMAP SELECT INBOX failed: ${selected.status}`);
+      if (!selected.isOk) throw new Error(refusedByServer('did not open the inbox', selected.status));
       return { ...parseImapSelectMetadata(selected.chunks.map((chunk) => chunk.line)), io, end };
     } catch (err) {
       end();
@@ -107,7 +109,7 @@ const IS_NEWS = /^\*\s+(?:\d+\s+(?:EXISTS|RECENT|EXPUNGE)|OK|NO|BAD|BYE|FLAGS|CA
 
 async function fetchRecords(io: Reader, tag: string, command: string, pass: string): Promise<FetchRecord[]> {
   const { chunks, isOk, status } = await ask(io, tag, command, pass);
-  if (!isOk) throw new RefusedError(`IMAP FETCH failed: ${status || 'missing tagged response'}`);
+  if (!isOk) throw new RefusedError(refusedByServer('did not send what was asked for', status));
   const records: FetchRecord[] = [];
   // What stands in quotes, literals and lists of a mail cannot pass for its number or its flags.
   let items: string | undefined;
@@ -276,7 +278,7 @@ function unsentMail(inbox: Inbox, user: string, { uid, arrivedAt }: Wanted['each
     ...(arrivedAt !== undefined ? { receivedAt: arrivedAt, arrivedAt } : {}),
     fromAddr: 'unknown@imap',
     toAddr: user,
-    subject: isIncomplete ? '(no subject)' : '(oversized message skipped)',
+    subject: isIncomplete ? '(no subject)' : '(mail that could not be read)',
     body,
     isIncomplete,
   };
@@ -304,7 +306,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
         const inbox = await open();
         connection = { inbox, reader: new MailReader(inbox, mailbox) };
         if (first.uidValidity !== undefined && inbox.uidValidity !== undefined && first.uidValidity !== inbox.uidValidity) {
-          throw new Error(`IMAP UIDVALIDITY rotated during fallback reconnect (${first.uidValidity} -> ${inbox.uidValidity})`);
+          throw new Error('The mail server gave the mails of the inbox other numbers meanwhile. The next sync reads them again');
         }
       }
       try {
@@ -327,7 +329,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
         if (signal?.aborted || !isImapBufferLimitError(err)) throw err;
         beyondLimits += 1;
         if (mail.uid !== undefined) {
-          messages.push(unsentMail(first, user, mail, '[Skipped: IMAP message exceeded sync buffer safety limit]', false));
+          messages.push(unsentMail(first, user, mail, '[This mail could not be read: what the mail server says about its headers and parts is too large.]', false));
         } else if (messages.length === 0 && beyondLimits >= 2) {
           break;
         }
@@ -464,7 +466,7 @@ async function searchInbox(io: Reader, range: string, words: readonly string[], 
   io.sendLine(line);
   const { chunks, isOk, status } = await answerTo(io, 'A2S', pass);
   if (!isOk && others.length > 0) return searchInAscii();
-  if (!isOk) throw new Error(`IMAP SEARCH failed: ${status}`);
+  if (!isOk) throw new Error(refusedByServer('did not search the inbox', status));
   return chunks.flatMap(({ line: found }) => /^\*\s+SEARCH\b([\d\s]*)/i.exec(found)?.[1]?.match(/\d+/g) ?? []).map(Number);
 }
 

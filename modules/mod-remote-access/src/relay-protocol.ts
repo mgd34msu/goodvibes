@@ -3,6 +3,7 @@ import {
   decodeRelayPairingPayloadCore,
   encodeRelayPairingPayloadCore,
   isLoopbackRelayHost,
+  validateRelayUrlSyntax,
   type RelayPairingPayload,
 } from '@goodvibes/relay-protocol';
 
@@ -42,30 +43,13 @@ export function validateRelayUrl(
   rawUrl: string,
   options?: { readonly allowLoopback?: boolean | undefined },
 ): URL {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) throw new Error('Relay URL cannot be empty');
-  const parsed = new URL(trimmed);
-  if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in relay URL');
+  const { hostname } = validateRelayUrlSyntax(rawUrl, { allowInsecureWs: true });
+  const isHere = options?.allowLoopback === true && isLoopbackRelayHost(hostname);
+  const parsed = validateRelayUrlSyntax(rawUrl, { allowInsecureWs: isHere });
+  if (!isHere && (isRestrictedHost(hostname) || isCloudMetadataHost(hostname))) {
+    throw new Error(`GoodVibes does not connect to ${hostname}: a relay is on the internet, not in its own network.`);
   }
-  const host = parsed.hostname.toLowerCase();
-  if (isCloudMetadataHost(host)) {
-    throw new Error(`Blocked cloud metadata host in relay URL: ${parsed.hostname}`);
-  }
-  const isLoopback = isLoopbackRelayHost(host);
-  if (parsed.protocol === 'wss:') {
-    if (isRestrictedHost(host) && !(options?.allowLoopback && isLoopback)) {
-      throw new Error(`Blocked restricted relay host: ${parsed.hostname}`);
-    }
-    return parsed;
-  }
-  if (parsed.protocol === 'ws:') {
-    if (options?.allowLoopback && isLoopback) {
-      return parsed;
-    }
-    throw new Error(`Public relay URL must use wss:// (got ${parsed.protocol})`);
-  }
-  throw new Error(`Relay URL must use wss:// (got ${parsed.protocol})`);
+  return parsed;
 }
 
 /** Encode compact QR-friendly `gvrelay1.<base64url(JSON)>` pairing string with SSRF validation. */

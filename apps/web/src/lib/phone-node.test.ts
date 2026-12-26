@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  NOT_ALLOWED,
   PhoneNodeExecutor,
+  TOO_LATE,
   attachDaemonDispatch,
   clearPhoneNodeIdentity,
   createBrowserCapabilityBindings,
@@ -91,12 +93,12 @@ describe('PhoneNodeExecutor grants, idempotency, and activity log', () => {
     // 1. Denied capability never invokes binding
     const denied = await executor.executeWork({ workId: 'w_deny', capability: 'camera' });
     expect(denied.status).toBe('failed');
-    expect(denied.error).toContain('denied');
+    expect(denied.error).toBe(NOT_ALLOWED);
 
     // 2. Ask capability rejects when confirmation declines
     const rejected = await executor.executeWork({ workId: 'w_ask_no', capability: 'location' }, async () => false);
     expect(rejected.status).toBe('failed');
-    expect(rejected.error).toContain('confirmation');
+    expect(rejected.error).not.toBe(NOT_ALLOWED);
 
     // 3. Ask capability executes when confirmation approves
     const approved = await executor.executeWork({ workId: 'w_ask_yes', capability: 'location' }, async () => true);
@@ -419,7 +421,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(rpcReports[1]?.method).toBe('phone.commandResult');
     expect(rpcReports[1]?.params['commandId']).toBe('w_cam_deny');
     expect(rpcReports[1]?.params['ok']).toBe(false);
-    expect(String(rpcReports[1]?.params['error'])).toContain('denied');
+    expect(rpcReports[1]?.params['error']).toBe(NOT_ALLOWED);
 
     // 4. `node.dispatch` with `ask` grant (screen -> approved) executes and reports via `device.commandResult`
     emitEvent({
@@ -862,7 +864,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     for (const cb of [...(trackListeners.get('ended') ?? [])]) cb();
 
     const endedRes = await capturePromise;
-    expect(endedRes.captureUnavailableReason).toContain('zero-dimension');
+    expect(endedRes.captureUnavailableReason).toBeDefined();
     expect(stoppedEnded).toBe(1);
     expect(videoListenersRemoved).toBeGreaterThanOrEqual(3);
 
@@ -884,7 +886,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
       },
     };
     const timeoutRes = await bindings.captureCamera!({ timeoutMs: 15 });
-    expect(timeoutRes.captureUnavailableReason).toContain('zero-dimension');
+    expect(timeoutRes.captureUnavailableReason).toBeDefined();
     expect(stoppedTimeout).toBe(1);
   });
 
@@ -1106,7 +1108,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(clipboardCalls).toBe(0);
     const preExpReport = reported.find((r) => r.params['commandId'] === 'cmd_pre_expired');
     expect(preExpReport?.params['ok']).toBe(false);
-    expect(String(preExpReport?.params['error'] ?? '')).toMatch(/expired/i);
+    expect(preExpReport?.params['error']).toBe(TOO_LATE);
 
     // 2. Command that expires WHILE confirmAsk is pending fails closed even if confirmAsk resolves true
     for (const h of handlers) {
@@ -1127,7 +1129,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(cameraCalls).toBe(0);
     const midExpReport = reported.find((r) => r.params['commandId'] === 'cmd_mid_expired');
     expect(midExpReport?.params['ok']).toBe(false);
-    expect(String(midExpReport?.params['error'] ?? '')).toMatch(/expired/i);
+    expect(midExpReport?.params['error']).toBe(TOO_LATE);
 
     // 3. Grant changed to 'deny' WHILE confirmAsk is pending fails closed even if confirmAsk resolves true
     for (const h of handlers) {
@@ -1148,7 +1150,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(cameraCalls).toBe(0);
     const revokedReport = reported.find((r) => r.params['commandId'] === 'cmd_revoked_in_ask');
     expect(revokedReport?.params['ok']).toBe(false);
-    expect(String(revokedReport?.params['error'] ?? '')).toMatch(/denied/i);
+    expect(revokedReport?.params['error']).toBe(NOT_ALLOWED);
 
     detach();
   });

@@ -1,15 +1,5 @@
 /** What stands behind some of the switches in Settings and Setup. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { PermissionMode } from '@goodvibes/contracts';
-
-/** What each permission mode does, in one line of a list. */
-export const MODE_MEANINGS: Readonly<Record<PermissionMode, string>> = {
-  plan: 'Reads and plans, and changes nothing',
-  ask: 'Asks you before it writes, runs commands or goes online',
-  'jev-decides': 'The decision model decides. Without one it is like just-vibes',
-  'just-vibes': 'Runs everything but purchases without asking you',
-  yolo: 'Like just-vibes, and your own refusals don\'t count either',
-};
 
 /** The question before YOLO. */
 export const YOLO_QUESTION = 'Enable YOLO? Only what may never run is still refused, and you are asked about purchases.';
@@ -40,7 +30,15 @@ export async function setModuleSwitch(client: GoodVibesClient, settingKey: strin
 
 export const MODULE_SWITCH_OVER_SSH = 'You started with --ssh, so nothing runs on this computer. Modules cannot be switched on or off.';
 export const PROGRAM_OVER_SSH = 'You started with --ssh, and only GoodVibes can work on the other computer.';
+export const CHAT_OVER_SSH = 'You started with --ssh, and only chats with GoodVibes itself can work on the other computer.';
 export const MCP_OVER_SSH = 'You started with --ssh, so nothing runs on this computer. Its MCP servers cannot be changed.';
+export const PLUGINS_OVER_SSH = 'You started with --ssh, so the plugins stay as they are.';
+export const DELEGATE_OVER_SSH = 'You started with --ssh, so nothing runs on this computer. No other agent can be given a task.';
+export const CHANGES_OVER_SSH = 'You started with --ssh. For the changes on the other computer write !git status or !git diff.';
+export const CHECKPOINTS_OVER_SSH = 'You started with --ssh. Checkpoints are only kept of files on this computer.';
+export const WORKTREES_OVER_SSH = 'The worktrees of this computer cannot be used while GoodVibes works over --ssh.';
+export const HOST_OVER_SSH = 'Another host cannot be chosen while GoodVibes works over --ssh.';
+export const FILES_OVER_SSH = 'You started with --ssh, so @ does not add files of this computer. Ask the agent to read them on the other one.';
 
 export const SIGN_IN_SETTING = 'auth.defaultProvider';
 export const NO_SIGN_IN_PROVIDER = 'none';

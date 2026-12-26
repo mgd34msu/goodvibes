@@ -17,6 +17,8 @@ const record = (value: unknown): Fields =>
 /** OpenCode works on a reply no longer, and its end is not there. */
 export const cutReplyError = (): Error => new Error('OpenCode ended before its reply was complete.');
 
+export const silentError = (): Error => new Error('OpenCode no longer answers, so its reply was stopped.');
+
 /** Whether the reply in these messages has no end, although OpenCode does not work on it any more. */
 export function isCutShort(messages: readonly OpenCodeMessage[]): boolean {
   const newest = messages.findLast(({ info }) => info['role'] === 'assistant');

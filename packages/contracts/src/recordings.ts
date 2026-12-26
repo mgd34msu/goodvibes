@@ -24,6 +24,7 @@ export interface RecordingPiece {
   readonly part: number;
   /** Where in the part the piece begins. */
   readonly offset: number;
+  /** `PCM` of `wav.ts` is sound with no file around it. */
   readonly mimeType: string;
   readonly dataBase64: string;
   /** How long the part is up to the end of the piece. */

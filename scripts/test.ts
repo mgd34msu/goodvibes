@@ -1,7 +1,8 @@
-import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { removeTemporaryFolder, temporaryFolder } from './temporary-folder.ts';
 
 const FORBIDDEN_CLI_FLAGS = new Set([
   '--timeout',
@@ -266,6 +267,7 @@ interface FileResult {
 }
 
 const results: FileResult[] = [];
+const running = new Set<{ kill(signal: 'SIGKILL'): void }>();
 let cursor = 0;
 /** Variables that hold a credential, by their name. No test gets those of whoever runs it; one that needs such a variable sets it itself. */
 const CREDENTIAL_NAME_RE = /PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|CREDENTIAL|APIKEY|(?:^|_)(?:KEYS?|PAT)\d*(?:_|$)|_PWD$/;
@@ -277,7 +279,12 @@ const runWorker = async (): Promise<void> => {
     const idx = cursor++;
     if (idx >= files.length) return;
     const file = files[idx]!;
-    const sandboxHome = mkdtempSync(join(tmpdir(), 'gv-next-test-'));
+    // What a test leaves behind goes with it.
+    const sandbox = temporaryFolder('gv-test-');
+    const sandboxHome = join(sandbox, 'home');
+    const sandboxTmp = join(sandbox, 'tmp');
+    mkdirSync(sandboxHome);
+    mkdirSync(sandboxTmp);
     const t0 = Date.now();
     const cleanChildEnv: Record<string, string | undefined> = {};
     for (const [k, v] of Object.entries(process.env)) {
@@ -305,11 +312,15 @@ const runWorker = async (): Promise<void> => {
           env: {
             ...cleanChildEnv,
             HOME: sandboxHome,
+            TMPDIR: sandboxTmp,
+            TMP: sandboxTmp,
+            TEMP: sandboxTmp,
             GOODVIBES_HOME: join(sandboxHome, '.goodvibes', 'v4'),
             GOODVIBES_TEST_ISOLATED: '1',
           },
         },
       );
+      running.add(proc);
       let timedOut = false;
       let exited = false;
       let killTimer: ReturnType<typeof setTimeout> | null = null;
@@ -361,19 +372,20 @@ const runWorker = async (): Promise<void> => {
           timedOut,
         });
       } finally {
+        running.delete(proc);
         clearTimeout(timeoutTimer);
         if (killTimer) clearTimeout(killTimer);
       }
     } finally {
-      try {
-        rmSync(sandboxHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      } catch {
-        // Windows may hold temp SQLite/file handles briefly after child exit
-      }
+      removeTemporaryFolder(sandbox);
     }
   }
 };
 
+// Only then does what they write go with them.
+process.on('exit', () => {
+  for (const proc of running) proc.kill('SIGKILL');
+});
 await Promise.all(Array.from({ length: workers }, () => runWorker()));
 
 let passed = 0;

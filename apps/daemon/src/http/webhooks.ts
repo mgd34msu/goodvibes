@@ -1,5 +1,5 @@
 import type { ModuleHttpRequest } from '@goodvibes/contracts';
-import { GITHUB_ACTIONS_APP, parseGitHubWebhookEvent, runOfCheckRun, runOfCommitStatus, runOfWorkflow } from '@goodvibes/forge-github';
+import { GITHUB_ACTIONS_APP, parseGitHubWebhookEvent, runOfCheckRun, runOfCommitStatus, runOfWorkflow, verifyGitHubWebhookSignature } from '@goodvibes/forge-github';
 import type { CiCheckRun } from '@goodvibes/mod-ci-watch';
 import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { PLUGIN_CHANNEL_WEBHOOK_PREFIX } from '@goodvibes/tools-core';
@@ -155,7 +155,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       );
     }
     const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-    if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
+    if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BODY_BYTES) {
       return withCors(
         Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }),
       );
@@ -174,7 +174,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       }
       let rawText: string;
       try {
-        rawText = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+        rawText = await readBoundedRequestText(req, MAX_WEBHOOK_BODY_BYTES);
       } catch (err) {
         if (err instanceof BodyTooLargeError) {
           return withCors(
@@ -186,22 +186,20 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       if (live.daemonStopped || sink.isClosed()) {
         return withCors(new Response('Service Unavailable', { status: 503 }));
       }
-      if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
+      if (!verifyGitHubWebhookSignature(rawText, req.headers.get('x-hub-signature-256'), webhookSecret)) {
         return withCors(
-          Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }),
+          Response.json(
+            { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid GitHub webhook HMAC-SHA256 signature' },
+            { status: 401 },
+          ),
         );
       }
       let event;
       try {
-        event = parseGitHubWebhookEvent(req.headers, rawText, { secret: webhookSecret });
+        event = parseGitHubWebhookEvent(req.headers, rawText);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const isSigErr = /signature/i.test(msg);
         return withCors(
-          Response.json(
-            { ok: false, code: isSigErr ? 'INVALID_SIGNATURE' : 'INVALID_WEBHOOK', message: msg },
-            { status: isSigErr ? 401 : 400 },
-          ),
+          Response.json({ ok: false, code: 'INVALID_WEBHOOK', message: err instanceof Error ? err.message : String(err) }, { status: 400 }),
         );
       }
       if (!githubWebhookDeduplicator.record(event.deliveryId)) {
@@ -747,19 +745,16 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       let rawBody = '';
       if (req.method !== 'GET') {
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-        if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
+        if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BODY_BYTES) {
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }));
         }
         try {
-          rawBody = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+          rawBody = await readBoundedRequestText(req, MAX_WEBHOOK_BODY_BYTES);
         } catch (err) {
           if (err instanceof BodyTooLargeError) {
             return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }));
           }
           return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read webhook body' }, { status: 400 }));
-        }
-        if (Buffer.byteLength(rawBody, 'utf8') > MAX_RPC_BODY_BYTES) {
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }));
         }
       }
       try {

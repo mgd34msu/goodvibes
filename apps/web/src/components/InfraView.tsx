@@ -6,7 +6,6 @@ import {
   Link2,
   Mic,
   Network,
-  Server,
   Terminal,
   Trash2,
 } from 'lucide-react';
@@ -16,12 +15,14 @@ import {
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { firstChars, PERMISSION_MODES, type PermissionMode } from '@goodvibes/contracts';
+import type { SshHost } from '@goodvibes/contracts/ssh-runs';
 import {
   fetchClusterNodeRoutes,
   type ClusterNodeRouteEntry,
   type ClusterPowerSummary,
   type ClusterRoutesFetchResult,
 } from '../lib/cluster-routes.ts';
+import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { asNewestOf, insteadOf, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -35,7 +36,7 @@ import { SwitchedOff } from './SwitchedOff.tsx';
 const CloudflareOperatorPanel = lazy(() =>
   import('./CloudflareOperatorPanel.tsx').then((m) => ({ default: m.CloudflareOperatorPanel })),
 );
-const SshCommands = lazy(() => import('./SshCommands.tsx').then((m) => ({ default: m.SshCommands })));
+const SshHosts = lazy(() => import('./SshHosts.tsx').then((m) => ({ default: m.SshHosts })));
 
 export {
   fetchClusterNodeRoutes,
@@ -169,7 +170,7 @@ export function ClusterRoutesCard(props: {
       <div className="gv-card" data-cluster-routes="disabled">
         <strong>{props.title ?? 'Multi-Host Cluster Routes'}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Cluster routing unavailable (enable <code>mod-cluster</code> in Infra &amp; Mesh to discover multi-host routes).
+          Working with a group of your machines is switched off. Switch it on under Machines.
         </div>
         {renderPoolSection()}
       </div>
@@ -280,7 +281,6 @@ export type InfraSubTab =
   | 'cloudflare'
   | 'ssh'
   | 'peers'
-  | 'cluster'
   | 'onepassword';
 
 const INFRA_MOD: Record<InfraSubTab, string> = {
@@ -290,7 +290,6 @@ const INFRA_MOD: Record<InfraSubTab, string> = {
   cloudflare: 'mod-cloudflare',
   ssh: 'mod-ssh',
   peers: 'mod-peer-links',
-  cluster: 'mod-cluster',
   onepassword: 'secrets-1password',
 };
 
@@ -301,7 +300,6 @@ const WHAT_IS_READ: Record<InfraSubTab, string> = {
   cloudflare: 'The settings for Cloudflare',
   ssh: 'The SSH hosts',
   peers: 'The links to other computers',
-  cluster: 'The computers of your group',
   onepassword: 'The settings for 1Password',
 };
 
@@ -312,34 +310,15 @@ const WHEN_OFF: Record<InfraSubTab, string> = {
   cloudflare: 'Cloudflare is switched off.',
   ssh: 'Work on other computers over SSH is switched off.',
   peers: 'Links to other computers are switched off.',
-  cluster: 'Working with a group of computers is switched off.',
   onepassword: '1Password is switched off.',
 };
 
 export function InfraView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
-  readonly activeRouteUrl?: string | undefined;
-  readonly poolEnvironments?: readonly EnvironmentPoolRecord[] | undefined;
-  readonly activeEnvironmentId?: string | undefined;
-  readonly onConnectClusterRoute?: ((route: ClusterNodeRouteEntry) => void) | undefined;
-  readonly onClusterRoutesLoaded?: ((routes: readonly ClusterNodeRouteEntry[]) => void) | undefined;
-  readonly onSelectEnvironment?: ((environmentId: string) => void) | undefined;
-  readonly onDisconnectEnvironment?: ((environmentId: string) => void) | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const {
-    client,
-    state,
-    activeRouteUrl,
-    poolEnvironments,
-    activeEnvironmentId,
-    onConnectClusterRoute,
-    onClusterRoutesLoaded,
-    onSelectEnvironment,
-    onDisconnectEnvironment,
-    onNotify,
-  } = props;
+  const { client, state, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -371,10 +350,7 @@ export function InfraView(props: {
   const [cfTunnelName, setCfTunnelName] = useState('');
 
   // SSH
-  const [sshHosts, setSshHosts] = useState<Array<{ id: string; label: string; host: string; port: number; username: string }>>([]);
-  const [sshLabel, setSshLabel] = useState('');
-  const [sshHost, setSshHost] = useState('');
-  const [sshUser, setSshUser] = useState('');
+  const [sshHosts, setSshHosts] = useState<readonly SshHost[]>([]);
 
   // Peer Links
   const [peers, setPeers] = useState<Array<{ id: string; label: string; url: string; modeCeiling: string; enabled: boolean }>>([]);
@@ -383,15 +359,6 @@ export function InfraView(props: {
   const [peerOrigin, setPeerOrigin] = useState('');
   const [peerCeiling, setPeerCeiling] = useState<PermissionMode>('ask');
   const [issuedPeerToken, setIssuedPeerToken] = useState('');
-
-  // Cluster
-  const [nodes, setNodes] = useState<Array<{ id: string; label: string; endpoint: string; loadScore: number; draining: boolean; online: boolean }>>([]);
-  const [clusterRoutes, setClusterRoutes] = useState<readonly ClusterNodeRouteEntry[]>([]);
-  const [clusterRoutesAvailable, setClusterRoutesAvailable] = useState(true);
-  const [clusterPower, setClusterPower] = useState<ClusterPowerSummary | undefined>(undefined);
-  const [nodeLabel, setNodeLabel] = useState('');
-  const [nodeEndpoint, setNodeEndpoint] = useState('');
-  const [nodeCaps, setNodeCaps] = useState('gpu,linux');
 
   // 1Password
   const [opVault, setOpVault] = useState('');
@@ -478,10 +445,6 @@ export function InfraView(props: {
       setPeerLabel('');
       setPeerUrl('');
       setPeerOrigin('');
-      setNodes([]);
-      setClusterRoutes([]);
-      setClusterRoutesAvailable(true);
-      setClusterPower(undefined);
       setOpVault('');
       setOpItems([]);
       setOpRef('');
@@ -501,15 +464,16 @@ export function InfraView(props: {
   const runGuardedStepUp = async (
     method: string,
     params: Record<string, unknown>,
-    onSuccess?: () => void | Promise<void>,
+    onSuccess?: (emptied: Emptied) => void | Promise<void>,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
     const reqHostGen = hostGenRef.current;
+    const emptied = emptiedSince();
     try {
       await callWithStepUp(method, params);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (onSuccess) await onSuccess();
+      if (onSuccess) await onSuccess(emptied);
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
@@ -594,19 +558,6 @@ export function InfraView(props: {
         const res = await from.call<{ links: typeof peers }>('peers.listLinks', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setPeers(res.links ?? []);
-      } else if (targetTab === 'cluster') {
-        const [nodesRes, routesRes] = await Promise.all([
-          from.call<{ nodes: typeof nodes }>('cluster.listNodes', {}),
-          fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
-        ]);
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setNodes(nodesRes.nodes ?? []);
-        setClusterRoutes(routesRes.routes);
-        setClusterRoutesAvailable(routesRes.available);
-        setClusterPower('power' in routesRes ? routesRes.power : undefined);
-        if (routesRes.available) {
-          onClusterRoutesLoaded?.(routesRes.routes);
-        }
       } else if (targetTab === 'onepassword') {
         const mods = await from.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -653,7 +604,6 @@ export function InfraView(props: {
           ['cloudflare', 'Cloudflare', Cloud],
           ['ssh', 'SSH Hosts', Terminal],
           ['peers', 'Peer Links', Link2],
-          ['cluster', 'Cluster', Server],
           ['onepassword', '1Password', KeyRound],
         ] as const).map(([id, label, Icon]) => (
           <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
@@ -691,8 +641,8 @@ export function InfraView(props: {
                     onClick={() => void runGuardedStepUp(
                       'browser.open',
                       { url: browserUrl.trim() },
-                      async () => {
-                        setBrowserUrl('');
+                      async (emptied) => {
+                        setBrowserUrl(emptied(browserUrl));
                         await loadTab();
                         onNotify('Opened browser page', 'success');
                       },
@@ -876,9 +826,9 @@ export function InfraView(props: {
                     onClick={() => void runGuardedStepUp(
                       'cloudflare.tunnels.create',
                       { accountId: cfAccountId.trim(), name: cfTunnelName.trim() },
-                      async () => {
+                      async (emptied) => {
                         const createdAccountId = cfAccountId.trim();
-                        setCfTunnelName('');
+                        setCfTunnelName(emptied(cfTunnelName));
                         await loadCloudflareTunnels(createdAccountId);
                         onNotify('Created Cloudflare tunnel', 'success');
                       },
@@ -905,58 +855,17 @@ export function InfraView(props: {
             </div>
           )}
 
-          {tab === 'ssh' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Register SSH Host</strong>
-                <input className="gv-input" placeholder="Label" value={sshLabel} onChange={(e) => setSshLabel(e.target.value)} />
-                <input className="gv-input" placeholder="Host / IP" value={sshHost} onChange={(e) => setSshHost(e.target.value)} />
-                <input className="gv-input" placeholder="Username" value={sshUser} onChange={(e) => setSshUser(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!sshLabel.trim() || !sshHost.trim() || !sshUser.trim()}
-                  onClick={() => void runGuardedStepUp(
-                    'ssh.hosts.upsert',
-                    { label: sshLabel.trim(), host: sshHost.trim(), username: sshUser.trim() },
-                    async () => {
-                      setSshLabel(''); setSshHost(''); setSshUser('');
-                      await loadTab();
-                      onNotify('Saved SSH host', 'success');
-                    },
-                  )}
-                >
-                  Save Host
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>SSH Hosts{count(sshHosts)} &amp; Remote Command</strong>
-                {sshHosts.map((h) => (
-                  <div key={h.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span><strong>{h.label}</strong> ({h.username}@{h.host}:{h.port})</span>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Delete SSH host ${h.label}`}
-                      onClick={() => setConfirmAction({
-                        title: 'Delete SSH Host?',
-                        message: `Remove SSH host "${h.label}" (${h.username}@${h.host}:${h.port}) from configuration?`,
-                        confirmLabel: 'Delete Host',
-                        danger: true,
-                        run: () => runGuardedStepUp('ssh.hosts.delete', { id: h.id }, () => loadTab()),
-                      })}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
-                {client && readings.ssh?.isShown && (
-                  <Suspense fallback={<div className="gv-lazy-fallback">Loading the commands…</div>}>
-                    <SshCommands client={client} isConnected={state.connection === 'connected'} hosts={sshHosts} onNotify={onNotify} />
-                  </Suspense>
-                )}
-              </div>
-            </div>
+          {tab === 'ssh' && client && readings.ssh?.isShown && (
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading the SSH hosts…</div>}>
+              <SshHosts
+                client={client}
+                isConnected={state.connection === 'connected'}
+                hosts={sshHosts}
+                heading={`SSH Hosts${count(sshHosts)} and Commands`}
+                onChanged={loadTab}
+                onNotify={onNotify}
+              />
+            </Suspense>
           )}
 
           {tab === 'peers' && (
@@ -979,6 +888,7 @@ export function InfraView(props: {
                     const reqHostGen = hostGenRef.current;
                     creatingPeerLinkRef.current = true;
                     setCreatingPeerLink(true);
+                    const emptied = emptiedSince();
                     try {
                       const res = await callWithStepUp<{ bearerToken: string }>('peers.createLink', {
                         label: peerLabel.trim(),
@@ -990,7 +900,9 @@ export function InfraView(props: {
                       if (activeTabRef.current === 'peers') {
                         showIssuedPeerToken(res.bearerToken);
                       }
-                      setPeerLabel(''); setPeerUrl(''); setPeerOrigin('');
+                      setPeerLabel(emptied(peerLabel));
+                      setPeerUrl(emptied(peerUrl));
+                      setPeerOrigin(emptied(peerOrigin));
                       await loadTab();
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Created peer link (save token now — auto-clears in 5 min)', 'success');
                     } catch (err) {
@@ -1038,76 +950,6 @@ export function InfraView(props: {
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-
-          {tab === 'cluster' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Register Cluster Worker Node</strong>
-                <input className="gv-input" placeholder="Node label" value={nodeLabel} onChange={(e) => setNodeLabel(e.target.value)} />
-                <input className="gv-input" placeholder="http://10.0.0.10:4878" value={nodeEndpoint} onChange={(e) => setNodeEndpoint(e.target.value)} />
-                <input className="gv-input" placeholder="Capabilities (comma-separated)" value={nodeCaps} onChange={(e) => setNodeCaps(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!nodeLabel.trim() || !nodeEndpoint.trim()}
-                  onClick={() => void runGuardedStepUp(
-                    'cluster.registerNode',
-                    {
-                      label: nodeLabel.trim(),
-                      endpoint: nodeEndpoint.trim(),
-                      capabilities: nodeCaps.split(',').map((s) => s.trim()).filter(Boolean),
-                    },
-                    async () => {
-                      setNodeLabel(''); setNodeEndpoint('');
-                      await loadTab();
-                      onNotify('Registered cluster node', 'success');
-                    },
-                  )}
-                >
-                  Register Node
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Cluster Nodes ({nodes.length})</strong>
-                {nodes.map((n) => (
-                  <div key={n.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span><strong>{n.label}</strong> · load {n.loadScore} · {n.online ? 'online' : 'stale'}</span>
-                    <div className="gv-row">
-                      <button type="button" className="gv-btn" onClick={() => void runGuardedStepUp('cluster.setDraining', { id: n.id, draining: !n.draining }, () => loadTab())}>
-                        {n.draining ? 'Resume' : 'Drain'}
-                      </button>
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        aria-label={`Remove cluster node ${n.label}`}
-                        onClick={() => setConfirmAction({
-                          title: 'Remove Cluster Worker Node?',
-                          message: `Remove worker node "${n.label}" from the cluster registry?`,
-                          confirmLabel: 'Remove Node',
-                          danger: true,
-                          run: () => runGuardedStepUp('cluster.removeNode', { id: n.id }, () => loadTab()),
-                        })}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <ClusterRoutesCard
-                routes={clusterRoutes}
-                available={clusterRoutesAvailable}
-                power={clusterPower}
-                activeRouteUrl={activeRouteUrl}
-                poolEnvironments={poolEnvironments}
-                activeEnvironmentId={activeEnvironmentId}
-                onConnectRoute={onConnectClusterRoute}
-                onSelectEnvironment={onSelectEnvironment}
-                onDisconnectEnvironment={onDisconnectEnvironment}
-                onRefresh={() => void loadTab(tab, { isByPerson: true })}
-              />
             </div>
           )}
 

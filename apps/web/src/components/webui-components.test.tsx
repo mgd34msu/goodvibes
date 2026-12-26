@@ -32,7 +32,6 @@ import {
 import { MemoryProvenanceChip, resolveProvenanceMemoryIds } from './MemoryProvenanceChip.tsx';
 import { ConnectionGate } from './Overlays.tsx';
 import { PairingQrScanner, startPairingQrSession } from './PairingQrScanner.tsx';
-import { PhoneNodeView } from './PhoneNodeView.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WorkView, parseContractCriteria, parseWorkApprovalParams } from './WorkView.tsx';
 
@@ -94,9 +93,9 @@ describe('MarkdownMessage security guards & highlight auto-detect', () => {
         ].join('\n\n')}
       />,
     );
-    expect(html).toContain('Blocked image');
-    expect(html).toContain('Remote image blocked for privacy (cdn.example)');
-    expect(html).toContain('Load image');
+    expect(html).toContain('A picture is not shown');
+    expect(html).toContain('A picture from cdn.example.');
+    expect(html).toContain('Load Picture');
     expect(html).toContain('data:image/png;base64,AAAA');
     expect(html).not.toContain('src="https://cdn.example/pic.png"');
   });
@@ -249,17 +248,17 @@ describe('component parity & defect regression proofs', () => {
       />,
     );
     expect(html).toContain('TypeScript exit code 2');
-    expect(html).toContain('14,200 tok');
+    expect(html).toContain('14,200 tokens');
     expect(html).toContain('$0.0421');
     expect(html).toContain('6 tool calls');
     expect(html).toContain('gv-pill-danger');
     expect(html).toContain('failed');
     expect(html).toContain('gv-pill-ok');
     expect(html).toContain('passed');
-    expect(html).toContain('Show Worktree Diff (1 file)');
-    expect(html).toContain('Current Winner');
+    expect(html).toContain('Show Changes (1 file)');
+    expect(html).toContain('Taken');
 
-    // When the only/selected candidate has verificationStatus === 'failed', Promote button must be disabled
+    // An attempt that failed can't be taken
     const failedOnlyHtml = renderToStaticMarkup(
       <AttemptComparison
         client={null}
@@ -269,7 +268,7 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(failedOnlyHtml).toContain('Promote Attempt 1 as Winner');
+    expect(failedOnlyHtml).toContain('Take Attempt 1…');
     expect(failedOnlyHtml).toContain('disabled=""');
   });
 
@@ -339,7 +338,7 @@ describe('component parity & defect regression proofs', () => {
       onDetected: noop,
     });
     await activeSession.done;
-    expect(activeErrors).toEqual([null, 'NotAllowedError: Camera permission denied']);
+    expect(activeErrors).toEqual([null, 'The camera could not be used: NotAllowedError: Camera permission denied']);
 
     // If unmounted (cleanup called) before getUserMedia rejects, stale error must NOT be set
     let rejectMedia: ((err: Error) => void) | null = null;
@@ -375,7 +374,7 @@ describe('component parity & defect regression proofs', () => {
       />,
     );
     expect(blockedHtml).toContain('Blocked unconfirmed external daemon URL');
-    expect(blockedHtml).toContain('Dismiss &amp; Keep Current Daemon');
+    expect(blockedHtml).toContain('Don&#x27;t Connect');
 
     const dismissedHtml = renderToStaticMarkup(
       <ConnectionGate
@@ -427,7 +426,7 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(singleBranchHtml).toContain('No sibling conversation branches found for this session');
+    expect(singleBranchHtml).toContain('This chat has no branches yet.');
     expect(singleBranchHtml).not.toContain('- [user] Hello');
   });
 
@@ -461,9 +460,9 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(html).toContain('~7,500 tok saved (75%)');
-    expect(html).toContain('Restore Pre-Compaction');
-    expect(html).toContain('Wait for the active turn to finish before restoring context');
+    expect(html).toContain('about 7,500 tokens less (75%)');
+    expect(html).toContain('Undo the shortening…');
+    expect(html).toContain('This can be undone once the reply has ended.');
     expect(html).toContain('disabled=""');
   });
 
@@ -494,7 +493,7 @@ describe('component parity & defect regression proofs', () => {
 
     const mapHtml = renderToStaticMarkup(<KnowledgeMap client={null} isConnected={false} refreshNonce={0} />);
     expect(mapHtml).toContain('Knowledge Map (0 entries');
-    expect(mapHtml).toContain('Raw JSON');
+    expect(mapHtml).toContain('As JSON');
 
     const packetHtml = renderToStaticMarkup(
       <KnowledgePacketPanel client={null} onInsertPrompt={noop} onNotify={noop} />,
@@ -519,15 +518,10 @@ describe('component parity & defect regression proofs', () => {
         onSignIn={noop}
       />,
     );
-    expect(failureHtml).toContain('Sign In / Credentials');
+    expect(failureHtml).toContain('Sign In or Enter a Key');
 
     expect(renderToStaticMarkup(<PairingQrScanner open={false} onDetected={noop} onClose={noop} />)).toBe('');
-    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan Pairing QR Code');
-
-    const phoneHtml = renderToStaticMarkup(<PhoneNodeView client={null} onNotify={noop} />);
-    expect(phoneHtml).toContain('Local Phone-as-Node Runtime');
-    expect(phoneHtml).toContain('loopback');
-    expect(phoneHtml).toContain('Capability Activity Log');
+    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan the Pairing Code');
 
     const authGateHtml = renderToStaticMarkup(
       <ConnectionGate
@@ -536,7 +530,7 @@ describe('component parity & defect regression proofs', () => {
         onReconnect={noop}
       />,
     );
-    expect(authGateHtml).toContain('Disconnected from local daemon');
+    expect(authGateHtml).toContain('You are not signed in');
     expect(authGateHtml).not.toContain('SSE connection failed (401)');
   });
 
@@ -588,13 +582,13 @@ describe('component parity & defect regression proofs', () => {
         onOpenInspectorTab={noop}
       />,
     );
-    expect(chatUnavailableHtml).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+    expect(chatUnavailableHtml).toContain('GoodVibes can&#x27;t keep this command off the network.');
     expect(chatUnavailableHtml).toContain('api.github.com');
     expect(chatUnavailableHtml).toContain('Approve Once');
     expect(chatUnavailableHtml).not.toContain('Approve Once (Offline)');
     expect(chatUnavailableHtml).not.toContain('Approve Once Offline');
     expect(chatUnavailableHtml).not.toContain('Approve Once (With Network)');
-    expect(chatUnavailableHtml).not.toContain('Network isolated by default');
+    expect(chatUnavailableHtml).not.toContain('This command runs without the network.');
 
     const workUnavailableHtml = renderToStaticMarkup(
       <WorkView
@@ -607,12 +601,12 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(workUnavailableHtml).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+    expect(workUnavailableHtml).toContain('GoodVibes can&#x27;t keep this command off the network.');
     expect(workUnavailableHtml).toContain('api.github.com');
     expect(workUnavailableHtml).toContain('Approve Once');
     expect(workUnavailableHtml).not.toContain('Approve Once (Offline)');
     expect(workUnavailableHtml).not.toContain('Approve Once (With Network)');
-    expect(workUnavailableHtml).not.toContain('Network isolated by default');
+    expect(workUnavailableHtml).not.toContain('This command runs without the network.');
 
     const isolatedState = {
       ...createInitialClientState(),
@@ -646,7 +640,7 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(workIsolatedHtml).toContain('Network isolated by default');
+    expect(workIsolatedHtml).toContain('This command runs without the network.');
     expect(workIsolatedHtml).toContain('registry.npmjs.org');
     expect(workIsolatedHtml).toContain('Approve Once (With Network)');
     expect(workIsolatedHtml).toContain('Approve Once (Offline)');

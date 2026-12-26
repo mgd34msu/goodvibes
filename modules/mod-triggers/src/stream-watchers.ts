@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { SafeRegex } from '@goodvibes/sandbox';
-import { compileSafeTriggerRegex, MAX_TRIGGER_PAYLOAD_CHARS, payloadForExtraction } from './extract.ts';
+import { firstChars } from '@goodvibes/contracts';
+import { doAtOnce, KeptInMemory, type SafeRegex } from '@goodvibes/sandbox';
+import { compileSafeTriggerRegex, EventPayload } from './extract.ts';
 
 export interface StreamWatcherConfig {
   readonly id: string;
@@ -8,17 +9,24 @@ export interface StreamWatcherConfig {
   readonly matchPattern?: string | undefined;
   readonly excludePattern?: string | undefined;
   readonly dedupTtlMs?: number | undefined;
+  /** With it, the lines of one piece of the stream that go beyond this number are left out. */
   readonly maxQueue?: number | undefined;
-  readonly maxLineChars?: number | undefined;
 }
 
 export interface StreamLineEvent {
   readonly watcherId: string;
   readonly eventType: string;
+  /** All of it. */
   readonly line: string;
+  /** Answers show only the beginning of it. */
   readonly truncated: boolean;
   readonly at: number;
 }
+
+/** So much of a line is shown to whoever pushed it. */
+const LINE_SHOWN = 8_192;
+
+export const shownLine = (event: StreamLineEvent): StreamLineEvent => (event.truncated ? { ...event, line: firstChars(event.line, LINE_SHOWN) } : event);
 
 export interface StreamProcessorStats {
   readonly linesSeen: number;
@@ -30,21 +38,23 @@ export interface StreamProcessorStats {
   readonly queued: number;
 }
 
-const DEFAULT_MAX_LINE_CHARS = 8_192;
-const DEFAULT_MAX_QUEUE = 256;
 const DEFAULT_DEDUP_TTL_MS = 60_000;
 const MAX_DEDUP_ENTRIES = 4_096;
 
 export class StreamLineProcessor {
   readonly id: string;
   readonly eventType: string;
+  /** The pieces are read one after the other, as they came. */
+  lastPiece: Promise<unknown> = Promise.resolve();
   private readonly matchRe: SafeRegex | null;
   private readonly excludeRe: SafeRegex | null;
   private readonly dedupTtlMs: number;
   private readonly maxQueue: number;
-  private readonly maxLineChars: number;
-  private carry = '';
-  private discardingOversizedLine = false;
+  /** The beginning of a line whose end has not come yet. */
+  private carry: string[] = [];
+  private readonly carried = new KeptInMemory('A line of the stream');
+  /** The memory had no room for a line. The next one begins after its end. */
+  private isLeavingOut = false;
   private readonly dedupSeen = new Map<string, number>();
   private readonly queue: StreamLineEvent[] = [];
   private linesSeen = 0;
@@ -61,10 +71,7 @@ export class StreamLineProcessor {
     this.excludeRe = config.excludePattern ? compileSafeTriggerRegex(config.excludePattern, 'Stream excludePattern') : null;
     const rawDedupTtl = config.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
     this.dedupTtlMs = Number.isFinite(rawDedupTtl) ? Math.max(0, rawDedupTtl) : DEFAULT_DEDUP_TTL_MS;
-    const rawMaxQueue = config.maxQueue ?? DEFAULT_MAX_QUEUE;
-    this.maxQueue = Number.isFinite(rawMaxQueue) ? Math.max(1, Math.min(Math.floor(rawMaxQueue), 10_000)) : DEFAULT_MAX_QUEUE;
-    const rawMaxLine = config.maxLineChars ?? DEFAULT_MAX_LINE_CHARS;
-    this.maxLineChars = Number.isFinite(rawMaxLine) ? Math.max(64, Math.min(Math.floor(rawMaxLine), 65_536)) : DEFAULT_MAX_LINE_CHARS;
+    this.maxQueue = Math.max(1, Math.floor(config.maxQueue ?? Number.POSITIVE_INFINITY));
   }
 
   private evictDedupHead(now: number): void {
@@ -87,7 +94,7 @@ export class StreamLineProcessor {
     }
   }
 
-  private processCompleteLine(rawLine: string, now: number, forceTruncated = false): void {
+  private *processCompleteLine(rawLine: string, now: number): Generator<void, void> {
     const clean = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (clean.length === 0) return;
     this.linesSeen += 1;
@@ -99,18 +106,14 @@ export class StreamLineProcessor {
       return;
     }
 
-    let truncated = forceTruncated || clean.length > MAX_TRIGGER_PAYLOAD_CHARS;
-    let line = payloadForExtraction(clean);
-    if (line.length > this.maxLineChars) {
-      line = line.slice(0, this.maxLineChars);
-      truncated = true;
-    }
+    const line = new EventPayload(clean).text;
+    const truncated = line.length > LINE_SHOWN;
     if (truncated) {
       this.truncatedTotal += 1;
     }
 
-    if (this.matchRe && !this.matchRe.test(line)) return;
-    if (this.excludeRe && this.excludeRe.test(line)) return;
+    if (this.matchRe && !(yield* this.matchRe.testSteps(line))) return;
+    if (this.excludeRe && (yield* this.excludeRe.testSteps(line))) return;
     this.matched += 1;
 
     if (this.dedupTtlMs > 0) {
@@ -139,31 +142,44 @@ export class StreamLineProcessor {
     });
   }
 
-  push(chunk: string, now = Date.now()): StreamLineEvent[] {
-    if (!chunk) return [];
-    let incoming = chunk;
-    if (this.discardingOversizedLine) {
-      const nlIdx = incoming.indexOf('\n');
-      if (nlIdx === -1) {
-        return this.flush();
+  /** Takes the next piece of the stream, in steps, and tells the lines that end in it. */
+  *pushSteps(chunk: string, now = Date.now()): Generator<void, StreamLineEvent[]> {
+    let from = 0;
+    for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', from)) {
+      const rest = chunk.slice(from, end);
+      from = end + 1;
+      if (this.isLeavingOut) {
+        this.isLeavingOut = false;
+        continue;
       }
-      this.discardingOversizedLine = false;
-      incoming = incoming.slice(nlIdx + 1);
-      if (!incoming) return this.flush();
+      yield* this.processCompleteLine(this.takeCarried() + rest, now);
+      yield;
     }
-    const combined = this.carry + incoming;
-    const parts = combined.split('\n');
-    this.carry = parts.pop() ?? '';
-    // Process completed lines BEFORE flushing an oversized trailing carry to preserve strict line order
-    for (const part of parts) {
-      this.processCompleteLine(part, now);
-    }
-    if (this.carry.length > this.maxLineChars * 2) {
-      this.processCompleteLine(this.carry.slice(0, this.maxLineChars), now, true);
-      this.carry = '';
-      this.discardingOversizedLine = true;
+    const begun = chunk.slice(from);
+    if (begun && !this.isLeavingOut) {
+      try {
+        this.carried.add(begun.length);
+        this.carry.push(begun);
+      } catch (err) {
+        this.takeCarried();
+        this.isLeavingOut = true;
+        this.droppedTotal += 1;
+        // The lines before it come with the next piece
+        throw err;
+      }
     }
     return this.flush();
+  }
+
+  push(chunk: string, now = Date.now()): StreamLineEvent[] {
+    return doAtOnce(this.pushSteps(chunk, now));
+  }
+
+  private takeCarried(): string {
+    const line = this.carry.join('');
+    this.carry = [];
+    this.carried.clear();
+    return line;
   }
 
   flush(): StreamLineEvent[] {
@@ -173,14 +189,14 @@ export class StreamLineProcessor {
     return batch;
   }
 
-  finish(now = Date.now()): StreamLineEvent[] {
-    this.discardingOversizedLine = false;
-    if (this.carry.length > 0) {
-      const remaining = this.carry;
-      this.carry = '';
-      this.processCompleteLine(remaining, now);
-    }
+  *finishSteps(now = Date.now()): Generator<void, StreamLineEvent[]> {
+    this.isLeavingOut = false;
+    yield* this.processCompleteLine(this.takeCarried(), now);
     return this.flush();
+  }
+
+  finish(now = Date.now()): StreamLineEvent[] {
+    return doAtOnce(this.finishSteps(now));
   }
 
   stats(): StreamProcessorStats {

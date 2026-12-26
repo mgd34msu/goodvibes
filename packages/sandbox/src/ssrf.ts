@@ -282,6 +282,9 @@ export function assertSafePublicHttpsUrl(raw: string): URL {
   return parsed;
 }
 
+/** An address GoodVibes never connects to, whoever entered it. */
+export class BlockedAddressError extends Error {}
+
 /**
  * Validate an operator-configured service base URL (e.g. Home Assistant, GitLab, Forgejo,
  * Jira, Linear, Cloudflare, Cluster node, Peer link, Voice provider): requires http/https,
@@ -305,7 +308,7 @@ export function assertSafeServiceBaseUrl(
     throw new Error(`Query parameters and fragments are not allowed in ${label}`);
   }
   if (isCloudMetadataHost(parsed.hostname)) {
-    throw new Error(`Blocked cloud metadata host in ${label}: ${parsed.hostname}`);
+    throw new BlockedAddressError(`Blocked cloud metadata host in ${label}: ${parsed.hostname}`);
   }
   if (options?.allowQuery) {
     const path = options.preserveTrailingSlash ? parsed.pathname : parsed.pathname.replace(/\/$/, '');
@@ -378,7 +381,7 @@ export async function resolveSafeServiceDestination(
   const addresses: string[] = [];
   for (const rec of records) {
     if (isCloudMetadataHost(rec.address)) {
-      throw new Error(`Blocked ${label} host "${host}" resolving to cloud metadata IP ${rec.address}`);
+      throw new BlockedAddressError(`Blocked ${label} host "${host}" resolving to cloud metadata IP ${rec.address}`);
     }
     addresses.push(rec.address);
   }

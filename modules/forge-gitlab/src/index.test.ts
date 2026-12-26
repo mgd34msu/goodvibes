@@ -168,7 +168,7 @@ describe('forge-gitlab', () => {
       { GITLAB_API_BASE: 'https://attacker.example/api/v4' },
       { vaultSecretResolver: (k) => (k === 'GITLAB_TOKEN' ? vaultToken : undefined) },
     );
-    await expect(svcBlocked.listMergeRequests('acme/app')).rejects.toThrow(/ambient process\.env GITLAB_API_BASE/i);
+    await expect(svcBlocked.listMergeRequests('acme/app')).rejects.toThrow('only set where GoodVibes was started (GITLAB_API_BASE)');
     expect(requestedUrls).toEqual([]);
 
     // Pinned base URL in vault succeeds cleanly
@@ -209,7 +209,7 @@ describe('forge-gitlab', () => {
     ];
 
     for (const svc of badCases) {
-      await expect(svc.listMergeRequests('acme/app')).rejects.toThrow(/contains invalid control characters/i);
+      await expect(svc.listMergeRequests('acme/app')).rejects.toThrow('has a line break in it');
     }
     expect(fetchCalls).toBe(0);
   });
@@ -243,7 +243,7 @@ describe('forge-gitlab', () => {
         hasVaultKey: (k) => k === 'GITLAB_TOKEN' || k === 'GITLAB_API_BASE',
       },
     );
-    await expect(svcUnresolvedBase.listMergeRequests('acme/app')).rejects.toThrow(/GITLAB_API_BASE is configured in the vault/i);
+    await expect(svcUnresolvedBase.listMergeRequests('acme/app')).rejects.toThrow("can't be read from where it is kept (GITLAB_API_BASE)");
     expect(seenUrls).toEqual([]);
 
     // M-5: gitlab_mrs honors resolveCallerSessionId & rejects unknown/ephemeral MCP session without recording exposure

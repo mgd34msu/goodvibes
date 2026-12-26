@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from 'react';
+import { rowOf } from './use-list-place.ts';
 
 /** For the list while something is open in its place: out of sight without losing its place, and out of reach of the keyboard. */
 export const HIDDEN = { visibility: 'hidden', height: 0, overflow: 'hidden' } as const;
@@ -40,6 +41,5 @@ export function useInPlaceOfList(opened: string | undefined, openerOf: (id: stri
 }
 
 /** The first button in the row that carries this id as `data-row`. */
-export function buttonOfRow(list: HTMLElement | null, id: string): HTMLElement | null | undefined {
-  return ([...list?.children ?? []] as HTMLElement[]).find((one) => one.dataset['row'] === id)?.querySelector('button');
-}
+export const buttonOfRow = (list: HTMLElement | null, id: string): HTMLElement | null | undefined =>
+  rowOf(list, id)?.querySelector('button');

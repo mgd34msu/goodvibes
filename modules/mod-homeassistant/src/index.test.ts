@@ -1,7 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { ModuleContext } from '@goodvibes/contracts';
+import type { ModuleContext, SecretChanges } from '@goodvibes/contracts';
 import { createHomeAssistantModule, HomeAssistantClient } from './index.ts';
+
+const storeOf = (vault: Map<string, string>) => ({
+  get: (k: string) => vault.get(k),
+  setAll: (changes: SecretChanges) => {
+    for (const [k, v] of Object.entries(changes)) if (typeof v === 'string') vault.set(k, v);
+  },
+});
 
 describe('mod-homeassistant', () => {
   test('fetches entity states, calls validated domain/service slugs, and rejects traversal', async () => {
@@ -193,7 +200,7 @@ describe('mod-homeassistant', () => {
         },
         async () => [{ address: '93.184.216.34' }],
       );
-      await expect(cleartextExtClient.listStates()).rejects.toThrow(/cleartext http:\/\//i);
+      await expect(cleartextExtClient.listStates()).rejects.toThrow(/has to begin with https/);
     } finally {
       server.stop(true);
     }
@@ -408,11 +415,7 @@ describe('mod-homeassistant', () => {
   test('1//ha_list_states/ha_call_service refuse non-owner sessions, ha.configure persists token & baseUrl across restarts, and dispose resets factory client', async () => {
     const db = new Database(':memory:');
     const secretMap = new Map<string, string>();
-    const secretStore = {
-      get: (k: string) => secretMap.get(k),
-      set: (k: string, v: string) => { secretMap.set(k, v); },
-      delete: (k: string) => secretMap.delete(k),
-    };
+    const secretStore = storeOf(secretMap);
     let fetchCalls = 0;
     let factoryCalls = 0;
     let lastAuth = '';
@@ -589,14 +592,7 @@ describe('mod-homeassistant', () => {
       });
       return Response.json([{ entity_id: 'light.desk', state: 'on' }]);
     };
-    const makeStore = (entries: Record<string, string>) => {
-      const m = new Map(Object.entries(entries));
-      return {
-        get: (k: string) => m.get(k),
-        set: (k: string, v: string) => { m.set(k, v); },
-        delete: (k: string) => m.delete(k),
-      };
-    };
+    const makeStore = (entries: Record<string, string>) => storeOf(new Map(Object.entries(entries)));
 
     try {
       // 1. Vault token + env URL (no vault URL, no ha.configure) -> MUST fail closed with zero requests!
@@ -609,7 +605,7 @@ describe('mod-homeassistant', () => {
           db,
         },
       );
-      await expect(mismatchClient.listStates()).rejects.toThrow(/vault token requires a pinned URL/i);
+      await expect(mismatchClient.listStates()).rejects.toThrow(/no address with it/);
       expect(requests.length).toBe(0);
 
       // 2. Vault token + vault URL ignores env URL override
@@ -650,37 +646,43 @@ describe('mod-homeassistant', () => {
     }
   });
 
-  test('when secretStore is wired, configure() does not cache this.token ahead of live vault rotation or revocation', async () => {
+  test('the stored token counts from the next call on, and goes only to the address that was saved with it', async () => {
     const db = new Database(':memory:');
     const vault = new Map<string, string>();
-    const secretStore = {
-      get: (k: string) => vault.get(k),
-      set: (k: string, v: string) => { vault.set(k, v); },
-      delete: (k: string) => vault.delete(k),
-    };
-    const seenAuthHeaders: string[] = [];
-    const fakeFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      seenAuthHeaders.push(new Headers(init?.headers).get('authorization') ?? '');
+    const sent: Array<readonly [address: string, token: string | null]> = [];
+    const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      sent.push([new URL(String(input)).host, new Headers(init?.headers).get('authorization')]);
       return Response.json([{ entity_id: 'light.office', state: 'on' }]);
+    };
+    const lastSent = async (client: HomeAssistantClient) => {
+      await client.listStates();
+      return sent.at(-1);
     };
 
     try {
-      const client = new HomeAssistantClient(fakeFetch, {}, undefined, { secretStore, db });
-      client.configure('https://ha-r36.example.test:8123', 'ha-tok-initial-r36');
+      const client = new HomeAssistantClient(fakeFetch, {}, undefined, { secretStore: storeOf(vault), db });
+      client.configure('https://ha-r36.example.test:8123', 'first');
+      expect(await lastSent(client)).toEqual(['ha-r36.example.test:8123', 'Bearer first']);
 
-      // 1. Initial call uses token stored in secretStore
-      await client.listStates();
-      expect(seenAuthHeaders).toEqual(['Bearer ha-tok-initial-r36']);
+      vault.set('HOME_ASSISTANT_TOKEN', 'changed');
+      expect(await lastSent(client)).toEqual(['ha-r36.example.test:8123', 'Bearer changed']);
 
-      // 2. Rotating HOME_ASSISTANT_TOKEN in secretStore takes effect immediately (no stale cached this.token!)
-      secretStore.set('HOME_ASSISTANT_TOKEN', 'ha-tok-rotated-r36');
-      await client.listStates();
-      expect(seenAuthHeaders).toEqual(['Bearer ha-tok-initial-r36', 'Bearer ha-tok-rotated-r36']);
+      // Version 4.4 on the same data: it knows the address only from the table.
+      db.query('UPDATE mod_homeassistant_config SET base_url = ?, updated_at = updated_at + 1').run('https://moved.example.test');
+      vault.set('HOME_ASSISTANT_TOKEN', 'of the moved one');
+      expect(await lastSent(client)).toEqual(['moved.example.test', 'Bearer of the moved one']);
 
-      // 3. Deleting HOME_ASSISTANT_TOKEN from secretStore revokes access immediately (zero outbound requests!)
-      secretStore.delete('HOME_ASSISTANT_TOKEN');
-      await expect(client.listStates()).rejects.toThrow(/not configured/i);
-      expect(seenAuthHeaders.length).toBe(2);
+      const full = new HomeAssistantClient(fakeFetch, {}, undefined, {
+        secretStore: { ...storeOf(vault), setAll: () => { throw new Error('No space left on device'); } },
+        db,
+      });
+      expect(() => full.configure('https://other.example.test', 'of the other one')).toThrow(/No space left/);
+      expect(await lastSent(full)).toEqual(['moved.example.test', 'Bearer of the moved one']);
+
+      vault.delete('HOME_ASSISTANT_TOKEN');
+      const before = sent.length;
+      await expect(client.listStates()).rejects.toThrow(/not set up yet/);
+      expect(sent.length).toBe(before);
     } finally {
       db.close();
     }
@@ -933,12 +935,7 @@ describe('mod-homeassistant', () => {
 
   test('ha.configure refuses secret reference URIs and blocks forged/mismatched sessionIds without phantom ledger pollution', async () => {
     const db = new Database(':memory:');
-    const secrets = new Map<string, string>();
-    const secretStore = {
-      get: (k: string) => secrets.get(k),
-      set: (k: string, v: string) => { secrets.set(k, v); },
-      delete: (k: string) => secrets.delete(k),
-    };
+    const secretStore = storeOf(new Map());
     const exposed = new Set<string>(['sess-exposed']);
     const recordedTaint: Array<{ sessionId: string; origin: string }> = [];
     let callerSid: string | undefined;
@@ -995,7 +992,7 @@ describe('mod-homeassistant', () => {
       ]) {
         await expect(
           rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: badToken, sessionId: 'sess-clean' }),
-        ).rejects.toThrow(/secret reference URIs are not permitted/i);
+        ).rejects.toThrow(/Enter the token itself/);
       }
 
       // F-2: fabricated/unknown sessionId is refused on ha.configure and cannot pollute exposure/taint on ha.states

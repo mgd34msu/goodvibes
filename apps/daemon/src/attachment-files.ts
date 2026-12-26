@@ -17,7 +17,7 @@ import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type Driv
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import { freeMemory, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, readTextPart, tokensOfText, type AttachedFile, type ToolFile } from '@goodvibes/tools-core';
+import { ATTACHMENT_PATH, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation, type ToolFile } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { workingCopy } from './working-copies.ts';
 
@@ -212,10 +212,10 @@ function smallerPictures(path: string, sizeBytes: number): ReturnType<typeof pic
 }
 
 /** What there is to do once after a start with the files that are kept. */
-export async function tidyAttachmentFiles(dataDir: string): Promise<void> {
+export async function tidyAttachmentFiles(dataDir: string, isStopped: () => boolean): Promise<void> {
   const folder = join(dataDir, 'attachments');
   await removeUnfinished(folder);
-  await renewOfficeTexts(folder);
+  if (!isStopped()) await renewOfficeTexts(folder);
 }
 
 /** The same for an outside program: with copies it can work with, outside of GoodVibes' own data. */
@@ -336,9 +336,18 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
   };
 }
 
-/** A file of the conversation for the agent's own tool for reading, by the ID and the name a message has it under. */
+const attachedFile = (sink: EventSink, sessionId: string, idAndName: string): AttachmentRecord | undefined =>
+  sink.findAttachment(sessionId, idAndName.split('/', 1)[0]!) ?? sink.findAttachment(sessionId, idAndName.replace(/^[^/]*\/(?=.)/, ''));
+
+/** A file of the conversation as it was attached, for a tool that passes it on, by the ID and the name a message has it under. */
+export function fileOfConversation(sink: EventSink, dataDir: string, sessionId: string, idAndName: string): FileOfConversation | undefined {
+  const file = attachedFile(sink, sessionId, idAndName);
+  return file && { name: file.name, sizeBytes: file.sizeBytes, path: async () => realpath(await neededFile(dataDir, sessionId, file)) };
+}
+
+/** The same for the agent's own tool for reading. */
 export async function readAttachment(sink: EventSink, dataDir: string, sessionId: string, idAndName: string): Promise<AttachedFile | undefined> {
-  const file = sink.findAttachment(sessionId, idAndName.split('/', 1)[0]!) ?? sink.findAttachment(sessionId, idAndName.replace(/^[^/]*\/(?=.)/, ''));
+  const file = attachedFile(sink, sessionId, idAndName);
   if (!file) return undefined;
   if (file.dataBase64 !== undefined) {
     if (isPictureOrPdf(file)) return { bytes: Buffer.from(file.dataBase64, 'base64') };

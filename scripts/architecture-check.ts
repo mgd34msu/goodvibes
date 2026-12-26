@@ -12,6 +12,8 @@ const UPWARD_PKG_RE = /^@goodvibes\/(?:mod-|forge-|tracker-|secrets-1password|da
  */
 const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   'packages/sandbox/src/spawn.ts',
+  // Asks the `ps` of macOS whether a program waits for the disk, also in a thread that loads nothing else of the package.
+  'packages/sandbox/src/progress.ts',
   'packages/pty/src/manager.ts',
   'packages/tools-core/src/index.ts',
   'packages/tools-core/src/mcp-clients.ts',

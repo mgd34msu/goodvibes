@@ -1,21 +1,18 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { dlopen, FFIType } from 'bun:ffi';
-import { LIBRARIES } from './connection-checks.ts';
-import { darwinProcess, type LoopbackTcpSocketRecord } from './loopback-peer.ts';
+import { lockLimitsOf, NO_LIMIT, setLockLimits } from './lock-limit.ts';
+import { darwinOpenFiles, darwinProcess, type LoopbackTcpSocketRecord } from './loopback-peer.ts';
 
 /**
  * Tells the user's own programs from everything the service has started: commands, outside programs, extensions, the agent's
  * browser, and whatever these start.
  *
- * On Linux the service marks itself before it starts anything. There is a limit for file locks that the system hands on from
- * each process to all it starts and that nothing heeds since version 2.4.25. Anyone may lower it, but only the administrator may raise
- * it. So the mark stays through a new session, an emptied environment, a parent that has ended and a restart of the service.
+ * On Linux the service marks itself before it starts anything, with the limit for file locks (see "lock-limit.ts") that nobody
+ * but the administrator may raise. So the mark also stays through a restart of the service.
  * On macOS the system itself numbers the jobs it starts, and everything a job starts keeps the number.
  */
 
-const RLIMIT_LOCKS = 10;
 /** Far above any limit someone has set, and each folder with data has its own numbers below. */
 const HIGHEST_MARK = 2n ** 62n;
 const FOLDERS = 2n ** 32n;
@@ -37,32 +34,16 @@ export function currentMarking(): Marking | null {
 
 /** The limit that a process and all below it can't raise. `null` when there is none, `undefined` when it can't be read. */
 function lockLimit(pid: number): bigint | null | undefined {
-  try {
-    const limit = /^Max file locks +\S+ +(\S+)/m.exec(readFileSync(`/proc/${pid}/limits`, 'utf8'))?.[1];
-    if (limit === undefined) return undefined;
-    return limit === 'unlimited' ? null : BigInt(limit);
-  } catch {
-    return undefined;
-  }
-}
-
-function setLockLimit(limit: bigint): void {
-  for (const library of LIBRARIES) {
-    try {
-      const { symbols } = dlopen(library, { setrlimit: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 } });
-      symbols.setrlimit(RLIMIT_LOCKS, new BigUint64Array([limit, limit]));
-      return;
-    } catch {
-      // Not the library of this system.
-    }
-  }
+  const highest = lockLimitsOf(pid)?.highest;
+  return highest === NO_LIMIT ? null : highest;
 }
 
 /** Marks this process, and with it all it starts from now on. Done again for the same folder it changes nothing. */
 export function markWhatIsStarted(dataDir: string): void {
   if (process.platform !== 'linux') return;
-  const around = lockLimit(process.pid);
-  if (around === undefined) return;
+  const limits = lockLimitsOf(process.pid);
+  if (!limits) return;
+  const around = limits.highest === NO_LIMIT ? null : limits.highest;
   const place = existsSync(dataDir) ? realpathSync(dataDir) : resolve(dataDir);
   const folder = BigInt(createHash('sha256').update(place).digest().readUInt32LE());
   if (around !== null && around % FOLDERS === folder) {
@@ -73,7 +54,8 @@ export function markWhatIsStarted(dataDir: string): void {
   const below = around === null || around > HIGHEST_MARK ? HIGHEST_MARK : around;
   const mark = (below / FOLDERS - 1n) * FOLDERS + folder;
   if (mark < 0n) return;
-  setLockLimit(mark);
+  // What it has as its own may be the number of the command that has started it (see `startWithNumber`).
+  setLockLimits({ own: limits.own < mark ? limits.own : mark, highest: mark });
   if (lockLimit(process.pid) === mark) marking = { around };
 }
 
@@ -100,16 +82,23 @@ function linuxProcess(pid: number): ProcessFacts | null {
   }
 }
 
-/** Connections found to be held by someone else. An open page that isn't signed in asks every few seconds over the same one. */
-const refused = new Set<string>();
-const MOST_REFUSED = 64;
+/** One of `of` parts of all processes. Several threads together go through all of them in a fraction of the time. */
+export interface Part {
+  readonly at: number;
+  readonly of: number;
+}
 
-/** For each of the sockets every process of this user that has it open. What it can't look into doesn't count. */
-function linuxHolders(inodes: ReadonlySet<string>): ReadonlyMap<string, ReadonlySet<number>> {
-  const holders = new Map([...inodes].map((inode) => [inode, new Set<number>()]));
-  if (holders.size === 0) return holders;
-  for (const pid of readdirSync('/proc')) {
-    if (!/^\d+$/.test(pid)) continue;
+const WHOLE: Part = { at: 0, of: 1 };
+
+const linuxProcesses = (): string[] => readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+
+/**
+ * Goes through all that these processes have open. What it can't look into doesn't count. The part goes by the number of the
+ * process, so that each belongs to one, whichever moment a thread lists them.
+ */
+function eachLinuxFile(pids: readonly string[], part: Part, take: (pid: number, target: string) => void): void {
+  for (const pid of pids) {
+    if (Number(pid) % part.of !== part.at) continue;
     let files: string[];
     try {
       files = readdirSync(`/proc/${pid}/fd`);
@@ -123,10 +112,19 @@ function linuxHolders(inodes: ReadonlySet<string>): ReadonlyMap<string, Readonly
       } catch {
         continue;
       }
-      if (target.startsWith('socket:[')) holders.get(target.slice(8, -1))?.add(Number(pid));
+      take(Number(pid), target);
     }
   }
-  return holders;
+}
+
+/** For each of the sockets every process of this user that has it open, and how many processes there are. */
+function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holders: ReadonlyMap<string, ReadonlySet<number>>; readonly processes: number } {
+  const holders = new Map([...inodes].map((inode) => [inode, new Set<number>()]));
+  const pids = linuxProcesses();
+  eachLinuxFile(holders.size === 0 ? [] : pids, part, (pid, target) => {
+    if (target.startsWith('socket:[')) holders.get(target.slice(8, -1))?.add(pid);
+  });
+  return { holders, processes: pids.length };
 }
 
 /** Whether a login over SSH started it, even when its parents have ended: it stays in the group of the login or of the SSH service. */
@@ -161,8 +159,13 @@ export interface HeldConnection {
   readonly terminals: readonly number[];
 }
 
+/** Who holds the other end of a connection: only programs of the user, also or only others, or nobody that could be found. */
+export type Holder = 'users' | 'others' | 'none';
+
 export interface HolderOptions {
   readonly marking: Marking | null;
+  /** The processes to go through, if not all. */
+  readonly part?: Part | undefined;
   /** The process of the service. */
   readonly service?: number | undefined;
   /** Stands in for macOS in tests. */
@@ -194,34 +197,48 @@ function isUsersOnDarwin(line: ReadonlyMap<number, ProcessFacts>, isInTerminal: 
   return facts.job !== job || servicesLine.at(-1)?.[0] === top;
 }
 
-/**
- * For each connection whether only programs of the user hold its other end: not the service, nothing it has started, and nothing
- * that came in over SSH. When no holder can be found, the answer is no. It goes through all processes once, however many
- * connections there are.
- */
-export function areHeldByUser(connections: readonly HeldConnection[], options: HolderOptions): boolean[] {
+const isOnDarwin = (options: HolderOptions): boolean => options.darwinProcess !== undefined || process.platform === 'darwin';
+
+/** Programs of the user are not the service, nothing it has started, and nothing that came in over SSH. */
+function isUsersProgram(pid: number, terminals: readonly number[], options: HolderOptions): boolean {
   const service = options.service ?? process.pid;
-  const isDarwin = options.darwinProcess !== undefined || process.platform === 'darwin';
+  if (pid === service) return false;
+  const isDarwin = isOnDarwin(options);
   const about = isDarwin ? options.darwinProcess ?? darwinProcess : linuxProcess;
-  const areUsers = (holders: ReadonlySet<number>, terminals: readonly number[]): boolean => holders.size > 0 && [...holders].every((pid) => {
-    if (pid === service) return false;
-    const line = withParents(pid, about);
-    if (line.size === 0) return false;
-    const isInTerminal = [...line].some(([at, { session }]) => terminals.includes(at) || terminals.includes(session));
-    return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, line, isInTerminal, service, options.marking);
-  });
-  if (isDarwin) return connections.map(({ sockets, terminals }) => areUsers(new Set(sockets.flatMap(({ ownerPid }) => ownerPid ?? [])), terminals));
-  const asked = connections.map(({ sockets, terminals }) => {
-    const inodes = sockets.flatMap(({ inode }) => inode ?? []);
-    return { inodes, terminals, key: inodes.join(' ') };
-  });
-  const open = asked.filter(({ key }) => !refused.has(key));
-  const holders = linuxHolders(new Set(open.flatMap(({ inodes }) => inodes)));
-  return asked.map(({ inodes, terminals, key }) => {
-    if (refused.has(key)) return false;
-    if (areUsers(new Set(inodes.flatMap((inode) => [...holders.get(inode) ?? []])), terminals)) return true;
-    if (refused.size >= MOST_REFUSED) refused.clear();
-    refused.add(key);
-    return false;
-  });
+  const line = withParents(pid, about);
+  if (line.size === 0) return false;
+  const isInTerminal = [...line].some(([at, { session }]) => terminals.includes(at) || terminals.includes(session));
+  return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, line, isInTerminal, service, options.marking);
+}
+
+/** The files with such a name that programs of the user have open. */
+export function openInUsersPrograms(pattern: RegExp, terminals: readonly number[], options: HolderOptions): string[] {
+  const found: Array<{ readonly pid: number; readonly path: string }> = [];
+  if (isOnDarwin(options)) found.push(...darwinOpenFiles(pattern));
+  else {
+    eachLinuxFile(linuxProcesses(), options.part ?? WHOLE, (pid, path) => {
+      if (pattern.test(path)) found.push({ pid, path });
+    });
+  }
+  return [...new Set(found.filter(({ pid }) => isUsersProgram(pid, terminals, options)).map(({ path }) => path))];
+}
+
+/**
+ * For each connection who holds its other end. It goes through the processes once, however many connections there are.
+ * Linux: also how many processes there are.
+ */
+export function holdersOf(connections: readonly HeldConnection[], options: HolderOptions): { readonly holders: Holder[]; readonly processes: number } {
+  const whose = (pids: ReadonlySet<number>, terminals: readonly number[]): Holder => {
+    if (pids.size === 0) return 'none';
+    return [...pids].every((pid) => isUsersProgram(pid, terminals, options)) ? 'users' : 'others';
+  };
+  if (isOnDarwin(options)) {
+    return { holders: connections.map(({ sockets, terminals }) => whose(new Set(sockets.flatMap(({ ownerPid }) => ownerPid ?? [])), terminals)), processes: 0 };
+  }
+  const asked = connections.map(({ sockets, terminals }) => ({ inodes: sockets.flatMap(({ inode }) => inode ?? []), terminals }));
+  const { holders, processes } = linuxHolders(new Set(asked.flatMap(({ inodes }) => inodes)), options.part ?? WHOLE);
+  return {
+    holders: asked.map(({ inodes, terminals }) => whose(new Set(inodes.flatMap((inode) => [...holders.get(inode) ?? []])), terminals)),
+    processes,
+  };
 }

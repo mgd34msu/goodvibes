@@ -3,7 +3,6 @@ import { existsSync } from 'node:fs';
 import type {
   ApprovalRecord,
   DriverId,
-  EventEnvelope,
   FleetNodeRecord,
   MessageRecord,
   PermissionMode,
@@ -15,8 +14,10 @@ import type {
 import { foldedSearchTerms, foldSearchText, holdsEveryTerm, type FoundChats } from '@goodvibes/contracts/search-text';
 import { endThread, endWithout, startThread, unrefTimer } from '@goodvibes/sandbox';
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
+import type { ReadEventsSinceResult } from './events-since.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
 import type { TornText } from './torn-texts.ts';
+import { matchOfWord, type NextWord } from './word-index.ts';
 
 export interface SearchSessionsAndMessagesResult {
   readonly sessions: SessionRecord[];
@@ -25,11 +26,6 @@ export interface SearchSessionsAndMessagesResult {
     readonly sessionTitle: string;
     readonly message: MessageRecord;
   }>;
-}
-
-export interface ReadEventsSinceResult {
-  readonly gap: boolean;
-  readonly events: EventEnvelope[];
 }
 
 export interface WorkerShellSnapshotData {
@@ -76,6 +72,7 @@ export type ReadWorkerRequest =
       readonly dbPath: string;
       readonly sinceSeq: number;
       readonly sessionId?: string | undefined;
+      readonly mostMissed?: number | undefined;
     }
   | {
       readonly kind: 'sessionDetail';
@@ -207,8 +204,10 @@ export function isFts5StructuralCorruptionError(err: unknown): boolean {
  * stripping NUL bytes and unpaired UTF-16 surrogates, enforcing bounded query/token limits to prevent
  * synchronous event-loop DoS, and returning `null` when the input contains no indexable unicode61
  * letter/number tokens or exceeds safe FTS5 bounds (allowing callers to fall back safely).
+ *
+ * With `words`, those of the index, each word is also asked for as the index may have it written.
  */
-export function buildFts5MatchQuery(rawQuery: string): string | null {
+export function buildFts5MatchQuery(rawQuery: string, words?: NextWord): string | null {
   const cleaned = stripLoneSurrogatesAndNul(rawQuery).trim();
   if (!cleaned || cleaned.length > MAX_FTS5_QUERY_CHARS) {
     return null;
@@ -227,6 +226,13 @@ export function buildFts5MatchQuery(rawQuery: string): string | null {
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(tok);
+  }
+  if (words) {
+    try {
+      return deduped.map((tok) => `(${matchOfWord(words, tok)})`).join(' AND ');
+    } catch {
+      // The words of the index can't be looked at, so they are asked for only as they were typed
+    }
   }
   return deduped.map((tok) => `"${tok.replaceAll('"', '""')}"*`).join(' AND ');
 }
@@ -448,14 +454,8 @@ export class SqliteReadWorkerClient {
     return resp;
   }
 
-  async readEventsSince(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
-    const resp = await this.dispatch((id) => ({
-      kind: 'readEventsSince',
-      id,
-      dbPath: this.dbPath,
-      sinceSeq,
-      ...(sessionId !== undefined ? { sessionId } : {}),
-    }));
+  async readEventsSince(sinceSeq: number, sessionId?: string, mostMissed?: number): Promise<ReadEventsSinceResult> {
+    const resp = await this.dispatch((id) => ({ kind: 'readEventsSince', id, dbPath: this.dbPath, sinceSeq, sessionId, mostMissed }));
     if (resp.kind !== 'readEventsSince') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }

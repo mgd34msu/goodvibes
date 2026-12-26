@@ -461,31 +461,23 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         })))
       : text;
 
-    let rawUiHtml: string | undefined;
+    let rawUiHtml: string | null | undefined;
     try {
       rawUiHtml = await daemon.pluginHost.panelPage(pluginId, panelId);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/Unknown plugin panel/i.test(msg)) {
-        return withPanelHtmlSandbox(
-          Response.json(
-            { ok: false, code: 'NOT_FOUND', message: `Plugin panel "${pluginId}:${panelId}" not found.` },
-            { status: 404 },
-          ),
-        );
-      }
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'PANEL_RENDER_ERROR', message: textFor(msg) },
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: textFor(err instanceof Error ? err.message : String(err)) },
           { status: 500 },
         ),
       );
     }
 
     if (!rawUiHtml?.trim()) {
+      const why = rawUiHtml === null ? 'not found' : 'does not provide uiHtml';
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'NOT_FOUND', message: `Plugin panel "${pluginId}:${panelId}" does not provide uiHtml.` },
+          { ok: false, code: 'NOT_FOUND', message: `Plugin panel "${pluginId}:${panelId}" ${why}.` },
           { status: 404 },
         ),
       );

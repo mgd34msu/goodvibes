@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars } from '@goodvibes/contracts';
 
 /**
  * Home Assistant conversation/chat runtime lifted from v3 `platform/channels/homeassistant-chat.ts`.
@@ -36,7 +35,6 @@ export interface HomeAssistantSessionEntry {
 const MAX_HA_SESSIONS = 500;
 const MAX_HA_SEEN_MESSAGES = 2_000;
 const MAX_HA_CONVERSATION_ID_LEN = 128;
-const MAX_HA_TURN_TEXT_CHARS = 16_384;
 const CORE_SESSION_ID_PREFIX_RE = /^(?:sess|session)[_:-]/i;
 
 function normalizeHaConversationId(raw?: string): string {
@@ -44,17 +42,17 @@ function normalizeHaConversationId(raw?: string): string {
     return `ha_${randomUUID().slice(0, 10)}`;
   }
   if (/[\x00-\x1f\x7f]/.test(raw)) {
-    throw new Error('Refused Home Assistant turn: conversationId contains control characters');
+    throw new Error('The ID of this conversation from Home Assistant has characters in it that can\'t be shown.');
   }
   const trimmed = raw.trim();
   if (!trimmed) {
     return `ha_${randomUUID().slice(0, 10)}`;
   }
   if (trimmed.length > MAX_HA_CONVERSATION_ID_LEN) {
-    throw new Error(`Refused Home Assistant turn: conversationId exceeds maximum length (${MAX_HA_CONVERSATION_ID_LEN})`);
+    throw new Error(`The ID of this conversation from Home Assistant is longer than ${MAX_HA_CONVERSATION_ID_LEN} characters.`);
   }
   if (CORE_SESSION_ID_PREFIX_RE.test(trimmed)) {
-    throw new Error('Refused Home Assistant turn: conversationId cannot reference a core session ID');
+    throw new Error('The ID of a conversation from Home Assistant can\'t begin like the ID of a chat in GoodVibes ("sess-", "session-").');
   }
   return trimmed.startsWith('ha_') || trimmed.startsWith('ha:')
     ? trimmed
@@ -99,12 +97,12 @@ export class HomeAssistantChatRuntime {
     this.prune(nowMs);
     const deviceId = input.deviceId.trim();
     if (!deviceId) {
-      throw new Error('Home Assistant turn requires a non-empty deviceId');
+      throw new Error('Home Assistant did not say which device this comes from.');
     }
     const conversationId = normalizeHaConversationId(input.conversationId);
     const existing = this.sessions.get(conversationId);
     if (existing && existing.deviceId !== deviceId) {
-      throw new Error(`Refused Home Assistant turn: conversation "${conversationId}" is bound to another device`);
+      throw new Error('This conversation began on another device in Home Assistant. Begin a new one on this device.');
     }
 
     const dedupKey = input.messageId ? `${deviceId}:${input.messageId}` : undefined;
@@ -116,7 +114,7 @@ export class HomeAssistantChatRuntime {
     }
 
     const area = input.area ?? existing?.area;
-    const text = firstChars(input.text.trim(), MAX_HA_TURN_TEXT_CHARS);
+    const text = input.text.trim();
     // Refresh Map insertion order on active turns so size-cap eviction removes least-recently-used sessions.
     this.sessions.delete(conversationId);
     this.sessions.set(conversationId, {
@@ -143,11 +141,7 @@ export class HomeAssistantChatRuntime {
       throw err;
     }
 
-    return {
-      conversationId,
-      deduplicated: false,
-      reply: firstChars(reply, MAX_HA_TURN_TEXT_CHARS),
-    };
+    return { conversationId, deduplicated: false, reply };
   }
 
   listSessions(): HomeAssistantSessionEntry[] {

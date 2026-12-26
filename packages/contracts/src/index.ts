@@ -46,6 +46,7 @@ export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './error-answers.ts';
 export * from './failed-modules.ts';
+export * from './forge-repositories.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
@@ -60,6 +61,7 @@ export * from './worktrees.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
+export * from './panel-table.ts';
 export * from './pasted-secret.ts';
 export * from './rpc-parts.ts';
 export * from './files-along.ts';
@@ -77,6 +79,19 @@ export * from './text-piece.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
+export * from './saved-keys.ts';
+export {
+  KEYS_FOR_SERVERS,
+  noteAfter,
+  placesOfOlderKeys,
+  readEntered,
+  signInFor,
+  usableKey,
+  whyNotSent,
+  type EnteredKey,
+  type EnteredKeys,
+} from './key-servers.ts';
+export * from './acting-chat.ts';
 export type * from './mcp-pages.ts';
 export * from './time-zone.ts';
 export * from './transcript.ts';
@@ -408,6 +423,8 @@ export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
 
 export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),
+  /** Tells this service from another one that has the same chats, such as one made of its backup. */
+  serviceId: z.string().optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
   defaultDriver: DriverIdSchema,
@@ -674,12 +691,29 @@ export interface ModuleManifest {
   readonly capabilities: readonly string[];
 }
 
+/** A file that a path in the input of a tool leads to. */
+export interface FoundFile {
+  readonly name: string;
+  readonly sizeBytes: number;
+}
+
+/** A file that a tool holds open. It stays the same one until it is closed, whatever becomes of its path. */
+export interface OpenedFile extends FoundFile {
+  /**
+   * The bytes from one place up to another, piece by piece from the beginning to `sizeBytes`. Throws when they have changed
+   * since the file was opened; what was only added to its end does no harm.
+   */
+  readonly read: (from: number, to: number) => Promise<Uint8Array>;
+  readonly close: () => void;
+}
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
   readonly riskClass: RiskClass;
   readonly inputSchema: z.ZodTypeAny;
-  readonly activityLabel?: ((input: unknown) => string) | undefined;
+  /** `findFile` takes a path as `openFile` does. */
+  readonly activityLabel?: ((input: unknown, findFile: (path: string) => FoundFile | undefined) => string) | undefined;
   /** The tool puts a file into the project, under the name its input has in `path`. */
   readonly writesPath?: boolean | undefined;
   /**
@@ -696,6 +730,11 @@ export interface ModuleToolRegistration {
       readonly signal?: AbortSignal | undefined;
       /** Shows at the call, in one line, how far the tool is, and since when, where the time matters. */
       readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+      /**
+       * Opens a file that the session's tool for reading may read, by a path of the input. The rules for closed files go by
+       * the input: the path has to be in it as it is, under a name such as `files`.
+       */
+      readonly openFile?: ((path: string) => Promise<OpenedFile | { readonly error: string }>) | undefined;
       /** Puts a new file into the project, wherever the session may write. */
       readonly saveFile?: ((path: string, bytes: Uint8Array) => { readonly ok: true } | { readonly ok: false; readonly error: string }) | undefined;
     },

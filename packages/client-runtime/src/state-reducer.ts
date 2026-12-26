@@ -62,6 +62,8 @@ export interface SessionSignalSummary {
 export interface ClientRuntimeState {
   readonly connection: ConnectionState;
   readonly cursor: number;
+  /** Which service this is. Those before 4.5.0 don't say it. */
+  readonly serviceId?: string | undefined;
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel: AutonomyLevel;
   readonly defaultDriver: DriverId;
@@ -125,7 +127,7 @@ export interface ClientRuntimeState {
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
   readonly needsResync?: boolean | undefined;
   readonly resyncSessionIds?: readonly string[] | undefined;
-  /** Monotonic counter incremented whenever a snapshot replaces state after a gap or stream-budget burst resync. */
+  /** Monotonic counter incremented whenever a snapshot replaces state after a gap. */
   readonly resyncEpoch?: number | undefined;
   /** Wire protocol major version advertised by the connected daemon (defaults to 1 for older v4 daemons). */
   readonly daemonProtocolVersion?: number | undefined;
@@ -424,6 +426,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     ...baseState,
     cursor: nextCursor,
     resyncEpoch: nextResyncEpoch,
+    serviceId: snap.serviceId,
     permissionMode: snap.permissionMode,
     autonomyLevel: snap.autonomyLevel ?? permissionModeToAutonomyLevel(snap.permissionMode),
     defaultDriver: snap.defaultDriver,

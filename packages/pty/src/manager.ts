@@ -8,6 +8,7 @@ import {
   assertWithinWorkspace,
   buildSanitizedEnv,
   type ContainmentResourceLimits,
+  letFinish,
   type SandboxBackend,
   startIn,
   wrapContainedCommand,
@@ -136,6 +137,8 @@ interface ActivePty {
   /** A shell that the user opened, not someone they let in. */
   isUsers?: boolean | undefined;
   proc: Bun.Subprocess;
+  sandboxedWithBwrap: boolean;
+  processesAbove: number;
   terminal?: BunTerminalLike | undefined;
   stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
   buffer: string;
@@ -594,16 +597,17 @@ export class PtyManager {
 
     // Always route through wrapContainedCommand; fails closed with ContainmentUnavailableError
     // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock/windows-appcontainer/windows-job) is available.
-    const wrapped = wrapContainedCommand(command, {
+    const wrap = (hasOwnTerminal: boolean) => wrapContainedCommand(command, {
       cwd,
       isCheckedCwd: true,
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
       isolateNetwork,
       sessionFolder: useBubblewrap && !isNonAdminCaller ? this.options?.commandFolder?.(boundSessionId) : undefined,
+      hasOwnTerminal,
       resourceLimits: this.options?.resourceLimits,
     });
-    const spawnArgv = wrapped.cmd;
+    let wrapped = wrap(!input.forcePipe);
 
     const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
     const env = program
@@ -634,10 +638,14 @@ export class PtyManager {
     };
 
     const spawnPipeFallback = (): void => {
+      if (!input.forcePipe) {
+        wrapped.release?.();
+        wrapped = wrap(false);
+      }
       // Wrap non-bwrap POSIX pipe-fallback shells in a new session (`setsid`, or `perl`/`python3`
       // `POSIX::setsid()` / `os.setsid()` fallback on macOS/BSD and minimal Linux hosts) so they own
       // a dedicated session/process group and background children can be safely reaped on exit/kill.
-      const wrappedPipe = wrapPipeFallbackWithSetsid(spawnArgv, wrapped.sandboxedWithBwrap);
+      const wrappedPipe = wrapPipeFallbackWithSetsid(wrapped.cmd, wrapped.sandboxedWithBwrap);
       const startPipe = () => {
         try {
           return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
@@ -669,6 +677,8 @@ export class PtyManager {
           ...ownershipFields,
         },
         proc,
+        sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+        processesAbove: wrapped.processesAbove,
         stdinPipe: proc.stdin,
         buffer: '',
         totalChars: 0,
@@ -689,15 +699,15 @@ export class PtyManager {
           try { void reader.cancel().catch(() => {}); } catch { /* ignore */ }
         });
         try {
-          while (!cancelled && !entry.killed) {
+          while (!cancelled) {
             const { value, done } = await reader.read();
-            if (done || cancelled || entry.killed) break;
+            if (done || cancelled) break;
             if (value) {
               const decoded = streamDecoder.decode(value, { stream: true });
               emitDecoded(entry, decoded, streamEscapeState);
             }
           }
-          if (!cancelled && !entry.killed) {
+          if (!cancelled) {
             const tail = streamDecoder.decode();
             if (tail) {
               emitDecoded(entry, tail, streamEscapeState);
@@ -721,7 +731,7 @@ export class PtyManager {
         // Use Bun 1.3+ real kernel PTY (`/dev/pts/N`) with live resize & interactive signals
         const ptyDecoder = new TextDecoder();
         nativeDecoder = ptyDecoder;
-        const proc = Bun.spawn(spawnArgv, {
+        const proc = Bun.spawn(wrapped.cmd, {
           cwd,
           env,
           terminal: {
@@ -775,6 +785,8 @@ export class PtyManager {
               ...ownershipFields,
             },
             proc,
+            sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+            processesAbove: wrapped.processesAbove,
             terminal: term,
             buffer: '',
             totalChars: 0,
@@ -1041,7 +1053,7 @@ export class PtyManager {
     entry.info = { ...entry.info, running: false };
     this.sessions.delete(ptyId);
 
-    const killPromise = (async () => {
+    const closePipes = (): void => {
       try {
         const endRes = entry.stdinPipe?.end?.();
         if (isPromiseLike(endRes)) {
@@ -1053,6 +1065,18 @@ export class PtyManager {
           cancel();
         }
       }
+    };
+    const closeAll = (): void => {
+      closePipes();
+      try { entry.terminal?.close(); } catch { /* already closed */ }
+    };
+
+    const killPromise = (async () => {
+      // When GoodVibes itself ends, what runs in it has as long as it goes on working, and can write to it until then.
+      const { proc, sandboxedWithBwrap, processesAbove } = entry;
+      const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark: {}, isTerminal: true, onEnd: closeAll });
+      if (told) return told;
+      closePipes();
       const rootPid = entry.proc.pid;
       const rootAliveBefore = isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
       const rootPidRecycledBefore = isLinuxRootPidRecycled(rootPid, entry.rootStartTime);

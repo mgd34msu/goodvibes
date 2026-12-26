@@ -78,7 +78,7 @@ export function decodeFileText(content: Uint8Array): FileText {
 export function encodeFileText(
   text: string,
   encoding: FileEncoding,
-): { readonly ok: true; readonly bytes: Buffer } | { readonly ok: false; readonly missing: readonly string[] } {
+): { readonly ok: true; readonly bytes: Buffer<ArrayBuffer> } | { readonly ok: false; readonly missing: readonly string[] } {
   if (encoding === 'utf8') return { ok: true, bytes: Buffer.from(text, 'utf8') };
   if (encoding === 'utf8-mixed') {
     const parts: Buffer[] = [];
@@ -92,7 +92,8 @@ export function encodeFileText(
   }
   if (encoding === 'utf16le' || encoding === 'utf16be') {
     const bytes = Buffer.from(text.startsWith('\ufeff') ? text : `\ufeff${text}`, 'utf16le');
-    return { ok: true, bytes: encoding === 'utf16be' ? bytes.swap16() : bytes };
+    if (encoding === 'utf16be') bytes.swap16();
+    return { ok: true, bytes };
   }
   const missing = new Set<string>();
   const oneByteEach = text.replace(/[^\x00-\x7f\xa0-\xff]/gu, (c) => {
@@ -102,6 +103,13 @@ export function encodeFileText(
   });
   if (missing.size > 0) return { ok: false, missing: [...missing] };
   return { ok: true, bytes: Buffer.from(oneByteEach, 'latin1') };
+}
+
+/** How many bytes a text from a file has in it, when it is not cut within a character. UTF-16 counts as UTF-8. */
+export function sizeInFile(text: string, encoding: FileEncoding): number {
+  if (encoding === 'latin1' || encoding === 'windows-1252') return text.length;
+  const size = Buffer.byteLength(text);
+  return encoding === 'utf8-mixed' ? size - 2 * (text.match(ODD_BYTE)?.length ?? 0) : size;
 }
 
 export const encodingName = (encoding: FileEncoding): string => ENCODING_NAMES[encoding];

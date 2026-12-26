@@ -60,7 +60,7 @@ test('what OpenCode 1 writes after a helper reported is shown once, and a messag
   const { signal } = new AbortController();
   const report = (id: string, reply: string): void => {
     emit('message.updated', { info: { id, role: 'user', sessionID: 'oc_root' } });
-    emit('message.part.updated', { part: { id: `${id}_text`, messageID: id, type: 'text', text: '<task id="oc_helper" state="error">' } });
+    emit('message.part.updated', { part: { id: `${id}_text`, messageID: id, type: 'text', synthetic: true, text: '<task id="oc_helper" state="error">' } });
     emit('session.status', { status: { type: 'busy' } });
     emit('message.updated', { info: { id: `${id}_reply`, role: 'assistant', sessionID: 'oc_root' } });
     emit('message.part.updated', { part: { id: `${id}_part`, messageID: `${id}_reply`, type: 'text', text: reply } });

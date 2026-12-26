@@ -19,6 +19,7 @@ import {
 } from './intake-journal.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
 import { installSshToolOverrides, parseSshTarget, SshToolShimClient } from './ssh-remote.ts';
+import { PLUGINS_OVER_SSH } from './tui/setting-switches.ts';
 
 function makeTmpDir(prefix: string): string {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -193,7 +194,6 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         getState: () => createInitialClientState(),
         call: async (method: string) => {
           rpcCalls.push(method);
-          if (method === 'shell.snapshot') return { cursor: 7, sessions: [], permissionMode: 'ask' };
           return {};
         },
         loadSessionDetail: async () => {},
@@ -213,7 +213,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         exit: () => {},
       });
       expect(rpcCalls).not.toContain('plugins.reload');
-      expect(output).toContain('plugins reload refused while --ssh is active');
+      expect(output).toContain(PLUGINS_OVER_SSH);
 
       // Inline completer MUST NOT return local @file candidates when sshActive is true
       const sshCompleter = createInlineLineCompleter({ getCwd: () => dir, commands, slashMap, sshActive: true });
@@ -243,7 +243,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         standaloneDaemonOptions: { dataDir },
       });
       expect(setCode).toBe(0);
-      expect(setErr).toContain('exposes them in process listings');
+      expect(setErr).toContain('stays in the history of your shell');
       expect(JSON.parse(setOut)).toEqual({ ok: true, key: 'TEST_SECRET_KEY' });
 
       // 2. secrets set omitting <VALUE> on a TTY prompts hidden input via stdin

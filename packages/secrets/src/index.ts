@@ -17,7 +17,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { z } from 'zod';
-import { defineModule, type DeletedKey, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type DeletedKey, type GoodVibesModule, KEYS_FOR_SERVERS, noteAfter, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
@@ -201,13 +201,19 @@ export interface EncryptedSecretEntryV2 {
   readonly ciphertext: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  readonly isFor?: string | undefined;
 }
 
 interface StoredSecretEntry {
   readonly value: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  /** See `savedFor`. Versions up to 4.4 write none, and drop it from all entries when they change one. */
+  readonly isFor?: string | undefined;
 }
+
+/** Under their names. `undefined` stands for one that isn't there. */
+type StoredSecretEntries = ReadonlyMap<string, StoredSecretEntry | undefined>;
 
 type PersistedSecretEntry = StoredSecretEntry | EncryptedSecretEntryV2;
 
@@ -1895,6 +1901,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
               value: decryptedValue,
               scope: v.scope,
               updatedAt: v.updatedAt,
+              ...(typeof v.isFor === 'string' ? { isFor: v.isFor } : {}),
             };
           } else if (typeof v.value === 'string') {
             // Backward-compatible legacy v1 un-AAD entry
@@ -1937,6 +1944,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         ciphertext: sealed.ciphertext,
         scope: entry.scope,
         updatedAt: entry.updatedAt,
+        ...(entry.isFor === undefined ? {} : { isFor: entry.isFor }),
       };
     }
 
@@ -2041,33 +2049,141 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
    * callers cannot downgrade a `daemon-needed` credential into a `surface-local` scope.
    */
   set(keyRaw: string, value: string, requestedScope?: CredentialScopeClass): SecretMetadataRecord {
-    const key = validateSecretKey(keyRaw);
     if (!value) throw new Error('Secret value cannot be empty');
+    return this.change([[keyRaw, value]], requestedScope).written[0]!;
+  }
+
+  /**
+   * Several secrets of the service in one write, all of them or none: a token and the address it is sent to never
+   * stand there with only one of them changed. `null` removes one, `undefined` leaves it as it is. What is returned puts
+   * back what stood there, for when something that belongs to them could not be saved. `isFor` is saved with each: see
+   * `savedFor`.
+   */
+  setAll(changes: SecretChanges, isFor?: string): () => void {
+    const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
+    if (given.length === 0) return () => {};
+    const { before } = this.change(given, 'daemon-needed', isFor);
+    return () => {
+      this.withWriteLock(() => {
+        this.syncFromDiskIfChanged(true);
+        this.putAll(before);
+      });
+    };
+  }
+
+  /**
+   * Adds what these secrets are for, by name, where it is missing: GoodVibes up to 4.4 saved them without it. They stay
+   * as they are otherwise. All in one write, and none when nothing is missing.
+   */
+  noteFor(places: Readonly<Record<string, string | undefined>>): void {
+    const wanted = Object.entries(places).map(([keyRaw, isFor]) => [validateSecretKey(keyRaw), isFor] as const);
+    const missing = (): StoredSecretEntries => {
+      const entries = new Map<string, StoredSecretEntry>();
+      for (const [key, isFor] of wanted) {
+        if (isFor === undefined) continue;
+        for (const name of [key, this.formerNames.get(key), this.standIns.get(key)?.from]) {
+          const entry = name !== undefined && Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
+          if (name !== undefined && entry && entry.isFor === undefined) entries.set(name, { ...entry, isFor });
+        }
+      }
+      return entries;
+    };
+    this.syncFromDiskIfChanged();
+    if (missing().size === 0) return;
+    this.withWriteLock(() => {
+      this.syncFromDiskIfChanged(true);
+      this.putAll(missing());
+    });
+  }
+
+  /** Saves the secrets of a backup in one write, each with what it is for, where the backup says it. */
+  putFromBackup(entries: ReadonlyArray<Omit<StoredSecretEntry, 'updatedAt'> & { readonly key: string }>): void {
+    const updatedAt = Date.now();
+    const restored = new Map(entries.map(({ key: keyRaw, value, scope: requestedScope, isFor }) => {
+      const key = validateSecretKey(keyRaw);
+      const { scope } = resolveEffectiveCredentialScope(key, requestedScope);
+      return [key, { value, scope, updatedAt, ...(isFor === undefined ? {} : { isFor }) }] as const;
+    }));
+    this.withWriteLock(() => {
+      this.syncFromDiskIfChanged(true);
+      this.putAll(restored);
+    });
+  }
+
+  /** Writes these entries at once and returns what stood there before. */
+  private putAll(entries: StoredSecretEntries): StoredSecretEntries {
+    const before = new Map([...entries.keys()].map((name) => [name, Object.hasOwn(this.entries, name) ? this.entries[name] : undefined] as const));
+    if (entries.size === 0) return before;
+    const put = (all: StoredSecretEntries): void => {
+      for (const [name, entry] of all) {
+        if (entry) this.entries[name] = entry;
+        else delete this.entries[name];
+      }
+    };
+    put(entries);
+    try {
+      this.persist();
+    } catch (err) {
+      put(before);
+      throw err;
+    }
+    this.cacheGeneration += 1;
+    for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
+    return before;
+  }
+
+  /** Adds to a write which server each token is for whose address is a secret of its own. */
+  private noteServers(after: Map<string, StoredSecretEntry | undefined>): void {
+    const before = (name: string): string | undefined => this.entries[name]?.value;
+    const now = (name: string): string | undefined => (after.has(name) ? after.get(name)?.value : before(name));
+    for (const key of KEYS_FOR_SERVERS) {
+      const isNew = after.has(key);
+      const entry = isNew ? after.get(key) : this.entries[key];
+      if (!entry) continue;
+      const isFor = noteAfter(key, { isNew, note: entry.isFor, before, after: now, env: (name) => process.env[name] });
+      if (isFor !== undefined && isFor !== entry.isFor) after.set(key, { ...entry, isFor });
+    }
+  }
+
+  private change(
+    changes: ReadonlyArray<readonly [key: string, value: string | null]>,
+    requestedScope?: CredentialScopeClass,
+    isFor?: string,
+  ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
+    const wanted = changes.map(([keyRaw, value]) => {
+      const key = validateSecretKey(keyRaw);
+      if (value === '') throw new Error('Secret value cannot be empty');
+      const { scope } = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
+      return { key, value, scope };
+    });
     return this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
-      const resolved = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
-      const effectiveScope: CredentialScopeClass = resolved.scope;
       const updatedAt = Date.now();
-      const hadPrevious = Object.prototype.hasOwnProperty.call(this.entries, key);
-      const previous = this.entries[key];
-      const from = this.formerNames.get(key);
-      const former = from === undefined ? undefined : this.entries[from];
-      this.entries[key] = { value, scope: effectiveScope, updatedAt };
-      if (from !== undefined && former) this.entries[from] = { ...former, value, updatedAt };
-      try {
-        this.persist();
-      } catch (err) {
-        if (hadPrevious && previous) this.entries[key] = previous;
-        else delete this.entries[key];
-        if (from !== undefined && former) this.entries[from] = former;
-        throw err;
+      const after = new Map<string, StoredSecretEntry | undefined>();
+      for (const { key, value, scope } of wanted) {
+        for (const name of [key, this.formerNames.get(key)]) {
+          if (name === undefined) continue;
+          const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
+          // What was stored under a former name goes along; nothing is added there.
+          if (!previous && (value === null || name !== key)) continue;
+          after.set(name, value === null ? undefined : {
+            value,
+            scope: name !== key && previous ? previous.scope : scope,
+            updatedAt,
+            ...(isFor === undefined ? {} : { isFor }),
+          });
+        }
       }
-      this.cacheGeneration += 1;
-      this.invalidateExternalRefCacheForValue(previous?.value);
-      this.invalidateExternalRefCacheForValue(former?.value);
-      this.invalidateExternalRefCacheForValue(value);
-      this.endStandIn(key);
-      return { key, scope: effectiveScope, updatedAt };
+      if (after.size > 0) this.noteServers(after);
+      const before = this.putAll(after);
+      const written: SecretMetadataRecord[] = [];
+      let hasRemoved = false;
+      for (const { key, value, scope } of wanted) {
+        const hasEnded = this.endStandIn(key);
+        if (value !== null) written.push({ key, scope, updatedAt });
+        else if (hasEnded || before.size > 0) hasRemoved = true;
+      }
+      return { written, hasRemoved, before };
     });
   }
 
@@ -2105,6 +2221,17 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return this.entryOf(key)?.value;
   }
 
+  /**
+   * What this one was saved for: the server it is sent to, or the program it is given to. That is kept elsewhere too,
+   * and what is there can be older when the service ended between the two writes. Whoever sends the secret compares them
+   * first. Nothing for one that was saved without it.
+   */
+  savedFor(keyRaw: string): string | undefined {
+    const key = validateSecretKey(keyRaw);
+    this.syncFromDiskIfChanged();
+    return this.entryOf(key)?.isFor;
+  }
+
   has(keyRaw: string): boolean {
     const key = validateSecretKey(keyRaw);
     this.syncFromDiskIfChanged();
@@ -2123,24 +2250,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 
   delete(keyRaw: string): boolean {
-    const key = validateSecretKey(keyRaw);
-    return this.withWriteLock(() => {
-      this.syncFromDiskIfChanged(true);
-      const names = [key, this.formerNames.get(key)].filter((name): name is string => name !== undefined && Object.hasOwn(this.entries, name));
-      if (names.length === 0) return this.endStandIn(key);
-      const previous = names.map((name) => [name, this.entries[name]!] as const);
-      for (const name of names) delete this.entries[name];
-      try {
-        this.persist();
-      } catch (err) {
-        for (const [name, entry] of previous) this.entries[name] = entry;
-        throw err;
-      }
-      this.cacheGeneration += 1;
-      for (const [, entry] of previous) this.invalidateExternalRefCacheForValue(entry.value);
-      this.endStandIn(key);
-      return true;
-    });
+    return this.change([[keyRaw, null]]).hasRemoved;
   }
 
   /**
@@ -2815,11 +2925,11 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
   return defineModule({
     manifest: {
       id: 'core-secrets',
-      name: 'Encrypted Secrets Store',
+      name: 'Keys and Passwords',
       version: '4.4.0',
       kind: 'core',
-      description: 'AES-256-GCM encrypted at-rest credential store with scope-registry enforcement',
-      capabilities: ['secrets.set', 'secrets.list', 'secrets.has', 'secrets.delete'],
+      description: 'The keys, tokens and passwords GoodVibes uses, stored encrypted on this computer',
+      capabilities: ['secrets.set', 'secrets.setAll', 'secrets.list', 'secrets.has', 'secrets.delete'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -2835,6 +2945,18 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
           const res = store.set(p.key, p.value, p.scope);
           options?.onChange?.(p.key);
           return res;
+        },
+      });
+      ctx.registerRpc({
+        method: 'secrets.setAll',
+        riskClass: 'admin',
+        description: 'Store several encrypted secrets in one write, all of them or none, such as a token and the address it is sent to. null removes one.',
+        inputSchema: z.object({ secrets: z.record(z.string().trim().min(1).max(128), z.string().min(1).nullable()) }),
+        handler: async ({ secrets }) => {
+          store.setAll(secrets);
+          const keys = Object.keys(secrets);
+          for (const key of keys) options?.onChange?.(key);
+          return { keys };
         },
       });
       ctx.registerRpc({

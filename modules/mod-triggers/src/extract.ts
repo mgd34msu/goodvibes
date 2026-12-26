@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { firstChars } from '@goodvibes/contracts';
-import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+import { compileSafeRegex, doAtOnce, type SafeRegex } from '@goodvibes/sandbox';
 
 export type TriggerValue =
   | null
@@ -36,21 +36,75 @@ export type TriggerRuleOperator =
   | 'lte';
 
 export const OBSERVATION_SAMPLE_CHARS = 512;
-export const MAX_TRIGGER_PAYLOAD_CHARS = 512_000;
-const MAX_OBSERVED_DEPTH = 32;
-const MAX_REGEX_INPUT_CHARS = 65_536;
+const MAX_PATH_STEPS = 32;
 
-/** The text the rules read: JSON in its compact form, and never more than `MAX_TRIGGER_PAYLOAD_CHARS`. */
-export function payloadForExtraction(payloadText: string): string {
-  if (payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS) return firstChars(payloadText, MAX_TRIGGER_PAYLOAD_CHARS);
-  if (/^\s*[{["]/.test(payloadText)) {
-    try {
-      return JSON.stringify(JSON.parse(payloadText));
-    } catch {
-      // Not JSON after all: the text as it came.
-    }
+/** Writing JSON that is nested deeper takes seconds, and then fails. */
+const MAX_NESTING = 10_000;
+
+function isNestedTooDeep(json: string): boolean {
+  let depth = 0;
+  let isInString = false;
+  for (let at = 0; at < json.length; at += 1) {
+    const sign = json.charAt(at);
+    if (sign === '"') isInString = !isInString;
+    else if (isInString) at += sign === '\\' ? 1 : 0;
+    else if (sign === '[' || sign === '{') {
+      depth += 1;
+      if (depth > MAX_NESTING) return true;
+    } else if (sign === ']' || sign === '}') depth -= 1;
   }
-  return payloadText;
+  return false;
+}
+
+/** An event as the rules read it: all of it, taken apart once for all of them. */
+export class EventPayload {
+  private parsed: { readonly value: TriggerValue; readonly isJson: boolean } | undefined;
+  private compact: string | undefined;
+  private whole: TriggerObservation | undefined;
+
+  constructor(private readonly received: string) {}
+
+  /** What it says as JSON, or the text as it came. */
+  get value(): TriggerValue {
+    return this.read().value;
+  }
+
+  /** JSON in its compact form, everything else as it came. */
+  get text(): string {
+    this.compact ??= this.read().isJson && /^\s*[{["]/.test(this.received) && !isNestedTooDeep(this.received)
+      ? JSON.stringify(this.value)
+      : this.received;
+    return this.compact;
+  }
+
+  /** What a rule sees that looks at all of it. */
+  observation(at: number): TriggerObservation {
+    if (!this.whole) {
+      try {
+        this.whole = toObservation(this.value, at);
+      } catch (err) {
+        // Nested deeper than anybody can follow: as a text it is complete too
+        if (!(err instanceof RangeError)) throw err;
+        this.whole = toObservation(this.received, at);
+      }
+    }
+    return this.whole;
+  }
+
+  private read(): { readonly value: TriggerValue; readonly isJson: boolean } {
+    if (!this.parsed) {
+      const trimmed = this.received.trim();
+      this.parsed = { value: this.received, isJson: false };
+      if (/^(?:[[{"]|-?\d|(?:true|false|null)$)/.test(trimmed)) {
+        try {
+          this.parsed = { value: JSON.parse(trimmed) as TriggerValue, isJson: true };
+        } catch {
+          // Not JSON after all
+        }
+      }
+    }
+    return this.parsed;
+  }
 }
 
 export function stableText(value: TriggerValue): string {
@@ -76,31 +130,7 @@ export function numericOf(value: TriggerValue): number | null {
 }
 
 export function compileSafeTriggerRegex(pattern: string, label = 'Trigger regex'): SafeRegex {
-  return compileSafeRegex(pattern, { label });
-}
-
-export function toJsonValue(value: unknown, depth = 0): TriggerValue {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
-  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
-  if (typeof value !== 'object') return value === undefined ? null : String(value);
-  if (depth >= MAX_OBSERVED_DEPTH) return '[max-depth]';
-  if (Array.isArray(value)) return value.map((entry: unknown) => toJsonValue(entry, depth + 1));
-  const result: Record<string, TriggerValue> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (entry === undefined) continue;
-    const converted = toJsonValue(entry, depth + 1);
-    if (key === '__proto__') {
-      Object.defineProperty(result, key, {
-        value: converted,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    } else {
-      result[key] = converted;
-    }
-  }
-  return result;
+  return compileSafeRegex(pattern, { label, maxInputChars: Number.POSITIVE_INFINITY });
 }
 
 export function textHash(text: string): string {
@@ -115,8 +145,7 @@ export function observationLabel(observation: TriggerObservation): string {
   return observation.truncated === true ? `${observation.text}… (${observation.hash})` : observation.text;
 }
 
-export function toObservation(raw: TriggerValue, at = Date.now()): TriggerObservation {
-  const value = toJsonValue(raw);
+export function toObservation(value: TriggerValue, at = Date.now()): TriggerObservation {
   const text = stableText(value);
   return { at, value, text, numeric: numericOf(value), hash: textHash(text) };
 }
@@ -134,30 +163,6 @@ export function storedObservation(observation: TriggerObservation): TriggerObser
   };
 }
 
-function parseJsonIfPossible(input: TriggerValue): TriggerValue {
-  if (typeof input !== 'string') return input;
-  if (input.length > MAX_TRIGGER_PAYLOAD_CHARS) return input;
-  const trimmed = input.trim();
-  if (!trimmed || trimmed.length > MAX_TRIGGER_PAYLOAD_CHARS) return input;
-  const first = trimmed[0];
-  if (
-    first !== '{'
-    && first !== '['
-    && first !== '"'
-    && !/^-?\d/.test(trimmed)
-    && trimmed !== 'true'
-    && trimmed !== 'false'
-    && trimmed !== 'null'
-  ) {
-    return input;
-  }
-  try {
-    return toJsonValue(JSON.parse(trimmed) as unknown);
-  } catch {
-    return input;
-  }
-}
-
 interface PathStep {
   readonly kind: 'key' | 'index' | 'wildcard';
   readonly key?: string | undefined;
@@ -172,8 +177,8 @@ function parseJsonPath(expr: string): PathStep[] {
   let pos = trimmed.startsWith('$') ? 1 : 0;
   const steps: PathStep[] = [];
   while (pos < trimmed.length) {
-    if (steps.length >= MAX_OBSERVED_DEPTH) {
-      throw new Error(`JSONPath exceeded maximum depth (${MAX_OBSERVED_DEPTH}): ${expr}`);
+    if (steps.length >= MAX_PATH_STEPS) {
+      throw new Error(`JSONPath exceeded maximum depth (${MAX_PATH_STEPS}): ${expr}`);
     }
     const ch = trimmed[pos];
     if (ch === '.') {
@@ -211,8 +216,6 @@ function parseJsonPath(expr: string): PathStep[] {
   return steps;
 }
 
-const MAX_JSONPATH_FANOUT = 4_096;
-
 function applyPathSteps(root: TriggerValue, steps: readonly PathStep[]): TriggerValue {
   let current: TriggerValue[] = [root];
   let usedWildcard = false;
@@ -226,27 +229,14 @@ function applyPathSteps(root: TriggerValue, steps: readonly PathStep[]): Trigger
         const values = Array.isArray(item)
           ? item
           : Object.values(item as Record<string, TriggerValue>);
-        for (const v of values) {
-          if (next.length >= MAX_JSONPATH_FANOUT) {
-            throw new Error(`JSONPath wildcard expansion exceeded limit (${MAX_JSONPATH_FANOUT})`);
-          }
-          next.push(v);
-        }
+        for (const v of values) next.push(v);
       } else if (step.kind === 'index') {
         if (Array.isArray(item)) {
           const idx = step.index! < 0 ? item.length + step.index! : step.index!;
-          if (idx >= 0 && idx < item.length) {
-            if (next.length >= MAX_JSONPATH_FANOUT) {
-              throw new Error(`JSONPath expansion exceeded limit (${MAX_JSONPATH_FANOUT})`);
-            }
-            next.push(item[idx]!);
-          }
+          if (idx >= 0 && idx < item.length) next.push(item[idx]!);
         }
       } else if (step.kind === 'key' && step.key !== undefined) {
         if (!Array.isArray(item) && Object.prototype.hasOwnProperty.call(item, step.key)) {
-          if (next.length >= MAX_JSONPATH_FANOUT) {
-            throw new Error(`JSONPath expansion exceeded limit (${MAX_JSONPATH_FANOUT})`);
-          }
           next.push((item as Record<string, TriggerValue>)[step.key]!);
         }
       }
@@ -452,19 +442,7 @@ function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
   const joinMatch = JQ_JOIN_RE.exec(s);
   if (joinMatch) {
     const sep = joinMatch[1]!;
-    if (!Array.isArray(value)) return stableText(value);
-    const parts: string[] = [];
-    let totalLen = 0;
-    for (let i = 0; i < value.length; i += 1) {
-      const piece = stableText(value[i]!);
-      const added = piece.length + (i > 0 ? sep.length : 0);
-      if (totalLen + added > MAX_TRIGGER_PAYLOAD_CHARS) {
-        throw new Error(`jq join() output exceeded maximum length (${MAX_TRIGGER_PAYLOAD_CHARS} chars)`);
-      }
-      parts.push(piece);
-      totalLen += added;
-    }
-    return parts.join(sep);
+    return Array.isArray(value) ? value.map(stableText).join(sep) : stableText(value);
   }
   const selectMatch = JQ_SELECT_RE.exec(s);
   if (selectMatch) {
@@ -495,34 +473,30 @@ function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
   throw new Error(`Unsupported jq stage: ${s}`);
 }
 
-export function extractValue(rawPayload: string, spec?: ExtractorSpec): TriggerValue {
-  if (!spec || spec.kind === 'raw') {
-    return parseJsonIfPossible(rawPayload);
-  }
-  if (spec.kind === 'regex') {
-    const input = rawPayload.length > MAX_REGEX_INPUT_CHARS
-      ? rawPayload.slice(0, MAX_REGEX_INPUT_CHARS)
-      : rawPayload;
-    const re = compileSafeTriggerRegex(spec.pattern, 'Regex extractor pattern');
-    const m = re.exec(input);
-    if (!m) return null;
-    const groupIdx = spec.group ?? 0;
-    return m[groupIdx] ?? null;
-  }
-  if (spec.kind === 'jsonpath') {
-    const parsed = parseJsonIfPossible(rawPayload);
-    return applyPathSteps(parsed, parseJsonPath(spec.path));
-  }
-  if (spec.kind === 'jq') {
-    let current = parseJsonIfPossible(rawPayload);
-    const stages = splitJqPipeline(spec.expr);
-    for (const stage of stages) {
-      current = evalJqStage(current, stage);
+/** What a rule takes out of an event, in steps, because a pattern needs a while for a long one. */
+export function* extracting(event: EventPayload, spec: ExtractorSpec): Generator<void, TriggerValue> {
+  switch (spec.kind) {
+    case 'raw':
+      return event.value;
+    case 'regex': {
+      const found = yield* compileSafeTriggerRegex(spec.pattern, 'Regex extractor pattern').execSteps(event.text);
+      return found && ((spec.group ? found.groups[spec.group - 1] : found.match) ?? null);
     }
-    return current;
+    case 'jsonpath':
+      return applyPathSteps(event.value, parseJsonPath(spec.path));
+    case 'jq': {
+      let current = event.value;
+      for (const stage of splitJqPipeline(spec.expr)) {
+        current = evalJqStage(current, stage);
+        yield;
+      }
+      return current;
+    }
   }
-  return rawPayload;
 }
+
+export const extractValue = (payloadText: string, spec: ExtractorSpec): TriggerValue =>
+  doAtOnce(extracting(new EventPayload(payloadText), spec));
 
 export function matchesCondition(params: {
   readonly operator: TriggerRuleOperator;

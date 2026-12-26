@@ -11,7 +11,6 @@ import {
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
-  type EventEnvelope,
   type FleetNodeRecord,
   type PermissionMode,
   type ProjectRecord,
@@ -21,6 +20,7 @@ import {
   type SessionWorkspaceRoot,
   type TurnUsage,
 } from '@goodvibes/contracts';
+import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
 import {
@@ -35,23 +35,19 @@ import {
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
 import { tornTexts } from './torn-texts.ts';
-import { UNINDEXED_ROWS } from './search-index.ts';
-import { storedEvent } from './stored-events.ts';
-import {
-  readArchivedThroughSeqFromDb,
-  readCurrentSeqFromDb,
-} from './event-retention.ts';
+import { readCurrentSeqFromDb } from './event-retention.ts';
+import { readEventsSince } from './events-since.ts';
 import {
   buildFts5MatchQuery,
   sessionsWithTitle,
   isFts5StructuralCorruptionError,
   quickCheck,
-  type ReadEventsSinceResult,
   type ReadWorkerRequest,
   type ReadWorkerResponse,
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
+import { wordsOf } from './word-index.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;
 
@@ -204,9 +200,9 @@ function executeSearch(
 
     let ftsCorrupt = false;
     let msgRows: RawSearchMsgRow[] = [];
-    const ftsQuery = buildFts5MatchQuery(trimmed);
+    const ftsQuery = fts5Enabled ? buildFts5MatchQuery(trimmed, wordsOf(db, 'messages_fts')) : null;
 
-    if (fts5Enabled && ftsQuery !== null) {
+    if (ftsQuery !== null) {
       try {
         msgRows = queryAllFinalize<RawSearchMsgRow>(
           db,
@@ -247,62 +243,6 @@ function executeSearch(
     }));
 
     return { result: { sessions, messages }, ftsCorrupt };
-  });
-}
-
-function executeReadEventsSince(
-  db: Database,
-  sinceSeq: number,
-  sessionId: string | undefined,
-): ReadEventsSinceResult {
-  return withReadSnapshot(db, () => {
-    const current = readCurrentSeqFromDb(db);
-    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > current) {
-      return { gap: true, events: [] };
-    }
-    const archivedThrough = readArchivedThroughSeqFromDb(db);
-    if (archivedThrough > 0 && sinceSeq < archivedThrough) {
-      return { gap: true, events: [] };
-    }
-    const oldest = queryGetFinalize<{ seq: number | null }>(db, 'SELECT MIN(seq) AS seq FROM events')?.seq ?? 0;
-    if (oldest > 1 && sinceSeq < oldest - 1) {
-      return { gap: true, events: [] };
-    }
-    if (oldest === 0 && current > 0 && sinceSeq < current) {
-      return { gap: true, events: [] };
-    }
-
-    type RawEventRow = {
-      seq: number;
-      event_id: string;
-      ts: number;
-      session_id: string | null;
-      payload_json: string;
-    };
-    const rows = sessionId
-      ? queryAllFinalize<RawEventRow>(
-          db,
-          'SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? AND (session_id IS NULL OR session_id = ?) ORDER BY seq ASC LIMIT 1001',
-          [sinceSeq, sessionId],
-        )
-      : queryAllFinalize<RawEventRow>(
-          db,
-          'SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 1001',
-          [sinceSeq],
-        );
-
-    if (rows.length > 1000) {
-      return { gap: true, events: [] };
-    }
-
-    const events: EventEnvelope[] = rows.map((r) => ({
-      seq: r.seq,
-      eventId: r.event_id,
-      ts: r.ts,
-      ...(r.session_id ? { sessionId: r.session_id } : {}),
-      event: storedEvent(db, r.payload_json),
-    }));
-    return { gap: false, events };
   });
 }
 
@@ -497,8 +437,14 @@ if (isWorkerRuntime) {
       activePath = null;
     }
     const db = new Database(dbPath, { readonly: true });
-    db.exec('PRAGMA query_only = ON;');
     db.exec('PRAGMA busy_timeout = 5000;');
+    try {
+      // The first look at the words makes the table for them, which can't be made any more after this
+      wordsOf(db, 'messages_fts')('');
+    } catch {
+      // There is no index
+    }
+    db.exec('PRAGMA query_only = ON;');
     activeDb = db;
     activePath = dbPath;
     return db;
@@ -584,13 +530,14 @@ if (isWorkerRuntime) {
           let ftsCorrupt = false;
           const onBroken = (): void => { ftsCorrupt = true; };
           const all = <Row>(sql: string, params: readonly SQLQueryBindings[]): Row[] => queryAllFinalize<Row>(db, sql, params);
+          const words = req.fts5Enabled ? wordsOf(db, 'messages_fts') : undefined;
           workerPostMessage(withReadSnapshot(db, (): ReadWorkerResponse => (req.kind === 'searchChats'
-            ? { kind: req.kind, id: req.id, ok: true, result: findChats(all, req.search, req.fts5Enabled, onBroken), ftsCorrupt }
-            : { kind: req.kind, id: req.id, ok: true, result: foundTexts(all, req.query, req.after, req.fts5Enabled, onBroken), ftsCorrupt })));
+            ? { kind: req.kind, id: req.id, ok: true, result: findChats(all, req.search, words, onBroken), ftsCorrupt }
+            : { kind: req.kind, id: req.id, ok: true, result: foundTexts(all, req.query, req.after, words, onBroken), ftsCorrupt })));
           break;
         }
         case 'readEventsSince': {
-          const result = executeReadEventsSince(db, req.sinceSeq, req.sessionId);
+          const result = withReadSnapshot(db, () => readEventsSince(db, req.sinceSeq, req.sessionId, req.mostMissed));
           workerPostMessage({
             kind: 'readEventsSince',
             id: req.id,

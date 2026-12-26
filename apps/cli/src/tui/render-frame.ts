@@ -1,8 +1,8 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, begunMention, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
-import { completeAtFileCandidates } from '../tui-helpers.ts';
+import { completeAtFileCandidates } from '../mentioned-files.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -49,10 +49,12 @@ import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { purchasesOnScreen } from './purchase-screen.ts';
+import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
+  blockStarts,
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
@@ -60,6 +62,7 @@ import {
   isTurnRunning,
   describeRunning,
   layoutTranscript,
+  moveSelectedRows,
   noteAsked,
   noteWindow,
   offeredNextMessage,
@@ -70,6 +73,7 @@ import {
   shownFilesOnTheWay,
   shownWaiting,
   stopKey,
+  themeKeyOf,
   type ActiveWorkspaceModal,
   type TuiSessionState,
 } from './tui-state.ts';
@@ -129,16 +133,15 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
       s.slashSelectionMoved = false;
       s.lastSlashQuery = raw;
     }
-    const items = pool.slice(0, 12).map((c) => ({ command: c.name, summary: c.summary }));
+    const items = pool.map((c) => ({ command: c.name, summary: c.summary }));
     const selectedIndex = Math.max(0, Math.min(items.length - 1, s.slashCompletionIndex));
     return { items, selectedIndex };
   }
   // 2. `@file` workspace picker popup (`main:file-picker-overlay.ts`)
-  const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(raw);
-  if (atMatch) {
+  const partial = begunMention(raw);
+  if (partial !== undefined) {
     if (s.deps.sshActive) return undefined;
-    const partial = atMatch[1] ?? '';
-    const files = completeAtFileCandidates(partial, sessionFolderHere(s)).slice(0, 10);
+    const files = completeAtFileCandidates(partial, sessionFolderHere(s));
     if (files.length === 0) return undefined;
     if (raw !== s.lastSlashQuery) {
       s.slashCompletionIndex = 0;
@@ -278,7 +281,7 @@ function computeWorkspaceModalCacheKey(
     case 'plugins':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
     case 'panels':
-      return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel ? keyOf(wm.renderedPanel) : 0}|${wm.statusNotice ?? ''}`;
     case 'hosts':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}:${h.label}:${h.url}:${h.tokenRef ?? ''}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}`;
     case 'mail':
@@ -305,7 +308,7 @@ function formatActiveHostChrome(s: TuiSessionState): string {
   }
   const route = s.client.getActiveRoute?.();
   return formatHostChromeBadge({
-    label: route?.label || route?.id || 'Local Daemon',
+    label: route?.label || route?.id || 'This computer',
     routeTier: route?.kind ?? (route?.url ? inferRouteKindFromUrl(route.url) : 'loopback'),
     powerState: st.connection === 'connected' ? 'online' : 'offline',
     connection: st.connection,
@@ -684,6 +687,9 @@ function buildWorkspaceModalLayerUncached(
       loading: wm.loading,
       ...(wm.error ? { error: wm.error } : {}),
       scrollOffset: wm.scrollOffset,
+      onReach: (reach) => {
+        wm.reach = reach;
+      },
       selectedActionIndex: wm.selectedActionIndex,
       ...(wm.activeTabId ? { activeTabId: wm.activeTabId } : {}),
       formEditing: wm.formEditing,
@@ -734,6 +740,13 @@ function buildWorkspaceModalLayerUncached(
 }
 
 export function renderTuiFrame(s: TuiSessionState): void {
+  const links = countLinkChanges();
+  drawFrame(s);
+  // Drawing a part of a long text can show rows to select in it. With a second look the keys and clicks know them.
+  if (countLinkChanges() !== links) drawFrame(s);
+}
+
+function drawFrame(s: TuiSessionState): void {
   if (s.closed || !s.compositor.isActive()) return;
   const st = s.client.getState();
   const cur = getActiveSession(s);
@@ -761,7 +774,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
 
   const transcriptRows = layoutTranscript(s, {
     theme,
-    themeKey: [...Object.values(theme), s.probedPalette?.background].join(' '),
+    themeKey: themeKeyOf(s, theme),
     terminalBg: s.probedPalette?.background,
     cols,
     focus: s.workTreeFocus,
@@ -795,7 +808,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const effectiveStatusMessage =
     s.statusMessage
     ?? (activePluginPrompt
-      ? `[plugin:${sanitizeDisplayText(activePluginPrompt.pluginId)}] Prompt awaiting reply (${s.pendingPluginPrompts.length} pending): ${sanitizeDisplayText(activePluginPrompt.prompt).slice(0, 80)}`
+      ? `The plugin ${sanitizeDisplayText(activePluginPrompt.pluginId)} waits for your answer${s.pendingPluginPrompts.length > 1 ? `, and ${s.pendingPluginPrompts.length - 1} more` : ''}: ${firstChars(sanitizeDisplayText(activePluginPrompt.prompt), 80)}`
       : undefined);
 
   const program = programOf(cur);
@@ -859,6 +872,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       noColor: s.deps.noColor,
     },
     transcriptLines: displayLines,
+    transcriptBlocks: () => blockStarts(s),
     composer: s.composer,
     ...(nextMessage && !pendingApproval ? { nextMessage: sanitizeDisplayText(nextMessage.text) } : {}),
     pendingApproval,
@@ -882,6 +896,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     isLightTheme: isLight,
     terminalBg: s.probedPalette?.background,
     terminalFg: s.probedPalette?.foreground,
+    onRowsMoved: (from, by) => moveSelectedRows(s, from, by),
     preModalTransformGrid: s.selection.hasSelection()
       ? (grid, meta) => {
           s.selection.applyHighlight(

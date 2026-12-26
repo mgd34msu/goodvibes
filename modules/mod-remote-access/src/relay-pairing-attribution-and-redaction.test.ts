@@ -768,7 +768,7 @@ describe('mod-remote-access', () => {
         expect(assertRes.refusalCode).toBe('malformed-client-data');
       }
 
-      // decodeRelayPairingPayload must throw Error('Malformed relay pairing payload'), NOT TypeError
+      // decodeRelayPairingPayload says that the code is not whole; it doesn't fail with a TypeError
       let caught: unknown;
       try {
         decodeRelayPairingPayload(`gvrelay1.${b64}`);
@@ -777,7 +777,7 @@ describe('mod-remote-access', () => {
       }
       expect(caught).toBeInstanceOf(Error);
       expect(caught instanceof TypeError).toBe(false);
-      expect((caught as Error).message).toBe('Malformed relay pairing payload');
+      expect((caught as Error).message).toContain('This relay code is not whole');
 
       // Sibling check: parseStepUpAssertionHeader returns null cleanly
       expect(parseStepUpAssertionHeader(b64)).toBeNull();

@@ -1,5 +1,5 @@
 /** Hands the MCP servers of GoodVibes to an OpenCode server, and takes them away again. */
-import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { watchReply, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { isOpenCodeV2Before } from './given-server.ts';
 import {
@@ -24,8 +24,6 @@ export interface ServerList {
 }
 
 const MAX_ANSWER_BYTES = 1024 * 1024;
-/** Connecting and reading the list of tools: GoodVibes itself gives a server 30 seconds for each. */
-const CONNECT_LIMIT_MS = 60_000;
 const CONNECTING_CHECK_MS = 100;
 const FIRST_THAT_WAITS_FOR_TOOLS = [2, 2, 6] as const;
 /** The versions before it take tools over 100 ms after the last change, and don't say when they have. */
@@ -52,9 +50,31 @@ const inFolder = (directory: string): string => new URLSearchParams({ 'location[
 const v2Path = (directory: string, name: string): string =>
   `/api/experimental/mcp/${encodeSafePathSegment(name, 'MCP server')}?${inFolder(directory)}`;
 
-export function withinConnectLimit(signal?: AbortSignal): AbortSignal {
-  const limit = AbortSignal.timeout(CONNECT_LIMIT_MS);
-  return signal ? AbortSignal.any([signal, limit]) : limit;
+/**
+ * OpenCode answers about its servers once it has tried to connect to them, those of its own settings too. That takes
+ * as long as they need. It is given up only when OpenCode answers nothing else either.
+ */
+async function askAboutServers(
+  { server, generation }: ServerList,
+  method: 'GET' | 'POST' | 'PUT',
+  path: string,
+  { body, signal }: { readonly body?: unknown; readonly signal?: AbortSignal | undefined },
+): Promise<Response> {
+  const gone = new AbortController();
+  const endWatch = watchReply({
+    isAtWork: async (limit) => {
+      await discardBody(await requestOpenCode(server, 'GET', generation === 'v2' ? '/api/info' : '/global/health', { signal: limit }));
+      return true;
+    },
+    hasBegun: () => true,
+    onDone: () => {},
+    onSilent: () => { gone.abort(new Error('OpenCode no longer answers.')); },
+  });
+  try {
+    return await requestOpenCode(server, method, path, { body, signal: signal ? AbortSignal.any([signal, gone.signal]) : gone.signal });
+  } finally {
+    endWatch();
+  }
 }
 
 function whereToFind({ command, env, url, headers }: DriverMcpServerSpec): Fields {
@@ -63,9 +83,9 @@ function whereToFind({ command, env, url, headers }: DriverMcpServerSpec): Field
     : { type: 'remote', url, ...(headers ? { headers } : {}), oauth: false };
 }
 
-async function addServer({ server, generation, directory }: ServerList, spec: DriverMcpServerSpec, signal: AbortSignal): Promise<void> {
-  if (generation === 'v2') {
-    const response = await requestOpenCode(server, 'PUT', v2Path(directory, spec.id), {
+async function addServer(list: ServerList, spec: DriverMcpServerSpec, signal: AbortSignal | undefined): Promise<void> {
+  if (list.generation === 'v2') {
+    const response = await askAboutServers(list, 'PUT', v2Path(list.directory, spec.id), {
       body: { config: { ...whereToFind(spec), timeout: { execution: NO_CALL_LIMIT_MS } } },
       signal,
     });
@@ -73,7 +93,7 @@ async function addServer({ server, generation, directory }: ServerList, spec: Dr
     await discardBody(response);
     return;
   }
-  const response = await requestOpenCode(server, 'POST', '/mcp', {
+  const response = await askAboutServers(list, 'POST', '/mcp', {
     body: { name: spec.id, config: { ...whereToFind(spec), timeout: NO_CALL_LIMIT_MS } },
     signal,
   });
@@ -86,15 +106,14 @@ async function addServer({ server, generation, directory }: ServerList, spec: Dr
  * The names of the servers OpenCode took. One it cannot use does not keep the conversation from starting.
  * A server that is in the list under the same name is replaced.
  */
-export async function giveSessionServers(
+async function addServers(
   list: ServerList,
   servers: readonly DriverMcpServerSpec[],
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
 ): Promise<readonly string[]> {
-  const until = withinConnectLimit(signal);
   const taken = await Promise.all(servers.map(async (spec) => {
     try {
-      await addServer(list, spec, until);
+      await addServer(list, spec, signal);
       return [spec.id];
     } catch (err) {
       signal?.throwIfAborted();
@@ -106,13 +125,13 @@ export async function giveSessionServers(
 }
 
 /** The MCP servers OpenCode has in the folder, with their state: `connected`, `failed`, `disabled` and others. */
-export async function listServers({ server, generation, directory }: ServerList, signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
-  // A folder it has not worked in yet begins with connecting to the user's own servers.
-  const response = await requestOpenCode(server, 'GET', generation === 'v2' ? `/api/mcp?${inFolder(directory)}` : '/mcp', { signal: withinConnectLimit(signal) });
+export async function listServers(list: ServerList, signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
+  const isV2 = list.generation === 'v2';
+  const response = await askAboutServers(list, 'GET', isV2 ? `/api/mcp?${inFolder(list.directory)}` : '/mcp', { signal });
   if (!response.ok) throw new Error(`OpenCode did not list its MCP servers (${await refusalOf(response)}).`);
   const answer = record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode MCP servers'));
   const listed = answer['data'];
-  const states: ReadonlyArray<readonly [unknown, unknown]> = generation === 'v2'
+  const states: ReadonlyArray<readonly [unknown, unknown]> = isV2
     ? (Array.isArray(listed) ? listed : []).map((entry: unknown) => [record(entry)['name'], record(entry)['status']] as const)
     : Object.entries(answer);
   return new Map(states.map(([name, state]) => [String(name), String(record(state)['status'])]));
@@ -124,7 +143,7 @@ export async function giveServers(
   servers: readonly DriverMcpServerSpec[],
   signal?: AbortSignal,
 ): Promise<{ readonly taken: readonly string[]; readonly unreached: readonly DriverMcpServerSpec[] }> {
-  const given = await giveSessionServers(list, servers, signal);
+  const given = await addServers(list, servers, signal);
   // OpenCode 1 answers once it has tried, OpenCode 2 before that.
   if (list.generation === 'v1') return { taken: given, unreached: servers.filter(({ id }) => !given.includes(id)) };
   if (given.length === 0) return { taken: [], unreached: [] };
@@ -136,11 +155,42 @@ export async function giveServers(
   return { taken, unreached };
 }
 
+/** The servers in an OpenCode that GoodVibes started for one conversation. */
+export class StartedServers {
+  /** Those OpenCode does not have, for the next message to try again. */
+  private missing: readonly DriverMcpServerSpec[];
+
+  constructor(private readonly list: ServerList, servers: readonly DriverMcpServerSpec[]) {
+    this.missing = servers;
+  }
+
+  /** Before each message. */
+  async ensure(): Promise<void> {
+    await this.give();
+  }
+
+  /** Gives those that are missing. The names of the ones OpenCode took. */
+  async give(signal?: AbortSignal): Promise<readonly string[]> {
+    const specs = this.missing;
+    if (specs.length === 0) return [];
+    const given = await addServers(this.list, specs, signal);
+    this.missing = this.missing.filter(({ id }) => !given.includes(id));
+    await untilOffered(this.list, given, signal);
+    if (this.list.generation === 'v2') void this.noteFailed(specs.filter(({ id }) => given.includes(id)));
+    return given;
+  }
+
+  /** OpenCode 2 connects only after it has taken them. */
+  private async noteFailed(specs: readonly DriverMcpServerSpec[]): Promise<void> {
+    const states = await statesOnceTried(this.list, specs.map(({ id }) => id)).catch(() => new Map<string, string>());
+    this.missing = [...this.missing, ...specs.filter(({ id }) => states.get(id) === 'failed')];
+  }
+}
+
 /** The states of all servers, once OpenCode has tried to connect to these. */
 async function statesOnceTried(list: ServerList, names: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
-  const limit = withinConnectLimit(signal);
   let states = await listServers(list, signal);
-  while (names.some((name) => states.get(name) === 'pending') && !limit.aborted) {
+  while (names.some((name) => states.get(name) === 'pending')) {
     await pause(CONNECTING_CHECK_MS);
     states = await listServers(list, signal);
   }

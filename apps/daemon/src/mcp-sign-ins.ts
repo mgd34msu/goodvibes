@@ -280,10 +280,12 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     assertRunning(daemon);
     assertStillThatServer(daemon, pending);
     const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
-    secrets.set(`GOODVIBES_MCP_OAUTH_${oauthSuffix}`, JSON.stringify(token), 'daemon-needed');
-    // It takes the place of a key that is sent in the same header.
     const headers = parseSaved(secrets.get(`mcp.${pending.serverId}.headers`));
-    if (headers) secrets.set(`mcp.${pending.serverId}.headers`, JSON.stringify(withoutAuthorization(headers)), 'daemon-needed');
+    secrets.setAll({
+      [`GOODVIBES_MCP_OAUTH_${oauthSuffix}`]: JSON.stringify(token),
+      // It takes the place of a key that is sent in the same header.
+      [`mcp.${pending.serverId}.headers`]: headers && JSON.stringify(withoutAuthorization(headers)),
+    });
     return {
       ok: true,
       serverId: pending.serverId,

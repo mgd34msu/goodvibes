@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { MessageSquare, Plus, Users } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -60,13 +61,13 @@ export function Rooms(props: RoomsProps) {
   const shownId = chosenId ?? list.items[0]?.id;
 
   const create = async (): Promise<void> => {
-    const typed = title;
+    const emptied = emptiedSince();
     const isMade = await act(async () => {
-      const { room } = await call('rooms.create', { title: typed.trim() }) as { readonly room: RoomRecord };
+      const { room } = await call('rooms.create', { title: title.trim() }) as { readonly room: RoomRecord };
       setChosenId(room.id);
       return `The room "${room.title}" is there. Now add an agent.`;
     });
-    if (isMade) setTitle((now) => (now === typed ? '' : now));
+    if (isMade) setTitle(emptied(title));
   };
 
   return (
@@ -150,15 +151,15 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
     return said;
   });
   const post = async (): Promise<void> => {
-    const typed = text;
+    const emptied = emptiedSince();
     const isPosted = await act(async () => {
-      const { triggeredAgents } = await call('rooms.postMessage', { roomId, content: typed.trim() }) as { readonly triggeredAgents: ReadonlyArray<{ readonly agentId: string }> };
+      const { triggeredAgents } = await call('rooms.postMessage', { roomId, content: text.trim() }) as { readonly triggeredAgents: ReadonlyArray<{ readonly agentId: string }> };
       void load();
       const names = triggeredAgents.map(({ agentId }) => agents.find(({ id }) => id === agentId)?.displayName ?? 'an agent');
       if (names.length > 0) return `Sent. ${names.join(', ')} ${names.length === 1 ? 'answers in its own chat' : 'answer in their own chats'}.`;
       return agents.length > 0 ? 'Written down. No agent was asked: write @ and its name for that.' : 'Written down.';
     });
-    if (isPosted) setText((now) => (now === typed ? '' : now));
+    if (isPosted) setText(emptied(text));
   };
 
   return (

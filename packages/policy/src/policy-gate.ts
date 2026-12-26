@@ -342,12 +342,15 @@ export class PolicyGate {
     const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(escaped, 'i');
     const id = input.id?.trim() || `nr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const label = input.label?.trim() || `${defaultLabelPrefix} "${trimmed}"`;
+    const given = input.label?.trim();
+    // Rules without a name of their own are stored under this one since 4.0.
+    const isNamed = given && given !== `owner never-run rule "${trimmed}"`;
+    const label = isNamed ? given : `${defaultLabelPrefix} "${trimmed}"`;
     return { id, pattern: trimmed, re, label };
   }
 
   addNeverRunPattern(input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined }): NeverRunPattern {
-    const compiled = this.compileNeverRunPattern(input, 'owner never-run rule');
+    const compiled = this.compileNeverRunPattern(input, 'your never-run rule');
     this.customNeverRun.push(compiled);
     this.semanticAllowCache.clear();
     return { id: compiled.id, pattern: compiled.pattern, label: compiled.label };

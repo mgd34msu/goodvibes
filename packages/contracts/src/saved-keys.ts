@@ -1,0 +1,111 @@
+import { RefusedError } from './rpc-parts.ts';
+import { firstChars } from './text-piece.ts';
+
+/**
+ * What is said when GitLab, Jira and the like can't be asked: the token or the address is missing or can't be used, or
+ * the service refused. The apps show it where the list would stand, and an agent gets it as the answer of its tool.
+ */
+const SERVICES: readonly (readonly [string, string])[] = [
+  ['GITHUB_', 'GitHub'],
+  ['GITLAB_', 'GitLab'],
+  ['BITBUCKET_', 'Bitbucket'],
+  ['AZURE_DEVOPS_', 'Azure DevOps'],
+  ['FORGEJO_', 'Forgejo'],
+  ['LINEAR_', 'Linear'],
+  ['JIRA_', 'Jira'],
+];
+
+const KINDS: Readonly<Record<string, string>> = {
+  TOKEN: 'token',
+  PAT: 'token',
+  API_TOKEN: 'token',
+  API_KEY: 'key',
+  EMAIL: 'email address',
+  WEBHOOK_SECRET: 'webhook secret',
+  API_BASE: 'address',
+  BASE_URL: 'address',
+  API_URL: 'address',
+};
+
+const serviceOf = (key: string): readonly [string, string] | undefined => SERVICES.find(([start]) => key.startsWith(start));
+
+function nameOf(key: string): string {
+  const [prefix, service] = serviceOf(key) ?? [];
+  const kind = prefix === undefined ? undefined : KINDS[key.slice(prefix.length)];
+  return kind === undefined ? key : `${kind} for ${service}`;
+}
+
+/**
+ * What one write to the stored keys and passwords changes, all of it or nothing. `null` removes one, `undefined`
+ * leaves it as it is.
+ */
+export type SecretChanges = Readonly<Record<string, string | null | undefined>>;
+
+export const KEEPS_NO_KEYS = 'Keys and passwords cannot be saved here, as this service keeps none.';
+
+export const notEntered = (key: string): string => `The ${nameOf(key)} is not entered yet (${key}).`;
+export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
+export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be read from where it is kept (${key}).`;
+
+/** For what was typed instead of an address. */
+export const hasToLookLike = (addressKey: string): string =>
+  `The ${nameOf(addressKey)} has to look like https://${(serviceOf(addressKey)?.[1] ?? 'server').toLowerCase().replaceAll(' ', '')}.example.com.`;
+
+/** Nobody has said yet that the saved token is for this address: whatever else runs on the computer could have set it. */
+export const addressNotSaved = (tokenKey: string, addressKey: string): string =>
+  `The ${nameOf(tokenKey)} is saved in GoodVibes, but the address is only set where GoodVibes was started (${addressKey}). Save it in GoodVibes too.`;
+
+/** The address was changed or taken away without entering a token for the server that is asked now. */
+export const givenForOther = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
+  `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}: enter the one for ${goesTo}.`;
+
+export const serverNotKnown = (tokenKey: string, goesTo: string): string =>
+  `It is not known which server the ${nameOf(tokenKey)} is for, so it is not sent to ${goesTo}: enter it again.`;
+
+export const notEncrypted = (tokenKey: string, host: string): string =>
+  `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;
+
+/** `what` is the part of the address that was typed: the workspace, the repository and so on. */
+export const cantBe = (typed: string, what: string, service: string): string =>
+  `"${firstChars(typed, 120)}" can't be the ${what} at ${service}.`;
+
+const REFUSALS: Readonly<Record<number, string>> = {
+  401: 'does not accept the token',
+  403: 'does not let this token do that',
+  404: 'finds nothing there, or the token may not see it',
+  429: 'got too many requests, so try again later',
+};
+
+/** What is entered for the service is missing or can't be used. The apps offer the fields for it. */
+export class SignInNeededError extends RefusedError {
+  constructor(message: string) {
+    super('SIGN_IN_NEEDED', message);
+  }
+}
+
+/** With another token these may be answered. */
+const NEEDS_SIGN_IN: ReadonlySet<number> = new Set([401, 403, 404]);
+
+export class ServiceRefusedError extends RefusedError {
+  /** `said` is the reason that the service gave. */
+  constructor(service: string, readonly status: number, said?: string) {
+    const refusal = said === undefined
+      ? REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')
+      : `refused this: ${said.replace(/\.$/, '')}`;
+    super(NEEDS_SIGN_IN.has(status) ? 'SIGN_IN_NEEDED' : 'SERVICE_REFUSED', `${service} ${refusal} (HTTP ${status}).`);
+  }
+}
+
+/** A branch that is asked for is only on this computer so far. */
+export class BranchNotThereError extends RefusedError {
+  constructor(service: string, branch: string) {
+    super('BRANCH_NOT_THERE', `${service} doesn't have ${branch} yet.`);
+  }
+}
+
+/** It is not there, or the token may not read it. */
+export const isNotReadable = (err: unknown): boolean =>
+  err instanceof ServiceRefusedError && (err.status === 403 || err.status === 404);
+
+export const serviceMoved = (service: string, status: number): string =>
+  `${service} leads on to another address (HTTP ${status}). Enter the one it really has.`;

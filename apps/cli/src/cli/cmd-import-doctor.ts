@@ -142,7 +142,7 @@ export async function handleOfflineImportAndDoctorCommands(input: {
   ) {
     if (!await runningService(dataDir)) {
       if (parsed.output === 'json') out(`${JSON.stringify({ daemonRunning: false, nodes: [] }, null, 2)}\n`);
-      else if (!parsed.quiet) out('Daemon is not running (0 active fleet nodes).\n');
+      else if (!parsed.quiet) out('The GoodVibes service is not running, so no agent is at work.\n');
       return 0;
     }
   }

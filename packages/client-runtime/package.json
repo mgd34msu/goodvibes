@@ -6,8 +6,10 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./deleted-chats": "./src/deleted-chats.ts",
     "./hosts": "./src/hosts.ts",
     "./large-files": "./src/large-files.ts",
+    "./mail-files": "./src/mail-files.ts",
     "./sandbox-html": "./src/sandbox-html.ts",
     "./usage-history": "./src/usage-history.ts"
   },

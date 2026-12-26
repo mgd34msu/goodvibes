@@ -484,7 +484,7 @@ export function validatePolicyLists(
       : `${idPrefix}_${neverRunPatterns.length}`;
     const label = typeof rec['label'] === 'string' && rec['label'].trim().length > 0
       ? rec['label']
-      : `owner never-run rule "${rec['pattern']}"`;
+      : `your never-run rule "${rec['pattern']}"`;
     neverRunPatterns.push({ id, pattern: rec['pattern'], label });
   }
 

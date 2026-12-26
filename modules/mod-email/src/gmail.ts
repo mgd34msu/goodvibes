@@ -4,6 +4,7 @@ import type { AccountRequest } from './api-attachments.ts';
 import { isBoundedJsonOversizeOrParseError, type EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
 import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
+import { notGiven } from './mail-handover.ts';
 import {
   cutText,
   MailTextError,
@@ -284,10 +285,7 @@ async function* gmailPages(
     const resp = await request(`https://gmail.googleapis.com/gmail/v1/users/me/${of}?${new URLSearchParams({
       maxResults: String(LIST_PAGE_SIZE), ...list, ...(pageToken ? { pageToken } : {}),
     })}`);
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Gmail message list failed: HTTP ${resp.status}`);
-    }
+    if (!resp.ok) throw await notGiven('Gmail', of === 'drafts' ? 'the list of drafts' : 'the list of mails', resp);
     const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail list')) as GmailPage;
     pageToken = page.nextPageToken;
     yield page;

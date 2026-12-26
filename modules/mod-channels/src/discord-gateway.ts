@@ -1,12 +1,13 @@
 import {
   assertSafePublicHttpsUrlResolved,
-  isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { movedText, refusalOf } from './refusals.ts';
+import { socketAddress } from './socket-address.ts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -172,25 +173,7 @@ export class DiscordGatewayClient {
   }
 
   private formatGatewayWsUrl(rawBase: string): string {
-    const parsed = new URL(rawBase);
-    if (parsed.username || parsed.password) {
-      throw new Error('Refused Discord gateway URL containing embedded credentials');
-    }
-    if (parsed.protocol !== 'wss:') {
-      throw new Error(`Refused non-TLS Discord gateway URL: ${parsed.protocol}`);
-    }
-    if (isRestrictedHost(parsed.hostname)) {
-      throw new Error(`Refused restricted host in Discord gateway URL: ${parsed.hostname}`);
-    }
-    const host = parsed.hostname.trim().toLowerCase().replace(/\.$/, '');
-    if (
-      host !== 'discord.gg'
-      && !host.endsWith('.discord.gg')
-      && host !== 'discord.com'
-      && !host.endsWith('.discord.com')
-    ) {
-      throw new Error(`Refused non-Discord gateway hostname: ${parsed.hostname}`);
-    }
+    const parsed = socketAddress('Discord', rawBase, ['discord.gg', 'discord.com']);
     if (!parsed.searchParams.has('v')) parsed.searchParams.set('v', '10');
     if (!parsed.searchParams.has('encoding')) parsed.searchParams.set('encoding', 'json');
     return parsed.toString();
@@ -209,7 +192,7 @@ export class DiscordGatewayClient {
   async resolveGatewayUrl(): Promise<string> {
     const botToken = this.options.botToken.trim();
     if (!botToken || isUnresolvedSecretValue(botToken)) {
-      throw new Error('Discord botToken is missing, malformed, or contains an unresolved secret reference');
+      throw new Error('The saved token for Discord is not one (DISCORD_BOT_TOKEN).');
     }
     if (this.resumeGatewayUrl) return this.validateResolvedGatewayWsUrl(this.resumeGatewayUrl);
     const fetchImpl = this.options.fetchImpl ?? fetch;
@@ -219,7 +202,7 @@ export class DiscordGatewayClient {
     const ac = new AbortController();
     this.bootstrapAbort = ac;
     const timer = setTimeout(() => {
-      try { ac.abort(new Error('Discord gateway/bot timed out after 15000ms')); } catch { /* ignore */ }
+      try { ac.abort(new Error('Discord did not answer within 15 seconds.')); } catch { /* ignore */ }
     }, 15_000);
     unrefTimer(timer);
     try {
@@ -230,7 +213,7 @@ export class DiscordGatewayClient {
         resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal: ac.signal });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
-          throw new Error(`Discord gateway/bot redirect rejected (HTTP ${resp.status})`);
+          throw new Error(movedText('Discord', resp.status));
         }
       } else {
         resp = await fetchImpl(gatewayApiUrl, {
@@ -240,11 +223,8 @@ export class DiscordGatewayClient {
         });
       }
       if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        if (resp.status === 401 || resp.status === 403) {
-          throw new DiscordFatalAuthError(resp.status, `Discord gateway/bot auth failed: HTTP ${resp.status}`);
-        }
-        throw new Error(`Discord gateway/bot failed: HTTP ${resp.status}`);
+        const { text } = await refusalOf('Discord', resp);
+        throw resp.status === 401 || resp.status === 403 ? new DiscordFatalAuthError(resp.status, text) : new Error(text);
       }
       const rawData = await readBoundedJsonWithAbort(resp, 64 * 1024, 'Discord gateway', ac.signal);
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))

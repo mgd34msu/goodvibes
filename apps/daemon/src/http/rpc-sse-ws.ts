@@ -14,6 +14,7 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { EventFeed } from '@goodvibes/kernel';
 import {
   isMutatingMethod,
   RELAY_CODE_HEADER,
@@ -28,6 +29,7 @@ import {
 } from '@goodvibes/tools-core';
 import {
   authorizePrincipalSessionScope,
+  getPrincipalRedactionContext,
   isPeerPrincipal,
   isRelayedHttpRequest,
   isRestrictedDevicePrincipal,
@@ -51,6 +53,7 @@ import {
   type DeviceAuthKind,
   type WsData,
 } from '../auth-principals.ts';
+import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
@@ -63,10 +66,11 @@ import {
   type HttpRequestHelpers,
   type HttpRouterState,
 } from './shared.ts';
+import { AnswerPortions } from './unsent.ts';
 import { createBunWebsocketHandler } from './ws-handler.ts';
 
-/** What may wait for one reader of the event stream. */
-const SSE_QUEUE_BYTES = 4 * 1024 * 1024;
+/** What may wait for one reader of the event stream that is not in the event log. */
+const SSE_QUEUE_BYTES = 65_536;
 /** Apps up to 4.4.0 end the stream at a line over 4 MB, `data: ` counted, and get to the same line again. */
 const OLDER_CLIENT_LINE_CHARS = 4 * 1024 * 1024 - 16;
 
@@ -79,6 +83,7 @@ export interface RpcSseWsHandlers {
   ) => Response | Promise<Response | undefined> | undefined;
   readonly handleSseEvents: (
     req: Request,
+    httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
   ) => Response | Promise<Response>;
   readonly handleMcpRequest: (
@@ -564,7 +569,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     return finishWsUpgrade(syncAuthRes);
   };
 
-  const handleSseEvents: RpcSseWsHandlers['handleSseEvents'] = (req, helpers) => {
+  const handleSseEvents: RpcSseWsHandlers['handleSseEvents'] = (req, httpCtx, helpers) => {
     const { url, withCors, isAllowedForRequest } = helpers;
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
@@ -650,19 +655,21 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const sinceSeq = Math.max(0, Number.parseInt(sinceRaw, 10) || 0);
       const encoder = new TextEncoder();
       let cleanup = (): void => {};
-      let clientHasRead = (): void => {};
+      let readOn = (): void => {};
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           let closed = false;
           let hasWritten = false;
-          /** Whether the client has much to read first. It gets the rest from the log later (`sendMissed`). */
-          const isFull = (): boolean => controller.desiredSize !== null && controller.desiredSize <= 0;
+          const portions = new AnswerPortions(httpCtx, () => readOn());
+          const hasRoom = (): boolean => (controller.desiredSize ?? 1) > 0 && portions.hasRoom();
           const enqueueText = (text: string): void => {
             if (closed) return;
+            const bytes = encoder.encode(text);
+            hasWritten = true;
+            portions.give(bytes.byteLength);
             try {
-              controller.enqueue(encoder.encode(text));
-              hasWritten = true;
+              controller.enqueue(bytes);
             } catch {
               cleanup();
             }
@@ -711,11 +718,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               return false;
             }
           };
-          const sendEvent = (env: EventEnvelope): boolean => {
+          const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
+          const sendEvent = (env: EventEnvelope): void => {
             const liveSsePrincipal = revalidateSsePrincipal();
-            if (!liveSsePrincipal) return false;
-            if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
-            if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
+            if (!liveSsePrincipal) return;
+            if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return;
+            if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return;
             const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
               env,
               liveSsePrincipal,
@@ -723,16 +731,31 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               (sid) => sink.getSession(sid)?.projectId,
               isRoomAllowedForSsePrincipal,
             );
-            if (!sanitizedEnv) return false;
-            const { seq } = sanitizedEnv;
-            const data = encodeSsePayload(filesLater ? eventWithFilesUpTo(sanitizedEnv, STREAM_FILES_CHARS) : sanitizedEnv);
-            if (isOlderClient && seq > 0 && data.length > OLDER_CLIENT_LINE_CHARS) {
-              // It starts over behind the event, and loads the conversation it shows anew
-              enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: seq, currentSeq: sink.getCurrentSeq(), requiresResync: true })}\n\n`);
-            } else {
-              enqueueText(`event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: ${data}\n\n`);
+            if (!sanitizedEnv) return;
+            const envelopes = isRestrictedDevicePrincipal(liveSsePrincipal)
+              ? cleanedReplies.inPlaceOf(env, sanitizedEnv, getPrincipalRedactionContext(liveSsePrincipal))
+              : [sanitizedEnv];
+            for (const envelope of envelopes) {
+              const { seq } = envelope;
+              const data = encodeSsePayload(filesLater ? eventWithFilesUpTo(envelope, STREAM_FILES_CHARS) : envelope);
+              if (isOlderClient && seq > 0 && data.length > OLDER_CLIENT_LINE_CHARS) {
+                // It starts over behind the event, and loads the conversation it shows anew
+                enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: seq, currentSeq: sink.getCurrentSeq(), requiresResync: true })}\n\n`);
+              } else {
+                enqueueText(`event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: ${data}\n\n`);
+              }
             }
-            return !closed;
+          };
+          /** What is in no log and could not be sent yet, by what it says: again is no more than once. */
+          const heldBack = new Map<string, string>();
+          let heldBackChars = 0;
+          const sendHeldBack = (): void => {
+            for (const [what, text] of heldBack) {
+              if (closed || !hasRoom()) return;
+              heldBack.delete(what);
+              heldBackChars -= text.length;
+              enqueueText(text);
+            }
           };
 
           const clientHandle: ActiveSseClient = {
@@ -746,7 +769,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             revalidatePrincipal: revalidateSsePrincipal,
             sendCustomEvent: (envelope: Readonly<Record<string, unknown>>): boolean => {
               if (!revalidateSsePrincipal()) return false;
-              enqueueText(`event: event\ndata: ${encodeSsePayload(envelope)}\n\n`);
+              const text = `event: event\ndata: ${encodeSsePayload(envelope)}\n\n`;
+              if (heldBack.size === 0 && hasRoom()) {
+                enqueueText(text);
+                return !closed;
+              }
+              const what = JSON.stringify(envelope['event'], (key, value: unknown) => (key === 'timestamp' ? undefined : value));
+              heldBackChars += text.length - (heldBack.get(what)?.length ?? 0);
+              heldBack.delete(what);
+              heldBack.set(what, text);
+              // Whoever connects anew loads what these are about by itself.
+              if (heldBackChars > SSE_QUEUE_BYTES) clientHandle.close();
               return !closed;
             },
             close: () => {
@@ -756,6 +789,26 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             },
           };
 
+          const feed = new EventFeed(sink, {
+            sessionId: sessionFilter,
+            hasRoom,
+            give: sendEvent,
+            giveState: async (after) => {
+              const rawSnap = await sink.getShellSnapshotAsync();
+              const liveSsePrincipal = live.daemonStopped || sink.isClosed() ? null : revalidateSsePrincipal();
+              if (!liveSsePrincipal) {
+                clientHandle.close();
+                return undefined;
+              }
+              if (after !== undefined) {
+                const currentSeq = Math.max(rawSnap.cursor, sink.getCurrentSeq());
+                enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: after + 1, currentSeq })}\n\n`);
+              }
+              const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
+              enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
+              return closed ? undefined : snap.cursor;
+            },
+          }, sinceSeq);
           let unsubDurable = (): void => {};
           let unsubLive = (): void => {};
           let keepAlive: ReturnType<typeof setInterval> | null = null;
@@ -767,6 +820,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             auth.activeSseClients.delete(clientHandle);
             unsubDurable();
             unsubLive();
+            feed.end();
+            portions.end();
+            heldBack.clear();
             if (keepAlive) {
               clearInterval(keepAlive);
               keepAlive = null;
@@ -799,96 +855,13 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             }
           }
 
-          const MAX_SSE_REPLAY_BUFFER = 10_000;
-          /**
-           * `live`: events go out as they come. `reading`: what the client missed is being read, and they wait for that.
-           * `behind`: the client has a full queue to read, and gets what comes until then from the log.
-           */
-          let phase: 'reading' | 'live' | 'behind' = 'reading';
-          /** Up to where in the log the client has everything. */
-          let lastSeq = sinceSeq;
-          const bufferedDurable: EventEnvelope[] = [];
-          const bufferedLive: EventEnvelope[] = [];
-          /** More came while reading than was kept: it is read from the log after it. */
-          let hasMoreInLog = false;
-
-          /** Sends an event of the log. False when the client has to read first, or is gone. */
-          const sendDurable = (env: EventEnvelope): boolean => {
-            if (closed) return false;
-            if (isFull()) {
-              phase = 'behind';
-              return false;
-            }
-            sendEvent(env);
-            lastSeq = env.seq;
-            return !closed;
-          };
-
-          // Subscribe and buffer live envelopes BEFORE awaiting async replay/snapshot so
-          // commits landing during the async worker read are never dropped or duplicated.
-          unsubDurable = sink.subscribe((env) => {
-            if (phase === 'live') sendDurable(env);
-            else if (phase === 'reading') {
-              if (bufferedDurable.length < MAX_SSE_REPLAY_BUFFER) bufferedDurable.push(env);
-              else hasMoreInLog = true;
-            }
-          });
-          // The log has the same text soon after, so a full client misses nothing without them
-          unsubLive = sink.subscribeLiveDelta((env) => {
-            if (phase === 'live') {
-              if (!isFull()) sendEvent(env);
-            } else if (phase === 'reading' && bufferedLive.length < MAX_SSE_REPLAY_BUFFER) bufferedLive.push(env);
-          });
-
-          /** Sends a snapshot. False when the client is gone. */
-          const sendSnapshot = async (isAfterGap: boolean): Promise<boolean> => {
-            const rawSnap = await sink.getShellSnapshotAsync();
-            if (closed || live.daemonStopped || sink.isClosed()) {
-              clientHandle.close();
-              return false;
-            }
-            const liveSsePrincipal = revalidateSsePrincipal();
-            if (!liveSsePrincipal) return false;
-            if (isAfterGap) {
-              const currentSeq = Math.max(rawSnap.cursor, sink.getCurrentSeq());
-              enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: lastSeq + 1, currentSeq })}\n\n`);
-            }
-            const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
-            lastSeq = snap.cursor;
-            enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
-            return !closed;
-          };
-
-          /** Sends what the client has missed and lets the events go out as they come, unless its queue is full before. */
-          const sendMissed = async (): Promise<void> => {
-            phase = 'reading';
-            hasMoreInLog = false;
-            bufferedDurable.length = 0;
-            bufferedLive.length = 0;
-            try {
-              const replay = lastSeq > 0 ? await sink.readEventsSinceAsync(lastSeq, sessionFilter) : null;
-              if (closed || live.daemonStopped || sink.isClosed()) {
-                clientHandle.close();
-                return;
-              }
-              if (!replay || replay.gap) {
-                if (!await sendSnapshot(replay !== null)) return;
-              } else if (!replay.events.every(sendDurable)) return;
-              if (!bufferedDurable.every((env) => env.seq <= lastSeq || sendDurable(env))) return;
-              for (const env of bufferedLive) {
-                if (!closed && !isFull()) sendEvent(env);
-              }
-              if (!hasWritten) enqueueText(': connected\n\n');
-              phase = hasMoreInLog ? 'behind' : 'live';
-              clientHasRead();
-            } catch {
-              clientHandle.close();
-            }
-          };
-          clientHasRead = () => {
-            // Not at every piece that it reads: each time the log is read
-            const roomBytes = controller.desiredSize ?? 0;
-            if (!closed && phase === 'behind' && roomBytes >= SSE_QUEUE_BYTES / 2) void sendMissed();
+          unsubDurable = sink.subscribe((env) => feed.stored(env));
+          unsubLive = sink.subscribeLiveDelta((env) => feed.live(env));
+          const readFeed = (): Promise<void> => feed.readOn().catch(() => clientHandle.close());
+          readOn = () => {
+            if (closed) return;
+            sendHeldBack();
+            void readFeed();
           };
 
           keepAlive = setInterval(() => {
@@ -915,13 +888,14 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                 return;
               }
             }
-            if (!isFull()) enqueueText(': keepalive\n\n');
+            if (hasRoom()) enqueueText(': keepalive\n\n');
           }, 20_000);
           unrefTimer(keepAlive);
-          void sendMissed();
+          // Some take a connection for open only when something has come.
+          void readFeed().then(() => { if (!hasWritten) enqueueText(': connected\n\n'); });
         },
         pull() {
-          clientHasRead();
+          readOn();
         },
         cancel() {
           cleanup();

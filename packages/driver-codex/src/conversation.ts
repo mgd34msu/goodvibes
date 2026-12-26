@@ -17,6 +17,7 @@ import {
   SteerNotPossibleError,
   thinkingLevels,
   usableChoice,
+  watchReply,
   type DriverBackgroundWork,
   type DriverChoice,
   type DriverCommand,
@@ -39,7 +40,7 @@ import {
   type CodexSubprocessLike,
 } from './app-server.ts';
 import { CodexEndedWork } from './ended-work.ts';
-import { record, words, type Fields } from './fields.ts';
+import { list, record, words, type Fields } from './fields.ts';
 import { CodexGoal, NEXT_TURN_WAIT_MS } from './goal.ts';
 import {
   CYBER_OPTION,
@@ -304,6 +305,11 @@ export class CodexConversation implements DriverSession {
     this.turnUsage.startTurn();
     const onStop = (): void => { void this.stopTurn(turn, 'cancelled'); };
     signal.addEventListener('abort', onStop, { once: true });
+    const endWatch = watchReply({
+      isAtWork: () => this.isAtWork(turn),
+      hasBegun: () => turn.id !== undefined,
+      onDone: () => { void this.endUnsaid(turn); },
+    });
     if (this.hasStartedAnew) {
       this.hasStartedAnew = false;
       turn.tell(() => { callbacks.onStartedAnew?.(); });
@@ -313,8 +319,25 @@ export class CodexConversation implements DriverSession {
     try {
       return await turn.result;
     } finally {
+      endWatch();
       signal.removeEventListener('abort', onStop);
     }
+  }
+
+  /** Undefined when Codex doesn't say, as an older one, or begins the next turn for its goal by itself. */
+  private async isAtWork(turn: CodexTurn): Promise<boolean | undefined> {
+    const answer = record(await this.askAside('thread/read', { threadId: this.threadId, includeTurns: false }));
+    const state = words(record(record(answer?.['thread'])?.['status'])?.['type']);
+    return state === undefined || turn.isBetween ? undefined : state === 'active';
+  }
+
+  /** Codex is done with a turn, and word of that never came. How it ended, and what else is missing, is read. */
+  private async endUnsaid(turn: CodexTurn): Promise<void> {
+    const page = await this.askAside('thread/turns/list', { threadId: this.threadId, limit: 1, itemsView: 'full' }).catch(() => undefined);
+    if (this.turn !== turn || turn.stopping || turn.isBetween) return;
+    const newest = list(record(page)?.['data']).map(record).find((stored) => stored?.['id'] === turn.id);
+    turn.catchUp(list(newest?.['items']).map(record).filter((item) => item !== undefined));
+    this.onTurnEnd(turn, { turn: newest ?? { status: turn.hasFailed ? 'failed' : 'completed' } });
   }
 
   private async send(turn: CodexTurn, prompt: string, callbacks: DriverTurnCallbacks): Promise<void> {
@@ -679,7 +702,8 @@ export class CodexConversation implements DriverSession {
     this.goal.note(method, params);
     const turnId = turnOf(params);
     if (method === 'turn/started' && turnId) {
-      if (turn?.isBetween) {
+      // One turn follows another: the end of the one before may not have come.
+      if (turn?.isBetween || (turn?.id !== undefined && turn.id !== turnId)) {
         clearTimeout(this.nextTurnTimer);
         turn.goOn(turnId);
       } else if (turn) {
@@ -699,13 +723,19 @@ export class CodexConversation implements DriverSession {
       return;
     }
     if (!isOfTurn || turn.isBetween) return;
-    if (method !== 'turn/completed') {
-      turn.note(method, params);
+    if (method === 'turn/completed') this.onTurnEnd(turn, params);
+    else turn.note(method, params);
+  }
+
+  private onTurnEnd(turn: CodexTurn, params: Fields): void {
+    const ended = turn.endOf(params, this.limits);
+    const end = turn.stopping?.as ?? ended;
+    if (end === 'done' && this.goal.isActive) {
+      this.waitForNextTurn(turn);
       return;
     }
-    const end = turn.stopping?.as ?? turn.endOf(params, this.limits);
-    if (end === 'done' && this.goal.isActive) this.waitForNextTurn(turn);
-    else this.settle(turn, end);
+    turn.isComplete = ended === 'done' && !this.goal.isActive;
+    this.settle(turn, end);
   }
 
   private noteUsageOutsideTurn(usage: DriverTurnUsage): void {
@@ -725,15 +755,18 @@ function codexInput(text: string, attachments: readonly AttachmentRecord[] | und
   ];
 }
 
-/** A year: Codex stops a call after a minute unless told otherwise, and has no word for "never". */
-const NO_CALL_LIMIT = { tool_timeout_sec: 31_536_000 };
+/**
+ * A year each, since Codex has no word for "never". Otherwise it stops a call after a minute, and leaves out a server
+ * that did not answer at once when the thread began: these are all reached through GoodVibes, which may be busy just then.
+ */
+const NO_LIMITS = { startup_timeout_sec: 31_536_000, tool_timeout_sec: 31_536_000 };
 
 /** The session's MCP servers in the form of Codex's own settings. */
 function serverSettings(servers: DriverSessionOptions['mcpServers']): Fields {
   return Object.fromEntries(sanitizeMcpServers(servers).flatMap(({ id, command, env, url, headers }): Array<[string, Fields]> => {
     const [program, ...args] = command ?? [];
-    if (program) return [[id, { command: program, args, ...(env && Object.keys(env).length > 0 ? { env } : {}), ...NO_CALL_LIMIT }]];
-    if (url) return [[id, { url, ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}), ...NO_CALL_LIMIT }]];
+    if (program) return [[id, { command: program, args, ...(env && Object.keys(env).length > 0 ? { env } : {}), ...NO_LIMITS }]];
+    if (url) return [[id, { url, ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}), ...NO_LIMITS }]];
     return [];
   }));
 }

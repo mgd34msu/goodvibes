@@ -5,6 +5,7 @@ import {
   applySessionDetail,
   applyShellSnapshot,
   createInitialClientState,
+  keptOfDeleted,
 } from './index.ts';
 
 describe('client-runtime state reducer', () => {
@@ -2075,5 +2076,22 @@ describe('client-runtime state reducer', () => {
     // After disconnect(), call() fails fast with 'Client is closed' (WS transport)
     client.disconnect();
     await expect(client.call('shell.snapshot', {})).rejects.toThrow('Client is closed');
+  });
+});
+
+describe('what an app keeps of chats', () => {
+  test('goes only when the service it was written for says that the chat is deleted', async () => {
+    const call = async <T>() => ({ deleted: ['gone', 'copied'] }) as T;
+    const service = { getState: () => ({ ...createInitialClientState(), serviceId: 'here' }), call };
+    const kept = [
+      { sessionId: 'gone', service: 'here' },
+      { sessionId: 'only not loaded', service: 'here' },
+      { sessionId: 'copied', service: 'the other computer' },
+      { sessionId: 'gone' },
+    ];
+    expect(await keptOfDeleted(service, kept, true)).toEqual([kept[0]!]);
+    expect(await keptOfDeleted(service, kept, false)).toEqual([kept[0]!, kept[3]!]);
+    // One up to 4.4.0 doesn't say who it is
+    expect(await keptOfDeleted({ getState: createInitialClientState, call }, kept, false)).toEqual([]);
   });
 });

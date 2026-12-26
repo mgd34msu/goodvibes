@@ -1,34 +1,51 @@
-/** The registered SSH hosts as pages of the terminal app: a line to run a command on one, and each command with what it writes, as it comes. */
+/**
+ * The SSH hosts as pages of the terminal app: adding, changing and removing them, the keys by which they are known, a line
+ * to run a command on one, and each command with what it writes, as it comes.
+ */
 import {
+  checkSshHost,
   followSshRuns,
+  forgetSshKey,
   showSshRun,
   sshOutputMissing,
   sshRunState,
   startSshCommand,
   stopSshCommand,
+  trustKeyAndRun,
+  trustSshKey,
   whyNotLoaded,
   wholeSshOutput,
 } from '@goodvibes/client-runtime';
 import { unrefTimer } from '@goodvibes/contracts';
-import type { SshRun } from '@goodvibes/contracts/ssh-runs';
+import {
+  canForgetSshKey,
+  EMPTY_SSH_HOST,
+  SSH_FORGET_KEY_HELP,
+  SSH_HOST_FIELDS,
+  sshHostDraftOf,
+  sshHostKeyHelp,
+  sshHostKeyText,
+  sshHostOf,
+  sshStillRunning,
+  type SshHost,
+  type SshHostDraft,
+  type SshHostKey,
+  type SshRun,
+} from '@goodvibes/contracts/ssh-runs';
 import { callAutoEnableRpc } from './modal-keys/loaders.ts';
+import { doneNotice, failedNotice } from './modals/notice.ts';
 import { longestPageScroll } from './modals/pages.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
-type SshPage = { readonly at: 'hosts' } | { readonly at: 'run'; readonly id: string };
+type SshPage =
+  | { readonly at: 'hosts' }
+  | { readonly at: 'new' }
+  | { readonly at: 'host' | 'change' | 'remove' | 'forget' | 'run'; readonly id: string };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
-
-interface SshHost {
-  readonly id: string;
-  readonly label: string;
-  readonly username: string;
-  readonly host: string;
-  readonly port: number;
-}
 
 /** What the page of a command shows of its output. */
 interface ShownOutput {
@@ -41,6 +58,8 @@ interface ShownOutput {
 
 const headed = (heading: string, rows: readonly Row[]): Row[] => rows.map((row, at) => (at === 0 ? { ...row, heading } : row));
 
+const GONE: View = { title: 'SSH host', lines: [{ text: 'This host is not in the list any more.', isWarning: true }], rows: [] };
+
 class SshScreen extends PagesScreen<SshPage> {
   readonly name = 'SSH Hosts';
   private hosts: readonly SshHost[] | undefined;
@@ -48,6 +67,13 @@ class SshScreen extends PagesScreen<SshPage> {
   private problem: string | undefined;
   private output: ShownOutput | undefined;
   private unfollow: (() => void) | undefined;
+  /** What is filled in about a host, and what it was before. */
+  private draft = EMPTY_SSH_HOST;
+  private draftBefore = EMPTY_SSH_HOST;
+  private isSaving = false;
+  /** Keys that hosts have shown here and nobody has trusted. */
+  private readonly keys = new Map<string, SshHostKey>();
+  private looking: AbortController | undefined;
 
   constructor(tui: TuiSessionState, private readonly actions: Pick<TuiSessionActions, 'renderNow' | 'closeModal'>) {
     super(tui, actions.renderNow, { at: 'hosts' });
@@ -60,6 +86,7 @@ class SshScreen extends PagesScreen<SshPage> {
       if (this.isOver()) {
         clearInterval(timer);
         this.unfollow?.();
+        this.looking?.abort();
       } else if (this.runs.some(({ state }) => state !== 'ended')) {
         this.renderNow();
       }
@@ -91,6 +118,11 @@ class SshScreen extends PagesScreen<SshPage> {
     }
   }
 
+  private isOn(at: SshPage['at'], id: string): boolean {
+    const { page } = this;
+    return !this.isOver() && page.at === at && 'id' in page && page.id === id;
+  }
+
   private runOn(host: SshHost, typed = ''): void {
     this.edit({
       label: `Command for ${host.label}`,
@@ -104,11 +136,9 @@ class SshScreen extends PagesScreen<SshPage> {
         this.attempt(async () => {
           try {
             const run = await startSshCommand(this.client, host.id, text);
-            if (this.isOver() || this.page.at !== 'hosts') return;
-            if (!this.runs.some(({ id }) => id === run.id)) this.keepingRows(() => { this.runs = [run, ...this.runs]; });
-            this.openRun(run.id);
+            if (this.isOn('host', host.id)) this.openRun(run);
           } catch (err) {
-            if (!this.isOver() && this.page.at === 'hosts' && !this.screen.editor) this.runOn(host, text);
+            if (this.isOn('host', host.id) && !this.screen.editor) this.runOn(host, text);
             throw err;
           }
         });
@@ -116,9 +146,10 @@ class SshScreen extends PagesScreen<SshPage> {
     }, typed);
   }
 
-  private openRun(id: string): void {
-    this.open({ at: 'run', id });
-    this.showOutput(id);
+  private openRun(run: SshRun): void {
+    if (!this.runs.some(({ id }) => id === run.id)) this.keepingRows(() => { this.runs = [run, ...this.runs]; });
+    this.open({ at: 'run', id: run.id });
+    this.showOutput(run.id);
   }
 
   /** Shows the end of the output, and goes on with it until all of it was shown or the page is left. */
@@ -127,7 +158,7 @@ class SshScreen extends PagesScreen<SshPage> {
     this.output = output;
     this.screen.scroll = Infinity;
     const leave = new AbortController();
-    const isShown = (): boolean => !this.isOver() && this.output === output && this.page.at === 'run' && this.page.id === id;
+    const isShown = (): boolean => this.output === output && this.isOn('run', id);
     showSshRun(this.client, id, ({ text, isWhole }) => {
       if (!isShown()) {
         leave.abort();
@@ -151,8 +182,78 @@ class SshScreen extends PagesScreen<SshPage> {
     return scroll === Infinity || scroll >= longestPageScroll({ ...this.onScreen(), ...this.tui.getSize() });
   }
 
+  private openForm(draft: SshHostDraft, page: SshPage): void {
+    this.draft = this.draftBefore = draft;
+    this.open(page);
+  }
+
+  protected override isFilledIn(page: SshPage): boolean {
+    return (page.at === 'new' || page.at === 'change') && SSH_HOST_FIELDS.some(({ id }) => this.draft[id] !== this.draftBefore[id]);
+  }
+
+  private saveHost(id?: string): void {
+    const { problem, input } = sshHostOf(this.draft);
+    if (problem !== undefined) {
+      this.say(failedNotice(problem));
+      return;
+    }
+    if (this.isSaving) return;
+    this.isSaving = true;
+    this.say('Saving…');
+    this.attempt(async () => {
+      try {
+        const host = await this.client.call<SshHost>('ssh.hosts.upsert', { ...input, id });
+        const isOnForm = id === undefined ? !this.isOver() && this.page.at === 'new' : this.isOn('change', id);
+        this.keepingRows(() => {
+          const { hosts = [] } = this;
+          this.hosts = id === undefined ? [host, ...hosts] : hosts.map((one) => (one.id === id ? host : one));
+          this.keys.delete(host.id);
+        });
+        if (!isOnForm) return;
+        this.back();
+        if (id === undefined) this.open({ at: 'host', id: host.id });
+        this.look(host, `${id === undefined ? 'Added' : 'Saved'} "${host.label}".`);
+      } finally {
+        this.isSaving = false;
+      }
+    });
+  }
+
+  /** Connects to a host to see whether its key is known, so that the first command there works. */
+  private look({ id, label }: SshHost, saved: string): void {
+    this.looking?.abort();
+    const { signal } = this.looking = new AbortController();
+    this.say(`${saved} Connecting to ${label}…`);
+    checkSshHost(this.client, id, signal).then((key) => {
+      if (key) this.keepingRows(() => this.keys.set(id, key));
+      return key ? saved : `${saved} It can be reached, and its key is known.`;
+    }, (err: unknown) => `${saved} ${err instanceof Error ? err.message : String(err)}`).then((said) => {
+      if (!signal.aborted && this.isOn('host', id)) this.say(doneNotice(said));
+    });
+  }
+
+  /** The key that keeps commands from running on a host. */
+  private keyOf(hostId: string): SshHostKey | undefined {
+    return this.keys.get(hostId) ?? this.runs.find((run) => run.hostId === hostId && run.hostKey)?.hostKey;
+  }
+
+  private keyRows(hostId: string, key: SshHostKey, trust: Pick<Row, 'label' | 'run'>): Row[] {
+    if (key.known.length === 0) return [{ id: 'trust', ...trust, decides: true }];
+    return canForgetSshKey(key) ? [{ id: 'forget', label: 'Forget the old key…', isDanger: true, run: () => this.open({ at: 'forget', id: hostId }) }] : [];
+  }
+
   protected view(page: SshPage): View {
-    return page.at === 'hosts' ? this.hostsView() : this.runView(this.runs.find(({ id }) => id === page.id));
+    if (page.at === 'hosts') return this.hostsView();
+    if (page.at === 'new') return this.formView();
+    if (page.at === 'run') return this.runView(this.runs.find(({ id }) => id === page.id));
+    const host = this.hosts?.find(({ id }) => id === page.id);
+    if (!host) return GONE;
+    switch (page.at) {
+      case 'host': return this.hostView(host);
+      case 'change': return this.formView(host);
+      case 'remove': return this.removeView(host);
+      case 'forget': return this.forgetView(host);
+    }
   }
 
   private hostsView(): View {
@@ -162,48 +263,147 @@ class SshScreen extends PagesScreen<SshPage> {
       title: '',
       lines: problem !== undefined ? [{ text: `This could not be loaded: ${problem}`, isWarning: true }]
         : !hosts ? [{ text: 'Loading…' }]
-        : hosts.length === 0 ? [{ text: 'There are none yet. Add one in the web app under Places, Machines, SSH Hosts.' }] : [],
+        : hosts.length === 0 ? [{ text: 'There are no SSH hosts yet.' }] : [],
       rows: [
         ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.load() }]),
-        ...headed('Run a command on', (hosts ?? []).map((host) => ({
+        ...headed('Hosts', (hosts ?? []).map((host) => ({
           id: `host:${host.id}`,
           label: host.label || host.id,
           detail: `${host.username}@${host.host}:${host.port}`,
-          run: () => this.runOn(host),
+          run: () => this.open({ at: 'host', id: host.id }),
         }))),
+        ...(hosts ? [{ id: 'new', label: 'Add a host…', run: () => this.openForm(EMPTY_SSH_HOST, { at: 'new' }) }] : []),
         ...headed('Commands', this.runs.map((run) => ({
           id: run.id,
           label: run.command,
           // The end of it is cut off where there is no room.
           detail: `${sshRunState(run, now)} · ${run.host}`,
-          run: () => this.openRun(run.id),
+          run: () => this.openRun(run),
         }))),
       ],
     };
   }
 
+  private hostView(host: SshHost): View {
+    const { id, label, username, port, identityFile } = host;
+    const key = this.keyOf(id);
+    return {
+      title: label,
+      lines: [
+        { text: `${username}@${host.host}:${port}${identityFile === undefined ? '' : ` · ${collapseHome(identityFile)}`}` },
+        ...(key ? [{ text: sshHostKeyText(label, key), isWarning: true }, { text: sshHostKeyHelp(label, key) }] : []),
+      ],
+      rows: [
+        ...(key ? this.keyRows(id, key, { label: 'Trust this key', run: () => this.trust(host, key) }) : []),
+        { id: 'command', label: 'Run a command…', run: () => this.runOn(host) },
+        { id: 'change', label: 'Change…', run: () => this.openForm(sshHostDraftOf(host), { at: 'change', id }) },
+        { id: 'remove', label: 'Remove…', isDanger: true, run: () => this.open({ at: 'remove', id }) },
+      ],
+    };
+  }
+
+  private formView(host?: SshHost): View {
+    return {
+      title: host ? `Change ${host.label}` : 'New SSH host',
+      lines: [],
+      rows: [
+        ...SSH_HOST_FIELDS.map((field) => this.field({ ...field, value: this.draft[field.id] }, (text) => { this.draft = { ...this.draft, [field.id]: text }; })),
+        { id: 'save', label: host ? 'Save' : 'Add it', run: () => this.saveHost(host?.id) },
+      ],
+    };
+  }
+
+  private removeView({ id, label }: SshHost): View {
+    const running = sshStillRunning(this.runs, id);
+    return {
+      title: `Remove ${label}?`,
+      lines: running === undefined ? [] : [{ text: running, isWarning: true }],
+      rows: [
+        { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
+        {
+          id: 'remove',
+          label: 'Remove',
+          isDanger: true,
+          decides: true,
+          run: () => this.attempt(async () => {
+            await this.client.call('ssh.hosts.delete', { id });
+            if (this.isOn('remove', id)) this.back(2);
+            this.keepingRows(() => { this.hosts = this.hosts?.filter((one) => one.id !== id); });
+            this.say(doneNotice(`Removed "${label}"`));
+          }),
+        },
+      ],
+    };
+  }
+
+  private forgetView({ id, label }: SshHost): View {
+    const key = this.keyOf(id);
+    return {
+      title: `Forget the old key of ${label}?`,
+      lines: [...(key ? [{ text: sshHostKeyText(label, key), isWarning: true }] : []), { text: SSH_FORGET_KEY_HELP }],
+      rows: [
+        { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
+        {
+          id: 'forget',
+          label: 'Forget the old key',
+          isDanger: true,
+          decides: true,
+          run: () => this.attempt(async () => {
+            await forgetSshKey(this.client, id);
+            const shown = this.keys.get(id);
+            if (shown) this.keys.set(id, { ...shown, known: [] });
+            if (this.isOn('forget', id)) this.back();
+          }),
+        },
+      ],
+    };
+  }
+
+  private trust({ id, label }: SshHost, key: SshHostKey): void {
+    this.attempt(async () => {
+      await trustSshKey(this.client, id, key);
+      this.keepingRows(() => this.keys.delete(id));
+    }, `${label} is known by this key now`);
+  }
+
   private runView(run: SshRun | undefined): View {
     if (!run) return { title: 'Command', lines: [{ text: 'This command is not in the list any more.', isWarning: true }], rows: [] };
-    const { state } = run;
+    const { state, hostKey } = run;
     const output = this.output?.id === run.id ? this.output : undefined;
     const text = output?.written?.text;
     const missing = sshOutputMissing(run);
     return {
       title: run.command,
       lines: [
-        { text: `${run.host}${run.sessionId === undefined ? '' : ' · started by the agent'} · ${sshRunState(run, Date.now())}`, isWarning: run.mayStillRun },
+        { text: `${run.host}${run.sessionId === undefined ? '' : ' · started by the agent'} · ${sshRunState(run, Date.now())}`, isWarning: run.mayStillRun || hostKey !== undefined },
+        ...(hostKey ? [{ text: sshHostKeyHelp(run.host, hostKey) }] : []),
         ...(output?.problem === undefined ? [] : [{ text: `The output could not be loaded: ${output.problem}`, isWarning: true }]),
         ...(missing === undefined ? [] : [{ text: missing, isWarning: true }]),
-        ...(text === '' ? [{ text: state === 'ended' ? 'It has written nothing.' : 'It has written nothing yet.' }] : []),
+        ...(text === '' && !hostKey ? [{ text: state === 'ended' ? 'It has written nothing.' : 'It has written nothing yet.' }] : []),
         ...(output?.isWhole === false ? [{ text: 'This is the end of what it has written. All of it can be saved.' }] : []),
       ],
       rows: [
-        ...(state === 'running' ? [{ id: 'stop', label: 'Stop', run: () => this.attempt(() => stopSshCommand(this.client, run.id)) }] : []),
+        ...(hostKey ? this.keyRows(run.hostId, hostKey, { label: run.sessionId === undefined ? 'Trust this key and run it' : 'Trust this key', run: () => this.trustAndRun(run) }) : []),
+        ...(state === 'running' ? [{ id: 'stop', label: 'Stop', decides: true, run: () => this.attempt(() => stopSshCommand(this.client, run.id)) }] : []),
         ...(text ? [{ id: 'save', label: 'Save the whole output', run: () => this.save(run) }] : []),
-        ...(state === 'ended' ? [{ id: 'remove', label: 'Remove from the list', isDanger: true, run: () => this.remove(run) }] : []),
+        ...(state === 'ended' ? [{ id: 'remove', label: 'Remove from the list', isDanger: true, decides: true, run: () => this.remove(run) }] : []),
       ],
       written: text ? output?.written : undefined,
     };
+  }
+
+  private trustAndRun(run: SshRun): void {
+    this.attempt(async () => {
+      const next = await trustKeyAndRun(this.client, run);
+      this.keys.delete(run.hostId);
+      if (!this.isOn('run', run.id)) return;
+      if (next) {
+        this.back();
+        this.openRun(next);
+      } else {
+        this.say(doneNotice(`${run.host} is known by this key now, and the agent can run its command again`));
+      }
+    });
   }
 
   private save({ id }: SshRun): void {
@@ -213,7 +413,7 @@ class SshScreen extends PagesScreen<SshPage> {
   private remove({ id }: SshRun): void {
     this.attempt(async () => {
       await this.client.call('ssh.forget', { runId: id });
-      if (!this.isOver() && this.page.at === 'run' && this.page.id === id) this.back();
+      if (this.isOn('run', id)) this.back();
     });
   }
 }

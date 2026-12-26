@@ -878,6 +878,11 @@ export class CalendarStore {
   private readonly notice: ChangeNotice;
   private readonly marks: SyncMarks;
   private readonly keeper: CalendarKeeper;
+  /**
+   * The CalDAV calendars with events that can't be read, and what the server said about the whole calendar then. While
+   * that stays the same, all of it is read again only now and then.
+   */
+  private readonly withUnread = new Map<string, { readonly mark: string; readonly why: CalendarSyncError; readonly at: number; readonly times: number }>();
   /** The calendars set up without an account, which are looked for now and then only. */
   private withoutAccount: { readonly at: number; readonly providers: ReadonlyArray<keyof typeof FROM_ENVIRONMENT> } | undefined;
 
@@ -998,6 +1003,8 @@ export class CalendarStore {
     } else if (provider === 'caldav') {
       const target = await this.caldavTarget({ accountId, url: calendar.address || undefined });
       const mark = await caldavCalendarMark(target.config);
+      const unread = this.withUnread.get(syncKey(calendar));
+      if (unread?.mark === mark && !hasPassed(unread.at, Math.min(DAY_MS, SYNC_EVERY_MS * 2 ** unread.times), Date.now())) throw unread.why;
       if (isRecent && mark !== null && mark === known.mark) this.marks.isStillInStep(calendar, mark);
       else await this.readCaldav(target, { calendarId: calendar.calendarId }, calendar, mark);
     } else if (accountId) {
@@ -2306,10 +2313,16 @@ export class CalendarStore {
       });
       if (calendar && leftOut.length === 0) this.marks.wasRead(calendar, mark);
     })();
-    const [why] = leftOut;
-    if (why) {
-      throw new CalendarSyncError('other', `${leftOut.length === 1 ? 'One event' : `${leftOut.length} events`} of this calendar could not be read. ${why.message}`);
+    const [first] = leftOut;
+    if (first) {
+      const why = new CalendarSyncError('other', `${leftOut.length === 1 ? 'One event' : `${leftOut.length} events`} of this calendar could not be read. ${first.message}`);
+      if (calendar && complete && mark !== null) {
+        const before = this.withUnread.get(syncKey(calendar));
+        this.withUnread.set(syncKey(calendar), { mark, why, at: Date.now(), times: before?.mark === mark ? before.times + 1 : 1 });
+      }
+      throw why;
     }
+    if (calendar) this.withUnread.delete(syncKey(calendar));
     if (!complete) throw partlySynced('The CalDAV server');
     return { synced };
   }

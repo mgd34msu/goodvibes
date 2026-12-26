@@ -38,6 +38,7 @@ import {
   copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
   nameText, onNames, readGit, textName,
 } from './file-names.ts';
+import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { removeEmptyFolders, restoreHiddenCheckpoint } from './restore.ts';
@@ -57,6 +58,7 @@ export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
 export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
+export { findRemoteRepository, findRepository, listRemotes, readProjectRemotes, serverAddress, type ForgeAddresses, type GitRemote } from './forge-repositories.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;
@@ -482,6 +484,8 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly exactFiles?: boolean | undefined;
   /** The submodules that Git can go into, where that depends on more than its arguments. Without it, it's all where they allow any. */
   readonly submodules?: readonly string[] | undefined;
+  /** Where other repositories store their commits and files, when Git is to find those as well. */
+  readonly objects?: readonly string[] | undefined;
   /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;
   /** Told once Git runs. */
@@ -612,9 +616,11 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
   const allowGitIndex = options?.env?.['GIT_INDEX_FILE'] !== undefined
     ? (['GIT_INDEX_FILE'] as const)
     : undefined;
-  const allowedGitEnvKeys: readonly string[] = allowGitIndex
-    ? ['GIT_ASKPASS', 'GIT_INDEX_FILE']
-    : ['GIT_ASKPASS'];
+  const allowedGitEnvKeys: readonly string[] = [
+    'GIT_ASKPASS',
+    ...(allowGitIndex ?? []),
+    ...(options?.objects ? ['GIT_ALTERNATE_OBJECT_DIRECTORIES'] : []),
+  ];
   const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, options?.env, [], allowGitIndex);
   const gitEnv = buildHardenedGitEnv(
     sanitizedEnv,
@@ -622,6 +628,7 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
   );
   // `/etc/gitattributes` could change files as well, and nothing in the project would tell.
   if (options?.exactFiles) gitEnv['GIT_ATTR_NOSYSTEM'] = '1';
+  if (options?.objects) gitEnv['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = options.objects.join(':');
   const flags = hookRun?.flags ?? (options?.exactFiles ? OWN_INDEX_FLAGS : []);
   return withPreparedGit(safeCwd, [...flags, ...args], gitEnv, {
     contained: isGitContained(options),
@@ -2430,6 +2437,7 @@ export const DEFAULT_CHECKPOINT_ROLLBACK_TURNS = 1;
  */
 export function createVcsGitModule(options?: {
   readonly rollbackDriverForSession?: ((sessionId: string, turns: number) => Promise<boolean>) | undefined;
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
 } & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
   const commits = new UserCommits(containment, options ?? {});
@@ -2444,6 +2452,7 @@ export function createVcsGitModule(options?: {
       capabilities: [
         'git.status',
         'git.branches',
+        'git.remotes',
         'git.diff',
         'git.stage',
         'git.unstage',
@@ -2476,6 +2485,13 @@ export function createVcsGitModule(options?: {
         description: 'List local and remote git branches and current HEAD ref',
         inputSchema: z.object({ cwd: z.string().min(1) }),
         handler: async (input) => listGitBranches(input.cwd, containment),
+      });
+      ctx.registerRpc({
+        method: 'git.remotes',
+        riskClass: 'read',
+        description: 'List the repositories that the remotes of a folder lead to at GitHub, GitLab, Forgejo, Gitea, Bitbucket and Azure DevOps, named as the calls of that forge take them. First the one that the current branch follows, else origin',
+        inputSchema: z.object({ cwd: z.string().min(1) }),
+        handler: async (input) => readProjectRemotes(input.cwd, options?.forgeAddresses?.(), containment),
       });
       ctx.registerRpc({
         method: 'git.diff',

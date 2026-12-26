@@ -2,6 +2,7 @@ import { BOARD_SOURCES, heldBackLine, type BoardSource } from '@goodvibes/contra
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
   createProtectedSourceOwner,
+  piecesToScreen,
   type ExposureTracker,
   type UntrustedContentLedger,
 } from '@goodvibes/policy';
@@ -65,7 +66,6 @@ export interface ForgeTriageResult {
   readonly triageSessionPolicy: TriageSessionPolicy;
 }
 
-const MAX_SCREEN_CHARS = 39_000;
 const SAFE_FORGE_REPO_RE = /^[A-Za-z0-9._/-]{1,256}$/;
 const SAFE_FORGE_NUMBER_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const FORBIDDEN_URL_CHARS_RE = /[\s\x00-\x1f\x7f]/;
@@ -144,39 +144,15 @@ export async function screenForgeUntrustedText(
   // The patterns look at the whole text, so that none of them is cut in two. One that is found holds the text back.
   const injectionReason = detectPromptInjection(rawText);
   if (injectionReason) return { text: rawText, held: true, holdReason: injectionReason };
-  const texts: string[] = [];
-  let start = 0;
-  do {
-    const piece = await screenPiece(origin, rawText.slice(start, start + MAX_SCREEN_CHARS), opts);
-    if (piece.held) return { ...piece, text: rawText };
-    texts.push(piece.text);
-    start += MAX_SCREEN_CHARS;
-  } while (start < rawText.length);
-  return { text: texts.join(''), held: false };
-}
-
-/** Checks as much text as the check takes at once. When it fails, the text is held back. */
-async function screenPiece(origin: string, trimmed: string, opts: ScreeningOptions | undefined): Promise<ScreenedUntrustedTextResult> {
+  // When the check fails, the text is held back.
   if (opts?.screenUntrustedContent) {
     try {
-      const external = await opts.screenUntrustedContent(origin, trimmed);
-      if (external.held) {
-        return {
-          text: external.text || trimmed,
-          held: true,
-          holdReason: external.holdReason ?? 'screened-held',
-        };
-      }
-      return {
-        text: external.text,
-        held: false,
-      };
+      const external = await opts.screenUntrustedContent(origin, rawText);
+      return external.held
+        ? { text: rawText, held: true, holdReason: external.holdReason ?? 'screened-held' }
+        : { text: external.text, held: false };
     } catch {
-      return {
-        text: trimmed,
-        held: true,
-        holdReason: 'screener-error',
-      };
+      return { text: rawText, held: true, holdReason: 'screener-error' };
     }
   }
 
@@ -200,22 +176,15 @@ async function screenPiece(origin: string, trimmed: string, opts: ScreeningOptio
     ...(opts?.declaredSecrets ? { declaredSecrets: opts.declaredSecrets } : {}),
   });
   try {
-    const captured = owner.capture([trimmed]);
-    const screened = await owner.screen(captured, { signal });
-    if (screened.status === 'settled') {
-      return { text: trimmed, held: false };
+    for (const piece of piecesToScreen(rawText)) {
+      const captured = owner.capture([piece]);
+      const screened = await owner.screen(captured, { signal });
+      if (screened.status === 'held') return { text: rawText, held: true, holdReason: screened.reason };
+      await owner.release(captured);
     }
-    return {
-      text: trimmed,
-      held: true,
-      holdReason: screened.reason,
-    };
+    return { text: rawText, held: false };
   } catch {
-    return {
-      text: trimmed,
-      held: true,
-      holdReason: 'route-unavailable',
-    };
+    return { text: rawText, held: true, holdReason: 'route-unavailable' };
   } finally {
     await owner.close().catch(() => {});
   }

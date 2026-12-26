@@ -197,8 +197,8 @@ test.describe('Live session/project creation, approvals, and remote pairing flow
       await expect.poll(() => companionPage.url()).not.toContain('pair=');
       expect(companionPage.url()).not.toContain(pairingCode);
 
-      // Verify ConnectionGate opens in Pair Code mode with the code pre-populated and redeems cleanly.
-      const redeemBtn = companionPage.getByRole('button', { name: /Redeem & Connect/i });
+      // Verify ConnectionGate opens at the pairing code with the code pre-populated and redeems cleanly.
+      const redeemBtn = companionPage.getByRole('button', { name: 'Pair and Connect' });
       await expect(redeemBtn).toBeVisible();
       await expect(redeemBtn).toBeEnabled();
       await redeemBtn.click();

@@ -1,5 +1,25 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, isBranchName, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import {
+  BranchNotThereError,
+  cantBe,
+  cantBeRead,
+  defineModule,
+  type GoodVibesModule,
+  hasLineBreak,
+  isBranchName,
+  isNotReadable,
+  type ListPage,
+  nameRepository,
+  notEncrypted,
+  readListPage,
+  RefusedError,
+  type RepositoryFinder,
+  sayMorePages,
+  serviceMoved,
+  ServiceRefusedError,
+  signInFor,
+  SignInNeededError,
+} from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -10,9 +30,11 @@ import {
   meaningOfFailedJob,
   nextPageQuery,
   pageQuery,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
+  serviceRefusal,
+  whyServiceFailed,
   type DnsLookupFn,
   type FailedJobMeans,
   type ResolvedDestination,
@@ -52,42 +74,24 @@ const SLUG_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const FORGEJO_STATES: ReadonlySet<string> = new Set(['open', 'closed', 'all']);
 const MAX_FJ_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_CHECK_PAGES = 20;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(`${envKey} contains invalid control characters`);
-  }
-  const token = raw?.trim();
-  if (!token) throw new Error(`${envKey} is not configured`);
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(`${envKey} contains an unresolved secret reference`);
-  }
-  return token;
-}
 
 function assertSlug(raw: string, label: string): string {
   const s = raw.trim();
   if (!SLUG_RE.test(s) || s === '.' || s === '..') {
-    throw new Error(`Invalid Forgejo ${label}: "${raw}"`);
+    throw new Error(cantBe(raw, label, 'Forgejo'));
   }
   return encodeURIComponent(s);
 }
 
 function assertRef(raw: string): string {
   const s = raw.trim();
-  if (!isBranchName(s)) throw new Error(`Invalid git ref: "${raw}"`);
+  if (!isBranchName(s)) throw new Error(cantBe(raw, 'branch', 'Forgejo'));
   return encodeURIComponent(s);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-/** It is not there, or the token may not read it. */
-function isNotReadable(err: unknown): boolean {
-  return err instanceof Error && /HTTP 40[34]$/.test(err.message);
 }
 
 /** The same page, whether the address is given with the host or without it. */
@@ -100,10 +104,10 @@ function isSamePage(url: unknown, other: string): boolean {
 
 function validateForgejoBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error('FORGEJO_API_BASE contains invalid control characters');
+    throw new SignInNeededError(hasLineBreak('FORGEJO_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error('FORGEJO_API_BASE contains an unresolved secret reference');
+    throw new SignInNeededError(cantBeRead('FORGEJO_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Forgejo API base');
   const parsed = new URL(safe);
@@ -111,7 +115,7 @@ function validateForgejoBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(`Refusing to send Forgejo token over cleartext http:// to public host "${host}"; use https://`);
+      throw new SignInNeededError(notEncrypted('FORGEJO_TOKEN', host));
     }
   }
   return safe;
@@ -121,6 +125,8 @@ export interface ForgejoServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 export class ForgejoService {
@@ -129,6 +135,11 @@ export class ForgejoService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: ForgejoServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. */
+  until(stop: AbortSignal | undefined): ForgejoService {
+    return stop ? new ForgejoService(this.fetchImpl, this.env, { ...this.options, stop }) : this;
+  }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateForgejoBaseUrl(rawBase);
@@ -146,86 +157,47 @@ export class ForgejoService {
     init?: { readonly method?: string; readonly body?: unknown },
     readPage?: (json: unknown, headers: Headers) => T,
   ): Promise<T> {
-    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('FORGEJO_API_BASE'));
-    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('FORGEJO_TOKEN'));
-    const rawVaultBase = this.options?.vaultSecretResolver?.('FORGEJO_API_BASE');
-    const rawEnvBase = this.env['FORGEJO_API_BASE'];
-    const rawVaultToken = this.options?.vaultSecretResolver?.('FORGEJO_TOKEN');
-    const rawEnvToken = this.env['FORGEJO_TOKEN'];
-    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error('FORGEJO_API_BASE contains invalid control characters');
-    }
-    if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new Error('FORGEJO_TOKEN contains invalid control characters');
-    }
-    const vaultBase = rawVaultBase?.trim();
-    const envBase = rawEnvBase?.trim();
-    const vaultToken = rawVaultToken?.trim();
-    if (vaultHasBase && !vaultBase) {
-      throw new Error('FORGEJO_API_BASE is configured in the vault but could not be resolved (check external secret provider)');
-    }
-    if (vaultHasToken && !vaultToken) {
-      throw new Error('FORGEJO_TOKEN is configured in the vault but could not be resolved (check external secret provider)');
-    }
-    const tokenFromVault = Boolean(vaultToken);
-    if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error('FORGEJO_API_BASE contains invalid control characters');
-    }
-    if (!vaultBase && !envBase) throw new Error('FORGEJO_API_BASE is not configured');
-    if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(
-        'Refusing to send vault-stored FORGEJO_TOKEN to ambient process.env FORGEJO_API_BASE; store FORGEJO_API_BASE in the encrypted vault.',
-      );
-    }
-    const rawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
-    if (!rawBase?.trim()) throw new Error('FORGEJO_API_BASE is not configured');
-    const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'FORGEJO_TOKEN');
+    const { token, address } = signInFor('FORGEJO_TOKEN', {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    });
     try {
-      const dest = await this.resolveDestination(rawBase);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(
-            `Refusing to send Forgejo token over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-          );
+          throw new SignInNeededError(notEncrypted('FORGEJO_TOKEN', dest.url.hostname));
         }
       }
-      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      // The part for programs stands in the paths below, and may have been entered with the address too.
+      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/(?:\/api\/v1)?\/?$/, '')}`;
       const targetUrl = new URL(`${baseUrl}${path}`);
       const headers: Record<string, string> = {
         authorization: `token ${token}`,
         'content-type': 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('Forgejo', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Forgejo API redirect rejected: HTTP ${resp.status}`);
+        throw new Error(serviceMoved('Forgejo', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Forgejo API failed: HTTP ${resp.status}`);
-      }
+      if (!resp.ok) throw await serviceRefusal('Forgejo', resp, (said) => redactKnownValues(said, [token]));
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
+      if (err instanceof RefusedError) throw err;
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST'), [token]));
     }
   }
 
@@ -236,7 +208,7 @@ export class ForgejoService {
   /** One page of the pull requests, or without a cursor all of them. */
   async pageOfPullRequests(owner: string, repo: string, state: ForgejoListState = 'open', cursor?: string): Promise<ListPage<ForgejoPullRequest>> {
     const o = assertSlug(owner, 'owner');
-    const r = assertSlug(repo, 'repo');
+    const r = assertSlug(repo, 'repository');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo pull request state: "${String(state)}"`);
     }
@@ -275,7 +247,7 @@ export class ForgejoService {
     readonly body?: string | undefined;
   }): Promise<ForgejoPullRequest> {
     const o = assertSlug(input.owner, 'owner');
-    const r = assertSlug(input.repo, 'repo');
+    const r = assertSlug(input.repo, 'repository');
     const raw = await this.request<unknown>(`/api/v1/repos/${o}/${r}/pulls`, {
       method: 'POST',
       body: { title: input.title, head: input.head, base: input.base, ...(input.body !== undefined ? { body: input.body } : {}) },
@@ -295,13 +267,18 @@ export class ForgejoService {
 
   async getCommitChecks(owner: string, repo: string, ref: string): Promise<ForgejoCommitCheck[]> {
     const o = assertSlug(owner, 'owner');
-    const r = assertSlug(repo, 'repo');
+    const r = assertSlug(repo, 'repository');
     const safeRef = assertRef(ref);
     const statuses: Record<string, unknown>[] = [];
     let commit: string | undefined;
     // Forgejo hands them out in pages of 30 or, asked for more, 50.
     for (let page = 1; page <= MAX_CHECK_PAGES; page += 1) {
-      const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`);
+      const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`).catch(async (err: unknown) => {
+        if (!(err instanceof ServiceRefusedError) || err.status !== 404) throw err;
+        // Says the same of a repository that the token may not see.
+        await this.request<unknown>(`/api/v1/repos/${o}/${r}`);
+        throw new BranchNotThereError('Forgejo', ref.trim());
+      });
       if (isRecord(data) && typeof data['sha'] === 'string') commit = data['sha'];
       const batch = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
       const known = new Set(statuses.map((s) => s['context']));
@@ -321,7 +298,7 @@ export class ForgejoService {
 
   /** The commit that a branch is at, or a pull request. */
   async newestCommit(owner: string, repo: string, ref: string, prNumber?: number): Promise<string | undefined> {
-    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repo')}`;
+    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`;
     const read = async (path: string): Promise<Record<string, unknown> | undefined> => {
       try {
         const found = await this.request<unknown>(`${repository}/${path}`);
@@ -344,7 +321,7 @@ export class ForgejoService {
   async meaningOfFailedJob(owner: string, repo: string, statusUrl: string | undefined): Promise<FailedJobMeans> {
     const [, runUrl, runId] = /^(.*\/actions\/runs\/(\d+))\/jobs\/\d+\/?$/.exec(statusUrl ?? '') ?? [];
     if (!runUrl || !runId) return 'failure';
-    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repo')}`;
+    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`;
     let run: unknown;
     try {
       run = await this.request<unknown>(`${repository}/actions/runs/${runId}`);
@@ -381,7 +358,7 @@ export class ForgejoService {
   /** One page of the issues, or without a cursor all of them. */
   async pageOfIssues(owner: string, repo: string, state: ForgejoListState = 'open', cursor?: string): Promise<ListPage<ForgejoIssue>> {
     const o = assertSlug(owner, 'owner');
-    const r = assertSlug(repo, 'repo');
+    const r = assertSlug(repo, 'repository');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo issue state: "${String(state)}"`);
     }
@@ -402,6 +379,7 @@ export interface ForgejoModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  readonly findRepository?: RepositoryFinder | undefined;
 }
 
 export function createForgejoModule(
@@ -460,9 +438,9 @@ export function createForgejoModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('forgejo.prs.list', p.sessionId);
-          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
+          const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.number} [${pr.state}] ${pr.title} (${pr.headRef}->${pr.baseRef}) ${pr.url}`)
@@ -500,9 +478,9 @@ export function createForgejoModule(
           ref: z.string().min(1).max(200),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('forgejo.checks.get', p.sessionId);
-          const checks = await service.getCommitChecks(p.owner, p.repo, p.ref);
+          const checks = await service.until(call?.signal).getCommitChecks(p.owner, p.repo, p.ref);
           if (checks.length > 0) {
             const summary = checks
               .map((c) => `${c.context} [${c.status}] ${c.description}${c.targetUrl ? ` ${c.targetUrl}` : ''}`)
@@ -523,9 +501,9 @@ export function createForgejoModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('forgejo.issues.list', p.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.number} [${iss.state}] ${iss.title} ${iss.url}`)
@@ -537,17 +515,18 @@ export function createForgejoModule(
       });
       ctx.registerTool?.({
         name: 'forgejo_prs',
-        description: 'List Forgejo/Gitea pull requests for owner/repo, 50 at a time.',
+        description: 'List Forgejo/Gitea pull requests, 50 at a time: of the project you work in, or of another one with owner and repo.',
         riskClass: 'network',
         inputSchema: z.object({
-          owner: z.string().min(1).max(100),
-          repo: z.string().min(1).max(100),
+          owner: z.string().min(1).max(100).optional(),
+          repo: z.string().min(1).max(100).optional(),
           state: z.enum(['open', 'closed', 'all']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        activityLabel: (i) =>
-          `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`
-            .slice(0, 120),
+        activityLabel: (i) => {
+          const { owner, repo } = i as { readonly owner?: string; readonly repo?: string };
+          return `Listing Forgejo PRs${owner && repo ? ` (${owner}/${repo})` : ''}`.slice(0, 120);
+        },
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -570,12 +549,13 @@ export function createForgejoModule(
               isError: true,
             };
           }
-          const p = i as { owner: string; repo: string; state?: ForgejoListState; cursor?: string };
-          const page = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor ?? '');
+          const p = i as { owner?: string; repo?: string; state?: ForgejoListState; cursor?: string };
+          const { owner, repo } = await nameRepository('forgejo', p, ['owner', 'repo'], toolCtx.cwd, options?.findRepository);
+          const page = await service.until(toolCtx.signal).pageOfPullRequests(owner, repo, p.state ?? 'open', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, output);
+            recordRead(effectiveSessionId, `forgejo:${owner.trim()}/${repo.trim()}`, output);
           }
           return { output, detail: `${prs.length} PRs` };
         },

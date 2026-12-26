@@ -12,7 +12,8 @@ import { startDaemon } from '@goodvibes/daemon';
 import { runContained, spawnContainedProcess } from '@goodvibes/sandbox';
 import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { PYTHON_SSH_TOOL_SHIM, SshToolShimClient, parseSshTarget } from './ssh-remote.ts';
+import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
+import { installSshToolOverrides, sshToolProgram, SshToolShimClient, parseSshTarget } from './ssh-remote.ts';
 import { CURSOR_MARKER, InlineViewportRenderer } from './tui/accessible.ts';
 import { safeTerminalLink as sanitizeSafeTerminalLink } from './tui/ansi-sanitize.ts';
 import {
@@ -39,6 +40,7 @@ import {
   wrapAnsiLineDetailed,
 } from './tui/width.ts';
 import { paintWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -660,7 +662,7 @@ describe('inline renderer and paste', () => {
     expect(sgrLine[1]?.underline).toBe(false);
   });
 
-  test('PYTHON_SSH_TOOL_SHIM write refuses FIFOs (O_NONBLOCK+S_ISREG) and symlinks without hanging', async () => {
+  test('write over SSH refuses FIFOs (O_NONBLOCK+S_ISREG) and symlinks without hanging', async () => {
     const remoteDir = makeTmp('gv-r4-12-ssh-');
     const fifoPath = join(remoteDir, 'hang.fifo');
     const mkfifoRes = await runContained(['mkfifo', fifoPath], {
@@ -681,7 +683,7 @@ describe('inline renderer and paste', () => {
       {
         cwd: remoteDir,
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',
@@ -692,17 +694,20 @@ describe('inline renderer and paste', () => {
     );
     await client.start();
     try {
+      const registry = new ToolRegistry();
+      registry.registerAll(createBuiltinCoreTools());
+      installSshToolOverrides(registry, client);
+      const run = (tool: string, input: unknown) =>
+        registry.get(tool)!.execute(input, { sessionId: 's-ssh', workspaceRoot: remoteDir, signal: new AbortController().signal });
       // Writing to a FIFO with no reader MUST reject immediately (never hang!)
-      await expect(client.invokeTool('write', { path: 'hang.fifo', content: 'boom' })).rejects.toThrow(/non-regular|symlink/i);
-      // Writing to a symlink MUST reject
-      await expect(client.invokeTool('write', { path: 'escape-link.txt', content: 'boom' })).rejects.toThrow(/symlink|outside|escaped/i);
-      // Writing a normal regular file succeeds
-      const ok = await client.invokeTool('write', { path: 'normal.txt', content: 'safe content' }) as { ok: boolean };
-      expect(ok.ok).toBe(true);
+      expect((await run('write', { path: 'hang.fifo', content: 'boom' })).error).toBe('"hang.fifo" is not a regular file.');
+      // Writing to a symlink out of the workspace MUST reject
+      expect((await run('write', { path: 'escape-link.txt', content: 'boom' })).ok).toBe(false);
+      expect(readFileSync(outsideFile, 'utf8')).toBe('outside');
+      // Normal files are written and edited
+      expect((await run('write', { path: 'normal.txt', content: 'safe content' })).ok).toBe(true);
       expect(readFileSync(join(remoteDir, 'normal.txt'), 'utf8')).toBe('safe content');
-      // Editing regular file succeeds via shared write_regular_file guard
-      const edited = await client.invokeTool('edit', { path: 'normal.txt', oldString: 'safe', newString: 'verified' }) as { ok: boolean };
-      expect(edited.ok).toBe(true);
+      expect((await run('edit', { path: 'normal.txt', target: 'safe', replacement: 'verified' })).ok).toBe(true);
       expect(readFileSync(join(remoteDir, 'normal.txt'), 'utf8')).toBe('verified content');
     } finally {
       await client.close();
@@ -732,7 +737,7 @@ describe('inline renderer and paste', () => {
       expandedIds: new Set(),
       foldedIds: new Set(),
     });
-    for (const row of wideTree.lines) {
+    for (const row of wideTree.lines.filter(isLine)) {
       expect(row.length).toBe(33);
       const last = row[32]!;
       if (last.char !== '') {
@@ -805,11 +810,12 @@ describe('inline renderer and paste', () => {
 
     // 13d. copyToClipboard spawns resolved binary path from whichImpl and cleans up its timeout cleanly
     const oscOut: string[] = [];
-    const trueBin = Bun.which('true') ?? '/usr/bin/true';
+    // Takes all it is given. One that ends before that has copied nothing.
+    const catBin = Bun.which('cat') ?? '/usr/bin/cat';
     const outcome = await copyToClipboard('clipboard-ok', {
       platform: 'linux',
       env: { WAYLAND_DISPLAY: 'wayland-0' },
-      whichImpl: () => trueBin,
+      whichImpl: () => catBin,
       cwd: dataDir,
       writeTerminal: (s) => { oscOut.push(s); },
     });

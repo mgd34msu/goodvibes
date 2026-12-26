@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -136,6 +136,7 @@ import { loadCustomProviders } from './connection-file.ts';
 export {
   connectionKeyName,
   connectionKeyPart,
+  connectionsAsNow,
   nameStoredKey,
   readConnectionFile,
   removeConnection,
@@ -229,7 +230,7 @@ export interface NativeDriverOptions {
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly secretWriter?: ((key: string, value: string) => void) | undefined;
+  readonly saveSecrets?: ((changes: SecretChanges) => void) | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** Require OS sandbox containment fail-closed on tool execution (e.g. from ManagedPolicy). */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
@@ -411,10 +412,10 @@ export class NativeAgentDriver implements AgentDriver {
       fetchImpl: options.fetchImpl,
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
       onTokensUpdated: (bundle: CodexTokenBundle) => {
-        this.options.secretWriter?.('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken);
-        if (bundle.refreshToken) {
-          this.options.secretWriter?.('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken);
-        }
+        this.options.saveSecrets?.({
+          OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken,
+          OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || undefined,
+        });
       },
     });
     this.copilotAuth = new GitHubCopilotSessionManager({
@@ -434,6 +435,7 @@ export class NativeAgentDriver implements AgentDriver {
       warmer.dispose();
     }
     this.activeWarmers.clear();
+    this.modelCatalog.dispose();
     void this.geminiCache.dispose().catch(() => {});
   }
 
@@ -1178,6 +1180,7 @@ export class NativeAgentDriver implements AgentDriver {
         let needsSemanticRepairSeparator = false;
         let toolsExecutedThisTurn = false;
         let toolRoundsExecuted = 0;
+        let isComplete = false;
         let hitToolRoundLimit = false;
         const rawMaxRounds = typeof this.options.maxToolRounds === 'function'
           ? this.options.maxToolRounds()
@@ -2311,6 +2314,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (!localAbort.signal.aborted) {
                 cacheWarmer?.touch();
               }
+              isComplete = true;
               break;
             }
 
@@ -2382,6 +2386,7 @@ export class NativeAgentDriver implements AgentDriver {
           return {
             content: fullText,
             cancelled: localAbort.signal.aborted,
+            isComplete,
             usage: turnUsage,
             hitToolRoundLimit,
             toolRoundsExecuted,

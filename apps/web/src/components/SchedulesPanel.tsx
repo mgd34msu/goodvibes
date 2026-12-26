@@ -88,7 +88,9 @@ function NewSchedule({ projects, activeProjectId, defaultTimeZone, onMake }: {
     setIsMaking(true);
     const isMade = await onMake(input);
     setIsMaking(false);
-    if (isMade) setTyped(({ when, everyUnit }) => ({ ...(when ? { when } : {}), ...(everyUnit ? { everyUnit } : {}) }));
+    if (!isMade) return;
+    const { when, everyUnit } = typed;
+    setTyped((now) => (now === typed ? { ...(when ? { when } : {}), ...(everyUnit ? { everyUnit } : {}) } : now));
   };
 
   return (

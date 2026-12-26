@@ -16,7 +16,14 @@ import {
 import type { FleetReadFilterOptions } from '@goodvibes/fleet';
 import type { EventSink } from '@goodvibes/kernel';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
-import { cleanAgentRun, cleanMessage, cleanValue } from './clean-messages.ts';
+import {
+  cleanAgentRun,
+  cleanAgentRunInSteps,
+  cleanShownMessage,
+  cleanShownMessageInSteps,
+  cleanValue,
+  cleanWithFiles,
+} from './clean-messages.ts';
 import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
 
 export type ResolvedAuthSource = 'token' | 'continuation' | 'cloudflare-jwt' | 'share-link' | 'oidc';
@@ -838,12 +845,17 @@ export function sanitizeEventEnvelopeForPrincipal(
     return envelope;
   }
   const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
-  if (sanitizedEvent.type === 'message.upserted') {
-    const message = cleanMessage(sanitizedEvent.message, effectiveCtx);
-    return { ...envelope, event: { ...sanitizedEvent, message } };
-  }
-
   switch (sanitizedEvent.type) {
+    case 'message.upserted':
+      return { ...envelope, event: { ...sanitizedEvent, message: cleanShownMessage(sanitizedEvent.message, effectiveCtx) } };
+    case 'turn.delta':
+    case 'turn.thinking_delta':
+      // What it says depends on the pieces around it: see `CleanedReplies`.
+      return { ...envelope, event: { ...sanitizedEvent, delta: '' } };
+    case 'turn.tool_result':
+      return { ...envelope, event: cleanWithFiles(sanitizedEvent, effectiveCtx) };
+    case 'queue.enqueued':
+      return { ...envelope, event: { ...sanitizedEvent, item: cleanWithFiles(sanitizedEvent.item, effectiveCtx) } };
     case 'approval.requested':
     case 'approval.resolved':
     case 'pty.output':
@@ -968,30 +980,47 @@ export function sanitizeSessionRecordForPrincipal(
   return cleanRpcOutputForPrincipal(stripped, principal, redactionContext);
 }
 
-/** A session as it is sent to a connection. `isExport` cleans it as for a file that leaves this machine. */
-export function sanitizeSessionDetailForPrincipal(
+/** A session as it is sent to a connection, made in steps. `isExport` cleans it as for a file that leaves this machine. */
+export function* sanitizeSessionDetailForPrincipal(
   detail: SessionDetailSnapshot,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
   isExport = isRestrictedDevicePrincipal(principal),
-): SessionDetailSnapshot {
+): Generator<void, SessionDetailSnapshot> {
   if (!isExport) return detail;
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const ctx = getPrincipalRedactionContext(principal, redactionContext);
   const { session, messages, queued, checkpoints, agents, notes, suggestion, activity, ...rest } = detail;
+  const cleaned: { [K in 'messages' | 'queued' | 'agents' | 'notes']: NonNullable<SessionDetailSnapshot[K]> } = { messages: [], queued: [], agents: [], notes: [] };
+  for (const m of messages) {
+    cleaned.messages.push(yield* cleanShownMessageInSteps(m, ctx));
+    yield;
+  }
+  for (const q of queued) {
+    cleaned.queued.push(cleanWithFiles(q, ctx));
+    yield;
+  }
+  for (const run of agents ?? []) {
+    cleaned.agents.push(yield* cleanAgentRunInSteps(run, ctx));
+    yield;
+  }
+  for (const note of notes ?? []) {
+    cleaned.notes.push(cleanValue(note, ctx));
+    yield;
+  }
   return {
     ...rest,
     ...(suggestion ? { suggestion: cleanValue(suggestion, ctx) } : {}),
     ...(activity ? { activity: cleanValue(activity, ctx) } : {}),
     session: cleanValue(stripPaths ? stripSessionHostPaths(session) : session, ctx),
-    messages: messages.map((m) => cleanMessage(m, ctx)),
-    queued: queued.map((q) => cleanValue(q, ctx)),
+    messages: cleaned.messages,
+    queued: cleaned.queued,
     checkpoints: checkpoints.map((cp) => {
       const { repoPath: _rp, ...restCp } = cp;
       return cleanValue(stripPaths ? restCp : cp, ctx);
     }),
-    ...(agents ? { agents: agents.map((run) => cleanAgentRun(run, ctx)) } : {}),
-    ...(notes ? { notes: notes.map((note) => cleanValue(note, ctx)) } : {}),
+    ...(agents ? { agents: cleaned.agents } : {}),
+    ...(notes ? { notes: cleaned.notes } : {}),
   };
 }
 

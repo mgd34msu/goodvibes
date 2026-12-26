@@ -11,7 +11,7 @@ import {
   type QueuedMessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
+import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -127,23 +127,23 @@ export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette =
   const autonomySpec = AUTONOMY_LEVEL_SPECS.find((s) => s.level === effectiveAutonomy);
   const autonomyLabel = autonomySpec?.label ?? effectiveAutonomy;
   const autonomyColor = effectiveAutonomy === 'yolo' ? theme.danger : effectiveAutonomy === 'high' || effectiveAutonomy === 'max' ? theme.warning : theme.accent;
-  const safeDriver = sanitizeDisplayText(info.driverId);
-  const safeModel = info.model ? sanitizeDisplayText(info.model) : '';
+  const program = info.driverId === 'native' ? undefined : nameOfProgram(info.driverId);
+  const answers = sanitizeDisplayText([program, info.model].filter(Boolean).join(', '));
   const safeBranch = info.gitBranch ? sanitizeDisplayText(info.gitBranch) : '';
   const parts = [
     ansiWrap(theme.accent, '◆ GoodVibes v4'),
-    ansiBold(`${safeDriver}${safeModel ? `:${safeModel}` : ''}`, colorOn),
-    `autonomy:${ansiWrap(autonomyColor, sanitizeDisplayText(autonomyLabel))}`,
-    `mode:${ansiWrap(theme.warning, sanitizeDisplayText(info.permissionMode))}`,
-    ...(safeBranch ? [`git:${ansiWrap(theme.success, safeBranch)}`] : []),
-    ...(info.activeFleetCount > 0 ? [`fleet:${ansiWrap(theme.accent, String(info.activeFleetCount))}`] : []),
-    ...(info.pendingApprovals > 0 ? [`approvals:${ansiWrap(theme.danger, String(info.pendingApprovals))}`] : []),
-    ...(info.queuedCount > 0 ? [`queued:${ansiWrap(theme.accent, String(info.queuedCount))}`] : []),
+    ...(answers ? [ansiBold(answers, colorOn)] : []),
+    `autonomy: ${ansiWrap(autonomyColor, sanitizeDisplayText(autonomyLabel))}`,
+    `mode: ${ansiWrap(theme.warning, sanitizeDisplayText(info.permissionMode))}`,
+    ...(safeBranch ? [`branch ${ansiWrap(theme.success, safeBranch)}`] : []),
+    ...(info.activeFleetCount > 0 ? [`agents at work: ${ansiWrap(theme.accent, String(info.activeFleetCount))}`] : []),
+    ...(info.pendingApprovals > 0 ? [`waits for you: ${ansiWrap(theme.danger, String(info.pendingApprovals))}`] : []),
+    ...(info.queuedCount > 0 ? [`queued: ${ansiWrap(theme.accent, String(info.queuedCount))}`] : []),
   ];
   const bar = parts.join(ansiWrap(theme.border, ' │ '));
   const hints = info.pendingApprovals > 0
-    ? ansiWrap(theme.warning, 'Keys: y once · a session · w workspace · n deny · Ctrl+K palette')
-    : ansiWrap(theme.muted, 'Ctrl+K Palette · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · /help');
+    ? ansiWrap(theme.warning, 'Keys: y once · a this chat · w this project · n deny · Ctrl+K search and actions')
+    : ansiWrap(theme.muted, 'Ctrl+K search and actions · Ctrl+R what you wrote · Shift+Tab autonomy · Ctrl+O fleet · /help');
   return `${ansiWrap(theme.border, '─'.repeat(width))}\n${bar}\n${hints}\n${ansiWrap(theme.border, '─'.repeat(width))}\n`;
 }
 
@@ -191,8 +191,8 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const border = ansiWrap(theme.warning, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`);
   const footer = ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`);
   const safeToolName = sanitizeDisplayText(approval.toolName);
-  const safeRiskClass = sanitizeDisplayText(approval.riskClass);
-  const headerLine = `│ ${ansiWrap(theme.warning, `[${safeRiskClass}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeRiskClass.length - 4)))}`;
+  const safeKind = sanitizeDisplayText(approvalKind(approval));
+  const headerLine = `│ ${ansiWrap(theme.warning, `[${safeKind}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeKind.length - 4)))}`;
   // A question card lists its first question; the next ones follow as each is answered.
   const question = approval.questions?.[0];
   const summaryWrapped = wrapApprovalTextLines(
@@ -223,21 +223,11 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   ]) {
     detailBlock += `${wrapApprovalTextLines(extra, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`;
   }
-  let networkBlock = '';
-  const destSuffix = approval.detectedDestinations && approval.detectedDestinations.length > 0
-    ? ` · Destinations: ${approval.detectedDestinations.join(', ')}`
+  const networkText = approvalNetworkText(approval);
+  const networkColor = approval.networkIsolated ? theme.accent : theme.warning;
+  const networkBlock = networkText
+    ? `${wrapApprovalTextLines(networkText, innerW, 4).lines.map((line) => `│ ${ansiWrap(networkColor, line)}`).join('\n')}\n`
     : '';
-  if (approval.networkIsolated) {
-    const netWrapped = wrapApprovalTextLines(`Network isolated by default${destSuffix}`, innerW, 4);
-    networkBlock = `${netWrapped.lines.map((line) => `│ ${ansiWrap(theme.accent, line)}`).join('\n')}\n`;
-  } else if (approval.networkIsolationUnavailable) {
-    const netWrapped = wrapApprovalTextLines(
-      `External agent / unconfined host — GoodVibes cannot isolate network for this command${destSuffix}`,
-      innerW,
-      4,
-    );
-    networkBlock = `${netWrapped.lines.map((line) => `│ ${ansiWrap(theme.warning, line)}`).join('\n')}\n`;
-  }
   const coversBlock = approval.covers
     ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
     : '';
@@ -245,11 +235,11 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const choices = approvalChoices(approval);
   const keys = question ? `│ ${questionHint}` : `│ ${[
     ...(choices.includes('once') ? [`[${ansiWrap(theme.success, 'y')}] ${onceLabel}`] : []),
-    ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] session`] : []),
-    ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] workspace`] : []),
+    ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] this chat`] : []),
+    ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] this project`] : []),
     ...(choices.includes('always') ? [`[${ansiWrap(theme.accent, 'A')}] always`] : []),
     `[${ansiWrap(theme.danger, 'n')}] deny`,
-  ].join('  ')}  (instant keypress)`;
+  ].join('  ')}`;
   return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;
 }
 
@@ -257,7 +247,7 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
 export function renderQueuedTray(items: readonly QueuedMessageRecord[], theme: TuiThemePalette = resolveTuiTheme()): string {
   if (items.length === 0) return '';
   const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${firstChars(sanitizeDisplayText(shownMessage(q)), 100)}`);
-  return `\n${ansiWrap(theme.accent, `▸ Queued Follow-Ups (${items.length})`)}\n${lines.join('\n')}\n`;
+  return `\n${ansiWrap(theme.accent, `▸ Waiting to Be Sent (${items.length})`)}\n${lines.join('\n')}\n`;
 }
 
 /** Lightweight linear-time ANSI syntax highlighter for fenced code lines (delegates to O(N) scanner). */
@@ -276,23 +266,23 @@ const printedRows = (rows: readonly MarkdownRow[]): string[] => rows.filter((r) 
 const rowsToText = (rows: readonly MarkdownRow[]): string => printedRows(rows).map((text) => `${text}\n`).join('');
 
 /** The columns a table may fill: all of the caller's, or the terminal's less the transcript's margins. */
-function getTableWidth(columns?: number): number {
+export function getTableWidth(columns?: number): number {
   return Math.max(20, columns ?? (process.stdout.columns ?? 80) - 4);
 }
 
 /** A run of `|…|` lines: a box once its header line is there, plain text until then. */
-function renderTableLines(rows: readonly string[], theme: TuiThemePalette, width: number, columns?: number): MarkdownRow[] {
+function renderTableLines(rows: readonly string[], theme: TuiThemePalette, width: number, columns?: number, repeatsHeader = false): MarkdownRow[] {
   return rows.length >= 2 && rows.some(isTableSeparator)
-    ? renderMarkdownTable(rows, theme, getTableWidth(columns))
+    ? renderMarkdownTable(rows, theme, getTableWidth(columns), repeatsHeader ? { repeatsHeader, whole: undefined } : undefined)
     : rows.map((r) => lineRow(formatMarkdownProseLine(r, theme, width)));
 }
 
 const codeRow = (row: ReplyCodeRow): MarkdownRow => ({ text: row.line.map((c) => c.char).join('').trimEnd(), code: row });
 
 /** Where code ends, in line with the times of tool calls. */
-const getCodeWidth = (columns?: number): number => getTableWidth(columns) - 1;
+export const getCodeWidth = (columns?: number): number => getTableWidth(columns) - 1;
 
-function codeLook(theme: TuiThemePalette, options?: RenderMarkdownOptions): CodeLook {
+export function codeLook(theme: TuiThemePalette, options?: RenderMarkdownOptions): CodeLook {
   return {
     tokens: getThemeTokens(theme),
     isLight: isLightTuiTheme(theme),
@@ -300,6 +290,9 @@ function codeLook(theme: TuiThemePalette, options?: RenderMarkdownOptions): Code
     highlighter: options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER,
   };
 }
+
+/** A longer Mermaid diagram shows as the text it is. */
+const MAX_DIAGRAM_LINES = 2_000;
 
 /** A whole block of code. `unfinished` code is about to change, so its colours are worked out the quick way. */
 function renderCodeBlock(
@@ -311,7 +304,7 @@ function renderCodeBlock(
   unfinished = false,
 ): MarkdownRow[] {
   const width = getTerminalWidth(columns);
-  const diagram = lang === 'mermaid' ? renderMermaidBlock(lines, Math.max(20, width - 2)) : null;
+  const diagram = lang === 'mermaid' && lines.length <= MAX_DIAGRAM_LINES ? renderMermaidBlock(lines, Math.max(20, width - 2)) : null;
   if (options?.isCodeOpen) {
     const look = codeLook(theme, options);
     const codeWidth = getCodeWidth(columns);
@@ -332,7 +325,7 @@ function renderCodeBlock(
   ];
 }
 
-function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, width: number): string {
+export function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, width: number): string {
   const safeRaw = stripAllAnsi(raw);
   const colorOn = Boolean(theme.accent);
   const headingMatch = /^(#{1,6})\s+(.*)$/.exec(safeRaw);
@@ -376,21 +369,17 @@ export function renderMarkdownRows(
   let inCodeFence = false;
   let codeLang = 'code';
   let codeBuf: string[] = [];
-  let codeBufChars = 0;
   let tableBuf: string[] = [];
-  let tableBufChars = 0;
 
   const flushTable = (): void => {
     if (tableBuf.length === 0) return;
     for (const row of renderTableLines(tableBuf, theme, width, columns)) rows.push(row);
     tableBuf = [];
-    tableBufChars = 0;
   };
 
   const flushCodeFence = (unfinished: boolean): void => {
     const source = codeBuf;
     codeBuf = [];
-    codeBufChars = 0;
     for (const row of renderCodeBlock(source, codeLang, theme, columns, options, unfinished)) rows.push(row);
   };
 
@@ -404,7 +393,6 @@ export function renderMarkdownRows(
         inCodeFence = true;
         codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
         codeBuf = [];
-        codeBufChars = 0;
       } else {
         inCodeFence = false;
         flushCodeFence(false);
@@ -412,18 +400,11 @@ export function renderMarkdownRows(
       continue;
     }
     if (inCodeFence) {
-      if (codeBuf.length < MAX_STREAM_BLOCK_LINES && codeBufChars + raw.length <= MAX_STREAM_BLOCK_CHARS) {
-        codeBuf.push(raw);
-        codeBufChars += raw.length;
-      }
+      codeBuf.push(raw);
       continue;
     }
     if (isTableRow(raw)) {
       tableBuf.push(raw);
-      tableBufChars += raw.length;
-      if (tableBuf.length >= MAX_STREAM_BLOCK_LINES || tableBufChars >= MAX_STREAM_BLOCK_CHARS) {
-        flushTable();
-      }
       continue;
     }
     flushTable();
@@ -474,8 +455,9 @@ export function renderMarkdownRows(
 }
 
 const MAX_STREAM_LINE_BUFFER_CHARS = 256 * 1024;
-const MAX_STREAM_BLOCK_LINES = 2000;
-const MAX_STREAM_BLOCK_CHARS = 512 * 1024;
+/** A table that gets longer than this while it arrives is drawn in parts, each under the header. */
+const MAX_TABLE_PART_LINES = 2000;
+const MAX_TABLE_PART_CHARS = 512 * 1024;
 
 /** Stateful line-buffered streaming ANSI Markdown renderer for live TUI turns. */
 export class StreamingMarkdownRenderer {
@@ -483,12 +465,12 @@ export class StreamingMarkdownRenderer {
   private inCodeFence = false;
   private codeLang = 'code';
   private codeBuf: string[] = [];
-  private codeBufChars = 0;
   private codeRowsDrawn = 0;
   private mermaidBuf: string[] = [];
-  private mermaidBufChars = 0;
   private tableBuf: string[] = [];
   private tableBufChars = 0;
+  /** The header of a table of which a part is drawn already. */
+  private tableHeader: readonly string[] | undefined;
   private pendingTable: {
     readonly source: readonly string[];
     readonly count: number;
@@ -510,11 +492,10 @@ export class StreamingMarkdownRenderer {
     this.inCodeFence = false;
     this.codeLang = 'code';
     this.codeBuf = [];
-    this.codeBufChars = 0;
     this.mermaidBuf = [];
-    this.mermaidBufChars = 0;
     this.tableBuf = [];
     this.tableBufChars = 0;
+    this.tableHeader = undefined;
     this.inlineImageCount = 0;
     this.inlineImageBytes = 0;
   }
@@ -529,11 +510,9 @@ export class StreamingMarkdownRenderer {
         this.inCodeFence = true;
         this.codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
         this.codeBuf = [];
-        this.codeBufChars = 0;
         this.codeRowsDrawn = 0;
         if (this.codeLang === 'mermaid') {
           this.mermaidBuf = [];
-          this.mermaidBufChars = 0;
           return prefix;
         }
         if (this.options?.isCodeOpen) return prefix;
@@ -543,16 +522,10 @@ export class StreamingMarkdownRenderer {
     }
     if (this.inCodeFence) {
       if (this.codeLang === 'mermaid') {
-        if (this.mermaidBuf.length < MAX_STREAM_BLOCK_LINES && this.mermaidBufChars + raw.length <= MAX_STREAM_BLOCK_CHARS) {
-          this.mermaidBuf.push(raw);
-          this.mermaidBufChars += raw.length;
-        }
+        this.mermaidBuf.push(raw);
         return [];
       }
-      if (this.codeBuf.length < MAX_STREAM_BLOCK_LINES && this.codeBufChars + raw.length <= MAX_STREAM_BLOCK_CHARS) {
-        this.codeBuf.push(raw);
-        this.codeBufChars += raw.length;
-      }
+      this.codeBuf.push(raw);
       if (this.options?.isCodeOpen) {
         const rows = paintReplyCodeLine(raw, this.codeBuf.length, this.codeLang, getCodeWidth(this.columns), codeLook(theme, this.options));
         this.codeRowsDrawn += rows.length;
@@ -566,10 +539,11 @@ export class StreamingMarkdownRenderer {
     if (isTableRow(raw)) {
       this.tableBuf.push(raw);
       this.tableBufChars += raw.length;
-      if (this.tableBuf.length >= MAX_STREAM_BLOCK_LINES || this.tableBufChars >= MAX_STREAM_BLOCK_CHARS) {
-        return this.flushTable(theme, width);
-      }
-      return [];
+      if (this.tableBuf.length < MAX_TABLE_PART_LINES && this.tableBufChars < MAX_TABLE_PART_CHARS) return [];
+      const header = this.tableHeader ?? this.tableBuf.slice(0, this.tableBuf.findIndex(isTableSeparator) + 1);
+      const rows = this.flushTable(theme, width);
+      this.tableHeader = header;
+      return rows;
     }
     const prefix = this.flushTable(theme, width);
     const imgMatch = DATA_IMAGE_RE.exec(sanitizeDisplayText(raw).trim());
@@ -612,9 +586,7 @@ export class StreamingMarkdownRenderer {
     const code = this.codeBuf;
     const mermaid = this.mermaidBuf;
     this.codeBuf = [];
-    this.codeBufChars = 0;
     this.mermaidBuf = [];
-    this.mermaidBufChars = 0;
     if (this.codeLang === 'mermaid') return renderCodeBlock(mermaid, 'mermaid', theme, this.columns, this.options);
     if (this.options?.isCodeOpen) {
       return code.length > 0 ? renderCodeBlock(code, this.codeLang, theme, this.columns, this.options).slice(this.codeRowsDrawn) : [];
@@ -625,11 +597,12 @@ export class StreamingMarkdownRenderer {
   }
 
   private flushTable(theme: TuiThemePalette, width: number): MarkdownRow[] {
-    if (this.tableBuf.length === 0) return [];
-    const rows = this.tableBuf;
+    const { tableHeader: header, tableBuf: rows } = this;
+    this.tableHeader = undefined;
+    if (rows.length === 0) return [];
     this.tableBuf = [];
     this.tableBufChars = 0;
-    return renderTableLines(rows, theme, width, this.columns);
+    return renderTableLines([...(header ?? []), ...rows], theme, width, this.columns, header !== undefined);
   }
 
   push(delta: string): string {
@@ -681,7 +654,8 @@ export class StreamingMarkdownRenderer {
     // Asked for on every frame; drawn again only when a row arrived or the look changed.
     if (last && last.source === this.tableBuf && last.count === this.tableBuf.length && last.look === look) return last.rows;
     // Its link comes once the table is whole.
-    const rows = renderTableLines(this.tableBuf, theme, getTerminalWidth(this.columns), this.columns).filter((r) => !r.opens);
+    const shown = [...(this.tableHeader ?? []), ...this.tableBuf];
+    const rows = renderTableLines(shown, theme, getTerminalWidth(this.columns), this.columns).filter((r) => !r.opens);
     this.pendingTable = { source: this.tableBuf, count: this.tableBuf.length, look, rows };
     return rows;
   }
@@ -711,11 +685,10 @@ export class StreamingMarkdownRenderer {
     if (this.inCodeFence && (this.codeLang !== 'mermaid' || this.mermaidBuf.length > 0)) output.push(...this.endCode(theme, width));
     this.inCodeFence = false;
     this.codeBuf = [];
-    this.codeBufChars = 0;
     this.mermaidBuf = [];
-    this.mermaidBufChars = 0;
     this.tableBuf = [];
     this.tableBufChars = 0;
+    this.tableHeader = undefined;
     return rowsToText(output);
   }
 }
@@ -737,7 +710,7 @@ export function renderAgentCockpitPane(
   const header = `${ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`)}\n`;
   const body = nodes.length === 0
     ? '│ No agent is at work.\n'
-    : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${sanitizeDisplayText(n.label)} [${sanitizeDisplayText(n.status)}] (${sanitizeDisplayText(n.driverId ?? n.kind)})`).join('\n') + '\n';
+    : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${sanitizeDisplayText(n.label)} [${sanitizeDisplayText(stateWords(n.status))}] (${sanitizeDisplayText(n.driverId ? nameOfProgram(n.driverId) : AGENT_WORDS[n.kind])})`).join('\n') + '\n';
   const approvals = extras?.approvals ?? [];
   const appBlock = approvals.length > 0
     ? `│ ${ansiWrap(theme.warning, `Waiting for your answer (${approvals.length}):`)} ${approvals.map((a) => `${sanitizeDisplayText(a.id)}:${sanitizeDisplayText(a.toolName)}`).join(', ')}\n`

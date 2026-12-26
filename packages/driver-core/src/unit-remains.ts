@@ -7,9 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { byProgram, endingGroups, endToldPrograms, processesOfGroups, programName, type SayWaiting } from '@goodvibes/sandbox';
-import { isInUnit } from './processes.ts';
-import { KILLED_MS, LOOK_AGAIN_MS, mayEnd } from './program-remains.ts';
+import { byProgram, endToldPrograms, finishingProcesses, isInUnit, mayEnd, programName, type SayWaiting } from '@goodvibes/sandbox';
+import { KILLED_MS, LOOK_AGAIN_MS } from './program-remains.ts';
 import { runCommand } from './run-command.ts';
 
 /**
@@ -133,9 +132,10 @@ export async function endRestOfUnit(unit: string, say?: SayWaiting, timeIsUp?: A
   if (process.platform !== 'linux' || !await isInUnit('self', unit)) return [];
   const { MainPID, KillMode, ExecStopPost, ControlGroup } = await propertiesOf(unit, ['MainPID', 'KillMode', 'ExecStopPost', 'ControlGroup']);
   if (!['0', String(process.pid)].includes(MainPID ?? '') || !ControlGroup || await letsRestGoOn(unit, KillMode, ExecStopPost)) return [];
-  // Many programs take being told twice as an order to drop everything.
-  const told = new Set([...(await processesOfGroups([...endingGroups()])).values()].flat());
-  signalAll((await processesIn(ControlGroup)).filter((pid) => !told.has(pid)), 'SIGTERM');
+  // Many programs take being told twice as an order to drop everything. The helper of a command pays no attention to it.
+  const all = await processesIn(ControlGroup);
+  const told = await finishingProcesses();
+  signalAll(all.filter((pid) => !told.has(pid)), 'SIGTERM');
   return endTold(() => processesIn(ControlGroup), say, timeIsUp);
 }
 

@@ -40,6 +40,7 @@ import {
   firstChars,
   isWaitRow,
   modelFailureNoteId,
+  RefusedError,
   ruleNoteId,
 } from '@goodvibes/contracts';
 import {
@@ -49,6 +50,7 @@ import {
   keptAnswerFor,
   modelFailureText,
   PolicyGate,
+  runsOnAnotherMachine,
   type KeptAnswer,
   type OwnerApproval,
   type RequestContext,
@@ -94,7 +96,7 @@ function answeredQuestions(
     const text = question.allowText || question.options.length === 0 ? answer?.text : undefined;
     const taken = { options, ...(text?.trim() ? { text } : {}) };
     const problem = answerProblem(question, taken);
-    if (problem) throw new Error(problem);
+    if (problem) throw new RefusedError('ANSWERS_WRONG', problem);
     return taken;
   });
 }
@@ -272,6 +274,8 @@ interface PendingApproval extends PendingApprovalFields {
 
 /** The title of a session nobody has named. */
 export const UNNAMED_SESSION = 'New chat';
+
+const STOPPED_BEFORE_ANSWER = 'The agent was stopped before you answered';
 
 export class SessionEngine {
   readonly sink: EventSink;
@@ -942,7 +946,7 @@ export class SessionEngine {
       ownTurn: storedOwnTurn(reason),
       position: last ? last.position + 1 : 0,
       createdAt: Date.now(),
-    });
+    }, request.attachments);
     return {};
   }
 
@@ -1060,7 +1064,7 @@ export class SessionEngine {
       const targetTurnId = active?.turnId ?? session.activeTurnId ?? activeSusp?.turnId;
       if (session.activeTurnId) this.steeredTurns.delete(session.activeTurnId);
       if (active) active.controller.abort();
-      this.denyPendingApprovalsForTurn(sessionId, undefined, 'Turn cancelled before approval');
+      this.denyPendingApprovalsForTurn(sessionId, undefined, STOPPED_BEFORE_ANSWER);
       this.sink.cancelActiveSuspensions(sessionId);
       for (const assistant of this.sink.listStreamingMessages(sessionId)) {
         if (assistant.role !== 'assistant') continue;
@@ -1081,7 +1085,7 @@ export class SessionEngine {
     }
     if (!session.activeTurnId) return false;
     const active = this.activeAbortControllers.get(sessionId);
-    if (active) { active.controller.abort(); this.denyPendingApprovalsForTurn(sessionId, active.turnId, 'Turn cancelled before approval'); return true; }
+    if (active) { active.controller.abort(); this.denyPendingApprovalsForTurn(sessionId, active.turnId, STOPPED_BEFORE_ANSWER); return true; }
     // If no live controller exists (e.g. recovered orphan turn), settle immediately across all branches.
     const assistant = this.sink.listStreamingMessages(sessionId).findLast((m) => m.turnId === session.activeTurnId && m.role === 'assistant');
     this.settleTurnCancelled(sessionId, session.activeTurnId, assistant?.id ?? randomUUID(), assistant?.content ?? '');
@@ -1098,7 +1102,7 @@ export class SessionEngine {
     const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? messageId ?? randomUUID();
     const driverId = ownTurn?.driverId ?? session.driverId;
     const assistantMessageId = randomUUID();
-    const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
+    const resolvedAttachments = attachments ?? ownTurn?.attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
     const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
     const options = written && written.driverId === session.driverId && written.model === session.model ? written.options : session.options;
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
@@ -1110,7 +1114,7 @@ export class SessionEngine {
       ...(activeBranchId ? { branchId: activeBranchId } : {}),
       role: 'user', content, driverId, deliveryState: 'sent',
       ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: [...resolvedAttachments] } : {}),
-      ...(ownTurn ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
+      ...(ownTurn && !ownTurn.isTyped ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       createdAt: now, updatedAt: now,
     };
     const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;
@@ -1560,7 +1564,7 @@ export class SessionEngine {
 
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
-    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval', true);
+    this.denyPendingApprovalsForTurn(sessionId, turnId, 'The agent finished without waiting for your answer', true);
     this.clearToolMetaForTurn(sessionId, turnId);
     if (this.pausedTurns.has(sessionId, turnId)) this.pausedTurns.take(sessionId);
     if (this.isSupersededTurn(sessionId, turnId)) return;
@@ -1572,7 +1576,7 @@ export class SessionEngine {
 
   settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
-    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn cancelled before approval');
+    this.denyPendingApprovalsForTurn(sessionId, turnId, STOPPED_BEFORE_ANSWER);
     this.clearToolMetaForTurn(sessionId, turnId);
     const isPaused = this.pausedTurns.has(sessionId, turnId);
     const isSteered = this.steeredTurns.delete(turnId) && !isPaused && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
@@ -1599,7 +1603,7 @@ export class SessionEngine {
       return;
     }
     this.abortAndClearControllerForTurn(sessionId, turnId);
-    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn failed before approval');
+    this.denyPendingApprovalsForTurn(sessionId, turnId, 'The agent ended with an error before you answered');
     this.clearToolMetaForTurn(sessionId, turnId);
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'error');
@@ -1918,8 +1922,10 @@ export class SessionEngine {
       };
     }
 
+    // On another machine there is no network that could be closed.
     const needsNetworkReview =
       !keepsNetwork
+      && !runsOnAnotherMachine(input.toolName)
       && (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
       && decision.isolateNetwork === true;
     const sess = this.sink.getSession(input.sessionId);
@@ -2100,7 +2106,7 @@ export class SessionEngine {
                   approval: {
                     ...approval,
                     status: 'denied',
-                    decisionReason: 'Turn cancelled before approval',
+                    decisionReason: STOPPED_BEFORE_ANSWER,
                     resolvedAt: Date.now(),
                   },
                 },
@@ -2172,7 +2178,7 @@ export class SessionEngine {
     const offered = pending?.scopes ?? ['once'];
     // An approval is never turned into a wider one than was asked for; the card stays open.
     if (effectiveApproved && !offered.includes(requestedScope) && !offered.includes('once')) {
-      throw new Error('This agent offers only a lasting approval.');
+      throw new RefusedError('ONLY_LASTING', 'This agent offers only a lasting approval.');
     }
     const answers = effectiveApproved && existing.questions
       ? answeredQuestions(existing.questions, options?.answers ?? [])
@@ -2720,7 +2726,7 @@ export class SessionEngine {
           this.computeOutboxBackoffMs(row.attempts),
         );
         if (outcome.status === 'pending') {
-          this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn attempt failed and will retry');
+          this.denyPendingApprovalsForTurn(sessionId, turnId, 'The agent starts again and asks anew if it needs to');
           this.sink.resetAssistantMessageForRetry(sessionId, turnId, userMessageId, assistantMessageId, current.driverId);
           this.scheduleNextOutboxWakeup();
           return;

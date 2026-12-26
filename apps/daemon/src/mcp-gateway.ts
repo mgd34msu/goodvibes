@@ -7,6 +7,7 @@ import {
   assertNoUnconsumedSecretRefs,
   mcpFiles,
   parseToolInput,
+  ResourceTooLargeError,
   toolFailureText,
   type McpReadResourceResult,
   type McpResourceContentItem,
@@ -86,11 +87,8 @@ export async function readBoundedMcpResource(input: {
   try {
     readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
   } catch (err) {
-    const msg = cleanText(err instanceof Error ? err.message : String(err));
-    if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
-      return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
-    }
-    return { ok: false, code: 'UPSTREAM_ERROR', message: msg };
+    if (err instanceof ResourceTooLargeError) return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
+    return { ok: false, code: 'UPSTREAM_ERROR', message: cleanText(err instanceof Error ? err.message : String(err)) };
   }
 
   let totalBytes = 0;
@@ -512,7 +510,8 @@ export class McpUpstreamGateway {
   ): Promise<Response> {
     const id = rpcReq.id ?? null;
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
-    await this.untilServerRuns(record.serverName, signal);
+    // Programs give up a server they cannot connect to soon. So a server that is busy or starts again keeps nobody from connecting.
+    if (method === 'tools/call' || method === 'resources/read') await this.untilServerRuns(record.serverName, signal);
     const entry = this.daemon.mcpClients.get(record.serverName);
     if (!entry) return jsonRpcError(id, -32000, `The MCP server "${record.serverName}" is not connected any more.`);
 
@@ -533,10 +532,7 @@ export class McpUpstreamGateway {
       const offered = new Set(entry.toolNames
         .filter((name) => !this.daemon.tools.get(name)?.isForPagesOnly)
         .map((name) => readToolNameSuffix(name, record.serverName)));
-      // A program that starts up doesn't wait for the calls of others.
-      const listed = await this.daemon.useMcpServer(record.serverName, (client) => client.listRawTools(), { signal, waits: false });
-      const rawTools = listed.filter((tool) => offered.has(tool.name));
-      const safeTools = rawTools.map((t) => ({
+      const safeTools = entry.client.getOfferedTools().filter((tool) => offered.has(tool.name)).map((t) => ({
         name: t.name,
         ...(t.title ? { title: t.title } : {}),
         ...(t.description ? { description: t.description } : {}),
@@ -1058,14 +1054,14 @@ export class McpUpstreamGateway {
       });
       if (!gate.allowed) {
         return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${gate.reason}` }, { status: 403 }),
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `This page may not be shown: ${gate.reason}` }, { status: 403 }),
         );
       }
       if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
         const rewrittenUri = gate.updatedInput['uri'];
         if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim().toLowerCase().startsWith('ui://')) {
           return helpers.withCors(
-            Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Invalid updatedInput uri for MCP App resource' }, { status: 400 }),
+            Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'A hook gave this page an address it can\'t load.' }, { status: 400 }),
           );
         }
         effectiveUri = rewrittenUri.trim();
@@ -1088,7 +1084,7 @@ export class McpUpstreamGateway {
       });
       if (decision.action !== 'allow') {
         return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${decision.reason}` }, { status: 403 }),
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `This page may not be shown: ${decision.reason}` }, { status: 403 }),
         );
       }
     }

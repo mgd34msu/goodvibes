@@ -27,7 +27,7 @@ import {
   removeMcpField,
   switchMcpSecret,
 } from '../mcp-form.ts';
-import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
+import { copyNotice, doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
@@ -492,7 +492,7 @@ export function handleModelModalKey(
       'providers',
       targetProv && targetProv !== 'multi' ? { initialQuery: targetProv } : undefined,
     ).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
     });
     return;
   }
@@ -556,7 +556,7 @@ export function handleModelModalKey(
     void setSessionModel(tui.client, { id: targetSessionId, driverId: 'native' }, chosen.model.id)
       .then(() => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`Model set to "${chosen.model.id}"`);
+        actions.setTransientStatus(`"${chosen.model.id}" answers from now on`);
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
@@ -675,9 +675,9 @@ export function handleProvidersModalKey(
       const toCopy = oi.kind === 'device-code' ? (oi.userCode ?? oi.verificationUri ?? '') : (oi.authorizationUrl ?? '');
       if (toCopy) {
         void copyToClipboard(toCopy, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-          .then(() => {
+          .then((outcome) => {
             if (tui.activeWorkspaceModal === wm) {
-              wm.statusNotice = doneNotice(oi.kind === 'device-code' ? `Copied the code ${toCopy}` : 'Copied the link');
+              wm.statusNotice = copyNotice(outcome, oi.kind === 'device-code' && oi.userCode ? `the code ${toCopy}` : 'the link');
               actions.renderNow();
             }
           })
@@ -895,7 +895,7 @@ export function handleProvidersModalKey(
   if (ev.ctrl && ev.name === 'o') {
     clearModalConfirm(wm);
     void actions.openWorkspaceModal('model', provider ? { initialQuery: provider.id } : undefined).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
     });
     return;
   }
@@ -963,7 +963,7 @@ export function handleProvidersModalKey(
       actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider);
     } else if (focused.localOnly) {
       void actions.openWorkspaceModal('model', { initialQuery: focused.id }).catch((err) => {
-        if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);
+        if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
       });
     } else {
       // Invalidate any in-flight OAuth start/poll and any concurrent openWorkspaceModal RPC before
@@ -1215,7 +1215,7 @@ export function handlePermissionsModalKey(
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = failure(err, 'Remove failed');
+            wm.statusNotice = failure(err, 'It could not be removed');
             actions.renderNow();
           }
         })

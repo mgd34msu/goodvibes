@@ -10,7 +10,7 @@
 import { NOTICES_ID, openDialog } from './modal-portal.ts';
 
 /** Where a click only puts the cursor. */
-const FIELD = 'textarea, [contenteditable="true"], input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="file"], [type="range"], [type="color"], [type="hidden"])';
+export const FIELD = 'textarea, [contenteditable="true"], input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="file"], [type="range"], [type="color"], [type="hidden"])';
 const CONTROL = `button, a[href], summary, select, label, input:not([type="hidden"]), [role="button"], [role="switch"], [role="tab"], ${FIELD}`;
 /** What comes up by itself, over the page or in the middle of it. */
 const COMES_UP = '[role="dialog"], [role="alertdialog"], [role="alert"]';
@@ -18,6 +18,8 @@ const COMES_UP = '[role="dialog"], [role="alertdialog"], [role="alert"]';
 const CHAT = '.gv-chat-scroll';
 /** What has more entries than this is a list, and most of them are out of view. */
 const MANY = 50;
+/** A list of thousands has its entries in these. */
+const LIST_PART = '.gv-list-part';
 /** Nobody sees something new, decides and presses within this time. */
 const NOT_SEEN_MS = 400;
 /** What changes this soon after a press comes of it. */
@@ -83,7 +85,7 @@ function* entriesInView(list: Element): Iterable<Element> {
 }
 
 /** The first chat in a part of the page, or the first entry that shows that there is a long list. */
-const firstLong = (part: Element): Element | null => part.querySelector(`${CHAT}, :nth-child(${MANY + 1})`);
+const firstLong = (part: Element): Element | null => part.querySelector(`${CHAT}, ${LIST_PART}, :nth-child(${MANY + 1})`);
 
 /** The controls in view, except those in a chat. `long` is given when it is known already: it takes the longest to find. */
 function* controlsIn(part: Element, long = firstLong(part)): Iterable<Element> {
@@ -91,7 +93,7 @@ function* controlsIn(part: Element, long = firstLong(part)): Iterable<Element> {
   if (part.matches(CONTROL)) yield part;
   if (!long) {
     yield* part.querySelectorAll(CONTROL);
-  } else if (part.childElementCount > MANY) {
+  } else if (part.childElementCount > MANY || (long.parentElement === part && long.matches(LIST_PART))) {
     for (const entry of entriesInView(part)) yield* controlsIn(entry);
   } else {
     let isBefore = true;

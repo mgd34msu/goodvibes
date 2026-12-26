@@ -1,0 +1,43 @@
+/** A code or key that is there only now: its text, its picture to scan where it has one, and the ways to copy and hide it. */
+import { useEffect } from 'react';
+import { safeCopyText } from '../lib/safe-browser.ts';
+import type { Notify } from '../lib/use-client-calls.ts';
+import { useStableCallback } from '../lib/use-paged-list.ts';
+
+export const SHOWN_MS = 5 * 60_000;
+
+export function ShownOnce({ text, picture, onHide, onNotify }: {
+  readonly text: string;
+  /** As SVG. */
+  readonly picture?: string | undefined;
+  /** Comes by itself after five minutes. */
+  readonly onHide: () => void;
+  readonly onNotify: Notify;
+}) {
+  const hide = useStableCallback(onHide);
+  useEffect(() => {
+    const timer = setTimeout(hide, SHOWN_MS);
+    return () => clearTimeout(timer);
+  }, [text, hide]);
+
+  const copy = async (): Promise<void> => {
+    const isCopied = await safeCopyText(text);
+    onNotify(isCopied ? 'Copied.' : "This browser didn't copy it. Select it and copy it by hand.", isCopied ? 'success' : 'error');
+  };
+  return (
+    <div className="gv-dest-stack" style={{ gap: 6 }}>
+      {picture && (
+        <img
+          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(picture)}`}
+          alt="The code as a picture to scan"
+          style={{ width: 180, height: 180, borderRadius: 8, background: '#fff', padding: 6, alignSelf: 'center' }}
+        />
+      )}
+      <pre className="gv-code" style={{ fontSize: 11, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{text}</pre>
+      <div className="gv-row">
+        <button type="button" className="gv-btn" onClick={() => void copy()}>Copy</button>
+        <button type="button" className="gv-btn" onClick={() => onHide()}>Hide it</button>
+      </div>
+    </div>
+  );
+}

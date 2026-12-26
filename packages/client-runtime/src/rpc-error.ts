@@ -1,4 +1,4 @@
-import { firstChars } from '@goodvibes/contracts';
+import { firstChars, type RefusalCode } from '@goodvibes/contracts';
 import { NOT_REACHED, STOPPING_CODE } from './not-reached.ts';
 import { relayBase64UrlEncode } from './relay-client.ts';
 
@@ -41,6 +41,21 @@ export class GoodVibesRpcError extends Error {
     if (fields.allowCredentialIds !== undefined) this.allowCredentialIds = fields.allowCredentialIds;
     if (fields.details !== undefined) this.details = fields.details;
   }
+}
+
+const codeOf = (err: unknown): unknown => (err !== null && typeof err === 'object' && 'code' in err ? err.code : undefined);
+
+export const isRefused = (err: unknown, code: RefusalCode): boolean => codeOf(err) === code;
+
+/** What `isRefused` goes by, to be kept when the error is gone. A newer service may give one that isn't in the list. */
+export const refusalOf = (err: unknown): RefusalCode | undefined => codeOf(err) as RefusalCode | undefined;
+
+/** The service has no such call: the module that brings it is off, or that GoodVibes is older than what is asked of it. */
+export function isUnknownMethod(err: unknown): boolean {
+  const code = codeOf(err);
+  return code === undefined
+    ? /unknown (?:rpc|method)|method not found/i.test(err instanceof Error ? err.message : String(err))
+    : code === 'METHOD_NOT_FOUND';
 }
 
 /** A key for one piece of work, so that sending it again after a broken connection does not do it twice. */

@@ -1,4 +1,4 @@
-import { GoodVibesClient, type ClientAccess } from '@goodvibes/client-runtime';
+import { GoodVibesClient, nameOfProgram, type ClientAccess } from '@goodvibes/client-runtime';
 import { connectOrFail } from '@goodvibes/client-runtime/hosts';
 import type {
   AutonomyLevel,
@@ -118,7 +118,7 @@ export async function handleDaemonRelayAndGuards(input: {
   if (parsed.sshTarget) {
     if (parsed.driver && parsed.driver !== 'native') {
       return emitUsageError(
-        `--ssh requires the "native" driver (got "${parsed.driver}"). External CLI harnesses run tools locally and cannot execute over SSH.`,
+        `--ssh works only with GoodVibes' own agent. ${nameOfProgram(parsed.driver)} would work on this computer.`,
         parsed.output,
         out,
         errOut,
@@ -129,7 +129,7 @@ export async function handleDaemonRelayAndGuards(input: {
     );
     if (invalidDriverConfig) {
       return emitUsageError(
-        `Refused -c "${invalidDriverConfig.key}" while --ssh is active: only the "native" driver can execute tools over SSH (external CLI harnesses cannot execute over SSH).`,
+        `--ssh works only with GoodVibes' own agent. Leave out -c "${invalidDriverConfig.key}": another program would work on this computer.`,
         parsed.output,
         out,
         errOut,
@@ -140,7 +140,7 @@ export async function handleDaemonRelayAndGuards(input: {
     );
     if (invalidModulesConfig) {
       return emitUsageError(
-        `Refused -c "${invalidModulesConfig.key}" while --ssh is active: opt-in modules run locally and cannot be enabled under remote-only SSH isolation.`,
+        `Modules run on this computer, so none can be switched on with --ssh. Leave out -c "${invalidModulesConfig.key}".`,
         parsed.output,
         out,
         errOut,

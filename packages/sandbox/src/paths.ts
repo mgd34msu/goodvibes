@@ -1,7 +1,7 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { browserFoldersIn } from './browser-folders.ts';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { browserFoldersIn, isThere } from './browser-folders.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
@@ -30,9 +30,13 @@ function splitPathForWalk(rawAbs: string): { readonly root: string; readonly seg
   return { root: '/', segments: rest.split('/').filter(Boolean) };
 }
 
+/** With the code the system itself gives for it. */
+export const tooManyLinks = (path: string): Error =>
+  Object.assign(new Error(`Too many symlink hops while resolving "${path}"`), { code: 'ELOOP' });
+
 export function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
-    throw new Error(`Too many symlink hops while resolving "${p}"`);
+    throw tooManyLinks(p);
   }
   // Prepare raw absolute path WITHOUT lexically collapsing `..` before OS symlink resolution.
   let rawAbs: string;
@@ -92,7 +96,7 @@ export function resolveRealOrParent(p: string, hops = 0): string {
     if (st && st.isSymbolicLink()) {
       hopCount += 1;
       if (hopCount > 32) {
-        throw new Error(`Too many symlink hops while resolving "${p}"`);
+        throw tooManyLinks(p);
       }
       const linkTarget = readlinkSync(nextCandidate);
       const tail = remaining.slice(head);
@@ -144,6 +148,26 @@ export function isCaseInsensitivePlatform(): boolean {
   return process.platform === 'darwin' || process.platform === 'win32';
 }
 
+/** Signs that can't be seen. Older disks of a Mac leave them out of a name. */
+const UNSEEN = '\\u200c-\\u200f\\u202a-\\u202e\\u206a-\\u206f\\ufeff';
+/** Those, and what the disk of a Mac takes for plain letters: `ß` for `ss`, `ſ` for `s`, the sign for kelvin for `k`, `ﬁ` for `fi`. */
+const FOR_LETTERS = new RegExp(`[${UNSEEN}\\u00df\\u017f\\u1e9e\\u212a\\ufb00-\\ufb06]`, 'g');
+const ASCII = /^[\x00-\x7f]*$/;
+
+const withoutUnseen = (text: string): string => text.replace(new RegExp(`[${UNSEEN}]`, 'g'), '');
+/** Some letters only have the same small ones once they were made large. */
+const inSmallLetters = (text: string): string => withoutUnseen(text).toLowerCase().toUpperCase().toLowerCase();
+
+/** A path as it is compared by a disk that takes `A` and `a` for the same, and an `é` whether it is one sign or two. */
+const inOneSpelling = (path: string): string => (ASCII.test(path) ? path.toLowerCase() : inSmallLetters(path.normalize('NFD')));
+
+/** In lower case, and where the disk may take more letters for the same, all of these in one spelling. */
+export const foldCase = (text: string): string => (isCaseInsensitivePlatform() ? inOneSpelling(text) : text.toLowerCase());
+
+/** A text in which names of files are looked for: with the plain letters for which the disk may take other signs. */
+export const inPlainLetters = (text: string): string =>
+  (!isCaseInsensitivePlatform() || ASCII.test(text) ? text : text.replace(FOR_LETTERS, (sign) => inSmallLetters(sign)));
+
 function stripTrailingSeparators(p: string): string {
   if (p.length <= 1 || !(p.endsWith('/') || p.endsWith('\\'))) return p;
   if (/^[a-zA-Z]:[\\/]+$/.test(p)) {
@@ -154,7 +178,7 @@ function stripTrailingSeparators(p: string): string {
 
 export function normalizePathForCompare(p: string, caseInsensitive = isCaseInsensitivePlatform()): string {
   const norm = stripTrailingSeparators(p);
-  return caseInsensitive ? norm.toLowerCase() : norm;
+  return caseInsensitive ? inOneSpelling(norm) : norm;
 }
 
 export function isPathEqual(a: string, b: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
@@ -509,6 +533,25 @@ function resolveEntry(realFolder: string, name: string): string {
   } catch {
     return resolveRealOrParent(path);
   }
+}
+
+/** `resolveRealOrParent` for many paths, most of which are in the same few folders: each folder is looked at once. */
+export function realPathsOf(paths: readonly string[]): readonly string[] {
+  const known = new Map<string, string>();
+  const isMissing = new Map<string, boolean>();
+  const look = (path: string): string => {
+    let real = known.get(path);
+    if (real !== undefined) return real;
+    const above = dirname(path);
+    if (above === path) return path;
+    const folder = look(above);
+    const isGone = isMissing.get(above) ?? !existsSync(folder);
+    isMissing.set(above, isGone);
+    real = isGone ? join(folder, basename(path)) : resolveEntry(folder, basename(path));
+    known.set(path, real);
+    return real;
+  };
+  return paths.map(look);
 }
 
 /** Return canonical GoodVibes product home roots (`~/.goodvibes`, `~/.goodvibes/v3`, `~/.goodvibes/v4`, `~/.goodvibes/next`, and custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME`) resolved through symlinks. */
@@ -1058,6 +1101,29 @@ export function closedInHome(home: string): readonly string[] {
   return [...CLOSED_HOME_SUBPATHS, ...browserFoldersIn(home)];
 }
 
+/**
+ * Where browsers would keep their data that this person hasn't used yet, by its real path. One can be installed while a command
+ * runs, and what the command puts there before that would be used by it.
+ */
+export function browsersToCome(home: string, system: 'macos' | 'linux'): string[] {
+  if (home === '') return [];
+  const isMoved = ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'CHROME_CONFIG_HOME'].some((name) => process.env[name]);
+  const places = [
+    ...browserFoldersIn(home, '', system).map((path) => `${home}/${path}`),
+    ...(isMoved ? collectRelocatedSensitiveEnvPaths(home, process.env, system).map(({ path }) => path) : []),
+  ];
+  // Many are in one folder, so what leads there is only looked at once.
+  const real = new Map<string, string>();
+  return places.flatMap((path) => {
+    const cut = path.lastIndexOf('/');
+    const folder = path.slice(0, cut);
+    let itsReal = real.get(folder);
+    if (itsReal === undefined) real.set(folder, itsReal = resolveRealOrParent(folder));
+    const place = `${itsReal}${path.slice(cut)}`;
+    return isThere(place) ? [] : [place];
+  });
+}
+
 export const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
   '.bun',
   '.cargo/bin',
@@ -1187,10 +1253,12 @@ const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
  * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
  * `AZURE_CONFIG_DIR`, `CHROME_USER_DATA_DIR`, `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
  * `XDG_CACHE_HOME`, `CARGO_HOME`, `ZDOTDIR`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
+ * `allBrowsersOf`: see `browserFoldersIn`.
  */
 export function collectRelocatedSensitiveEnvPaths(
   homeDir: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  allBrowsersOf?: 'macos' | 'linux',
 ): RelocatedSensitiveEntry[] {
   const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
   const lexHome = homeDir ? resolve(homeDir) : '';
@@ -1258,7 +1326,7 @@ export function collectRelocatedSensitiveEnvPaths(
     [xdgData, '.local/share'],
     [resolveEnvTarget(env['XDG_CACHE_HOME']), '.cache'],
   ] as const) {
-    if (folder) for (const browser of browserFoldersIn(folder, usual)) add(join(folder, browser), 'dir');
+    if (folder) for (const browser of browserFoldersIn(folder, usual, allBrowsersOf)) add(join(folder, browser), 'dir');
   }
   const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
   if (cargoHome) {

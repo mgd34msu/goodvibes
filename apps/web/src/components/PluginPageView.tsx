@@ -31,7 +31,7 @@ export function PluginPageView(props: PluginPageViewProps) {
   } = props;
 
   const isConnected = client !== null && state.connection === 'connected';
-  const { panels, openKey, panel, remade, isLoading, error, runningActionId, refresh, invoke } = usePluginPanels({
+  const { panels, openKey, panel, remade, isLoading, error, runningActionId, refresh, loadMoreRows, invoke } = usePluginPanels({
     client,
     isShown: isConnected,
     wantedKey: activePluginPageKey,
@@ -55,11 +55,11 @@ export function PluginPageView(props: PluginPageViewProps) {
   }, [client]);
 
   return (
-    <section className="gv-dest-view" data-plugin-page-view="true" aria-label="Plugin Pages">
-      <div className="gv-dest-stack" style={{ padding: 16, maxWidth: 1120, margin: '0 auto', width: '100%' }}>
+    <section className="gv-dest-root" data-plugin-page-view="true" aria-label="Pages of Plugins">
+      <div className="gv-dest-stack">
         <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>Plugin Pages</h2>
+            <h2 style={{ margin: 0, fontSize: 18 }}>Pages of Plugins</h2>
             <div className="gv-muted" style={{ fontSize: 12 }}>
               Sandboxed plugin full-page surfaces (<code>#/plugins/&lt;pluginId&gt;:&lt;panelId&gt;</code>)
             </div>
@@ -67,7 +67,7 @@ export function PluginPageView(props: PluginPageViewProps) {
           <div className="gv-row" style={{ gap: 8 }}>
             {panels !== undefined && panels.length > 0 && (
               <select
-                aria-label="Select plugin page"
+                aria-label="Page"
                 className="gv-select"
                 value={openKey}
                 onChange={(e) => onSelectPluginPageKey(e.target.value)}
@@ -130,6 +130,7 @@ export function PluginPageView(props: PluginPageViewProps) {
               invokingActionId={runningActionId}
               onInvokeAction={invoke}
               onRequestDangerAction={setConfirmDanger}
+              onMoreRows={loadMoreRows}
             />
           </Suspense>
         )}
@@ -137,9 +138,9 @@ export function PluginPageView(props: PluginPageViewProps) {
 
       <ConfirmDialog
         open={confirmDanger !== null}
-        title="Run Destructive Plugin Action?"
-        message={`Execute destructive plugin action "${confirmDanger?.label ?? ''}" in panel "${confirmDanger?.panelId ?? ''}"?`}
-        confirmLabel={confirmDanger?.label ?? 'Run Action'}
+        title={`${confirmDanger?.label ?? 'Run it'}?`}
+        message="The plugin says that this may delete or change something for good."
+        confirmLabel={confirmDanger?.label ?? 'Run it'}
         danger
         onCancel={() => setConfirmDanger(null)}
         onConfirm={() => {

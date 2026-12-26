@@ -105,6 +105,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Forges & issue trackers
   { key: 'GITHUB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
   { key: 'GH_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
+  { key: 'GITHUB_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github sends the GitHub token only to this server.' },
   { key: 'GITHUB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures.' },
   { key: 'github.webhookSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures (dotted alias).' },
   { key: 'GITLAB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-gitlab creates/reads MRs.' },
@@ -134,6 +135,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'GMAIL_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email accesses Gmail API.' },
   { key: 'CALDAV_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs CalDAV calendars.' },
   { key: 'GOOGLE_CALENDAR_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs Google Calendar.' },
+  { key: 'homeassistant.address', match: 'exact', scope: 'daemon-needed', why: 'Address that mod-homeassistant sends its token to, saved in one write with it.' },
   { key: 'HOME_ASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
   { key: 'HOMEASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Home Assistant long-lived access token alias.' },
   { key: 'HA_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
@@ -153,6 +155,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'GOODVIBES_CLOUDFLARE_WORKER_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Worker client token stored in vault by mod-cloudflare.' },
   { key: 'GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Worker operator token stored in vault by mod-cloudflare.' },
   { key: 'GOODVIBES_CLUSTER_GROUP_MATERIAL', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon encrypted cluster group symmetric keys and node private keys stored in vault by mod-cluster.' },
+  { key: 'GOODVIBES_CLUSTER_FAREWELLS', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Private key of a machine that has left its group, kept until the others have heard of it, stored in vault by mod-cluster.' },
   { key: 'GOODVIBES_CLUSTER_JOIN_REQUEST', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Private keys of a machine that has asked to join a group and is not in it yet, stored in vault by mod-cluster.' },
   { key: 'GOODVIBES_RELAY_IDENTITY', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent P-256 static E2EE relay identity private JWK in mod-remote-access.' },
   { key: 'push.vapid.keypair', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent VAPID P-256 signing keypair for RFC 8292 Web Push notifications in mod-remote-access.' },

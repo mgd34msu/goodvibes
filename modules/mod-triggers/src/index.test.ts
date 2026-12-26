@@ -101,7 +101,7 @@ describe('mod-triggers', () => {
       expect(firings[0]?.observationSample).toContain(customSecret);
 
       const sw = eng.createStreamWatcher({ id: 'sw_secret', eventType: 'stream.log' });
-      const pushed = eng.pushStreamChunk(sw.id, `line with ${customSecret}\n`, 20_000);
+      const pushed = await eng.pushStreamChunk(sw.id, `line with ${customSecret}\n`, { now: 20_000 });
       expect(pushed.events).toHaveLength(1);
       expect(pushed.events[0]!.line).toBe(`line with ${customSecret}`);
     } finally {

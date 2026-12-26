@@ -26,6 +26,7 @@ import { isSearching, readMoreFound, searchMessages, shownSessions } from '../fo
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
+import { openChat } from '../open-chat.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -453,7 +454,7 @@ export function handleThemeModalKey(
     if (chosen) {
       actions.setThemeId(chosen.id);
       void tui.client.call('settings.set', { key: 'display.theme', value: chosen.id }).catch(() => {});
-      actions.setTransientStatus(`Theme set to "${chosen.name}"`);
+      actions.setTransientStatus(`Theme: ${chosen.name}`);
     }
   }
   return;
@@ -470,22 +471,7 @@ export function goToListedChat(
     return;
   }
   actions.closeModal(null);
-  const hostGen = tui.hostGen;
-  const switchGen = ++tui.sessionSwitchGen;
-  const isPast = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen;
-  void tui.client.loadSessionDetail(chat.id).then((detail) => {
-    if (isPast()) return;
-    if (tui.deps.sshActive && (!detail?.session || detail.session.driverId !== 'native')) {
-      actions.setTransientStatus(PROGRAM_OVER_SSH);
-      return;
-    }
-    tui.activeModeOverride = undefined;
-    actions.setSessionId(chat.id);
-    actions.setTransientStatus(`Switched to "${chat.title}"`);
-  }).catch((err) => {
-    if (isPast()) return;
-    actions.setTransientStatus(`"${chat.title}" could not be opened: ${err instanceof Error ? err.message : String(err)}`);
-  });
+  void openChat(tui, actions, chat);
 }
 
 export function handleSessionsModalKey(
@@ -910,7 +896,7 @@ export function handleOnboardingModalKey(
 
     if (saveTasks.length === 0) {
       actions.closeModal(null);
-      actions.setTransientStatus('No onboarding changes to save');
+      actions.setTransientStatus('Nothing was changed');
       return;
     }
 

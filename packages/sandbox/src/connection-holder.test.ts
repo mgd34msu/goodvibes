@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { areHeldByUser, currentMarking, markWhatIsStarted, type ProcessFacts } from './connection-holder.ts';
+import { currentMarking, holdersOf, markWhatIsStarted, type ProcessFacts } from './connection-holder.ts';
 import { isUsersConnection } from './holder-thread.ts';
 import type { AskedConnection } from './holder-worker-entry.ts';
 import { ownLoopbackPeerSockets } from './loopback-peer.ts';
@@ -50,7 +50,11 @@ test('only a program that the service did not start is one of the user', async (
     const sockets = ownLoopbackPeerSockets(before.remoteAddress, before.remotePort, port);
     // On macOS the look goes by the parents, so there the service is another process here.
     const service = process.platform === 'darwin' ? other.pid : process.pid;
-    expect(areHeldByUser([{ sockets, terminals: [] }, { sockets: [], terminals: [] }], { marking: currentMarking(), service })).toEqual([true, false]);
+    expect(holdersOf([{ sockets, terminals: [] }, { sockets: [], terminals: [] }], { marking: currentMarking(), service }).holders).toEqual(['users', 'none']);
+    if (process.platform === 'linux') {
+      const inParts = [0, 1, 2].flatMap((at) => holdersOf([{ sockets, terminals: [] }], { marking: currentMarking(), part: { at, of: 3 } }).holders);
+      expect(inParts.sort()).toEqual(['none', 'none', 'users']);
+    }
   } finally {
     other.kill('SIGKILL');
   }
@@ -83,13 +87,13 @@ test('macOS: the numbers of the jobs tell what the service has started', () => {
     [502, process('firefox', 500, 5n)],
     [503, process('curl', 1, 5n)],
   ]);
-  const areUsers = (pids: readonly (number | undefined)[], service = 100): boolean[] => areHeldByUser(
+  const areUsers = (pids: readonly (number | undefined)[], service = 100): boolean[] => holdersOf(
     pids.map((ownerPid) => ({
       sockets: [{ family: 'ipv4', localAddress: '127.0.0.1', localPort: 1, remoteAddress: '127.0.0.1', remotePort: 2, state: 'ESTABLISHED', ownerPid }],
       terminals: [103],
     })),
     { marking: null, service, darwinProcess: (pid) => processes.get(pid) ?? null },
-  );
+  ).holders.map((holder) => holder === 'users');
   expect(areUsers([200, 103, 104])).toEqual([true, true, true]);
   expect(areUsers([100, 101, 102, 300, 400, 999, undefined])).toEqual(Array<boolean>(7).fill(false));
   expect(areUsers([502, 503], 501)).toEqual([true, false]);

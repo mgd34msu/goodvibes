@@ -114,8 +114,8 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
     const outList: string[] = [];
     await skillsCmd.run(['list'], makeSlashCtx(client, outList));
     const listText = outList.join('');
-    expect(listText).toContain('ws-deploy [approved, enabled]');
-    expect(listText).toContain('db-draft [draft, disabled]');
+    expect(listText).toContain('ws-deploy [approved, on]');
+    expect(listText).toContain('db-draft [draft, off]');
 
     // read passes allowUnapproved: true so disabled/draft skills can be inspected
     const outRead: string[] = [];
@@ -136,10 +136,10 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
     expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'ws-deploy' && c.params['enabled'] === false)).toBe(true);
 
     const govText = outGov.join('');
-    expect(govText).toContain('Updated skill db-draft [approved, disabled].');
-    expect(govText).toContain('Updated skill db-draft [approved, enabled].');
-    expect(govText).toContain('Updated skill ws-deploy [rejected, enabled].');
-    expect(govText).toContain('Updated skill ws-deploy [rejected, disabled].');
+    expect(govText).toContain('db-draft: approved, switched off.');
+    expect(govText).toContain('db-draft: approved, switched on.');
+    expect(govText).toContain('ws-deploy: rejected, switched on.');
+    expect(govText).toContain('ws-deploy: rejected, switched off.');
 
     // Missing <id> prints usage without calling RPC
     const callsBefore = client.calls.length;
@@ -278,7 +278,7 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       ctrl!.feedInput('/skills\r');
       await flushMicrotasks();
       const initialScreen = gridText(ctrl!);
-      expect(initialScreen).toContain('Filter skills');
+      expect(initialScreen).toContain('Search skills');
       expect(initialScreen).toContain('Draft Ops');
       expect(initialScreen).toContain('draft-ops, all projects');
       expect(initialScreen).toContain('Status: draft, off');

@@ -4,7 +4,6 @@ import {
   ExternalLink,
   FolderOpen,
   GitBranch,
-  GitPullRequest,
   History,
   Monitor,
   Plus,
@@ -17,10 +16,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AGENT_WORDS,
   describeLeftAlone,
   elsewhereLine,
   fleetNodeStatus,
+  nameOfProgram,
   newIdempotencyKey,
+  stateWords,
   type ClientRuntimeState,
   type GoodVibesClient,
   type RestoreAnswer,
@@ -31,6 +33,7 @@ import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import {
@@ -43,15 +46,13 @@ import {
   type PreviewTunnelClientHandle,
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
-import type { WhyRead } from '../lib/readings.ts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
-import { useForgeList } from '../lib/use-forge-list.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
-import { ForgeListRows } from './ForgeListRows.tsx';
+import { ForgeCards } from './ForgeCards.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -95,16 +96,6 @@ interface WorktreeView {
   readonly isMain: boolean;
 }
 
-interface PullRequestView {
-  readonly number: number;
-  readonly title: string;
-  readonly state: string;
-  readonly url: string;
-  readonly headBranch?: string;
-}
-
-const pullRequestNumber = (pr: PullRequestView): number => pr.number;
-
 interface PtyTabEntry {
   readonly ptyId: string;
   readonly label: string;
@@ -113,6 +104,7 @@ interface PtyTabEntry {
 
 export function InspectorPanels(props: {
   readonly client: GoodVibesClient;
+  readonly hostId?: string | undefined;
   readonly state: ClientRuntimeState;
   readonly activeTab: InspectorTab;
   readonly onSelectTab: (tab: InspectorTab) => void;
@@ -132,6 +124,7 @@ export function InspectorPanels(props: {
 }) {
   const {
     client,
+    hostId = 'default',
     state,
     activeTab,
     onSelectTab,
@@ -176,7 +169,6 @@ export function InspectorPanels(props: {
   const [gitChangesError, setGitChangesError] = useState('');
   const [diffMode, setDiffMode] = useState<'head' | 'unstaged' | 'staged'>('head');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
-  const pullRequests = useForgeList<PullRequestView>(pullRequestNumber, client, activeCwd);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
@@ -190,21 +182,9 @@ export function InspectorPanels(props: {
   const savingCheckpointRef = useRef(false);
   const [creatingWorktree, setCreatingWorktree] = useState(false);
   const creatingWorktreeRef = useRef(false);
-  const [creatingPr, setCreatingPr] = useState(false);
-  const creatingPrRef = useRef(false);
   const [newBranch, setNewBranch] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
   const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
-  const [ghRepo, setGhRepo] = useState('');
-  const [prTitle, setPrTitle] = useState('');
-  const [prHead, setPrHead] = useState('');
-  const [prBase, setPrBase] = useState('main');
-  const [prReviewNumber, setPrReviewNumber] = useState('');
-  const [prReviewEvent, setPrReviewEvent] = useState<'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'>('COMMENT');
-  const [prReviewBody, setPrReviewBody] = useState('');
-  const [submittingPrReview, setSubmittingPrReview] = useState(false);
-  const submittingPrReviewRef = useRef(false);
-  const [ghChecks, setGhChecks] = useState<Array<{ name: string; status: string; conclusion?: string }>>([]);
   const [branchCompareOpen, setBranchCompareOpen] = useState(false);
 
   // Multi-tab PTY terminal state
@@ -217,12 +197,13 @@ export function InspectorPanels(props: {
   const [confirmKillPty, setConfirmKillPty] = useState<{ readonly ptyId: string; readonly label: string } | null>(null);
 
   // Live Preview state
+  const [look, setLook] = useState<'running' | 'done' | 'failed'>('running');
+  const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [tunnelState, setTunnelState] = useState<PreviewTunnelState | 'idle'>('idle');
-  const [tunnelUrl, setTunnelUrl] = useState<string>('');
   const [tunnelPort, setTunnelPort] = useState<number | null>(null);
   const [tunnelBytesRx, setTunnelBytesRx] = useState(0);
   const [tunnelProbeExcerpt, setTunnelProbeExcerpt] = useState('');
@@ -247,7 +228,6 @@ export function InspectorPanels(props: {
       handle.close(1000, 'Closed by inspector');
     }
     setTunnelState('idle');
-    setTunnelUrl('');
     setTunnelPort(null);
     setTunnelBytesRx(0);
     setTunnelProbeExcerpt('');
@@ -259,8 +239,6 @@ export function InspectorPanels(props: {
   const activeClientRef = useRef<GoodVibesClient>(client);
   activeClientRef.current = client;
   const panelHostGenRef = useRef(0);
-  const createPrGenRef = useRef(0);
-  const ghChecksReqGenRef = useRef(0);
   const clientHostKeyRef = useRef<{ client: GoodVibesClient; key: number }>({ client, key: 0 });
   if (clientHostKeyRef.current.client !== client) {
     clientHostKeyRef.current = { client, key: clientHostKeyRef.current.key + 1 };
@@ -276,8 +254,6 @@ export function InspectorPanels(props: {
       mountedRef.current = false;
       panelHostGenRef.current += 1;
       gitReqGenRef.current += 1;
-      createPrGenRef.current += 1;
-      ghChecksReqGenRef.current += 1;
     };
   }, []);
 
@@ -309,20 +285,11 @@ export function InspectorPanels(props: {
       setSavingCheckpoint(false);
       creatingWorktreeRef.current = false;
       setCreatingWorktree(false);
-      creatingPrRef.current = false;
-      setCreatingPr(false);
-      submittingPrReviewRef.current = false;
-      setSubmittingPrReview(false);
-      setPrReviewNumber('');
-      setPrReviewBody('');
       gitReqGenRef.current += 1;
-      createPrGenRef.current += 1;
-      ghChecksReqGenRef.current += 1;
       setGitStatus(null);
       setGitChanges(null);
       setGitChangesError('');
       setWorktrees([]);
-      setGhChecks([]);
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
       setConfirmRemoveWorktree(null);
@@ -340,14 +307,6 @@ export function InspectorPanels(props: {
     if (prevCwdRef.current !== activeCwd) {
       prevCwdRef.current = activeCwd;
       gitReqGenRef.current += 1;
-      createPrGenRef.current += 1;
-      ghChecksReqGenRef.current += 1;
-      creatingPrRef.current = false;
-      setCreatingPr(false);
-      submittingPrReviewRef.current = false;
-      setSubmittingPrReview(false);
-      setPrReviewNumber('');
-      setPrReviewBody('');
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
       setConfirmRemoveWorktree(null);
@@ -356,20 +315,12 @@ export function InspectorPanels(props: {
       setGitChanges(null);
       setGitChangesError('');
       setWorktrees([]);
-      setGhChecks([]);
     }
   }, [activeCwd]);
 
   useEffect(() => {
     setConfirmPluginAction(null);
   }, [selectedPluginPanelKey]);
-
-  const loadPullRequests = (owner: string, repo: string, onError: (err: unknown) => void, why?: WhyRead): Promise<void> => (
-    pullRequests.load(async (from, cursor) => {
-      const res = await from.call<{ pullRequests?: readonly PullRequestView[]; nextCursor?: string }>('github.pr.list', { owner, repo, cursor });
-      return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
-    }, onError, why)
-  );
 
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     const reqCwd = activeCwd;
@@ -441,6 +392,23 @@ export function InspectorPanels(props: {
       gitReqGenRef.current += 1;
     };
   }, [activeTab, activeCwd, state.connection, client]);
+
+  /** Looks for dev servers. Those found come with the state. */
+  const lookForServers = useCallback(async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
+    const isLast = ++lookRef.current;
+    setLook('running');
+    let ended: typeof look = 'failed';
+    try {
+      await from.call('preview.scan', {});
+      ended = 'done';
+    } finally {
+      if (isLast === lookRef.current) setLook(ended);
+    }
+  }, []);
+  useEffect(() => {
+    // Opening the page doesn't ask for a passkey, the page says then that it hasn't looked. "Look Again" asks for it.
+    if (activeTab === 'preview' && state.connection === 'connected') void lookForServers(unwrapStepUpRawClient(client)).catch(() => {});
+  }, [activeTab, client, lookForServers, state.connection]);
 
   const pluginPanels = usePluginPanels({
     client,
@@ -565,7 +533,7 @@ export function InspectorPanels(props: {
         if (!isCurrentHost(reqClient, reqHostGen)) return;
         await refreshGitRef.current();
         if (!isCurrentHost(reqClient, reqHostGen)) return;
-        onNotifyRef.current(`Staged hunk in ${filePath}`, 'info');
+        onNotifyRef.current(`Staged this part of ${filePath}`, 'info');
       } catch (err) {
         if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
           onNotifyRef.current(errMsg(err), 'error');
@@ -584,7 +552,7 @@ export function InspectorPanels(props: {
         if (!isCurrentHost(reqClient, reqHostGen)) return;
         await refreshGitRef.current();
         if (!isCurrentHost(reqClient, reqHostGen)) return;
-        onNotifyRef.current(`Unstaged hunk in ${filePath}`, 'info');
+        onNotifyRef.current(`Unstaged this part of ${filePath}`, 'info');
       } catch (err) {
         if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
           onNotifyRef.current(errMsg(err), 'error');
@@ -603,7 +571,6 @@ export function InspectorPanels(props: {
     onSendToChatRef.current?.(
       `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${comment}`,
     );
-    onNotifyRef.current(`Sent review comment for ${filePath}:${hunk.newStart}`, 'success');
   }, []);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
@@ -635,7 +602,7 @@ export function InspectorPanels(props: {
     const gen = ++tunnelGenRef.current;
     const daemonBaseUrl = resolveDaemonBaseUrlForPreviewTunnel(reqClient);
     if (!daemonBaseUrl) {
-      const msg = 'Direct WebSocket preview tunnel is unavailable over E2EE Relay; previews are loaded through the encrypted relay HTTP proxy instead.';
+      const msg = "Over a relay the port can't be checked. The preview itself comes over the relay.";
       setTunnelError(msg);
       onNotify(msg, 'info');
       return;
@@ -649,7 +616,6 @@ export function InspectorPanels(props: {
       return;
     }
     setTunnelState('connecting');
-    setTunnelUrl(wsUrl);
     setTunnelPort(currentPreviewTarget.port);
     setTunnelBytesRx(0);
     setTunnelProbeExcerpt('');
@@ -667,7 +633,7 @@ export function InspectorPanels(props: {
           onOpen: () => {
             if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
             setTunnelState('open');
-            onNotify(`Opened preview tunnel to ${currentPreviewTarget.host}:${currentPreviewTarget.port}`, 'success');
+            onNotify(`${currentPreviewTarget.host}:${currentPreviewTarget.port} can be reached`, 'success');
           },
           onData: (chunk) => {
             if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
@@ -687,7 +653,7 @@ export function InspectorPanels(props: {
             tunnelHandleRef.current = null;
             setTunnelState('closed');
             if (code !== 1000 && reason) {
-              setTunnelError(`Tunnel closed (${code}): ${reason}`);
+              setTunnelError(`The connection was closed: ${reason} (${code})`);
             }
           },
         },
@@ -735,17 +701,6 @@ export function InspectorPanels(props: {
     }
   };
 
-  const isPtyAlreadyGoneError = (err: unknown): boolean => {
-    if (isRpcNotFound(err)) return false;
-    const rec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
-    const code = typeof rec?.['code'] === 'string' ? rec['code'].toUpperCase() : '';
-    if (code === 'PTY_NOT_FOUND' || code === 'NOT_FOUND') return true;
-    const status = typeof rec?.['status'] === 'number' ? rec['status'] : undefined;
-    const msg = errMsg(err).toLowerCase();
-    if (status === 404 && !msg.includes('method not found') && !msg.includes('unknown rpc')) return true;
-    return /\b(?:pty|terminal)\b.*\b(?:not found|does not exist|already exited|already closed)\b|\bno such pty\b/.test(msg);
-  };
-
   const killPtyTab = async (id: string): Promise<void> => {
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
@@ -753,12 +708,8 @@ export function InspectorPanels(props: {
       await reqClient.call('pty.kill', { ptyId: id });
     } catch (err) {
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (!isPtyAlreadyGoneError(err)) {
-        if (!isStepUpCancelledError(err)) {
-          notifyRpcErr(err);
-        }
-        return;
-      }
+      if (!isStepUpCancelledError(err)) notifyRpcErr(err);
+      return;
     }
     if (!isCurrentHost(reqClient, reqHostGen)) return;
     const fallbackId = ptyTabsRef.current.find((t) => t.ptyId !== id)?.ptyId ?? null;
@@ -767,7 +718,7 @@ export function InspectorPanels(props: {
   };
 
   return (
-    <aside className="gv-inspector" aria-label="Developer Cockpit">
+    <aside className="gv-inspector" aria-label="Side panel">
       <div className="gv-tabs-bar">
         <div className="gv-tabs">
           {(['fleet', 'git', 'terminal', 'preview', 'plugins', 'ops'] as const).map((tab) => (
@@ -791,7 +742,7 @@ export function InspectorPanels(props: {
             </button>
           ))}
         </div>
-        <button type="button" className="gv-icon-btn" title="Close inspector" aria-label="Close inspector" onClick={onClose}>
+        <button type="button" className="gv-icon-btn" title="Close the side panel" aria-label="Close the side panel" onClick={onClose}>
           <X size={15} />
         </button>
       </div>
@@ -800,7 +751,7 @@ export function InspectorPanels(props: {
         {activeTab === 'fleet' && (
           <>
             <div className="gv-row-between">
-              <strong>Agent &amp; Harness Fleet</strong>
+              <strong>Agents at Work</strong>
               <label className="gv-check-label">
                 <input
                   type="checkbox"
@@ -813,7 +764,7 @@ export function InspectorPanels(props: {
 
             {visibleFleet.length === 0 ? (
               <div className="gv-card gv-muted">
-                No active subagents or open external harnesses. Always-on background services are hidden by default.
+                No agent is working.{showBgServices ? '' : ' What GoodVibes itself runs in the background is behind “Background services”.'}
               </div>
             ) : (
               (() => {
@@ -848,14 +799,14 @@ export function InspectorPanels(props: {
                       <div className="gv-row" style={{ gap: 4 }}>
                         {node.hostNodeId && (
                           <span className="gv-pill" data-remote-node={node.hostNodeId}>
-                            remote: {node.hostNodeId}
+                            on {node.hostNodeId}
                           </span>
                         )}
-                        <span className="gv-pill">{fleetNodeStatus(state, node)}</span>
+                        <span className="gv-pill">{stateWords(fleetNodeStatus(state, node))}</span>
                       </div>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12 }}>
-                      {node.kind}{node.driverId ? ` · ${node.driverId}` : ''}{node.remoteSessionId ? ` · remote ${node.remoteSessionId.slice(0, 8)}` : ''}
+                      {AGENT_WORDS[node.kind]}{node.driverId ? ` · ${nameOfProgram(node.driverId)}` : ''}
                     </div>
                     {node.sessionId && elsewhereLine(state, node.sessionId) && (
                       <div role="status" style={{ fontSize: 12 }}>{elsewhereLine(state, node.sessionId)}</div>
@@ -867,7 +818,7 @@ export function InspectorPanels(props: {
                           className="gv-btn"
                           onClick={() => onSelectSession(node.sessionId!)}
                         >
-                          Open Session
+                          Open Chat
                         </button>
                       )}
                       {/* A program started elsewhere is only watched: nothing here can pause or stop it. */}
@@ -961,8 +912,10 @@ export function InspectorPanels(props: {
                         className="gv-row"
                         onSubmit={(e) => {
                           e.preventDefault();
-                          const steerText = (fleetSteerById[node.id] ?? '').trim();
+                          const written = fleetSteerById[node.id] ?? '';
+                          const steerText = written.trim();
                           if (!steerText || steeringNodeIdsRef.current.has(node.id)) return;
+                          const emptied = emptiedSince();
                           const reqClient = client;
                           const reqHostGen = panelHostGenRef.current;
                           const targetNodeId = node.id;
@@ -975,8 +928,8 @@ export function InspectorPanels(props: {
                             : reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText }, sendKey)
                           ).then(() => {
                               if (isCurrentHost(reqClient, reqHostGen)) {
-                                setFleetSteerById((p) => ({ ...p, [targetNodeId]: '' }));
-                                onNotify(`Steered ${targetLabel}`, 'info');
+                                setFleetSteerById((p) => ({ ...p, [targetNodeId]: emptied(written)(p[targetNodeId] ?? '') }));
+                                onNotify(`Sent to ${targetLabel}`, 'info');
                               }
                             })
                             .catch((err) => {
@@ -997,12 +950,13 @@ export function InspectorPanels(props: {
                         <input
                           className="gv-input"
                           style={{ flex: 1, fontSize: 12 }}
-                          placeholder="Steer active subagent..."
+                          aria-label={`Message to ${node.label}`}
+                          placeholder="Tell this agent something now"
                           value={fleetSteerById[node.id] ?? ''}
                           onChange={(e) => setFleetSteerById((p) => ({ ...p, [node.id]: e.target.value }))}
                         />
                         <button type="submit" className="gv-btn" disabled={Boolean(steeringNodeIds[node.id]) || !(fleetSteerById[node.id] ?? '').trim()}>
-                          {steeringNodeIds[node.id] ? 'Steering…' : 'Steer'}
+                          {steeringNodeIds[node.id] ? 'Sending…' : 'Send Now'}
                         </button>
                       </form>
                     )}
@@ -1084,6 +1038,7 @@ export function InspectorPanels(props: {
                       : undefined;
                     spawningDelegateRef.current = true;
                     setSpawningDelegate(true);
+                    const emptied = emptiedSince();
                     try {
                       await reqClient.call('delegate.spawn', {
                         projectId: activeProjectId,
@@ -1095,11 +1050,11 @@ export function InspectorPanels(props: {
                         ...(placement ? { placement } : {}),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setDelegateTitle('');
-                      setDelegatePrompt('');
-                      setDelegateTargetNodeId('');
-                      setDelegateRequiredCaps('');
-                      setDelegateFallbackLocal(true);
+                      setDelegateTitle(emptied(delegateTitle));
+                      setDelegatePrompt(emptied(delegatePrompt));
+                      setDelegateTargetNodeId(emptied(delegateTargetNodeId));
+                      setDelegateRequiredCaps(emptied(delegateRequiredCaps));
+                      setDelegateFallbackLocal((now) => now || now === delegateFallbackLocal);
                       onNotify('Subagent spawned in Fleet', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1147,7 +1102,7 @@ export function InspectorPanels(props: {
                         turnNumber: checkpoints.length + 1,
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify('Hidden Git checkpoint saved', 'success');
+                      onNotify('Checkpoint saved', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -1188,7 +1143,7 @@ export function InspectorPanels(props: {
             {/* Parsed Diff Multibuffer */}
             <div className="gv-card">
               <div className="gv-row-between">
-                <strong>Diff Multibuffer ({changedFiles.length} files)</strong>
+                <strong>Changed Files{gitChanges ? ` (${changedFiles.length.toLocaleString()})` : ''}</strong>
                 <div className="gv-row" style={{ gap: 4 }}>
                   {(['head', 'unstaged', 'staged'] as const).map((m) => (
                     <button
@@ -1207,7 +1162,7 @@ export function InspectorPanels(props: {
                 <div className="gv-muted" style={{ fontSize: 12 }}>
                   {gitChanges === null
                     ? gitChangesError || 'Loading changes…'
-                    : gitChanges.mode === 'staged' ? 'No staged changes.' : gitChanges.mode === 'unstaged' ? 'No unstaged changes.' : 'Working tree clean.'}
+                    : gitChanges.mode === 'staged' ? 'Nothing is staged.' : gitChanges.mode === 'unstaged' ? 'All changes are staged.' : 'Nothing was changed since the last commit.'}
                 </div>
               ) : (
                 changedFiles.slice(0, drawnFiles).map((changed) => {
@@ -1250,15 +1205,15 @@ export function InspectorPanels(props: {
                     <strong>{wt.branch}</strong> {wt.isMain ? '(main)' : ''} · <code>{wt.path}</code>
                   </span>
                   <div className="gv-row" style={{ gap: 4 }}>
-                    {isDesktopShell() && activeCwd && (
+                    {isDesktopShell() && (
                       <button
                         type="button"
                         className="gv-icon-btn"
-                        title="Reveal in folder"
-                        aria-label={`Reveal worktree ${wt.branch} in folder`}
+                        title="Show in the file manager"
+                        aria-label={`Show the worktree ${wt.branch} in the file manager`}
                         onClick={() => {
-                          void revealInFileManager(wt.path, activeCwd).then((ok) => {
-                            if (!ok) onNotify('Path is outside the active workspace root', 'error');
+                          void revealInFileManager(wt.path, wt.path).then((ok) => {
+                            if (!ok) onNotify('This folder is not on this computer', 'error');
                           });
                         }}
                       >
@@ -1283,7 +1238,8 @@ export function InspectorPanels(props: {
                 <input
                   className="gv-input"
                   style={{ flex: 1 }}
-                  placeholder="feat/new-branch"
+                  aria-label="Name of the new branch"
+                  placeholder="New branch, such as fix/login"
                   value={newBranch}
                   onChange={(e) => setNewBranch(e.target.value)}
                 />
@@ -1299,13 +1255,14 @@ export function InspectorPanels(props: {
                     const reqCwd = activeCwd;
                     creatingWorktreeRef.current = true;
                     setCreatingWorktree(true);
+                    const emptied = emptiedSince();
                     try {
                       await reqClient.call('git.worktree.create', { repoRoot: reqCwd, branchName: safe });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setNewBranch('');
+                      setNewBranch(emptied(newBranch));
                       await refreshGit();
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(`Created worktree ${safe}`, 'success');
+                      onNotify(`The worktree ${safe} was made`, 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       notifyRpcErr(err);
@@ -1325,12 +1282,11 @@ export function InspectorPanels(props: {
             {/* Hidden Checkpoints */}
             {checkpoints.length > 0 && (
               <div className="gv-card">
-                <strong>Hidden Checkpoints ({checkpoints.length})</strong>
+                <strong>Checkpoints of This Chat ({checkpoints.length})</strong>
                 {checkpoints.map((cp) => (
                   <div key={cp.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
                     <span className="gv-row-wrap" style={{ gap: 4 }}>
                       <span>{cp.label} · <code>{cp.commitSha.slice(0, 8)}</code></span>
-                      {cp.groupId && <span className="gv-pill">group:{cp.groupId.slice(0, 8)}</span>}
                       {cp.repoPath && <span className="gv-pill gv-mono">{cp.repoPath}</span>}
                     </span>
                     <button
@@ -1343,223 +1299,21 @@ export function InspectorPanels(props: {
                         }
                       }}
                     >
-                      Restore
+                      Go Back to It
                     </button>
                   </div>
                 ))}
               </div>
             )}
 
-            {/* GitHub PRs */}
-            <div className="gv-card">
-              <div className="gv-row-between">
-                <strong><GitPullRequest size={13} /> GitHub PRs</strong>
-                <div className="gv-row">
-                  <input
-                    className="gv-input"
-                    style={{ width: 145 }}
-                    placeholder="owner/repo"
-                    value={ghRepo}
-                    onChange={(e) => setGhRepo(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={async () => {
-                      const [owner, repo] = ghRepo.trim().split('/');
-                      if (!owner || !repo) return;
-                      await loadPullRequests(owner, repo, notifyRpcErr);
-                    }}
-                  >
-                    Load
-                  </button>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={async () => {
-                      const [owner, repo] = ghRepo.trim().split('/');
-                      if (!owner || !repo) return;
-                      const reqClient = client;
-                      const reqHostGen = panelHostGenRef.current;
-                      const reqCwd = activeCwd;
-                      const reqChecksGen = ++ghChecksReqGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ checks: typeof ghChecks }>('github.checks', {
-                          owner,
-                          repo,
-                          ref: gitStatus?.branch || 'HEAD',
-                        });
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
-                        setGhChecks(res.checks ?? []);
-                        onNotify(`Loaded ${(res.checks ?? []).length} CI check(s)`, 'info');
-                      } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
-                        notifyRpcErr(err);
-                      }
-                    }}
-                  >
-                    Checks
-                  </button>
-                </div>
-              </div>
-              <div className="gv-row-wrap">
-                <input className="gv-input" style={{ flex: 1, minWidth: 120 }} placeholder="PR title..." value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
-                <input className="gv-input" style={{ width: 95 }} placeholder="head" value={prHead} onChange={(e) => setPrHead(e.target.value)} />
-                <input className="gv-input" style={{ width: 70 }} placeholder="base" value={prBase} onChange={(e) => setPrBase(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={creatingPr || !ghRepo.includes('/') || !prTitle.trim()}
-                  onClick={async () => {
-                    if (creatingPrRef.current) return;
-                    const [owner, repo] = ghRepo.trim().split('/');
-                    if (!owner || !repo) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    const reqCwd = activeCwd;
-                    const reqCreateGen = ++createPrGenRef.current;
-                    creatingPrRef.current = true;
-                    setCreatingPr(true);
-                    try {
-                      await reqClient.call('github.pr.create', {
-                        owner,
-                        repo,
-                        title: prTitle.trim(),
-                        head: prHead.trim() || gitStatus?.branch || 'HEAD',
-                        base: prBase.trim() || 'main',
-                      });
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
-                      setPrTitle('');
-                      onNotify('Created GitHub pull request', 'success');
-                      // The pull request is there: its notice stays, also when the list does not load.
-                      await loadPullRequests(owner, repo, () => undefined, { isChanged: true });
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
-                      notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd && createPrGenRef.current === reqCreateGen) {
-                        creatingPrRef.current = false;
-                        setCreatingPr(false);
-                      }
-                    }
-                  }}
-                >
-                  {creatingPr ? 'Creating…' : 'Create PR'}
-                </button>
-              </div>
-              {ghChecks.length > 0 && (
-                <div className="gv-row-wrap" style={{ fontSize: 11 }}>
-                  {ghChecks.map((c, idx) => (
-                    <span key={idx} className={`gv-pill ${c.conclusion === 'success' ? 'gv-pill-ok' : ''}`}>
-                      {c.name}: {c.conclusion ?? c.status}
-                    </span>
-                  ))}
-                </div>
-              )}
-              <ForgeListRows list={pullRequests} noun="pull requests">
-                {(pr) => (
-                  <div className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span>#{pr.number} {pr.title}</span>
-                    <div className="gv-row" style={{ gap: 4 }}>
-                      <button
-                        type="button"
-                        className="gv-btn"
-                        style={{ fontSize: 11, padding: '2px 6px' }}
-                        aria-label={`Select PR #${pr.number} for review`}
-                        onClick={() => setPrReviewNumber(String(pr.number))}
-                      >
-                        Review
-                      </button>
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        aria-label={`Open pull request #${pr.number}`}
-                        title={`Open pull request #${pr.number}`}
-                        onClick={() => void openExternalUrl(pr.url)}
-                      >
-                        <ExternalLink size={12} />
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </ForgeListRows>
-              <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }} data-testid="github-pr-review-form">
-                <div className="gv-section-label">Submit PR Review</div>
-                <div className="gv-row-wrap" style={{ gap: 6 }}>
-                  <input
-                    className="gv-input"
-                    type="number"
-                    min={1}
-                    style={{ width: 84 }}
-                    aria-label="PR number for review"
-                    placeholder="PR #"
-                    value={prReviewNumber}
-                    onChange={(e) => setPrReviewNumber(e.target.value)}
-                  />
-                  <select
-                    className="gv-select"
-                    aria-label="PR review verdict"
-                    value={prReviewEvent}
-                    onChange={(e) => setPrReviewEvent(e.target.value as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT')}
-                  >
-                    <option value="APPROVE">APPROVE</option>
-                    <option value="REQUEST_CHANGES">REQUEST_CHANGES</option>
-                    <option value="COMMENT">COMMENT</option>
-                  </select>
-                </div>
-                <textarea
-                  className="gv-input"
-                  rows={2}
-                  aria-label="PR review body"
-                  placeholder="Review summary / feedback..."
-                  value={prReviewBody}
-                  onChange={(e) => setPrReviewBody(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={
-                    submittingPrReview
-                    || !ghRepo.includes('/')
-                    || !Number.isInteger(Number(prReviewNumber))
-                    || Number(prReviewNumber) <= 0
-                  }
-                  onClick={async () => {
-                    if (submittingPrReviewRef.current) return;
-                    const [owner, repo] = ghRepo.trim().split('/');
-                    const prNum = Number(prReviewNumber);
-                    if (!owner || !repo || !Number.isInteger(prNum) || prNum <= 0) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    const reqCwd = activeCwd;
-                    submittingPrReviewRef.current = true;
-                    setSubmittingPrReview(true);
-                    try {
-                      await reqClient.call('github.pr.review', {
-                        owner,
-                        repo,
-                        number: prNum,
-                        event: prReviewEvent,
-                        body: prReviewBody,
-                      });
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
-                      setPrReviewBody('');
-                      onNotify(`Submitted ${prReviewEvent} review on PR #${prNum}`, 'success');
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
-                      notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd) {
-                        submittingPrReviewRef.current = false;
-                        setSubmittingPrReview(false);
-                      }
-                    }
-                  }}
-                >
-                  {submittingPrReview ? 'Submitting…' : 'Submit PR Review'}
-                </button>
-              </div>
-            </div>
+            <ForgeCards
+              client={client}
+              isConnected={state.connection === 'connected'}
+              hostId={hostId}
+              cwd={activeCwd}
+              changes={gitStatus?.branch}
+              onNotify={onNotify}
+            />
           </>
         )}
 
@@ -1567,7 +1321,7 @@ export function InspectorPanels(props: {
           <>
             <div className="gv-row-wrap">
               <button type="button" className="gv-btn gv-btn-accent" disabled={creatingPty} onClick={() => void createPtyTab()}>
-                <TerminalIcon size={13} /> {creatingPty ? 'Opening…' : 'New Tab'}
+                <TerminalIcon size={13} /> {creatingPty ? 'Opening…' : 'New Terminal'}
               </button>
               {ptyTabs.map((t) => (
                 <button
@@ -1582,7 +1336,7 @@ export function InspectorPanels(props: {
             </div>
 
             {activePtyId && !hostChangedSinceEffect ? (
-              <Suspense fallback={<div className="gv-lazy-fallback">Loading VT100 terminal…</div>}>
+              <Suspense fallback={<div className="gv-lazy-fallback">Loading the terminal…</div>}>
                 <XtermTerminal
                   key={`${clientHostKey}:${activePtyId}`}
                   client={client}
@@ -1598,7 +1352,7 @@ export function InspectorPanels(props: {
               </Suspense>
             ) : (
               <div className="gv-card gv-muted">
-                Click &ldquo;New Tab&rdquo; to open a real VT100 kernel PTY terminal (supports interactive apps like vim, htop, and less).
+                No terminal is open. &ldquo;New Terminal&rdquo; opens one in the folder of this project.
               </div>
             )}
           </>
@@ -1607,15 +1361,15 @@ export function InspectorPanels(props: {
         {activeTab === 'preview' && (
           <>
             <div className="gv-row-between">
-              <strong>Live Preview</strong>
+              <strong>Preview</strong>
               <div className="gv-row">
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Desktop viewport" aria-label="Desktop viewport" onClick={() => setViewportMode('desktop')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Full width" aria-label="Full width" onClick={() => setViewportMode('desktop')}>
                   <Monitor size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Tablet viewport" aria-label="Tablet viewport" onClick={() => setViewportMode('tablet')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Width of a tablet" aria-label="Width of a tablet" onClick={() => setViewportMode('tablet')}>
                   <Tablet size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Mobile viewport" aria-label="Mobile viewport" onClick={() => setViewportMode('mobile')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Width of a phone" aria-label="Width of a phone" onClick={() => setViewportMode('mobile')}>
                   <Smartphone size={14} />
                 </button>
                 <button
@@ -1624,26 +1378,30 @@ export function InspectorPanels(props: {
                   onClick={() => {
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
-                    void reqClient.call('preview.scan', {}).catch((e) => {
+                    void lookForServers(reqClient).catch((e: unknown) => {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
                     });
                   }}
                 >
-                  Scan Ports
+                  Look Again
                 </button>
               </div>
             </div>
 
             {safePreviews.length === 0 ? (
               <div className="gv-card gv-muted">
-                No local dev servers detected yet. Start Vite/Next/Bun dev server and click Scan Ports.
+                {state.connection !== 'connected' ? 'Not connected. Dev servers are shown as soon as the connection is there.'
+                  : look === 'running' ? 'Looking for dev servers…'
+                    : look === 'failed' ? 'GoodVibes hasn’t looked for dev servers. Press “Look Again”.'
+                      : 'No dev server runs at the moment. Start one, then press “Look Again”.'}
               </div>
             ) : (
               <>
-                <div className="gv-row">
+                <div className="gv-row-wrap">
                   <select
                     className="gv-select"
-                    style={{ flex: 1 }}
+                    style={{ flex: '1 1 160px', minWidth: 0 }}
+                    aria-label="Dev server"
                     value={currentPreview?.url ?? ''}
                     onChange={(e) => {
                       setSelectedPreviewUrl(e.target.value);
@@ -1658,7 +1416,7 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className={`gv-btn ${tunnelState === 'open' || tunnelState === 'connecting' ? 'gv-btn-accent' : ''}`}
-                      title="Open WebSocket PreviewTunnel diagnostic probe to daemon loopback port"
+                      title="Checks whether GoodVibes gets through to this port, for when the preview stays empty"
                       onClick={() => {
                         if (tunnelState === 'open' || tunnelState === 'connecting') {
                           closePreviewTunnel();
@@ -1667,13 +1425,14 @@ export function InspectorPanels(props: {
                         }
                       }}
                     >
-                      <Radio size={13} /> {tunnelState === 'open' || tunnelState === 'connecting' ? 'Close Tunnel' : 'Tunnel Probe'}
+                      <Radio size={13} /> {tunnelState === 'open' || tunnelState === 'connecting' ? 'End the Check' : 'Check the Port'}
                     </button>
                   )}
                   <button
                     type="button"
                     className="gv-icon-btn"
-                    title="Reload preview"
+                    title="Load the page again"
+                    aria-label="Load the page again"
                     onClick={() => setPreviewNonce((n) => n + 1)}
                   >
                     <RefreshCw size={14} />
@@ -1682,7 +1441,8 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className="gv-icon-btn"
-                      title={resolvedPreview?.tunneled ? 'Open proxied preview in external browser' : 'Open in external browser'}
+                      title="Open in the browser"
+                      aria-label="Open in the browser"
                       onClick={() => void openExternalUrl(externalPreviewUrl)}
                     >
                       <ExternalLink size={14} />
@@ -1702,25 +1462,22 @@ export function InspectorPanels(props: {
                         <button
                           type="button"
                           className="gv-btn"
-                          title="Open in dedicated native Desktop Preview Window"
                           onClick={() => {
                             void openDesktopPreviewWindow(currentPreview.url, currentPreview.title).then((ok) => {
                               if (ok) {
                                 setPreviewWindowOpen(true);
-                                onNotify(`Opened preview window for ${currentPreview.title}`, 'success');
                               } else {
-                                onNotify('Could not open native preview window (loopback URL required)', 'error');
+                                onNotify('The window could not be opened', 'error');
                               }
                             });
                           }}
                         >
-                          <AppWindow size={13} /> Open in Preview Window
+                          <AppWindow size={13} /> Open in Its Own Window
                         </button>
                         {previewWindowOpen && (
                           <button
                             type="button"
                             className="gv-btn"
-                            title="Close dedicated Desktop Preview Window"
                             onClick={() => {
                               void closeDesktopPreviewWindow().then(() => {
                                 setPreviewWindowOpen(false);
@@ -1736,27 +1493,19 @@ export function InspectorPanels(props: {
                 </div>
                 {isRelayedPreview && (
                   <div className="gv-card" data-preview-relay-mode="true" style={{ fontSize: 12 }}>
-                    <div className="gv-row-between">
-                      <span><strong>E2EE Relay Preview</strong> · <code>{resolvedPreview?.relayPath ?? '/api/preview/http'}</code></span>
-                      <span className="gv-pill gv-pill-ok">relay-fetch</span>
-                    </div>
+                    The page comes over the relay, encrypted on the way.
                   </div>
                 )}
                 {tunnelState !== 'idle' && (
                   <div className="gv-card" data-preview-tunnel-state={tunnelState} style={{ fontSize: 12 }}>
                     <div className="gv-row-between">
                       <span>
-                        <strong>PreviewTunnel</strong> · <code>127.0.0.1:{tunnelPort ?? currentPreviewTarget?.port}</code>
+                        <strong>Port {tunnelPort ?? currentPreviewTarget?.port}</strong>
                       </span>
                       <span className={`gv-pill ${tunnelState === 'open' ? 'gv-pill-ok' : tunnelState === 'closed' ? 'gv-pill-warn' : ''}`}>
-                        {tunnelState}
+                        {tunnelState === 'open' ? 'can be reached' : tunnelState === 'connecting' ? 'checking…' : 'no connection'}
                       </span>
                     </div>
-                    {tunnelUrl && (
-                      <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>
-                        {tunnelUrl}
-                      </div>
-                    )}
                     <div className="gv-row-between" style={{ fontSize: 11 }}>
                       <span className="gv-muted">Received: {tunnelBytesRx.toLocaleString()} bytes</span>
                       <div className="gv-row" style={{ gap: 6 }}>
@@ -1769,7 +1518,7 @@ export function InspectorPanels(props: {
                             tunnelHandleRef.current?.probeHttp('/');
                           }}
                         >
-                          HTTP Probe
+                          Ask for the Page
                         </button>
                         <button type="button" className="gv-btn" onClick={closePreviewTunnel}>
                           Close
@@ -1810,11 +1559,12 @@ export function InspectorPanels(props: {
         {activeTab === 'plugins' && (
           <>
             <div className="gv-row-between">
-              <strong>Plugin Panels{pluginPanels.panels ? ` (${pluginPanels.panels.length})` : ''}</strong>
+              <strong>Panels of Plugins{pluginPanels.panels ? ` (${pluginPanels.panels.length})` : ''}</strong>
               <button
                 type="button"
                 className="gv-icon-btn"
-                title="Refresh plugin panels"
+                title="Load the panels again"
+                aria-label="Load the panels again"
                 onClick={pluginPanels.refresh}
               >
                 <RefreshCw size={14} />
@@ -1827,7 +1577,7 @@ export function InspectorPanels(props: {
             )}
             {pluginPanels.panels?.length === 0 && (
               <div className="gv-card gv-muted">
-                No plugin panels are currently registered on this daemon. Plugins calling <code>api.registerPanel(...)</code> appear here automatically.
+                No plugin has a panel. The panels of plugins appear here by themselves.
               </div>
             )}
             {pluginPanels.panels !== undefined && pluginPanels.panels.length > 0 && (
@@ -1836,7 +1586,7 @@ export function InspectorPanels(props: {
                   <select
                     className="gv-select"
                     style={{ flex: 1 }}
-                    aria-label="Select plugin panel"
+                    aria-label="Panel to show"
                     value={openPanelKey}
                     onChange={(e) => selectPluginPanel(e.target.value)}
                   >
@@ -1853,7 +1603,6 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className="gv-btn"
-                      title="Open panel in full page view"
                       onClick={() => onOpenPluginPage(openPanelKey)}
                     >
                       <ExternalLink size={12} /> Full Page
@@ -1874,6 +1623,7 @@ export function InspectorPanels(props: {
                       invokingActionId={pluginPanels.runningActionId}
                       onInvokeAction={pluginPanels.invoke}
                       onRequestDangerAction={setConfirmPluginAction}
+                      onMoreRows={pluginPanels.loadMoreRows}
                     />
                   </Suspense>
                 )}
@@ -1897,11 +1647,11 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmRevertFilePath !== null}
-        title="Revert File Changes"
+        title="Take Back the Changes of This File?"
         message={confirmRevertFilePath?.oldPath
-          ? `Put "${confirmRevertFilePath.oldPath}" back as it is in the last commit and remove "${confirmRevertFilePath.filePath}"? Edits made since are lost.`
-          : `Discard all unstaged working-tree edits in "${confirmRevertFilePath?.filePath ?? ''}" and restore from HEAD?`}
-        confirmLabel="Revert File"
+          ? `“${confirmRevertFilePath.oldPath}” comes back as it is in the last commit, and “${confirmRevertFilePath.filePath}” is removed. What was changed since is lost.`
+          : `“${confirmRevertFilePath?.filePath ?? ''}” becomes what it is in the last commit. What was changed since is lost.`}
+        confirmLabel="Take Back"
         danger
         onCancel={() => setConfirmRevertFilePath(null)}
         onConfirm={async () => {
@@ -1915,7 +1665,7 @@ export function InspectorPanels(props: {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(pending.oldPath ? `Put ${pending.oldPath} back` : `Reverted ${pending.filePath}`, 'info');
+            onNotify(`${pending.oldPath ?? pending.filePath} is as it was in the last commit`, 'info');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);
@@ -1925,9 +1675,9 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmRevertHunk !== null}
-        title="Revert Diff Hunk"
-        message={confirmRevertHunk ? `Reverse-apply hunk ${confirmRevertHunk.hunk.header} in "${confirmRevertHunk.filePath}"?\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}` : ''}
-        confirmLabel="Revert Hunk"
+        title="Take Back This Part?"
+        message={confirmRevertHunk ? `This change of “${confirmRevertHunk.filePath}” is lost:\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}${confirmRevertHunk.hunk.lines.length > 6 ? `\n… and ${(confirmRevertHunk.hunk.lines.length - 6).toLocaleString()} more lines` : ''}` : ''}
+        confirmLabel="Take Back"
         danger
         onCancel={() => setConfirmRevertHunk(null)}
         onConfirm={async () => {
@@ -1941,7 +1691,7 @@ export function InspectorPanels(props: {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(`Reverted hunk in ${pending.filePath}`, 'info');
+            onNotify(`Took back this part of ${pending.filePath}`, 'info');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);
@@ -1962,9 +1712,9 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmRestoreCheckpoint !== null}
-        title="Restore Hidden Checkpoint?"
-        message={`Hard-restore working tree to checkpoint "${confirmRestoreCheckpoint?.checkpoint.label ?? ''}" (${confirmRestoreCheckpoint?.checkpoint.commitSha.slice(0, 8) ?? ''})? Unsaved working-tree changes will be overwritten.`}
-        confirmLabel="Restore Checkpoint"
+        title="Go Back to This Checkpoint?"
+        message={`The files${confirmRestoreCheckpoint?.checkpoint.sessionId ? ' and this chat' : ''} go back to “${confirmRestoreCheckpoint?.checkpoint.label ?? ''}”. How the files are now is kept as a checkpoint of its own.`}
+        confirmLabel="Go Back"
         danger
         onCancel={() => setConfirmRestoreCheckpoint(null)}
         onConfirm={async () => {
@@ -1984,7 +1734,7 @@ export function InspectorPanels(props: {
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             onNotify(
-              [`Restored checkpoint ${pending.checkpoint.commitSha.slice(0, 8)}`, describeLeftAlone(res)].filter(Boolean).join('. '),
+              [`The files are as they were at “${pending.checkpoint.label}”`, describeLeftAlone(res)].filter(Boolean).join('. '),
               'success',
             );
           } catch (err) {
@@ -1996,9 +1746,9 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmKillPty !== null}
-        title="Kill Terminal?"
-        message={`Everything that runs in "${confirmKillPty?.label ?? ''}" ends with it.`}
-        confirmLabel="Kill Terminal"
+        title="Close the Terminal?"
+        message={`Everything that runs in “${confirmKillPty?.label ?? ''}” ends with it.`}
+        confirmLabel="Close Terminal"
         danger
         onCancel={() => setConfirmKillPty(null)}
         onConfirm={() => {
@@ -2010,8 +1760,8 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmStopFleetNode !== null}
-        title="Stop Fleet Agent?"
-        message={`Stop running agent "${confirmStopFleetNode?.label ?? ''}"? In-flight work in this subagent will be interrupted.`}
+        title="Stop This Agent?"
+        message={`“${confirmStopFleetNode?.label ?? ''}” stops in the middle of its work.`}
         confirmLabel="Stop Agent"
         danger
         onCancel={() => setConfirmStopFleetNode(null)}
@@ -2029,9 +1779,9 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmPluginAction !== null}
-        title="Run Destructive Plugin Action?"
-        message={`Execute destructive plugin action "${confirmPluginAction?.label ?? ''}" in panel "${confirmPluginAction?.panelId ?? ''}"?`}
-        confirmLabel={confirmPluginAction?.label ?? 'Run Action'}
+        title={`${confirmPluginAction?.label ?? ''}?`}
+        message={`The plugin says that this can delete or change something for good.`}
+        confirmLabel={confirmPluginAction?.label ?? ''}
         danger
         onCancel={() => setConfirmPluginAction(null)}
         onConfirm={() => {

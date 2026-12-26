@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, RefusedError } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, KeptInMemory, runContained } from '@goodvibes/sandbox';
 
 export interface TailscalePeer {
   readonly id: string;
@@ -32,9 +32,23 @@ const SAFE_SERVE_PATH_RE = /^\/[A-Za-z0-9._~/-]*$/;
 function validateServePath(path: string): string {
   const trimmed = path.trim();
   if (!SAFE_SERVE_PATH_RE.test(trimmed) || trimmed.includes('..') || trimmed.includes('//')) {
-    throw new Error(`Invalid tailscale serve path: "${redactLocalText(trimmed)}"`);
+    throw new Error(`"${redactLocalText(trimmed)}" can't be used as a path. It begins with / and has letters, digits, dots, dashes, ~ and underscores.`);
   }
   return trimmed;
+}
+
+const NOT_UNDERSTOOD = 'GoodVibes does not understand the answer of Tailscale.';
+const FUNNEL_NOT_UNDERSTOOD = `${NOT_UNDERSTOOD} So it is not certain that only your own network would reach GoodVibes, and nothing was changed.`;
+
+const isPort = (port: number): boolean => Number.isInteger(port) && port >= 1 && port <= 65535;
+
+function notRunning(state: string): string {
+  switch (state) {
+    case 'NeedsLogin': return 'Tailscale is not signed in on this computer.';
+    case 'NeedsMachineAuth': return 'This computer still has to be let into your Tailscale network.';
+    case 'Starting': return 'Tailscale is still starting.';
+    default: return 'Tailscale is not running on this computer.';
+  }
 }
 
 function parsePeer(rawId: string, node: Record<string, unknown>): TailscalePeer {
@@ -54,7 +68,7 @@ function parsePeer(rawId: string, node: Record<string, unknown>): TailscalePeer 
 
 function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string[] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('tailscale serve status returned non-object JSON payload');
+    throw new Error(FUNNEL_NOT_UNDERSTOOD);
   }
   const active: string[] = [];
   const visited = new Set<object>();
@@ -64,12 +78,12 @@ function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string
     const allowFunnel = obj['AllowFunnel'];
     if (allowFunnel !== undefined && allowFunnel !== null) {
       if (typeof allowFunnel !== 'object' || Array.isArray(allowFunnel)) {
-        throw new Error('tailscale serve status returned malformed AllowFunnel section');
+        throw new Error(FUNNEL_NOT_UNDERSTOOD);
       }
       for (const [hostPort, enabled] of Object.entries(allowFunnel as Record<string, unknown>)) {
         if (enabled === false) continue;
         if (enabled !== true) {
-          throw new Error(`tailscale serve status returned malformed AllowFunnel entry "${redactLocalText(hostPort)}"`);
+          throw new Error(FUNNEL_NOT_UNDERSTOOD);
         }
         const lastColon = hostPort.lastIndexOf(':');
         if (lastColon < 0) {
@@ -92,12 +106,12 @@ function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string
     const foreground = obj['Foreground'];
     if (foreground !== undefined && foreground !== null) {
       if (typeof foreground !== 'object' || Array.isArray(foreground)) {
-        throw new Error('tailscale serve status returned malformed Foreground section');
+        throw new Error(FUNNEL_NOT_UNDERSTOOD);
       }
       for (const [fgKey, fgConfig] of Object.entries(foreground as Record<string, unknown>)) {
         if (fgConfig === undefined || fgConfig === null) continue;
         if (typeof fgConfig !== 'object' || Array.isArray(fgConfig)) {
-          throw new Error(`tailscale serve status returned malformed Foreground entry "${redactLocalText(fgKey)}"`);
+          throw new Error(FUNNEL_NOT_UNDERSTOOD);
         }
         inspectServeConfig(fgConfig as Record<string, unknown>, `${prefix}foreground:${fgKey}:`);
       }
@@ -113,18 +127,31 @@ export class TailscaleService {
   constructor(
     private readonly runner: TailscaleRunner = async (args) => {
       if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
-        throw new Error('Tailscale is not installed on this computer');
+        throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
       }
+      const kept = new KeptInMemory('The answer of Tailscale');
+      const pieces: Uint8Array[] = [];
+      const tooMuch = new AbortController();
       const res = await runContained(['tailscale', ...args], {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
         timeoutMs: 15_000,
-        maxOutputBytes: 4 * 1024 * 1024,
+        signal: tooMuch.signal,
+        // A large network has megabytes of devices
+        onOutput: (piece) => {
+          if (tooMuch.signal.aborted) return;
+          try {
+            kept.add(piece.byteLength);
+            pieces.push(piece);
+          } catch (err) {
+            tooMuch.abort(err);
+          }
+        },
       });
+      tooMuch.signal.throwIfAborted();
       return {
         exitCode: res.exitCode,
-        stdout: res.stdout,
+        stdout: Buffer.concat(pieces).toString('utf8'),
         stderr: res.stderr,
-        truncated: res.truncated,
         timedOut: res.timedOut,
         aborted: res.aborted,
       };
@@ -140,28 +167,26 @@ export class TailscaleService {
     return run;
   }
 
+  /** What Tailscale prints for this, or why it can't be had. */
+  private async answerTo(args: readonly string[]): Promise<string> {
+    const { exitCode, stdout, stderr, timedOut, aborted, truncated } = await this.runner(args);
+    if (timedOut || aborted) throw new Error('Tailscale did not answer.');
+    const said = redactLocalText(stderr || stdout).trim();
+    if (exitCode !== 0) throw new Error(said ? `Tailscale says: ${said}` : `Tailscale ended with ${exitCode} and said nothing.`);
+    if (truncated) throw new Error('The answer of Tailscale is too long to be read.');
+    return stdout;
+  }
+
   async status(): Promise<TailscaleStatus> {
-    const res = await this.runner(['status', '--json']);
-    if (res.timedOut) {
-      throw new Error('tailscale status timed out');
-    }
-    if (res.aborted) {
-      throw new Error('tailscale status aborted');
-    }
-    if (res.exitCode !== 0) {
-      throw new Error(`tailscale status failed (${res.exitCode}): ${redactLocalText(res.stderr || res.stdout).trim()}`);
-    }
-    if (res.truncated) {
-      throw new Error('tailscale status output exceeded maximum buffer size');
-    }
+    const answer = await this.answerTo(['status', '--json']);
     let rawParsed: unknown;
     try {
-      rawParsed = JSON.parse(res.stdout);
+      rawParsed = JSON.parse(answer);
     } catch {
-      throw new Error('tailscale status returned malformed JSON');
+      throw new Error(NOT_UNDERSTOOD);
     }
     if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
-      throw new Error('tailscale status returned non-object JSON payload');
+      throw new Error(NOT_UNDERSTOOD);
     }
     const parsed = rawParsed as {
       BackendState?: unknown;
@@ -198,12 +223,9 @@ export class TailscaleService {
     readonly path?: string | undefined;
     readonly allowFunnel?: boolean | undefined;
   }): Promise<{ readonly enabled: boolean; readonly target: string; readonly address?: string | undefined; readonly output: string }> {
-    if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
-      throw new Error(`Invalid local port: ${input.port}`);
-    }
     const httpsPort = input.httpsPort ?? 443;
-    if (!Number.isInteger(httpsPort) || httpsPort < 1 || httpsPort > 65535) {
-      throw new Error(`Invalid httpsPort: ${httpsPort}`);
+    for (const port of [input.port, httpsPort]) {
+      if (!isPort(port)) throw new Error(`${port} is not a port. Ports go from 1 to 65535.`);
     }
     const path = input.path !== undefined ? validateServePath(input.path) : '/';
     const allowFunnel = input.allowFunnel === true;
@@ -211,76 +233,66 @@ export class TailscaleService {
     const args = ['serve', '--bg', `--https=${httpsPort}`, `--set-path=${path}`, target];
     return this.enqueueServe(async () => {
       const st = await this.status();
-      if (st.backendState !== 'Running') {
-        throw new Error(
-          `Tailscale is not running (BackendState=${redactLocalText(st.backendState)}); refusing to enable tailscale serve`,
-        );
-      }
+      if (st.backendState !== 'Running') throw new Error(notRunning(st.backendState));
       if (!allowFunnel) {
-        const serveStatusRes = await this.runner(['serve', 'status', '--json']);
-        if (serveStatusRes.timedOut) {
-          throw new Error('tailscale serve status timed out; refusing to enable tailscale serve without verifying Funnel state');
-        }
-        if (serveStatusRes.aborted) {
-          throw new Error('tailscale serve status aborted; refusing to enable tailscale serve without verifying Funnel state');
-        }
-        if (serveStatusRes.exitCode !== 0) {
-          throw new Error(
-            `tailscale serve status failed (${serveStatusRes.exitCode}); refusing to enable tailscale serve without verifying Funnel state: ${redactLocalText(serveStatusRes.stderr || serveStatusRes.stdout).trim()}`,
-          );
-        }
-        if (serveStatusRes.truncated) {
-          throw new Error('tailscale serve status output exceeded maximum buffer size; refusing to enable tailscale serve');
-        }
+        const answer = await this.answerTo(['serve', 'status', '--json']);
         let parsedServeStatus: unknown;
         try {
-          parsedServeStatus = JSON.parse(serveStatusRes.stdout);
+          parsedServeStatus = JSON.parse(answer);
         } catch {
-          throw new Error('tailscale serve status returned malformed JSON; refusing to enable tailscale serve');
+          throw new Error(FUNNEL_NOT_UNDERSTOOD);
         }
         const activeFunnel = findActiveFunnelTargetsForPort(parsedServeStatus, httpsPort);
         if (activeFunnel.length > 0) {
           throw new Error(
-            `Refusing to enable tailscale serve on HTTPS port ${httpsPort}: Tailscale Funnel is active (${activeFunnel.map((t) => redactLocalText(t)).join(', ')}), which would expose the local service to the public internet. Disable Funnel on port ${httpsPort} first or pass allowFunnel: true explicitly.`,
+            `Tailscale Funnel is active for port ${httpsPort} (${activeFunnel.map((t) => redactLocalText(t)).join(', ')}): everybody on the internet would reach GoodVibes there. Switch Funnel off for this port, or choose another one.`,
           );
         }
       }
-      const res = await this.runner(args);
-      if (res.timedOut) {
-        throw new Error('tailscale serve timed out');
-      }
-      if (res.aborted) {
-        throw new Error('tailscale serve aborted');
-      }
-      if (res.exitCode !== 0) {
-        throw new Error(`tailscale serve failed (${res.exitCode}): ${redactLocalText(res.stderr || res.stdout).trim()}`);
-      }
+      const said = await this.answerTo(args);
       const host = st.self?.dnsName;
       return {
         enabled: true,
         target,
         // Tailscale names it without the slash at its end, and pages find their files next to the address with it.
         ...(host ? { address: `https://${host}${httpsPort === 443 ? '' : `:${httpsPort}`}${path.replace(/\/?$/, '/')}` } : {}),
-        output: redactLocalText(res.stdout).trim(),
+        output: redactLocalText(said).trim(),
       };
     });
   }
 
   async serveDisable(): Promise<{ readonly disabled: boolean }> {
     return this.enqueueServe(async () => {
-      const res = await this.runner(['serve', 'reset']);
-      if (res.timedOut) {
-        throw new Error('tailscale serve reset timed out');
-      }
-      if (res.aborted) {
-        throw new Error('tailscale serve reset aborted');
-      }
-      if (res.exitCode !== 0) {
-        throw new Error(`tailscale serve reset failed (${res.exitCode}): ${redactLocalText(res.stderr || res.stdout).trim()}`);
-      }
+      await this.answerTo(['serve', 'reset']);
       return { disabled: true };
     });
   }
+}
+
+/** Devices the agent gets at a time. */
+const AGENT_DEVICE_ROWS = 100;
+
+/** Those that are online first. */
+function describeStatusForAgent({ backendState, self, peers }: TailscaleStatus, ask: { readonly search?: string | undefined; readonly offset?: number | undefined }): string {
+  const about = ({ dnsName, tailscaleIps, os }: TailscalePeer): string => [dnsName, ...tailscaleIps, os ?? ''].filter(Boolean).join(', ');
+  const line = (peer: TailscalePeer): string => `${peer.hostName}${about(peer) ? ` (${about(peer)})` : ''}: ${peer.online ? 'online' : 'offline'}`;
+  const terms = foldedSearchTerms(ask.search ?? '');
+  const found = peers
+    .filter((peer) => holdsEveryTerm(foldSearchText(`${peer.hostName}\n${about(peer)}`), terms))
+    .sort((a, b) => Number(b.online) - Number(a.online) || a.hostName.localeCompare(b.hostName));
+  const { offset = 0 } = ask;
+  const page = found.slice(offset, offset + AGENT_DEVICE_ROWS);
+  const next = offset + page.length;
+  return [
+    `State: ${backendState}.`,
+    ...(self ? [`This computer: ${line(self)}.`] : []),
+    peers.length === 0 ? 'There are no other devices.' : `Other devices: ${peers.length}, ${peers.filter(({ online }) => online).length} of them online.`,
+    ...(terms.length > 0 ? [`Found by the search: ${found.length}.`] : []),
+    ...(page.length === found.length ? []
+      : page.length === 0 ? [`Offset ${offset} is behind the last of ${found.length}.`]
+      : [`Listed here: ${offset + 1} to ${next} of ${found.length}.${next < found.length ? ` More with offset ${next}, or with a search.` : ''}`]),
+    ...page.map((peer) => `- ${line(peer)}`),
+  ].join('\n');
 }
 
 export function createTailscaleModule(service = new TailscaleService()): GoodVibesModule {
@@ -329,13 +341,16 @@ export function createTailscaleModule(service = new TailscaleService()): GoodVib
       });
       ctx.registerTool?.({
         name: 'tailscale_status',
-        description: 'Inspect Tailscale tailnet status and peers.',
+        description: `See whether Tailscale runs here, and the devices of its network with address, system and whether they are online, ${AGENT_DEVICE_ROWS} at a time.`,
         riskClass: 'read',
-        inputSchema: z.object({}),
+        inputSchema: z.object({
+          search: z.string().max(200).optional().describe('Only devices whose name, address or system holds every word of it'),
+          offset: z.number().int().min(0).optional().describe('Where the list goes on, as the page before says'),
+        }),
         activityLabel: () => 'Checking Tailscale status',
-        execute: async () => {
+        execute: async (input) => {
           const st = await service.status();
-          return { output: JSON.stringify(st).slice(0, 1200), detail: st.backendState };
+          return { output: describeStatusForAgent(st, input as { search?: string; offset?: number }), detail: st.backendState };
         },
       });
     },

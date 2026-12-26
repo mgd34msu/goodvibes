@@ -43,7 +43,9 @@ import {
   isStepUpRequiredError,
   mintStepUpChallenge,
   parseStepUpChallenge,
+  PASSKEY_NOT_USED,
   resolveStepUpRpcBinding,
+  whyPasskey,
   type StepUpChallengeData,
   type StepUpChallengePrompt,
   type StepUpRpcClient,
@@ -172,13 +174,13 @@ export function CommandPalette(props: {
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => props.onClose()}>
-      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-palette" role="dialog" aria-modal="true" aria-label="Command Palette" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-palette" role="dialog" aria-modal="true" aria-label="Search and actions" onClick={(e) => e.stopPropagation()}>
         <div className="gv-palette-input-row">
           <Search size={16} />
           <input
             autoFocus
             className="gv-palette-input"
-            placeholder="Search chats, jump to destination, or open any modal..."
+            placeholder="Search chats, or find an action"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -255,7 +257,7 @@ export function CommandPalette(props: {
           })}
         </div>
         <div className="gv-row-between gv-muted" style={{ padding: '6px 12px', fontSize: 11, borderTop: '1px solid var(--border)' }}>
-          <span>↑↓ Navigate · Enter Open · Esc Close</span>
+          <span>↑↓ choose · Enter open · Esc close</span>
           <span>Ctrl+K / Ctrl+P</span>
         </div>
       </div>
@@ -330,13 +332,13 @@ export async function requestWebAuthnStepUpAssertion(input: {
       ? (opts: CredentialRequestOptions) => navigator.credentials.get(opts)
       : undefined);
   if (!credentialsGet) {
-    throw new Error('WebAuthn passkey step-up is unavailable in this browser.');
+    throw new Error("This browser can't use passkeys here.");
   }
 
   let challenge = input.prompt.stepUpChallenge;
   if (!challenge) {
     if (!input.client) {
-      throw new Error('Daemon client unavailable to mint WebAuthn step-up challenge.');
+      throw new Error('The connection is gone. Connect again, then use the passkey.');
     }
     challenge = await mintStepUpChallenge(
       input.client,
@@ -366,7 +368,7 @@ export async function requestWebAuthnStepUpAssertion(input: {
     },
   });
   if (!cred || cred.type !== 'public-key') {
-    throw new Error('Passkey step-up assertion was cancelled.');
+    throw new Error(PASSKEY_NOT_USED);
   }
   const pk = cred as PublicKeyCredential;
   return encodeWebAuthnStepUpAssertion(pk);
@@ -432,7 +434,6 @@ export function StepUpVerificationModal(props: {
 
   if (!isOpen || !props.prompt) return null;
   const prompt = props.prompt;
-  const activeChallenge = overrideChallenge === undefined ? prompt.stepUpChallenge : (overrideChallenge ?? undefined);
 
   const handleVerify = async (): Promise<void> => {
     if (verifying) return;
@@ -454,11 +455,10 @@ export function StepUpVerificationModal(props: {
       await props.onVerified(assertion, boundPromptId);
     } catch (err) {
       if (promptGenRef.current !== gen) return;
-      if (assertionSubmitted) {
-        const retryPrompt = extractStepUpPrompt(err);
-        setOverrideChallenge(retryPrompt?.stepUpChallenge ?? null);
-      }
-      setVerifyError(errMsg(err));
+      const retryPrompt = assertionSubmitted ? extractStepUpPrompt(err) : null;
+      if (assertionSubmitted) setOverrideChallenge(retryPrompt?.stepUpChallenge ?? null);
+      const wasNotUsed = err instanceof DOMException && err.name === 'NotAllowedError';
+      setVerifyError(retryPrompt ? whyPasskey(retryPrompt) : wasNotUsed ? PASSKEY_NOT_USED : errMsg(err));
     } finally {
       if (promptGenRef.current === gen) {
         setVerifying(false);
@@ -474,38 +474,18 @@ export function StepUpVerificationModal(props: {
         className="gv-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Passkey Step-Up Verification"
+        aria-label="Your Passkey Is Needed"
         style={{ maxWidth: 460, padding: 18 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="gv-row-between" style={{ marginBottom: 8 }}>
-          <strong><ShieldCheck size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />Passkey Step-Up Verification</strong>
-          <button type="button" className="gv-icon-btn" aria-label="Close step-up dialog" disabled={verifying} onClick={handleCancelClick}>
+          <strong><ShieldCheck size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />Your Passkey Is Needed</strong>
+          <button type="button" className="gv-icon-btn" aria-label="Close" disabled={verifying} onClick={handleCancelClick}>
             <X size={15} />
           </button>
         </div>
-        <p className="gv-muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
-          {prompt.reason ?? 'This relayed action requires hardware passkey confirmation (WebAuthn STEP_UP_REQUIRED).'}
-        </p>
+        <p className="gv-muted" style={{ margin: '0 0 10px', fontSize: 13 }}>{whyPasskey(prompt)}</p>
         {prompt.machine && <p style={{ margin: '0 0 10px', fontSize: 13 }}>For the machine <strong>{prompt.machine}</strong></p>}
-        <div className="gv-row-wrap" style={{ gap: 6, marginBottom: 10, fontSize: 11 }}>
-          <span className="gv-pill"><code>{prompt.method}</code></span>
-          <span className="gv-pill"><code>{prompt.path}</code></span>
-          {prompt.refusalCode && <span className="gv-pill gv-pill-warn">{prompt.refusalCode}</span>}
-          {activeChallenge && <span className="gv-pill gv-pill-ok">challenge ready</span>}
-        </div>
-        {prompt.nextAction && (
-          <div className="gv-muted" style={{ fontSize: 12, marginBottom: 8 }}>
-            Next action: <strong>{prompt.nextAction}</strong>
-          </div>
-        )}
-        {prompt.next && prompt.next.length > 0 && (
-          <ul className="gv-muted" style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: 12 }}>
-            {prompt.next.map((step, i) => (
-              <li key={i}>{step}</li>
-            ))}
-          </ul>
-        )}
         {verifyError && (
           <div className="gv-banner-warn" role="alert" style={{ marginBottom: 10, fontSize: 12 }}>
             {verifyError}
@@ -522,7 +502,7 @@ export function StepUpVerificationModal(props: {
             disabled={verifying}
             onClick={() => void handleVerify()}
           >
-            <KeyRound size={13} /> {verifying ? 'Waiting for Passkey…' : 'Verify with Passkey'}
+            <KeyRound size={13} /> {verifying ? 'Waiting for the Passkey…' : 'Use Passkey'}
           </button>
         </div>
       </div>
@@ -554,7 +534,7 @@ export function ConnectionGate(props: {
   const [token, setToken] = useState(() => props.blockedExternalNotice?.token ?? '');
   const [pairCode, setPairCode] = useState(props.initialPairCode ?? '');
   const [relayPayloadInput, setRelayPayloadInput] = useState('');
-  const [deviceName, setDeviceName] = useState('Web Client');
+  const [deviceName, setDeviceName] = useState('Browser');
   const [bootStatus, setBootStatus] = useState('');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [qrCrossOriginWarning, setQrCrossOriginWarning] = useState(false);
@@ -755,7 +735,7 @@ export function ConnectionGate(props: {
     setRunning(false);
     if (localBootPollGenRef.current !== pollGen) return;
     if (!res) {
-      setBootStatus('The local daemon could not be started — inspect desktop-daemon-boot.log.');
+      setBootStatus('The service could not be started. Its log below says why.');
       return refreshBootDiagnostics();
     }
     setBootDiagnostics(res);
@@ -818,7 +798,7 @@ export function ConnectionGate(props: {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           code: cleanCode,
-          deviceName: deviceName.trim() || 'GoodVibes Client',
+          deviceName: deviceName.trim() || 'Browser',
           principalId: `client-${Date.now().toString(36)}`,
         }),
       }));
@@ -832,7 +812,7 @@ export function ConnectionGate(props: {
       if (!mountedRef.current || userConnectGenRef.current !== attemptGen) return;
       const issuedToken = data.bearerToken ?? data.deviceToken;
       if (!resp.ok || !data.ok || !issuedToken) {
-        setBootStatus(data.message ?? `Pairing failed (HTTP ${resp.status})`);
+        setBootStatus(data.message ?? `This device is not paired (HTTP ${resp.status}).`);
         return;
       }
       if (typeof data.device?.id === 'string' && data.device.id.trim()) {
@@ -842,7 +822,7 @@ export function ConnectionGate(props: {
       safeWsUrlRef.current = normalizedWsUrl;
       setPairCode('');
       setQrCrossOriginWarning(false);
-      setBootStatus('Paired! Connecting...');
+      setBootStatus('This device is paired. Connecting…');
       props.onReconnect(normalizedWsUrl, issuedToken);
     } catch (err) {
       if (mountedRef.current && userConnectGenRef.current === attemptGen) {
@@ -876,8 +856,7 @@ export function ConnectionGate(props: {
         <div className="gv-banner-warn gv-row-between" role="alert" style={{ marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
           <span>
             <ShieldCheck size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-            <strong>Passkey Step-Up Required</strong>
-            {effectiveStepUpPrompt.reason ? ` — ${effectiveStepUpPrompt.reason}` : ''}
+            {whyPasskey(effectiveStepUpPrompt)}
           </span>
           <div className="gv-row" style={{ gap: 6 }}>
             <button
@@ -885,7 +864,7 @@ export function ConnectionGate(props: {
               className="gv-btn gv-btn-accent"
               onClick={() => setStepUpModalOpen(true)}
             >
-              <KeyRound size={13} /> Verify with Passkey
+              <KeyRound size={13} /> Use Passkey
             </button>
             {props.onDismissStepUp && (
               <button type="button" className="gv-btn" onClick={() => props.onDismissStepUp?.()}>
@@ -900,7 +879,7 @@ export function ConnectionGate(props: {
           <span>
             {props.blockedExternalNotice
               ? props.blockedExternalNotice.reason
-              : <>External daemon target detected from pairing link (<code>{wsUrl}</code>). Verify you trust this host before redeeming.</>}
+              : <>This code pairs you with another computer, <code>{wsUrl}</code>. Go on only if it is yours.</>}
           </span>
           {props.blockedExternalNotice && props.onDismissBlockedExternal ? (
             <button
@@ -915,7 +894,7 @@ export function ConnectionGate(props: {
                 props.onDismissBlockedExternal?.();
               }}
             >
-              Dismiss &amp; Keep Current Daemon
+              Don't Connect
             </button>
           ) : props.crossOriginWarning && props.onDismissPair ? (
             <button
@@ -930,7 +909,7 @@ export function ConnectionGate(props: {
                 props.onDismissPair?.();
               }}
             >
-              Dismiss &amp; Keep Current Daemon
+              Don't Connect
             </button>
           ) : qrCrossOriginWarning ? (
             <button
@@ -944,7 +923,7 @@ export function ConnectionGate(props: {
                 setBootStatus('');
               }}
             >
-              Dismiss &amp; Keep Current Daemon
+              Don't Connect
             </button>
           ) : null}
         </div>
@@ -954,7 +933,7 @@ export function ConnectionGate(props: {
         <span>
           <strong>
             {props.connection === 'connected' && hasPendingPair
-              ? 'Pairing handoff ready'
+              ? 'You opened a link that pairs this device'
               : waiting
                 ? waiting
               : isPairingRefused
@@ -962,13 +941,13 @@ export function ConnectionGate(props: {
               : isShareOver
                 ? 'This share link is not valid any more'
               : isAuthError
-                ? 'Disconnected from local daemon'
+                ? 'You are not signed in'
               : props.lastError === NOT_REACHED
                 ? NOT_REACHED
-                : `Daemon: ${props.connection}`}
+                : props.connection === 'connected' ? 'Connected' : props.connection === 'disconnected' ? 'Not connected' : 'Connecting…'}
           </strong>
           {props.connection === 'connected' && hasPendingPair
-            ? <> — redeem pairing code below or dismiss to keep your current daemon</>
+            ? <> — the code is filled in below</>
             : waiting
               ? ''
             : isPairingRefused
@@ -996,7 +975,7 @@ export function ConnectionGate(props: {
                 props.onDismissPair?.();
               }}
             >
-              Dismiss &amp; Keep Current Daemon
+              Don't Connect
             </button>
           )}
           {canLocalBootstrap && (
@@ -1009,7 +988,7 @@ export function ConnectionGate(props: {
                 localBootPollGenRef.current += 1;
                 const attemptGen = ++userConnectGenRef.current;
                 setConnectBusy(true);
-                setBootStatus('Connecting...');
+                setBootStatus('Connecting…');
                 try {
                   const res = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
                   if (!mountedRef.current || userConnectGenRef.current !== attemptGen) return;
@@ -1020,7 +999,7 @@ export function ConnectionGate(props: {
                     setMode('pair');
                     setBootStatus('GoodVibes can’t tell that you started this browser yourself, so it needs the code');
                   } else {
-                    setBootStatus('Could not reach local daemon — make sure goodvibes daemon is running');
+                    setBootStatus('GoodVibes doesn’t answer on this computer. “goodvibes daemon” in a terminal starts it');
                   }
                 } finally {
                   if (mountedRef.current && userConnectGenRef.current === attemptGen) {
@@ -1029,17 +1008,17 @@ export function ConnectionGate(props: {
                 }
               }}
             >
-              Connect Locally
+              Connect on This Computer
             </button>
           )}
           {/* Not loaded later: this view opens when the service that would send it is away. */}
           <OidcSsoLoginButton daemonUrl={wsUrl} />
-          <div className="gv-segmented" role="group" aria-label="Connection mode">
+          <div className="gv-segmented" role="group" aria-label="How to connect">
             <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} onClick={() => setMode('direct')}>
-              Direct
+              Access Token
             </button>
             <button type="button" className={`gv-segmented-btn ${mode === 'pair' ? 'active' : ''}`} onClick={() => setMode('pair')}>
-              Pair Code
+              Pairing Code
             </button>
             <button type="button" className={`gv-segmented-btn ${mode === 'relay' ? 'active' : ''}`} onClick={() => setMode('relay')}>
               Relay
@@ -1052,13 +1031,14 @@ export function ConnectionGate(props: {
               disabled={!waiting && (startingDaemon || restartingDaemon)}
               onClick={() => void runDaemon(waiting ? 'restart_local_daemon' : 'start_local_daemon')}
             >
-              <Play size={13} /> {waiting ? 'Restart Local Daemon' : startingDaemon ? 'Starting…' : 'Start Local Daemon'}
+              <Play size={13} /> {waiting ? 'Restart the Service' : startingDaemon ? 'Starting…' : 'Start the Service'}
             </button>
           )}
           {mode !== 'relay' && (
             <input
               className="gv-input"
               style={{ width: 200 }}
+              aria-label="Address of GoodVibes"
               placeholder="ws://127.0.0.1:4878/ws"
               value={wsUrl}
               onChange={(e) => setWsUrl(e.target.value)}
@@ -1076,7 +1056,8 @@ export function ConnectionGate(props: {
                 className="gv-input"
                 style={{ width: 150 }}
                 type="password"
-                placeholder="Bearer token..."
+                aria-label="Access token"
+                placeholder="Access token"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
                 onKeyDown={(e) => {
@@ -1105,8 +1086,9 @@ export function ConnectionGate(props: {
               />
               <input
                 className="gv-input"
-                style={{ width: 120 }}
-                placeholder="Device name"
+                style={{ width: 150 }}
+                aria-label="Name of this device"
+                placeholder="Name of this device"
                 value={deviceName}
                 onChange={(e) => setDeviceName(e.target.value)}
               />
@@ -1123,7 +1105,7 @@ export function ConnectionGate(props: {
                 disabled={!pairCode.trim() || connectBusy}
                 onClick={() => void redeemPairCode()}
               >
-                Redeem &amp; Connect
+                Pair and Connect
               </button>
             </>
           ) : (
@@ -1148,28 +1130,28 @@ export function ConnectionGate(props: {
       </div>
       )}
       {showDesktopBootRecovery && (
-        <section className="gv-banner-warn" data-testid="desktop-boot-recovery" aria-label="Desktop Boot Recovery" style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <section className="gv-banner-warn" data-testid="desktop-boot-recovery" aria-label="Service on this computer" style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
             <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
               <AlertTriangle size={14} />
-              <strong>Desktop Boot Recovery</strong>
+              <strong>Service on This Computer</strong>
               {bootDiagnostics && (
                 <span className={`gv-pill ${bootDiagnostics.daemonAlive ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
-                  {bootDiagnostics.daemonAlive ? 'daemon reachable' : 'daemon offline'}
+                  {bootDiagnostics.daemonAlive ? 'running' : 'not running'}
                 </span>
               )}
             </div>
             <div className="gv-row" style={{ gap: 6 }}>
               <button type="button" className="gv-btn" disabled={refreshingDiagnostics || startingDaemon || restartingDaemon} onClick={() => void refreshBootDiagnostics()}>
-                <RefreshCw size={12} /> {refreshingDiagnostics ? 'Refreshing…' : 'Refresh Log'}
+                <RefreshCw size={12} /> {refreshingDiagnostics ? 'Loading…' : 'Load the Log Again'}
               </button>
               {!bootDiagnostics?.daemonAlive && (
                 <button type="button" className="gv-btn" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('start_local_daemon')}>
-                  <Play size={13} /> {startingDaemon ? 'Starting…' : 'Start Local Daemon'}
+                  <Play size={13} /> {startingDaemon ? 'Starting…' : 'Start the Service'}
                 </button>
               )}
               <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('restart_local_daemon')}>
-                <Play size={13} /> {restartingDaemon ? 'Restarting Local Daemon…' : 'Restart Local Daemon'}
+                <Play size={13} /> {restartingDaemon ? 'Restarting…' : 'Restart the Service'}
               </button>
             </div>
           </div>
@@ -1180,7 +1162,7 @@ export function ConnectionGate(props: {
               {recoveryTailLines.join('\n')}
             </pre>
           ) : (
-            <div className="gv-muted" style={{ fontSize: 12 }}>No lines recorded in desktop-daemon-boot.log yet.</div>
+            <div className="gv-muted" style={{ fontSize: 12 }}>The log is empty.</div>
           )}
         </section>
       )}
@@ -1216,8 +1198,8 @@ export function ConnectionGate(props: {
               setQrCrossOriginWarning(hasCrossOriginTarget);
               setBootStatus(
                 hasCrossOriginTarget
-                  ? `Scanned cross-origin daemon ${payload.daemonUrl ?? normalizedWsUrl} — verify the host before clicking Redeem & Connect.`
-                  : `Scanned pairing code ${payload.code} — click Redeem & Connect.`,
+                  ? `The code leads to ${payload.daemonUrl ?? normalizedWsUrl}. Press “Pair and Connect” only if that computer is yours`
+                  : `The code is ${payload.code}. Press “Pair and Connect”`,
               );
             }}
           />
@@ -1232,9 +1214,9 @@ export function ConnectionGate(props: {
           if (props.onStepUpVerified) {
             await props.onStepUpVerified(assertion, effectiveStepUpPrompt ?? undefined);
             setStepUpModalOpen(false);
-            setBootStatus('Passkey step-up verified');
+            setBootStatus('Your passkey was right');
           } else {
-            throw new Error('No step-up verification handler is configured for this connection.');
+            throw new Error("A passkey can't be used for this connection.");
           }
         }}
       />
@@ -1411,16 +1393,16 @@ export function PluginPromptModal(props: {
         role="dialog"
         aria-modal="true"
         data-modal-initial-focus="true"
-        aria-label={`Plugin prompt from ${active.pluginId}`}
+        aria-label={`The plugin ${active.pluginId} asks`}
         style={{ maxWidth: 460, padding: 18 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="gv-row-between" style={{ marginBottom: 8 }}>
-          <strong>Plugin Prompt · <code>{active.pluginId}</code></strong>
+          <strong>The plugin <code>{active.pluginId}</code> asks</strong>
           <button
             type="button"
             className="gv-icon-btn"
-            aria-label="Cancel plugin prompt"
+            aria-label="Cancel"
             disabled={submitting}
             onClick={() => void submit(undefined, true)}
           >
@@ -1433,7 +1415,7 @@ export function PluginPromptModal(props: {
             autoFocus
             className="gv-input"
             style={{ width: '100%', marginBottom: 14 }}
-            placeholder="Enter response…"
+            placeholder="Your answer"
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
             onKeyDown={(e) => {

@@ -126,7 +126,7 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
     const out: string[] = [];
     await cmds.get('undo')!.run([], makeCtx(client, out));
     const rendered = out.join('');
-    expect(rendered).toContain('files were not restored because no git checkpoint exists');
+    expect(rendered).toContain('The files stayed as they are: there is no checkpoint from before it.');
   });
 
   test('/hooks add supports --command, --http, --allow-internal, --async, and pattern hooks', async () => {
@@ -157,7 +157,7 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
         command: './scripts/check.sh',
       },
     });
-    expect(outCmd.join('')).toContain('Registered command hook');
+    expect(outCmd.join('')).toContain('It runs your command.');
 
     // 2. HTTP hook with --allow-internal and --async (default message when omitted)
     const outHttp: string[] = [];
@@ -176,7 +176,7 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
         asyncBackground: true,
       },
     });
-    expect(outHttp.join('')).toContain('Registered http hook');
+    expect(outHttp.join('')).toContain('It calls your address.');
 
     // 3. Rejects specifying both --command and --http
     const outBoth: string[] = [];

@@ -6,13 +6,14 @@ import { join } from 'node:path';
 import {
   createTriggersModule,
   extractValue,
-  MAX_TRIGGER_PAYLOAD_CHARS,
   StreamLineProcessor,
   TriggerEngine,
   validateExtractorSpec,
   verifyActionGrant,
+  type ExtractorSpec,
   type TriggerApprovedAction,
   type TriggerEvaluationOutcome,
+  type TriggerRuleOperator,
 } from './index.ts';
 
 describe('mod-triggers grants, extractors, stateful operators, and stream watchers', () => {
@@ -207,15 +208,13 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('StreamLineProcessor handles partial-line carry, strict ordering, match/exclude, dedup TTL, truncation, and queue caps', () => {
+  test('StreamLineProcessor handles partial-line carry, strict ordering, match/exclude, dedup TTL, and lines of any length', () => {
     const proc = new StreamLineProcessor({
       id: 'st_1',
       eventType: 'log.error',
       matchPattern: 'ERROR',
       excludePattern: 'benign',
       dedupTtlMs: 5_000,
-      maxQueue: 4,
-      maxLineChars: 64,
     });
 
     const t0 = 1_700_000_000_000;
@@ -225,27 +224,24 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     expect(ev1.length).toBe(1);
     expect(ev1[0]!.line).toBe('ERROR first line');
 
-    // Completed line before oversized newline-less carry MUST preserve strict FIFO order
-    const ordered = proc.push(`ERROR before-carry\nERROR ${'z'.repeat(180)}`, t0 + 150);
-    expect(ordered.length).toBe(2);
-    expect(ordered[0]!.line).toBe('ERROR before-carry');
-    expect(ordered[1]!.truncated).toBe(true);
-
-    // Remainder of oversized line before next newline MUST be discarded, not treated as a new line
-    expect(proc.push('ERROR remainder-of-oversized-line', t0 + 200)).toHaveLength(0);
-    // Finish flushes trailing line after newline terminates the oversized line
-    proc.push('\nERROR tail', t0 + 300);
+    // A long line is read when its end has come, and all of it
+    const long = 'z'.repeat(300_000);
+    expect(proc.push(`ERROR before\n${long}`, t0 + 150).map(({ line }) => line)).toEqual(['ERROR before']);
+    expect(proc.push(`${long} benign ERROR\n${long}`, t0 + 200)).toHaveLength(0);
+    const [event] = proc.push(' ERROR at the end\nERROR tail', t0 + 300);
+    expect(event).toMatchObject({ line: `${long} ERROR at the end`, truncated: true });
+    // Finish tells the last line, which has no end
     const fin = proc.finish(t0 + 400);
     expect(fin.length).toBe(1);
     expect(fin[0]!.line).toBe('ERROR tail');
 
     const stats = proc.stats();
     expect(stats.deduped).toBe(1);
-    expect(stats.truncatedTotal).toBe(1);
+    expect(stats.truncatedTotal).toBe(2);
     expect(stats.emitted).toBe(4);
   });
 
-  test('enforces exec riskClass on grant-capable RPCs, keeps what was observed, prevents maxPerHour race, bounds JSONPath, splits quoted jq pipes, and dispatches stream prompts', async () => {
+  test('enforces exec riskClass on grant-capable RPCs, keeps what was observed, prevents maxPerHour race, splits quoted jq pipes, and dispatches stream prompts', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-trig-reg-'));
     try {
@@ -337,19 +333,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(allOutcomes[0]!.grantResult?.ok).toBe(true);
       expect(engine.listFirings(rateRule.id, 10)).toHaveLength(1);
 
-      // 4. JSONPath wildcard fan-out cap blocks exponential blowup
-      const nested = Array.from({ length: 10 }, () =>
-        Array.from({ length: 10 }, () =>
-          Array.from({ length: 10 }, () =>
-            Array.from({ length: 10 }, () => 1),
-          ),
-        ),
-      );
-      expect(() =>
-        extractValue(JSON.stringify(nested), { kind: 'jsonpath', path: '$.*.*.*.*' }),
-      ).toThrow(/exceeded limit/i);
-
-      // 5. jq pipeline splitting respects quoted pipes
+      // 4. jq pipeline splitting respects quoted pipes
       expect(
         extractValue(JSON.stringify(['x', 'y', 'z']), { kind: 'jq', expr: '. | join("|")' }),
       ).toBe('x|y|z');
@@ -612,33 +596,25 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regression: an oversized (>512 KB) JSON payload is not taken apart and triggers.evaluate RPC enforces MAX_TRIGGER_PAYLOAD_CHARS', async () => {
+  test('every kind of rule sees all of a long event, and the events are compared in the order in which they came', async () => {
     const db = new Database(':memory:');
     try {
-      expect(MAX_TRIGGER_PAYLOAD_CHARS).toBe(512_000);
-      const oversizedJson = JSON.stringify({ value: 'v', pad: 'x'.repeat(MAX_TRIGGER_PAYLOAD_CHARS + 4_096) });
-      expect(extractValue(oversizedJson, { kind: 'jsonpath', path: '$.value' })).toBeNull();
-      expect(extractValue(oversizedJson, { kind: 'jq', expr: '.value' })).toBeNull();
-
-      // triggers.evaluate RPC inputSchema rejects payloads exceeding MAX_TRIGGER_PAYLOAD_CHARS
-      const schemas = new Map<string, { safeParse: (v: unknown) => { success: boolean } }>();
-      const mod = createTriggersModule(db);
-      mod.setup({
-        registerRpc: (def) => {
-          if (def.inputSchema) schemas.set(def.method, def.inputSchema);
-        },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-      const evalSchema = schemas.get('triggers.evaluate')!;
-      expect(evalSchema.safeParse({
-        eventType: 'r12.rpc',
-        payloadText: 'a'.repeat(MAX_TRIGGER_PAYLOAD_CHARS),
-      }).success).toBe(true);
-      expect(evalSchema.safeParse({
-        eventType: 'r12.rpc',
-        payloadText: 'a'.repeat(MAX_TRIGGER_PAYLOAD_CHARS + 1),
-      }).success).toBe(false);
-      mod.dispose?.();
+      const engine = new TriggerEngine(db);
+      const rule = (name: string, extractor: ExtractorSpec, operator: TriggerRuleOperator, targetValue?: string): void => {
+        engine.create({ name, eventType: 'deploy', extractor, operator, targetValue, actionPrompt: 'Look at it', cooldownMs: 0 });
+      };
+      rule('text', { kind: 'raw' }, 'contains', 'state:failed');
+      rule('path', { kind: 'jsonpath', path: '$.steps[*].id' }, 'contains', '19999');
+      rule('jq', { kind: 'jq', expr: '.end | .state' }, 'equals', 'failed');
+      rule('pattern', { kind: 'regex', pattern: '"state":"(\\w+)"', group: 1 }, 'equals', 'failed');
+      rule('turned', { kind: 'jq', expr: '.end | .state' }, 'transition', 'fine');
+      const event = (state: string, steps: number): string =>
+        JSON.stringify({ steps: Array.from({ length: steps }, (_, id) => ({ id, text: 'step' })), end: { state } });
+      const outcomes = await Promise.all([
+        engine.evaluateAndExecute('deploy', event('failed', 20_000)),
+        engine.evaluateAndExecute('deploy', event('fine', 1)),
+      ]);
+      expect(outcomes.map((all) => all.map((outcome) => outcome.rule.name).sort())).toEqual([['jq', 'path', 'pattern', 'text'], ['turned']]);
     } finally {
       db.close();
     }
@@ -1077,10 +1053,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(eng.list()).toEqual([]);
       expect(eng.listGrants()).toEqual([]);
       expect(eng.listFirings()).toEqual([]);
-      expect(eng.pushStreamChunk(watcher.id, 'x\n').events).toEqual([]);
-      expect((await eng.pushStreamChunkAndExecute(watcher.id, 'x\n')).events).toEqual([]);
-      expect(eng.flushStreamWatcher(watcher.id, true).events).toEqual([]);
-      expect((await eng.flushStreamWatcherAndExecute(watcher.id, true)).events).toEqual([]);
+      expect((await eng.pushStreamChunk(watcher.id, 'x\n', { executeGrants: true })).events).toEqual([]);
+      expect((await eng.flushStreamWatcher(watcher.id, true)).events).toEqual([]);
       expect(eng.removeStreamWatcher(watcher.id)).toBe(false);
 
       // Every RPC rejects cleanly after dispose
@@ -1174,8 +1148,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const p2 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 2' });
       const p3 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 3' });
 
-      await Promise.resolve();
-      await Promise.resolve();
+      // Nothing runs for the third, so it is answered at once
+      await p3;
       expect(activeEngine!.getActiveTriggerRunCount()).toBe(2);
       expect(startedPrompts).toHaveLength(2);
       expect(stormCapped).toHaveLength(1);

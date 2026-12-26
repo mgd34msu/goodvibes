@@ -1,14 +1,31 @@
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import {
+  cantBe,
+  cantBeRead,
+  defineModule,
+  firstChars,
+  type GoodVibesModule,
+  hasLineBreak,
+  type ListPage,
+  notEncrypted,
+  readListPage,
+  RefusedError,
+  sayMorePages,
+  serviceMoved,
+  ServiceRefusedError,
+  signInFor,
+  SignInNeededError,
+} from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
-  pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
+  requestFromService,
   resolveSafeServiceDestination,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -26,20 +43,7 @@ export type LinearFetchLike = (input: string | URL | Request, init?: RequestInit
 const MAX_LINEAR_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_LINEAR_ERROR_CHARS = 512;
 const TEAM_KEY_RE = /^[A-Z0-9_-]{1,20}$/;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(`${envKey} contains invalid control characters`);
-  }
-  const token = raw?.trim();
-  if (!token) throw new Error(`${envKey} is not configured`);
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(`${envKey} contains an unresolved secret reference`);
-  }
-  return token;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -47,10 +51,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function validateLinearUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error('LINEAR_API_URL contains invalid control characters');
+    throw new SignInNeededError(hasLineBreak('LINEAR_API_URL'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error('LINEAR_API_URL contains an unresolved secret reference');
+    throw new SignInNeededError(cantBeRead('LINEAR_API_URL'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Linear API URL', { preserveTrailingSlash: true });
   const parsed = new URL(safe);
@@ -58,7 +62,7 @@ function validateLinearUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(`Refusing to send Linear API key over cleartext http:// to public host "${host}"; use https://`);
+      throw new SignInNeededError(notEncrypted('LINEAR_API_KEY', host));
     }
   }
   return safe;
@@ -68,6 +72,8 @@ export interface LinearTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 export class LinearTrackerService {
@@ -76,6 +82,11 @@ export class LinearTrackerService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: LinearTrackerServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. */
+  until(stop: AbortSignal | undefined): LinearTrackerService {
+    return stop ? new LinearTrackerService(this.fetchImpl, this.env, { ...this.options, stop }) : this;
+  }
 
   private async resolveDestination(rawUrl: string): Promise<ResolvedDestination> {
     const safeUrl = validateLinearUrl(rawUrl);
@@ -89,76 +100,37 @@ export class LinearTrackerService {
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    const vaultHasKey = Boolean(this.options?.hasVaultKey?.('LINEAR_API_KEY'));
-    const rawVaultKey = this.options?.vaultSecretResolver?.('LINEAR_API_KEY');
-    const rawEnvKey = this.env['LINEAR_API_KEY'];
-    if (rawVaultKey !== undefined && /[\r\n\0]/.test(rawVaultKey)) {
-      throw new Error('LINEAR_API_KEY contains invalid control characters');
-    }
-    const vaultKey = rawVaultKey?.trim();
-    if (vaultHasKey && !vaultKey) {
-      throw new Error('LINEAR_API_KEY is configured in the vault but could not be resolved (check external secret provider)');
-    }
-    const keyFromVault = Boolean(vaultKey);
-    const apiKey = assertResolvedToken(keyFromVault ? rawVaultKey : rawEnvKey, 'LINEAR_API_KEY');
-    const vaultHasUrl = Boolean(this.options?.hasVaultKey?.('LINEAR_API_URL'));
-    const rawVaultUrl = this.options?.vaultSecretResolver?.('LINEAR_API_URL');
-    const rawEnvUrl = this.env['LINEAR_API_URL'];
-    if (rawVaultUrl !== undefined && /[\r\n\0]/.test(rawVaultUrl)) {
-      throw new Error('LINEAR_API_URL contains invalid control characters');
-    }
-    const vaultUrl = rawVaultUrl?.trim();
-    if (vaultHasUrl && !vaultUrl) {
-      throw new Error(
-        'LINEAR_API_URL is configured in the vault but could not be resolved (check external secret provider); refusing to fall back to https://api.linear.app/graphql',
-      );
-    }
-    const envUrl = rawEnvUrl?.trim();
-    if (keyFromVault && !vaultUrl && envUrl) {
-      throw new Error(
-        'Refusing to send vault-stored LINEAR_API_KEY to ambient process.env LINEAR_API_URL; store LINEAR_API_URL in the encrypted vault or unset ambient LINEAR_API_URL.',
-      );
-    }
-    if (!keyFromVault && !vaultUrl && rawEnvUrl !== undefined && /[\r\n\0]/.test(rawEnvUrl)) {
-      throw new Error('LINEAR_API_URL contains invalid control characters');
-    }
-    const selectedRawUrl = keyFromVault ? rawVaultUrl : (vaultUrl ? rawVaultUrl : rawEnvUrl);
-    const rawUrl = selectedRawUrl?.trim() ? selectedRawUrl : 'https://api.linear.app/graphql';
+    const { token: apiKey, address } = signInFor('LINEAR_API_KEY', {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    });
     try {
-      const dest = await this.resolveDestination(rawUrl);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(
-            `Refusing to send Linear API key over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-          );
+          throw new SignInNeededError(notEncrypted('LINEAR_API_KEY', dest.url.hostname));
         }
       }
       const headers: Record<string, string> = {
         authorization: apiKey,
         'content-type': 'application/json',
       };
-      const bodyStr = JSON.stringify({ query, variables });
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method: 'POST',
-            headers,
-            signal,
-            body: bodyStr,
-          })
-        : await this.fetchImpl(dest.url.toString(), {
-            method: 'POST',
-            redirect: 'error',
-            headers,
-            signal,
-            body: bodyStr,
-          });
+      const resp = await requestFromService('Linear', dest.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ query, variables }),
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Linear API redirect rejected: HTTP ${resp.status}`);
+        throw new Error(serviceMoved('Linear', resp.status));
       }
       const rawText = await readBoundedTextStrict(resp, MAX_LINEAR_RESPONSE_BYTES, 'Linear response');
       let rawParsed: unknown = {};
@@ -166,8 +138,8 @@ export class LinearTrackerService {
         try {
           rawParsed = JSON.parse(rawText);
         } catch {
-          if (!resp.ok) throw new Error(`Linear API error: HTTP ${resp.status}`);
-          throw new Error('Linear API returned malformed JSON');
+          if (!resp.ok) throw new ServiceRefusedError('Linear', resp.status);
+          throw new Error('Linear gave an answer that GoodVibes can\'t read.');
         }
       }
       const parsed = (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed) ? rawParsed : {}) as {
@@ -175,21 +147,20 @@ export class LinearTrackerService {
         errors?: unknown;
       };
       if (!resp.ok || (Array.isArray(parsed.errors) && parsed.errors.length > 0)) {
-        const rawMsg = Array.isArray(parsed.errors)
+        const said = Array.isArray(parsed.errors)
           ? parsed.errors
               .map((e) => (e && typeof e === 'object' && typeof (e as { message?: unknown }).message === 'string' ? (e as { message: string }).message : ''))
               .filter(Boolean)
-              .join('; ') || `HTTP ${resp.status}`
-          : `HTTP ${resp.status}`;
-        const safeRawMsg = redactKnownValues(rawMsg, [apiKey]);
-        const msg = safeRawMsg.length > MAX_LINEAR_ERROR_CHARS
-          ? `${firstChars(safeRawMsg, MAX_LINEAR_ERROR_CHARS)}…`
-          : safeRawMsg;
-        throw new Error(`Linear API error: ${msg}`);
+              .join('; ')
+          : '';
+        if (!said) throw new ServiceRefusedError('Linear', resp.status);
+        const safe = redactKnownValues(said, [apiKey]);
+        throw new Error(`Linear refused this: ${safe.length > MAX_LINEAR_ERROR_CHARS ? `${firstChars(safe, MAX_LINEAR_ERROR_CHARS)}…` : safe}`);
       }
       return (parsed.data ?? {}) as T;
     } catch (err) {
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [apiKey]));
+      if (err instanceof RefusedError) throw err;
+      throw new Error(redactKnownValues(whyServiceFailed(err, query.startsWith('mutation')), [apiKey]));
     }
   }
 
@@ -207,7 +178,7 @@ export class LinearTrackerService {
     let filter: Record<string, unknown> | undefined;
     if (input.teamKey !== undefined) {
       const key = input.teamKey.trim().toUpperCase();
-      if (!TEAM_KEY_RE.test(key)) throw new Error(`Invalid Linear teamKey: "${input.teamKey}"`);
+      if (!TEAM_KEY_RE.test(key)) throw new Error(cantBe(input.teamKey, 'key of a team', 'Linear'));
       filter = { team: { key: { eq: key } } };
     }
     const query = `query ListIssues($first: Int!, $after: String, $filter: IssueFilter) {
@@ -260,7 +231,7 @@ export class LinearTrackerService {
     const issueCreate = isRecord(data) && isRecord(data['issueCreate']) ? data['issueCreate'] : undefined;
     const issue = issueCreate?.['success'] === true && isRecord(issueCreate['issue']) ? issueCreate['issue'] : undefined;
     if (!issue) {
-      throw new Error('Linear issueCreate did not succeed');
+      throw new Error('Linear did not add the issue and gave no reason.');
     }
     const stateObj = isRecord(issue['state']) ? issue['state'] : {};
     return {
@@ -295,7 +266,7 @@ export class LinearTrackerService {
     const issueUpdate = isRecord(data) && isRecord(data['issueUpdate']) ? data['issueUpdate'] : undefined;
     const issue = issueUpdate?.['success'] === true && isRecord(issueUpdate['issue']) ? issueUpdate['issue'] : undefined;
     if (!issue) {
-      throw new Error('Linear issueUpdate did not succeed');
+      throw new Error('Linear did not change the issue and gave no reason.');
     }
     const stateObj = isRecord(issue['state']) ? issue['state'] : {};
     return {
@@ -373,9 +344,9 @@ export function createLinearTrackerModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('linear.issues.list', p?.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p ?? {});
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p ?? {});
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.identifier} [${iss.state}] ${iss.title} ${iss.url}`)
@@ -453,7 +424,7 @@ export function createLinearTrackerModule(
             };
           }
           const p = i as { teamKey?: string; limit?: number; cursor?: string };
-          const page = await service.pageOfIssues({ ...p, limit: p.limit ?? 25 });
+          const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, limit: p.limit ?? 25 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
           if (effectiveSessionId) {

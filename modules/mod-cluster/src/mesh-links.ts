@@ -37,6 +37,8 @@ export interface MeshLinkPort {
   isInGroup(): boolean;
   /** Whether the group has other machines. */
   knowsOthers(): boolean;
+  /** Whether machines of a group that this one is no longer in may still ask for it. */
+  isAwaited(): boolean;
   isRevoked(peerId: string): boolean;
   isListening(): boolean;
   listen(place: { readonly host: string; readonly port: number }): void;
@@ -97,8 +99,10 @@ export class MeshLinks {
   }
 
   private isNeeded(): boolean {
+    const isToListen = this.place !== undefined && !this.port.isListening();
+    if (!this.port.isInGroup()) return isToListen && this.port.isAwaited();
     // Without another machine there is nobody to look for.
-    return this.port.isInGroup() && (this.port.knowsOthers() || (this.place !== undefined && !this.port.isListening()));
+    return isToListen || this.port.knowsOthers();
   }
 
   stop(): void {

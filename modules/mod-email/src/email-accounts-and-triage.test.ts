@@ -5,6 +5,7 @@ import type { ModuleContext } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EmailAccountRegistry } from './accounts.ts';
 import { syncGmail } from './gmail-sync.ts';
+import { inMemory } from './headers-and-attachments.ts';
 import {
   EmailService,
   InboundMailSupervisor,
@@ -67,7 +68,7 @@ describe('mod-email', () => {
       body: 'Here is the updated receipt with a very long line that will safely soft-wrap under seventy-six characters per RFC 2045.',
       inReplyTo: '<orig-1@example.test>',
       references: ['<root@example.test>', '<orig-1@example.test>'],
-      files: [{ filename: 'receipt.txt', contentType: 'text/plain', bytes: Buffer.from('Total $42.00') }],
+      files: [{ filename: 'receipt.txt', contentType: 'text/plain', ...inMemory(Buffer.from('Total $42.00')) }],
     });
     const raw = [...composed.pieces()].join('');
     expect(composed.sizeBytes).toBe(Buffer.byteLength(raw));
@@ -1843,7 +1844,7 @@ describe('mod-email', () => {
       } catch (err) {
         selectErr = err instanceof Error ? err.message : String(err);
       }
-      expect(selectErr).toMatch(/IMAP SELECT INBOX failed/i);
+      expect(selectErr).toStartWith('The mail server did not open the inbox: ');
       expect(selectErr).toMatch(/NONEXISTENT/i);
       expect(selectErr).not.toContain(secretPass);
 
@@ -1860,7 +1861,7 @@ describe('mod-email', () => {
       } catch (err) {
         fetchErr = err instanceof Error ? err.message : String(err);
       }
-      expect(fetchErr).toMatch(/IMAP FETCH failed/i);
+      expect(fetchErr).toStartWith('The mail server did not send what was asked for: ');
       expect(fetchErr).toMatch(/Invalid fetch command/i);
       expect(fetchErr).not.toContain(secretPass);
     } finally {
@@ -2146,7 +2147,7 @@ describe('mod-email', () => {
           body: 'hi',
           dnsLookupFn: async () => [{ address: '127.0.0.1' }],
         }),
-      ).rejects.toThrow(/STARTTLS/i);
+      ).rejects.toThrow('offers no encryption');
       expect(smtpAcceptedConnection).toBe(true);
 
       // Direct proof of createPinnedMailLookup returning ONLY the pre-validated IP for both single and { all: true } lookups
@@ -2482,7 +2483,7 @@ describe('mod-email', () => {
       } catch (err) {
         contErr = err instanceof Error ? err.message : String(err);
       }
-      expect(contErr).toContain('IMAP APPEND rejected:');
+      expect(contErr).toStartWith('The mail server did not take the draft: ');
       expect(contErr).not.toContain(secretPass);
       expect(contErr).toContain('[REDACTED');
 
@@ -2501,7 +2502,7 @@ describe('mod-email', () => {
       } catch (err) {
         failErr = err instanceof Error ? err.message : String(err);
       }
-      expect(failErr).toContain('IMAP APPEND failed:');
+      expect(failErr).toStartWith('The mail server did not take the draft: ');
       expect(failErr).not.toContain(secretPass);
       expect(failErr).toContain('[REDACTED');
 

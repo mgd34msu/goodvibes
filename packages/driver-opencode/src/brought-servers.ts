@@ -4,14 +4,17 @@ import { AttachedServers } from './attached-servers.ts';
 import { FarGateway, type TerminalRecord } from './far-gateway.ts';
 import { giveServers, listServers, type ServerList } from './session-servers.ts';
 
-/** From 2.1.4 on OpenCode takes servers over a connection. Every other one gets an address for them on its own computer. */
+/**
+ * OpenCode gets an address for them on its own computer, where a call can take as long as it needs. Where it has no
+ * terminal for that, as on Windows, one from 2.1.4 on takes them over a connection, where the agent asks for a long call again.
+ */
 export class BroughtServers {
   private readonly attached: AttachedServers;
   private attachedNames: readonly string[] = [];
   private gateway: FarGateway | undefined;
   /** Those with an address there, by name, and the port OpenCode was told. */
   private readonly there = new Map<string, { readonly path: string; port: number }>();
-  /** Those that could not be brought there, for the next message to try again. */
+  /** Those that could not be brought there or did not get to work, for the next message to try again. */
   private missing: readonly DriverMcpServerSpec[] = [];
   private readonly names = new Set<string>();
   private readonly closing = new AbortController();
@@ -34,9 +37,14 @@ export class BroughtServers {
     return this.atWork(this.bring(specs, signal ? AbortSignal.any([signal, this.closing.signal]) : this.closing.signal));
   }
 
-  /** Before each message, those that were taken are there again, and those that could not be brought are tried once more. */
+  /** Before each message, those that were taken are there again, and the others are tried once more. */
   ensure(): Promise<void> {
     return this.atWork(this.bringBack());
+  }
+
+  /** The reply is over: what nobody waits for at the moment ends as well. */
+  stopCalls(): void {
+    this.attached.stopCalls();
   }
 
   has(name: string): boolean {
@@ -63,44 +71,49 @@ export class BroughtServers {
 
   private async bring(specs: readonly DriverMcpServerSpec[], signal: AbortSignal): Promise<readonly string[]> {
     signal.throwIfAborted();
-    const attached = this.list.generation === 'v2' ? await this.attached.open(specs, signal) : [];
-    this.attachedNames = [...this.attachedNames, ...attached];
-    const left = specs.filter(({ id }) => !attached.includes(id));
-    signal.throwIfAborted();
-    if (left.length === 0) {
-      this.problem = undefined;
-      if (this.there.size === 0) await this.letGo();
-      return attached;
-    }
     this.gateway ??= FarGateway.hold(this.list, this.record);
     await this.reach(this.gateway, signal);
-    if (this.problem !== undefined) {
-      this.missing = left;
-      return attached;
-    }
-    for (const spec of left) this.there.set(spec.id, { path: this.gateway.add(spec), port: 0 });
-    this.beforeGiving(left.map(({ id }) => id));
-    const taken = await this.give(this.gateway, left.map(({ id }) => id));
-    // One that OpenCode does not get to work either way has a fault of its own.
-    for (const { id } of left) if (!taken.includes(id)) this.forget(id);
+    if (this.problem !== undefined) return this.attach(specs, signal);
+    for (const spec of specs) this.there.set(spec.id, { path: this.gateway.add(spec), port: 0 });
+    this.beforeGiving(specs.map(({ id }) => id));
+    const taken = await this.give(this.gateway, specs.map(({ id }) => id));
+    for (const { id } of this.noteMissing(specs, taken)) this.forget(id);
     if (this.there.size === 0) await this.letGo();
-    return [...attached, ...taken];
+    return taken;
+  }
+
+  /** There is no terminal. */
+  private async attach(specs: readonly DriverMcpServerSpec[], signal: AbortSignal): Promise<readonly string[]> {
+    const attached = this.list.generation === 'v2' ? await this.attached.open(specs, signal) : [];
+    signal.throwIfAborted();
+    this.attachedNames = [...this.attachedNames, ...attached];
+    this.noteMissing(specs, attached);
+    if (this.attachedNames.length > 0) {
+      this.problem = undefined;
+      if (this.there.size === 0) await this.letGo();
+    }
+    return attached;
+  }
+
+  private noteMissing(specs: readonly DriverMcpServerSpec[], taken: readonly string[]): readonly DriverMcpServerSpec[] {
+    const missing = specs.filter(({ id }) => !taken.includes(id));
+    this.missing = [...this.missing, ...missing];
+    return missing;
   }
 
   private async bringBack(): Promise<void> {
     const { signal } = this.closing;
     await this.attached.ensure(this.attachedNames, signal);
-    if (this.missing.length > 0) {
-      const again = this.missing;
+    const { missing } = this;
+    if (missing.length > 0) {
       this.missing = [];
-      await this.bring(again, signal);
-      return;
+      await this.bring(missing, signal);
     }
     const { gateway, there } = this;
     if (!gateway || there.size === 0) return;
     await this.reach(gateway, signal);
     if (this.problem !== undefined) return;
-    const states = await listServers(this.list);
+    const states = await listServers(this.list, signal);
     const gone = [...there].filter(([name, { port }]) => port !== gateway.port || (states.get(name) ?? 'failed') === 'failed');
     signal.throwIfAborted();
     if (gone.length > 0) await this.give(gateway, gone.map(([name]) => name));

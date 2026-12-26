@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Radio } from 'lucide-react';
+import { typedSecret } from '@goodvibes/contracts';
 import {
   parseRelayPairingPayload,
   redeemPairingCodeOverRelay,
@@ -7,6 +8,8 @@ import {
 } from '@goodvibes/client-runtime';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { AS_TYPED } from './FormField.tsx';
+import { SecretInput } from './SecretInput.tsx';
 
 export type RelayAuthMode = 'pair' | 'token';
 
@@ -39,11 +42,8 @@ export interface RelayPairFormProps {
 }
 
 /**
- * Cold-device and existing-token E2EE Relay connection form rendered inside `ConnectionGate`.
- * Supports either:
- * - **Pair Code (cold-pair)**: redeems a one-time pairing code over the `gvrelay1.*` tunnel
- *   via `redeemPairingCodeOverRelay(...)` and connects immediately with the minted device token.
- * - **Bearer Token**: parses `gvrelay1.*` and connects directly with an existing device/owner token.
+ * Connects over a relay: with a pairing code, which pairs this device and gives it a token of its own, or with a token it
+ * has already.
  */
 export function RelayPairForm(props: RelayPairFormProps) {
   const [authMode, setAuthMode] = useState<RelayAuthMode>(() =>
@@ -82,37 +82,36 @@ export function RelayPairForm(props: RelayPairFormProps) {
     if (props.busy) return;
     const raw = props.relayPayload.trim();
     if (!raw) {
-      props.onStatus('Paste a gvrelay1.* relay pairing payload to connect via E2EE relay.');
+      props.onStatus('The relay code is missing. The other computer shows it in Places, under Remote Access.');
       return;
     }
 
-    const useColdPair = authMode === 'pair' || (!props.token.trim() && Boolean(props.pairCode.trim()));
-    if (useColdPair) {
+    if (authMode === 'pair') {
       const cleanCode = props.pairCode.trim();
       if (!cleanCode) {
-        props.onStatus('Enter a one-time pairing code to pair over the relay, or switch to Bearer Token.');
+        props.onStatus('The pairing code is missing. The other computer shows it with the relay code.');
         return;
       }
       const isCurrent = startAttempt();
       props.onBusyChange(true);
-      props.onStatus('Pairing via E2EE relay…');
+      props.onStatus('Pairing this device over the relay…');
       try {
         const redeemFn = props.redeemOverRelay ?? redeemPairingCodeOverRelay;
         const redeemed = await redeemFn({
           pairing: raw,
           pairCode: cleanCode,
-          deviceName: props.deviceName.trim() || 'GoodVibes Client',
+          deviceName: props.deviceName.trim() || 'Browser',
         });
         if (!isCurrent()) return;
         if (redeemed.deviceId.trim()) {
           savePushDeviceId(redeemed.deviceId.trim(), redeemed.pairing.relayUrl);
         }
         props.onChangePairCode('');
-        props.onStatus(`Paired via relay (${redeemed.pairing.rendezvousId.slice(0, 12)}…) — connecting…`);
+        props.onStatus('This device is paired. Connecting over the relay…');
         props.onConnectRelay(redeemed.pairing, redeemed.token);
       } catch (err) {
         if (isCurrent()) {
-          props.onStatus(`Relay pairing failed: ${errMsg(err)}`);
+          props.onStatus(`This device is not paired: ${errMsg(err)}`);
         }
       } finally {
         if (isCurrent()) {
@@ -122,16 +121,21 @@ export function RelayPairForm(props: RelayPairFormProps) {
       return;
     }
 
+    const token = typedSecret(props.token);
+    if (!token) {
+      props.onStatus('The access token is missing.');
+      return;
+    }
     const isCurrent = startAttempt();
     props.onBusyChange(true);
     try {
       const parsed = await parseRelayPairingPayload(raw);
       if (!isCurrent()) return;
-      props.onStatus(`Connecting via relay ${parsed.relayUrl} (${parsed.rendezvousId.slice(0, 12)}…)`);
-      props.onConnectRelay(parsed, props.token.trim());
+      props.onStatus(`Connecting over the relay ${parsed.relayUrl}…`);
+      props.onConnectRelay(parsed, token);
     } catch (err) {
       if (isCurrent()) {
-        props.onStatus(`Invalid relay payload: ${errMsg(err)}`);
+        props.onStatus(errMsg(err));
       }
     } finally {
       if (isCurrent()) {
@@ -141,30 +145,31 @@ export function RelayPairForm(props: RelayPairFormProps) {
   };
 
   const canSubmit = Boolean(props.relayPayload.trim())
-    && (authMode === 'pair' ? Boolean(props.pairCode.trim()) : true)
+    && Boolean((authMode === 'pair' ? props.pairCode : props.token).trim())
     && !props.busy;
 
   return (
     <>
       <input
+        {...AS_TYPED}
         className="gv-input gv-mono"
         style={{ width: 220 }}
-        aria-label="Relay pairing payload"
-        placeholder="gvrelay1...."
+        aria-label="Relay code"
+        placeholder="Relay code: gvrelay1.…"
         value={props.relayPayload}
         onChange={(e) => props.onChangeRelayPayload(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') void handleSubmit();
         }}
       />
-      <div className="gv-segmented" role="group" aria-label="Relay authentication mode">
+      <div className="gv-segmented" role="group" aria-label="What this device signs in with">
         <button
           type="button"
           className={`gv-segmented-btn ${authMode === 'pair' ? 'active' : ''}`}
           data-testid="relay-auth-pair"
           onClick={() => setAuthMode('pair')}
         >
-          Pair Code
+          Pairing Code
         </button>
         <button
           type="button"
@@ -172,7 +177,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
           data-testid="relay-auth-token"
           onClick={() => setAuthMode('token')}
         >
-          Bearer Token
+          Access Token
         </button>
       </div>
       {authMode === 'pair' ? (
@@ -180,7 +185,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
           <input
             className="gv-input gv-mono"
             style={{ width: 130 }}
-            aria-label="Relay pairing code"
+            aria-label="Pairing code"
             placeholder="Pairing code"
             value={props.pairCode}
             onChange={(e) => props.onChangePairCode(e.target.value)}
@@ -191,8 +196,8 @@ export function RelayPairForm(props: RelayPairFormProps) {
           <input
             className="gv-input"
             style={{ width: 120 }}
-            aria-label="Relay device name"
-            placeholder="Device name"
+            aria-label="Name of this device"
+            placeholder="Name of this device"
             value={props.deviceName}
             onChange={(e) => props.onChangeDeviceName(e.target.value)}
             onKeyDown={(e) => {
@@ -201,14 +206,13 @@ export function RelayPairForm(props: RelayPairFormProps) {
           />
         </>
       ) : (
-        <input
+        <SecretInput
           className="gv-input"
           style={{ width: 140 }}
-          type="password"
-          aria-label="Relay bearer token"
-          placeholder="Bearer token..."
+          aria-label="Access token"
+          placeholder="Access token"
           value={props.token}
-          onChange={(e) => props.onChangeToken(e.target.value)}
+          onText={props.onChangeToken}
           onKeyDown={(e) => {
             if (e.key === 'Enter') void handleSubmit();
           }}
@@ -221,7 +225,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
         disabled={!canSubmit}
         onClick={() => void handleSubmit()}
       >
-        <Radio size={13} /> {authMode === 'pair' ? 'Pair & Connect via Relay' : 'Connect via Relay'}
+        <Radio size={13} /> {authMode === 'pair' ? 'Pair and Connect' : 'Connect'}
       </button>
     </>
   );

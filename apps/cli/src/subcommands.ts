@@ -2,11 +2,12 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isUnknownMethod, nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
   pastedSecret,
+  PERMISSION_MODE_MEANINGS,
   scheduleTimeText,
   typedSecret,
   type DeletedKey,
@@ -40,7 +41,6 @@ import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
 import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
-import { MODE_MEANINGS } from './tui/setting-switches.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
@@ -173,7 +173,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
   }
   return [
     '[Unit]',
-    'Description=GoodVibes v4 Local Daemon',
+    'Description=GoodVibes',
     'After=network.target',
     '',
     '[Service]',
@@ -497,8 +497,7 @@ async function ensureModuleRpc<T>(
   try {
     return await client.call<T>(method, params);
   } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+    if (isUnknownMethod(err)) {
       if (opts?.autoEnable === false) {
         throw new Error(
           `Opt-in module "${moduleId}" is disabled. Run \`goodvibes modules enable ${moduleId}\` to enable it.`,
@@ -683,10 +682,10 @@ export async function handleExtendedSubcommand(input: {
           const pickedMode = await invokeSetupPicker({
             title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
             items: [
-              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: MODE_MEANINGS['jev-decides'] },
-              { id: 'ask', label: 'ask', category: 'Mode', detail: MODE_MEANINGS.ask },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: MODE_MEANINGS['just-vibes'] },
-              { id: 'plan', label: 'plan', category: 'Mode', detail: MODE_MEANINGS.plan },
+              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['jev-decides'] },
+              { id: 'ask', label: 'ask', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.ask },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['just-vibes'] },
+              { id: 'plan', label: 'plan', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.plan },
             ],
             out,
             accessible: effectiveAccessible,
@@ -753,7 +752,7 @@ export async function handleExtendedSubcommand(input: {
       if (readStdin) {
         val = typedSecret(stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
-        errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes auth set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
+        errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Leave <VALUE> out to type it hidden, or give it with --stdin.\n');
         val = positionalVal;
       } else if (isTty && output === 'text') {
         const entered = await readHiddenSecretFromTty(subArgs[1], out, stdin);
@@ -1034,7 +1033,7 @@ export async function handleExtendedSubcommand(input: {
           const safeSessionId = n.sessionId ? sanitizeDisplayText(n.sessionId) : '';
           out(`${prefix}${safeId.padEnd(20)} ${safeStatus.padEnd(10)} ${safeDriverOrKind.padEnd(14)} ${safeLabel}${wide && safeSessionId ? ` [session:${safeSessionId}]` : ''}\n`);
         }
-        if (sorted.length === 0) out('(no active fleet nodes)\n');
+        if (sorted.length === 0) out('No agent is at work.\n');
         return;
       }
       out(renderAgentCockpitPane(true, sorted, { theme: fleetTheme }));
@@ -1342,15 +1341,11 @@ export async function handleExtendedSubcommand(input: {
     if (output === 'json' || output === 'stream-json') {
       printVal(res);
     } else if (trusted) {
-      const promotedNote = typeof res.promotedSkills === 'number' && res.promotedSkills > 0
-        ? ` (${res.promotedSkills} repo-local skill(s) activated)`
-        : '';
-      out(`Trusted workspace ${sanitizeDisplayText(res.path)}${promotedNote}.\n`);
+      const skills = res.promotedSkills ? ` Its skills are on (${res.promotedSkills}).` : '';
+      out(`GoodVibes trusts this folder now: ${sanitizeDisplayText(res.path)}${skills && `.${skills}`}\n`);
     } else {
-      const demotedNote = typeof res.demotedSkills === 'number' && res.demotedSkills > 0
-        ? ` (${res.demotedSkills} repo-local skill(s) deactivated)`
-        : '';
-      out(`Marked workspace ${sanitizeDisplayText(res.path)} as untrusted${demotedNote}.\n`);
+      const skills = res.demotedSkills ? ` Its skills are off (${res.demotedSkills}).` : '';
+      out(`GoodVibes doesn't trust this folder any more: ${sanitizeDisplayText(res.path)}${skills && `.${skills}`}\n`);
     }
     return 0;
   }
@@ -1441,7 +1436,16 @@ export async function handleExtendedSubcommand(input: {
       }
       await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list');
       const { runSshHostCommand } = await import('./ssh-host-command.ts');
-      return runSshHostCommand({ client, hostId: subArgs[1], command: subArgs.slice(2).join(' '), isJson: output !== 'text', streams: input.streams, out, errOut });
+      return runSshHostCommand({
+        client,
+        hostId: subArgs[1],
+        command: subArgs.slice(2).join(' '),
+        isJson: output !== 'text',
+        streams: input.streams,
+        out,
+        errOut,
+        confirm: isTty ? (prompt) => confirmDestructiveCliAction({ isTty, stdin, out, errOut, prompt }) : undefined,
+      });
     }
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);

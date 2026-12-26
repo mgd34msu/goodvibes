@@ -15,6 +15,8 @@ import {
   type PermissionMode,
   type ProjectRecord,
   type ProjectResolver,
+  type RepositoryFinder,
+  type SecretChanges,
 } from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
@@ -59,6 +61,7 @@ import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
+import type { ForgeAddresses } from '@goodvibes/vcs-git';
 import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
@@ -500,6 +503,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly secretPort?: {
     get(key: string): string | undefined;
     set(key: string, value: string): void;
+    setAll(changes: SecretChanges): void;
     delete(key: string): boolean;
     has?(key: string): boolean;
   } | undefined;
@@ -620,6 +624,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
   readonly githubForge?: GitHubForgeService | undefined;
+  readonly findRepository?: RepositoryFinder | undefined;
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
+  /** For which server the stored token of a forge or a tracker is. */
+  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
@@ -758,11 +766,14 @@ export function createDefaultOptInCatalog(deps: {
   };
   const vaultSecretResolver = (key: string): string | undefined => resolveVaultOnlyKey(key);
   const vaultSecretResolverAsync = (key: string): Promise<string | undefined> => resolveVaultOnlyKeyAsync(key);
+  /** The tokens of the forges and the trackers. */
+  const savedTokens = { vaultSecretResolver, hasVaultKey, savedFor: deps.serverOfToken };
   const resolvedSecretPort = deps.secretPort
     ? {
         get: vaultSecretResolver,
         getAsync: vaultSecretResolverAsync,
         set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
+        setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
@@ -771,6 +782,7 @@ export function createDefaultOptInCatalog(deps: {
     ? {
         get: vaultSecretResolverAsync,
         set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
+        setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
@@ -834,23 +846,6 @@ export function createDefaultOptInCatalog(deps: {
         return false;
       }
     };
-  };
-  const resolveHomeAssistantBaseUrl = (): string | undefined => {
-    try {
-      const haTable = deps.db
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_homeassistant_config'",
-        )
-        .get();
-      if (!haTable) return undefined;
-      const row = deps.db
-        .query<{ base_url: string }, []>('SELECT base_url FROM mod_homeassistant_config WHERE id = 1')
-        .get();
-      const trimmed = row?.base_url?.trim();
-      return trimmed || undefined;
-    } catch {
-      return undefined;
-    }
   };
   const browserSecretPort = deps.secretPort
     ? {
@@ -1016,7 +1011,7 @@ export function createDefaultOptInCatalog(deps: {
       let gitlabForge: GitLabForgeService | undefined;
       const gitlabService = async (): Promise<GitLabForgeService> => {
         const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
-        gitlabForge ??= new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+        gitlabForge ??= new GitLabForgeService(fetch, process.env, savedTokens);
         return gitlabForge;
       };
       const multiForgeFetcher: ForgeCheckFetcher = async (target) => {
@@ -1069,7 +1064,7 @@ export function createDefaultOptInCatalog(deps: {
       };
       const forgejoService = async (): Promise<ForgejoService> => {
         const { ForgejoService } = await import('@goodvibes/forge-forgejo');
-        return new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+        return new ForgejoService(fetch, process.env, savedTokens);
       };
       const meaningOfFailure = async ({ forge, owner, repo, check, suiteId, endedAt, job }: ReportedFailure): Promise<FailureVerdict> => {
         if (forge === 'github' && suiteId !== undefined) {
@@ -1101,6 +1096,7 @@ export function createDefaultOptInCatalog(deps: {
             meaningOfFailure,
             newestCommit,
             sessions: deps.ciRepairSessions,
+            forgeAddresses: deps.forgeAddresses,
           },
         ),
         {
@@ -1293,6 +1289,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
+        whenStarted: deps.whenStarted,
         ...(deps.onEmailTriageNotice ? {
           onTriageNotice: (notice) => {
             void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});
@@ -1300,6 +1297,7 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
       }));
     }),
@@ -1418,14 +1416,17 @@ export function createDefaultOptInCatalog(deps: {
       });
     }),
     entry('mod-channels', async () => {
-      const { createChannelsModule } = await import('@goodvibes/mod-channels');
+      const [{ createChannelsModule }, { SAVED_ADDRESS, savedAddress }] = await Promise.all([
+        import('@goodvibes/mod-channels'),
+        import('@goodvibes/mod-homeassistant'),
+      ]);
       return wrapModuleWithWarmSecrets(createChannelsModule(deps.db, deps.exposure, undefined, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
         warmSecrets: warmExternalSecrets,
-        resolveHomeAssistantBaseUrl,
+        resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
         isInSession: deps.isMessageInSession,
@@ -1611,12 +1612,12 @@ export function createDefaultOptInCatalog(deps: {
                     if (!resolvedToken) {
                       const link = activePeerStore?.getLinkById(p.linkId) ?? undefined;
                       if (!link || !link.enabled || link.revokedAt !== undefined) {
-                        throw new Error(`Active peer link not found: ${p.linkId}`);
+                        throw new Error('This computer is no longer linked.');
                       }
                       resolvedToken = await resolveStoredPeerOutboundToken(link);
                       if (!resolvedToken) {
                         throw new Error(
-                          `No stored outbound credential found in vault for peer link "${link.id}". Store it via secrets.set ("${peerOutboundTokenSecretKey(link.id)}") or peers.setOutboundToken, or provide bearerToken explicitly.`,
+                          `The token of "${link.label}" is not stored here yet. Enter it in Places, Machines, Linked Computers.`,
                         );
                       }
                     }
@@ -1675,26 +1676,21 @@ export function createDefaultOptInCatalog(deps: {
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');
               }
-              const key = peerOutboundTokenSecretKey(p.linkId);
+              const { secretPort } = deps;
+              const names = peerOutboundTokenCandidateKeys({ id: p.linkId });
               if (p.clear === true && !p.bearerToken) {
-                let clearedAny = false;
-                for (const candidateKey of peerOutboundTokenCandidateKeys({ id: p.linkId })) {
-                  if (deps.secretPort.delete(candidateKey)) {
-                    clearedAny = true;
-                  }
-                }
-                return { ok: true, linkId: p.linkId, stored: false, cleared: clearedAny };
+                const cleared = names.some((name) => secretPort.get(name) !== undefined);
+                secretPort.setAll(Object.fromEntries(names.map((name) => [name, null])));
+                return { ok: true, linkId: p.linkId, stored: false, cleared };
               }
               const link = activePeerStore?.getLinkById(p.linkId) ?? undefined;
               if (!link || !link.enabled || link.revokedAt !== undefined) {
-                throw new Error(`Active peer link not found: ${p.linkId}`);
+                throw new Error('This computer is no longer linked.');
               }
-              deps.secretPort.set(key, p.bearerToken!);
-              for (const candidateKey of peerOutboundTokenCandidateKeys({ id: link.id })) {
-                if (candidateKey !== key) {
-                  deps.secretPort.delete(candidateKey);
-                }
-              }
+              secretPort.setAll({
+                ...Object.fromEntries(names.map((name) => [name, null])),
+                [peerOutboundTokenSecretKey(link.id)]: p.bearerToken!,
+              });
               return { ok: true, linkId: link.id, stored: true };
             },
           });
@@ -1849,59 +1845,63 @@ export function createDefaultOptInCatalog(deps: {
     entry('forge-gitlab', async () => {
       const { createGitLabForgeModule, GitLabForgeService } = await import('@goodvibes/forge-gitlab');
       return wrapModuleWithWarmSecrets(createGitLabForgeModule(
-        new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new GitLabForgeService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),
     entry('forge-forgejo', async () => {
       const { createForgejoModule, ForgejoService } = await import('@goodvibes/forge-forgejo');
       return wrapModuleWithWarmSecrets(createForgejoModule(
-        new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new ForgejoService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),
     entry('forge-bitbucket', async () => {
       const { createBitbucketForgeModule, BitbucketForgeService } = await import('@goodvibes/forge-bitbucket');
       return wrapModuleWithWarmSecrets(createBitbucketForgeModule(
-        new BitbucketForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
+        new BitbucketForgeService(fetch, process.env, { ...savedTokens, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),
     entry('forge-azure-devops', async () => {
       const { createAzureDevOpsForgeModule, AzureDevOpsForgeService } = await import('@goodvibes/forge-azure-devops');
       return wrapModuleWithWarmSecrets(createAzureDevOpsForgeModule(
-        new AzureDevOpsForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
+        new AzureDevOpsForgeService(fetch, process.env, { ...savedTokens, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),
     entry('tracker-linear', async () => {
       const { createLinearTrackerModule, LinearTrackerService } = await import('@goodvibes/tracker-linear');
       return wrapModuleWithWarmSecrets(createLinearTrackerModule(
-        new LinearTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new LinearTrackerService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
@@ -1914,7 +1914,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('tracker-jira', async () => {
       const { createJiraTrackerModule, JiraTrackerService } = await import('@goodvibes/tracker-jira');
       return wrapModuleWithWarmSecrets(createJiraTrackerModule(
-        new JiraTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new JiraTrackerService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,

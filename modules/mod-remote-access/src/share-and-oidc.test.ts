@@ -273,7 +273,7 @@ describe('OidcSsoService', () => {
 
     // State is single-use — replay MUST fail
     await expect(oidc.completeAuthorization({ code: 'auth-code-1', state: start1.state })).rejects.toThrow(
-      /unknown or already consumed/i,
+      /was used already/,
     );
 
     // 2. ES256 & PS256 verification directly via verifyIdToken
@@ -364,7 +364,7 @@ describe('OidcSsoService', () => {
     );
 
     // 3xx redirect rejected (redirect: 'error' semantics)
-    await expect(oidc.discoverConfiguration()).rejects.toThrow(/redirect rejected/i);
+    await expect(oidc.discoverConfiguration()).rejects.toThrow(/leads on to another one/);
 
     const basePayload = {
       iss: issuer,
@@ -419,7 +419,7 @@ describe('OidcSsoService', () => {
     });
     expect(() =>
       oidc.verifyIdToken(unverifiedEmail, { expectedNonce: 'expected-nonce', expectedIssuer: issuer, jwks: jwksDoc }),
-    ).toThrow(/email_verified must be true/i);
+    ).toThrow(/has not verified the email address/);
 
     // Prototype group names ('toString', 'constructor', '__proto__') must NEVER corrupt resolved role
     const protoGroupsOidc = new OidcSsoService(

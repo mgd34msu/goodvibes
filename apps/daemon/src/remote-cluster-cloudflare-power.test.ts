@@ -731,7 +731,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         value: true,
       });
       expect(lockoutRefused.ok).toBe(false);
-      expect(lockoutRefused.message ?? '').toMatch(/0 passkeys|lock out/i);
+      expect(lockoutRefused.message ?? '').toContain('Add a passkey first.');
 
       // Register passkey locally -> now enabling remote.requireStepUpForMutations succeeds!
       const localCred = await callRpc<{ credentialId: string }>(daemon.url, daemon.token, 'stepup.credentials.register', {
@@ -5208,13 +5208,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
             close: (code, reason) => {
               detachAndClose(code ?? 1008, reason ?? 'WebSocket outbox closed');
             },
-            // Always above highWaterBytes so frames spill and overflow maxPendingBytes on frame 2
+            // Always above highWaterBytes, so there is no room for the second frame
             getBufferedAmount: () => 32,
             readyState: 1,
           },
-          180,
-          undefined,
-          8,
+          { mostInMemory: 180, highWaterBytes: 8 },
         );
         outboxRef = outbox;
         handlers = hub.attach({
@@ -5436,7 +5434,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expect(body.code).toBe('STEP_UP_REQUIRED');
         expect(body.refusalCode).toBe('binding-mismatch');
         expect(body.nextAction).toBe('mint-again');
-        expect(body.message).toContain('rotated');
+        expect(body.message).toContain('got a new key');
         expect(daemon.sink.listProjects().some((p) => p.name === 'r10-must-not-create-rpc-rotate')).toBe(false);
       }
 

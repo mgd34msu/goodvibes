@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { closeSync, fstatSync, lstatSync, mkdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { assertLeadsWhereAdded, assertWithinWorkspace, compileSafeRegex, openInPlace, resolvePathThroughSymlinks, runStatements, type SafeRegex } from '@goodvibes/sandbox';
+import { assertLeadsWhereAdded, assertWithinWorkspace, openFolder, openInPlace, Pace, resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
+import { pathPattern, walkFiles, type LeftOut, type WhatIsNamed } from '../file-walk.ts';
+import { Ignored, IGNORE_LISTS, isFileIgnored } from '../ignored-files.ts';
 import type { CoreToolDefinition } from '../index.ts';
 import { firstChars } from '@goodvibes/contracts';
 import {
@@ -34,7 +36,7 @@ import {
 
 /**
  * SQLite (`sqlite-vec` `vec0` + automatic `pure-ts-cosine` fallback) Semantic Code Index,
- * incremental SHA-256 reindex scheduler, nested `.gitignore` walker, and honest provider-space
+ * incremental SHA-256 reindex scheduler, and honest provider-space
  * mismatch lexical/System-One fallback, lifted from `main@0793f5bee:platform/state/code-index-*.ts`.
  */
 
@@ -59,6 +61,9 @@ function escapesRelativePath(rel: string): boolean {
   return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
 }
 
+/** Everywhere but on Windows a name can hold a backslash. */
+const withSlashes = (path: string): string => (sep === '/' ? path : path.replaceAll(sep, '/'));
+
 function resolveRelativeWithinWorkspaceRoots(
   root: string,
   rootReal: string,
@@ -71,15 +76,15 @@ function resolveRelativeWithinWorkspaceRoots(
     const absNorm = resolve(relPathRaw);
     const relFromRoot = relative(root, absNorm);
     if (relFromRoot && !escapesRelativePath(relFromRoot)) {
-      return relFromRoot.replace(/\\/g, '/');
+      return withSlashes(relFromRoot);
     }
     const relFromReal = relative(rootReal, absNorm);
     if (relFromReal && !escapesRelativePath(relFromReal)) {
-      return relFromReal.replace(/\\/g, '/');
+      return withSlashes(relFromReal);
     }
     return null;
   }
-  return relPathRaw.replace(/\\/g, '/');
+  return withSlashes(relPathRaw);
 }
 
 /**
@@ -136,7 +141,7 @@ function resolveSafeNonSymlinkFile(
     if (st.isSymbolicLink()) return { kind: 'rejected' };
     lastStat = st;
   }
-  const finalRel = relative(rootReal, cur).replace(/\\/g, '/');
+  const finalRel = withSlashes(relative(rootReal, cur));
   if (!finalRel || escapesRelativePath(finalRel)) return { kind: 'rejected' };
   if (!lastStat || !lastStat.isFile()) return { kind: 'rejected' };
   let fullPath: string;
@@ -151,7 +156,10 @@ function resolveSafeNonSymlinkFile(
   return { kind: 'ok', fullPath, relPath: finalRel, stat: lastStat };
 }
 
+/** They hold what is made or installed, also where no list of ignored files names them. */
 const ALWAYS_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', '.goodvibes']);
+/** Hidden ones too, such as the settings of a project. */
+const ALL_FILES: WhatIsNamed = { isAny: false, folder: '', isHidden: true, never: [] };
 
 export class CodeSourceChangedError extends Error {
   constructor(relPath: string) {
@@ -206,136 +214,6 @@ export interface CodeIndexStatus {
   readonly chunkCount: number;
   readonly keepCurrent: boolean;
   readonly lastBuild?: CodeIndexBuildReport | undefined;
-}
-
-interface GitignoreRule {
-  readonly baseDir: string;
-  readonly negated: boolean;
-  readonly dirOnly: boolean;
-  readonly test: (value: string) => boolean;
-}
-
-function compileGitignorePattern(pattern: string): (value: string) => boolean {
-  const trimmed = pattern.replace(/\/+$/, '');
-  const hasLeadingSlash = trimmed.startsWith('/');
-  const anchored = trimmed.includes('/');
-  // Collapse consecutive `**` / `**/**` / `***` wildcard runs to prevent ReDoS/NFA state blowup
-  const clean = (hasLeadingSlash ? trimmed.slice(1) : trimmed)
-    .replace(/\*{3,}/g, '**')
-    .replace(/(?:\*\*\/)+(?=\*\*)/g, '')
-    .replace(/\*\*\/?\*\*/g, '**');
-  let rx = anchored ? '^' : '(?:^|/)';
-  for (let i = 0; i < clean.length; i += 1) {
-    const ch = clean[i]!;
-    if (ch === '*' && clean[i + 1] === '*') {
-      if (clean[i + 2] === '/') {
-        rx += '(?:.*/)?';
-        i += 2;
-      } else {
-        rx += '.*';
-        i += 1;
-      }
-    } else if (ch === '*') {
-      rx += '[^/]*';
-    } else if (ch === '?') {
-      rx += '[^/]';
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      rx += `\\${ch}`;
-    } else {
-      rx += ch;
-    }
-  }
-  rx += '(?:/|$)';
-  let compiled: SafeRegex | null = null;
-  try {
-    compiled = compileSafeRegex(rx, { label: 'gitignore pattern', maxInputChars: 4_096 });
-  } catch {
-    compiled = null;
-  }
-  if (compiled) {
-    const safe = compiled;
-    return (value: string) => safe.test(value);
-  }
-  const literal = clean.replace(/[*?]/g, '');
-  if (!literal) return () => false;
-  return anchored
-    ? (value: string) => value === literal || value.startsWith(`${literal}/`)
-    : (value: string) => value === literal || value.endsWith(`/${literal}`) || value.includes(`/${literal}/`) || value.startsWith(`${literal}/`);
-}
-
-const MAX_GITIGNORE_BYTES = 256 * 1024;
-
-function loadGitignoreRules(dir: string, workspaceRoot: string): GitignoreRule[] {
-  const giPath = join(dir, '.gitignore');
-  let raw: string;
-  let fd: number;
-  try {
-    fd = openInPlace(giPath);
-  } catch {
-    return [];
-  }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_GITIGNORE_BYTES) {
-      return [];
-    }
-    const buf = Buffer.allocUnsafe(st.size);
-    let offset = 0;
-    while (offset < st.size) {
-      const n = readSync(fd, buf, offset, st.size - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    raw = buf.subarray(0, offset).toString('utf8');
-  } catch {
-    return [];
-  } finally {
-    try { closeSync(fd); } catch { /* ignore */ }
-  }
-  const baseDir = relative(workspaceRoot, dir).replace(/\\/g, '/');
-  const rules: GitignoreRule[] = [];
-  for (const rawLine of raw.split('\n')) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const negated = line.startsWith('!');
-    let body = negated ? line.slice(1) : line;
-    const dirOnly = body.endsWith('/');
-    if (dirOnly) body = body.slice(0, -1);
-    if (!body) continue;
-    rules.push({ baseDir, negated, dirOnly, test: compileGitignorePattern(body) });
-  }
-  return rules;
-}
-
-function isIgnoredByRules(relPosix: string, isDir: boolean, rules: readonly GitignoreRule[]): boolean {
-  let ignored = false;
-  for (const rule of rules) {
-    let target = relPosix;
-    if (rule.baseDir) {
-      if (relPosix !== rule.baseDir && !relPosix.startsWith(`${rule.baseDir}/`)) continue;
-      target = relPosix.slice(rule.baseDir.length + 1);
-    }
-    if (rule.dirOnly && !isDir) {
-      // Directory-only rule only ignores files INSIDE a matching directory (never a regular file sharing the dir name)
-      const parts = target.split('/');
-      let matchedAncestor = false;
-      for (let i = 1; i < parts.length; i += 1) {
-        const dirPrefix = parts.slice(0, i).join('/');
-        if (rule.test(dirPrefix)) {
-          matchedAncestor = true;
-          break;
-        }
-      }
-      if (matchedAncestor) {
-        ignored = !rule.negated;
-      }
-      continue;
-    }
-    if (rule.test(target)) {
-      ignored = !rule.negated;
-    }
-  }
-  return ignored;
 }
 
 interface ReadCodeFileResult {
@@ -445,6 +323,8 @@ export class CodeIndexStore {
       }
       db.exec('PRAGMA busy_timeout = 5000;');
       db.exec('PRAGMA journal_mode = WAL;');
+      // Everything in it can be made again from the files, so a build doesn't wait for the disk after each of them.
+      db.exec('PRAGMA synchronous = NORMAL;');
       this.vectorBackend = loadSqliteVecOrFallback(db);
 
       runStatements(db, `
@@ -724,7 +604,7 @@ export class CodeIndexStore {
       return 'skipped';
     }
     const hasParentTraversal = relCandidate.split('/').includes('..');
-    const lexRelPath = relative(rootReal, resolve(rootReal, relCandidate)).replace(/\\/g, '/');
+    const lexRelPath = withSlashes(relative(rootReal, resolve(rootReal, relCandidate)));
     if (!lexRelPath || escapesRelativePath(lexRelPath)) {
       return 'skipped';
     }
@@ -758,18 +638,17 @@ export class CodeIndexStore {
       return 'skipped';
     }
 
-    const rules: GitignoreRule[] = [...loadGitignoreRules(rootReal, rootReal)];
-    let curDir = rootReal;
-    for (let i = 0; i < segments.length - 1; i += 1) {
-      const dirRel = segments.slice(0, i + 1).join('/');
-      if (isIgnoredByRules(dirRel, true, rules)) {
-        this.removeFileChunks(db, relPath);
-        return 'skipped';
-      }
-      curDir = join(curDir, segments[i]!);
-      rules.push(...loadGitignoreRules(curDir, rootReal));
+    const pace = new Pace();
+    const isIgnored = await isFileIgnored(rootReal, relPath, pace);
+    if (
+      this.epoch !== startEpoch
+      || this.mutationEpoch !== startMutationEpoch
+      || this.activeBuild !== null
+      || !this.db
+    ) {
+      return 'skipped';
     }
-    if (isIgnoredByRules(relPath, false, rules)) {
+    if (isIgnored) {
       this.removeFileChunks(db, relPath);
       return 'skipped';
     }
@@ -817,7 +696,7 @@ export class CodeIndexStore {
       return 'removed';
     }
 
-    const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), options?.signal);
+    const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), pace, options?.signal);
     if (
       this.epoch !== startEpoch
       || this.mutationEpoch !== startMutationEpoch
@@ -879,6 +758,7 @@ export class CodeIndexStore {
   private async embedTextsBatched(
     provider: EmbeddingProvider,
     texts: readonly string[],
+    pace: Pace,
     signal?: AbortSignal,
   ): Promise<readonly (readonly number[])[]> {
     const out: Array<readonly number[]> = [];
@@ -889,8 +769,10 @@ export class CodeIndexStore {
       const toSend = batch;
       batch = [];
       batchBytes = 0;
+      if (pace.isDue()) await pace.rest();
       const vecs = await provider.embedBatch(toSend, signal);
       out.push(...vecs);
+      if (pace.isDue()) await pace.rest();
     };
     for (const text of texts) {
       const itemBytes = Buffer.byteLength(text, 'utf8');
@@ -905,7 +787,7 @@ export class CodeIndexStore {
   }
 
   /**
-   * Single-flight full workspace build respecting nested `.gitignore` files, byte/file caps,
+   * Single-flight full workspace build of what a search for text doesn't ignore either, with byte/file caps,
    * sensitive-file exclusions, SHA-256 skip of unchanged files, and monotonic
    * close-epoch cancellation.
    */
@@ -916,6 +798,14 @@ export class CodeIndexStore {
     });
     this.activeBuild = run;
     return run;
+  }
+
+  /** After a tool has written a file. A build that runs just then may have read it before. */
+  async refresh(path: string): Promise<void> {
+    while (this.activeBuild) await this.activeBuild.catch(() => undefined);
+    if (!this.db) return;
+    if ((IGNORE_LISTS as readonly string[]).includes(basename(path))) await this.buildFull();
+    else await this.indexSingleFile(path);
   }
 
   private async runBuildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
@@ -946,51 +836,29 @@ export class CodeIndexStore {
       chunkedByWindow: 0,
     };
 
+    const pace = new Pace();
+    const isOver = (): boolean => signal?.aborted === true || this.epoch !== startEpoch || this.mutationEpoch !== buildMutationEpoch || !this.db;
     const discovered: string[] = [];
-    const walk = (dir: string, inheritedRules: readonly GitignoreRule[]): void => {
-      const localRules = [...inheritedRules, ...loadGitignoreRules(dir, root)];
-      let entries: string[];
-      try {
-        entries = readdirSync(dir);
-      } catch {
-        skipped.readErrors += 1;
-        return;
+    const left: LeftOut = { unreadable: [], unnamed: [], onIgnored: () => { skipped.ignoredByGitignore += 1; } };
+    const top = openFolder(root);
+    try {
+      const rules = { named: ALL_FILES, above: await Ignored.above(root, root, pace) };
+      const isMade = (path: string): boolean => path.endsWith('/') && ALWAYS_IGNORE_DIRS.has(basename(path));
+      for await (const { path } of walkFiles(top, pathPattern('**'), left, signal ?? new AbortController().signal, isMade, rules)) {
+        if (isOver()) break;
+        if (isSensitiveWorkspaceFilePath(path)) skipped.ignoredByGitignore += 1;
+        else if (discovered.length >= this.maxFiles) skipped.overFileCap += 1;
+        else discovered.push(path);
       }
-      entries.sort();
-      for (const name of entries) {
-        const full = join(dir, name);
-        const rel = relative(root, full).replace(/\\/g, '/');
-        let st: ReturnType<typeof lstatSync>;
-        try {
-          st = lstatSync(full);
-        } catch {
-          skipped.readErrors += 1;
-          continue;
-        }
-        if (st.isSymbolicLink()) continue;
-        if (st.isDirectory()) {
-          if (ALWAYS_IGNORE_DIRS.has(name)) continue;
-          if (isIgnoredByRules(rel, true, localRules)) {
-            skipped.ignoredByGitignore += 1;
-            continue;
-          }
-          walk(full, localRules);
-        } else if (st.isFile()) {
-          if (isSensitiveWorkspaceFilePath(rel) || isIgnoredByRules(rel, false, localRules)) {
-            skipped.ignoredByGitignore += 1;
-            continue;
-          }
-          if (discovered.length >= this.maxFiles) {
-            skipped.overFileCap += 1;
-            continue;
-          }
-          discovered.push(rel);
-        }
-      }
-    };
-    walk(root, []);
+    } catch (err) {
+      if (!isOver()) throw err;
+    } finally {
+      top.close();
+    }
+    let aborted = isOver();
+    skipped.readErrors += left.unreadable.length;
 
-    const existingRows = db.query('SELECT DISTINCT path, file_revision FROM code_chunks').all() as Array<{ path: string; file_revision: string }>;
+    const existingRows = aborted ? [] : db.query('SELECT DISTINCT path, file_revision FROM code_chunks').all() as Array<{ path: string; file_revision: string }>;
     const existingByPath = new Map<string, string>(existingRows.map((r) => [r.path, r.file_revision]));
     const discoveredSet = new Set(discovered);
 
@@ -998,14 +866,13 @@ export class CodeIndexStore {
     let skippedUnchanged = 0;
     let totalBytes = 0;
     let consecutiveFailures = 0;
-    let aborted = false;
 
-    for (let idx = 0; idx < discovered.length; idx += 1) {
-      if (signal?.aborted || this.epoch !== startEpoch || this.mutationEpoch !== buildMutationEpoch || !this.db) {
+    for (const rel of discovered) {
+      if (pace.isDue()) await pace.rest();
+      if (isOver()) {
         aborted = true;
         break;
       }
-      const rel = discovered[idx]!;
       // Re-validate every directory and leaf component right before reading so intermediate
       // directories swapped to symlinks during slow async builds are never followed.
       const preChecked = resolveSafeNonSymlinkFile(this.workspaceRoot, rel);
@@ -1048,7 +915,7 @@ export class CodeIndexStore {
         if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
           this.removeFileChunks(db, rel);
         } else {
-          const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), signal);
+          const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), pace, signal);
           if (
             this.epoch !== startEpoch
             || this.mutationEpoch !== buildMutationEpoch
@@ -1105,26 +972,18 @@ export class CodeIndexStore {
           break;
         }
       }
-
-      if ((idx + 1) % 20 === 0) {
-        await Promise.resolve();
-      }
     }
 
     let removedFiles = 0;
-    if (
-      !aborted
-      && this.epoch === startEpoch
-      && this.mutationEpoch === buildMutationEpoch
-      && this.db
-      && provider.dimensions === this.vectorDims
-    ) {
-      for (const oldPath of existingByPath.keys()) {
-        if (!discoveredSet.has(oldPath)) {
-          this.removeFileChunks(db, oldPath);
-          removedFiles += 1;
-        }
-      }
+    for (const oldPath of existingByPath.keys()) {
+      if (pace.isDue()) await pace.rest();
+      aborted ||= isOver();
+      if (aborted || provider.dimensions !== this.vectorDims) break;
+      if (discoveredSet.has(oldPath)) continue;
+      this.removeFileChunks(db, oldPath);
+      removedFiles += 1;
+    }
+    if (!aborted && !isOver() && provider.dimensions === this.vectorDims) {
       // Every non-aborted build guarantees all remaining rows belong to `activeSpace`
       // (either `forceReembed` reset the index up front, DB started empty, or `storedSpace === activeSpace`),
       // even when individual unreadable/over-cap/concurrently-changed files were skipped.
@@ -1550,7 +1409,7 @@ export class CodeIndexReindexScheduler {
       const timer = setTimeout(() => {
         this.timers.delete(p);
         if (!this.store.isKeepCurrent() || !this.store.hasCompletedBuild()) return;
-        void this.store.indexSingleFile(p).catch(() => {});
+        void this.store.refresh(p).catch(() => {});
       }, this.debounceMs);
       if (typeof timer.unref === 'function') timer.unref();
       this.timers.set(p, timer);
@@ -1585,7 +1444,7 @@ export function createCodebaseTools(
   const buildTool: CoreToolDefinition<Record<string, never>> = {
     name: 'codebase_build',
     riskClass: 'write',
-    description: 'Build or incrementally refresh the workspace semantic code index (SHA-256 skip unchanged, nested .gitignore aware).',
+    description: 'Build or incrementally refresh the workspace semantic code index (SHA-256 skip unchanged; leaves out what is ignored, as grep does).',
     inputSchema: z.object({}),
     describeActivity: () => ({ label: 'Building codebase semantic index' }),
     async execute(_input, ctx) {

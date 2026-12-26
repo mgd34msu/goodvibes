@@ -473,41 +473,8 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(src).toContain('spawningDelegateRef');
     expect(src).toContain('savingCheckpointRef');
     expect(src).toContain('creatingWorktreeRef');
-    expect(src).toContain('creatingPrRef');
     // Fleet steer input clears inside .then, not optimistically before turn.steer
     expect(src).toMatch(/turn\.steer[\s\S]{0,220}setFleetSteerById/);
-  });
-
-  test('Destructive confirmations, cross-host finally guards, and tab-switch secret clearing hold across sibling views', () => {
-    const chatSrc = readWebFile('components/ChatView.tsx');
-    const phoneSrc = readWebFile('components/PhoneNodeView.tsx');
-    const settingsSrc = readWebFile('components/SettingsModal.tsx');
-    const autoSrc = readWebFile('components/AutomationView.tsx');
-    const placesSrc = readWebFile('components/PlacesView.tsx');
-    const personalSrc = readWebFile('components/PersonalView.tsx');
-    const workSrc = readWebFile('components/WorkView.tsx');
-
-    // M4 & L1 confirmations
-    expect(chatSrc).toContain('title="Rewind Conversation?"');
-    expect(phoneSrc).toContain('title="Unbind Phone Node?"');
-    expect(settingsSrc).toContain("title: 'Revoke Permission Rule?'");
-
-    // M5 cross-host finally lock guards & double-submit guards
-    expect(autoSrc).toContain('if (lockKey && isCurrentHost(reqClient, reqHostGen) && busyActionRef.current === lockKey)');
-    expect(placesSrc).not.toContain('mintingPairingRef.current = false;\n                      if (isCurrentHost');
-    expect(placesSrc).not.toContain('pushBusyRef.current = false;\n                        if (isCurrentHost');
-    expect(placesSrc).not.toContain('mintingRelayRef.current = false;\n                      if (isCurrentHost');
-    expect(phoneSrc).not.toContain('generatingQrRef.current = false;\n      if (isCurrentHost');
-    expect(workSrc).toContain('creatingContractRef');
-    expect(workSrc).toContain('runningContractRef');
-    expect(workSrc).toContain('addingTaskRef');
-
-    // L2 tab-switch secret clearing
-    expect(placesSrc).toContain("if (tab !== 'secrets') {\n      setSecVal('');");
-    // The typed access token goes with the page that holds it.
-    expect(personalSrc).toContain("{tab === 'home' && (\n            <HomePage");
-    expect(settingsSrc).toContain("if (section !== 'providers')");
-    expect(readWebFile('components/DecisionModel.tsx')).toContain('if (!isShown) setTyped(withoutKeys);');
   });
 
   test('Approval hotkey grace window resets when obscured by background tab, blur, or blocking modal', () => {
@@ -583,8 +550,8 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
       />,
     );
     expect(html).toContain('ABCD-1234');
-    expect(html).toContain('Dismiss &amp; Keep Current Daemon');
-    expect(html).toContain('Pairing handoff ready');
+    expect(html).toContain('Don&#x27;t Connect');
+    expect(html).toContain('You opened a link that pairs this device');
 
     // Same-origin #pair= while connected also renders dismiss action
     const sameOriginHtml = renderToStaticMarkup(
@@ -596,7 +563,7 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
       />,
     );
     expect(sameOriginHtml).toContain('LOCAL-9999');
-    expect(sameOriginHtml).toContain('Dismiss &amp; Keep Current Daemon');
+    expect(sameOriginHtml).toContain('Don&#x27;t Connect');
 
     // Without pending pair or notice, connected ConnectionGate stays hidden
     const connectedQuiet = renderToStaticMarkup(

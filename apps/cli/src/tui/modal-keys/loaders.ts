@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   hookEndText,
   parseDiffLines,
@@ -34,6 +34,7 @@ import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
 import type { doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
+import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
 import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
@@ -187,8 +188,7 @@ export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask:
   try {
     return await ask();
   } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+    if (isUnknownMethod(err)) {
       await tui.client.call('modules.setEnabled', { moduleId, enabled: true });
       return ask();
     }
@@ -580,7 +580,7 @@ async function readResourceInspector(
       if (tui.deps.sshActive) {
         return {
           title: 'Git Worktrees',
-          emptyMessage: 'The worktrees of this computer cannot be used while GoodVibes works over --ssh.',
+          emptyMessage: WORKTREES_OVER_SSH,
           items: [],
         };
       }

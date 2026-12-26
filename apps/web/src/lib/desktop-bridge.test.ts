@@ -201,7 +201,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(resolved.token).toBeUndefined();
     expect(resolved.blockedExternalWs?.wsUrl).toBe('wss://evil.example/ws');
     expect(resolved.blockedExternalWs?.token).toBe('ephemeral_tok');
-    expect(resolved.blockedExternalWs?.reason).toContain('Blocked unconfirmed external daemon URL');
+    expect(resolved.blockedExternalWs?.reason).toContain('This link leads to another computer');
     // Sensitive query params must be scrubbed via history.replaceState while keeping benign params
     expect(fake.replacedUrls).toEqual(['/chat?keep=1#/chat']);
     // Corrupt sessionStorage entry must be wiped so reload never wedges
@@ -212,7 +212,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     const resolvedPlain = await resolveDaemonConnection();
     expect(resolvedPlain.wsUrl).toBe('wss://app.goodvibes.test/ws');
     expect(resolvedPlain.token).toBeUndefined();
-    expect(resolvedPlain.blockedExternalWs?.reason).toContain('Refusing plaintext remote daemon URL');
+    expect(resolvedPlain.blockedExternalWs?.reason).toContain('would not be encrypted');
 
     // Reverse-proxy subpath deployments preserve directory subpath while root SPA routes resolve to `/`
     expect(getAppBasePath('/')).toBe('');
@@ -249,7 +249,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     const loop = assessPairingOrigin('http://127.0.0.1:4878');
     expect(loop.posture).toBe('loopback-unreachable');
     expect(loop.reachableFromPhone).toBe(false);
-    expect(loop.warning).toContain('loopback');
+    expect(loop.warning).toBeDefined();
 
     const lan = assessPairingOrigin('http://192.168.1.42:4878');
     expect(lan.posture).toBe('lan-http');

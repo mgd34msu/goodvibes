@@ -42,6 +42,7 @@ import {
   type PluginTrustTier,
 } from '@goodvibes/tools-core';
 import type { DaemonContext } from './daemon-context.ts';
+import type { PanelTables } from './panel-tables.ts';
 
 const CATALOG_FETCH_TIMEOUT_MS = 30_000;
 const CATALOG_SEQUENCES_SETTING_KEY = 'plugins.catalog.sequences';
@@ -130,15 +131,16 @@ export function emitPluginChangedEvent(
  * preserves all declarative widget fields (`metrics`, `table`, `markdown`, `progress`,
  * `form`, `tabs`, `sections`, `actions`, `title`, `text`) while stripping raw `uiHtml`
  * so untrusted HTML is served strictly through the opaque-origin HTTP route.
+ * The rows of a long table that are not needed at once stay in `tables`.
  */
-export function sanitizeRenderedPanelForRpc(rendered: PluginPanelRenderResult): Record<string, unknown> {
+export function sanitizeRenderedPanelForRpc(rendered: PluginPanelRenderResult, tables: PanelTables): Record<string, unknown> {
   const rawStructured = rendered.structured;
   const hasUiHtml = Boolean(rawStructured?.uiHtml && rawStructured.uiHtml.trim().length > 0);
   let safeStructured: Omit<PluginStructuredPanelContent, 'uiHtml'> | undefined;
   if (rawStructured !== undefined) {
-    const { uiHtml: _strippedUiHtml, ...rest } = rawStructured;
-    if (Object.keys(rest).length > 0) {
-      safeStructured = rest;
+    const { uiHtml: _strippedUiHtml, table, ...rest } = rawStructured;
+    if (table || Object.keys(rest).length > 0) {
+      safeStructured = { ...rest, ...(table ? { table: tables.firstPart(rendered.pluginId, table) } : {}) };
     }
   }
   return {

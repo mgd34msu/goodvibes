@@ -1,5 +1,13 @@
 import { whyNotLoaded } from '@goodvibes/client-runtime';
-import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
+import {
+  loadedRowsOf,
+  PANEL_TABLE_ROWS,
+  panelWithRows,
+  programCommandSummary,
+  type PanelRowsAnswer,
+  type PanelRowsRequest,
+  type ProgramCommands,
+} from '@goodvibes/contracts';
 import {
   extractPluginPanelsFromList,
   summarizePluginsReloadResponse,
@@ -241,6 +249,9 @@ function seedPanelFormValues(rendered: RenderedPluginPanelData | null): Record<s
   return values;
 }
 
+const rowsReader = ({ client }: TuiSessionState) => (request: PanelRowsRequest) =>
+  client.call<PanelRowsAnswer>('plugins.panelRows', { ...request });
+
 export function renderSelectedPluginPanel(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -248,6 +259,8 @@ export function renderSelectedPluginPanel(
   preserveFormValues = false,
 ): void {
   const panel = wm.panels[wm.selectedPanelIndex];
+  const asked = (wm.asked ?? 0) + 1;
+  wm.asked = asked;
   if (!panel) {
     wm.renderedPanel = null;
     wm.loading = false;
@@ -263,16 +276,20 @@ export function renderSelectedPluginPanel(
   wm.loading = true;
   wm.error = undefined;
   actions.renderNow();
+  const isWanted = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.asked === asked;
   void tui.client
     .call<RenderedPluginPanelData>('plugins.renderPanel', { panelId: panelKey, width, height })
-    .then((rendered) => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      const curPanel = wm.panels[wm.selectedPanelIndex];
-      if (!curPanel || getPanelKey(curPanel) !== panelKey) return;
+    .then(async (made) => {
+      if (!isWanted()) return;
+      const isMadeAgain = preserveFormValues && wm.renderedKey === panelKey;
+      // Who has scrolled down in its table stays there
+      const rendered = (isMadeAgain ? await panelWithRows(made, loadedRowsOf(wm.renderedPanel), rowsReader(tui)) : made) ?? made;
+      if (!isWanted()) return;
       wm.renderedPanel = rendered;
+      wm.renderedKey = panelKey;
       wm.loading = false;
       wm.error = undefined;
-      if (!preserveFormValues) {
+      if (!isMadeAgain) {
         wm.formValues = seedPanelFormValues(rendered);
         wm.scrollOffset = 0;
         wm.selectedActionIndex = 0;
@@ -287,9 +304,51 @@ export function renderSelectedPluginPanel(
       actions.renderNow();
     })
     .catch((err) => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      if (!isWanted()) return;
       wm.loading = false;
       wm.error = sanitizeDisplayText(err instanceof Error ? err.message : String(err));
+      actions.renderNow();
+    });
+}
+
+/** So many lines before the end of what is loaded, the next rows are read. */
+const LINES_AHEAD = PANEL_TABLE_ROWS / 2;
+
+/** Scrolls the panel, and reads on in its table when the end of what is loaded comes near. */
+function scrollPanel(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+  lines: number,
+): void {
+  const { maxScroll } = wm.reach ?? { maxScroll: 0 };
+  const from = Math.min(maxScroll, wm.scrollOffset);
+  wm.scrollOffset = Math.max(0, Math.min(maxScroll, from + lines));
+  actions.renderNow();
+  if (lines > 0 && wm.reach && wm.reach.linesToMoreRows < LINES_AHEAD) loadMoreRows(tui, actions, wm);
+}
+
+function loadMoreRows(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+): void {
+  const panel = wm.renderedPanel;
+  if (!panel || wm.isReadingOnIn === panel) return;
+  const isWanted = (): boolean => !tui.closed && tui.activeWorkspaceModal === wm && wm.renderedPanel === panel;
+  wm.isReadingOnIn = panel;
+  void panelWithRows(panel, loadedRowsOf(panel) + PANEL_TABLE_ROWS, rowsReader(tui))
+    .then((longer) => {
+      if (!isWanted()) return;
+      if (longer) {
+        wm.renderedPanel = longer;
+        actions.renderNow();
+      } else renderSelectedPluginPanel(tui, actions, wm, true);
+    })
+    .catch((err) => {
+      if (!isWanted()) return;
+      wm.isReadingOnIn = undefined;
+      wm.statusNotice = sanitizeDisplayText(failure(err, 'The next rows could not be read'));
       actions.renderNow();
     });
 }
@@ -368,9 +427,7 @@ export async function refreshActivePluginModal(
     wm.panels = panels;
     if (panels.length === 0) {
       wm.selectedPanelIndex = 0;
-      wm.renderedPanel = null;
-      wm.loading = false;
-      actions.renderNow();
+      renderSelectedPluginPanel(tui, actions, wm);
       return;
     }
     const nextIdx = prevKey ? panels.findIndex((p) => getPanelKey(p) === prevKey) : -1;
@@ -679,30 +736,19 @@ export function handlePanelsModalKey(
     if (wm.panels.length > 1) {
       wm.selectedPanelIndex = (wm.selectedPanelIndex - 1 + wm.panels.length) % wm.panels.length;
       renderSelectedPluginPanel(tui, actions, wm);
-    } else if (wm.scrollOffset > 0) {
-      wm.scrollOffset -= 1;
-      actions.renderNow();
-    }
+    } else scrollPanel(tui, actions, wm, -1);
     return;
   }
   if (nav === 'move-down' || ev.name === 'down') {
     if (wm.panels.length > 1) {
       wm.selectedPanelIndex = (wm.selectedPanelIndex + 1) % wm.panels.length;
       renderSelectedPluginPanel(tui, actions, wm);
-    } else {
-      wm.scrollOffset += 1;
-      actions.renderNow();
-    }
+    } else scrollPanel(tui, actions, wm, 1);
     return;
   }
-  if (ev.name === 'pageup') {
-    wm.scrollOffset = Math.max(0, wm.scrollOffset - 6);
-    actions.renderNow();
-    return;
-  }
-  if (ev.name === 'pagedown') {
-    wm.scrollOffset += 6;
-    actions.renderNow();
+  if (ev.name === 'pageup' || ev.name === 'pagedown') {
+    const page = Math.max(1, (wm.reach?.room ?? 1) - 1);
+    scrollPanel(tui, actions, wm, ev.name === 'pageup' ? -page : page);
     return;
   }
   if (ev.name === 'tab') {
@@ -740,8 +786,7 @@ export function handlePanelsModalKey(
         return;
       }
     }
-    wm.scrollOffset = Math.max(0, wm.scrollOffset + (ev.name === 'left' ? -2 : 2));
-    actions.renderNow();
+    scrollPanel(tui, actions, wm, ev.name === 'left' ? -2 : 2);
     return;
   }
 

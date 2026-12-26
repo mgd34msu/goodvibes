@@ -7,7 +7,6 @@ import {
   buildSanitizedEnv,
   readStreamBounded,
   runContained,
-  runGitAlsoOutsideSparse,
   spawnContainedProcess,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
@@ -21,6 +20,7 @@ import {
   listMarkedFiles,
   nameText,
   type PreparedGit,
+  stageFiles,
   withPreparedGit,
 } from '@goodvibes/vcs-git';
 import {
@@ -131,6 +131,8 @@ interface HardenedGitOptions {
   readonly requireOsContainment?: boolean | undefined;
   readonly writableGitDirs?: boolean | undefined;
   readonly extraEnv?: Readonly<Record<string, string>> | undefined;
+  /** The submodules that Git can go into, where that depends on more than its arguments. */
+  readonly submodules?: readonly string[] | undefined;
 }
 
 interface HardenedGitResult {
@@ -144,7 +146,7 @@ const MAX_OUTPUT_BYTES = 256 * 1024;
 
 function runHardenedGit(safeWorktreePath: string, args: readonly string[], opts?: HardenedGitOptions): Promise<HardenedGitResult> {
   const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
-  return withPreparedGit(safeWorktreePath, args, gitEnv, { contained: Boolean(opts?.requireOsContainment) }, (prepared) =>
+  return withPreparedGit(safeWorktreePath, args, gitEnv, { contained: Boolean(opts?.requireOsContainment), submodules: opts?.submodules }, (prepared) =>
     runPreparedGit(safeWorktreePath, prepared, opts));
 }
 
@@ -501,10 +503,12 @@ export async function findSubmoduleCommitOnlyHere(
   for (const path of changedPaths) {
     const folder = join(safeWorktreePath, path);
     try {
-      if (!lstatSync(folder).isDirectory() || !existsSync(join(folder, '.git'))) continue;
+      if (!lstatSync(folder).isDirectory()) continue;
     } catch {
       continue; // Deleted
     }
+    // One without files, where Git would tell of the project around it.
+    if (discoverRepoLayout(folder).worktreeRoot !== realpathSync(folder)) continue;
     if (await countCommitsOnlyHere(folder, ['HEAD'], { requireOsContainment }) !== 0) return path;
   }
   return undefined;
@@ -622,11 +626,7 @@ export async function autoCommitContractWorktree(
       runHardenedGit(safeWorktreePath, STATUS_ARGS, { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
       listMarkedFiles(safeWorktreePath, { requireOsContainment }),
-      runHardenedGit(
-        safeWorktreePath,
-        ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U', '-z'],
-        { requireOsContainment },
-      ),
+      runHardenedGit(safeWorktreePath, ['ls-files', '--unmerged', '-z'], { requireOsContainment }),
     ]);
   } catch (err) {
     const detail = err instanceof GitHardeningError
@@ -661,15 +661,10 @@ export async function autoCommitContractWorktree(
   }
 
   try {
-    const addRes = await runGitAlsoOutsideSparse(['add', '-A'], () => discoverRepoLayout(safeWorktreePath).gitDir, (args) => runHardenedGit(safeWorktreePath, args, {
-      requireOsContainment,
-      writableGitDirs: true,
-    }));
-    if (!addRes.ok) {
-      return {
-        ok: false,
-        reason: `Failed to stage contract attempt changes: ${(addRes.stderr || addRes.stdout).trim() || 'git add failed'}`,
-      };
+    try {
+      await stageFiles(safeWorktreePath, ['.'], { requireOsContainment });
+    } catch (err) {
+      return { ok: false, reason: `Failed to stage contract attempt changes: ${err instanceof Error ? err.message : String(err)}` };
     }
     const [nameRes, emailRes] = await Promise.all([
       runHardenedGit(safeWorktreePath, ['config', '--get', 'user.name'], { requireOsContainment }),
@@ -688,6 +683,7 @@ export async function autoCommitContractWorktree(
     const commitRes = await runHardenedGit(safeWorktreePath, ['commit', '--no-gpg-sign', '-m', cleanMsg], {
       requireOsContainment,
       writableGitDirs: true,
+      submodules: [],
       ...(Object.keys(identityEnv).length > 0 ? { extraEnv: identityEnv } : {}),
     });
     if (!commitRes.ok) {

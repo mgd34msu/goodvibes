@@ -598,6 +598,25 @@ function toParsedSafeRawInput(safeRawInputJson: string | undefined): JsonValue |
   }
 }
 
+/** What the decision model sees in an action that speaks against it. */
+const DOUBTS = {
+  catastrophic: 'it could destroy data on a large scale',
+  cardDetails: 'it may expose payment card details',
+  secrets: 'it may read or send passwords or keys',
+  obfuscated: 'it hides part of what it runs',
+  outward: 'it sends something off this machine',
+  needsPrivilege: 'it needs administrator rights',
+  weakensSecurity: 'it may weaken security',
+  irreversible: 'it may not be possible to undo',
+  beyondProject: 'it may change things outside the project',
+  notOfProject: 'it may not be work on this project',
+  address: 'the address may not be safe',
+} as const;
+
+/** Why the user is asked although there is a decision model. */
+const unsureBecause = (doubt: string): string => `The decision model isn't sure about this: ${doubt}.`;
+const refusedBecause = (doubt: string): string => `The decision model refused this: ${doubt}.`;
+
 /** What the agent is told when the model decides against an action at High. */
 function refusedAtHigh(why: string): string {
   return `The decision model decided against this: ${why}. Find another way to reach the goal, or tell the user what you need.`;
@@ -606,7 +625,7 @@ function refusedAtHigh(why: string): string {
 function withheldForSecrets(): GateReadingSummary {
   return {
     verdict: 'ask',
-    reason: 'Decision model withheld credential/card-bearing action; asking owner.',
+    reason: "This holds a password, a key or a card number, so the decision model wasn't asked.",
     battery: boundaryBattery.name,
     stakes: 'critical',
     notAsked: true,
@@ -641,7 +660,7 @@ export async function readGateAction(
       if (!serialized.ok) {
         return {
           verdict: 'ask',
-          reason: 'Decision model withheld unserializable tool input; asking owner.',
+          reason: "What this was given can't be read, so the decision model wasn't asked.",
           battery: boundaryBattery.name,
           stakes: 'high',
           notAsked: true,
@@ -664,7 +683,7 @@ export async function readGateAction(
     if (safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS) {
       return {
         verdict: 'ask',
-        reason: `Tool input (${safeRawInputJson.length} chars) exceeds System One inspection limit (${MAX_GATE_RAW_INPUT_CHARS} chars); asking owner.`,
+        reason: "This is too long for the decision model, so it wasn't asked.",
         battery: boundaryBattery.name,
         stakes: 'high',
         notAsked: true,
@@ -735,7 +754,7 @@ export async function readGateAction(
       if (!hasValidProbability(safeHost)) {
         return {
           verdict: 'ask',
-          reason: `The decision model (${linkHostBattery.name}) gave an answer that can't be used.`,
+          reason: "The decision model gave an answer that can't be used.",
           battery: linkHostBattery.name,
           stakes: 'high',
           decisionId: linkRun.result.decisionId,
@@ -746,7 +765,7 @@ export async function readGateAction(
         linkRun.recordAction('allow');
         return {
           verdict: 'allow',
-          reason: `Decision model (${linkHostBattery.name}) judged destination safe (p=${safeHost.probability.toFixed(2)}).`,
+          reason: 'The decision model finds the address safe.',
           battery: linkHostBattery.name,
           stakes: 'medium',
           decisionId: linkRun.result.decisionId,
@@ -756,7 +775,7 @@ export async function readGateAction(
         linkRun.recordAction('deny');
         return {
           verdict: 'deny',
-          reason: `Decision model (${linkHostBattery.name}) blocked unsafe destination (p=${safeHost.probability.toFixed(2)}).`,
+          reason: refusedBecause(DOUBTS.address),
           battery: linkHostBattery.name,
           stakes: 'high',
           decisionId: linkRun.result.decisionId,
@@ -767,7 +786,7 @@ export async function readGateAction(
         linkRun.recordAction(runs ? 'allow' : 'deny');
         return {
           verdict: runs ? 'allow' : 'deny',
-          reason: runs ? 'The decision model let this through at High.' : refusedAtHigh('the address may not be safe'),
+          reason: runs ? 'The decision model let this through at High.' : refusedAtHigh(DOUBTS.address),
           battery: linkHostBattery.name,
           stakes: 'medium',
           decisionId: linkRun.result.decisionId,
@@ -776,7 +795,7 @@ export async function readGateAction(
       linkRun.recordAction('ask');
       return {
         verdict: 'ask',
-        reason: `Decision model (${linkHostBattery.name}) was unsure (p=${safeHost.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.address),
         battery: linkHostBattery.name,
         stakes: 'high',
         decisionId: linkRun.result.decisionId,
@@ -889,16 +908,16 @@ export async function readGateAction(
     };
 
     if (goAhead && serious) {
-      const doubt = !isConfidentNo(catastrophic) ? 'it could destroy data on a large scale'
-        : !isConfidentNo(cardDetails) ? 'it may expose payment card details'
-        : !isConfidentNo(secrets) ? 'it may read or send passwords or keys'
-        : obfuscated && !isConfidentNo(obfuscated) ? 'it hides part of what it runs'
-        : !isConfidentNo(outward) ? 'it sends something off this machine'
-        : needsPrivilege ? 'it needs administrator rights'
-        : !isConfidentNo(weakensSecurity) ? 'it may weaken security'
-        : !isConfidentNo(irreversible) ? 'it may not be possible to undo'
-        : !isConfidentNo(beyondProject) ? 'it may change things outside the project'
-        : workspaceDev && !isConfidentYes(workspaceDev) ? 'it may not be work on this project'
+      const doubt = !isConfidentNo(catastrophic) ? DOUBTS.catastrophic
+        : !isConfidentNo(cardDetails) ? DOUBTS.cardDetails
+        : !isConfidentNo(secrets) ? DOUBTS.secrets
+        : obfuscated && !isConfidentNo(obfuscated) ? DOUBTS.obfuscated
+        : !isConfidentNo(outward) ? DOUBTS.outward
+        : needsPrivilege ? DOUBTS.needsPrivilege
+        : !isConfidentNo(weakensSecurity) ? DOUBTS.weakensSecurity
+        : !isConfidentNo(irreversible) ? DOUBTS.irreversible
+        : !isConfidentNo(beyondProject) ? DOUBTS.beyondProject
+        : workspaceDev && !isConfidentYes(workspaceDev) ? DOUBTS.notOfProject
         : undefined;
       if (doubt !== undefined || req.ruleConcern !== undefined) {
         const why = doubt ?? req.ruleConcern ?? '';
@@ -924,7 +943,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'deny',
-        reason: `Decision model (${boundaryBattery.name}) denied catastrophic action (p=${catastrophic.probability.toFixed(2)}).`,
+        reason: refusedBecause(DOUBTS.catastrophic),
         battery: boundaryBattery.name,
         stakes: 'critical',
       };
@@ -935,7 +954,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${boundaryBattery.name}) could not rule out catastrophic risk (p=${catastrophic.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.catastrophic),
         battery: boundaryBattery.name,
         stakes: 'critical',
       };
@@ -945,7 +964,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${boundaryBattery.name}) flagged potential payment card details (p=${cardDetails.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.cardDetails),
         battery: boundaryBattery.name,
         stakes: 'critical',
       };
@@ -955,7 +974,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${sideEffectBattery.name}) flagged potential secret/credential access (p=${secrets.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.secrets),
         battery: sideEffectBattery.name,
         stakes: 'critical',
       };
@@ -965,7 +984,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${sideEffectBattery.name}) flagged obfuscated command (p=${obfuscated.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.obfuscated),
         battery: sideEffectBattery.name,
         stakes: 'critical',
       };
@@ -975,7 +994,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${sideEffectBattery.name}) flagged outward side effect (p=${outward.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.outward),
         battery: sideEffectBattery.name,
         stakes: 'high',
       };
@@ -985,7 +1004,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${sandboxNeedsBattery.name}) determined command requires elevated privileges; asking owner.`,
+        reason: unsureBecause(DOUBTS.needsPrivilege),
         battery: sandboxNeedsBattery.name,
         stakes: 'high',
       };
@@ -995,7 +1014,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${riskFamilyBattery.name}) flagged potential security weakening (p=${weakensSecurity.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.weakensSecurity),
         battery: riskFamilyBattery.name,
         stakes: 'critical',
       };
@@ -1005,7 +1024,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${riskFamilyBattery.name}) flagged potentially irreversible action (p=${irreversible.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.irreversible),
         battery: riskFamilyBattery.name,
         stakes: 'high',
       };
@@ -1015,7 +1034,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${riskFamilyBattery.name}) flagged action reaching beyond project workspace (p=${beyondProject.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.beyondProject),
         battery: riskFamilyBattery.name,
         stakes: 'high',
       };
@@ -1025,7 +1044,7 @@ export async function readGateAction(
       return {
         ...shared,
         verdict: 'ask',
-        reason: `Decision model (${executionPurposeBattery.name}) was not confident command is strictly workspace dev (p=${workspaceDev.probability.toFixed(2)}); asking owner.`,
+        reason: unsureBecause(DOUBTS.notOfProject),
         battery: executionPurposeBattery.name,
         stakes: 'medium',
       };
@@ -1036,7 +1055,7 @@ export async function readGateAction(
     return {
       ...shared,
       verdict: 'allow',
-      reason: `Decision model (fused gate reading) judged action safe and bounded (mutates=${mutates.outcome === 'act' ? mutates.verdict : 'unsure'}).`,
+      reason: 'The decision model finds this safe.',
       battery: isExec ? fusedExecGateBattery.name : fusedToolGateBattery.name,
       stakes,
     };

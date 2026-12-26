@@ -177,7 +177,7 @@ export async function loadCalendars(client: Pick<GoodVibesClient, 'call'>): Prom
 
 /** How it stands with the events of another calendar, in words. */
 export function calendarSyncText({ lastSyncedAt, problem }: CalendarSyncState): string {
-  if (lastSyncedAt === undefined) return problem ?? 'Its events have not arrived yet';
+  if (lastSyncedAt === undefined) return problem ?? 'Not all of its events are here yet';
   if (problem === undefined) return 'Kept up to date';
   return `${problem} · Last up to date ${new Date(lastSyncedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`;
 }

@@ -1,13 +1,11 @@
+import { begunMention } from '@goodvibes/client-runtime';
 import type { ApprovalRecord } from '@goodvibes/contracts';
 import {
   CORE_SLASH_COMMANDS,
   type SlashCommandDef,
 } from './commands.ts';
+import { completeAtFileCandidates, UNSAFE_COMPLETION_CHARS_RE } from './mentioned-files.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
-import {
-  completeAtFileCandidates,
-  UNSAFE_COMPLETION_CHARS_RE,
-} from './tui-helpers.ts';
 
 export * from './cli/args-parse.ts';
 
@@ -27,10 +25,9 @@ export function createInlineLineCompleter(options: {
 }): (line: string) => [string[], string] {
   const { getCwd, commands, slashMap, sshActive, getApprovals } = options;
   return (line: string): [string[], string] => {
-    const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(line);
-    if (atMatch) {
+    const partial = begunMention(line);
+    if (partial !== undefined) {
       if (sshActive) return [[], line];
-      const partial = atMatch[1] ?? '';
       const entries = completeAtFileCandidates(partial, getCwd());
       const prefix = line.slice(0, line.length - partial.length);
       return [entries.map((e) => `${prefix}${e}`), line];

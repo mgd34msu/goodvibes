@@ -1,6 +1,6 @@
 import {
   assertSafeServiceBaseUrl,
-  NoAnswerError,
+  BlockedAddressError,
   pinnedHttpRequestAnyAddress,
   resolveSafeServiceDestination,
   type ResolvedDestination,
@@ -37,16 +37,16 @@ function classifyJudgmentError(error: unknown): JudgmentError {
       return new JudgmentContextLimitError(requestId === undefined ? {} : { requestId });
     }
     const kind = transientStatus(status) ? 'unavailable' : 'rejected';
-    return new JudgmentError(kind, `System One answered HTTP ${status}`, {
+    return new JudgmentError(kind, `the decision model's server answered with HTTP ${status}`, {
       status,
       ...(requestId === undefined ? {} : { requestId }),
     });
   }
   if (error instanceof APIConnectionError) {
-    return new JudgmentError('unavailable', 'System One could not be reached');
+    return new JudgmentError('unavailable', 'the decision model could not be reached');
   }
   if (error instanceof TypeSafeError) {
-    return new JudgmentError('invalid-request', 'System One rejected the client request configuration');
+    return new JudgmentError('invalid-request', 'the settings of the decision model make no valid request');
   }
   return new JudgmentError('internal', 'The decision client failed internally. The operation has stopped.');
 }
@@ -55,7 +55,7 @@ function classifyJudgmentError(error: unknown): JudgmentError {
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 class ResponseTooLargeError extends Error {
-  constructor(readonly maxBytes: number) { super(`System One answered with more than ${maxBytes} bytes`); }
+  constructor(readonly maxBytes: number) { super(`the decision model's answer had more than ${maxBytes} bytes`); }
 }
 
 /**
@@ -151,15 +151,8 @@ export async function requestWithoutDeadline(
       );
     } catch (err) {
       if (signal.aborted) throw new APIUserAbortError(undefined, { cause: err });
-      const msg = err instanceof Error ? err.message : '';
-      if (
-        !(err instanceof NoAnswerError)
-        && !/DNS resolution failed/i.test(msg)
-        && /Blocked\b.*(?:metadata|private|restricted|loopback)/i.test(msg)
-      ) {
-        throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
-      }
-      throw new APIConnectionError('System One DNS resolution failed', { cause: err });
+      if (err instanceof BlockedAddressError) throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
+      throw new APIConnectionError("the name of the decision model's server was not found", { cause: err });
     }
   }
   const bodyText = body === undefined ? undefined : (body instanceof PreparedBody ? body.text : JSON.stringify(body));
@@ -214,12 +207,12 @@ export async function requestWithoutDeadline(
   } catch (error) {
     if (error instanceof JudgmentError) throw error;
     if (signal.aborted) throw new APIUserAbortError(undefined, { cause: error });
-    throw new APIConnectionError(error instanceof ResponseTooLargeError ? error.message : 'System One transport failed', { cause: error });
+    throw new APIConnectionError(error instanceof ResponseTooLargeError ? error.message : 'the decision model could not be reached', { cause: error });
   }
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { parsed = text; }
   if (!response.ok) throw APIError.fromResponse(response.status, parsed, response.headers);
-  if (parsed === null || typeof parsed !== 'object') throw new JudgmentError('invalid-response', 'System One returned an invalid response body');
+  if (parsed === null || typeof parsed !== 'object') throw new JudgmentError('invalid-response', 'the decision model gave no answer that can be read');
   return parsed;
 }
 

@@ -63,6 +63,7 @@ import {
   type ToolRegistry,
 } from '@goodvibes/tools-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { PanelTables } from './panel-tables.ts';
 import { PluginLogs } from './plugin-logs.ts';
 
 export interface DaemonPluginCommand {
@@ -110,6 +111,11 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'git_push',
   'git_pull',
   // Opt-in first-party module tools
+  'azdo_prs',
+  'azdo_work_items',
+  'bitbucket_checks',
+  'bitbucket_issues',
+  'bitbucket_prs',
   'bookmarks_save',
   'bookmarks_search',
   'browser_act',
@@ -444,6 +450,7 @@ export class DaemonPluginHost {
   private readonly panels = new Map<string, PluginRuntimePanelRegistration>();
   /** Pages of panels that were made and not fetched yet. */
   private readonly madePages = new Map<string, string>();
+  readonly panelTables = new PanelTables();
   private readonly eventSubscriptions = new Map<string, Set<PluginRuntimeEventSubscription>>();
   private readonly uiNotifications: PluginRuntimeUiNotification[] = [];
   private readonly pendingUiPrompts = new Map<string, {
@@ -900,6 +907,7 @@ export class DaemonPluginHost {
           const lowerPanelId = id.trim().toLowerCase();
           this.panels.delete(`${pluginId}:${lowerPanelId}`);
           this.madePages.delete(`${pluginId}:${lowerPanelId}`);
+          this.panelTables.drop(pluginId);
           if (lowerPanelId !== id) {
             this.panels.delete(`${pluginId}:${id}`);
           }
@@ -2262,10 +2270,19 @@ export class DaemonPluginHost {
     return rendered;
   }
 
-  /** The page of its own that a panel has. A client asks for the panel first, so the page made then is the one it gets. */
-  async panelPage(pluginId: string, panelId: string): Promise<string | undefined> {
+  /**
+   * The page of its own that a panel has, or `null` when there is no such panel. A client asks for the panel first, so
+   * the page made then is the one it gets.
+   */
+  async panelPage(pluginId: string, panelId: string): Promise<string | null | undefined> {
     const key = `${pluginId}:${panelId.trim().toLowerCase()}`;
-    const made = this.madePages.get(key) ?? (await this.renderPanel(`${pluginId}:${panelId}`)).structured?.uiHtml;
+    let made = this.madePages.get(key);
+    if (made === undefined) {
+      const panel = `${pluginId}:${panelId}`;
+      if (!this.findRegisteredPanel(panel)) await this.whenLoaded(['register.panel']);
+      if (!this.findRegisteredPanel(panel)) return null;
+      made = (await this.renderPanel(panel)).structured?.uiHtml;
+    }
     this.madePages.delete(key);
     return made;
   }
@@ -2637,6 +2654,7 @@ export class DaemonPluginHost {
     this.channelPlugins.clear();
     this.panels.clear();
     this.madePages.clear();
+    this.panelTables.drop();
     this.eventSubscriptions.clear();
     this.activatedSkillBundles.clear();
     this.skillBundleSkillIds.clear();

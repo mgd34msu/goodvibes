@@ -80,7 +80,7 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
     const problem = !dataBase64OrUri && !file && !stored
       ? 'the file itself was not kept.'
       : stored && stored.sizeBytes > MAX_DOCUMENT_BYTES
-        ? `it is larger than ${fileSizeText(MAX_DOCUMENT_BYTES)}. You can download it under Session Artifacts.`
+        ? `it is larger than ${fileSizeText(MAX_DOCUMENT_BYTES)}. You can download it under "Files of this chat".`
         : undefined;
     if (problem !== undefined) {
       setParsed(null);

@@ -14,8 +14,6 @@ const MAX_PROMISE_DEPTH = 8;
 const DEFAULT_MAX_STRING_CHARS = 2 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
 const DEFAULT_MAX_VALUES = 100_000;
-const MAX_ERROR_NAME_CHARS = 256;
-const MAX_ERROR_MESSAGE_CHARS = 64 * 1024;
 /** Marks the places of `fromJson` that hold the digits of a BigInt. */
 const BIG_PLACE = 4;
 
@@ -199,7 +197,7 @@ export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, opt
   const missing = (what: string, tooLarge = false): void => options.onMissing?.(what, tooLarge);
   const tooMany = (): void => missing(`more than ${count(maxValues)} values`, true);
 
-  const readText = (text: QuickJSHandle, keepStart?: number): string => {
+  const readText = (text: QuickJSHandle): string => {
     const length = readQuickJsLength(ctx, text);
     if (length > maxStringChars) {
       missing(`a text of ${count(length)} characters (at most ${count(maxStringChars)} fit)`, true);
@@ -231,9 +229,8 @@ export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, opt
       missing('a text that could not be read', true);
       return '[UnserializableString]';
     }
-    const kept = keepStart === undefined ? raw : raw.slice(0, keepStart);
-    charsLeft -= kept.length;
-    return kept;
+    charsLeft -= raw.length;
+    return raw;
   };
 
   const readObject = (current: QuickJSHandle): unknown => {
@@ -283,8 +280,8 @@ export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, opt
     // An error keeps its name and message to itself, a Map or Set all it has.
     const [message, name, size] = ['message', 'name', 'size'].map((key) => ctx.getProp(current, key)) as [QuickJSHandle, QuickJSHandle, QuickJSHandle];
     try {
-      if (ctx.typeof(name) === 'string') out['name'] = readText(name, MAX_ERROR_NAME_CHARS);
-      if (ctx.typeof(message) === 'string') out['message'] = readText(message, MAX_ERROR_MESSAGE_CHARS);
+      if (ctx.typeof(name) === 'string') out['name'] = readText(name);
+      if (ctx.typeof(message) === 'string') out['message'] = readText(message);
       if (ctx.typeof(size) === 'number' && ctx.getNumber(size) > 0) missing('a Map or Set (make a list or an object of it first)');
     } finally {
       message.dispose();

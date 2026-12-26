@@ -2,7 +2,7 @@
   "id": "./",
   "name": "GoodVibes",
   "short_name": "GoodVibes",
-  "description": "Unified AI coding, agent fleet, and personal operations platform",
+  "description": "AI agents for your code, your mail and calendar, and your computers",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -19,6 +19,6 @@
   "shortcuts": [
     { "name": "Chat", "short_name": "Chat", "url": "./#/chat" },
     { "name": "Work", "short_name": "Work", "url": "./#/work" },
-    { "name": "Phone Node", "short_name": "Phone", "url": "./#/phone" }
+    { "name": "Phone", "short_name": "Phone", "url": "./#/phone" }
   ]
 }

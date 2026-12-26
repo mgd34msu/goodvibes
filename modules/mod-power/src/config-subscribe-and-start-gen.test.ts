@@ -384,7 +384,7 @@ describe('mod-power regressions', () => {
 
     // 1. always-while-remote-enabled + remoteEnabled derives remote reason when idle
     await mgr.setPolicy({ mode: 'always-while-remote-enabled', remoteEnabled: true });
-    expect(mgr.status().reason).toBe('remote access enabled (always-while-remote-enabled policy)');
+    expect(mgr.status().reason).toBe('remote access is on');
 
     // 2. mode='manual' suppresses work-only reasons
     await mgr.setPolicy({ mode: 'manual', remoteEnabled: false });

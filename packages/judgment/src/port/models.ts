@@ -81,10 +81,10 @@ export function createModelCatalog(input: JudgmentConfig): ModelCatalog {
           }
           if (Object.hasOwn(rec, 'models') && Array.isArray(rec['models'])) {
             return rec['models'].map((entry: unknown) =>
-              projectModelCard(entry, 'name', 'System One returned an invalid model catalog'));
+              projectModelCard(entry, 'name', 'the decision endpoint returned an invalid model catalog'));
           }
         }
-        throw new JudgmentError('invalid-response', 'System One returned an invalid model catalog', {
+        throw new JudgmentError('invalid-response', 'the decision endpoint returned an invalid model catalog', {
           reason: 'malformed-response',
         });
       } catch (error) {

@@ -3,7 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseJsonExactly } from '@goodvibes/redaction';
-import { chmodPrivateFile, ensurePrivateDir, runStatements } from '@goodvibes/sandbox';
+import {
+  chmodPrivateFile,
+  ensurePrivateDir,
+  fillMessageIndex,
+  giveMessageIndexUp,
+  keepMessageIndex,
+  UNINDEXED_ROWS,
+} from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
@@ -33,9 +40,9 @@ import {
   sessionsWithTitle,
   SqliteReadWorkerClient,
   SqliteReadWorkerClosedError,
-  type ReadEventsSinceResult,
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
+import { readEventsSince, type ReadEventsSinceResult } from './events-since.ts';
 import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
@@ -44,11 +51,11 @@ import {
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
-import { indexedText, UNINDEXED_ROWS } from './search-index.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
-import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
+import { bringsVeryLongText, eventToStore } from './stored-events.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
+import { wordsOf, type NextWord } from './word-index.ts';
 import {
   AUTONOMY_LEVELS,
   foldedSearchTerms,
@@ -198,6 +205,8 @@ export interface EventSinkOptions {
   readonly retentionPolicy?: Partial<EventRetentionPolicy> | undefined;
   /** Optional provider returning active secret values to redact from archived event logs. */
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  /** What clients are told the service is called. */
+  readonly serviceId?: string | undefined;
 }
 
 export interface EventSinkDiagnostics {
@@ -255,6 +264,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
+  private readonly serviceId: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -269,6 +279,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     let walSidecarExists = false;
     this.dataDir = options?.dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : undefined);
     this.secretValuesProvider = options?.secretValuesProvider;
+    this.serviceId = options?.serviceId;
     this.retentionPolicy = options?.retentionPolicy
       ? normalizeEventRetentionPolicy(options.retentionPolicy, this.dataDir)
       : DEFAULT_EVENT_RETENTION_POLICY;
@@ -440,14 +451,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   private disableBrokenFts5Triggers(): void {
+    this.fts5Enabled = false;
     try {
-      runStatements(this.db, `
-        DROP TRIGGER IF EXISTS trg_messages_fts_ai;
-        DROP TRIGGER IF EXISTS trg_messages_fts_au;
-        DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
-        DROP TRIGGER IF EXISTS trg_messages_fts_ad;
-        DELETE FROM runtime_meta WHERE key = 'messages_fts_backfilled';
-      `);
+      giveMessageIndexUp(this.db);
     } catch {
       // Best-effort cleanup so writes continue fail-open
     }
@@ -455,60 +461,22 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private initFts5(): void {
     try {
-      runStatements(this.db, `
-        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-          content,
-          session_id UNINDEXED,
-          message_id UNINDEXED,
-          tokenize='unicode61'
-        );
-        DROP TRIGGER IF EXISTS trg_messages_fts_ai;
-        DROP TRIGGER IF EXISTS trg_messages_fts_au;
-        DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
-        DROP TRIGGER IF EXISTS trg_messages_fts_ad;
-        CREATE TRIGGER trg_messages_fts_ai
-        AFTER INSERT ON messages
-        WHEN new.delivery_state != 'streaming'
-        BEGIN
-          INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
-          VALUES (new.rowid, ${indexedText('new.content')}, new.session_id, new.id);
-        END;
-        CREATE TRIGGER trg_messages_fts_au
-        AFTER UPDATE OF content, delivery_state ON messages
-        WHEN new.delivery_state != 'streaming'
-        BEGIN
-          DELETE FROM messages_fts WHERE rowid = old.rowid;
-          INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
-          VALUES (new.rowid, ${indexedText('new.content')}, new.session_id, new.id);
-        END;
-        CREATE TRIGGER trg_messages_fts_au_reset
-        AFTER UPDATE OF delivery_state ON messages
-        WHEN old.delivery_state != 'streaming' AND new.delivery_state = 'streaming'
-        BEGIN
-          DELETE FROM messages_fts WHERE rowid = old.rowid;
-        END;
-        CREATE TRIGGER trg_messages_fts_ad AFTER DELETE ON messages BEGIN
-          DELETE FROM messages_fts WHERE rowid = old.rowid;
-        END;
-      `);
-      const backfilled = this.db.query<{ value_int: number }, []>(
-        "SELECT value_int FROM runtime_meta WHERE key = 'messages_fts_backfilled'",
-      ).get()?.value_int === 1;
-      if (!backfilled) {
-        this.db.transaction(() => {
-          this.db.exec('DELETE FROM messages_fts');
-          this.db.exec(
-            `INSERT INTO messages_fts(rowid, content, session_id, message_id) SELECT rowid, ${indexedText('content')}, session_id, id FROM messages WHERE delivery_state != 'streaming'`,
-          );
-          this.db.query(
-            "INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES ('messages_fts_backfilled', 1, ?)",
-          ).run(Date.now());
-        })();
-      }
-      this.fts5Enabled = true;
+      this.fts5Enabled = keepMessageIndex(this.db);
     } catch {
-      this.fts5Enabled = false;
       this.disableBrokenFts5Triggers();
+    }
+  }
+
+  /** Makes the index of words anew if there is none that holds all messages, beside everything else. Until then a search reads the messages themselves. */
+  async fillSearchIndex(): Promise<void> {
+    if (this.fts5Enabled) return;
+    try {
+      await this.stepwise.run(fillMessageIndex(this.db));
+      this.fts5Enabled = true;
+    } catch (err) {
+      if (this.closed) return;
+      this.disableBrokenFts5Triggers();
+      console.error(`[goodvibes:event-sink] The index for searches could not be made, so they take longer: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -584,7 +552,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             ...(a.detail !== null ? { detail: a.detail } : {}),
             ...readApprovalExtra(a.extra_json),
             status: 'denied',
-            decisionReason: 'Interrupted by daemon restart',
+            decisionReason: 'GoodVibes started again before you answered',
             createdAt: a.created_at,
             resolvedAt: now,
           },
@@ -738,7 +706,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ).run(this.runtimeEpoch).changes;
       // Prior-epoch `process_bound` running rows transition to `unknown` so external side effects are never blindly replayed
       const unknown = this.db.query(
-        "UPDATE outbox SET status = 'unknown', last_error = 'Interrupted by daemon restart (outcome unknown)' WHERE status = 'running' AND replay_class != 'replay_safe' AND (owner_epoch IS NULL OR owner_epoch < ?)",
+        "UPDATE outbox SET status = 'unknown', last_error = 'GoodVibes ended in the middle of it, so it is not known whether it went through.' WHERE status = 'running' AND replay_class != 'replay_safe' AND (owner_epoch IS NULL OR owner_epoch < ?)",
       ).run(this.runtimeEpoch).changes;
       return { requeued, unknown };
     })();
@@ -1031,11 +999,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   getCurrentSeq(): number {
     return readCurrentSeqFromDb(this.db);
-  }
-
-  getOldestRetainedSeq(): number {
-    const row = this.db.query<{ seq: number | null }, []>('SELECT MIN(seq) AS seq FROM events').get();
-    return row?.seq ?? 0;
   }
 
   private emitLiveEnvelope(liveEnv: EventEnvelope): void {
@@ -1353,6 +1316,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private deleteSessionProjections(sessionId: string): void {
     this.db.query('DELETE FROM sessions WHERE id = ?').run(sessionId);
+    this.db.query('INSERT OR IGNORE INTO deleted_sessions (id) VALUES (?)').run(sessionId);
     this.db.query('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?').run(sessionId);
     this.db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
     this.db.query('DELETE FROM queued_messages WHERE session_id = ?').run(sessionId);
@@ -1920,7 +1884,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (this.closed) return false;
     if (resolution === 'abandon') {
       const res = this.db.query(
-        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = 'Abandoned after unknown daemon restart outcome' WHERE id = ? AND status = 'unknown'",
+        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = 'You dropped it without knowing whether it went through.' WHERE id = ? AND status = 'unknown'",
       ).run(id);
       if (res.changes > 0) {
         this.db.query(
@@ -2095,8 +2059,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     `).all(needle, clamped);
 
     let msgRows: SearchMsgRow[] = [];
-    const ftsQuery = buildFts5MatchQuery(trimmed);
-    if (this.fts5Enabled && ftsQuery !== null) {
+    const ftsQuery = this.fts5Enabled ? buildFts5MatchQuery(trimmed, wordsOf(this.db, 'messages_fts')) : null;
+    if (ftsQuery !== null) {
       try {
         msgRows = this.db.query<SearchMsgRow, [string, number]>(`
           SELECT m.*, s.title AS session_title
@@ -2122,10 +2086,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         // Only permanently disable FTS5 and drop sync triggers on actual virtual-table
         // absence or structural corruption; query/syntax errors fall back for this single
         // query without mutating daemon or DB FTS5 state.
-        if (isFts5StructuralCorruptionError(err)) {
-          this.fts5Enabled = false;
-          this.disableBrokenFts5Triggers();
-        }
+        if (isFts5StructuralCorruptionError(err)) this.disableBrokenFts5Triggers();
         msgRows = runFallbackScan();
       }
     } else {
@@ -2182,49 +2143,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   // Queries & Snapshots
   // -------------------------------------------------------------------------
 
-  readEventsSince(sinceSeq: number, sessionId?: string): { readonly gap: boolean; readonly events: EventEnvelope[] } {
+  readEventsSince(sinceSeq: number, sessionId?: string, mostMissed?: number): ReadEventsSinceResult {
     this.flushStreamingDeltas();
-    const current = this.getCurrentSeq();
-    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > current) {
-      return { gap: true, events: [] };
-    }
-    const archivedThrough = this.getArchivedThroughSeq();
-    if (archivedThrough > 0 && sinceSeq < archivedThrough) {
-      return { gap: true, events: [] };
-    }
-    const oldest = this.getOldestRetainedSeq();
-    if (oldest > 1 && sinceSeq < oldest - 1) {
-      return { gap: true, events: [] };
-    }
-    if (oldest === 0 && current > 0 && sinceSeq < current) {
-      return { gap: true, events: [] };
-    }
-    const rows = sessionId
-      ? this.db.query<
-          { seq: number; event_id: string; ts: number; session_id: string | null; payload_json: string },
-          [number, string]
-        >('SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? AND (session_id IS NULL OR session_id = ?) ORDER BY seq ASC LIMIT 1001')
-          .all(sinceSeq, sessionId)
-      : this.db.query<
-          { seq: number; event_id: string; ts: number; session_id: string | null; payload_json: string },
-          [number]
-        >('SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 1001')
-          .all(sinceSeq);
-
-    if (rows.length > 1000) {
-      return { gap: true, events: [] };
-    }
-
-    return {
-      gap: false,
-      events: rows.map((r) => ({
-        seq: r.seq,
-        eventId: r.event_id,
-        ts: r.ts,
-        ...(r.session_id ? { sessionId: r.session_id } : {}),
-        event: storedEvent(this.db, r.payload_json),
-      })),
-    };
+    return readEventsSince(this.db, sinceSeq, sessionId, mostMissed);
   }
 
   listProjects(): ProjectRecord[] {
@@ -2244,6 +2165,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listSessions(): SessionRecord[] {
     const wsBySession = treeDurable.listAllSessionWorkspacesBySessionInDb(this.db);
     return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
+  }
+
+  /** Those of these sessions that were deleted. The others are there, or never were. */
+  deletedSessions(sessionIds: readonly string[]): string[] {
+    return this.db.query<{ id: string }, [string]>(
+      'SELECT id FROM deleted_sessions WHERE id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT id FROM sessions)',
+    ).all(JSON.stringify(sessionIds)).map(({ id }) => id);
   }
 
   getSession(id: string): SessionRecord | undefined {
@@ -2428,6 +2356,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       'SELECT * FROM messages WHERE id = ?',
     ).get(messageId);
     return row ? treeDurable.rowToMessageWithTree(row) : undefined;
+  }
+
+  /** A reply as far as it is written, also what is not stored yet. Unlike `getMessage` it stores nothing, so a piece on its way can ask for what came before it. */
+  replySoFar(messageId: string): MessageRecord | undefined {
+    const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>('SELECT * FROM messages WHERE id = ?').get(messageId);
+    if (!row) return undefined;
+    const reply = treeDurable.rowToMessageWithTree(row);
+    const waiting = (kind: StreamingDeltaKind): string => this.deltaCoalescer.waiting(reply.sessionId, reply.turnId ?? '', reply.id, kind);
+    const thinking = (reply.thinking ?? '') + waiting('turn.thinking_delta');
+    return { ...reply, content: reply.content + waiting('turn.delta'), ...(thinking ? { thinking } : {}) };
   }
 
   /** The newest file with this ID, or else this name, in a session or in one that has it as its agent. */
@@ -2653,6 +2591,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const autonomyLevel = this.getAutonomyLevel();
     return {
       cursor: this.getCurrentSeq(),
+      serviceId: this.serviceId,
       permissionMode,
       autonomyLevel,
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
@@ -2728,10 +2667,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         limit,
         this.fts5Enabled,
       ));
-      if (ftsCorrupt) {
-        this.fts5Enabled = false;
-        this.disableBrokenFts5Triggers();
-      }
+      if (ftsCorrupt) this.disableBrokenFts5Triggers();
       return result;
     } catch (err) {
       if (this.longWorker.isClosed()) throw err;
@@ -2743,7 +2679,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   searchChats(search: ChatSearch, signal?: AbortSignal): Promise<FoundChats> {
     return this.findApart(
       (worker) => worker.searchChats(search, this.fts5Enabled, signal),
-      (all, onBroken) => findChats(all, search, this.fts5Enabled, onBroken),
+      (all, words, onBroken) => findChats(all, search, words, onBroken),
       signal,
     );
   }
@@ -2752,7 +2688,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   foundTexts(query: string, after: number, signal?: AbortSignal): Promise<FoundTexts> {
     return this.findApart(
       (worker) => worker.foundTexts(query, after, this.fts5Enabled, signal),
-      (all, onBroken) => foundTexts(all, query, after, this.fts5Enabled, onBroken),
+      (all, words, onBroken) => foundTexts(all, query, after, words, onBroken),
       signal,
     );
   }
@@ -2767,15 +2703,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Searches in the thread for long jobs, or here when there is none. */
   private async findApart<T>(
     there: (worker: SqliteReadWorkerClient) => Promise<{ readonly result: T; readonly ftsCorrupt: boolean }>,
-    here: (all: <Row>(sql: string, params: readonly SQLQueryBindings[]) => Row[], onBroken: () => void) => T,
+    here: (all: <Row>(sql: string, params: readonly SQLQueryBindings[]) => Row[], words: NextWord | undefined, onBroken: () => void) => T,
     signal: AbortSignal | undefined,
   ): Promise<T> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas([]);
-    const onBroken = (): void => {
-      this.fts5Enabled = false;
-      this.disableBrokenFts5Triggers();
-    };
+    const onBroken = (): void => this.disableBrokenFts5Triggers();
     if (this.longWorker) {
       try {
         const { result, ftsCorrupt } = await this.inTurn(this.longWorker, there);
@@ -2785,24 +2718,25 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         if (signal?.aborted || this.longWorker.isClosed()) throw err;
       }
     }
-    return here((sql, params) => this.db.query<never, SQLQueryBindings[]>(sql).all(...params), onBroken);
+    const words = this.fts5Enabled ? wordsOf(this.db, 'messages_fts') : undefined;
+    return here((sql, params) => this.db.query<never, SQLQueryBindings[]>(sql).all(...params), words, onBroken);
   }
 
   /**
    * Off-main-thread WAL async cursor replay (falls back cleanly to sync on `:memory:` or non-WAL mounts).
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
-  async readEventsSinceAsync(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
+  async readEventsSinceAsync(sinceSeq: number, sessionId?: string, mostMissed?: number): Promise<ReadEventsSinceResult> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
     if (!this.readWorker) {
-      return this.readEventsSince(sinceSeq, sessionId);
+      return this.readEventsSince(sinceSeq, sessionId, mostMissed);
     }
     try {
-      return await this.readWorker.readEventsSince(sinceSeq, sessionId);
+      return await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
     } catch (err) {
       if (this.closed) throw err;
-      return this.readEventsSince(sinceSeq, sessionId);
+      return this.readEventsSince(sinceSeq, sessionId, mostMissed);
     }
   }
 
@@ -2820,6 +2754,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const data = await this.readWorker.getShellSnapshotData();
       return {
         ...data,
+        serviceId: this.serviceId,
         drivers: this.driverStatuses,
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],

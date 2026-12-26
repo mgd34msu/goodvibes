@@ -257,7 +257,7 @@ export function KnowledgeMap(props: {
         <strong><Network size={14} /> Knowledge Map ({inAll} · {edges.length} link{edges.length === 1 ? '' : 's'})</strong>
         <div className="gv-row">
           <button type="button" className="gv-btn" onClick={() => setShowRawJson((v) => !v)}>
-            <Code2 size={12} /> {showRawJson ? 'Map' : 'Raw JSON'}
+            <Code2 size={12} /> {showRawJson ? 'Map' : 'As JSON'}
           </button>
         </div>
       </div>

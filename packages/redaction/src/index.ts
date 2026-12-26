@@ -1,4 +1,5 @@
 import { types as utilTypes } from 'node:util';
+import { openEscapeIn, redactPayloadBearingAnsiEscapes, stripAnsiSequences } from './ansi.ts';
 import { collectAssignmentSpans } from './assignments.ts';
 import { collectPaymentCardSpans } from './card-numbers.ts';
 import { collectCommandSpans } from './commands.ts';
@@ -6,10 +7,12 @@ import { isSecretContent, nameStrength } from './credential-names.ts';
 import { isLongNumber, parseJsonExactly } from './exact-json.ts';
 import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
+import { Identity } from './identity.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { collectStatementSpans } from './statements.ts';
+import { TextCleaner } from './text-cleaner.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
 /**
@@ -52,160 +55,6 @@ const AUTH_HEADER_RE = /\b(?:proxy-)?authorization\s*:\s*(?=\S)/gi;
 
 /** Maximum lookback window needed for TRAILING_CREDENTIAL_KEY_* / TRAILING_AUTH_SCHEME_RE (max match length <= 95). */
 const MAX_CRED_KEY_LOOKBACK = 128;
-
-/**
- * Scan an ANSI escape sequence starting at `text[start] === '\x1b'`.
- * Returns `{ kind: 'complete', end }` for a complete CSI/OSC/DCS/charset/2-byte ESC sequence,
- * `{ kind: 'incomplete' }` if truncated at EOF, or `{ kind: 'invalid' }` if not a valid escape sequence.
- */
-function scanAnsiEscapeAt(
-  text: string,
-  start: number,
-): { readonly kind: 'complete'; readonly end: number } | { readonly kind: 'incomplete' } | { readonly kind: 'invalid' } {
-  const len = text.length;
-  const i = start + 1;
-  if (i >= len) return { kind: 'incomplete' };
-  const c1 = text.charCodeAt(i);
-  // CSI: ESC [ params(0x30-0x3f)* intermediates(0x20-0x2f)* final(0x40-0x7e)
-  if (c1 === 0x5b) {
-    let j = i + 1;
-    const limit = Math.min(len, start + 128);
-    while (j < limit) {
-      const c = text.charCodeAt(j);
-      if (c >= 0x30 && c <= 0x3f) {
-        j += 1;
-        continue;
-      }
-      break;
-    }
-    while (j < limit) {
-      const c = text.charCodeAt(j);
-      if (c >= 0x20 && c <= 0x2f) {
-        j += 1;
-        continue;
-      }
-      break;
-    }
-    if (j >= len) return j - start <= 128 ? { kind: 'incomplete' } : { kind: 'invalid' };
-    if (j >= limit) return { kind: 'invalid' };
-    const finalByte = text.charCodeAt(j);
-    if (finalByte >= 0x40 && finalByte <= 0x7e) {
-      return { kind: 'complete', end: j + 1 };
-    }
-    return { kind: 'invalid' };
-  }
-  // OSC (]) or DCS (P) / SOS (X) / PM (^) / APC (_)
-  if (c1 === 0x5d || c1 === 0x50 || c1 === 0x58 || c1 === 0x5e || c1 === 0x5f) {
-    const isOsc = c1 === 0x5d;
-    const limit = Math.min(len, start + 4096);
-    for (let j = i + 1; j < limit; j += 1) {
-      const c = text.charCodeAt(j);
-      if (isOsc && c === 0x07) {
-        return { kind: 'complete', end: j + 1 };
-      }
-      if (c === 0x1b) {
-        if (j + 1 >= len) return { kind: 'incomplete' };
-        if (text.charCodeAt(j + 1) === 0x5c) {
-          return { kind: 'complete', end: j + 2 };
-        }
-        return { kind: 'invalid' };
-      }
-    }
-    return len - start <= 4096 ? { kind: 'incomplete' } : { kind: 'invalid' };
-  }
-  // 3-byte charset designation / DEC private sequences: ESC [()*+-./#%] <byte>
-  if (
-    c1 === 0x28 || c1 === 0x29 || c1 === 0x2a || c1 === 0x2b
-    || c1 === 0x2d || c1 === 0x2e || c1 === 0x2f || c1 === 0x23 || c1 === 0x25
-  ) {
-    if (i + 1 >= len) return { kind: 'incomplete' };
-    const c2 = text.charCodeAt(i + 1);
-    if (c2 >= 0x20 && c2 <= 0x7e) {
-      return { kind: 'complete', end: i + 2 };
-    }
-    return { kind: 'invalid' };
-  }
-  // Standard 2-byte ESC sequence: ESC [@-~]
-  if (c1 >= 0x40 && c1 <= 0x7e) {
-    return { kind: 'complete', end: i + 1 };
-  }
-  return { kind: 'invalid' };
-}
-
-/** True for ESC second-byte introducers of payload-bearing ANSI strings: OSC `]`, DCS `P`, SOS `X`, PM `^`, APC `_`. */
-function isPayloadBearingAnsiIntroducer(code: number): boolean {
-  return code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f;
-}
-
-/**
- * Inspect and redact the inner payload of complete payload-bearing ANSI sequences
- * (OSC `ESC ] ... BEL|ST`, DCS `ESC P ... ST`, SOS `ESC X ... ST`, PM `ESC ^ ... ST`, APC `ESC _ ... ST`)
- * while preserving introducers, terminators, benign SGR color codes, and benign hyperlinks intact.
- */
-function redactPayloadBearingAnsiEscapes(
-  text: string,
-  redactPayload: (payload: string) => string,
-): string {
-  if (!text.includes('\x1b')) return text;
-  let out = '';
-  let chunkStart = 0;
-  let modified = false;
-  let i = 0;
-  while (i < text.length) {
-    if (text.charCodeAt(i) === 0x1b) {
-      const scan = scanAnsiEscapeAt(text, i);
-      if (scan.kind === 'complete') {
-        const c1 = text.charCodeAt(i + 1);
-        if (isPayloadBearingAnsiIntroducer(c1)) {
-          const termLen = c1 === 0x5d && text.charCodeAt(scan.end - 1) === 0x07 ? 1 : 2;
-          const payloadStart = i + 2;
-          const payloadEnd = scan.end - termLen;
-          if (payloadEnd > payloadStart) {
-            const payload = text.slice(payloadStart, payloadEnd);
-            const redactedPayload = redactPayload(payload);
-            if (redactedPayload !== payload) {
-              if (!modified) {
-                modified = true;
-              }
-              out += text.slice(chunkStart, payloadStart);
-              out += redactedPayload;
-              chunkStart = payloadEnd;
-            }
-          }
-        }
-        i = scan.end;
-        continue;
-      }
-    }
-    i += 1;
-  }
-  if (!modified) return text;
-  if (chunkStart < text.length) out += text.slice(chunkStart);
-  return out;
-}
-
-/** Fast O(N) ANSI escape stripper (removes all complete CSI/OSC/DCS/charset/2-byte ESC sequences). */
-function stripAnsiSequences(text: string): string {
-  if (!text.includes('\x1b')) return text;
-  let out = '';
-  let chunkStart = 0;
-  let i = 0;
-  while (i < text.length) {
-    if (text.charCodeAt(i) === 0x1b) {
-      const scan = scanAnsiEscapeAt(text, i);
-      if (scan.kind === 'complete') {
-        if (i > chunkStart) out += text.slice(chunkStart, i);
-        i = scan.end;
-        chunkStart = i;
-        continue;
-      }
-    }
-    i += 1;
-  }
-  if (chunkStart === 0) return text;
-  if (chunkStart < text.length) out += text.slice(chunkStart);
-  return out;
-}
 
 function matchTrailingCredentialKey(value: string): RegExpExecArray | null {
   const delimMatch = TRAILING_CREDENTIAL_KEY_DELIM_RE.exec(value);
@@ -437,10 +286,6 @@ function normalizeToken(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function isPlainEnglishWord(token: string): boolean {
   // Never exempt >=8-char hex tokens (e.g. `deadbeefcafebabe`) as plain English words
   if (token.length >= 8 && /^[a-f0-9]+$/i.test(token)) return false;
@@ -618,48 +463,6 @@ function hideSecrets(text: string, secretValues: readonly string[], reading: Rea
   return out;
 }
 
-function applyExportIdentityRedaction(text: string, ctx: ExportRedactionContext): string {
-  let out = text;
-  // Mask longer/specific profile values (e.g. email addresses) BEFORE shorter username tokens, case-insensitively.
-  if (ctx.profileValues) {
-    const sorted = [...ctx.profileValues].filter((v) => v.length >= 2).sort((a, b) => b.length - a.length);
-    for (const val of sorted) {
-      const escaped = escapeRegExp(val);
-      const re = val.length <= 4
-        ? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu')
-        : new RegExp(escaped, 'giu');
-      out = out.replace(re, () => '[REDACTED_PROFILE]');
-    }
-  }
-  if (ctx.homeDirectory) {
-    const home = ctx.homeDirectory.replace(/[\\/]+$/, '');
-    const sep = Math.max(home.lastIndexOf('/'), home.lastIndexOf('\\'));
-    if (sep >= 0 && sep < home.length - 1) {
-      const variants: Array<readonly [string, string]> = [
-        [home, `${home.slice(0, sep + 1)}[REDACTED]`],
-      ];
-      if (home.includes('\\')) {
-        const jsonEscaped = home.replace(/\\/g, '\\\\');
-        const jsonPrefix = home.slice(0, sep + 1).replace(/\\/g, '\\\\');
-        variants.push([jsonEscaped, `${jsonPrefix}[REDACTED]`]);
-        const forward = home.replace(/\\/g, '/');
-        const fwdSep = forward.lastIndexOf('/');
-        variants.push([forward, `${forward.slice(0, fwdSep + 1)}[REDACTED]`]);
-      }
-      variants.sort((a, b) => b[0].length - a[0].length);
-      for (const [needle, replacement] of variants) {
-        // Case-insensitive match (macOS/Windows paths) without mangling sibling dirs like `/home/alice.old`
-        out = out.replace(new RegExp(`${escapeRegExp(needle)}(?![\\p{L}\\p{N}_.-])`, 'giu'), () => replacement);
-      }
-    }
-  }
-  if (ctx.userName && ctx.userName.trim().length > 0) {
-    const u = ctx.userName.trim();
-    out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}_.-])${escapeRegExp(u)}(?![\\p{L}\\p{N}_.-])`, 'giu'), () => '[REDACTED]');
-  }
-  return out;
-}
-
 /** Mask credentials, cards and who the owner is, for logs, traces and support bundles. */
 export function redactLogText(text: string, ctx: ExportRedactionContext = {}): string {
   return redactExportText(hideSecrets(text, ctx.secretValues ?? [], 'log'), ctx);
@@ -667,21 +470,45 @@ export function redactLogText(text: string, ctx: ExportRedactionContext = {}): s
 
 /** Mask who the owner is (home directory, username, profile values) for outbound export. */
 export function redactExportText(text: string, ctx: ExportRedactionContext = {}): string {
+  const identity = Identity.of(ctx);
+  const hideIn = (part: string): string => applySpans(part, identity.find(part));
   if (!text.includes('\x1b')) {
-    return applyExportIdentityRedaction(text, ctx);
+    return hideIn(text);
   }
   const stripped = stripAnsiSequences(text);
-  const redactedStripped = applyExportIdentityRedaction(stripped, ctx);
+  const redactedStripped = hideIn(stripped);
   if (redactedStripped !== stripped) {
     return redactedStripped;
   }
-  let out = redactPayloadBearingAnsiEscapes(text, (payload) => applyExportIdentityRedaction(payload, ctx));
-  const hasAnsiExportValue =
-    Boolean(ctx.homeDirectory?.includes('\x1b'))
-    || Boolean(ctx.userName?.includes('\x1b'))
-    || Boolean(ctx.profileValues?.some((v) => v.includes('\x1b')));
-  if (hasAnsiExportValue) {
-    out = applyExportIdentityRedaction(out, ctx);
+  const out = redactPayloadBearingAnsiEscapes(text, hideIn);
+  return hasAnsiExportValue(ctx) ? hideIn(out) : out;
+}
+
+const hasAnsiExportValue = ({ homeDirectory, userName, profileValues = [] }: ExportRedactionContext): boolean =>
+  [homeDirectory, userName, ...profileValues].some((value) => value?.includes('\x1b'));
+
+/** So much of a text `redactExportInSteps` goes through in one step, which takes a few milliseconds. */
+export const REDACTION_STEP_CHARS = 64 * 1024;
+
+/** `redactExportText` for a text that may be very long: something else can be done after each step. */
+export function* redactExportInSteps(text: string, ctx: ExportRedactionContext = {}): Generator<void, string> {
+  if (text.length <= REDACTION_STEP_CHARS || hasAnsiExportValue(ctx)) return redactExportText(text, ctx);
+  const cleaner = new TextCleaner();
+  let cleaned = '';
+  for (let at = 0; at < text.length; at += REDACTION_STEP_CHARS) {
+    cleaned += cleaner.next(text.slice(at, at + REDACTION_STEP_CHARS), ctx);
+    yield;
+  }
+  cleaned += cleaner.rest(ctx);
+  if (cleaner.hasHidden || !text.includes('\x1b')) return cleaned;
+  // Nothing is hidden in what can be read, so the escape sequences stay, without what is hidden inside them.
+  let out = '';
+  for (let at = 0; at < text.length;) {
+    const piece = text.slice(at, at + REDACTION_STEP_CHARS);
+    const end = at + piece.length === text.length ? piece.length : openEscapeIn(piece);
+    out += redactPayloadBearingAnsiEscapes(piece.slice(0, end), (payload) => redactExportText(payload, ctx));
+    at += end;
+    yield;
   }
   return out;
 }
@@ -1145,6 +972,7 @@ export {
 } from './exact-json.ts';
 export { dropLinkTracking, readHistoryUrl } from './links.ts';
 export { cleanLogOutput, hideInLogs } from './log-output.ts';
+export { TextCleaner } from './text-cleaner.ts';
 export {
   CardMaterialRedactor,
   safeDecodePercent,

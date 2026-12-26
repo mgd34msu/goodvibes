@@ -9,7 +9,7 @@ import {
   type ClientRoute,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
-import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { RefusedError, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { useDeepLinks, type PendingApprovalActionState } from '../app/useDeepLinks.ts';
 import { decodeBase64Bytes, parseSafeZipArchive } from '../lib/document-parsers.ts';
 import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-terminal-backend.ts';
@@ -566,7 +566,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       }),
       'mcp.apps.updateModelContext': () => ({ ok: true, text: 'untrusted PR body' }),
       'mcp.apps.callTool': (params?: Record<string, unknown>) => {
-        if (params?.['approved'] !== true) throw new Error('Explicit user approval (approved: true) is required');
+        if (params?.['approved'] !== true) throw new RefusedError('APPROVAL_NEEDED', '"merge" runs only once you allow it.');
         return { ok: true, output: 'Merged #42' };
       },
     };
@@ -760,7 +760,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       toggleCheckbox(saveCheck, true);
       await flushMicrotasks();
     });
-    const vaultInput = win.document.querySelector('input[aria-label="Vault key name"]')!;
+    const vaultInput = win.document.querySelector('input[aria-label="Name it is kept under"]')!;
     await act(async () => {
       changeInput(vaultInput, 'mcp.registry.token');
       await flushMicrotasks();

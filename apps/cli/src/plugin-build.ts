@@ -11,6 +11,7 @@ import {
 import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { hasMoreRows, type PanelTablePart } from '@goodvibes/contracts';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   addressInStyleSheet,
@@ -42,7 +43,6 @@ import {
   type PluginPanelProgress,
   type PluginPanelSection,
   type PluginPanelTab,
-  type PluginPanelTable,
 } from '@goodvibes/tools-core';
 import { CONFINED_PLUGIN_BUILD_NS, publishPluginBuild } from './plugin-build-output.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -1211,7 +1211,7 @@ export interface StructuredPanelWidgetFields {
   readonly text?: string | undefined;
   readonly sections?: readonly PluginPanelSection[] | undefined;
   readonly metrics?: readonly PluginPanelMetric[] | undefined;
-  readonly table?: PluginPanelTable | undefined;
+  readonly table?: PanelTablePart | undefined;
   readonly markdown?: string | undefined;
   readonly progress?: readonly PluginPanelProgress[] | undefined;
   readonly form?: PluginPanelForm | undefined;
@@ -1255,6 +1255,10 @@ export function formatStructuredPanelWidgetsText(structured: StructuredPanelWidg
       `  ${cols.map((c) => '-'.repeat(Math.max(3, c.length))).join('-+-')}`,
       ...structured.table.rows.map((r) => `  ${r.map((cell) => sanitizeDisplayText(cell)).join(' | ')}`),
     ];
+    if (hasMoreRows(structured.table)) {
+      const { rows, rowCount = 0 } = structured.table;
+      rowLines.push(`  ${rows.length.toLocaleString()} of ${rowCount.toLocaleString()} rows. /panels shows all of them.`);
+    }
     parts.push(rowLines.join('\n'));
   }
   if (typeof structured.markdown === 'string' && structured.markdown.trim().length > 0) {

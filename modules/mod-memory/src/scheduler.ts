@@ -3,19 +3,16 @@ import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
-/**
- * Formats a concise one-line consolidation receipt suitable for session attach banners.
- * Returns `null` when the scan produced no merges, stale marks, or proposals (no-op scan).
- */
-export function formatConsolidationReceipt(receipt: MemoryConsolidationReceipt): string | null {
-  if (receipt.merged === 0 && receipt.archived === 0 && receipt.proposalsCreated === 0) {
-    return null;
-  }
-  const parts = [`Memory consolidation (${receipt.scope}): scanned ${receipt.scanned}`];
-  if (receipt.merged > 0) parts.push(`merged ${receipt.merged}`);
-  if (receipt.archived > 0) parts.push(`marked stale ${receipt.archived}`);
-  if (receipt.proposalsCreated > 0) parts.push(`${receipt.proposalsCreated} proposal(s) awaiting review`);
-  return parts.join(' · ');
+/** What looking through the memories led to, in one line. Nothing when it led to nothing. */
+export function formatConsolidationReceipt({ scanned, merged, archived, proposalsCreated, toCompare, problem }: MemoryConsolidationReceipt): string | null {
+  const parts: string[] = [];
+  if (merged > 0) parts.push(`${merged} merged into others`);
+  if (archived > 0) parts.push(`${archived} marked as out of date`);
+  if (proposalsCreated > 0) parts.push(proposalsCreated === 1 ? '1 suggestion waits for you' : `${proposalsCreated} suggestions wait for you`);
+  if (parts.length === 0 && !problem) return null;
+  if (toCompare) parts.push(`${toCompare} left to compare in the next runs`);
+  const looked = `Looked through ${scanned === 1 ? '1 memory' : `${scanned} memories`}`;
+  return [`${[looked, parts.join(', ')].filter(Boolean).join(': ')}.`, problem].filter(Boolean).join(' ');
 }
 
 export interface MemoryUsageTrackerOptions {

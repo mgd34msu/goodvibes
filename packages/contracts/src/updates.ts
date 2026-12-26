@@ -23,4 +23,6 @@ export interface UpdateOverview {
   readonly job?: UpdateJob | undefined;
   /** Set when an earlier update to the newest version has failed. */
   readonly problem?: UpdateProblem | undefined;
+  /** Where the desktop app is that this service came with. Both are updated together. */
+  readonly desktopApp?: string | undefined;
 }

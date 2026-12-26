@@ -399,10 +399,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const bootRollback = new BootRollbackCoordinator({
       dataDir,
       currentVersion: DAEMON_VERSION,
-      targets: resolveDefaultRollbackTargets(options),
+      targets: resolveDefaultRollbackTargets(options, dataDir),
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
       isStartNoted: isNoted,
       runningModules: () => runningModules(),
+      onWaiting: sayWaiting,
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
@@ -1956,6 +1957,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }
     if (!options.checkStartOnly) {
       autoUpdater.start();
+      autoUpdater.watchPlace();
 
       // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, packs and HTTP/WS listener are ready, then drain
       // any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions. Each turn waits by itself
@@ -2015,6 +2017,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       unrefTimer(setTimeout(() => options.start?.end(), bootRollback.getStabilityWindowMs()));
       bootRollback.scheduleHealthyBootCommit(undefined, () => {
         void checkout?.settle(dataDir).catch(() => {});
+        try {
+          autoUpdater.dropOldPackages();
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] The packages of earlier versions are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        }
         // Until now the version before could have come back, and it still needed these.
         try {
           formerKeys.removeOthers();

@@ -41,14 +41,15 @@ export async function leaveEntryToVersionBefore(): Promise<void> {
   });
 }
 
-/** For a program that has not loaded the service yet, as that may be what fails. */
-export async function goBackBeforeStart(dataDir: string): Promise<string | undefined> {
+/** For a program that has not loaded the service yet, as that may be what fails. `onWaiting` hears what the user has to do for it. */
+export async function goBackBeforeStart(dataDir: string, onWaiting: (why: string) => void): Promise<string | undefined> {
   const place = ownCheckout();
   const bootRollback = new BootRollbackCoordinator({
     dataDir,
     currentVersion: GOODVIBES_VERSION,
-    targets: resolveDefaultRollbackTargets({}),
+    targets: resolveDefaultRollbackTargets({}, dataDir),
     dbPath: join(dataDir, 'goodvibes.db'),
+    onWaiting,
   });
   const message = await goBack(dataDir, bootRollback, place && new CheckoutUpdate(place));
   if (message !== undefined) await leaveEntryToVersionBefore();

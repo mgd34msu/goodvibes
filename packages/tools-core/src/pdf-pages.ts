@@ -1,5 +1,6 @@
 /** The pages of a PDF for a model that does not get the whole file: as many as there is room for. */
 import { firstChars } from '@goodvibes/contracts';
+import { namedPages } from '@goodvibes/documents/pages';
 import type { PdfPage } from '@goodvibes/documents/pdf';
 import type { EncodedPicture } from '@goodvibes/documents/pictures';
 
@@ -105,20 +106,6 @@ const PAGE_SIDE = 1_280;
 /** The pages that are to be drawn, each as large as it has to be. */
 export const pagesToDraw = ({ pages, toDraw }: PageChoice): Array<{ readonly number: number; readonly side: number }> =>
   toDraw.map((number) => ({ number, side: pages[number - 1]!.text === '' ? SCAN_SIDE : PAGE_SIDE }));
-
-/** "page 3", "pages 1 and 2", "pages 2, 5 to 9 and 12" */
-function namedPages(numbers: readonly number[]): string {
-  const runs: Array<{ readonly from: number; to: number }> = [];
-  for (const number of numbers) {
-    const run = runs.at(-1);
-    if (run?.to === number - 1) run.to = number;
-    else runs.push({ from: number, to: number });
-  }
-  const names = runs.flatMap(({ from, to }) => (from === to ? [`${from}`] : to === from + 1 ? [`${from}`, `${to}`] : [`${from} to ${to}`]));
-  const shown = names.length > 12 ? [...names.slice(0, 11), `${names.length - 11} more`] : names;
-  const list = shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}` : shown.join('');
-  return `${numbers.length === 1 ? 'page' : 'pages'} ${list}`;
-}
 
 const capital = (text: string): string => `${text.slice(0, 1).toUpperCase()}${text.slice(1)}`;
 

@@ -46,7 +46,12 @@ export type SignInStep =
       readonly needsConsent?: boolean | undefined;
     }
   | { readonly kind: 'code'; readonly url: string; readonly code: string }
-  | { readonly kind: 'form'; readonly fields: readonly SignInField[] }
+  | {
+      readonly kind: 'form';
+      readonly fields: readonly SignInField[];
+      /** A text out of the message that the user needs elsewhere, and what it is, for "Copy …". */
+      readonly toCopy?: { readonly what: string; readonly text: string } | undefined;
+    }
   /** The program runs in this terminal and asks its questions there. */
   | { readonly kind: 'terminal'; readonly ptyId: string };
 

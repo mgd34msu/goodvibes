@@ -456,7 +456,7 @@ describe('mod-voice', () => {
         ids.push(started.captureId);
       }
       // 5th concurrent capture MUST be rejected
-      await expect(voiceSvc.startCapture({ backend: 'arecord' })).rejects.toThrow(/Maximum concurrent voice capture sessions \(4\)/i);
+      await expect(voiceSvc.startCapture({ backend: 'arecord' })).rejects.toThrow('4 recordings run already. End one of them first.');
 
       // Cancelling one frees a slot
       expect(await voiceSvc.cancelCapture(ids[0]!)).toBe(true);
@@ -981,8 +981,8 @@ process.stdout.write(Buffer.alloc(640));
       undefined,
       (k) => (k === 'OPENAI_API_KEY' ? 'openai-vault-key-r35' : undefined),
     );
-    await expect(mismatchSvc.synthesize({ text: 'Hello', provider: 'openai' })).rejects.toThrow(/vault OPENAI_API_KEY/i);
-    await expect(mismatchSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow(/vault OPENAI_API_KEY/i);
+    await expect(mismatchSvc.synthesize({ text: 'Hello', provider: 'openai' })).rejects.toThrow('(OPENAI_BASE_URL). Save it in GoodVibes too');
+    await expect(mismatchSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow('(OPENAI_BASE_URL). Save it in GoodVibes too');
     expect(requests.length).toBe(0);
 
     // 2. Vault OPENAI_API_KEY with NO OPENAI_BASE_URL anywhere uses OpenAI itself

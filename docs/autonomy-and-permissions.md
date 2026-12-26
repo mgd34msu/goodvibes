@@ -120,6 +120,7 @@ Before any shell command is evaluated or executed, `walkShellCommand` parses it 
 
 - Unwraps nested wrappers and inline execution chains (`sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `find -exec`, `parallel`, `nohup`, `nice`, `time`, `command`, `exec`, `systemd-run`, `strace`).
 - Tracks shell variable assignments, arithmetic/parameter expansions, `$(...)` / backtick substitutions, unquoted heredocs, redirections, `cd`/`pushd` working directory transitions, and bounded local shell script reads.
+- Reads `$TMPDIR`, `$TEMP` and `$TMP` as the folder that GoodVibes gives the command for temporary files, unless the command changes them itself.
 - Marks opaque control flow or unreadable scripts conservatively so policy evaluation fails safe rather than bypassing checks.
 
 ### `ProductReachProbe` (`packages/policy/src/product-reach.ts`)

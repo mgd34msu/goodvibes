@@ -163,6 +163,7 @@ export interface DriverApprovalRequest {
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
+  readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
   readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
@@ -584,6 +585,8 @@ export interface DriverAuthFlowSnapshot {
   readonly message?: string | undefined;
   readonly error?: string | undefined;
   readonly startedAt: number;
+  /** When it ends unless the user goes on with it, where that isn't the usual time after its start. */
+  readonly endsAt?: number | undefined;
 }
 
 /** A terminal in which a program asks for a sign-in; the user answers in it. */

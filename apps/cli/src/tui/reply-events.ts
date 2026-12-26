@@ -496,6 +496,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
         parent: on,
         lane: stepLane,
         label: step.name,
+        note: step.where,
         ...(step.sessionId ? { agentId: step.sessionId } : {}),
         ...factsOf(own),
         ...timesOf(step.startedAt, isOver(step) ? step.finishedAt ?? run.finishedAt ?? step.startedAt : undefined),

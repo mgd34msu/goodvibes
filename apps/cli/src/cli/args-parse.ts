@@ -285,6 +285,10 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     '  --sse                      The address speaks SSE instead of Streamable HTTP',
     '  --all-projects | --this-project   Who gets its tools; a new server is for this project',
     '',
+    'goodvibes mcp oauth <id> [options]',
+    '  --client-id <ID>           Of an app you registered yourself, when the sign-in service does not let apps register',
+    '  --client-secret            Its secret, if it has one. You are asked for it, or give it with --stdin',
+    '',
     'Examples:',
     '  goodvibes mcp add tickets https://mcp.example.com/mcp --key',
     '  goodvibes mcp add db --secret DB_PASSWORD --env DB_NAME=shop npx -y some-mcp-server',
@@ -365,7 +369,10 @@ const OWN_FLAGS: Readonly<Record<string, Readonly<Record<string, 'value' | 'swit
   pair: { '--origin': 'value' },
   'mcp add': MCP_SERVER_FLAGS,
   'mcp change': MCP_SERVER_FLAGS,
-  'mcp oauth': { '--allow-http': 'switch', '--allow-private-host': 'switch', '--code': 'value', '--state': 'value', '--iss': 'value' },
+  'mcp oauth': {
+    '--allow-http': 'switch', '--allow-private-host': 'switch', '--client-id': 'value', '--client-secret': 'switch',
+    '--code': 'value', '--state': 'value', '--iss': 'value',
+  },
 };
 
 export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {

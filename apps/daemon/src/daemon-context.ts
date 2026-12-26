@@ -490,6 +490,8 @@ export interface SpawnDelegatedSessionResult {
   readonly hostNodeId?: string | undefined;
   /** What the machine it works on is called. */
   readonly hostName?: string | undefined;
+  /** Why it runs here although it was meant for another machine. */
+  readonly whyHere?: string | undefined;
   readonly remoteSessionId?: string | undefined;
   readonly fencingToken?: number | undefined;
 }
@@ -637,6 +639,8 @@ export interface DaemonContext {
     readonly prompt: string;
     readonly reason?: string | undefined;
   }>;
+  /** Aborted when the running reply of this session is stopped or paused. */
+  readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
   readonly syncClusterDevices: () => void;

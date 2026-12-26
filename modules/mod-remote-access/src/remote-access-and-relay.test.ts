@@ -469,7 +469,7 @@ describe('mod-remote-access', () => {
     });
     expect(ctrl.status).toBe('disabled');
     expect(ctrl.statusWords).toContain('turned off');
-    expect(describeRelayStatus('registered', 'wss://relay.example.test/ws')).toContain('Registered with the relay');
+    expect(describeRelayStatus('registered', 'wss://relay.example.test/ws')).toContain('Connected with the relay');
     expect(await ctrl.mintPairing('gvrc_123')).toBeNull();
 
     enabled = true;
@@ -2138,7 +2138,7 @@ describe('mod-remote-access', () => {
       try {
         await expect(
           connectRelayWebSocket(`ws://127.0.0.1:${rejectSrv.port}/ws`, { allowLoopback: true }),
-        ).rejects.toThrow(/WebSocket/i);
+        ).rejects.toThrow("can't be reached");
       } finally {
         rejectSrv.stop(true);
       }
@@ -3803,7 +3803,7 @@ describe('mod-remote-access', () => {
             allowLoopback: true,
             connectTimeoutMs: 50,
           }),
-        ).rejects.toThrow(/timed out/i);
+        ).rejects.toThrow('did not answer');
       } finally {
         hangingServer.stop(true);
       }

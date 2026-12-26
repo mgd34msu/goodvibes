@@ -28,6 +28,7 @@ export async function updateDesktopApp(isLookOnly: boolean): Promise<void> {
   const ending = new AbortController();
   const updater = new DaemonAutoUpdater({
     currentVersion: GOODVIBES_VERSION,
+    dataDir: folder,
     desktopApp: { package: OWN_PACKAGE, packages: folder },
     // Nothing of what runs is touched.
     isIdle: () => true,

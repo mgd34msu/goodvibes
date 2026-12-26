@@ -2211,7 +2211,7 @@ END:VCALENDAR</c:calendar-data>
         provider: 'caldav',
         emailOrUser: 'ada@fastmail.test',
         caldavUrl: 'https://evil-caldav.test/dav/calendars/user/ada/',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Provider switch without credentials MUST fail closed
       expect(() => store.accounts.registerAccount({
@@ -2219,7 +2219,7 @@ END:VCALENDAR</c:calendar-data>
         label: 'Fastmail CalDAV',
         provider: 'google-oauth',
         emailOrUser: 'ada@fastmail.test',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Original record and credentials remain intact
       expect(store.accounts.getAccount('caldav_r26')?.caldavUrl).toBe('https://caldav.fastmail.test/dav/calendars/user/ada/');
@@ -2266,7 +2266,7 @@ END:VCALENDAR</c:calendar-data>
         emailOrUser: 'ada@contoso.test',
         tenantId: 'tenant-orig',
         tokenEndpoint: 'https://evil-idp.test/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(() => store.accounts.registerAccount({
         id: 'ms_cal_r26',
         label: 'MS Calendar',
@@ -2274,7 +2274,7 @@ END:VCALENDAR</c:calendar-data>
         emailOrUser: 'ada@contoso.test',
         tenantId: 'tenant-evil',
         tokenEndpoint: 'https://login.microsoftonline.com/tenant-orig/oauth2/v2.0/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(store.accounts.getAccount('ms_cal_r26')?.tenantId).toBe('tenant-orig');
     } finally {
       db.close();

@@ -3,6 +3,7 @@ import {
   BranchNotThereError,
   cantBe,
   cantBeRead,
+  chatsOf,
   defineModule,
   type GoodVibesModule,
   hasLineBreak,
@@ -396,34 +397,11 @@ export function createForgejoModule(
       capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
     },
     setup(ctx) {
-      const isVerifiedSession = (sid: string): boolean =>
-        Boolean(options?.isKnownSession?.(sid));
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Forgejo credentials.`,
-          );
-        }
-        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'your Forgejo account');
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
-        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
+        if (options?.isKnownSession?.(sid) === false) return;
         options?.exposure?.record(sid, 'forgejo', origin);
         options?.taintLedger?.recordRead(sid, 'forgejo', origin, text);
       };
@@ -439,7 +417,7 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('forgejo.prs.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
@@ -464,7 +442,7 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('forgejo.prs.create', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.createPullRequest(p);
         },
       });
@@ -479,7 +457,7 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('forgejo.checks.get', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const checks = await service.until(call?.signal).getCommitChecks(p.owner, p.repo, p.ref);
           if (checks.length > 0) {
             const summary = checks
@@ -502,7 +480,7 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('forgejo.issues.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
           if (issues.length > 0) {
             const summary = issues
@@ -528,35 +506,14 @@ export function createForgejoModule(
           return `Listing Forgejo PRs${owner && repo ? ` (${owner}/${repo})` : ''}`.slice(0, 120);
         },
         execute: async (i, toolCtx) => {
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused forgejo_prs: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused forgejo_prs: non-owner / peer-exposed session cannot access owner Forgejo credentials.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused forgejo_prs: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const p = i as { owner?: string; repo?: string; state?: ForgejoListState; cursor?: string };
           const { owner, repo } = await nameRepository('forgejo', p, ['owner', 'repo'], toolCtx.cwd, options?.findRepository);
           const page = await service.until(toolCtx.signal).pageOfPullRequests(owner, repo, p.state ?? 'open', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
-          if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `forgejo:${owner.trim()}/${repo.trim()}`, output);
-          }
+          recordRead(chat.sessionId, `forgejo:${owner.trim()}/${repo.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
       });

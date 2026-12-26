@@ -7,8 +7,9 @@ import { safeGetLocalStorage, safeRemoveLocalStorage, withBrowserStore } from '.
 
 export const TEXT_PREFIX = 'gv_draft:';
 export const SENT_PREFIX = 'gv_sent:';
+export const EDITED_PREFIX = 'gv_edited:';
 export const SERVICE_PREFIX = 'gv_draft_for:';
-const PREFIXES = [TEXT_PREFIX, SENT_PREFIX, SERVICE_PREFIX];
+const PREFIXES = [TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, SERVICE_PREFIX];
 
 /** Runs one request on the kept files. Undefined where the browser keeps none. */
 export function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {

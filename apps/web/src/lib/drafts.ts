@@ -1,7 +1,18 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
 import { keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
-import { alsoForget, forgetDraft, hasSignedOutSince, SENT_PREFIX, SERVICE_PREFIX, serviceOf, storedIn, TEXT_PREFIX, withFiles } from './kept-drafts.ts';
+import {
+  alsoForget,
+  EDITED_PREFIX,
+  forgetDraft,
+  hasSignedOutSince,
+  SENT_PREFIX,
+  SERVICE_PREFIX,
+  serviceOf,
+  storedIn,
+  TEXT_PREFIX,
+  withFiles,
+} from './kept-drafts.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 export interface DraftFile {
@@ -34,11 +45,22 @@ export interface FilesOnTheWay {
   readonly stop: () => void;
 }
 
+/** A message of the conversation or of its queue that is being changed. */
+export interface Edited {
+  readonly text: string;
+  /** It waited in the queue when that was begun. It has the same id there and in the conversation. */
+  readonly isQueued: boolean;
+  /** It is on its way into a branch. */
+  readonly isBusy?: boolean | undefined;
+}
+
 /** What was written in a session and isn't in the conversation yet. */
 interface Draft {
   /** What stands in the message box. */
   readonly text: string;
   readonly files: readonly DraftFile[];
+  /** By the ids of the messages. */
+  readonly edited: Readonly<Record<string, Edited>>;
   /** What was sent off. Each goes out once the one before it has arrived. */
   readonly sending: readonly Sending[];
   /** How far the first of them is. */
@@ -68,7 +90,7 @@ interface Conversation {
 
 /** Begins the key of what is typed while there is no session yet. */
 const BEFORE_SESSION = 'new:';
-const NOTHING: Draft = { text: '', files: [], sending: [] };
+const NOTHING: Draft = { text: '', files: [], edited: {}, sending: [] };
 
 const joined = (texts: readonly string[]): string => texts.filter(Boolean).join('\n');
 /** The text of all of it. What was sent off is kept as well until it has arrived. */
@@ -90,10 +112,20 @@ function put(key: string, draft: Draft): void {
   for (const listener of listeners) listener();
 }
 
+/** Nothing is under way any more on a page that has just been loaded. */
+function editedIn(key: string): Draft['edited'] {
+  const kept = JSON.parse(safeGetLocalStorage(EDITED_PREFIX + key) ?? '{}') as Draft['edited'];
+  return Object.fromEntries(Object.entries(kept).map(([id, { text, isQueued }]) => [id, { text, isQueued }]));
+}
+
 function draftOf(key: string): Draft {
   const known = drafts.get(key);
   if (known) return known;
-  const draft: Draft = { ...NOTHING, text: safeGetLocalStorage(TEXT_PREFIX + key) ?? '' };
+  const draft: Draft = {
+    ...NOTHING,
+    text: safeGetLocalStorage(TEXT_PREFIX + key) ?? '',
+    edited: editedIn(key),
+  };
   drafts.set(key, draft);
   const load = withFiles<readonly DraftFile[] | undefined>('readonly', (store) => store.get(key)).then((files) => {
     if (files?.length && loads.get(key) === load) change(key, (now) => ({ ...now, files: [...files, ...now.files] }));
@@ -102,13 +134,17 @@ function draftOf(key: string): Draft {
   return draft;
 }
 
+/** Nothing is left of what was kept before when it can't be written. */
+function keep(name: string, text: string): void {
+  if (text === '' || !safeSetLocalStorage(name, text)) safeRemoveLocalStorage(name);
+}
+
 function change(key: string, next: (now: Draft) => Draft): void {
   const before = draftOf(key);
   const draft = next(before);
   const text = allText(draft);
-  if (text !== allText(before) && (text === '' || !safeSetLocalStorage(TEXT_PREFIX + key, text))) {
-    safeRemoveLocalStorage(TEXT_PREFIX + key);
-  }
+  if (text !== allText(before)) keep(TEXT_PREFIX + key, text);
+  if (draft.edited !== before.edited) keep(EDITED_PREFIX + key, Object.keys(draft.edited).length > 0 ? JSON.stringify(draft.edited) : '');
   const files = allFiles(draft);
   const kept = allFiles(before);
   if (files.length !== kept.length || files.some((file, i) => file !== kept[i])) {
@@ -121,7 +157,7 @@ function change(key: string, next: (now: Draft) => Draft): void {
 }
 
 /** What was sent off stands in the box again, before what was typed since. */
-const takeBack = (draft: Draft): Draft => ({ text: allText(draft), files: allFiles(draft), sending: [], failure: draft.failure });
+const takeBack = (draft: Draft): Draft => ({ ...draft, text: allText(draft), files: allFiles(draft), sending: [], onTheWay: undefined });
 
 /** What was written before there was a session goes on in the one that is there now. */
 function moveDraft(from: string, to: string, service: string | undefined): void {
@@ -130,6 +166,7 @@ function moveDraft(from: string, to: string, service: string | undefined): void 
   noteService(to, service);
   change(from, () => NOTHING);
   change(to, (now) => ({
+    ...now,
     text: joined([now.text, draft.text]),
     files: [...now.files, ...draft.files],
     sending: [...now.sending, ...draft.sending],
@@ -193,7 +230,13 @@ export function endSending(sending: Sending, done: 'message' | 'command' | undef
     if (!done) return { ...takeBack(now), failure };
     const behind = now.sending.filter((one) => one !== sending);
     if (behind[0] && !behind.some((one) => begun.has(one))) begun.add(next = behind[0]);
-    return { text: now.text, files: done === 'command' ? [...sending.files, ...now.files] : now.files, sending: behind };
+    return {
+      ...now,
+      files: done === 'command' ? [...sending.files, ...now.files] : now.files,
+      sending: behind,
+      onTheWay: undefined,
+      failure: undefined,
+    };
   });
   return next;
 }
@@ -281,7 +324,7 @@ function noteService(sessionId: string, service: string | undefined): void {
 /** For the sessions that were deleted while this page was not there to hear of it. */
 export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' | 'getState'>, hasOthers: boolean): Promise<void> {
   const withFile = (await withFiles('readonly', (store) => store.getAllKeys()) ?? []).map(String);
-  const kept = new Set([...storedIn(TEXT_PREFIX), ...storedIn(SENT_PREFIX), ...withFile].filter((key) => !key.startsWith(BEFORE_SESSION)));
+  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX].flatMap(storedIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
   for (const sessionId of storedIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) noteService(sessionId, undefined);
   try {
     const all = [...kept].map((sessionId) => ({ sessionId, service: serviceOf(sessionId) }));
@@ -303,6 +346,10 @@ export interface SessionDraft extends Draft {
   readonly startSending: (how: Omit<Sending, 'id' | 'text' | 'files'>) => Sending | undefined;
   /** Why a message came back, once. */
   readonly takeFailure: () => string | undefined;
+  /** Keeps what a message is changed to, until that is done. */
+  readonly setEdited: (messageId: string, edited: Edited) => void;
+  /** @param sent what was done with it, so that anything typed since stays */
+  readonly endEdited: (messageId: string, sent?: string) => void;
 }
 
 let messageCount = 0;
@@ -353,8 +400,8 @@ export function useDraft(sessionId: string | undefined, hostId: string, client: 
     const write = (next: (now: Draft) => Draft): void => {
       const before = draftOf(key);
       change(key, next);
-      const { text, files } = draftOf(key);
-      if (sessionId !== undefined && (text !== before.text || files !== before.files)) noteService(sessionId, service);
+      const { text, files, edited } = draftOf(key);
+      if (sessionId !== undefined && (text !== before.text || files !== before.files || edited !== before.edited)) noteService(sessionId, service);
     };
     return {
       setText: (action: SetStateAction<string>) => write((now) => ({ ...now, text: valueOf(action, now.text) })),
@@ -375,6 +422,11 @@ export function useDraft(sessionId: string | undefined, hostId: string, client: 
         const { failure } = draftOf(key);
         if (failure !== undefined) change(key, (now) => ({ ...now, failure: undefined }));
         return failure;
+      },
+      setEdited: (messageId: string, one: Edited): void => write((now) => ({ ...now, edited: { ...now.edited, [messageId]: one } })),
+      endEdited: (messageId: string, sent?: string): void => {
+        const { [messageId]: one, ...others } = draftOf(key).edited;
+        if (one && (sent === undefined || one.text === sent)) write((now) => ({ ...now, edited: others }));
       },
     };
   }, [key, sessionId, service]);

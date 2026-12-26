@@ -93,6 +93,7 @@ import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/d
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, putInBox, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
+import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
@@ -190,7 +191,7 @@ export async function retryFailedTurn(params: {
   readonly messages: readonly MessageRecord[];
   readonly shouldContinue?: (() => boolean) | undefined;
   readonly shouldContinueAfterRewind?: (() => boolean) | undefined;
-  /** The message is out of the conversation by then, and isn't in it again. */
+  /** The message is out of the conversation by then, and isn't in it again. Without an error, another computer was gone to. */
   readonly onRefused?: ((message: MessageRecord, err: unknown) => void) | undefined;
 }): Promise<boolean> {
   const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind, onRefused } = params;
@@ -210,11 +211,16 @@ export async function retryFailedTurn(params: {
     sessionId,
     ...(beforeUser !== undefined ? { upToMessageId: beforeUser.id } : { clearAll: true }),
   }, { idempotencyKey: newIdempotencyKey() });
-  const postRewindGuard = shouldContinueAfterRewind ?? shouldContinue;
-  if (postRewindGuard && !postRewindGuard()) return false;
-  await client.loadSessionDetail(sessionId);
-  if (postRewindGuard && !postRewindGuard()) return false;
+  const mayGoOn = (): boolean => {
+    const guard = shouldContinueAfterRewind ?? shouldContinue;
+    if (!guard || guard()) return true;
+    onRefused?.(targetUser, undefined);
+    return false;
+  };
   try {
+    if (!mayGoOn()) return false;
+    await client.loadSessionDetail(sessionId);
+    if (!mayGoOn()) return false;
     await client.call('turn.send', {
       sessionId,
       content: targetUser.content,
@@ -369,7 +375,7 @@ export function ChatView(props: {
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
   const draft = useDraft(activeSessionId, hostId, client, stateProp ? stateProp.serviceId : storeServiceId);
-  const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
+  const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments, edited, setEdited, endEdited } = draft;
   const isSending = draft.sending.length > 0;
   useEffect(() => {
     if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
@@ -377,13 +383,13 @@ export function ChatView(props: {
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
-  const [editingQueueText, setEditingQueueText] = useState('');
-  const editingQueueTextRef = useRef(editingQueueText);
-  editingQueueTextRef.current = editingQueueText;
-  const [sentWhileEditingDraft, setSentWhileEditingDraft] = useState<string | null>(null);
-  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
-  const [editingMsgText, setEditingMsgText] = useState('');
+  const editedRef = useRef(edited);
+  editedRef.current = edited;
+  /** The queued message whose Edit was pressed. Its field takes the focus then, and not when it is there again later. */
+  const pressedEditRef = useRef<string | undefined>(undefined);
+  /** A queued message that went out while it was being changed. */
+  const sentWhileEdited = isLoading ? undefined : Object.entries(edited)
+    .find(([id, one]) => one.isQueued && one.text.trim() !== '' && !queued.some((item) => item.id === id));
   const [confirmRewind, setConfirmRewind] = useState<{
     readonly msg: MessageRecord;
     readonly sessionId: string;
@@ -463,7 +469,6 @@ export function ChatView(props: {
   const activeSessionIdRef = useRef<string | undefined>(activeSession?.id);
   activeSessionIdRef.current = activeSession?.id;
   const prevSessionIdRef = useRef<string | undefined>(activeSession?.id);
-  const editingQueueSessionIdRef = useRef<string | undefined>(undefined);
   const hostGenRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const msgRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -477,12 +482,6 @@ export function ChatView(props: {
     branchActionInFlightRef.current = false;
     setBranchActionBusy(false);
     inFlightApprovalIdsRef.current.clear();
-    editingQueueSessionIdRef.current = undefined;
-    setEditingQueueId(null);
-    setEditingQueueText('');
-    setSentWhileEditingDraft(null);
-    setEditingMsgId(null);
-    setEditingMsgText('');
     setConfirmRewind(null);
     setSearchQuery('');
     setSearchCursor(0);
@@ -497,8 +496,8 @@ export function ChatView(props: {
     };
   }, []);
 
-  // Reset per-session editing/search/draft/rewind state whenever active session changes so drafts,
-  // edit buffers, or rewind confirmations from Session A can never leak into Session B.
+  // Reset per-session search/rewind state whenever active session changes so a search or a
+  // rewind confirmation from Session A can never leak into Session B.
   useEffect(() => {
     const currentSessionId = activeSession?.id;
     if (prevSessionIdRef.current !== currentSessionId) {
@@ -506,12 +505,6 @@ export function ChatView(props: {
       branchActionGenRef.current += 1;
       branchActionInFlightRef.current = false;
       setBranchActionBusy(false);
-      editingQueueSessionIdRef.current = undefined;
-      setEditingQueueId(null);
-      setEditingQueueText('');
-      setSentWhileEditingDraft(null);
-      setEditingMsgId(null);
-      setEditingMsgText('');
       setConfirmRewind(null);
       setSearchQuery('');
       setSearchCursor(0);
@@ -677,26 +670,6 @@ export function ChatView(props: {
       return next;
     });
   }, [activeSessionId, activeTrailingStatusKey, failureSessionKeys, sessions, sessionListAuthoritative]);
-
-  // Reconcile queued-message edit if the edited item is dequeued and sent mid-edit
-  // (strictly within the SAME session — never treat a session switch as a sent queue item)
-  useEffect(() => {
-    if (!editingQueueId) return;
-    if (editingQueueSessionIdRef.current !== activeSessionId) {
-      editingQueueSessionIdRef.current = undefined;
-      setEditingQueueId(null);
-      setEditingQueueText('');
-      return;
-    }
-    if (!queued.some((item) => item.id === editingQueueId)) {
-      const preserved = editingQueueText.trim();
-      editingQueueSessionIdRef.current = undefined;
-      setEditingQueueId(null);
-      if (preserved) {
-        setSentWhileEditingDraft(preserved);
-      }
-    }
-  }, [activeSessionId, editingQueueId, editingQueueText, queued]);
 
   // Full ancestor/descendant lineage for the active session (multi-level forks + cousins)
   const branchSiblings = useMemo(
@@ -1253,18 +1226,25 @@ export function ChatView(props: {
   const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
-    if (!reqClient || !reqSessionId || !newText.trim() || branchActionInFlightRef.current) return;
+    const editedId = list[msgIndex]?.id;
+    if (!reqClient || !reqSessionId || !editedId || !newText.trim() || branchActionInFlightRef.current) return;
+    // A reply that is asked for again sends the message as it was
+    const change = edited[editedId]?.text === newText ? edited[editedId] : undefined;
+    if (change?.isBusy) return;
     const reqHostGen = hostGenRef.current;
     const reqBranchGen = ++branchActionGenRef.current;
     const sentAt = performance.now();
+    /** Sent there, or in its message box. */
+    let isInBranch = false;
+    let isSent = false;
+    if (change) setEdited(editedId, { ...change, isBusy: true });
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const editedId = list[msgIndex]?.id;
       const known = await history.messagesWith((loaded) => loaded[0]?.id !== editedId);
       if (!known) return;
-      const edited = known.find((m) => m.id === editedId);
-      const attachments = edited && (await withItsFiles(reqClient, edited)).attachments;
+      const original = known.find((m) => m.id === editedId);
+      const attachments = original && (await withItsFiles(reqClient, original)).attachments;
       const prevMsg = known[known.findIndex((m) => m.id === editedId) - 1];
       const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
       let targetBranch: SessionRecord;
@@ -1292,7 +1272,6 @@ export function ChatView(props: {
         && hostGenRef.current === reqHostGen
         && activeSessionIdRef.current === reqSessionId
       ) {
-        setEditingMsgId(null);
         onSelectSession(targetBranch.id, { freshlyCreated: true });
       }
       try {
@@ -1301,11 +1280,13 @@ export function ChatView(props: {
           content: newText.trim(),
           ...(attachments?.length ? { attachments } : {}),
         }, { idempotencyKey: newIdempotencyKey() });
+        isSent = true;
       } catch (err) {
         putBack(targetBranch.id, { content: newText.trim(), attachments }, sentAt, err);
-        return;
       }
-      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      isInBranch = true;
+      if (change) endEdited(editedId);
+      if (!isSent || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {
       if (
@@ -1317,6 +1298,7 @@ export function ChatView(props: {
         notifyRpcErr(err);
       }
     } finally {
+      if (change && !isInBranch && !hasSignedOutSince(sentAt)) setEdited(editedId, change);
       if (branchActionGenRef.current === reqBranchGen) {
         branchActionInFlightRef.current = false;
         if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
@@ -1500,12 +1482,12 @@ export function ChatView(props: {
     setExpandedTools((prev) => ({ ...prev, [callId]: !prev[callId] }));
   }, []);
   const handleStartEditMsg = useCallback((messageId: string, content: string) => {
-    setEditingMsgId(messageId);
-    setEditingMsgText(content);
-  }, []);
-  const handleCancelEditMsg = useCallback(() => {
-    setEditingMsgId(null);
-  }, []);
+    // With what it was changed to while it was still in the queue
+    setEdited(messageId, { text: editedRef.current[messageId]?.text ?? content, isQueued: false });
+  }, [setEdited]);
+  const handleChangeEditingText = useCallback((messageId: string, text: string) => {
+    setEdited(messageId, { text, isQueued: false });
+  }, [setEdited]);
   const handleRequestRewindMsg = useCallback((msg: MessageRecord) => {
     const sid = activeSessionIdRef.current;
     if (sid) setConfirmRewind({ msg, sessionId: sid });
@@ -1754,7 +1736,7 @@ export function ChatView(props: {
                   ? failedTrailingDisplay.displayContent
                   : m.content;
                 const thinkingText = thinkingByMessage[m.id] ?? m.thinking;
-                const isEditing = editingMsgId === m.id;
+                const change = edited[m.id]?.isQueued === false ? edited[m.id] : undefined;
                 const turnInjection =
                   m.role === 'assistant' && m.deliveryState === 'sent'
                     ? matchTurnInjectionForMessage(m, activeTurnInjections)
@@ -1771,12 +1753,11 @@ export function ChatView(props: {
                     isThinkingExpanded={Boolean(expandedThinking[m.id])}
                     expandedTools={expandedTools}
                     isSearchHit={searchMatchSet.has(m.id)}
-                    isEditing={isEditing}
-                    editingText={isEditing ? editingMsgText : ''}
+                    editingText={change?.text}
                     isTurnActive={isTurnActive}
                     ownTurn={ownTurns.byMessage.get(m.id)}
                     isGoingOn={ownTurns.goingOn.has(m.id)}
-                    branchActionBusy={branchActionBusy}
+                    branchActionBusy={branchActionBusy || change?.isBusy === true}
                     showMemoryProvenance={showMemoryProvenance}
                     turnInjection={turnInjection}
                     notes={notes}
@@ -1786,9 +1767,9 @@ export function ChatView(props: {
                     onToggleThinking={handleToggleThinking}
                     onToggleTool={handleToggleTool}
                     onStartEdit={handleStartEditMsg}
-                    onChangeEditingText={setEditingMsgText}
+                    onChangeEditingText={handleChangeEditingText}
                     onSaveEdit={handleSaveEditStable}
-                    onCancelEdit={handleCancelEditMsg}
+                    onCancelEdit={endEdited}
                     onRegenerate={handleRegenerateStable}
                     onForkAt={handleForkAtStable}
                     onRequestRewind={handleRequestRewindMsg}
@@ -1852,7 +1833,7 @@ export function ChatView(props: {
         </div>
       )}
 
-      {sentWhileEditingDraft && (
+      {sentWhileEdited && (
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span>This message was sent while you were changing it. Your changes are still here.</span>
@@ -1861,13 +1842,14 @@ export function ChatView(props: {
                 type="button"
                 className="gv-btn gv-btn-accent"
                 onClick={() => {
-                  setComposer((prev) => (prev.trim() ? `${prev.trim()}\n${sentWhileEditingDraft}` : sentWhileEditingDraft));
-                  setSentWhileEditingDraft(null);
+                  const [id, { text }] = sentWhileEdited;
+                  setComposer((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+                  endEdited(id);
                 }}
               >
                 Write a New Message With Them
               </button>
-              <button type="button" className="gv-btn" onClick={() => setSentWhileEditingDraft(null)}>
+              <button type="button" className="gv-btn" onClick={() => endEdited(sentWhileEdited[0])}>
                 Dismiss
               </button>
             </div>
@@ -1994,39 +1976,42 @@ export function ChatView(props: {
             <span className="gv-muted" style={{ fontSize: 12 }}>Ctrl+Enter sends a message into the running reply instead</span>
           </div>
           {queued.map((item, idx) => {
+            const changed = edited[item.id]?.text;
             const saveQueuedEdit = async (): Promise<void> => {
-              if (!client || !activeSessionId || !editingQueueText.trim()) return;
+              if (!client || !activeSessionId || !changed?.trim()) return;
               try {
                 await callWithStepUp('queue.edit', {
                   sessionId: activeSessionId,
                   itemId: item.id,
-                  content: editingQueueText.trim(),
+                  content: changed.trim(),
                 });
-                // What was typed since is not saved yet
-                if (editingQueueTextRef.current === editingQueueText) setEditingQueueId((now) => (now === item.id ? null : now));
+                endEdited(item.id, changed);
               } catch (err) {
                 notifyRpcErr(err);
               }
             };
             return (
               <div key={item.id} className="gv-queued-item">
-                {editingQueueId === item.id ? (
+                {changed !== undefined ? (
                   <div className="gv-row" style={{ flex: 1 }}>
-                    <input
-                      autoFocus
+                    <textarea
+                      autoFocus={pressedEditRef.current === item.id}
+                      data-kept
                       className="gv-input"
                       style={{ flex: 1 }}
-                      value={editingQueueText}
-                      onChange={(e) => setEditingQueueText(e.target.value)}
+                      aria-label={`Queued message ${idx + 1}`}
+                      rows={Math.min(changed.split('\n').length, 6)}
+                      value={changed}
+                      onChange={(e) => setEdited(item.id, { text: e.target.value, isQueued: true })}
                       onKeyDown={(e) => {
                         if (isInputMethodKey(e)) return;
-                        if (e.key === 'Enter') {
+                        if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
                           void saveQueuedEdit();
                         } else if (e.key === 'Escape') {
                           e.preventDefault();
                           e.stopPropagation();
-                          setEditingQueueId(null);
+                          endEdited(item.id);
                         }
                       }}
                     />
@@ -2037,7 +2022,7 @@ export function ChatView(props: {
                     >
                       Save
                     </button>
-                    <button type="button" className="gv-btn" onClick={() => setEditingQueueId(null)}>Cancel</button>
+                    <button type="button" className="gv-btn" onClick={() => endEdited(item.id)}>Cancel</button>
                   </div>
                 ) : (
                   <>
@@ -2047,9 +2032,8 @@ export function ChatView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={() => {
-                          editingQueueSessionIdRef.current = activeSessionId;
-                          setEditingQueueId(item.id);
-                          setEditingQueueText(item.content);
+                          pressedEditRef.current = item.id;
+                          setEdited(item.id, { text: item.content, isQueued: true });
                         }}
                       >
                         Edit

@@ -93,6 +93,8 @@ export interface EmailTransportOptions {
   readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
   /** Gives a viewer one page of a picture as PNG or JPEG. */
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
+  /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
+  readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

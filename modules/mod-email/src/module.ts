@@ -451,7 +451,7 @@ export function createEmailModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           assertOwnerSession('email.accounts.remove');
-          const removed = getService().accounts.removeAccount(p.id);
+          const removed = getService().removeAccount(p.id);
           tellAccounts();
           return { removed };
         },

@@ -26,7 +26,7 @@ interface Reading {
 /** The desktop app ends a recording by itself after this long. */
 const DESKTOP_RECORDING_SECS = 60;
 
-const noVoiceNotice =(language: string): string => `No voice for ${language} was found, so text in it is not read aloud`;
+const noVoiceNotice = (language: string): string => `No voice for ${language} was found, so text in it is not read aloud`;
 
 export interface UseChatVoiceParams {
   readonly client: GoodVibesClient | null;

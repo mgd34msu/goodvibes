@@ -49,7 +49,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
 | `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI. `goodvibes ssh exec <hostId> <command>` sends everything after the host to the other computer as it is, so GoodVibes' own flags go before `ssh` |
-| `goodvibes db <salvage\|...>` / `goodvibes backup` | Offline WAL SQLite salvage and encrypted portable `~/.goodvibes/v4/` backup/restore |
+| `goodvibes db <salvage\|...>` / `goodvibes backup` | Offline WAL SQLite salvage and encrypted portable `~/.goodvibes/v4/` backup/restore of any size. A backup holds what you and your agents have made in the folder, such as changes in worktrees that are not committed and the files you opened from mails, and the sign-ins of the agent's browser. It names what it does not hold, with the reason |
 | `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
 | `goodvibes version` / `--version` / `-V` / `-v` | Print CLI version |

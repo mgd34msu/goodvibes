@@ -4,13 +4,14 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AttachmentRecord, MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { officeTextFile, renewOfficeTexts } from '@goodvibes/documents/text-file';
+import { removeUnfinished, writeWhole } from '@goodvibes/documents/whole-files';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
@@ -28,7 +29,12 @@ interface MessageWithFiles {
   readonly attachments?: readonly AttachmentRecord[] | undefined;
 }
 
-const fileSafe = (text: string): string => text.replace(/[^\p{L}\p{N}._-]+/gu, '_').slice(-120);
+/** As the end of a file's name, with room for what is put around it: most drives take 255 bytes. */
+function fileSafe(text: string): string {
+  const letters = [...text.replace(/[^\p{L}\p{N}._-]+/gu, '_').slice(-120)];
+  while (Buffer.byteLength(letters.join('')) > 180) letters.shift();
+  return letters.join('');
+}
 
 /** The folder a session's attachments are kept in, made if it is not there. */
 export function attachmentFilesDir(dataDir: string, sessionId: string): string {
@@ -42,12 +48,20 @@ function keptPath(dataDir: string, sessionId: string, name: string, bytes: Buffe
   return join(attachmentFilesDir(dataDir, sessionId), `${hash}-${fileSafe(name)}`);
 }
 
+const keeping = new Map<string, Promise<string>>();
+
 /** The file with this content, written if it is not there. */
-async function keep(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<string> {
+function keep(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<string> {
   const path = keptPath(dataDir, sessionId, name, bytes);
-  const kept = await stat(path).catch(() => undefined);
-  if (kept?.size !== bytes.length) await writeFile(path, bytes, { mode: 0o600 });
-  return path;
+  // The same file can be attached twice to a message.
+  const known = keeping.get(path);
+  if (known) return known;
+  const kept = stat(path).catch(() => undefined).then(async (file) => {
+    if (file?.size !== bytes.length) await writeWhole(path, bytes);
+    return path;
+  }).finally(() => keeping.delete(path));
+  keeping.set(path, kept);
+  return kept;
 }
 
 /** The files of what was looked at, so that not every page takes the whole message out of the store. */
@@ -72,18 +86,40 @@ export const shownFile = (dataDir: string, sessionId: string, id: string, find: 
   });
 
 const mailFilesDir = (dataDir: string): string => join(dataDir, 'attachments', 'mail');
+const mailFileKey = (dataDir: string, id: string): string => `${dataDir}\nmail\n${id}`;
+/** What is being read from files of mails. A file goes only after that. */
+const mailFilesInUse = new Map<string, Set<Promise<unknown>>>();
 
-/** The same for a file that came with a mail. It is fetched once and stays here until the service starts again. */
-export const shownMailFile = (dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>): Promise<string> =>
-  shown(`${dataDir}\nmail\n${id}`, async () => {
+/** The same for a file that came with a mail. It is fetched once, and stays until its mail goes or the service ends. */
+export async function fromMailFile<T>(dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>, read: (path: string) => Promise<T>): Promise<T> {
+  const key = mailFileKey(dataDir, id);
+  const answer = shown(key, async () => {
     const path = join(mailFilesDir(dataDir), fileSafe(id));
     const bytes = await fetchFile();
     await mkdir(mailFilesDir(dataDir), { recursive: true, mode: 0o700 });
-    await writeFile(path, bytes, { mode: 0o600 });
+    await writeWhole(path, bytes);
     return path;
-  });
+  }).then(read);
+  const inUse = mailFilesInUse.get(key) ?? new Set();
+  mailFilesInUse.set(key, inUse.add(answer));
+  try {
+    return await answer;
+  } finally {
+    inUse.delete(answer);
+    if (inUse.size === 0) mailFilesInUse.delete(key);
+  }
+}
 
-export const removeShownMailFiles = (dataDir: string): Promise<void> => rm(mailFilesDir(dataDir), { recursive: true, force: true });
+/** Removes the kept files of mails, and the pictures made of them: these, or all. */
+export async function removeMailFiles(dataDir: string, ids?: readonly string[]): Promise<void> {
+  const dir = mailFilesDir(dataDir);
+  if (!ids) return rm(dir, { recursive: true, force: true });
+  const names = new Set(ids.map(fileSafe));
+  await Promise.all(ids.map((id) => Promise.allSettled(mailFilesInUse.get(mailFileKey(dataDir, id)) ?? [])));
+  for (const id of ids) shownFiles.delete(mailFileKey(dataDir, id));
+  const kept = await readdir(dir).catch(() => []);
+  await Promise.all(kept.filter((name) => names.has(name.replace(/\.\d+\.(?:png|jpg)$/, ''))).map((name) => rm(join(dir, name), { force: true })));
+}
 
 /**
  * The attachments, each with the file it is kept in. The same content is kept once. A picture of a kind that not every
@@ -119,7 +155,12 @@ async function saveAttachmentFiles(
   }))).flat();
 }
 
-export const renewAttachedTexts = (dataDir: string): Promise<void> => renewOfficeTexts(join(dataDir, 'attachments'));
+/** What there is to do once after a start with the files that are kept. */
+export async function tidyAttachmentFiles(dataDir: string): Promise<void> {
+  const folder = join(dataDir, 'attachments');
+  await removeUnfinished(folder);
+  await renewOfficeTexts(folder);
+}
 
 /** Puts a file a tool brought beside the attachments of the session, where an outside program can open it, and gives its path. */
 export async function keepForProgram(dataDir: string, sessionId: string, { name, mimeType, dataBase64 }: ToolFile): Promise<string | undefined> {
@@ -194,10 +235,8 @@ export async function pictureToShow(dataDir: string, sessionId: string, { name, 
   return pageToShow(keptPath(dataDir, sessionId, name, bytes), bytes, page);
 }
 
-export async function mailPictureToShow(dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>, page: number): Promise<ShownPicture> {
-  const path = await shownMailFile(dataDir, id, fetchFile);
-  return pageToShow(path, await readFile(path), page);
-}
+export const mailPictureToShow = (dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>, page: number): Promise<ShownPicture> =>
+  fromMailFile(dataDir, id, fetchFile, async (path) => pageToShow(path, await readFile(path), page));
 
 /** A message for an outside program: it names the file of everything attached, and holds the short texts. */
 export async function withAttachedFiles(

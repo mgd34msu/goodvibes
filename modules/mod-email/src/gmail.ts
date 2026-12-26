@@ -5,8 +5,8 @@ import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
 import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
 import {
   cutText,
-  MAIL_FETCH_MS,
   MailTextError,
+  MAX_LIST_BYTES,
   MAX_TEXT_BYTES,
   noteMissing,
   readLongTextJson,
@@ -15,8 +15,8 @@ import {
 import { buildContainedUrl } from './pinned-transport.ts';
 import { placedAttachments, receivedAttachment, type ReceivedAttachment } from './received-attachments.ts';
 
-/** Asks Gmail for one URL, with the authorization of the account it is for; it may take 15 seconds unless told otherwise. */
-export type GmailRequest = (url: string, maxMs?: number) => Promise<Response>;
+/** Asks Gmail for one URL, with the authorization of the account it is for. */
+export type GmailRequest = (url: string) => Promise<Response>;
 
 /** The labels that decide where a mail lies; Gmail's others (read state, categories, own labels) are not kept. */
 const FOLDER_LABELS: ReadonlySet<string> = new Set(['INBOX', 'SENT', 'DRAFT', 'SPAM', 'TRASH']);
@@ -181,7 +181,6 @@ export async function fetchGmailMail(
   id: string,
   options: { readonly mayWait: boolean },
 ): Promise<GmailMail | 'gone' | 'failed'> {
-  const deadlineAt = Date.now() + MAIL_FETCH_MS;
   let mailUrl: string;
   try {
     mailUrl = buildContainedUrl(MESSAGES_URL, id, '', 'Gmail messageId');
@@ -192,7 +191,7 @@ export async function fetchGmailMail(
   const loadPart = async (attachmentId: string): Promise<string | undefined> => {
     try {
       const url = buildContainedUrl(`${mailUrl}/attachments/`, attachmentId, '', 'Gmail attachmentId');
-      const resp = await request(url, Math.max(1, deadlineAt - Date.now()));
+      const resp = await request(url);
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
         throw new MailTextError('refused', resp.status === 429 || resp.status >= 500);
@@ -206,7 +205,7 @@ export async function fetchGmailMail(
     }
   };
 
-  const resp = await request(`${mailUrl}?format=full`, MAIL_FETCH_MS);
+  const resp = await request(`${mailUrl}?format=full`);
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
     return resp.status === 404 ? 'gone' : 'failed';
@@ -254,21 +253,18 @@ export async function fetchGmailMail(
 }
 
 const LIST_PAGE_SIZE = 500;
-const MAX_LIST_PAGES = 50;
 
-/**
- * The ids of all mails with a label, newest first; for sent mail also those thrown away since.
- * `complete` is false when there are more than were listed.
- */
+/** The ids of all mails with a label, newest first; for sent mail also those thrown away since. */
 export async function listGmailIds(
   request: GmailRequest,
   label: 'INBOX' | 'SENT' | 'DRAFT',
   afterMs?: number,
-): Promise<{ readonly ids: readonly string[]; readonly complete: boolean }> {
+): Promise<readonly string[]> {
   const ids: string[] = [];
+  const seenPageTokens = new Set<string>();
   const filter = `${afterMs !== undefined ? `&q=after:${Math.max(0, Math.floor(afterMs / 1000))}` : ''}${label === 'SENT' ? '&includeSpamTrash=true' : ''}`;
   let pageToken: string | undefined;
-  for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+  for (;;) {
     const resp = await request(
       `https://gmail.googleapis.com/gmail/v1/users/me/messages?labelIds=${label}&maxResults=${LIST_PAGE_SIZE}${filter}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
     );
@@ -276,13 +272,14 @@ export async function listGmailIds(
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Gmail message list failed: HTTP ${resp.status}`);
     }
-    const data = (await readBoundedJsonStrict(resp, 256 * 1024, 'Gmail list')) as {
+    const data = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail list')) as {
       messages?: Array<{ id?: string }>;
       nextPageToken?: string;
     };
     for (const m of data.messages ?? []) if (m.id) ids.push(m.id);
-    if (!data.nextPageToken || data.nextPageToken === pageToken) return { ids, complete: !data.nextPageToken };
     pageToken = data.nextPageToken;
+    if (!pageToken) return ids;
+    if (seenPageTokens.has(pageToken)) throw new Error('Gmail sent the same page of its message list twice');
+    seenPageTokens.add(pageToken);
   }
-  return { ids, complete: false };
 }

@@ -1,22 +1,12 @@
 import { Database } from 'bun:sqlite';
-import { randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
-  fchmodSync,
-  fsyncSync,
   lstatSync,
-  mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
-  renameSync,
-  rmSync,
-  writeSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
@@ -30,17 +20,21 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   createContainedKeychainRunner,
+  freeSpaceIn,
   isCloudMetadataHost,
+  sizeText,
+  wasConnectionLost,
   type ContainedKeychainCommandRunner,
 } from '@goodvibes/sandbox';
 import type {
   BackupImportMode,
+  BackupProgress,
   ExportEncryptedHomeBackupOptions,
   ExportEncryptedHomeBackupResult,
   ImportEncryptedHomeBackupOptions,
   ImportEncryptedHomeBackupResult,
+  LeftOut,
   MasterKeyStorageMode,
-  MissingPluginHome,
 } from '@goodvibes/secrets';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
@@ -105,7 +99,6 @@ async function assertBackupIsNotNewer(dbPath: string): Promise<void> {
 }
 
 const MAX_SECRET_FILE_BYTES = 64 * 1024;
-const MAX_DOWNLOAD_BACKUP_BYTES = 512 * 1024 * 1024;
 const GVBACKUP_EXT_RE = /\.gvbackup$/i;
 
 export function formatBackupHelpText(): string {
@@ -293,49 +286,79 @@ async function resolveTransferBearerToken(input: {
   );
 }
 
-function writeArchiveAtomicPrivate(outFile: string, bytes: Uint8Array): void {
-  const resolved = resolve(outFile);
-  let existingSt;
+/** The free space where a file is to go; the folder for it may not be there yet. */
+function freeSpaceFor(file: string): number | undefined {
+  let folder = dirname(resolve(file));
+  while (!existsSync(folder) && dirname(folder) !== folder) folder = dirname(folder);
+  return freeSpaceIn(folder);
+}
+
+/** What a service says when it could not make the backup. */
+function messageIn(answer: string): string {
   try {
-    existingSt = lstatSync(resolved);
+    const parsed: unknown = JSON.parse(answer);
+    if (parsed && typeof parsed === 'object' && 'message' in parsed && typeof parsed.message === 'string') return parsed.message;
   } catch {
-    existingSt = null;
+    // It is not from GoodVibes.
   }
-  if (existingSt && (existingSt.isSymbolicLink() || existingSt.isDirectory())) {
-    throw new Error(`Refusing to write backup through symlink or directory: "${resolved}"`);
-  }
-  const parent = dirname(resolved);
+  return answer.slice(0, 512);
+}
+
+const PROGRESS_EVERY_MS = 200;
+
+class StoppedError extends Error {}
+
+/** One line that says how far it is, for as long as `write` is given and until `end` is called. */
+function progressLine(write: ((text: string) => void) | undefined): { readonly show: BackupProgress; end(): void } {
+  let shown = '';
+  let shownAt = 0;
+  return {
+    show: (step, done, all) => {
+      const now = performance.now();
+      if (!write || (shown === step && now - shownAt < PROGRESS_EVERY_MS)) return;
+      shown = step;
+      shownAt = now;
+      const share = all ? `: ${Math.min(100, Math.floor(((done ?? 0) / all) * 100))} % of ${sizeText(all)}` : undefined;
+      write(`\r\x1b[K${step}${share ?? (done === undefined ? '…' : `: ${sizeText(done)}`)}`);
+    },
+    end: () => {
+      if (shown) write?.('\r\x1b[K');
+      shown = '';
+    },
+  };
+}
+
+/** Says how far the work is, and lets Ctrl+C and the end of the terminal stop it in a way that leaves nothing behind. */
+async function stoppable<T>(
+  write: ((text: string) => void) | undefined,
+  work: (signal: AbortSignal, onProgress: BackupProgress) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const progress = progressLine(write);
+  const stop = (): void => controller.abort(new StoppedError('Stopped before it was finished. Nothing half done is left.'));
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  for (const name of signals) process.on(name, stop);
   try {
-    const parentSt = lstatSync(parent);
-    if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
-      throw new Error(`Refusing symlink or non-directory backup parent dir: "${parent}"`);
-    }
+    return await work(controller.signal, progress.show);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    throw controller.signal.aborted ? controller.signal.reason : err;
+  } finally {
+    progress.end();
+    for (const name of signals) process.off(name, stop);
   }
-  if (!existsSync(parent)) {
-    mkdirSync(parent, { recursive: true, mode: 0o700 });
-  }
-  const tmpPath = join(parent, `.gvbackup-dl-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
-  const flags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY
-    | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0);
-  const fd = openSync(tmpPath, flags, 0o600);
+}
+
+/** Keeps a service from starting in the home folder while a backup goes into it. */
+function lockImportTarget(targetDir: string, what: string): HeldHomeLock | null {
+  if (!existsSync(join(targetDir, 'owner.writer.sqlite'))) return null;
   try {
-    try { fchmodSync(fd, 0o600); } catch { /* ignore on win32 */ }
-    let written = 0;
-    while (written < bytes.byteLength) {
-      const n = writeSync(fd, bytes, written, bytes.byteLength - written);
-      if (n <= 0) throw new Error(`Short write while saving "${resolved}"`);
-      written += n;
-    }
-    fsyncSync(fd);
+    return acquireHomeSingleWriterLock(targetDir, { retryMs: 0 });
   } catch (err) {
-    try { closeSync(fd); } catch { /* ignore */ }
-    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
+      throw new Error(`Cannot import ${what} into "${targetDir}" while a live daemon holds the writer lock. Stop the daemon first. (${err.message})`);
+    }
     throw err;
   }
-  closeSync(fd);
-  renameSync(tmpPath, resolved);
 }
 
 function assertGvBackupExtension(filePath: string, flagLabel: string): string | null {
@@ -343,6 +366,17 @@ function assertGvBackupExtension(filePath: string, flagLabel: string): string | 
     return `${flagLabel} must end with ".gvbackup" so policy protection guards the encrypted archive (got "${filePath}")`;
   }
   return null;
+}
+
+async function* piecesUntilLost(body: ReadableStream<Uint8Array>, origin: string): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  try {
+    for (let piece = await reader.read(); !piece.done; piece = await reader.read()) yield piece.value;
+  } catch (err) {
+    throw wasConnectionLost(err) ? new Error(`The connection to ${origin} was lost before the whole backup was here`) : err;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
 }
 
 function isLoopbackTransferHost(rawHost: string): boolean {
@@ -384,18 +418,28 @@ function formatExportText(res: ExportEncryptedHomeBackupResult): string {
   return [
     'Encrypted home backup exported:',
     `  Archive:             ${sanitizeDisplayText(res.outFile)}`,
-    `  Size:                ${res.bytesWritten} bytes (${res.entryCount} entries)`,
+    `  Size:                ${sizeText(res.bytesWritten)} (${res.entryCount} entries)`,
     `  Secrets exported:    ${res.secretsExported}`,
     `  Databases included:  ${res.includedDatabases.length > 0 ? res.includedDatabases.join(', ') : 'none'}`,
     `  Files included:      ${res.includedFiles.length}`,
     `  Outbox quarantined:  ${res.outboxQuarantined}`,
-    ...formatMissingPluginHomes(res.missingPluginHomes),
+    ...formatLeftOut(res.leftOut),
     '',
   ].join('\n');
 }
 
-const formatMissingPluginHomes = (missing: readonly MissingPluginHome[]): readonly string[] => missing.map(({ kind, id, reason }) =>
-  `  Not in the backup:   the home folder of the ${kind === 'plugin' ? 'plugin' : 'hook pack'} "${sanitizeDisplayText(id)}": ${sanitizeDisplayText(reason)}`);
+const NAMES_IN_A_LINE = 8;
+
+/** What a backup does not hold, one line for each reason. */
+function formatLeftOut(leftOut: readonly LeftOut[]): readonly string[] {
+  const byReason = new Map<string, string[]>();
+  for (const { path, reason } of leftOut) byReason.set(reason, [...(byReason.get(reason) ?? []), path]);
+  return [...byReason].map(([reason, paths]) => {
+    const more = paths.length - NAMES_IN_A_LINE;
+    const names = `${paths.slice(0, NAMES_IN_A_LINE).join(', ')}${more > 0 ? ` and ${more} more, which --json lists` : ''}`;
+    return `  Not in the backup:   ${sanitizeDisplayText(names)} (${sanitizeDisplayText(reason)})`;
+  });
+}
 
 function formatImportText(res: ImportEncryptedHomeBackupResult): string {
   const lines = [
@@ -415,7 +459,7 @@ function formatImportText(res: ImportEncryptedHomeBackupResult): string {
   if (res.clearedHostBoundTables.length > 0) {
     lines.push(`  Cleared host tables: ${res.clearedHostBoundTables.join(', ')}`);
   }
-  lines.push(...formatMissingPluginHomes(res.missingPluginHomes), '');
+  lines.push(...formatLeftOut(res.leftOut), '');
   return lines.join('\n');
 }
 
@@ -605,7 +649,52 @@ export async function runBackupCommand(
   };
 
   try {
-    const { exportEncryptedHomeBackup, importEncryptedHomeBackup, readMissingPluginHomes } = await import('@goodvibes/secrets');
+    const {
+      BACKUP_BYTES_HEADER, checkImportTarget, exportEncryptedHomeBackup, importEncryptedHomeBackup, openTransferFolder,
+      saveEncryptedHomeBackup,
+    } = await import('@goodvibes/secrets');
+    const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
+    const progressTo = output === 'text' && process.stderr.isTTY ? errOut : undefined;
+    const passphrase = async (): Promise<string> => {
+      capturedPassphrase = await resolveBackupPassphrase({
+        passphraseFile,
+        cwd,
+        env,
+        isTty,
+        stdin: opts?.stdin,
+        promptOut: errOut,
+        readPassphraseImpl: opts?.readPassphraseImpl,
+      });
+      return capturedPassphrase;
+    };
+    const exportTo = async (outFile: string): Promise<ExportEncryptedHomeBackupResult> => {
+      const entered = await passphrase();
+      return stoppable(progressTo, (signal, onProgress) => exportEncryptedHomeBackup({
+        dataDir: dataDirExplicit ?? defaultDataDir,
+        outFile,
+        passphrase: entered,
+        includeCodeIndexes,
+        secretsStoreOptions: vaultOpts.exportSecretsStoreOptions,
+        ...(opts?.kdfN !== undefined ? { kdfN: opts.kdfN } : {}),
+        signal,
+        onProgress,
+      }));
+    };
+    const importTarget = targetDirExplicit ?? dataDirExplicit ?? defaultDataDir;
+    const importFrom = (
+      inFile: string, entered: string, signal: AbortSignal, onProgress: BackupProgress,
+    ): Promise<ImportEncryptedHomeBackupResult> => importEncryptedHomeBackup({
+      inFile,
+      targetDir: importTarget,
+      passphrase: entered,
+      mode: mode ?? 'migrate',
+      force,
+      checkDatabase: assertBackupIsNotNewer,
+      ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
+      ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
+      signal,
+      onProgress,
+    });
 
     if (subcommand === 'export') {
       const outArg = positionals[0];
@@ -620,28 +709,7 @@ export async function runBackupCommand(
       const extErr = assertGvBackupExtension(outArg, 'Backup output file');
       if (extErr) return emitUsageError(extErr, output, out, errOut);
 
-      const resolvedOut = resolve(cwd, outArg);
-      const sourceDir = dataDirExplicit ?? defaultDataDir;
-      capturedPassphrase = await resolveBackupPassphrase({
-        passphraseFile,
-        cwd,
-        env,
-        isTty,
-        stdin: opts?.stdin,
-        promptOut: errOut,
-        readPassphraseImpl: opts?.readPassphraseImpl,
-      });
-
-      const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
-      const res = await exportEncryptedHomeBackup({
-        dataDir: sourceDir,
-        outFile: resolvedOut,
-        passphrase: capturedPassphrase,
-        includeCodeIndexes,
-        secretsStoreOptions: vaultOpts.exportSecretsStoreOptions,
-        ...(opts?.kdfN !== undefined ? { kdfN: opts.kdfN } : {}),
-      });
-
+      const res = await exportTo(resolve(cwd, outArg));
       if (output === 'json' || output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: 1, ok: true, action: 'export', ...res }, null, 2)}\n`);
       } else {
@@ -660,48 +728,10 @@ export async function runBackupCommand(
           errOut,
         );
       }
-      const resolvedIn = resolve(cwd, inArg);
-      const resolvedTarget = targetDirExplicit ?? dataDirExplicit ?? defaultDataDir;
-      const effectiveMode: BackupImportMode = mode ?? 'migrate';
-
-      capturedPassphrase = await resolveBackupPassphrase({
-        passphraseFile,
-        cwd,
-        env,
-        isTty,
-        stdin: opts?.stdin,
-        promptOut: errOut,
-        readPassphraseImpl: opts?.readPassphraseImpl,
-      });
-
-      let heldLock: HeldHomeLock | null = null;
-      if (existsSync(join(resolvedTarget, 'owner.writer.sqlite'))) {
-        try {
-          heldLock = acquireHomeSingleWriterLock(resolvedTarget, { retryMs: 0 });
-        } catch (err) {
-          if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
-            return emitFailure(
-              new Error(`Cannot import backup into "${resolvedTarget}" while a live daemon holds the writer lock. Stop the daemon first. (${err.message})`),
-              1,
-            );
-          }
-          throw err;
-        }
-      }
-
+      const entered = await passphrase();
+      const heldLock = lockImportTarget(importTarget, 'backup');
       try {
-        const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
-        const res = await importEncryptedHomeBackup({
-          inFile: resolvedIn,
-          targetDir: resolvedTarget,
-          passphrase: capturedPassphrase,
-          mode: effectiveMode,
-          force,
-          checkDatabase: assertBackupIsNotNewer,
-          ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
-          ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
-        });
-
+        const res = await stoppable(progressTo, (signal, onProgress) => importFrom(resolve(cwd, inArg), entered, signal, onProgress));
         if (output === 'json' || output === 'stream-json') {
           out(`${JSON.stringify({ schemaVersion: 1, ok: true, action: 'import', ...res }, null, 2)}\n`);
         } else {
@@ -736,26 +766,7 @@ export async function runBackupCommand(
           errOut,
         );
       }
-      const resolvedOut = resolve(cwd, targetArg);
-      const sourceDir = dataDirExplicit ?? defaultDataDir;
-      capturedPassphrase = await resolveBackupPassphrase({
-        passphraseFile,
-        cwd,
-        env,
-        isTty,
-        stdin: opts?.stdin,
-        promptOut: errOut,
-        readPassphraseImpl: opts?.readPassphraseImpl,
-      });
-      const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
-      const exported = await exportEncryptedHomeBackup({
-        dataDir: sourceDir,
-        outFile: resolvedOut,
-        passphrase: capturedPassphrase,
-        includeCodeIndexes,
-        secretsStoreOptions: vaultOpts.exportSecretsStoreOptions,
-        ...(opts?.kdfN !== undefined ? { kdfN: opts.kdfN } : {}),
-      });
+      const exported = await exportTo(resolve(cwd, targetArg));
       if (output === 'json' || output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: 1, ok: true, action: 'transfer', direction: 'local-export', ...exported }, null, 2)}\n`);
       } else {
@@ -785,154 +796,106 @@ export async function runBackupCommand(
       readPassphraseImpl: opts?.readPassphraseImpl,
     });
 
-    capturedPassphrase = await resolveBackupPassphrase({
-      passphraseFile,
-      cwd,
-      env,
-      isTty,
-      stdin: opts?.stdin,
-      promptOut: errOut,
-      readPassphraseImpl: opts?.readPassphraseImpl,
-    });
+    const entered = await passphrase();
 
-    const exportEndpoint = `${parsedUrl.toString().replace(/\/+$/, '')}/api/backup/export`;
-    const fetchFn = opts?.fetchImpl ?? fetch;
-    const response = await fetchFn(exportEndpoint, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        Authorization: `Bearer ${capturedToken}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/octet-stream',
-      },
-      body: JSON.stringify({
-        passphrase: capturedPassphrase,
-        ...(includeCodeIndexes ? { includeCodeIndexes: true } : {}),
-      }),
-    });
-
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error(
-        `HTTP redirects are not allowed for authenticated backup transfer (HTTP ${response.status} from ${parsedUrl.origin})`,
-      );
-    }
-
-    if (!response.ok) {
-      const errBody = (await response.text().catch(() => '')).slice(0, 512);
-      throw new Error(
-        `Online backup export failed with HTTP ${response.status} from ${parsedUrl.origin}${errBody ? `: ${errBody}` : ''}`,
-      );
-    }
-
-    const rawBytes = new Uint8Array(await response.arrayBuffer());
-    if (rawBytes.byteLength === 0) {
-      throw new Error(`Online backup export from ${parsedUrl.origin} returned an empty response body`);
-    }
-    if (rawBytes.byteLength > MAX_DOWNLOAD_BACKUP_BYTES) {
-      throw new Error(`Downloaded backup archive exceeds maximum allowed size (${MAX_DOWNLOAD_BACKUP_BYTES} bytes)`);
-    }
-
-    let tmpTransferDir: string | null = null;
-    let archivePath: string;
-    if (transferOutFile !== undefined) {
-      archivePath = transferOutFile;
-    } else {
-      tmpTransferDir = mkdtempSync(join(tmpdir(), 'gvbackup-transfer-'));
-      try { chmodSync(tmpTransferDir, 0o700); } catch { /* ignore */ }
-      archivePath = join(tmpTransferDir, 'transfer.gvbackup');
-    }
-
+    const shouldImportLocally =
+      targetDirExplicit !== undefined
+      || dataDirExplicit !== undefined
+      || mode !== undefined
+      || transferOutFile === undefined;
+    // What stands in the way of the import is told before anything is downloaded.
+    const heldLock = shouldImportLocally ? lockImportTarget(importTarget, 'transferred backup') : null;
     try {
-      writeArchiveAtomicPrivate(archivePath, rawBytes);
-
-      const shouldImportLocally =
-        targetDirExplicit !== undefined
-        || dataDirExplicit !== undefined
-        || mode !== undefined
-        || transferOutFile === undefined;
-
-      if (!shouldImportLocally) {
-        const downloadSummary = {
-          sourceUrl: parsedUrl.origin,
-          outFile: archivePath,
-          bytesWritten: rawBytes.byteLength,
-          imported: false,
-          missingPluginHomes: readMissingPluginHomes(archivePath, capturedPassphrase),
+      if (shouldImportLocally) checkImportTarget(importTarget, force);
+      return await stoppable(progressTo, async (signal, onProgress) => {
+        onProgress(`Waiting for the backup from ${parsedUrl.origin}`);
+        // It takes the other side as long to begin as its databases are large, and the way here as long as it takes.
+        const request: RequestInit & { readonly timeout: false } = {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            Authorization: `Bearer ${capturedToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/octet-stream',
+          },
+          body: JSON.stringify({
+            passphrase: entered,
+            ...(includeCodeIndexes ? { includeCodeIndexes: true } : {}),
+            ...(transferOutFile !== undefined ? { freeBytes: freeSpaceFor(transferOutFile) } : {}),
+          }),
+          signal,
+          timeout: false,
         };
-        if (output === 'json' || output === 'stream-json') {
-          out(`${JSON.stringify({ schemaVersion: 1, ok: true, action: 'transfer', ...downloadSummary }, null, 2)}\n`);
-        } else {
-          out([
-            'Encrypted home backup downloaded:',
-            `  Source:  ${sanitizeDisplayText(parsedUrl.origin)}`,
-            `  Archive: ${sanitizeDisplayText(archivePath)} (${rawBytes.byteLength} bytes)`,
-            ...formatMissingPluginHomes(downloadSummary.missingPluginHomes),
-            '  Next:    Run `goodvibes backup import <archive> --mode migrate|clone` to restore.',
-            '',
-          ].join('\n'));
-        }
-        return 0;
-      }
+        const response = await (opts?.fetchImpl ?? fetch)(`${parsedUrl.toString().replace(/\/+$/, '')}/api/backup/export`, request);
 
-      const importTargetDir = targetDirExplicit ?? dataDirExplicit ?? defaultDataDir;
-      const effectiveMode: BackupImportMode = mode ?? 'migrate';
-      let heldLock: HeldHomeLock | null = null;
-      if (existsSync(join(importTargetDir, 'owner.writer.sqlite'))) {
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error(
+            `HTTP redirects are not allowed for authenticated backup transfer (HTTP ${response.status} from ${parsedUrl.origin})`,
+          );
+        }
+        if (!response.ok) {
+          const reason = messageIn(await response.text().catch(() => ''));
+          throw new Error(
+            `Online backup export failed with HTTP ${response.status} from ${parsedUrl.origin}${reason ? `: ${reason}` : ''}`,
+          );
+        }
+        if (!response.body) throw new Error(`Online backup export from ${parsedUrl.origin} returned an empty response body`);
+
+        const size = Number(response.headers.get(BACKUP_BYTES_HEADER) ?? response.headers.get('content-length') ?? 0);
+        const folder = transferOutFile === undefined ? openTransferFolder(importTarget, size) : undefined;
         try {
-          heldLock = acquireHomeSingleWriterLock(importTargetDir, { retryMs: 0 });
-        } catch (err) {
-          if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
-            return emitFailure(
-              new Error(`Cannot import transferred backup into "${importTargetDir}" while a live daemon holds the writer lock. Stop the daemon first. (${err.message})`),
-              1,
-            );
-          }
-          throw err;
-        }
-      }
+          const { path, bytes, leftOut } = await saveEncryptedHomeBackup(
+            piecesUntilLost(response.body, parsedUrl.origin),
+            folder ? join(folder.path, 'transfer.gvbackup') : transferOutFile!,
+            entered,
+            onProgress,
+          );
+          const isJson = output === 'json' || output === 'stream-json';
 
-      try {
-        const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
-        const importRes = await importEncryptedHomeBackup({
-          inFile: archivePath,
-          targetDir: importTargetDir,
-          passphrase: capturedPassphrase,
-          mode: effectiveMode,
-          force,
-          checkDatabase: assertBackupIsNotNewer,
-          ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
-          ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
-        });
-
-        if (output === 'json' || output === 'stream-json') {
-          out(`${JSON.stringify({
-            schemaVersion: 1,
-            ok: true,
-            action: 'transfer',
-            sourceUrl: parsedUrl.origin,
-            bytesDownloaded: rawBytes.byteLength,
-            ...(transferOutFile !== undefined ? { savedArchive: transferOutFile } : {}),
-            imported: true,
-            importResult: importRes,
-          }, null, 2)}\n`);
-        } else {
-          out(`Downloaded ${rawBytes.byteLength} bytes from ${sanitizeDisplayText(parsedUrl.origin)}.\n`);
-          if (transferOutFile !== undefined) {
-            out(`Saved encrypted archive: ${sanitizeDisplayText(transferOutFile)}\n`);
+          if (!shouldImportLocally) {
+            const summary = { sourceUrl: parsedUrl.origin, outFile: path, bytesWritten: bytes, imported: false, leftOut };
+            out(isJson
+              ? `${JSON.stringify({ schemaVersion: 1, ok: true, action: 'transfer', ...summary }, null, 2)}\n`
+              : [
+                'Encrypted home backup downloaded:',
+                `  Source:  ${sanitizeDisplayText(parsedUrl.origin)}`,
+                `  Archive: ${sanitizeDisplayText(path)} (${sizeText(bytes)})`,
+                ...formatLeftOut(leftOut),
+                '  Next:    Run `goodvibes backup import <archive> --mode migrate|clone` to restore.',
+                '',
+              ].join('\n'));
+            return 0;
           }
-          out(formatImportText(importRes));
+
+          const importRes = await importFrom(path, entered, signal, onProgress);
+          if (isJson) {
+            out(`${JSON.stringify({
+              schemaVersion: 1,
+              ok: true,
+              action: 'transfer',
+              sourceUrl: parsedUrl.origin,
+              bytesDownloaded: bytes,
+              ...(transferOutFile !== undefined ? { savedArchive: transferOutFile } : {}),
+              imported: true,
+              importResult: importRes,
+            }, null, 2)}\n`);
+          } else {
+            out(`Downloaded ${sizeText(bytes)} from ${sanitizeDisplayText(parsedUrl.origin)}.\n`);
+            if (transferOutFile !== undefined) {
+              out(`Saved encrypted archive: ${sanitizeDisplayText(transferOutFile)}\n`);
+            }
+            out(formatImportText(importRes));
+          }
+          return 0;
+        } finally {
+          folder?.close();
         }
-        return 0;
-      } finally {
-        heldLock?.release();
-      }
+      });
     } finally {
-      if (tmpTransferDir) {
-        try { rmSync(tmpTransferDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      }
+      heldLock?.release();
     }
   } catch (err) {
-    return emitFailure(err, 1);
+    return emitFailure(err, err instanceof StoppedError ? 130 : 1);
   }
 }

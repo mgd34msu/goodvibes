@@ -408,34 +408,17 @@ export class InboundMailSupervisor {
     return trimmed;
   }
 
-  startPolling(
-    intervalMs: number,
-    tick: (signal: AbortSignal) => Promise<void>,
-    options?: { readonly tickTimeoutMs?: number | undefined },
-  ): void {
+  startPolling(intervalMs: number, tick: (signal: AbortSignal) => Promise<void>): void {
     this.stop();
     this.stopped = false;
     const gen = ++this.pollGen;
     const clamped = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
-    const tickTimeoutMs = Math.max(
-      15_000,
-      options?.tickTimeoutMs !== undefined && Number.isFinite(options.tickTimeoutMs)
-        ? Math.floor(options.tickTimeoutMs)
-        : Math.max(120_000, clamped * 2),
-    );
     let inFlight = false;
     this.pollTimer = setInterval(() => {
       if (inFlight || this.stopped || gen !== this.pollGen) return;
       inFlight = true;
       const tickAc = new AbortController();
       this.activeTickAbort = tickAc;
-      let watchdogTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        watchdogTimer = null;
-        try {
-          tickAc.abort(new Error(`Inbound mail poll tick exceeded overall deadline (${tickTimeoutMs}ms)`));
-        } catch { /* ignore */ }
-      }, tickTimeoutMs);
-      unrefTimer(watchdogTimer);
 
       const runTick = async (): Promise<void> => {
         if (this.options?.warmSecrets) {
@@ -445,15 +428,10 @@ export class InboundMailSupervisor {
         await tick(tickAc.signal);
       };
 
-      // Keep `inFlight = true` until `runTick()` settles (watchdog aborts `tickAc` to cancel sockets/fetches)
-      // so overlapping background poll storms can never accumulate across ticks.
+      // Keep `inFlight = true` until `runTick()` settles so overlapping background poll storms can never accumulate across ticks.
       void runTick()
         .catch(() => { /* resilient background poll */ })
         .finally(() => {
-          if (watchdogTimer) {
-            clearTimeout(watchdogTimer);
-            watchdogTimer = null;
-          }
           if (this.activeTickAbort === tickAc) {
             this.activeTickAbort = null;
           }

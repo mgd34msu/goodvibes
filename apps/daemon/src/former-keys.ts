@@ -38,6 +38,15 @@ const SIGN_INS: ReadonlySet<string> = new Set(['openai-codex', 'github-copilot']
 
 const nameOf = (providerId: string, slotId: string): string => `provider.pool.${providerId}.${slotId}`;
 
+/** A backup made by 4.4 or an older version has the keys without the file that lists them. */
+function listedBy(names: ReadonlySet<string>): FormerKeysFile | undefined {
+  const slots = [...names].flatMap((name) => {
+    const [, providerId, slotId] = /^provider\.pool\.(.+)\.([^.]+)$/.exec(name) ?? [];
+    return providerId && slotId ? [{ providerId, slotId }] : [];
+  });
+  return slots.length > 0 ? { slots, choices: [] } : undefined;
+}
+
 type ChosenKey = Choice & { readonly target: string };
 
 export class FormerKeys {
@@ -51,8 +60,8 @@ export class FormerKeys {
   /** Call before a provider is asked. The keys of a provider that isn't there now stay where they are until it is. */
   useOneEach(): void {
     const { dataDir, secrets, sink } = this.context;
-    const file = this.read();
-    const stored = new Set(file && secrets.list().map(({ key }) => key));
+    const stored = new Set(secrets.list().map(({ key }) => key));
+    const file = existsSync(this.path) ? this.read() : listedBy(stored);
     // 4.4 used none of the keys either when it couldn't read the file. The vault may be locked now and open later.
     if (!file || stored.size === 0) return;
     const now = Date.now();

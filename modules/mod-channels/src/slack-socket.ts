@@ -144,6 +144,7 @@ export class SlackSocketModeClient {
   private healthyTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private connected = false;
+  private lastSignAt: number | undefined;
 
   constructor(
     private readonly options: {
@@ -156,12 +157,19 @@ export class SlackSocketModeClient {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
       readonly onEvent: (ev: SlackSocketEvent) => void;
+      /** From now on Slack brings what is written, each time the connection begins. */
+      readonly onReady?: (() => void) | undefined;
       readonly onStateChange?: ((state: 'connected' | 'disconnected' | 'error' | 'fatal', detail?: string) => void) | undefined;
     },
   ) {}
 
   isConnected(): boolean {
     return this.connected;
+  }
+
+  /** When something came from Slack last. After this computer slept, that is before its sleep. */
+  get aliveAt(): number | undefined {
+    return this.lastSignAt;
   }
 
   isMadeWith(token: string | undefined): boolean {
@@ -280,6 +288,7 @@ export class SlackSocketModeClient {
   }
 
   private resetIdleTimer(gen: number, wsRef: WebSocket): void {
+    this.lastSignAt = Date.now();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -447,6 +456,7 @@ export class SlackSocketModeClient {
     }
     if (env.type === 'hello') {
       this.reconnectAttempts = 0;
+      this.options.onReady?.();
       return;
     }
     if (env.type === 'disconnect') {

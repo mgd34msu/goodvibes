@@ -238,12 +238,13 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
     // Two names would leave no room for the label.
     right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
-    status: missing || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+    status: missing || channel.missedProblem || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,
     detailLines: [
       ...(missing ? [`${missing}.`] : []),
+      ...(channel.missedProblem ? [channel.missedProblem] : []),
       ...accountLines,
-      ...(missing || accountLines.length > 0 ? [''] : []),
+      ...(missing || channel.missedProblem || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
       `Kind: ${kind}`,
       `ID: ${id}`,

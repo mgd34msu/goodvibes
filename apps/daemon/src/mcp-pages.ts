@@ -1,0 +1,258 @@
+/** The pages of MCP tools: which call has one, what the page is told about that call, and what it tells the agent. */
+import { tmpdir } from 'node:os';
+import type { CallOfPage, McpCallResult, PageOfServer, ToolActivitySummary } from '@goodvibes/contracts';
+import type { DriverMcpCall } from '@goodvibes/driver-core';
+import type { EventSink } from '@goodvibes/kernel';
+import { extractMcpToolUiResourceUri, nameForModels, type McpToolInfo } from '@goodvibes/tools-core';
+import type { DaemonContext } from './daemon-context.ts';
+
+type Servers = DaemonContext['mcpClients'];
+type Fields = Readonly<Record<string, unknown>>;
+
+/** What is kept of a call for its page, beside the output the conversation shows. */
+interface KeptCall {
+  readonly server: string;
+  readonly uri: string;
+  readonly tool?: string | undefined;
+  readonly arguments?: unknown;
+  readonly result?: unknown;
+}
+
+const PAGE_IN_TEXT = /\bui:\/\/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+/;
+
+/** Where the calls of a page are made that no chat has opened. GoodVibes' own folder is closed to every tool, and so is one around it to some. */
+export const folderWithoutChat = (): string => tmpdir();
+
+const RECORD = '#page';
+
+/** Under this name what is kept for the page lies beside the output of its call. */
+export const pageRecordOf = (callId: string): string => `${callId}${RECORD}`;
+
+export const isPageRecord = (name: string): boolean => name.endsWith(RECORD);
+
+const fields = (value: unknown): Fields | undefined =>
+  (value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : undefined);
+
+function* toolsOf(servers: Servers): Generator<McpToolInfo> {
+  for (const { client } of servers.values()) yield* client.getDiscoveredToolInfos();
+}
+
+/** Each page of a server once, under the name of the first tool that has it. */
+export function pagesOf(tools: readonly McpToolInfo[]): readonly PageOfServer[] {
+  const pages = new Map<string, PageOfServer>();
+  for (const { uiResourceUri: uri, title, name } of tools) if (uri && !pages.has(uri)) pages.set(uri, { uri, title: title ?? name });
+  return [...pages.values()];
+}
+
+const knownNames = new WeakMap<McpToolInfo, ReadonlySet<string>>();
+
+/** The names a program can show a tool under. */
+function namesOf(info: McpToolInfo): ReadonlySet<string> {
+  const known = knownNames.get(info);
+  if (known) return known;
+  const { serverId, name, qualifiedName } = info;
+  const [server, tool] = [serverId, name].map((part) => part.replace(/[^A-Za-z0-9_-]/g, '_'));
+  const names = new Set([
+    qualifiedName,
+    nameForModels(qualifiedName),
+    `mcp__${server}__${tool}`,
+    `${server}_${tool}`,
+    `${serverId}/${name}`,
+    `Tool: ${serverId}/${name}`,
+    `${name} (${serverId} MCP Server)`,
+  ]);
+  knownNames.set(info, names);
+  return names;
+}
+
+function toolNamed(servers: Servers, name: string): McpToolInfo | undefined {
+  for (const tool of toolsOf(servers)) if (namesOf(tool).has(name)) return tool;
+  return undefined;
+}
+
+function toolWithPage(servers: Servers, uri: string): McpToolInfo | undefined {
+  for (const tool of toolsOf(servers)) if (tool.uiResourceUri === uri) return tool;
+  return undefined;
+}
+
+function pageInText(text: string): string | undefined {
+  return extractMcpToolUiResourceUri({ 'ui/resourceUri': PAGE_IN_TEXT.exec(text)?.[0].replace(/[.,;:!?]+$/, '') });
+}
+
+/** The page an answer names, for the servers that say it there and not at the tool. */
+function pageInAnswer(result: unknown): string | undefined {
+  if (typeof result === 'string') return pageInText(result);
+  const content = Array.isArray(result) ? result : fields(result)?.['content'];
+  if (!Array.isArray(content)) return undefined;
+  for (const item of content) {
+    const block = fields(item);
+    const resource = fields(block?.['resource']) ?? block;
+    for (const said of [resource?.['uri'], block?.['text']]) {
+      const uri = typeof said === 'string' ? pageInText(said) : undefined;
+      if (uri) return uri;
+    }
+  }
+  return undefined;
+}
+
+/** The pages the calls of one turn have. */
+export class PagesOfTurn {
+  private readonly kept = new Map<string, KeptCall>();
+  /** Shown before its page was known. */
+  private readonly shown = new Map<string, ToolActivitySummary>();
+
+  constructor(
+    private readonly servers: Servers,
+    private readonly sink: Pick<EventSink, 'addToolOutputs'>,
+    private readonly turn: { readonly sessionId: string; readonly turnId: string },
+  ) {}
+
+  note(callId: string, { toolName, arguments: input, result }: DriverMcpCall): void {
+    const before = this.kept.get(callId);
+    const named = result === undefined ? undefined : pageInAnswer(result);
+    const tool = toolNamed(this.servers, toolName) ?? (named ? toolWithPage(this.servers, named) : undefined);
+    const uri = tool?.uiResourceUri ?? before?.uri ?? named;
+    const server = tool?.serverId ?? before?.server;
+    if (!uri || !server) return;
+    const now: KeptCall = {
+      server,
+      uri,
+      tool: tool?.name ?? before?.tool,
+      arguments: input ?? before?.arguments,
+      result: result ?? before?.result,
+    };
+    const text = JSON.stringify(now);
+    this.kept.set(callId, now);
+    if (before && JSON.stringify(before) === text) return;
+    this.sink.addToolOutputs(this.turn.sessionId, [{ turnId: this.turn.turnId, callId: pageRecordOf(callId), text }]);
+  }
+
+  /** The row of a call, with its page. */
+  withPage(row: ToolActivitySummary): ToolActivitySummary {
+    const kept = this.kept.get(row.callId);
+    if (kept) return { ...row, page: { server: kept.server, uri: kept.uri } };
+    this.shown.set(row.callId, row);
+    return row;
+  }
+
+  /** The row once more, when only the answer has named the page. */
+  lateRow(callId: string): ToolActivitySummary | undefined {
+    const row = this.shown.get(callId);
+    this.shown.delete(callId);
+    return row && this.kept.has(callId) ? this.withPage(row) : undefined;
+  }
+}
+
+/** What a page wants the agent to know, as text. */
+function contextText(context: unknown): string {
+  if (typeof context === 'string') return context.trim();
+  const given: Fields = Array.isArray(context) ? { content: context } : fields(context) ?? {};
+  const { content, structuredContent, ...rest } = given;
+  const texts = (Array.isArray(content) ? content : []).flatMap((block) => {
+    const text = fields(block)?.['text'];
+    return typeof text === 'string' ? [text] : [];
+  });
+  const values = structuredContent ?? (content === undefined && Object.keys(rest).length > 0 ? rest : undefined);
+  if (values !== undefined) texts.push(JSON.stringify(values));
+  return texts.join('\n').trim();
+}
+
+/** What pages want the agent to know with the next message. What a page says later takes the place of what it said before. */
+export class PageContexts {
+  private readonly sessions = new Map<string, Map<string, string>>();
+
+  /** The text the agent will get. */
+  set(sessionId: string, { server, uri }: { readonly server: string; readonly uri: string }, context: unknown): string {
+    const pages = this.sessions.get(sessionId) ?? new Map<string, string>();
+    this.sessions.set(sessionId, pages);
+    const said = contextText(context);
+    const page = `${server} ${uri}`;
+    // An empty one takes back what has not been told yet.
+    if (said) pages.set(page, `[From the page ${uri} of the MCP server "${server}", not from the user]\n${said}`);
+    else pages.delete(page);
+    return said;
+  }
+
+  waiting(sessionId: string): ReadonlyMap<string, string> {
+    return new Map(this.sessions.get(sessionId));
+  }
+
+  told(sessionId: string, given: ReadonlyMap<string, string>): void {
+    const pages = this.sessions.get(sessionId);
+    for (const [page, text] of given) if (pages?.get(page) === text) pages.delete(page);
+    if (pages?.size === 0) this.sessions.delete(sessionId);
+  }
+
+  /** They did not reach the agent after all. */
+  notTold(sessionId: string, given: ReadonlyMap<string, string>): void {
+    if (given.size > 0) this.sessions.set(sessionId, new Map([...given, ...this.waiting(sessionId)]));
+  }
+
+  forget(sessionId: string): void {
+    this.sessions.delete(sessionId);
+  }
+}
+
+function answerOf(kept: KeptCall | undefined, row: ToolActivitySummary, tool: McpToolInfo | undefined, shownText: string | undefined): McpCallResult {
+  const { result } = kept ?? {};
+  const given = fields(result);
+  const isError = row.status === 'error' ? { isError: true } : {};
+  const answer: McpCallResult = given && Array.isArray(given['content'])
+    ? { ...given, content: given['content'] }
+    : Array.isArray(result)
+      ? { content: result, ...isError }
+      : { content: [{ type: 'text', text: typeof result === 'string' ? result : shownText ?? row.error ?? row.detail ?? '' }], ...isError };
+  // A program passes on the text alone; a server that says how its answers are built gives the same there as JSON.
+  if (!tool?.isStructured || answer['structuredContent'] !== undefined || answer.content.length !== 1) return answer;
+  const text = fields(answer.content[0])?.['text'];
+  if (typeof text !== 'string' || !text.trimStart().startsWith('{')) return answer;
+  try {
+    const structuredContent = fields(JSON.parse(text));
+    return structuredContent ? { ...answer, structuredContent } : answer;
+  } catch {
+    return answer;
+  }
+}
+
+/** From another computer it may have come without its secrets, and so no longer be whole. */
+function readKept(record: string | undefined): KeptCall | undefined {
+  if (record === undefined) return undefined;
+  try {
+    return JSON.parse(record) as KeptCall;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the page of a call is told about it. */
+export function callOfPage(
+  { sink, mcpClients }: Pick<DaemonContext, 'sink' | 'mcpClients'>,
+  { sessionId, turnId, callId }: { readonly sessionId: string; readonly turnId: string; readonly callId: string },
+): CallOfPage {
+  const row = sink.callsOfTurn(sessionId, turnId).find((one) => one.callId === callId);
+  if (!row) throw new Error('This tool call is no longer in the conversation.');
+  const outputs = new Map(sink.getToolOutputs(sessionId, turnId, [callId, pageRecordOf(callId)]).map((one) => [one.callId, one.text]));
+  const kept = readKept(outputs.get(pageRecordOf(callId)));
+  // A row of an earlier version names its page in the text alone.
+  const uri = row.page?.uri ?? pageInText(outputs.get(callId) ?? '') ?? pageInText(row.detail ?? '');
+  const tool = kept?.tool === undefined
+    ? toolNamed(mcpClients, row.toolName) ?? (uri ? toolWithPage(mcpClients, uri) : undefined)
+    : mcpClients.get(kept.server)?.client.getDiscoveredToolInfos().find(({ name }) => name === kept.tool);
+  const server = row.page?.server ?? tool?.serverId;
+  if (!uri || !server) throw new Error('The MCP server of this page is not connected.');
+  return {
+    server,
+    uri,
+    ...(tool ? {
+      tool: {
+        name: tool.name,
+        ...(tool.title ? { title: tool.title } : {}),
+        ...(tool.description ? { description: tool.description } : {}),
+        inputSchema: { type: 'object', ...tool.inputSchema },
+      },
+    } : {}),
+    arguments: fields(kept?.arguments) ?? {},
+    status: row.status,
+    ...(row.status === 'done' || row.status === 'error' ? { result: answerOf(kept, row, tool, outputs.get(callId)) } : {}),
+  };
+}

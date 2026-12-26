@@ -1,11 +1,12 @@
 /** Keeps the text of an attached Office file next to it, for programs that cannot open the file itself. */
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
-import { rename, rm, stat, writeFile } from 'node:fs/promises';
+import { stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MAX_DOCUMENT_BYTES } from './archive.ts';
 import { officeKindOf } from './office-text.ts';
 import type { OfficeKind } from './office.ts';
 import type { OfficeTextAnswer, OfficeTextRequest } from './office-text-worker-entry.ts';
+import { writeWhole } from './whole-files.ts';
 
 const TIMEOUT_MS = 15_000;
 const RETRY_AFTER_MS = 1_000;
@@ -62,14 +63,11 @@ async function inTurn<T>(work: () => Promise<T>): Promise<T> {
 }
 
 async function extract(path: string, kind: OfficeKind, textPath: string): Promise<string | undefined> {
-  const pending = `${textPath}.part`;
   try {
     if ((await stat(path)).size > MAX_DOCUMENT_BYTES) return undefined;
-    await writeFile(pending, await readText({ file: path, kind }), { mode: 0o600 });
-    await rename(pending, textPath);
+    await writeWhole(textPath, await readText({ file: path, kind }));
     return textPath;
   } catch (err) {
-    await rm(pending, { force: true }).catch(() => {});
     const oldest = failed.keys().next();
     if (failed.size >= MAX_REMEMBERED && !oldest.done) failed.delete(oldest.value);
     failed.set(path, err instanceof RejectedDocument ? Infinity : Date.now() + RETRY_AFTER_MS);

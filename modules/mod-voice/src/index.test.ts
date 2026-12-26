@@ -128,13 +128,9 @@ describe('mod-voice', () => {
           rms: 500,
           isSilent: false,
           noiseSuppressed: true,
-          wavBase64: '',
         };
       }
       override async cancel(): Promise<void> {}
-      override hasTimedOut(): boolean {
-        return false;
-      }
     }
 
     const svc = new VoiceService(

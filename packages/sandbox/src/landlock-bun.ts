@@ -60,6 +60,7 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   else if (kind === "later") held.at(-1).never.set(value, "later");
   else if (kind === "unread") held.at(-1).isUnread = true;
   else if (kind === "settings") held.at(-1).copy = { path: value, never: new Map(), isCopy: true };
+  else if (kind === "project") held.at(-1).isInProject = true;
   else if (kind === "trees") Object.assign(held.at(-1), { inTrees: true, trees: value });
   else if (kind === "held") held.push({ path: value, never: new Map() });
   else if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map() });
@@ -934,7 +935,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   if (!isIts || isItsTo === false) return;
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   if (to.f.isCopy && !lstat(path)?.isFile) return;
-  if (to.f.own &&!claim(to.f, to.name, idOf(path)?.id)) return 5;
+  if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
   if (from.f.own && flags & 2 && isItsTo && !claim(from.f, from.name, idOf(pathTo)?.id)) return 5;
   const aside = isItsTo && !flags ? putAside(pathTo) : null;
   const result = after(renameWith(path, pathTo, flags), aside);
@@ -942,6 +943,8 @@ const move = (folder, at, toFolder, toAt, flags) => {
   return result;
 };
 
+// Everything is done in the folders themselves here.
+const openProject = () => false;
 const actMore = (number, given, how) => {
   const here = 0xffffff9cn;
   if (!(request.readUInt32LE(20) & 0x80000000)) {
@@ -977,7 +980,8 @@ const changeMode = (folder, at, mode, flags) => {
     const open = refer(folder, at, flags & 0x100 ? n.nofollow : 0, text);
     path = "/proc/self/fd/" + open;
     if (open < 0 || stat(path)?.device) return;
-    if (!mayUse(readlink(path) ?? "", true)) return 13;
+    const real = readlink(path) ?? "";
+    if (!folderAt.get(real)?.isInProject && !mayUse(real, true)) return 13;
   }
   return does("chmod", path, mode & 0o7777) ? 0 : error;
 };

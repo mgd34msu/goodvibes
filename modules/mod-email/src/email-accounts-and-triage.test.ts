@@ -17,12 +17,10 @@ import {
   decodeRfc2047,
   fetchRecentViaImap,
   parseBodyStructure,
-  parseImapIdleNotice,
+  parseImapFetchItems,
   parseImapSelectMetadata,
-  parseImapUidFetchLine,
   parseSpecialUseMailboxes,
   readMailContent,
-  resolveSafeTrashMailbox,
   sendViaSmtp,
   stripHtmlToText,
   type EmailSecretStorePort,
@@ -79,7 +77,7 @@ describe('mod-email', () => {
     expect(composed.raw).toContain('filename="receipt.txt"');
   });
 
-  test('IMAP special-use discovery, UID fetch metadata, APPEND framing, IDLE notices, and safe trash guard work', () => {
+  test('IMAP special-use discovery, UID fetch metadata, and APPEND framing work', () => {
     const boxes = parseSpecialUseMailboxes([
       '* LIST (\\HasNoChildren \\Drafts) "/" "[Gmail]/Drafts"',
       '* LIST (\\HasNoChildren \\All \\Archive) "/" "[Gmail]/All Mail"',
@@ -89,8 +87,6 @@ describe('mod-email', () => {
     expect(boxes.drafts).toBe('[Gmail]/Drafts');
     expect(boxes.archive).toBe('[Gmail]/All Mail');
     expect(boxes.trash).toBe('[Gmail]/Trash');
-    expect(resolveSafeTrashMailbox(boxes)).toBe('[Gmail]/Trash');
-    expect(() => resolveSafeTrashMailbox({ drafts: 'Drafts' })).toThrow(/Refused permanent email deletion/);
 
     const sel = parseImapSelectMetadata([
       '* 42 EXISTS',
@@ -101,10 +97,10 @@ describe('mod-email', () => {
     expect(sel.uidValidity).toBe(3857529045);
     expect(sel.uidNext).toBe(4392);
 
-    const fetched = parseImapUidFetchLine('* 12 FETCH (UID 4390 FLAGS (\\Seen \\Flagged) BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1))');
-    expect(fetched?.uid).toBe(4390);
-    expect(fetched?.flags).toEqual(['\\Seen', '\\Flagged']);
-    expect(fetched?.bodyStructure).toContain('"TEXT" "PLAIN"');
+    const fetched = parseImapFetchItems('* 12 FETCH (UID 4390 FLAGS (\\Seen \\Flagged) BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1))');
+    expect(fetched.uid).toBe(4390);
+    expect(fetched.flags).toEqual(['\\Seen', '\\Flagged']);
+    expect(fetched.bodyStructure).toContain('"TEXT" "PLAIN"');
 
     const append = buildImapAppendHeader('A5', '[Gmail]/Drafts', 'Subject: Hi\r\n\r\nBody');
     expect(append.commandLine).toContain('A5 APPEND "[Gmail]/Drafts" (\\Draft \\Seen) {');

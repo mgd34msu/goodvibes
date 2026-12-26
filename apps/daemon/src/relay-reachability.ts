@@ -18,7 +18,6 @@ import {
   isSessionScopedPrincipal,
   relayStepUpVerifiedStorage,
   requestRelayedStorage,
-  toPrincipalKey,
   type DaemonAuthManager,
   type ResolvedRequestAuth,
   type SessionScopeLookup,
@@ -26,6 +25,7 @@ import {
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { rpcParts } from './http/rpc-parts.ts';
 import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
+import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
 
 export interface RelayReachabilityDeps {
@@ -69,6 +69,23 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
   } = deps;
   const effectiveSessionScopeLookup: SessionScopeLookup = sessionScopeLookup ?? createSessionScopeLookup(sink);
   const relayRequestBodyStorage = new AsyncLocalStorage<Uint8Array | undefined>();
+
+  /** What the relayed call was sent with. */
+  const relayedParams = (): unknown => {
+    const rawBody = relayRequestBodyStorage.getStore();
+    if (!rawBody || rawBody.byteLength === 0) return undefined;
+    try {
+      const p = (JSON.parse(new TextDecoder().decode(rawBody)) as { params?: unknown } | null)?.params;
+      if (p && typeof p === 'object' && !Array.isArray(p) && '_stepUpAssertion' in p) {
+        const { _stepUpAssertion: _ignored, ...rest } = p;
+        return rest;
+      }
+      return p;
+    } catch {
+      // Invalid JSON is refused later on
+      return undefined;
+    }
+  };
 
   const readConfiguredRelayUrl = (): string => {
     const saved = sink.getSetting<unknown>('remote.relayUrl', null);
@@ -389,7 +406,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               svc.revokeExpiredPairingRelayCodes();
               return Boolean(svc.relayCodes.isPairingCodeActive(code));
             },
-            methodFacts: ({ path }) => {
+            methodFacts: ({ path, principalId }) => {
               if (path === '/api/backup/export') {
                 return { riskClass: 'admin' };
               }
@@ -400,20 +417,16 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               if (path.startsWith('/api/rpc/')) {
                 const methodName = path.slice('/api/rpc/'.length);
                 const meta = registry.listMethods().find((m) => m.method === methodName);
-                if (meta) {
-                  return { riskClass: meta.riskClass as StepUpMethodFacts['riskClass'] };
-                }
+                // One that is not there, as those of a module that is switched off, does nothing and is answered with that
+                if (!meta) return { riskClass: 'read' };
+                const call = { method: methodName, riskClass: meta.riskClass, params: relayedParams(), holder: principalId };
+                return { riskClass: needsPasskey(call, live) ? meta.riskClass as StepUpMethodFacts['riskClass'] : 'read' };
               }
               return null;
             },
             principalId: async (headers, canonicalHeaders, requestContext) => {
               const resolved = await resolveRelayedAuth(headers, canonicalHeaders, requestContext);
-              if (!resolved) return null;
-              return resolved.principal.kind === 'owner'
-                ? 'owner'
-                : resolved.principal.kind === 'device'
-                  ? resolved.principal.deviceId
-                  : toPrincipalKey(resolved.principal);
+              return resolved ? passkeyHolder(resolved.principal) : null;
             },
             authorize: async ({ method, path, headers, canonicalHeaders, requestContext }) => {
               const resolved = await resolveRelayedAuth(headers, canonicalHeaders, requestContext);
@@ -421,26 +434,10 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               const pathnameOnly = path.split('?')[0] ?? path;
               if (pathnameOnly.startsWith('/api/rpc/')) {
                 const methodName = pathnameOnly.slice('/api/rpc/'.length);
-                let rpcParams: unknown;
-                const rawBody = relayRequestBodyStorage.getStore();
-                if (rawBody && rawBody.byteLength > 0) {
-                  try {
-                    const parsed = JSON.parse(new TextDecoder().decode(rawBody)) as { params?: unknown };
-                    const p = parsed?.params;
-                    if (p && typeof p === 'object' && !Array.isArray(p) && '_stepUpAssertion' in (p as Record<string, unknown>)) {
-                      const { _stepUpAssertion: _ignored, ...rest } = p as Record<string, unknown>;
-                      rpcParams = rest;
-                    } else {
-                      rpcParams = p;
-                    }
-                  } catch {
-                    // Invalid JSON will be rejected downstream
-                  }
-                }
                 const sessionScopeDenied = authorizePrincipalSessionScope(
                   resolved.principal,
                   methodName,
-                  rpcParams,
+                  relayedParams(),
                   effectiveSessionScopeLookup,
                 );
                 if (sessionScopeDenied) {

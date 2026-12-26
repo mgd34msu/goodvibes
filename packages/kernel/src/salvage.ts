@@ -19,6 +19,7 @@ import { join, resolve } from 'node:path';
 import {
   chmodPrivateFile,
   ensurePrivateDir,
+  runStatements,
   syncDirectoryBestEffort,
   verifyHomeCustody,
   writeAllSync,
@@ -731,7 +732,7 @@ function enforceGoodVibesDurabilityInvariants(
         "content, session_id UNINDEXED, message_id UNINDEXED, tokenize='unicode61'",
         sourceFtsDdlByName,
       );
-      targetDb.exec(`
+      runStatements(targetDb, `
         DROP TRIGGER IF EXISTS trg_messages_fts_ai;
         DROP TRIGGER IF EXISTS trg_messages_fts_au;
         DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
@@ -810,7 +811,7 @@ function enforceGoodVibesDurabilityInvariants(
         `${colList}, content='${spec.baseTable}', content_rowid='rowid'`,
         sourceFtsDdlByName,
       );
-      targetDb.exec(`
+      runStatements(targetDb, `
         DROP TRIGGER IF EXISTS ${spec.prefix}_ai;
         DROP TRIGGER IF EXISTS ${spec.prefix}_ad;
         DROP TRIGGER IF EXISTS ${spec.prefix}_au;

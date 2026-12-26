@@ -1,4 +1,5 @@
 import { copyFileSync, lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { copyFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
@@ -164,6 +165,9 @@ export async function findNameBytes(cwd: string, paths: readonly string[], c: Vc
   });
 }
 
+/** A program can be started with about 2 MB of arguments. More names than this go through a file. */
+const NAME_ARGUMENT_BYTES = 256 * 1024;
+
 /** Runs a Git command on files of these names, whatever they are. `where` belongs at the end of its arguments. */
 export async function onNames<T>(
   cwd: string,
@@ -172,7 +176,8 @@ export async function onNames<T>(
   run: (where: readonly string[], opts: GitExecOptions) => Promise<T>,
 ): Promise<T> {
   const texts = names.map((name) => name.toString('utf8'));
-  if (texts.every((text, i) => Buffer.from(text, 'utf8').equals(names[i]!))) return run(['--', ...texts], c);
+  const isShort = names.reduce((bytes, name) => bytes + name.length, 0) <= NAME_ARGUMENT_BYTES;
+  if (isShort && texts.every((text, i) => Buffer.from(text, 'utf8').equals(names[i]!))) return run(['--', ...texts], c);
   const dir = createTempCheckpointIndexDir(cwd);
   try {
     const list = join(dir, 'names');
@@ -186,6 +191,18 @@ export async function onNames<T>(
 /** Names for Git's `--pathspec-file-nul`. */
 export function joinNames(names: readonly Buffer[]): Buffer {
   return Buffer.concat(names.flatMap((name) => [name, Buffer.from([0])]));
+}
+
+/**
+ * Copies the index at `from`, if there is one. The copy keeps its time: Git reads each file again that has changed as
+ * late as the index itself, and with a later time it would take a file changed right after `git add` for an unchanged one.
+ */
+export async function copyIndex(from: string, to: string): Promise<void> {
+  const index = look(from);
+  if (!index) return;
+  await copyFile(from, to);
+  const time = Math.floor(index.mtimeMs / 1000);
+  await utimes(to, time, time);
 }
 
 /** Moves a file or link, also to another disk. */

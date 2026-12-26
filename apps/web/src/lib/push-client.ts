@@ -13,6 +13,7 @@ import {
   safeRemoveLocalStorage,
   safeSetLocalStorage,
 } from './safe-browser.ts';
+import { isStepUpRequiredError, unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 export {
   PUSH_DEVICE_ID_KEY,
@@ -175,11 +176,13 @@ export async function inspectBrowserPushState(
         ...(ownerScope ? { ownerScope } : {}),
       };
     }
+    // An address that GoodVibes was not told of yet gets nothing
+    const knownEndpoint = safeGetLocalStorage(pushEndpointStorageKey(scope));
     return {
       supported,
       secureContext,
       permission,
-      subscribed: Boolean(sub),
+      subscribed: Boolean(sub) && (!knownEndpoint || knownEndpoint === sub?.endpoint),
       ...(sub?.endpoint ? { endpoint: sub.endpoint } : {}),
       ...(ownerScope ? { ownerScope } : {}),
     };
@@ -347,12 +350,14 @@ export async function sendTestPush(client: GoodVibesClient, deviceId: string): P
  * Called on app open / daemon reconnect to heal any push endpoint or VAPID key rotation
  * that happened while the app was closed. Never prompts for permissions, and never runs
  * against secondary cluster peers or non-owning daemons (which would destroy the primary
- * daemon's active browser PushSubscription via `sub.unsubscribe()`).
+ * daemon's active browser PushSubscription via `sub.unsubscribe()`). Runs by itself, so it never
+ * asks for the passkey; it rejects when only that is missing to register this browser again.
  */
 export async function reconcilePushSubscriptionOnOpen(
-  client: GoodVibesClient,
+  askingClient: GoodVibesClient,
   opts?: PushHostReconcileOptions,
 ): Promise<'noop' | 'reconciled' | 'rotated'> {
+  const client = unwrapStepUpRawClient(askingClient);
   if (typeof window === 'undefined' || !window.isSecureContext) return 'noop';
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) return 'noop';
   if (typeof Notification !== 'undefined' && Notification.permission !== 'granted') return 'noop';
@@ -426,23 +431,26 @@ export async function reconcilePushSubscriptionOnOpen(
       priorSubEndpoint,
     ]);
     return rotated ? 'rotated' : 'reconciled';
-  } catch {
+  } catch (err) {
+    if (isStepUpRequiredError(err)) throw err;
     return 'noop';
   }
 }
 
 /**
  * Reconciles a live Service Worker `pushsubscriptionchange` rotation: registers the new endpoint,
- * persists it, and removes the prior stale endpoint from the owning daemon.
+ * persists it, and removes the prior stale endpoint from the owning daemon. Like the one above, it
+ * never asks for the passkey.
  */
 export async function syncPushSubscriptionChange(
-  client: GoodVibesClient,
+  askingClient: GoodVibesClient,
   subscription: {
     readonly endpoint?: string;
     readonly keys?: { readonly p256dh?: string; readonly auth?: string };
   } | null | undefined,
   opts?: PushHostReconcileOptions,
 ): Promise<boolean> {
+  const client = unwrapStepUpRawClient(askingClient);
   const newEndpoint = subscription?.endpoint;
   if (!newEndpoint) return false;
 

@@ -303,7 +303,7 @@ sub make_mounts {
 /**
  * What every helper in Perl needs to answer the calls that come to it. The program around it has `remove`, `move`,
  * `make_file`, `make_folder` and `act_more`. Each of them returns the error for the command, 0 for none, and nothing to let
- * the call go on.
+ * the call go on. `open_project` returns whether something closed has been opened, so that it is worth another try.
  */
 export const PERL_ANSWERS = String.raw`
 sub answer {
@@ -316,6 +316,7 @@ sub answer {
   my $same = $who . substr $request, 8, 72;
   my ($error, $value) = (delete $untold{$same});
   ($error, $value) = act($id, $number, @given) unless defined $error;
+  ($error, $value) = act($id, $number, @given) if ($error // 0) == 13 && open_project();
   return if defined $value && $value < 0;
   my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
   ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$same} = $error;
@@ -438,14 +439,22 @@ sub watch {
 
 # Every folder on the way is watched, because one of them may be replaced as well.
 sub cover_again {
-  my ($c) = @_;
-  my ($at, $path) = ("$host/real$c->{root}", $c->{path});
-  for (split m{/}, substr $path, 1 + length $c->{root}) {
-    my $added = syscall($n{inotify_add_watch}, $changes, $at, 0x10003c0);
-    $guarded{$added}{$_}{$path} = $c if $added >= 0;
-    $at .= "/$_";
+  my ($c, $is_again) = @_;
+  my ($path, $open, $at) = ($c->{path}, -1);
+  for (0 .. ($is_again ? 1000 : 0)) {
+    my $is_closed;
+    $at = "$host/real$c->{root}";
+    for (split m{/}, substr $path, 1 + length $c->{root}) {
+      my $added = syscall($n{inotify_add_watch}, $changes, $at, 0x10003c0);
+      if ($added >= 0) { $guarded{$added}{$_}{$path} = $c; $c->{was_open}{$at} = 1 }
+      elsif ($! == 13 && $c->{was_open}{$at}) { $is_closed = 1 }
+      $at .= "/$_";
+    }
+    $open = open_exactly($at);
+    last unless ($is_closed || $open < 0 && $! == 13) && $is_again && open_way($c);
+    syscall($n{close}, $open) if $open >= 0;
+    $open = -1;
   }
-  my $open = open_exactly($at);
   return if $open < 0;
   my @s = stat "/proc/self/fd/$open";
   my $is_folder = -d _;
@@ -455,6 +464,31 @@ sub cover_again {
   my $is_covered = !@shown || ($c->{fixed} ? syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30 : $shown[0] != $s[0] || $shown[1] != $s[1]);
   show($c->{fixed} ? $open : $is_folder ? "$host/empty" : "$host/real/dev/null", $path, 1) unless $is_covered;
   syscall($n{close}, $open);
+}
+# The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
+# again. Returns how many have been.
+sub open_way {
+  my ($c) = @_;
+  my ($at, $done) = ("$host/real$c->{root}", 0);
+  for (split m{/}, substr $c->{path}, 1 + length $c->{root}) {
+    my $open = open_exactly($at);
+    last if $open < 0;
+    my $mode = (stat "/proc/self/fd/$open")[2];
+    my $more = ($c->{was_open}{$at} ? 0500 : 0100) & ~$mode;
+    $done += chmod(($mode | $more) & 07777, "/proc/self/fd/$open") if $more;
+    syscall($n{close}, $open);
+    $at .= "/$_";
+  }
+  return $done;
+}
+# The command has opened a folder of the project that was closed: so is the real one, before anything is made there.
+sub open_project {
+  my $done = 0;
+  for my $f (grep { $_->{project} } values %known) {
+    my ($own, $real) = map { (stat $_)[2] } $f->{at}, $f->{real};
+    $done += chmod $own & 07777, $f->{real} if defined $own && defined $real && ($own & 0300) == 0300 && ($real & 0300) != 0300;
+  }
+  return $done;
 }
 
 ${PERL_ANSWERS}
@@ -494,6 +528,8 @@ sub place_of {
     my $seen = (ord $path == 47 ? '' : readlink($start) // '') . $above;
     $found = place_in_trees($seen, @s) if $seen =~ m{/worktrees(?:/|\z)};
   }
+  # One that the command has closed to itself: the kernel says so.
+  return if $found && !$found->{git} && ($s[2] & 0300) != 0300;
   # The folder with the worktrees can be made, and deleted while there is none in it.
   return unless $found && (!$found->{never}{$name} || defined $found->{tree} || $name eq 'worktrees' && defined $found->{own_tree});
   # A program in a sandbox of its own sees other mounts, and those count for it.
@@ -987,7 +1023,7 @@ sub read_changes {
     }
     $at += 16 + $length;
   }
-  cover_again($_) for values %covers;
+  cover_again($_, 1) for values %covers;
   for (@done) {
     my ($number, $name) = @$_;
     next if $name eq '.goodvibes-next';
@@ -1144,7 +1180,7 @@ const statWith = (path, flags) => {
     disk: all.readBigUInt64LE(0), number: all.readBigUInt64LE(8), permissions: mode & 0o7777, size: Number(all.readBigInt64LE(48)),
     owner: all.readUInt32LE(process.arch === "x64" ? 28 : 24), links: all.readUInt32LE(process.arch === "x64" ? 16 : 20), isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000, isSocket: kind === 0o140000 || kind === 0o010000,
     device: kind === 0o020000 ? all.readUInt32LE(process.arch === "x64" ? 40 : 32) : 0,
-    times: all.subarray(72, 104), changed: all.readBigInt64LE(88) + "." + all.readBigInt64LE(96),
+    times: all.subarray(72, 104), changed: all.readBigInt64LE(88) + "." + all.readBigInt64LE(96), touched: Number(all.readBigInt64LE(104)),
   };
 };
 const stat = (path) => statWith(path, 0);
@@ -1181,6 +1217,7 @@ const answer = () => {
   let result = untold.get(same);
   untold.delete(same);
   result ??= act(id, request.readInt32LE(16), given);
+  if (result === 13 && openProject()) result = act(id, request.readInt32LE(16), given);
   if (result === true) return;
   const reply = Buffer.alloc(24);
   reply.writeBigUInt64LE(id, 0);
@@ -1416,7 +1453,7 @@ const watch = () => {
   const parts = fields(0, watching);
   for (let i = 0; i + 2 < parts.length; i += 3) {
     const [kind, first, second] = parts.slice(i, i + 3);
-    if (kind === "fixed" || kind === "hidden") covers.push({ isFixed: kind === "fixed", root: first, path: second });
+    if (kind === "fixed" || kind === "hidden") covers.push({ isFixed: kind === "fixed", root: first, path: second, wasOpen: new Set() });
     else if (kind === "never") folders.at(-1).never.add(first);
     else if (kind === "trees") { folders.at(-1).ownTree = first; withTrees.push(folders.at(-1)); }
     else if (kind === "project") hasProject = folders.at(-1).isProject = true;
@@ -1452,22 +1489,29 @@ const watch = () => {
     const now = stat(f.real);
     if (now && f.since !== now.changed) renewAll(f);
   }
-  covers.forEach(coverAgain);
+  for (const cover of covers) coverAgain(cover, false);
   return true;
 };
 
 // Every folder on the way is watched, because one of them may be replaced as well.
-const coverAgain = (cover) => {
-  let at = host + "/real" + cover.root;
-  for (const part of cover.path.slice(1 + cover.root.length).split("/")) {
-    const added = call("inotify_add_watch", changes, at, 0x10003c0);
-    if (added >= 0) {
-      const names = guarded.get(added) ?? guarded.set(added, new Map()).get(added);
-      (names.get(part) ?? names.set(part, new Set()).get(part)).add(cover);
+const coverAgain = (cover, isAgain) => {
+  let open = -1;
+  for (let i = isAgain ? 1000 : 0; i >= 0; i -= 1) {
+    let [at, isClosed] = [host + "/real" + cover.root, false];
+    for (const part of cover.path.slice(1 + cover.root.length).split("/")) {
+      const added = call("inotify_add_watch", changes, at, 0x10003c0);
+      if (added >= 0) {
+        const names = guarded.get(added) ?? guarded.set(added, new Map()).get(added);
+        (names.get(part) ?? names.set(part, new Set()).get(part)).add(cover);
+        cover.wasOpen.add(at);
+      } else if (error === 13 && cover.wasOpen.has(at)) isClosed = true;
+      at += "/" + part;
     }
-    at += "/" + part;
+    open = openExactly(at);
+    if (!(isClosed || (open < 0 && error === 13)) || !isAgain || !openWay(cover)) break;
+    if (open >= 0) call("close", open);
+    open = -1;
   }
-  const open = openExactly(at);
   if (open < 0) return;
   const s = stat("/proc/self/fd/" + open);
   const seen = view + cover.path;
@@ -1476,6 +1520,30 @@ const coverAgain = (cover) => {
   const isCovered = !shown || (cover.isFixed ? !does("faccessat", -100, seen, 2) && error === 30 : !isSame(shown, s));
   if (!isCovered) show(cover.isFixed ? open : s.isFolder ? host + "/empty" : host + "/real/dev/null", cover.path, true);
   call("close", open);
+};
+// The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
+// again. Returns whether something was closed.
+const openWay = (cover) => {
+  let [at, isDone] = [host + "/real" + cover.root, false];
+  for (const part of cover.path.slice(1 + cover.root.length).split("/")) {
+    const open = openExactly(at);
+    if (open < 0) break;
+    const { permissions } = stat("/proc/self/fd/" + open);
+    const more = (cover.wasOpen.has(at) ? 0o500 : 0o100) & ~permissions;
+    if (more) isDone = does("chmod", "/proc/self/fd/" + open, permissions | more) || isDone;
+    call("close", open);
+    at += "/" + part;
+  }
+  return isDone;
+};
+// The command has opened a folder of the project that was closed: so is the real one, before anything is made there.
+const openProject = () => {
+  let isDone = false;
+  for (const f of known.values()) {
+    const [own, real] = f.isProject ? [stat(f.at), stat(f.real)] : [];
+    if (own && real && (own.permissions & 0o300) === 0o300 && (real.permissions & 0o300) !== 0o300) isDone = does("chmod", f.real, own.permissions) || isDone;
+  }
+  return isDone;
 };
 ${BUN_ANSWERS}
 const actMore = (number, given, how) => {
@@ -1510,6 +1578,8 @@ const placeOf = (given, at) => {
     const seen = (isWhole ? "" : readlink(start) ?? "") + above;
     if (/\/worktrees(?:\/|$)/.test(seen)) f = placeInTrees(seen, s);
   }
+  // One that the command has closed to itself: the kernel says so.
+  if (f && !f.isGit && (s.permissions & 0o300) !== 0o300) return null;
   // The folder with the worktrees can be made, and deleted while there is none in it.
   if (!f || (f.never.has(name) && f.tree === undefined && !(name === "worktrees" && f.ownTree !== undefined))) return null;
   // A program in a sandbox of its own sees other mounts, and those count for it.
@@ -1863,7 +1933,7 @@ const goTo = (space) => { call("unshare", 0x200); return does("setns", space, 0x
 // Mounts something for the command, whose mounts are not the ones of this process: it goes there and back. With isInstead
 // it takes the place of what is mounted there, with no moment in between. Needs Linux 6.5. The source is a path or the
 // number of something open.
-const show =(source, path, isClosed, isInstead) => {
+const show = (source, path, isClosed, isInstead) => {
   const tree = typeof source === "number" ? call("open_tree", source, "", 0x89001) : call("open_tree", -100, source, 0x88101);
   if (tree < 0) return false;
   if (isClosed) call("mount_setattr", tree, "", 0x9000, CLOSED(), 32);
@@ -1984,7 +2054,7 @@ const readChanges = () => {
     }
     at += 16 + length;
   }
-  covers.forEach(coverAgain);
+  for (const cover of covers) coverAgain(cover, true);
   for (const [number, name, isWritten] of which.values()) {
     if (name === ".goodvibes-next") continue;
     if (madeIn.has(number)) carry(madeIn.get(number), name);

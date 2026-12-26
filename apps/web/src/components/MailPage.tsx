@@ -1,29 +1,39 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, PenLine, Reply } from 'lucide-react';
+import { ArrowLeft, PenLine, Reply, Trash2 } from 'lucide-react';
 import {
+  deleteDraft,
+  draftToWrite,
+  loadMailAccounts,
   MAIL_SEARCH_PAUSE_MS,
   mailSenders,
   olderMailLines,
   openMail,
   otherSenderNotice,
   replyStart,
+  saveDraft,
   senderOfAccount,
+  sendMail,
   type GoodVibesClient,
   type MailAccounts,
   type MailOnServer,
+  type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { forgetUnsentMail, keepUnsentMail, unsentMail, type UnsentMail } from '../lib/unsent-mail.ts';
+import { isRead as isKnown, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { forgetUnsentMail, keepUnsentMail, unsentMail } from '../lib/unsent-mail.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { useListPlace } from '../lib/use-list-place.ts';
-import { usePagedList, useStableCallback } from '../lib/use-paged-list.ts';
+import { useStableCallback } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
-import { MailForm } from './MailForm.tsx';
+import { MailForm, type MailBusy } from './MailForm.tsx';
 import { MailSetup, type MailExpectation } from './MailSetup.tsx';
 import { OlderMail } from './OlderMail.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
 
@@ -45,6 +55,8 @@ interface Mail {
   readonly subject: string;
   readonly body: string;
   readonly accountId?: string | undefined;
+  /** Of a draft that is an answer. */
+  readonly inReplyTo?: string | undefined;
   readonly receivedAt: number;
   readonly attachments?: readonly MailAttachment[] | undefined;
   readonly isIncomplete?: boolean | undefined;
@@ -122,10 +134,8 @@ export function MailPage(props: {
   readonly onModuleOff: () => void;
 }) {
   const { client, hostId, isConnected, onNotify } = props;
-  const [folder, setFolder] = useState<MailFolder>('inbox');
-  /** The folder that `mails` are from; missing until the first is read. */
-  const [readFolder, setReadFolder] = useState<MailFolder>();
-  const [listError, setListError] = useState<string>();
+  /** The folder that was chosen last. The one before it is shown until its mails are there. */
+  const [chosen, setChosen] = useState<MailFolder>('inbox');
   const [setup, setSetup] = useState<{ readonly accounts: MailAccounts; readonly expectations: readonly MailExpectation[] }>({
     accounts: { accounts: [] },
     expectations: [],
@@ -134,55 +144,60 @@ export function MailPage(props: {
   const [written, setWritten] = useState<UnsentMail>();
   /** Counts the times the form of what is open was asked for, which each time puts the cursor into it. */
   const [asked, setAsked] = useState(0);
-  const [sending, setSending] = useState<string>();
+  /** The mail that is being sent or saved, by what it is kept as. */
+  const [busy, setBusy] = useState<{ readonly id: string; readonly with: MailBusy }>();
+  const [toDelete, setToDelete] = useState<Mail>();
   const [isSyncing, setIsSyncing] = useState(false);
   /** The list for which older mails are on their way from the mail server, and the last one they were asked for. */
   const [askingFor, setAskingFor] = useState<string>();
   const askedFor = useRef<string>(undefined);
   const [askFailed, setAskFailed] = useState<{ readonly listed: string; readonly error: string }>();
-  const folderRef = useRef(folder);
-  const reading = useRef(0);
-  const { run, tellError } = useClientCalls(client, onNotify, () => {
-    folderRef.current = 'inbox';
-    setFolder('inbox');
-    setReadFolder(undefined);
-    setListError(undefined);
+  const chosenRef = useRef(chosen);
+  /** Counts what was opened in the place of the list. */
+  const visit = useRef(0);
+  const { run } = useClientCalls(client, onNotify, () => {
+    chosenRef.current = 'inbox';
+    setChosen('inbox');
     setSetup({ accounts: { accounts: [] }, expectations: [] });
     back();
-    setSending(undefined);
+    setBusy(undefined);
+    setToDelete(undefined);
     setIsSyncing(false);
     setAskingFor(undefined);
     setAskFailed(undefined);
   });
-  const listFailed = (err: unknown): void => {
-    if (isRpcNotFound(err)) {
-      props.onModuleOff();
-      return;
-    }
-    setListError(errMsg(err));
-    tellError(err);
-  };
-  const mails = usePagedList<Mail, readonly MailOnServer[]>(client, async (c, page) => {
-    const { messages, total, missing } = await c.call<{ messages: Mail[]; total: number; missing: readonly MailOnServer[] }>(
-      'email.list',
-      { folder: folderRef.current, previewChars: MAIL_PREVIEW_CHARS, ...page },
-    );
-    return { items: messages, total, about: missing };
-  }, listFailed);
-  const isRead = readFolder === folder;
+  const { list: mails, reading, load: loadMails } = useListReading<Mail, { readonly folder: MailFolder; readonly missing: readonly MailOnServer[] }>(
+    client,
+    isConnected,
+    props.changes,
+    async (call, page) => {
+      const from = chosenRef.current;
+      const { messages, total, missing } = await call('email.list', { folder: from, previewChars: MAIL_PREVIEW_CHARS, ...page }) as {
+        messages: Mail[]; total: number; missing: readonly MailOnServer[];
+      };
+      if (page.offset === 0) setAskFailed(undefined);
+      return { items: messages, total, about: { folder: from, missing } };
+    },
+  );
+  useEffect(() => {
+    if (reading?.isOff) props.onModuleOff();
+  }, [reading?.isOff]);
+  const folder = mails.about === undefined || reading?.problem !== undefined || reading?.waits ? chosen : mails.about.folder;
+  const isRead = mails.about?.folder === folder;
+  const missing = isRead ? mails.about?.missing : undefined;
   const rows = isRead ? mails.items : NO_MAILS;
   const listed = `${folder} ${mails.shownQuery}`;
   const listRef = useListPlace(listed, rows);
   /** The rows, and between them where mails are missing that are still on their mail server. */
   const failed = askFailed?.listed === listed ? askFailed.error : undefined;
   const parts = useMemo(() => {
-    const lines = isRead ? olderMailLines({ mails: rows, total: mails.total, missing: mails.about ?? [], isSearch: mails.shownQuery !== '', failed }) : [];
+    const lines = isRead ? olderMailLines({ mails: rows, total: mails.total, missing: missing ?? [], isSearch: mails.shownQuery !== '', failed }) : [];
     const places = [...new Set(lines.map(({ index }) => index))].sort((a, b) => a - b);
     return [...places, rows.length].map((end, i) => ({
       mails: rows.slice(places[i - 1] ?? 0, end),
       lines: i < places.length ? lines.filter(({ index }) => index === end) : [],
     }));
-  }, [isRead, rows, mails.total, mails.about, mails.shownQuery, failed]);
+  }, [isRead, rows, mails.total, missing, mails.shownQuery, failed]);
   const newMailRef = useRef<HTMLButtonElement | null>(null);
   const { columnRef, backRef, comeFrom } = useInPlaceOfList(
     opened && keptAs(opened),
@@ -190,51 +205,32 @@ export function MailPage(props: {
   );
 
   const open = (next: Opened): void => {
-    reading.current += 1;
+    visit.current += 1;
     comeFrom(keptAs(next));
     setOpened(next);
     setAsked(0);
   };
   function back(): void {
-    reading.current += 1;
+    visit.current += 1;
     setOpened(undefined);
     setWritten(undefined);
   }
 
-  const loadMails = async (read = mails.reload): Promise<void> => {
-    const wanted = folderRef.current;
-    await run(
-      () => read().then((isShown) => ({ isShown }), (error: unknown) => ({ error })),
-      (answer) => {
-        if (folderRef.current !== wanted) return;
-        if ('error' in answer) {
-          setFolder(wanted);
-          listFailed(answer.error);
-        } else if (answer.isShown) {
-          setFolder(wanted);
-          setReadFolder(wanted);
-          setListError(undefined);
-          setAskFailed(undefined);
-        }
-      },
-    );
-  };
-  const loadSetup = async (): Promise<void> => {
-    await run((c) => Promise.all([
-      c.call<MailAccounts>('email.accounts.list', {}).catch(() => ({ accounts: [] })),
-      c.call<{ expectations: MailExpectation[] }>('email.expectations.list', {}).catch(() => ({ expectations: [] })),
-    ]), ([accounts, { expectations }]) => setSetup({ accounts, expectations }));
-  };
-
-  useEffect(() => {
-    if (isConnected) void loadMails();
-  }, [client, isConnected, props.changes]);
-  useEffect(() => {
-    if (isConnected) void loadSetup();
-  }, [client, isConnected]);
+  const { readings: { setup: setupReading }, load } = useReadings(client);
+  const loadSetup = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => load('setup', async (from, isNewest) => {
+    const [accounts, { expectations }] = await Promise.all([
+      loadMailAccounts(from),
+      from.call<{ expectations: MailExpectation[] }>('email.expectations.list', {}),
+    ]);
+    if (!isNewest()) return false;
+    setSetup({ accounts, expectations });
+    return true;
+  }, why);
+  useReadingByItself(client, isConnected, props.changes, (why) => void loadSetup(why));
 
   const senders = mailSenders(setup.accounts);
   const answering = opened?.kind === 'mail' && opened.mail.folder !== 'drafts' ? opened.mail : undefined;
+  const draft = opened?.kind === 'mail' && opened.mail.folder === 'drafts' && !opened.isLoading ? opened.mail : undefined;
   const usualSender = (answering && senderOfAccount(senders, answering.accountId)) ?? senders[0];
 
   const write = (mail: UnsentMail): void => {
@@ -244,44 +240,50 @@ export function MailPage(props: {
   const showMail = async (mail: Mail): Promise<void> => {
     open({ kind: 'mail', mail, isLoading: true });
     setWritten(unsentMail(hostId, mail.id));
-    const gen = reading.current;
+    const gen = visit.current;
     let isHere = false;
     await run((c) => openMail<Mail>(c, mail.id, (whole) => {
       isHere = true;
-      if (gen === reading.current) setOpened({ kind: 'mail', mail: whole, isLoading: false });
+      if (gen === visit.current) setOpened({ kind: 'mail', mail: whole, isLoading: false });
     }));
-    if (!isHere && gen === reading.current) back();
+    if (!isHere && gen === visit.current) back();
   };
   const openListed = useStableCallback((mail: Mail) => void showMail(mail));
   const newMail = (): void => {
     open({ kind: 'new' });
     write(unsentMail(hostId, NEW_MAIL) ?? { to: '', subject: '', body: '' });
   };
-  /** Sent or discarded: the text goes, and the form if it still shows it. */
-  const drop = (id: string): void => {
+  /**
+   * Sent, kept as a draft or discarded: the text goes, and the form if it still shows it. A draft that is not among
+   * the drafts any more, or has another text now, is closed with it.
+   */
+  const drop = useStableCallback((id: string, isDraftOver = false): void => {
     forgetUnsentMail(hostId, id);
     if (!opened || keptAs(opened) !== id) return;
-    setWritten(undefined);
-    if (opened.kind === 'new') setOpened(undefined);
-  };
-  const dropLatest = useRef(drop);
-  dropLatest.current = drop;
-  const send = async (id: string, mail: UnsentMail): Promise<void> => {
-    if (sending !== undefined) return;
+    if (opened.kind === 'new' || (isDraftOver && opened.mail.folder === 'drafts')) back();
+    else setWritten(undefined);
+  });
+  const hand = async (id: string, mail: UnsentMail, how: MailBusy): Promise<void> => {
+    if (busy) return;
     const from = senders.find((one) => one.id === mail.from) ?? usualSender;
-    setSending(id);
-    await run((c) => c.call('email.send', {
-      to: mail.to.trim(),
-      subject: mail.subject.trim(),
-      body: mail.body,
-      ...(from?.id ? { accountId: from.id } : {}),
-      ...(mail.answers ? { repliesTo: mail.answers.id } : {}),
-    }), async () => {
-      dropLatest.current(id);
-      onNotify('Sent email', 'success');
+    setBusy({ id, with: how });
+    await run((c) => (how === 'send' ? sendMail(c, mail, from) : saveDraft(c, mail, from)), async ({ remark }) => {
+      drop(id, true);
+      onNotify(how === 'send' ? 'Sent email' : 'Saved in Drafts', 'success');
+      void remark?.then((text) => {
+        if (text) onNotify(text, 'info');
+      });
       await loadMails();
     });
-    setSending(undefined);
+    setBusy(undefined);
+  };
+  const remove = async ({ id }: Mail): Promise<void> => {
+    setToDelete(undefined);
+    await run((c) => deleteDraft(c, id), async (remark) => {
+      drop(id, true);
+      if (remark) onNotify(remark, 'info');
+      await loadMails();
+    });
   };
   const sync = async (): Promise<void> => {
     setIsSyncing(true);
@@ -309,10 +311,14 @@ export function MailPage(props: {
     setAskingFor(listed);
     askedFor.current = listed;
     await run(
-      (c) => c.call('email.older', { folder, query: mails.shownQuery, retry }, { isShown: true }).then(() => undefined, errMsg),
+      // Nobody asked for the first try, so it does not ask for the passkey
+      (c) => (retry ? c : unwrapStepUpRawClient(c)).call('email.older', { folder, query: mails.shownQuery, retry }, { isShown: true }).then(
+        () => undefined,
+        (err: unknown) => (isStepUpRequiredError(err) ? 'your passkey is needed for that' : errMsg(err)),
+      ),
       async (error) => {
         setAskFailed(error === undefined ? undefined : { listed, error });
-        if (error === undefined && folderRef.current === folder) await mails.reloadFrom(firstMissing.current);
+        if (error === undefined && chosenRef.current === folder) await mails.reloadFrom(firstMissing.current);
       },
     );
     setAskingFor((now) => (now === listed ? undefined : now));
@@ -337,6 +343,14 @@ export function MailPage(props: {
                   <Reply size={13} /> Reply
                 </button>
               )}
+              {draft && (
+                <div className="gv-row-wrap">
+                  <button type="button" className="gv-btn" onClick={() => write(written ?? draftToWrite(draft))}>
+                    <PenLine size={13} /> Go On Writing
+                  </button>
+                  <button type="button" className="gv-btn" onClick={() => setToDelete(draft)}><Trash2 size={13} /> Delete Draft</button>
+                </div>
+              )}
             </div>
             {opened.kind === 'mail' && <OpenedMail {...opened} key={opened.mail.id} client={client} onNotify={onNotify} />}
             {written && (
@@ -347,18 +361,29 @@ export function MailPage(props: {
                 senders={senders}
                 usualSender={usualSender}
                 notice={answering && written.from === undefined ? otherSenderNotice(senders, answering) : undefined}
-                isSending={sending === keptAs(opened)}
-                canSend={sending === undefined}
+                files={draft?.attachments?.map(({ filename }) => filename)}
+                busy={busy?.id === keptAs(opened) ? busy.with : undefined}
+                canSend={busy === undefined}
                 onChange={(mail) => {
                   setWritten(mail);
                   keepUnsentMail(hostId, keptAs(opened), mail);
                 }}
-                onSend={() => void send(keptAs(opened), written)}
+                onSend={() => void hand(keptAs(opened), written, 'send')}
+                onSaveDraft={() => void hand(keptAs(opened), written, 'draft')}
                 onDiscard={() => drop(keptAs(opened))}
               />
             )}
           </>
         )}
+        <ConfirmDialog
+          open={toDelete !== undefined}
+          title="Delete Draft?"
+          message={toDelete ? `Delete the draft "${toDelete.subject || '(no subject)'}"?` : ''}
+          confirmLabel="Delete Draft"
+          danger
+          onCancel={() => setToDelete(undefined)}
+          onConfirm={() => { if (toDelete) void remove(toDelete); }}
+        />
         <div style={opened && HIDDEN}>
           <div className="gv-dest-stack">
             <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
@@ -370,8 +395,9 @@ export function MailPage(props: {
                     className={`gv-btn ${folder === f.id ? 'gv-btn-accent' : ''}`}
                     aria-pressed={folder === f.id}
                     onClick={() => {
-                      folderRef.current = f.id;
-                      void loadMails(() => mails.search(mails.query));
+                      chosenRef.current = f.id;
+                      setChosen(f.id);
+                      void loadMails(undefined, () => mails.search(mails.query));
                     }}
                   >
                     {f.name}
@@ -385,20 +411,18 @@ export function MailPage(props: {
                 <button ref={newMailRef} type="button" className="gv-btn" onClick={newMail}><PenLine size={13} /> New Mail</button>
               </div>
             </div>
-            <strong>{shownFolder.name}{isRead && ` (${mails.total}${mails.about?.length ? '+' : ''}${mails.shownQuery && ' found'})`}</strong>
+            <strong>{shownFolder.name}{isRead && ` (${mails.total}${missing?.length ? '+' : ''}${mails.shownQuery && ' found'})`}</strong>
             <input
               className="gv-input"
               placeholder="Search these mails"
               aria-label="Search these mails"
               value={mails.query}
-              onChange={(e) => {
-                setListError(undefined);
-                mails.setQuery(e.target.value);
-              }}
+              onChange={(e) => mails.setQuery(e.target.value)}
             />
-            {rows.length === 0 && (listError !== undefined || !isMissingSome) && (
+            <ReadingLine reading={reading} what="The mails" onLoad={() => void loadMails()} />
+            {rows.length === 0 && isRead && isKnown(reading) && !isMissingSome && (
               <div className="gv-muted" role="status">
-                {listError ?? (!isRead ? 'Loading…' : mails.shownQuery ? `No mail found for "${mails.shownQuery}".` : shownFolder.whenEmpty)}
+                {mails.shownQuery ? `No mail found for "${mails.shownQuery}".` : shownFolder.whenEmpty}
               </div>
             )}
             <div ref={listRef} className="gv-long-list">
@@ -422,7 +446,7 @@ export function MailPage(props: {
           </div>
         </div>
       </div>
-      <MailSetup accounts={setup.accounts.accounts} expectations={setup.expectations} run={run} onChanged={loadSetup} onNotify={onNotify} />
+      <MailSetup key={hostId} {...setup} reading={setupReading} run={run} onChanged={() => loadSetup()} onNotify={onNotify} />
     </div>
   );
 }

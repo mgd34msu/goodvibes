@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
+import type { DecisionModelSettings } from '@goodvibes/contracts/decision-model';
 import { buildSlashCommandMap, buildWriteQuitCommitMessage, collectWriteQuitChanges, createBuiltinSlashCommands, executeWriteQuit, isVimQuitShortcut } from '../commands.ts';
 import { ComposerBuffer } from './composer.ts';
 import { buildScreenFrame, renderUserMessageCard } from './compositor.ts';
@@ -11,9 +12,17 @@ import { runFullScreenTuiSession, type FullScreenTuiController } from './session
 import { DEFAULT_DARK_TOKENS, resolveTuiTheme } from './themes.ts';
 import { stripAnsi } from './width.ts';
 
-function flushMicrotasks(): Promise<void> {
-  return new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
 }
+
+const NO_DECISION_MODEL: DecisionModelSettings = {
+  main: { address: '', model: '', format: 'decision' },
+  usual: { address: 'https://decisions.example.com', model: 'decider' },
+  hosted: 'https://decisions.example.com',
+  fallbacks: [],
+  keys: [],
+};
 
 function makeFakeClient(
   initialState: ClientRuntimeState,
@@ -26,7 +35,8 @@ function makeFakeClient(
     subscribe: () => () => {},
     subscribeState: () => () => {},
     subscribeEvents: () => () => {},
-    call: (method: string, params?: Record<string, unknown>) => onCall(method, params ?? {}),
+    call: async (method: string, params?: Record<string, unknown>) => (
+      method === 'decision.model.get' ? NO_DECISION_MODEL : onCall(method, params ?? {})),
     loadSessionDetail: async () => {},
   };
   return fake as unknown as GoodVibesClient;
@@ -578,7 +588,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'autonomy.set')).toBe(true);
 
-      // Move down to Row 2 (`OS Contained Sandbox`): Autonomy slider MUST disappear, sandbox description MUST show, AND modal bounds MUST NOT JUMP!
+      // Move down past the decision model to the sandbox row: Autonomy slider MUST disappear, sandbox description MUST show, AND modal bounds MUST NOT JUMP!
+      ctrl!.feedInput('\x1b[B');
       ctrl!.feedInput('\x1b[B');
       await flushMicrotasks();
       const sandboxRowView = gridText(ctrl!);
@@ -860,7 +871,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
               drivers: [
                 { id: 'native', displayName: 'GoodVibes Native', installed: true, authenticated: true },
                 { id: 'codex', displayName: 'Codex CLI', installed: true, authenticated: true },
-                { id: 'antigravity', displayName: 'Antigravity', installed: false, e2eTestingPaused: true },
+                { id: 'antigravity', displayName: 'Antigravity', installed: false },
               ],
             };
           }
@@ -873,7 +884,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           if (method === 'permissions.neverRun.list') return { patterns: [...neverRun] };
           if (method === 'permissions.neverRun.add') {
             neverRun.push({ id: `nr-${neverRun.length + 1}`, pattern: String(params['pattern']), label: 'Custom' });
-            return { ok: true };
+            return { patterns: [...neverRun] };
           }
           if (method === 'exposure.list') return { sessionId: 'sess-1', exposures: [...exposures] };
           if (method === 'exposure.clear') { exposures = []; return { cleared: true }; }
@@ -1037,16 +1048,13 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 
-      // 3. `/drivers`: opens interactive Drivers modal, blocks antigravity, switches to codex live!
+      // 3. `/drivers`: opens interactive Drivers modal, switches to codex live!
       ctrl!.feedInput('/drivers\r');
       await flushMicrotasks();
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Agent Drivers & Harnesses');
       expect(gridText(ctrl!)).not.toContain('more lines');
-      ctrl!.feedInput('\x1b[B\x1b[B\r'); // move to antigravity -> blocked
-      await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('paused');
-      ctrl!.feedInput('\x1b[A\r'); // move up to codex -> switches driver
+      ctrl!.feedInput('\x1b[B\r'); // move down to codex -> switches driver
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'session.update' && c.params['driverId'] === 'codex')).toBe(true);
       expect(calls.some((c) => c.method === 'settings.set' && c.params['key'] === 'drivers.default' && c.params['value'] === 'codex')).toBe(true);
@@ -1114,8 +1122,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
 
       ctrl!.feedInput('/checkpoint list\r');
-      await flushMicrotasks();
-      await flushMicrotasks();
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Git Checkpoints'); i += 1) await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Git Checkpoints');
       expect(gridText(ctrl!)).toContain('Turn 1');
       ctrl!.feedInput('\x1b');
@@ -1292,7 +1299,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         } as unknown as GoodVibesClient,
       });
       expect(gitCalls.map((c) => c.method)).toEqual(['git.status', 'git.stage', 'git.commit']);
-      expect(gitCalls[1]!.params['paths']).toEqual(['apps/cli/src/commands.ts', 'apps/cli/src/new-file.ts']);
+      expect(gitCalls[1]!.params['paths']).toEqual(['.']);
       expect(gitCalls[2]!.params['message']).toBe('Update apps files');
       expect(wqOut.join('')).toContain('Commit complete: abc1234 Update apps files');
       expect(gitExited).toBe(true);

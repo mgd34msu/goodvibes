@@ -150,7 +150,7 @@ describe('driver-core patch parser, env sanitization & NDJSON buffer', () => {
   });
 
   test('NdjsonLineBuffer.push parses large multi-line chunks in linear time', () => {
-    const buf = new NdjsonLineBuffer(1024);
+    const buf = new NdjsonLineBuffer();
     const chunk = `${'{"ok":1}\r\n'.repeat(20_000)}{"tail":2}`;
     const lines = buf.push(chunk);
     expect(lines.length).toBe(20_000);

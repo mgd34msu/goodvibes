@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
+import { endThread, startThread } from '@goodvibes/sandbox';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
@@ -288,7 +289,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
   Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
 
   const workerResult = await new Promise<CodemodeExecutionResult>((resolve) => {
-    const worker = new Worker(workerSpecifier, { type: 'module' });
+    const worker = startThread(workerSpecifier);
     let settled = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -301,7 +302,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         graceTimer = undefined;
       }
       options.signal?.removeEventListener('abort', onAbort);
-      worker.terminate();
+      endThread(worker);
       resolve(result);
     };
 

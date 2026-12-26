@@ -50,7 +50,7 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
   if ($kind eq 'never') { $held[-1]{never}{$value} = 1 }
   elsif ($kind eq 'later') { $held[-1]{never}{$value} = 2 }
-  elsif ($kind eq 'unread') { $held[-1]{unread} = 1 }
+  elsif ($kind eq 'unread' || $kind eq 'project') { $held[-1]{$kind} = 1 }
   elsif ($kind eq 'settings') { $held[-1]{copy} = { path => $value, never => {}, is_copy => 1 } }
   elsif ($kind eq 'trees') { @{$held[-1]}{'in_trees', 'trees'} = (1, $value) }
   elsif ($kind eq 'held') { push @held, { path => $value, never => {} } }
@@ -1132,6 +1132,8 @@ sub move {
   return $error;
 }
 
+# Everything is done in the folders themselves here.
+sub open_project { return 0 }
 sub act_more {
   my ($number, @given) = @_;
   my $here = 0xffffff9c;
@@ -1165,7 +1167,9 @@ sub change_mode {
     my $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
     $path = "/proc/self/fd/$open";
     return if -c $path;
-    return 13 unless may_use(readlink($path) // '', 1);
+    my $real = readlink($path) // '';
+    my $itself = $folder_at{$real};
+    return 13 unless $itself && $itself->{project} || may_use($real, 1);
   }
   return chmod($mode & 07777, $path) ? 0 : $! + 0;
 }
@@ -1397,12 +1401,13 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
  * shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
  * command changes instead. `trees`: the folder that is `held` is the one with the worktrees of a repository, and this is the
- * name of the command's own, or nothing. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
+ * name of the command's own, or nothing. `project`: the one that is `held` lies in the project, so that the command can change
+ * its permissions. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
  * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
  * that can be connected to all the same, also when they come later.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'cwd' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
+  kind: 'abi' | 'databases' | 'cwd' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
   value: string,
 ];
 

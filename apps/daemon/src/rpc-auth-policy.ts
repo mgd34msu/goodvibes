@@ -115,7 +115,7 @@ const SCOPED_WRITE_FORBIDDEN: RpcAuthPolicy = Object.freeze({
   stepUp: 'relay',
 });
 
-/** For what changes nothing but how figures are shown, on several machines at a time. */
+/** For a dictation, which comes in many calls. Its text is only given out by `voice.transcribe`, which asks. */
 const SCOPED_WRITE_FORBIDDEN_NO_STEPUP: RpcAuthPolicy = Object.freeze({
   access: 'scoped',
   requiredScopes: Object.freeze(['session:write']),
@@ -174,8 +174,6 @@ const SCOPED_WRITE_PEER_SESSION_REQUIRED_NO_STEPUP: RpcAuthPolicy = Object.freez
  */
 export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Object.freeze({
   'approval.resolve': ADMIN_SESSION_REQUIRED_RELAY,
-  'auth.deviceFlow.poll': ADMIN_FORBIDDEN_RELAY,
-  'auth.deviceFlow.start': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.configure': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.revokeUser': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.status': SCOPED_READ_FORBIDDEN,
@@ -399,6 +397,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'email.attachments.picture': ADMIN_FORBIDDEN_RELAY,
   'email.diagnoseRefusal': ADMIN_FORBIDDEN_RELAY,
   'email.drafts.delete': ADMIN_FORBIDDEN_RELAY,
+  'email.drafts.gone': ADMIN_FORBIDDEN_NO_STEPUP,
   'email.drafts.save': ADMIN_FORBIDDEN_RELAY,
   'email.drafts.sync': ADMIN_FORBIDDEN_RELAY,
   'email.expectations.add': ADMIN_FORBIDDEN_RELAY,
@@ -744,7 +743,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'settings.get': SCOPED_READ_FORBIDDEN,
   'settings.set': ADMIN_FORBIDDEN_RELAY,
   'share.create': ADMIN_FORBIDDEN_RELAY,
-  'share.list': ADMIN_FORBIDDEN_NO_STEPUP,
+  'share.list': ADMIN_FORBIDDEN_RELAY,
   'share.revoke': ADMIN_FORBIDDEN_RELAY,
   'shell.snapshot': SCOPED_READ_PEER_SESSION_FILTERED,
   'skills.availableIndex': ADMIN_FORBIDDEN_RELAY,
@@ -799,10 +798,10 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'turn.send': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.steer': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'usage.conversation': SCOPED_READ_FORBIDDEN,
-  'usage.countModel': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
+  'usage.countModel': SCOPED_WRITE_FORBIDDEN,
   'usage.history': SCOPED_READ_FORBIDDEN,
   'usage.prices': SCOPED_READ_FORBIDDEN,
-  'usage.setPrice': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
+  'usage.setPrice': SCOPED_WRITE_FORBIDDEN,
   'v3.import': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.backends': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.cancel': ADMIN_FORBIDDEN_RELAY,
@@ -812,6 +811,10 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'voice.capture.status': SCOPED_READ_FORBIDDEN,
   'voice.capture.stop': ADMIN_FORBIDDEN_RELAY,
   'voice.providers': SCOPED_READ_FORBIDDEN,
+  'voice.recordings.add': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
+  'voice.recordings.discard': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
+  'voice.recordings.list': SCOPED_READ_FORBIDDEN,
+  'voice.recordings.stop': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
   'voice.spoken.finish': SCOPED_WRITE_FORBIDDEN,
   'voice.spoken.interrupt': SCOPED_WRITE_FORBIDDEN,
   'voice.spoken.push': SCOPED_WRITE_FORBIDDEN,
@@ -877,9 +880,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'kanban.cards.move': SCOPED_WRITE_FORBIDDEN,
   'kanban.cards.release': SCOPED_WRITE_FORBIDDEN,
   'kanban.triage.ingest': ADMIN_FORBIDDEN_RELAY,
-  'skills.promoteProposal': OWNER_ONLY_FORBIDDEN_RELAY,
+  'skills.promoteProposal': ADMIN_FORBIDDEN_RELAY,
   'skills.proposals.list': ADMIN_FORBIDDEN_RELAY,
-  'skills.rejectProposal': OWNER_ONLY_FORBIDDEN_RELAY,
+  'skills.rejectProposal': ADMIN_FORBIDDEN_RELAY,
 });
 
 /**

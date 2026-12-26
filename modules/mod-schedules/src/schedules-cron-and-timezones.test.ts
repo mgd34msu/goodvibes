@@ -681,11 +681,11 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
         // Only the two schedules within the 60m lookback window were dispatched
         expect(dispatchedIds.sort()).toEqual([recentAt.id, recentEvery.id].sort());
 
-        // Expired 'at' schedule is disabled with zero runs and never appears in findDue
+        // Expired 'at' schedule is disabled, its history says so, and it never appears in findDue
         const reloadedExpiredAt = store.get(expiredAt.id)!;
         expect(reloadedExpiredAt.enabled).toBe(false);
         expect(reloadedExpiredAt.lastRunAt).toBeUndefined();
-        expect(store.listRuns(expiredAt.id)).toHaveLength(0);
+        expect(store.listRuns(expiredAt.id).map((r) => r.status)).toEqual(['skipped']);
 
         // Overdue 'every' schedule advanced to latest missed slot (10:30 UTC) with zero runs
         const reloadedOverdueEvery = store.get(overdueEvery.id)!;

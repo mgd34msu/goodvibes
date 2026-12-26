@@ -95,8 +95,13 @@ export interface ContainedRunOptions {
    * the end of a longer output, with a line between them that says what is missing. All of it is in a file in `folder`.
    */
   readonly longOutput?: { readonly shown: number; readonly folder?: string | undefined } | undefined;
-  /** Gets what the command writes, as it comes. Then `stdout` stays empty, and there is no limit to it. */
-  readonly onOutput?: ((piece: Uint8Array) => void) | undefined;
+  /**
+   * Gets what the command writes, as it comes. Then `stdout` stays empty, and there is no limit to it. The command goes on
+   * no faster than what this returns.
+   */
+  readonly onOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
+  /** The same for what it writes as errors, and `stderr`. */
+  readonly onErrorOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
   /** What the command reads. Nothing without it. */
   readonly input?: Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -167,7 +172,7 @@ export async function readStreamBounded(
   maxBytes: number,
   killSignal?: AbortSignal,
   /** Gets the pieces instead, all of them. */
-  onPiece?: (piece: Uint8Array) => void,
+  onPiece?: (piece: Uint8Array) => Promise<void> | void,
 ): Promise<{ text: string; truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   if (onPiece) {
@@ -370,7 +375,7 @@ export async function runContained(
     const { longOutput } = options;
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
-      onPiece?: (piece: Uint8Array) => void,
+      onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
       if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece);
       const { shown, folder } = longOutput;
@@ -379,7 +384,11 @@ export async function runContained(
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
     };
-    const [stdoutRes, stderrRes, exitCode] = await Promise.all([readOutput(proc.stdout, options.onOutput), readOutput(proc.stderr), proc.exited]);
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+      readOutput(proc.stdout, options.onOutput),
+      readOutput(proc.stderr, options.onErrorOutput),
+      proc.exited,
+    ]);
     const newFileNotes = release?.() ?? [];
     return {
       exitCode,

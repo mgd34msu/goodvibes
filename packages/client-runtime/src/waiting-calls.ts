@@ -1,6 +1,6 @@
 /** Calls that take long, as every client says it: what is worked on, since when, and what ends it. */
 import type { WaitingCall } from './answered-call.ts';
-import { formatElapsed } from './call-times.ts';
+import { formatRunning } from './call-times.ts';
 import type { ClientRuntimeState } from './state-reducer.ts';
 
 /** What is worked on, by how the name of the method begins. The first that fits counts. */
@@ -86,7 +86,7 @@ export function waitingWork(calls: readonly WaitingCall[] = []): readonly Waitin
 
 export function waitingLine({ name, since }: WaitingWork, connection: ClientRuntimeState['connection'], now = Date.now()): string {
   const state = connection === 'connected' ? 'Still working' : 'No connection, waiting for the answer';
-  return `${state}${name && `: ${name}`} · ${formatElapsed(Math.floor((now - since) / 1000) * 1000)}`;
+  return `${state}${name && `: ${name}`} · ${formatRunning(now - since)}`;
 }
 
 /** What the control beside it says. The work of most calls goes on without somebody who waits for it. */

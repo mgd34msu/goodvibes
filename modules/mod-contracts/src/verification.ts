@@ -1133,7 +1133,7 @@ export async function verifyExecutionProofImpl(
     // Reading the files takes a while.
     const expectedContractSnapshot = input.expectedContractSnapshot ?? host.captureContractVerificationSnapshot(input.contractId) ?? undefined;
     const expectedAttemptEpoch = input.expectedAttemptEpoch ?? (input.attemptId !== undefined ? host.getAttemptEpoch(input.attemptId) : undefined);
-    const isOutOfRounds =(contract: { readonly status: string; readonly fix_rounds: number | null; readonly max_fix_rounds: number | null }): boolean =>
+    const isOutOfRounds = (contract: { readonly status: string; readonly fix_rounds: number | null; readonly max_fix_rounds: number | null }): boolean =>
       (!attempt || attempt.verificationStatus === 'failed')
       && isFixRoundBudgetExhausted(contract.status, contract.fix_rounds, contract.max_fix_rounds);
     if (isOutOfRounds(initial)) {

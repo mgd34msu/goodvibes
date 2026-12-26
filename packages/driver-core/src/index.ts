@@ -1,7 +1,8 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
-import { HISTORY_AS_TEXT } from '@goodvibes/contracts';
+import { fileSizeText, HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
+import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
@@ -15,6 +16,7 @@ import type { StoredConversations } from './stored-conversations.ts';
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
   ProgramSetups,
+  SERVICE_ENDS,
   type FetchOptions,
   type FoundProgram,
   type ProgramInstaller,
@@ -46,7 +48,7 @@ export { usableChoice, type DriverChoice, type UsableChoice } from './model-choi
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
 export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
-export { isLongJson, parseLongJson } from './long-json.ts';
+export { isLongJson, parseLongJson, readJsonLine } from './long-json.ts';
 export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
 export {
   CannotListConversationsError,
@@ -114,7 +116,7 @@ export {
 } from './env.ts';
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
-export { PROGRAM_STOP_GRACE_MS } from './program-remains.ts';
+export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS } from './program-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,
@@ -260,6 +262,8 @@ export interface DriverTurnCallbacks {
   readonly onSignOfLife?: (() => void) | undefined;
   /** Text the program hands over for the conversation after the reply has ended. */
   readonly onLateReply?: ((text: string) => void) | undefined;
+  /** What the user is to know beside the reply, such as what the model did not get. */
+  readonly onNote?: ((note: string) => void) | undefined;
   /** What came with the prompt, for an outside program the prompt already names the file of each. */
   readonly attachments?: readonly AttachmentRecord[] | undefined;
   /** The id the transcript stores this turn's prompt under; `DriverSession.rollback` names it. */
@@ -612,8 +616,6 @@ export interface ProgramRecordFolders {
 export interface AgentDriver {
   readonly id: DriverId;
   readonly displayName: string;
-  readonly e2eTestingPaused?: boolean | undefined;
-  readonly testingNote?: string | undefined;
   readonly capabilities: DriverStatusRecord['capabilities'];
   /** For a program that GoodVibes can install and update. */
   readonly installer?: ProgramInstaller | undefined;
@@ -945,13 +947,16 @@ export class DriverRegistry {
  * (Implemented case-insensitively in `./env.ts` and re-exported above.)
  */
 
-/** Line-buffered NDJSON reader with bounded line ceiling for stdio CLI harnesses. */
+/**
+ * Cuts what a program writes into lines. Only a line that the free memory has no room for is left out:
+ * `onTooLarge` hears what is known of it, and the lines after it come as always.
+ */
 export class NdjsonLineBuffer {
-  private buf = '';
-  private readonly maxLineBytes: number;
+  /** The line that has begun and not ended yet. */
+  private readonly begun: IncomingMessage;
 
-  constructor(maxLineBytes = 4 * 1024 * 1024) {
-    this.maxLineBytes = maxLineBytes;
+  constructor(private readonly onTooLarge?: (line: TooLargeMessage) => void, roomFor?: RoomFor) {
+    this.begun = new IncomingMessage(roomFor);
   }
 
   push(chunk: string): string[] {
@@ -959,33 +964,31 @@ export class NdjsonLineBuffer {
     let start = 0;
     // A line can come in many pieces, so only the new one is searched for its end.
     for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
-      this.add(chunk.slice(start, end));
-      const line = this.buf.endsWith('\r') ? this.buf.slice(0, -1) : this.buf;
-      this.buf = '';
+      const line = this.ended(chunk.slice(start, end));
       if (line) lines.push(line);
       start = end + 1;
     }
-    this.add(start === 0 ? chunk : chunk.slice(start));
+    if (start < chunk.length) this.begun.add(chunk.slice(start));
     return lines;
   }
 
-  private add(piece: string): void {
-    this.buf += piece;
-    if (this.buf.length <= this.maxLineBytes) return;
-    this.buf = '';
-    throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
+  private ended(last: string): string | undefined {
+    if (!this.begun.isEmpty) this.begun.add(last);
+    const line = this.begun.isEmpty ? last : this.begun.take();
+    if (typeof line === 'string') return line.endsWith('\r') ? line.slice(0, -1) : line;
+    this.onTooLarge?.(line);
+    return undefined;
   }
 
   flush(): string[] {
-    if (this.buf.length > this.maxLineBytes) {
-      this.buf = '';
-      throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-    }
-    const rem = this.buf.trim();
-    this.buf = '';
-    return rem.length > 0 ? [rem] : [];
+    const rest = this.ended('')?.trim();
+    return rest ? [rest] : [];
   }
 }
+
+/** Why a line was left out, for the conversation and for who waits for what was in it. */
+export const tooLargeText = (program: string, { chars }: TooLargeMessage): string =>
+  `${program} sent something that is too large for the free memory of this computer (${fileSizeText(chars)}), so it was skipped.`;
 
 /** The last `maxBytes` a program wrote to stderr, for saying why it failed. */
 export interface StderrRingBuffer {

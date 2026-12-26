@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discard-dictation"
+description = "Enables the discard_dictation command without any pre-configured scope."
+commands.allow = ["discard_dictation"]
+
+[[permission]]
+identifier = "deny-discard-dictation"
+description = "Denies the discard_dictation command without any pre-configured scope."
+commands.deny = ["discard_dictation"]

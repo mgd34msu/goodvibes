@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
@@ -22,6 +23,7 @@ import {
 } from './LibraryLists.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import { SkillHistory } from './SkillHistory.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
@@ -163,12 +165,22 @@ export function LibraryView(props: {
     const res = await c.call<{ nodes: KnowledgeNode[]; total: number }>('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS });
     return { items: res.nodes, total: res.total };
   }, notifyRpcErr);
-  const bookmarkList = usePagedList<BookmarkItem>(client, async (c, { query, ...page }) => {
-    const res = query
-      ? await c.call<{ bookmarks: BookmarkItem[]; total: number }>('bookmarks.search', { query, ...page })
-      : await c.call<{ bookmarks: BookmarkItem[]; total: number }>('bookmarks.list', page);
-    return { items: res.bookmarks, total: res.total };
-  }, notifyRpcErr);
+  const bookmarks = useListReading<BookmarkItem>(
+    client,
+    state.connection === 'connected' && tab === 'bookmarks',
+    undefined,
+    async (call, { query, ...page }) => {
+      const res = await (query ? call('bookmarks.search', { query, ...page }) : call('bookmarks.list', page)) as {
+        readonly bookmarks: readonly BookmarkItem[];
+        readonly total: number;
+      };
+      return { items: res.bookmarks, total: res.total };
+    },
+  );
+  const bookmarkList = bookmarks.list;
+  const { readings, load } = useReadings(client);
+  const isTabOff = (tab === 'skills' ? readings['skills'] : tab === 'bookmarks' ? bookmarks.reading : undefined)?.isOff;
+  const moduleOff = isTabOff ? TAB_MODULE[tab] : disabledMod;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -223,10 +235,33 @@ export function LibraryView(props: {
     }
   }, [client]);
 
+  /** The skills need the passkey over some connections, so they are read quietly unless the person asks for them. */
+  const loadSkills = (why: WhyRead = { isChanged: true }): Promise<void> => {
+    const reqHostGen = hostGenRef.current;
+    const project = activeCwd && activeCwd !== '.' ? activeCwd : undefined;
+    const isWanted = (isNewest: () => boolean): boolean => isNewest() && isCurrentHost(client, reqHostGen);
+    return load('skills', async (from, isNewest) => {
+      await from.call('skills.discover', project ? { projectRoot: project } : {});
+      if (!isWanted(isNewest)) return false;
+      const res = await from.call<{ skills: SkillItem[] }>('skills.list', project ? { project } : {});
+      if (!isWanted(isNewest)) return false;
+      setSkills(res.skills ?? []);
+      return true;
+    }, why);
+  };
+
   const loadActive = async (expectedTab: LibraryTab = tab): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeClientRef.current !== reqClient) return;
     if (activeTabRef.current !== expectedTab) return;
+    if (expectedTab === 'skills') {
+      await loadSkills();
+      return;
+    }
+    if (expectedTab === 'bookmarks') {
+      bookmarks.load({ isChanged: true });
+      return;
+    }
     const reqHostGen = hostGenRef.current;
     const targetTab = expectedTab;
     const reqGen = ++loadGenRef.current;
@@ -251,23 +286,11 @@ export function LibraryView(props: {
         setNodeTitles(titles);
         setLinkFromId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
         setLinkToId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
-      } else if (targetTab === 'skills') {
-        const project = activeCwd && activeCwd !== '.' ? activeCwd : undefined;
-        await reqClient.call('skills.discover', project ? { projectRoot: project } : {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        const res = await reqClient.call<{ skills: SkillItem[] }>('skills.list', project ? { project } : {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setSkills(res.skills ?? []);
-        setReadyTab('skills');
       } else if (targetTab === 'templates') {
         const res = await reqClient.call<{ templates: TemplateItem[] }>('templates.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setTemplates(res.templates ?? []);
         setReadyTab('templates');
-      } else if (targetTab === 'bookmarks') {
-        await bookmarkList.reload();
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setReadyTab('bookmarks');
       }
     } catch (err) {
       if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -279,8 +302,12 @@ export function LibraryView(props: {
   useEffect(() => {
     setConfirmAction(null);
     skillReadGenRef.current += 1;
+    setDisabledMod(null);
     if (tab !== 'skills') setHistorySkillId(null);
-    if (state.connection === 'connected') void loadActive();
+    if (state.connection === 'connected') {
+      if (tab === 'skills') void loadSkills({});
+      else if (tab !== 'bookmarks') void loadActive();
+    }
     return () => {
       loadGenRef.current += 1;
     };
@@ -358,12 +385,12 @@ export function LibraryView(props: {
         </div>
       </div>
 
-      {disabledMod ? (
+      {moduleOff ? (
         <div className="gv-card">
-          <strong>Module <code>{disabledMod}</code> is not enabled yet.</strong>
+          <strong>Module <code>{moduleOff}</code> is not enabled yet.</strong>
           <p className="gv-muted">Enable this opt-in module live to activate it across WebUI, Desktop, CLI, and agent tools.</p>
-          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableModule(disabledMod)}>
-            Enable {disabledMod}
+          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableModule(moduleOff)}>
+            Enable {moduleOff}
           </button>
         </div>
       ) : (
@@ -535,9 +562,10 @@ export function LibraryView(props: {
           {tab === 'skills' && (
             <div className="gv-dest-stack">
               <div className="gv-card">
-                <strong>Discovered Workspace Skills ({skills.length})</strong>
+                <strong>Discovered Workspace Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
+                <ReadingLine reading={readings['skills']} what="The skills" onLoad={() => void loadSkills({ isByPerson: true })} />
                 {skills.length === 0 ? (
-                  <div className="gv-muted">No SKILL.md files found under the active workspace.</div>
+                  isRead(readings['skills']) && <div className="gv-muted">No SKILL.md files found under the active workspace.</div>
                 ) : (
                   skills.map((s) => {
                     const reviewState = s.reviewState ?? 'approved';
@@ -816,7 +844,7 @@ export function LibraryView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Saved Bookmarks ({bookmarkList.total}{bookmarkList.shownQuery && ' found'})</strong>
+                <strong>Saved Bookmarks{bookmarks.reading?.isShown ? ` (${bookmarkList.total}${bookmarkList.shownQuery && ' found'})` : ''}</strong>
                 <input
                   className="gv-input"
                   placeholder="Search bookmarks..."
@@ -824,8 +852,9 @@ export function LibraryView(props: {
                   value={bookmarkList.query}
                   onChange={(e) => bookmarkList.setQuery(e.target.value)}
                 />
+                <ReadingLine reading={bookmarks.reading} what="The bookmarks" onLoad={bookmarks.load} />
                 <div className="gv-long-list">
-                  <EmptyList list={bookmarkList} isRead={readyTab === 'bookmarks'} of="bookmarks" />
+                  <EmptyList list={bookmarkList} isRead={isRead(bookmarks.reading)} of="bookmarks" />
                   <BookmarkRows bookmarks={bookmarkList.items} onDelete={confirmDeleteBookmark} />
                   <ListEnd shown={bookmarkList.items.length} hasMore={bookmarkList.hasMore} onMore={bookmarkList.loadMore} />
                 </div>

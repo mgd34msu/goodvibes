@@ -20,24 +20,25 @@ interface FlatDiffRow {
 export interface DiffFileCardProps {
   readonly file: ParsedDiffFile;
   readonly collapsed: boolean;
-  readonly diffMode: 'head' | 'unstaged' | 'staged';
-  readonly isStaged: boolean;
-  readonly isUnstaged: boolean;
+  readonly diffMode?: 'head' | 'unstaged' | 'staged' | undefined;
+  readonly isStaged?: boolean | undefined;
+  readonly isUnstaged?: boolean | undefined;
   /** Git was not told of the file yet. */
   readonly isNew?: boolean | undefined;
   /** Not all of its lines are here yet; `onLoadLines` gets them. */
   readonly isCut?: boolean | undefined;
   readonly onLoadLines?: ((filePath: string) => void) | undefined;
-  readonly hasSendToChat: boolean;
+  readonly hasSendToChat?: boolean | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
   readonly onToggleCollapse: (filePath: string) => void;
-  readonly onStageFile: (filePath: string) => void;
-  readonly onUnstageFile: (filePath: string) => void;
-  readonly onRevertFile: (filePath: string) => void;
-  readonly onStageHunk: (filePath: string, hunk: ParsedDiffHunk) => void;
-  readonly onUnstageHunk: (filePath: string, hunk: ParsedDiffHunk) => void;
-  readonly onRevertHunk: (filePath: string, hunk: ParsedDiffHunk) => void;
+  /** Without these there is nothing to stage or revert, as between two branches. */
+  readonly onStageFile?: ((filePath: string) => void) | undefined;
+  readonly onUnstageFile?: ((filePath: string) => void) | undefined;
+  readonly onRevertFile?: ((filePath: string) => void) | undefined;
+  readonly onStageHunk?: ((filePath: string, hunk: ParsedDiffHunk) => void) | undefined;
+  readonly onUnstageHunk?: ((filePath: string, hunk: ParsedDiffHunk) => void) | undefined;
+  readonly onRevertHunk?: ((filePath: string, hunk: ParsedDiffHunk) => void) | undefined;
   readonly onSendHunkComment?: ((filePath: string, hunk: ParsedDiffHunk, comment: string) => void) | undefined;
 }
 
@@ -150,30 +151,36 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
               </button>
             </>
           )}
-          <button
-            type="button"
-            className="gv-icon-btn"
-            title="Stage file"
-            onClick={() => onStageFile(file.path)}
-          >
-            +
-          </button>
-          <button
-            type="button"
-            className="gv-icon-btn"
-            title="Unstage file"
-            onClick={() => onUnstageFile(file.path)}
-          >
-            −
-          </button>
-          <button
-            type="button"
-            className="gv-icon-btn"
-            title="Revert file"
-            onClick={() => onRevertFile(file.path)}
-          >
-            <RotateCcw size={11} />
-          </button>
+          {onStageFile && (
+            <button
+              type="button"
+              className="gv-icon-btn"
+              title="Stage file"
+              onClick={() => onStageFile(file.path)}
+            >
+              +
+            </button>
+          )}
+          {onUnstageFile && (
+            <button
+              type="button"
+              className="gv-icon-btn"
+              title="Unstage file"
+              onClick={() => onUnstageFile(file.path)}
+            >
+              −
+            </button>
+          )}
+          {onRevertFile && (
+            <button
+              type="button"
+              className="gv-icon-btn"
+              title="Revert file"
+              onClick={() => onRevertFile(file.path)}
+            >
+              <RotateCcw size={11} />
+            </button>
+          )}
         </div>
       </div>
       {!collapsed && (
@@ -204,7 +211,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                     <span>{hunk.header}</span>
                     <span className="gv-row" style={{ gap: 4 }}>
                       {/* A new file is one part, so its own buttons above do the same. */}
-                      {diffMode === 'unstaged' && !isNew && (
+                      {diffMode === 'unstaged' && !isNew && onStageHunk && (
                         <button
                           type="button"
                           className="gv-icon-btn"
@@ -214,7 +221,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                           +
                         </button>
                       )}
-                      {diffMode === 'staged' && (
+                      {diffMode === 'staged' && onUnstageHunk && (
                         <button
                           type="button"
                           className="gv-icon-btn"
@@ -237,7 +244,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                           <MessageSquarePlus size={11} />
                         </button>
                       )}
-                      {diffMode !== 'staged' && !isNew && (
+                      {diffMode !== 'staged' && !isNew && onRevertHunk && (
                         <button
                           type="button"
                           className="gv-icon-btn"

@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_STEPUP_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_stepup_credentials (
@@ -31,7 +31,7 @@ const MOD_STEPUP_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_remote_access_stepup_v1_baseline',
     checksumSource: `${MOD_STEPUP_V1_DDL}\n-- additive-v1:principal_id,device_id\n${MOD_STEPUP_V1_INDEXES}`,
     up(db: Database): void {
-      db.exec(MOD_STEPUP_V1_DDL);
+      runStatements(db, MOD_STEPUP_V1_DDL);
       const credCols = db.query<{ name: string }, []>('PRAGMA table_info(mod_stepup_credentials)').all();
       if (!credCols.some((c) => c.name === 'principal_id')) {
         db.exec("ALTER TABLE mod_stepup_credentials ADD COLUMN principal_id TEXT NOT NULL DEFAULT 'owner';");
@@ -39,7 +39,7 @@ const MOD_STEPUP_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!credCols.some((c) => c.name === 'device_id')) {
         db.exec('ALTER TABLE mod_stepup_credentials ADD COLUMN device_id TEXT;');
       }
-      db.exec(MOD_STEPUP_V1_INDEXES);
+      runStatements(db, MOD_STEPUP_V1_INDEXES);
     },
   },
 ];

@@ -276,8 +276,6 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
       expect(RPC_AUTH_POLICY_MAP[netRpc]?.stepUp).toBe('relay');
     }
     for (const ownerOnlyRpc of [
-      'skills.promoteProposal',
-      'skills.rejectProposal',
       'remote.push.configureApns',
       'remote.push.configureFcm',
       'secretPrompt.submit',

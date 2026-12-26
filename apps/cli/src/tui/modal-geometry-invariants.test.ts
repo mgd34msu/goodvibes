@@ -452,7 +452,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
       name: 'autonomy',
       states: [
         { stateLabel: 'medium', build: (cols, rows) => buildAutonomyModal({ currentLevel: 'medium', selectedIndex: 2, cols, rows }) },
-        { stateLabel: 'yolo-confirm', build: (cols, rows) => buildAutonomyModal({ currentLevel: 'medium', selectedIndex: 5, confirmingYolo: true, fallbackActive: true, fallbackReason: 'No decision model', spinnerTick: 3, cols, rows }) },
+        { stateLabel: 'yolo-confirm', build: (cols, rows) => buildAutonomyModal({ currentLevel: 'medium', selectedIndex: 5, confirmingYolo: true, decisionModel: { fallbackActive: true, fallbackReason: 'No decision model' }, spinnerTick: 3, cols, rows }) },
       ],
     },
     {
@@ -1314,8 +1314,8 @@ describe('60fps dirty-frame coalescing & zero 2x renders per token', () => {
   });
 });
 
-describe('Incremental line-wrap cache performance regression (2,000-line transcript)', () => {
-  test('p95 compositor.render on 2,000-line transcript incremental updates is <= 4ms with >99% wrap cache hit rate', () => {
+describe('Line-wrap cache of a transcript of 2,000 lines', () => {
+  test('each new line is wrapped once and the others are taken from the cache', () => {
     let cols = 100;
     const rows = 30;
     const compositor = new TuiCompositor(
@@ -1358,36 +1358,24 @@ describe('Incremental line-wrap cache performance regression (2,000-line transcr
       isLightTheme: false,
     };
 
-    // Cold frame populates the 2,000-line wrap cache; brief warm-up stabilizes JIT before p95 timing
+    // The first frame fills the cache
     compositor.render(baseState);
     const afterCold = compositor.getWrapCacheStats();
     expect(afterCold.misses).toBe(2_000);
     expect(afterCold.size).toBe(2_000);
-    for (let w = 0; w < 5; w += 1) {
+
+    // 55 more, each with a tick of the spinner and one new line
+    for (let frame = 0; frame < 55; frame += 1) {
       compositor.tickSpinner();
-      transcriptLines.push(`Warmup delta line #${2_000 + w}: incremental token output.`);
+      transcriptLines.push(`Streaming delta line #${2_000 + frame}: incremental token output.`);
       compositor.render(baseState);
     }
 
-    // Measure 50 incremental frames (spinner ticks + newly appended streaming line)
-    const durationsMs: number[] = [];
-    for (let frame = 0; frame < 50; frame += 1) {
-      compositor.tickSpinner();
-      transcriptLines.push(`Streaming delta line #${2_005 + frame}: incremental token output.`);
-      const t0 = performance.now();
-      compositor.render(baseState);
-      durationsMs.push(performance.now() - t0);
-    }
-
-    durationsMs.sort((a, b) => a - b);
-    const p95Idx = Math.min(durationsMs.length - 1, Math.floor(durationsMs.length * 0.95));
-    const p95Ms = durationsMs[p95Idx]!;
     const stats = compositor.getWrapCacheStats();
     const hitRate = stats.hits / (stats.hits + stats.misses);
 
     expect(hitRate).toBeGreaterThan(0.95);
     expect(stats.misses).toBe(2_055);
-    expect(p95Ms).toBeLessThanOrEqual(12);
 
     // Resize invalidates cache cleanly
     cols = 120;

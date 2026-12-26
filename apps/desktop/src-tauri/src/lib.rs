@@ -277,7 +277,7 @@ async fn transcribe_desktop_speech(
 ) -> Result<DesktopSpeechResult, String> {
     let page = window.clone();
     let turn = Turn::next(window.label(), move || {
-        emit_webview_window_event(&page, "goodvibes:dictation-has-sound");
+        emit_webview_window_event(&page, "goodvibes:dictation-has-sound", &());
     });
     tauri::async_runtime::spawn_blocking(move || {
         transcribe_desktop_speech_blocking(turn, language.as_deref())

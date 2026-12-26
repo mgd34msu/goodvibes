@@ -18,7 +18,13 @@
       "path": "../../packages/kernel"
     },
     {
+      "path": "../../packages/policy"
+    },
+    {
       "path": "../../packages/sandbox"
+    },
+    {
+      "path": "../../packages/vcs-git"
     }
   ]
 }

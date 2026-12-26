@@ -405,7 +405,7 @@ export function PlacesView(props: {
     readonly message: string;
     readonly confirmLabel: string;
     readonly danger?: boolean | undefined;
-    readonly run: () => Promise<void>;
+    readonly run: () => Promise<unknown>;
   } | null>(null);
   const pushBusyRef = useRef(false);
   const mintingPairingRef = useRef(false);

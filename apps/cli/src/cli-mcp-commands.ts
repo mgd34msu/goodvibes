@@ -33,7 +33,7 @@ import {
   loadManagedPolicy,
   type ManagedPolicy,
 } from '@goodvibes/policy';
-import { hasOsContainmentBackend } from '@goodvibes/sandbox';
+import { commandsEnded, hasOsContainmentBackend, markWhatIsStarted } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
@@ -457,6 +457,8 @@ export async function handleMcpServeCommand(input: {
   console.info = (...a: unknown[]) => console.error(...a);
   console.debug = (...a: unknown[]) => console.error(...a);
   try {
+    // The commands of the agent on the other end don't sign in to the web app either.
+    markWhatIsStarted(dataDir);
     const managedPolicy = input.managedPolicy !== undefined ? input.managedPolicy : loadManagedPolicy();
     const shutdownController = new AbortController();
     const tools = new ToolRegistry();
@@ -628,6 +630,7 @@ export async function handleMcpServeCommand(input: {
     console.info = origInfo;
     console.debug = origDebug;
     stopAllBackgroundProcesses();
+    await commandsEnded();
   }
 }
 

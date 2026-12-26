@@ -15,11 +15,14 @@ import { importedHome, onceAfterImport, runSchemaMigrations } from '@goodvibes/k
 import { asItCounts, type FailedJobMeans, type RunOfCheck } from '@goodvibes/sandbox';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
+import type { VcsContainmentOptions } from '@goodvibes/vcs-git';
 import {
-  detectCiPushInCommand,
+  fillInPush,
+  readCommand,
   readRemoteUrls,
   remoteLeadsTo,
   resolveGitPushTarget,
+  type DetectedCiPush,
   type ResolvedGitPushTarget,
 } from './auto-watch.ts';
 import {
@@ -34,6 +37,7 @@ import {
   type CiUntrustedContentScreener,
 } from './abi-routes.ts';
 import { KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
+import { PushWatch } from './pushes.ts';
 import { buildCiRepairPrompt, stripUntrustedLogControls, type CiRepairBrief } from './repair-prompt.ts';
 import { failedJobsOf, noteFailures, parseFailedRuns, type FailedRun } from './told-failures.ts';
 
@@ -229,6 +233,20 @@ export interface AddCiWatchOptions {
   readonly autoRetire?: boolean | undefined;
   readonly policyRevision?: string | undefined;
   readonly maxRepairs?: number | undefined;
+}
+
+export interface AutoMintOptions extends AddCiWatchOptions, VcsContainmentOptions {
+  readonly resolveTarget?: ((cwd: string, detected: DetectedCiPush) => Promise<ResolvedGitPushTarget | null>) | undefined;
+  /** The project of the folder that was pushed, when no project is named. */
+  readonly projectOf?: ((pushedFolder: string) => string | undefined) | undefined;
+  /** The branch another machine watches, which gave the repair of it to this one. */
+  readonly watchedElsewhere?: CiBranch | undefined;
+}
+
+export interface AutoMintResult {
+  readonly minted: boolean;
+  readonly target?: CiWatchTarget | undefined;
+  readonly reason?: string | undefined;
 }
 
 export interface BeginContinuationInput {
@@ -549,6 +567,8 @@ export class CiWatchService {
   }
 
   readonly knownFailures: KnownCiFailures;
+  /** Told of the commands that run, it watches what they push. */
+  readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options));
   /** Takes the failures that have waited for the end of a repair. */
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
@@ -860,27 +880,20 @@ export class CiWatchService {
     return target;
   }
 
-  /**
-   * Auto-mint a CI watch when a shell command performs `git push` or `gh pr create`.
-   * Reuses an existing non-retired watch for the same owner/repo/ref to prevent duplicates.
-   */
-  async autoMintFromCommand(
-    command: string,
-    cwd: string,
-    opts?: AddCiWatchOptions & {
-      readonly resolveTarget?: ((cwd: string, detected: NonNullable<ReturnType<typeof detectCiPushInCommand>>) => Promise<ResolvedGitPushTarget | null>) | undefined;
-      /** The project of the folder that was pushed, when no project is named. */
-      readonly projectOf?: ((pushedFolder: string) => string | undefined) | undefined;
-      /** The branch another machine watches, which gave the repair of it to this one. */
-      readonly watchedElsewhere?: CiBranch | undefined;
-    },
-  ): Promise<{ readonly minted: boolean; readonly target?: CiWatchTarget | undefined; readonly reason?: string | undefined }> {
+  /** Watches what the words of a command push, or the branch of the pull request that they make. The answer is about one of them. */
+  async autoMintFromCommand(command: string, cwd: string, opts?: AutoMintOptions): Promise<AutoMintResult> {
+    const results: AutoMintResult[] = [];
+    for (const push of readCommand(command, cwd).pushes) {
+      const meant = opts?.resolveTarget ? push : await fillInPush(cwd, push, opts);
+      if (meant) results.push(await this.autoMint(meant, cwd, opts));
+    }
+    return results.find(({ minted }) => minted) ?? results[0] ?? { minted: false, reason: 'Command is not a push or PR creation' };
+  }
+
+  /** Watches the branch that was pushed from this folder. One that is watched already waits for its checks again. */
+  async autoMint(detected: DetectedCiPush, cwd: string, opts?: AutoMintOptions): Promise<AutoMintResult> {
     if (this.disposed) {
       return { minted: false, reason: 'CiWatchService is disposed' };
-    }
-    const detected = detectCiPushInCommand(command);
-    if (!detected) {
-      return { minted: false, reason: 'Command is not a push or PR creation' };
     }
     const targetForge: CiForgeKind = parseForgeKind(opts?.forge);
     if (!opts?.resolveTarget && targetForge !== 'github') {
@@ -892,7 +905,7 @@ export class CiWatchService {
     const gen = this.stateGeneration;
     const resolved = opts?.resolveTarget
       ? await opts.resolveTarget(cwd, detected)
-      : await resolveGitPushTarget(cwd, detected);
+      : await resolveGitPushTarget(cwd, detected, opts);
     if (this.disposed || gen !== this.stateGeneration) {
       return { minted: false, reason: 'CiWatchService disposed or cleared during push resolution' };
     }

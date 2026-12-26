@@ -1,12 +1,17 @@
-import { isAbsolute, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import { isBranchName } from '@goodvibes/contracts';
-import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
+import { walkShellCommand, type ShellWord } from '@goodvibes/policy';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { listAllGit, nameText, type VcsContainmentOptions } from '@goodvibes/vcs-git';
 
 export interface DetectedCiPush {
   readonly kind: 'push' | 'pr';
   readonly remote?: string | undefined;
   readonly remoteUrl?: string | undefined;
+  /** As the remote calls it. The one that is checked out when it isn't named. */
   readonly branch?: string | undefined;
+  /** The folder it was pushed from, when that is another one than the command was started in. */
   readonly dir?: string | undefined;
 }
 
@@ -18,69 +23,191 @@ export interface ResolvedGitPushTarget {
   readonly repoDir: string;
 }
 
-const PUSH_FLAG_NO_BRANCH = new Set(['--delete', '-d', '--tags', '--dry-run', '-n']);
-const PUSH_FLAG_WITH_VALUE = new Set(['-o', '--push-option', '--receive-pack', '--repo', '--exec']);
+/** What the text of a command shows. */
+export interface ShownInCommand {
+  /** Also when the branch can't be read. */
+  readonly isToPush: boolean;
+  /** False when none of its programs pushes or starts another one. */
+  readonly canPush: boolean;
+  readonly pushes: readonly DetectedCiPush[];
+  /** Where its programs work when each `cd` succeeds, as far as that can be read. */
+  readonly folders: ReadonlySet<string>;
+}
+
+const PUSH_FLAG_WITH_VALUE = new Set(['--push-option', '--receive-pack', '--repo', '--exec', '--recurse-submodules']);
 const GH_PR_CREATE_FLAG_WITH_VALUE = new Set([
   '--title', '-t',
   '--body', '-b',
   '--base', '-B',
   '--body-file', '-F',
   '--assignee', '-a',
+  '--head', '-H',
   '--label', '-l',
   '--milestone', '-m',
   '--project', '-p',
+  '--repo', '-R',
   '--reviewer', '-r',
   '--template', '-T',
   '--recover',
 ]);
-const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix']);
+const GIT_GLOBAL_WITH_VALUE = new Set(['-c', '--namespace', '--config-env', '--super-prefix', '--attr-source', '--git-dir', '--work-tree']);
 const GIT_GLOBAL_ELSEWHERE = /^--(?:git-dir|work-tree)(?:=|$)/;
+/** Programs that push nothing. What the last ones start is read as a program of its own. */
+const PUSHES_NOTHING = new Set([
+  '[', '[[', 'awk', 'basename', 'cat', 'cd', 'chmod', 'cp', 'cut', 'date', 'df', 'diff', 'dirname', 'du', 'echo', 'export', 'false', 'file',
+  'grep', 'head', 'jq', 'ls', 'mkdir', 'mv', 'printf', 'ps', 'pwd', 'readlink', 'realpath', 'rg', 'rm', 'rmdir', 'sed', 'set', 'sleep', 'sort',
+  'stat', 'tail', 'test', 'touch', 'tr', 'tree', 'true', 'uniq', 'wait', 'wc', 'which',
+  'command', 'env', 'eval', 'find', 'nice', 'nohup', 'sudo', 'timeout', 'xargs',
+]);
+const SHELL = /^(?:ba|da|k|z)?sh$/;
+/** The same for what Git does itself, without hooks. */
+const GIT_PUSHES_NOTHING = new Set([
+  'add', 'blame', 'branch', 'cat-file', 'config', 'describe', 'diff', 'fetch', 'grep', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'merge-base',
+  'remote', 'rev-list', 'rev-parse', 'shortlog', 'show', 'status', 'tag',
+]);
 const SAFE_REMOTE_NAME = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
 const GITHUB_SLUG_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 const MAX_CI_WATCH_SLUG_LEN = 256;
 const isWatchedRef = (ref: string): boolean => ref.length <= MAX_CI_WATCH_SLUG_LEN && isBranchName(ref);
 
-function isSafeRemoteName(value: string): boolean {
-  return value !== '.' && value !== '..' && SAFE_REMOTE_NAME.test(value);
+/** Stands for what the shell puts in while the command runs, such as a variable. It can't be in any name. */
+const FILLED_IN = '\0';
+
+function literal(word: ShellWord): string {
+  if (word.built || word.hasUnquotedGlob) return FILLED_IN;
+  return /^~(?=\/|$)/.test(word.raw) ? word.value.replace('~', () => homedir()) : word.value;
 }
 
-function literalDirectory(word: string | undefined): string | null {
-  return word && !word.startsWith('-') && !word.includes(FILLED_IN) ? word : null;
+/** What follows the options of `git` itself, and the folder it works in when that can be read. */
+function afterGitOptions(words: readonly string[], cwd: string): { readonly folder?: string | undefined; readonly args: readonly string[] } {
+  let folder: string | undefined = cwd;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? '';
+    if (!word.startsWith('-')) return { folder, args: words.slice(i) };
+    if (GIT_GLOBAL_ELSEWHERE.test(word)) folder = undefined;
+    if (word === '-C') {
+      i += 1;
+      const next = words[i] ?? FILLED_IN;
+      folder = folder === undefined || next.includes(FILLED_IN) ? undefined : resolve(folder, next);
+    } else if (GIT_GLOBAL_WITH_VALUE.has(word)) {
+      i += 1;
+    }
+  }
+  return { folder, args: [] };
 }
 
-function enterDirectory(dir: string | undefined, next: string): string {
-  return dir === undefined || isAbsolute(next) ? next : join(dir, next);
+/** The pushes and new pull requests that the text of a command shows, and where it works. */
+export function readCommand(command: string, cwd: string): ShownInCommand {
+  const start = resolve(cwd);
+  const pushes: DetectedCiPush[] = [];
+  const folders = new Set<string>();
+  const { programs, unreadReasons, tooDeep } = walkShellCommand(command, { cwd: start, readScripts: false });
+  let isToPush = false;
+  let canPush = programs.length === 0 || unreadReasons.length > 0 || tooDeep;
+  for (const { program, words: [, ...words], cwd: at, cwdOpaque } of programs) {
+    let folder: string | undefined = at;
+    let found: readonly DetectedCiPush[] = [];
+    // `bash -c "ls"` is read as well, a script isn't.
+    let isHarmless = PUSHES_NOTHING.has(program) || (SHELL.test(program) && /^-\w*c$/.test(words[0]?.value ?? ''));
+    if (program === 'git') {
+      const { folder: place, args: [subcommand = '', ...rest] } = afterGitOptions(words.map(literal), at);
+      folder = place;
+      isHarmless = GIT_PUSHES_NOTHING.has(subcommand);
+      if (subcommand === 'push') {
+        isToPush = true;
+        found = readPushArguments(rest);
+      }
+    } else if (program === 'gh' && words[0]?.value === 'pr' && /^(?:create|new)$/.test(words[1]?.value ?? '')) {
+      isToPush = true;
+      found = readPullRequestArguments(words.slice(2).map(literal));
+    }
+    canPush ||= !isHarmless;
+    if (folder === undefined) continue;
+    const dir = folder;
+    folders.add(dir);
+    if (!cwdOpaque) pushes.push(...found.map((push) => (dir === start ? push : { ...push, dir })));
+  }
+  return { isToPush, canPush, pushes, folders };
 }
 
-function gitSubcommand(
-  tokens: readonly string[],
-  dir: string | undefined,
-): { readonly index: number; readonly dir: string | undefined } | null {
-  let current = dir;
-  for (let i = 1; i < tokens.length; i++) {
-    const token = tokens[i]!;
-    if (!token.startsWith('-')) return { index: i, dir: current };
-    if (GIT_GLOBAL_ELSEWHERE.test(token)) return null;
-    if (token === '-C') {
-      const target = literalDirectory(tokens[i + 1]);
-      if (target === null) return null;
-      current = enterDirectory(current, target);
+/** The branches that `git push` sends with these words. None for one that only tries it, that deletes, or that sends tags. */
+export function readPushArguments(words: readonly string[]): readonly DetectedCiPush[] {
+  const named: string[] = [];
+  let repository: string | undefined;
+  let hasTags = false;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? '';
+    if (word === '--') {
+      named.push(...words.slice(i + 1));
+      break;
+    }
+    if (!word.startsWith('-')) {
+      named.push(word);
+    } else if (word === '--delete' || word === '--dry-run' || /^-[^-o]*[dn]/.test(word)) {
+      return [];
+    } else if (word === '--tags') {
+      hasTags = true;
+    } else if (word.startsWith('--repo=')) {
+      repository = word.slice('--repo='.length);
+    } else if (PUSH_FLAG_WITH_VALUE.has(word) || /^-[^-o]*o$/.test(word)) {
+      i += 1;
+      if (word === '--repo') repository = words[i] ?? '';
+    }
+  }
+  // The first word goes before what `--repo` says.
+  const [target = repository, ...refspecs] = named;
+  const slug = target === undefined ? null : parseGitHubRemoteSlug(target);
+  if (target !== undefined && !slug && (!SAFE_REMOTE_NAME.test(target) || target === '.' || target === '..')) return [];
+  const push: DetectedCiPush = {
+    kind: 'push',
+    ...(slug ? { remoteUrl: `https://github.com/${slug.owner}/${slug.repo}` } : target === undefined ? {} : { remote: target }),
+  };
+  if (refspecs.length === 0) return hasTags ? [] : [push];
+  const branches = new Set<string | undefined>();
+  for (let i = 0; i < refspecs.length; i += 1) {
+    // `tag v1.0`
+    if (refspecs[i] === 'tag' && i + 1 < refspecs.length) {
       i += 1;
       continue;
     }
-    if (token.startsWith('-C') && token.length > 2) {
-      const target = literalDirectory(token.slice(2));
-      if (target === null) return null;
-      current = enterDirectory(current, target);
-      continue;
-    }
-    if (GIT_GLOBAL_WITH_VALUE.has(token)) i += 1;
+    const pushed = branchOf(refspecs[i] ?? '');
+    if (pushed) branches.add(pushed.branch);
   }
-  return { index: -1, dir: current };
+  return [...branches].map((branch) => (branch === undefined ? push : { ...push, branch }));
 }
 
-function parseGhRepoFlagToRemoteUrl(raw: string | undefined): string | null {
-  if (!raw) return null;
+/** The branch at the remote that a push is for. Undefined for one that is deleted, and for what is no branch. */
+function branchOf(refspec: string): { readonly branch?: string | undefined } | undefined {
+  const cleaned = refspec.replace(/^\+/, '');
+  if (cleaned.startsWith(':')) return undefined;
+  const name = cleaned.slice(cleaned.lastIndexOf(':') + 1).trim().replace(/^refs\/heads\//, '');
+  if (name === 'HEAD' || name === '@') return {};
+  return !name.startsWith('refs/') && isWatchedRef(name) ? { branch: name } : undefined;
+}
+
+function readPullRequestArguments(words: readonly string[]): readonly DetectedCiPush[] {
+  let push: DetectedCiPush = { kind: 'pr' };
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? '';
+    if (word === '--') break;
+    const [, name = '', given] = /^(--[^=]+)(?:=([^]*))?$/.exec(word) ?? /^(-[A-Za-z])(?:=?([^]+))?$/.exec(word) ?? [];
+    if (!GH_PR_CREATE_FLAG_WITH_VALUE.has(name)) continue;
+    if (given === undefined) i += 1;
+    const value = given ?? words[i] ?? '';
+    if (name === '--repo' || name === '-R') {
+      const remoteUrl = parseGhRepoFlagToRemoteUrl(value);
+      if (remoteUrl === null) return [];
+      push = { ...push, remoteUrl };
+    } else if (name === '--head' || name === '-H') {
+      const head = branchOf(value);
+      if (!head) return [];
+      push = { ...push, ...head };
+    }
+  }
+  return [push];
+}
+
+function parseGhRepoFlagToRemoteUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const direct = parseGitHubRemoteSlug(trimmed);
@@ -101,377 +228,6 @@ function parseGhRepoFlagToRemoteUrl(raw: string | undefined): string | null {
   const slug = parseOwnerRepoSegments(`/${withoutHost}`);
   if (!slug) return null;
   return `https://github.com/${slug.owner}/${slug.repo}`;
-}
-
-function isRemoteDeleteRefspec(refspec: string): boolean {
-  const cleaned = refspec.replace(/^\+/, '');
-  return cleaned.startsWith(':');
-}
-
-function isNonBranchRefspec(refspec: string): boolean {
-  const cleaned = refspec.replace(/^\+/, '');
-  const parts = cleaned.split(':');
-  const dest = ((parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '').trim();
-  return dest.startsWith('refs/') && !dest.startsWith('refs/heads/');
-}
-
-function isHeadRefspec(refspec: string): boolean {
-  const cleaned = refspec.replace(/^\+/, '');
-  if (cleaned.startsWith(':')) return false;
-  const parts = cleaned.split(':');
-  const dest = (parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '';
-  return dest.trim() === 'HEAD';
-}
-
-function normalizeBranchRef(refspec: string): string | null {
-  const cleaned = refspec.replace(/^\+/, '');
-  if (cleaned.startsWith(':')) return null; // Remote delete refspec (`:branch`)
-  const parts = cleaned.split(':');
-  const dest = ((parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '').trim();
-  if (dest.startsWith('refs/') && !dest.startsWith('refs/heads/')) return null;
-  const stripped = dest.replace(/^refs\/heads\//, '').trim();
-  return isWatchedRef(stripped) ? stripped : null;
-}
-
-function splitShellSegments(command: string): string[] {
-  const segments: string[] = [];
-  let current = '';
-  let quote: "'" | '"' | null = null;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      current += ch;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < command.length) {
-      // At the end of a line it only says that the command goes on in the next one.
-      if (command[i + 1] !== '\n') current += ch + command[i + 1]!;
-      i += 1;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = null;
-      current += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-    if (ch === '#' && /^[\s;&|]?$/.test(command[i - 1] ?? '')) {
-      // A comment, up to the end of the line
-      while (i + 1 < command.length && command[i + 1] !== '\n') i += 1;
-      continue;
-    }
-    if (ch === ';' || ch === '|' || ch === '\n' || (ch === '&' && command[i + 1] !== '>' && !/[<>]$/.test(current))) {
-      segments.push(current);
-      current = '';
-      continue;
-    }
-    current += ch;
-  }
-  segments.push(current);
-  return segments;
-}
-
-/** Stands for what the shell puts in while the command runs, such as a variable. It can't be in any name. */
-const FILLED_IN = '\0';
-
-/** The words that a program gets, without where its output goes. */
-export function tokenizeShellSegment(segment: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let hasToken = false;
-  let quote: "'" | '"' | null = null;
-  /** The next word is the file that `>` or `<` names. */
-  let isFile = false;
-  const endWord = (): void => {
-    if (hasToken && !isFile) tokens.push(current);
-    if (hasToken) isFile = false;
-    current = '';
-    hasToken = false;
-  };
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (quote === "'") {
-      if (ch === "'") {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '\\' && i + 1 < segment.length) {
-        const next = segment[i + 1]!;
-        if (next === '"' || next === '\\' || next === '$' || next === '`') {
-          current += next;
-          i += 1;
-          continue;
-        }
-      }
-      if (ch === '"') {
-        quote = null;
-      } else {
-        current += /[$`]/.test(ch) ? FILLED_IN : ch;
-      }
-      continue;
-    }
-    if (ch === '\\' && i + 1 < segment.length) {
-      current += segment[i + 1]!;
-      hasToken = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      hasToken = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      endWord();
-      continue;
-    }
-    if (/[<>]/.test(ch)) {
-      // A number right before it is no word either, as in `2>&1`.
-      if (/^(?:\d+|&)$/.test(current)) hasToken = false;
-      endWord();
-      while (/[<>&]/.test(segment[i + 1] ?? '')) i += 1;
-      isFile = true;
-      continue;
-    }
-    current += /[$`*?[{)]/.test(ch) || (ch === '~' && !hasToken) ? FILLED_IN : ch;
-    hasToken = true;
-  }
-  if (quote !== null) return [];
-  endWord();
-  return tokens;
-}
-
-export function detectCiPushInCommand(command: string): DetectedCiPush | null {
-  let dir: string | undefined;
-  let dirUnknown = false;
-
-  for (const segment of splitShellSegments(command)) {
-    const tokens = tokenizeShellSegment(segment);
-    if (tokens.length === 0) continue;
-
-    if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
-      const target = tokens.length === 2 ? literalDirectory(tokens[1]) : null;
-      if (target === null) dirUnknown = true;
-      else if (isAbsolute(target)) { dir = target; dirUnknown = false; }
-      else dir = enterDirectory(dir, target);
-      continue;
-    }
-    if (/^\(+(?:cd|pushd)$/.test(tokens[0]!)) {
-      dirUnknown = true;
-      continue;
-    }
-
-    if (tokens[0] === 'gh' && tokens[1] === 'pr' && tokens[2] === 'create') {
-      if (dirUnknown) continue;
-      let branch: string | undefined;
-      let remoteUrl: string | undefined;
-      let invalidFlag = false;
-      for (let i = 3; i < tokens.length; i++) {
-        const tok = tokens[i]!;
-        if (tok === '--') break;
-        if (tok === '--repo' || tok === '-R') {
-          const parsedUrl = parseGhRepoFlagToRemoteUrl(tokens[i + 1]);
-          if (parsedUrl === null) {
-            invalidFlag = true;
-            break;
-          }
-          remoteUrl = parsedUrl;
-          i += 1;
-          continue;
-        }
-        if (tok.startsWith('--repo=')) {
-          const parsedUrl = parseGhRepoFlagToRemoteUrl(tok.slice('--repo='.length));
-          if (parsedUrl === null) {
-            invalidFlag = true;
-            break;
-          }
-          remoteUrl = parsedUrl;
-          continue;
-        }
-        if (tok.startsWith('-R') && tok.length > 2) {
-          const rawVal = tok.startsWith('-R=') ? tok.slice(3) : tok.slice(2);
-          const parsedUrl = parseGhRepoFlagToRemoteUrl(rawVal);
-          if (parsedUrl === null) {
-            invalidFlag = true;
-            break;
-          }
-          remoteUrl = parsedUrl;
-          continue;
-        }
-        if (GH_PR_CREATE_FLAG_WITH_VALUE.has(tok)) {
-          i += 1;
-          continue;
-        }
-        if (tok === '--head' || tok === '-H') {
-          const rawHead = tokens[i + 1];
-          if (!rawHead) {
-            invalidFlag = true;
-            break;
-          }
-          const normalized = normalizeBranchRef(rawHead);
-          if (normalized === null && !isHeadRefspec(rawHead)) {
-            invalidFlag = true;
-          } else {
-            branch = normalized ?? undefined;
-          }
-          i += 1;
-        } else if (tok.startsWith('--head=')) {
-          const rawHead = tok.slice('--head='.length);
-          const normalized = normalizeBranchRef(rawHead);
-          if (normalized === null && !isHeadRefspec(rawHead)) {
-            invalidFlag = true;
-          } else {
-            branch = normalized ?? undefined;
-          }
-        } else if (tok.startsWith('-H') && tok.length > 2) {
-          const rawHead = tok.startsWith('-H=') ? tok.slice(3) : tok.slice(2);
-          const normalized = normalizeBranchRef(rawHead);
-          if (normalized === null && !isHeadRefspec(rawHead)) {
-            invalidFlag = true;
-          } else {
-            branch = normalized ?? undefined;
-          }
-        }
-      }
-      if (invalidFlag) continue;
-      return {
-        kind: 'pr',
-        ...(remoteUrl ? { remoteUrl } : {}),
-        ...(branch ? { branch } : {}),
-        ...(dir ? { dir } : {}),
-      };
-    }
-
-    if (tokens[0] === 'git') {
-      if (dirUnknown) continue;
-      const sub = gitSubcommand(tokens, dir);
-      if (!sub || sub.index < 0 || tokens[sub.index] !== 'push') continue;
-
-      const positionals: string[] = [];
-      let repoFlagRemote: string | undefined;
-      let repoFlagRemoteUrl: string | undefined;
-      let hasRepoFlag = false;
-      let skipPush = false;
-      for (let i = sub.index + 1; i < tokens.length; i++) {
-        const tok = tokens[i]!;
-        if (tok === '--') {
-          positionals.push(...tokens.slice(i + 1));
-          break;
-        }
-        if (PUSH_FLAG_NO_BRANCH.has(tok) || tok.startsWith('--delete=') || /^-[a-zA-Z]*[dn][a-zA-Z]*$/.test(tok)) {
-          skipPush = true;
-          break;
-        }
-        if (tok === '--repo') {
-          hasRepoFlag = true;
-          const val = tokens[i + 1];
-          const parsedSlug = val ? parseGitHubRemoteSlug(val) : null;
-          if (val && isSafeRemoteName(val)) {
-            repoFlagRemote = val;
-            repoFlagRemoteUrl = undefined;
-          } else if (parsedSlug) {
-            repoFlagRemote = undefined;
-            repoFlagRemoteUrl = `https://github.com/${parsedSlug.owner}/${parsedSlug.repo}`;
-          } else {
-            skipPush = true;
-            break;
-          }
-          i += 1;
-          continue;
-        }
-        if (tok.startsWith('--repo=')) {
-          hasRepoFlag = true;
-          const val = tok.slice('--repo='.length);
-          const parsedSlug = val ? parseGitHubRemoteSlug(val) : null;
-          if (val && isSafeRemoteName(val)) {
-            repoFlagRemote = val;
-            repoFlagRemoteUrl = undefined;
-          } else if (parsedSlug) {
-            repoFlagRemote = undefined;
-            repoFlagRemoteUrl = `https://github.com/${parsedSlug.owner}/${parsedSlug.repo}`;
-          } else {
-            skipPush = true;
-            break;
-          }
-          continue;
-        }
-        if (PUSH_FLAG_WITH_VALUE.has(tok)) {
-          i += 1;
-          continue;
-        }
-        if (tok.startsWith('-')) continue;
-        positionals.push(tok);
-      }
-      if (skipPush) continue;
-
-      // positionals[0] is remote (e.g., `origin` or `upstream`) or direct GitHub URL, positionals[1..] are refspecs,
-      // unless `--repo=<remote>` / `--repo <remote>` supplied the remote, in which case all positionals are refspecs.
-      let remote: string | undefined = repoFlagRemote;
-      let remoteUrl: string | undefined = repoFlagRemoteUrl;
-      let refspecs: readonly string[] = [];
-      if (hasRepoFlag && positionals.length >= 1) {
-        refspecs = positionals;
-      } else if (!hasRepoFlag) {
-        if (positionals.length >= 1) {
-          const candidateRemote = positionals[0]!;
-          const parsedSlug = parseGitHubRemoteSlug(candidateRemote);
-          if (isSafeRemoteName(candidateRemote)) {
-            remote = candidateRemote;
-          } else if (parsedSlug) {
-            remoteUrl = `https://github.com/${parsedSlug.owner}/${parsedSlug.repo}`;
-          } else {
-            continue;
-          }
-        }
-        if (positionals.length >= 2) {
-          refspecs = positionals.slice(1);
-        }
-      }
-      let branch: string | undefined;
-      if (refspecs.length > 0) {
-        let sawBranchRefspec = false;
-        for (let idx = 0; idx < refspecs.length; idx++) {
-          const refspec = refspecs[idx]!;
-          if (refspec === 'tag' && idx + 1 < refspecs.length) {
-            idx += 1; // `git push origin tag v1.0.0` is a tag-only push
-            continue;
-          }
-          if (isRemoteDeleteRefspec(refspec) || isNonBranchRefspec(refspec)) {
-            continue;
-          }
-          const normalized = normalizeBranchRef(refspec);
-          if (normalized !== null) {
-            sawBranchRefspec = true;
-            if (!branch) {
-              branch = normalized;
-            }
-          } else if (isHeadRefspec(refspec)) {
-            sawBranchRefspec = true;
-          }
-        }
-        if (!sawBranchRefspec) continue;
-      }
-      return {
-        kind: 'push',
-        ...(remote ? { remote } : {}),
-        ...(remoteUrl ? { remoteUrl } : {}),
-        ...(branch ? { branch } : {}),
-        ...(sub.dir ? { dir: sub.dir } : {}),
-      };
-    }
-  }
-  return null;
 }
 
 function parseOwnerRepoSegments(rawPath: string): { readonly owner: string; readonly repo: string } | null {
@@ -527,19 +283,6 @@ export function parseGitHubRemoteSlug(remoteUrl: string): { readonly owner: stri
   return null;
 }
 
-function gitReadOptions(repoDir: string): Parameters<typeof runContained>[1] {
-  return {
-    cwd: repoDir,
-    workspaceRoot: repoDir,
-    timeoutMs: 5_000,
-    maxOutputBytes: 16_384,
-    env: {
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_CONFIG_NOSYSTEM: '1',
-    },
-  };
-}
-
 /** Whether a remote address leads to this repository, on whichever forge. */
 export function remoteLeadsTo(remoteUrl: string, owner: string, repo: string): boolean {
   const address = remoteUrl.trim().replace(/\/+$/, '').replace(/\.git$/i, '').toLowerCase();
@@ -547,57 +290,49 @@ export function remoteLeadsTo(remoteUrl: string, owner: string, repo: string): b
   return address.endsWith(`/${wanted}`) || address.endsWith(`:${wanted}`);
 }
 
-/** The remote addresses of the repository in a folder; none when there is no repository. */
-export async function readRemoteUrls(folder: string): Promise<readonly string[]> {
-  let repoDir: string;
-  try {
-    repoDir = assertSafeWorkspaceDir(resolve(folder));
-  } catch {
-    return [];
-  }
-  const res = await runContained(['git', 'remote', '-v'], gitReadOptions(repoDir));
-  if (res.exitCode !== 0) return [];
-  return res.stdout.split('\n').map((line) => line.split('\t')[1]?.split(' ')[0] ?? '').filter(Boolean);
+/** The lines that Git answers with in this folder. None when it can't. */
+async function askGit(folder: string, args: readonly string[], c: VcsContainmentOptions = {}): Promise<readonly string[]> {
+  return (await listAllGit(folder, args, c, '\n').catch((): string[] => [])).map(nameText);
 }
 
+/** The remote addresses of the repository in a folder; none when there is no repository. */
+export async function readRemoteUrls(folder: string): Promise<readonly string[]> {
+  return (await askGit(resolve(folder), ['remote', '-v'])).map((line) => line.split('\t')[1]?.split(' ')[0] ?? '').filter(Boolean);
+}
+
+/**
+ * A push as its words are meant in this folder, with the remote and the branch when it doesn't name them. Undefined for
+ * one that sends a tag, which can be named like a branch.
+ */
+export async function fillInPush(cwd: string, push: DetectedCiPush, c?: VcsContainmentOptions): Promise<DetectedCiPush | undefined> {
+  const folder = resolve(cwd, push.dir ?? '.');
+  const isNamed = push.remote !== undefined || push.remoteUrl !== undefined;
+  const [head = ''] = push.branch !== undefined && isNamed ? [] : await askGit(folder, ['symbolic-ref', '--quiet', 'HEAD'], c);
+  const branch = push.branch ?? head.replace(/^refs\/heads\//, '');
+  if (!branch) return undefined;
+  if (push.branch !== undefined) {
+    const known = await askGit(folder, ['for-each-ref', '--format=%(refname)', `refs/heads/${branch}`, `refs/tags/${branch}`], c);
+    if (known.includes(`refs/tags/${branch}`) && !known.includes(`refs/heads/${branch}`)) return undefined;
+  }
+  if (isNamed) return { ...push, branch };
+  const [remote] = head ? await askGit(folder, ['for-each-ref', '--format=%(push:remotename)', head], c) : [];
+  return { ...push, branch, remote: remote || 'origin' };
+}
+
+/** The repository at GitHub that a push went to. It has to name its remote and its branch, see `fillInPush`. */
 export async function resolveGitPushTarget(
   cwd: string,
-  detected: DetectedCiPush,
+  { kind, remote, remoteUrl, branch, dir }: DetectedCiPush,
+  c?: VcsContainmentOptions,
 ): Promise<ResolvedGitPushTarget | null> {
+  if (branch === undefined || !isWatchedRef(branch)) return null;
   let repoDir: string;
   try {
-    repoDir = assertSafeWorkspaceDir(detected.dir ? resolve(cwd, detected.dir) : resolve(cwd));
+    repoDir = assertSafeWorkspaceDir(resolve(cwd, dir ?? '.'));
   } catch {
     return null;
   }
-
-  const gitRunOpts = gitReadOptions(repoDir);
-
-  let slug: { readonly owner: string; readonly repo: string } | null;
-  if (detected.remoteUrl !== undefined) {
-    slug = parseGitHubRemoteSlug(detected.remoteUrl);
-  } else {
-    const remoteName = detected.remote ?? 'origin';
-    if (!isSafeRemoteName(remoteName)) return null;
-    const remoteRes = await runContained(['git', 'remote', 'get-url', '--', remoteName], gitRunOpts);
-    if (remoteRes.exitCode !== 0 || remoteRes.truncated) return null;
-    slug = parseGitHubRemoteSlug(remoteRes.stdout.trim());
-  }
-  if (!slug) return null;
-
-  let ref = detected.branch;
-  if (ref === undefined) {
-    const branchRes = await runContained(['git', 'symbolic-ref', '--quiet', 'HEAD'], gitRunOpts);
-    if (branchRes.exitCode !== 0 || branchRes.truncated) return null;
-    ref = branchRes.stdout.trim().replace(/^refs\/heads\//, '');
-  }
-  if (!isWatchedRef(ref)) return null;
-
-  return {
-    owner: slug.owner,
-    repo: slug.repo,
-    ref,
-    kind: detected.kind,
-    repoDir,
-  };
+  const [address] = remoteUrl !== undefined ? [remoteUrl] : remote === undefined ? [] : await askGit(repoDir, ['remote', 'get-url', '--push', '--', remote], c);
+  const slug = address === undefined ? null : parseGitHubRemoteSlug(address);
+  return slug && { owner: slug.owner, repo: slug.repo, ref: branch, kind, repoDir };
 }

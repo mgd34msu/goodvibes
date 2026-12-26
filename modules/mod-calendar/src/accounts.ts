@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { PageTrail } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
@@ -1070,18 +1071,23 @@ export class CalendarAccountRegistry {
     firstUrl: string,
     maxPages = Number.POSITIVE_INFINITY,
   ): Promise<{ readonly items: readonly GraphEventPayload[]; readonly complete: boolean }> {
-    const items: GraphEventPayload[] = [];
+    const items = new Map<string | undefined, GraphEventPayload>();
+    const trail = new PageTrail();
+    let complete = false;
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
       const data = await this.readGraphPage(request, url, 'outlook.timezone="UTC"');
       if (!data) throw refusedSync('Microsoft', 410, CONNECT_WITH_TOKENS);
-      if (!Array.isArray(data.value)) return { items, complete: false };
-      items.push(...data.value);
+      if (!Array.isArray(data.value)) break;
+      const before = items.size;
+      for (const item of data.value) items.set(item.id, item);
       const next = data['@odata.nextLink'];
-      if (!next) return { items, complete: true };
+      complete = !next;
+      if (!next) break;
       url = graphAddress(next);
+      if (!trail.goesOnTo(url, items.size - before)) break;
     }
-    return { items, complete: false };
+    return { items: [...items.values()], complete };
   }
 
   /** `null` when Microsoft does not know any more what this address asks for. */

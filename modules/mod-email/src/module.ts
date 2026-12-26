@@ -59,6 +59,7 @@ export function createEmailModule(
         'mod_emails',
         'mod_emails_fts',
         'mod_email_attachments',
+        'mod_email_file_pieces',
         'mod_email_accounts',
         'mod_email_former_accounts',
         'mod_email_cursors',

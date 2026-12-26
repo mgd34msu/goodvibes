@@ -18,7 +18,7 @@ import {
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
-import { LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import { freeEndedService, LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -365,12 +365,19 @@ export async function handleServiceSubcommand(
   const home = ownHome ? resolve(cwd, ownHome) : undefined;
   /** For what ends when the service has ended, and that has stored everything first. */
   const whileWaiting = async <T>(job: Promise<T>): Promise<T> => {
-    const notice = setTimeout(() => errOut('Waiting until GoodVibes has stored everything and ended…\n'), 1_000);
-    try {
-      return await job;
-    } finally {
-      clearTimeout(notice);
+    let isDone = false;
+    const done = job.then(() => { isDone = true; }, () => { isDone = true; });
+    const doneOrLater = async (): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([done, new Promise<void>((wake) => { timer = setTimeout(wake, 1_000); })]);
+      clearTimeout(timer);
+    };
+    await doneOrLater();
+    if (!isDone) errOut('Waiting until GoodVibes has stored everything and ended…\n');
+    for (; !isDone; await doneOrLater()) {
+      if (kind === 'systemd') await freeEndedService((line) => errOut(`${line}\n`));
     }
+    return job;
   };
   const run = (argv: readonly string[]): ReturnType<typeof runContained> => runContained(argv, { cwd, useBubblewrap: false });
 
@@ -444,7 +451,8 @@ export async function handleServiceSubcommand(
     if (kind === 'systemd') {
       if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
       const job = run(['systemctl', '--user', action, SYSTEMD_UNIT]);
-      const res = await (action === 'stop' || action === 'restart' ? whileWaiting(job) : job);
+      // A start, too, waits for the end of one that is still ending.
+      const res = await (action === 'status' ? job : whileWaiting(job));
       if (res.stdout) out(res.stdout);
       if (res.stderr) errOut(res.stderr);
       return res.exitCode;
@@ -557,6 +565,8 @@ export async function handleExtendedSubcommand(input: {
   readonly client: GoodVibesClient;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+  /** Where these two write to, for what isn't text. */
+  readonly streams?: readonly [NodeJS.WriteStream, NodeJS.WriteStream] | undefined;
 }): Promise<number | null> {
   const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, yes, stdin, stdinText, isTty, accessible, noColor, pickerImpl, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
@@ -1416,9 +1426,9 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes ssh exec <hostId> <command>', output, out, errOut);
       }
-      const ran = await ensureModuleRpc<{ exitCode?: number }>(client, 'mod-ssh', 'ssh.exec', { hostId: subArgs[1], command: subArgs.slice(2).join(' ') });
-      printVal(ran);
-      return ran.exitCode === 0 ? 0 : 1;
+      await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list');
+      const { runSshHostCommand } = await import('./ssh-host-command.ts');
+      return runSshHostCommand({ client, hostId: subArgs[1], command: subArgs.slice(2).join(' '), isJson: output !== 'text', streams: input.streams, out, errOut });
     }
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);

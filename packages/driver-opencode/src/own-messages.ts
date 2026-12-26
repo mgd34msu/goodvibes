@@ -1,6 +1,6 @@
 /**
  * Which messages of a conversation in OpenCode GoodVibes knows. The user can write in the same conversation in OpenCode,
- * and what he wrote there stands nowhere else.
+ * and what they wrote there stands nowhere else.
  */
 type Fields = Readonly<Record<string, unknown>>;
 

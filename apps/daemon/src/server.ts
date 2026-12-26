@@ -48,6 +48,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  markWhatIsStarted,
   removeUnfinishedFiles,
   setTrustedFolderCheck,
   StandInFolders,
@@ -252,6 +253,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   if (postCreateCustodyRefusal) {
     throw new Error(postCreateCustodyRefusal);
   }
+  markWhatIsStarted(dataDir);
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const discoveryPath = join(dataDir, 'daemon.json');
@@ -297,6 +299,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     recordings: null,
+    areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
     currentJudgmentPort: undefined,
@@ -1385,7 +1388,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 
     const isDaemonIdle = (): boolean => {
       if (live.daemonStopped || sink.isClosed()) return false;
-      if (live.activeTurnCount > 0 || engine.getOutboxWorkerStats().activeEffects > 0) return false;
+      if (live.activeTurnCount > 0 || live.areSshCommandsRunning || engine.getOutboxWorkerStats().activeEffects > 0) return false;
       if (sink.getNextOutboxDelayMs() !== null) return false;
       // A card asked after a reply leaves its session idle, and a restart would drop it.
       if (sink.listApprovals(true).length > 0) return false;
@@ -1539,6 +1542,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       usageHistory,
       fleet,
       pluginHost,
+      pty,
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
@@ -1641,6 +1645,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
       stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
+      whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
         await started.promise;
@@ -1919,6 +1924,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     }
     if (!options.checkStartOnly) {
       cleanupRefs.homeLock?.noteService('running');
+      void sink.mendTexts().then((hasMended) => {
+        if (hasMended) hub.startAllOver();
+      });
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
@@ -1926,7 +1934,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         });
       }
       if (isDaemonSupervised()) {
-        completeServiceEntry().catch((err: unknown) => {
+        completeServiceEntry('this version').catch((err: unknown) => {
           console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
         });
       }

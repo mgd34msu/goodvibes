@@ -15,13 +15,11 @@ import {
   type WsData,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { MAX_HANDOFF_V2_BYTES } from './handoff-v2.ts';
 import { createAuthRouteHandlers } from './http/auth-routes.ts';
 import { createBackupRouteHandlers } from './http/backup-routes.ts';
 import {
   canUseLocalSessionBootstrap,
   injectLocalBootstrapMeta,
-  isLoopbackPeerSameUid,
   isOwnPageFetch,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
@@ -41,7 +39,6 @@ import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 const IDLE_SECONDS = 10;
 
 export {
-  isLoopbackPeerSameUid,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
   MAX_RPC_BODY_BYTES,
@@ -242,7 +239,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
         : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
       // An open page asks again after a restart, to sign in without being loaded anew.
-      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayedContext)) {
+      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext)) {
         return null;
       }
       const html = injectLocalBootstrapMeta(readFileSync(filePath, 'utf8'), state.localSessionBootstrapToken);
@@ -670,9 +667,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     Bun.serve<WsData>({
       hostname: host,
       port: requestedPort,
-      // Allow up to MAX_HANDOFF_V2_BYTES (64 MiB) for `/api/handoff/upload`; all other routes
-      // enforce strict bounded stream reads at MAX_RPC_BODY_BYTES (2 MiB) or 16 KiB.
-      maxRequestBodySize: MAX_HANDOFF_V2_BYTES,
+      // Every route reads its body itself, piece by piece, and says why when it is too much (`http/shared.ts`).
+      maxRequestBodySize: Number.MAX_SAFE_INTEGER,
       idleTimeout: IDLE_SECONDS,
       async fetch(req, srv) {
         const reqIp = srv.requestIP(req);

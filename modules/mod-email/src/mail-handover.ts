@@ -1,14 +1,14 @@
 /** Hands a mail over to Gmail or Outlook, a large one in pieces. How large it may be is up to them. */
 import { fileSizeText, readableErrorBody, StoppedError } from '@goodvibes/contracts';
-import { readBoundedJsonStrict, readBoundedTextStream } from '@goodvibes/sandbox';
+import { Pace, readBoundedJsonStrict, readBoundedTextStream } from '@goodvibes/sandbox';
 import { base64Of, sizeAsText, type ComposedMail, type OutgoingFile } from './mime.ts';
 import { AnswerLostError, type MailRequestInit } from './pinned-transport.ts';
 
 /** How the sending of a mail can be stopped. */
 export interface Sending {
   readonly signal?: AbortSignal | undefined;
-  /** Called before the step with which the mail goes out. Stopping comes too late from then on. */
-  readonly onLastStep?: (() => void) | undefined;
+  /** Comes before the step with which the mail goes out, which waits for it. Stopping comes too late from then on. */
+  readonly onLastStep?: (() => void | Promise<void>) | undefined;
 }
 
 /** What it takes to send a mail with the service of an account. */
@@ -60,7 +60,7 @@ export class MailEndUnknownError extends Error {
 /** The request with which a mail goes out. Only a clear refusal says that it did not. */
 async function askAtLast(who: string, line: MailLine, request: () => Promise<Response>): Promise<Response> {
   const unknown = (reason: string): Error => new MailEndUnknownError(reason, `Look among the sent mails in ${who} before you send it again.`);
-  line.onLastStep?.();
+  await line.onLastStep?.();
   const resp = await request().catch((err: unknown) => {
     throw err instanceof AnswerLostError ? unknown(err.message) : err;
   });
@@ -97,6 +97,7 @@ async function uploadInPieces({ who, what, url, contentType, total, source, line
   readonly goesOnAt: (resp: Response, end: number) => number | undefined | Promise<number | undefined>;
 }): Promise<Response> {
   const rest = source[Symbol.iterator]();
+  const pace = new Pace();
   let waiting: Uint8Array = new Uint8Array();
   for (let at = 0; ;) {
     const parts = [waiting];
@@ -105,6 +106,7 @@ async function uploadInPieces({ who, what, url, contentType, total, source, line
       if (next.done) throw new Error(`${what} ended before all of it was uploaded`);
       parts.push(next.value);
       size += next.value.length;
+      if (pace.isDue()) await pace.rest();
     }
     if (parts.length > 1) waiting = Buffer.concat(parts);
     const piece = waiting.subarray(0, PIECE_BYTES);

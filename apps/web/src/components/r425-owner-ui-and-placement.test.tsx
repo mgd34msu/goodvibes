@@ -10,7 +10,6 @@ import {
 import { AutomationView } from './AutomationView.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
 import { PersonalView } from './PersonalView.tsx';
-import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve()
@@ -966,61 +965,6 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       await act(async () => {
         root.unmount();
       });
-    }
-  });
-
-  test('SessionOpsPanel refuses chunked handoff when crypto.subtle is unavailable instead of sending all-zero SHA-256', async () => {
-    const { rootEl } = installMiniDom();
-    const notifications: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
-    const client = new MockUiClient({});
-
-    const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
-    Object.defineProperty(globalThis, 'crypto', {
-      value: {},
-      configurable: true,
-      writable: true,
-    });
-
-    const root = createRoot(toDomContainer(rootEl));
-    try {
-      await act(async () => {
-        root.render(
-          <SessionOpsPanel
-            client={client}
-            state={CONNECTED_STATE}
-            activeSessionId="sess_1"
-            onNotify={(msg, tone) => notifications.push({ msg, tone })}
-          />,
-        );
-        await flushMicrotasks();
-      });
-
-      await act(async () => {
-        findButtonByText(rootEl, 'Handoff').click();
-        await flushMicrotasks();
-      });
-
-      const payloadArea = rootEl.querySelector('textarea')!;
-      const checkboxes = rootEl.querySelectorAll('input[type="checkbox"]');
-      const chunkedToggle = checkboxes[checkboxes.length - 1]!;
-      await act(async () => {
-        fireChange(payloadArea, '{"sourceSessionId":"sess_1","title":"Handed Off","messages":[]}');
-        fireCheckbox(chunkedToggle, true);
-      });
-      await act(async () => {
-        findButtonByText(rootEl, 'Receive Handoff').click();
-        await flushMicrotasks();
-      });
-
-      expect(client.calls.some((c) => c.method === 'session.handoff.init')).toBe(false);
-      expect(notifications.some((n) => n.tone === 'error' && n.msg.includes('secure context'))).toBe(true);
-    } finally {
-      await act(async () => {
-        root.unmount();
-      });
-      if (origCryptoDesc) {
-        Object.defineProperty(globalThis, 'crypto', origCryptoDesc);
-      }
     }
   });
 });

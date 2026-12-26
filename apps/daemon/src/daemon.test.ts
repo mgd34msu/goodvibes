@@ -401,6 +401,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       dataDir,
       webDistDir,
       writeDiscoveryFile: false,
+      ownRequestsAreUsers: true,
     });
     try {
       // 1. CSP allows https: click-to-load images and blocks object-src

@@ -27,6 +27,7 @@ import {
   mergeSessionList,
   readTaskList,
   sanitizeMcpServers,
+  ShellCommands,
   showTaskList,
   SteerNotPossibleError,
   sessionAutonomyLevel,
@@ -751,6 +752,8 @@ export class AcpAgentDriver implements AgentDriver {
     let isConversationLost = false;
     /** Commands that went on after their turn; the program is not closed for being idle while one `isExpected`. */
     const leftCommands = new Map<string, { call: AcpToolCallState; heardAt: number; readonly isExpected: boolean }>();
+    const shell = new ShellCommands(sessionOpts.onShellCommand);
+    let turnStartedAt = Date.now();
     /** What the agent says by itself between two turns, until its reply ends. */
     let lateText = '';
     /** Takes the place of the late text for an agent that is known to go on by itself, once its conversation is open. */
@@ -1243,6 +1246,14 @@ export class AcpAgentDriver implements AgentDriver {
       unrefTimer(lateTimer);
     };
 
+    const noteCommand = (callId: string, call: AcpToolCallState, startedAt = call.startedAt): void => {
+      if (call.kind !== 'execute') return;
+      const { command, folder } = antigravityInput(call.rawInput);
+      shell.note(callId, { text: command ?? commandInTitle(call.title ?? '', call.kind), folder }, startedAt);
+      const status = acpFinalStatus(call.status);
+      if (status) shell.end(callId, status === 'done');
+    };
+
     /** Whether the report is about a command that went on after its turn. */
     const isOfLeftCommand = (update: Readonly<Record<string, unknown>>): boolean => {
       const callId = String(update['toolCallId'] ?? '');
@@ -1250,6 +1261,7 @@ export class AcpAgentDriver implements AgentDriver {
       if (!left) return false;
       left.call = mergeAcpToolCall(left.call, update);
       left.heardAt = Date.now();
+      noteCommand(callId, left.call);
       if (acpFinalStatus(left.call.status)) {
         leftCommands.delete(callId);
         ownReplies?.noteEnded(left.call, left.isExpected && !activeCallbacks && !isReplaced);
@@ -1265,6 +1277,9 @@ export class AcpAgentDriver implements AgentDriver {
       if (!activeCallbacks) return;
       const call = activeToolCalls.get(callId);
       const label = call?.label ?? title.slice(0, 200);
+      // What a helper runs isn't reported by itself.
+      if (isWorking) shell.note(callId, {}, call?.startedAt);
+      else shell.end(callId, true);
       if (isWorking) {
         openRows.add(callId);
         activeCallbacks.onToolCall({ callId, toolName: call?.kind ?? 'tool', label, status: 'running', startedAt: call?.startedAt ?? Date.now() });
@@ -1339,6 +1354,9 @@ export class AcpAgentDriver implements AgentDriver {
         const known = activeToolCalls.get(callId);
         const call = mergeAcpToolCall(known, update);
         activeToolCalls.set(callId, call);
+        // Of one that arrives already finished, only the turn is known in which it ran.
+        if (!known) noteCommand(callId, call, acpFinalStatus(call.status) ? turnStartedAt : call.startedAt);
+        else if (!acpFinalStatus(known.status)) noteCommand(callId, call);
         if (!acpFinalStatus(call.status)) filesBefore.read(callId, filesToEdit(call), false);
         openTurn?.heard(update);
         if (!call.shown) return;
@@ -1569,6 +1587,7 @@ export class AcpAgentDriver implements AgentDriver {
         isAtWork = false;
         ownReplies?.over(gone);
         leftCommands.clear();
+        shell.endAll();
         notifyAbortedPromptDrainWaiters();
       }
     };
@@ -1926,6 +1945,7 @@ export class AcpAgentDriver implements AgentDriver {
         const turnInterruptAbort = new AbortController();
         const effectiveTurnSignal = AbortSignal.any([signal, turnInterruptAbort.signal]);
         activeCallbacks = callbacks;
+        turnStartedAt = Date.now();
         activeToolCalls.clear();
         activeTurnSignal = effectiveTurnSignal;
         const userStopped = new AbortController();
@@ -2065,6 +2085,7 @@ export class AcpAgentDriver implements AgentDriver {
                 const call = activeToolCalls.get(callId);
                 if (!call) return;
                 leftCommands.set(callId, { call, heardAt: Date.now(), isExpected });
+                shell.leave(callId);
                 if (openRows.delete(callId)) callbacks.onToolResult(callId, 'done', 'Still running in the background');
               },
               finish: ({ isCancelled, needsNewProgram }) => {
@@ -2235,6 +2256,7 @@ export class AcpAgentDriver implements AgentDriver {
           version2?.replyEnded();
           if (abortHandled && !isReplaced) ownReplies?.stopped();
           openRows.clear();
+          shell.endAll({ exceptLeft: true });
           if (cancelFallbackTimer) {
             clearTimeout(cancelFallbackTimer);
             cancelFallbackTimer = null;

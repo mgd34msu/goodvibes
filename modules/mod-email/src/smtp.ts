@@ -46,8 +46,8 @@ export async function sendViaSmtp(config: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly socketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly signal?: AbortSignal | undefined;
-  /** Called before the server gets the end of the mail, with which it takes it. */
-  readonly onLastStep?: (() => void) | undefined;
+  /** Comes before the server gets the end of the mail, with which it takes it. */
+  readonly onLastStep?: (() => void | Promise<void>) | undefined;
 }): Promise<{ readonly messageId: string }> {
   const resolved = !config.socketFactory || config.dnsLookupFn
     ? await resolveSafeMailDestination(config.host, 'SMTP', config.dnsLookupFn)
@@ -173,7 +173,7 @@ export async function sendViaSmtp(config: {
     if (dataRes.code !== 354) throw notTaken(dataRes);
 
     await io.sendAll(withDoubledDots(mail.pieces()));
-    config.onLastStep?.();
+    await config.onLastStep?.();
     let doneRes: { readonly code: number; readonly lines: readonly string[] };
     try {
       await io.sendAll(['\r\n.\r\n']);

@@ -25,6 +25,7 @@ import {
   loadCalendarEvents,
   loadCalendars,
   localDateTimeInput,
+  repeatProblem,
   syncCalendar,
   syncedText,
   syncFeed,
@@ -175,7 +176,7 @@ class CalendarScreen extends PagesScreen<Page> {
           id: event.id,
           ...(isNewDay ? { heading: `${DAY.format(day)}${isSameDay(day, today) ? ', today' : ''}` } : {}),
           label: event.title,
-          detail: event.location,
+          detail: [repeatProblem(event) === undefined ? '' : 'its other dates are unknown', event.location].filter(Boolean).join(' · '),
           right: event.cancelled ? 'cancelled' : timeText(event),
           isMuted: event.cancelled,
           run: () => this.open({ at: 'event', event }),
@@ -187,13 +188,10 @@ class CalendarScreen extends PagesScreen<Page> {
   /** In the month that is now, the first look goes to what is next, unless the person has moved already. */
   private toNextEvent(): void {
     const { first, events = [] } = this.month;
-    if (this.screen.path.length > 1 || this.screen.selectedIndex > 0 || first.getTime() !== thisMonth().getTime()) return;
+    if (this.isTouched || this.screen.path.length > 1 || first.getTime() !== thisMonth().getTime()) return;
     const now = Date.now();
     const next = events.filter(({ endIso }) => Date.parse(endIso) >= now).sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso))[0];
-    const at = this.monthView().rows.findIndex(({ id }) => id === next?.id);
-    if (at < 0) return;
-    this.screen.selectedIndex = at;
-    this.renderNow();
+    this.beginAt(this.monthView().rows.findIndex(({ id }) => id === next?.id));
   }
 
   private async loadCalendars(): Promise<void> {
@@ -353,10 +351,12 @@ class CalendarScreen extends PagesScreen<Page> {
     const address = isInvitation ? this.addressFor(event) : '';
     const answered = answerOf(event, address);
     const text = [event.notes?.trim(), isInvitation ? `Invited:\n${invitedLines(event).join('\n')}` : ''].filter(Boolean).join('\n\n');
+    const unknownDates = repeatProblem(event);
     return {
       title: event.title,
       lines: [
         { text: `${eventWhen(event)}${eventRepeats(event) ? ', repeats' : ''}` },
+        ...(unknownDates === undefined ? [] : [{ text: unknownDates, isWarning: true }]),
         ...(event.cancelled ? [{ text: 'This event was cancelled.', isWarning: true }] : []),
         ...(event.location ? [{ text: event.location }] : []),
         ...(event.keptIn ? [{ text: `Kept in ${event.keptIn}, where it can be changed.` }] : []),
@@ -430,9 +430,10 @@ class CalendarScreen extends PagesScreen<Page> {
         },
       }),
     });
+    const unknownDates = event && repeatProblem(event);
     return {
       title: event ? `Change ${event.title}` : 'New event',
-      lines: [],
+      lines: unknownDates === undefined ? [] : [{ text: unknownDates, isWarning: true }],
       rows: [
         this.field({ id: 'title', label: 'Title', value: draft.title }, (title) => this.fill({ title })),
         { id: 'all-day', label: 'All day', right: draft.allDay ? 'on' : 'off', run: () => this.fill({ allDay: !draft.allDay }) },

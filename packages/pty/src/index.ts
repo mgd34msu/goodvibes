@@ -1,6 +1,5 @@
 export { sanitizeTerminalOutput, stripDangerousTerminalEscapesStreaming } from './sanitizer.ts';
 export {
-  resolveIsolatedPosixLeaderSessionId,
   selectBsdSessionOrphansFromRows,
   type PosixPsRow,
   type TrackedProcess,

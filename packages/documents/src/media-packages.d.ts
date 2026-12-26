@@ -1,4 +1,9 @@
-/** The parts of the packages for pictures and PDFs that are used and come without types of their own. */
+/** The parts of the packages for pictures and PDFs that are used and come without types of their own, or not with all. */
+declare module 'utif2' {
+  const UTIF: import('./tiff-pages.ts').Utif;
+  export default UTIF;
+}
+
 declare module '@hyzyla/pdfium/pdfium.wasm' {
   const path: string;
   export default path;

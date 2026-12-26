@@ -1,5 +1,5 @@
 /** Signing in to the outside programs: one view for every step, in the settings and over a conversation. */
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { KeyRound, X } from 'lucide-react';
 import {
   answerProgramSignIn,
@@ -25,11 +25,13 @@ import {
   type SignInField,
 } from '@goodvibes/contracts/programs';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError, isStepUpRequiredError, quietly } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
+import { SecretInput } from './SecretInput.tsx';
 
 const XtermTerminal = lazy(() => import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })));
 
@@ -221,18 +223,15 @@ function FieldsForm(props: {
       {props.fields.map((field) => (
         <label key={field.name} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           <span>{field.label}{field.isOptional ? ' (optional)' : ''}</span>
-          <input
+          <SecretInput
             className="gv-input gv-mono"
-            type={field.isSecret ? 'password' : 'text'}
+            isShown={!field.isSecret}
             autoComplete="off"
             autoCapitalize="off"
             spellCheck={false}
             placeholder={field.isStored ? 'Stored. Leave it empty to keep it.' : ''}
             value={values[field.name] ?? ''}
-            onChange={(event) => {
-              const { value } = event.target;
-              setValues((typed) => ({ ...typed, [field.name]: value }));
-            }}
+            onText={(value) => setValues((typed) => ({ ...typed, [field.name]: value }))}
           />
         </label>
       ))}

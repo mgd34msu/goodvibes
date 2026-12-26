@@ -7,6 +7,7 @@ import { keepSecretDraft, secretDraftOf, type SecretDraft } from '../lib/secret-
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
+import { SecretInput } from './SecretInput.tsx';
 
 export interface SecretPromptCardProps {
   readonly prompt: OneUseSecretPromptRecord;
@@ -97,9 +98,8 @@ export function SecretPromptCard(props: SecretPromptCardProps) {
         <ShieldAlert size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
         The agent gets it as you type it, and it stands in the conversation from then on. It is hidden only in logs.
       </div>
-      <input
+      <SecretInput
         ref={field}
-        type="password"
         className="gv-input"
         style={{ width: '100%' }}
         aria-label={`Secret value for ${prompt.label}`}
@@ -108,7 +108,7 @@ export function SecretPromptCard(props: SecretPromptCardProps) {
         placeholder="Enter secret value..."
         value={value}
         disabled={submitting}
-        onChange={(e) => change({ value: e.target.value })}
+        onText={(text) => change({ value: text })}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && value) {
             e.preventDefault();

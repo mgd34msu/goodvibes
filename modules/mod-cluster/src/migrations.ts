@@ -73,6 +73,25 @@ const JOB_LEASE_V3_INDEXES = `
 /** What an agent of another machine was started with, so that it goes on here after a restart. */
 const JOB_LEASE_V4_DDL = 'ALTER TABLE mod_cluster_job_leases ADD COLUMN claim_json TEXT;';
 
+/**
+ * Up to version 4.4.0 a result of over 4 MB was given up, and one whose link broke off five times. 2 marks the ones to
+ * look at: their text is still in the session here.
+ */
+const JOB_LEASE_V5_DML = `
+  UPDATE mod_cluster_job_leases SET result_due = 2
+  WHERE status = 'completed' AND result_due = 0 AND result_json IS NULL AND worker_session_id IS NOT NULL;
+`;
+
+/** The text a job begins with may be long, and SQLite writes all of a row again with every change in it. */
+const JOB_CLAIMS_V6_DDL = `
+  CREATE TABLE mod_cluster_job_claims (
+    job_id TEXT PRIMARY KEY,
+    claim TEXT NOT NULL
+  );
+  INSERT INTO mod_cluster_job_claims (job_id, claim) SELECT job_id, claim_json FROM mod_cluster_job_leases WHERE claim_json IS NOT NULL;
+  ALTER TABLE mod_cluster_job_leases DROP COLUMN claim_json;
+`;
+
 export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -114,6 +133,22 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: JOB_LEASE_V4_DDL,
     up(db: Database): void {
       db.exec(JOB_LEASE_V4_DDL);
+    },
+  },
+  {
+    version: 5,
+    name: 'mod_cluster_mesh_v5_results_given_up',
+    checksumSource: JOB_LEASE_V5_DML,
+    up(db: Database): void {
+      db.exec(JOB_LEASE_V5_DML);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_cluster_mesh_v6_claims_apart',
+    checksumSource: JOB_CLAIMS_V6_DDL,
+    up(db: Database): void {
+      runStatements(db, JOB_CLAIMS_V6_DDL);
     },
   },
 ];

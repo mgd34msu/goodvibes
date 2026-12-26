@@ -317,15 +317,22 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
         headers: { 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate' },
       })).text();
       expect(normalHtml).toContain('gv-local-bootstrap');
-      // The same page load handed on by the page's service worker gets it, a script's request doesn't.
+      // The same page load handed on by the page's service worker gets it, and so does the open page itself, which signs in
+      // again with it after a restart. A script of another page doesn't.
       const viaWorkerHtml = await (await fetch(`${daemon.url}/`, {
         headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'navigate' },
       })).text();
       expect(viaWorkerHtml).toContain('gv-local-bootstrap');
-      const scriptHtml = await (await fetch(`${daemon.url}/`, {
-        headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' },
+      const ownPageHtml = await (await fetch(`${daemon.url}/`, {
+        headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', 'sec-fetch-site': 'same-origin' },
       })).text();
-      expect(scriptHtml).not.toContain('gv-local-bootstrap');
+      expect(ownPageHtml).toContain('gv-local-bootstrap');
+      for (const site of ['cross-site', 'same-site', 'none', undefined]) {
+        const scriptHtml = await (await fetch(`${daemon.url}/`, {
+          headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', ...(site ? { 'sec-fetch-site': site } : {}) },
+        })).text();
+        expect(scriptHtml).not.toContain('gv-local-bootstrap');
+      }
 
       // Guest share link navigations (`/?share=...` and `/share/...`) must NOT inject owner loopback bootstrap
       const queryShareHtml = await (await fetch(`${daemon.url}/?share=tok_demo`, {
@@ -359,7 +366,7 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
         body: JSON.stringify({ token: created.result!.token, includeTicket: true }),
       });
       expect(redeemResp.status).toBe(200);
-      expect(redeemResp.headers.get('set-cookie') ?? '').toContain('gv_session=');
+      expect(redeemResp.headers.get('set-cookie') ?? '').toContain('gv_share=');
       const redeemBody = (await redeemResp.json()) as {
         readonly ok: boolean;
         readonly principalKind: string;

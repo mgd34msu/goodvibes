@@ -29,6 +29,8 @@ export * from './mail-accounts.ts';
 export * from './mail-file.ts';
 export * from './older-mail.ts';
 export * from './mail-writing.ts';
+export * from './occasions.ts';
+export * from './home-assistant.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
 export * from './waiting-calls.ts';

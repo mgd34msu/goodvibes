@@ -247,7 +247,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
         expect(farSlice.ok).toBe(true);
         expect(farSlice.output).toContain('2490: line-2490-');
         expect(farSlice.output).toContain('2500: line-2500-');
-        expect(farSlice.summary).toBe('big.txt (11/2500 lines) over SSH');
+        expect(farSlice.summary).toBe('big.txt (11/2501 lines) over SSH');
 
         // What there is no room for comes with the next call.
         const read = async (startLine: number) => (await readTool.execute(
@@ -256,7 +256,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
         )).output;
         const begun = await read(1);
         const next = Number(/Pass startLine=(\d+) to read more/.exec(begun)?.[1]);
-        expect(begun).toContain(`\n${next - 1}: ${lines[next - 2]}\n[Showing lines 1-${next - 1} of 2500.`);
+        expect(begun).toContain(`\n${next - 1}: ${lines[next - 2]}\n[Showing lines 1-${next - 1} of 2501.`);
         expect((await read(next)).startsWith(`${next}: ${lines[next - 1]}\n`)).toBe(true);
       } finally {
         await sshClient.close();

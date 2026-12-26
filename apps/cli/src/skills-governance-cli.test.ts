@@ -278,14 +278,14 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       ctrl!.feedInput('/skills\r');
       await flushMicrotasks();
       const initialScreen = gridText(ctrl!);
-      expect(initialScreen).toContain('Workspace Skills');
+      expect(initialScreen).toContain('Filter skills');
       expect(initialScreen).toContain('Draft Ops');
       expect(initialScreen).toContain('draft-ops, all projects');
       expect(initialScreen).toContain('Status: draft · disabled');
       expect(initialScreen).toContain('Ctrl+T: toggle on/off');
 
       // Enter previews disabled/draft skill using allowUnapproved: true
-      ctrl!.feedInput('\r');
+      ctrl!.feedInput('\x1b[20~\r'); // F9 in between: a press of its own, not the Enter that opened this
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.read' && c.params['id'] === 'draft-ops' && c.params['allowUnapproved'] === true)).toBe(true);
       expect(gridText(ctrl!)).toContain('Body for draft-ops');

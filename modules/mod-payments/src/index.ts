@@ -89,6 +89,9 @@ export interface StandingMerchantRule {
 }
 
 export class PaymentVaultStore {
+  /** Called when a card, an address, a limit for a shop or an entered purchase comes, changes or goes. */
+  onListChanged: (() => void) | undefined;
+
   constructor(
     private readonly db: Database,
     private readonly redactor?: CardFieldGuard,
@@ -140,6 +143,7 @@ export class PaymentVaultStore {
     this.db.query(
       'INSERT INTO mod_payment_profiles (id, label, brand, last4, exp_month, exp_year, spend_limit_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(id, label, brand, input.last4, input.expMonth, input.expYear, input.spendLimitUsd, createdAt);
+    this.onListChanged?.();
     return {
       id,
       label,
@@ -154,6 +158,7 @@ export class PaymentVaultStore {
 
   setProfileExpiry(id: string, expMonth: number, expYear: number): void {
     this.db.query('UPDATE mod_payment_profiles SET exp_month = ?, exp_year = ? WHERE id = ?').run(expMonth, expYear, id);
+    this.onListChanged?.();
   }
 
   getProfile(id: string): TokenizedPaymentProfile | null {
@@ -322,6 +327,7 @@ export class PaymentVaultStore {
       input.windowId ?? null,
       input.unconfirmed ? 1 : 0,
     );
+    this.onListChanged?.();
     return {
       id,
       profileId: input.profileId,
@@ -442,6 +448,7 @@ export class PaymentVaultStore {
     this.db.query(
       'INSERT INTO mod_shipping_addresses (id, label, recipient, street, city, region, postal_code, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(record.id, record.label, record.recipient, record.street, record.city, record.region, record.postalCode, record.country);
+    this.onListChanged?.();
     return record;
   }
 
@@ -491,6 +498,7 @@ export class PaymentVaultStore {
     const id = `mrule_${randomUUID().slice(0, 10)}`;
     this.db.query('INSERT INTO mod_standing_merchants (id, merchant_pattern, max_amount_usd, profile_id) VALUES (?, ?, ?, ?)')
       .run(id, merchantPattern, rule.maxAmountUsd, rule.profileId);
+    this.onListChanged?.();
     return { id, merchantPattern, maxAmountUsd: rule.maxAmountUsd, profileId: rule.profileId };
   }
 
@@ -522,7 +530,9 @@ export class PaymentVaultStore {
 
   deleteProfile(id: string): boolean {
     this.db.query('DELETE FROM mod_standing_merchants WHERE profile_id = ?').run(id);
-    return this.db.query('DELETE FROM mod_payment_profiles WHERE id = ?').run(id).changes > 0;
+    const isDeleted = this.db.query('DELETE FROM mod_payment_profiles WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 }
 
@@ -806,6 +816,8 @@ export function createPaymentsModule(
         return { ...profile, hasStoredCard, hasSecurityCode };
       });
       const s = getStore();
+      s.onListChanged = () => ctx.listChanged?.('payments');
+      cardStore.onListChanged = s.onListChanged;
       const w = getWindows();
       /** Records what became of an order that was sent. One the shop does not have no longer counts. */
       const settleOrder = (windowId: string, state: 'confirmed' | 'cancelled' | 'approved', note: string): void => {

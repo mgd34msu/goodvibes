@@ -33,6 +33,10 @@ export interface Connection {
   readonly hold?: KeyHold | undefined;
   /** The names of models that were typed in, as the address takes them. */
   readonly models: readonly string[];
+  /** How many of its models are in the model picker; missing while none is known. */
+  readonly modelCount?: number | undefined;
+  /** `running` while its server is asked, after it was saved. Then why its list of models could not be read. */
+  readonly check?: 'running' | Pick<ConnectionCheck, 'problem' | 'needsKey'> | undefined;
   /** Why an entry written by hand can't be used. */
   readonly problem?: string | undefined;
 }
@@ -68,21 +72,25 @@ export interface ConnectionInput {
   readonly models?: readonly string[] | undefined;
 }
 
-export interface SavedConnection {
-  readonly connection: Connection;
-  readonly check: ConnectionCheck;
-}
-
 export interface ConnectionTest {
   readonly works: boolean;
   /** What was found out, in a sentence. */
   readonly message: string;
 }
 
+const countLine = (count: number): string => (count === 1 ? 'It has 1 model.' : `It has ${count} models.`);
+
 /** What a check found out, in a sentence or two. */
 export function connectionCheckLine({ models, problem, needsKey }: Pick<ConnectionCheck, 'models' | 'problem' | 'needsKey'>, typed: readonly string[] = []): string {
-  if (problem === undefined) return models.length === 1 ? 'It has 1 model.' : `It has ${models.length} models.`;
+  if (problem === undefined) return countLine(models.length);
   return needsKey || typed.length > 0 ? problem : `${problem} Type in the names of its models to use it.`;
+}
+
+/** What is known about the server and the models of a connection, for the place that shows it. Nothing when it was never asked. */
+export function connectionStateLine({ check, models, modelCount }: Connection): { readonly text: string; readonly isProblem: boolean } | undefined {
+  if (check === 'running') return { text: 'It is being checked…', isProblem: false };
+  if (check?.problem !== undefined) return { text: connectionCheckLine({ ...check, models: [] }, models), isProblem: true };
+  return modelCount ? { text: countLine(modelCount), isProblem: false } : undefined;
 }
 
 /** Names typed in a field, one per line or with commas between them. */

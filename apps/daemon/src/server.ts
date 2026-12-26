@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { existsSync, statSync, watch } from 'node:fs';
+import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -48,6 +48,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  removeUnfinishedFiles,
   setTrustedFolderCheck,
   StandInFolders,
   verifyHomeCustody,
@@ -141,6 +142,7 @@ import {
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
 import { NoRoomForCopyError } from './database-backup.ts';
+import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
@@ -163,6 +165,7 @@ import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -170,6 +173,7 @@ import { completeServiceEntry } from './service-entry.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { readPlan } from './whole-checkout.ts';
@@ -250,13 +254,20 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   }
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
+  const discoveryPath = join(dataDir, 'daemon.json');
   sweepStaleWebSocketOutboxes();
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
-    if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
+    if (!options.checkStartOnly) {
+      clearBackupLeftovers(dataDir);
+      // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
+      removeUnfinishedFiles(dataDir);
+      rmSync(discoveryPath, { force: true });
+      cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+    }
   }
   bootTimer.endPhase('lockMs');
 
@@ -326,6 +337,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       currentVersion: DAEMON_VERSION,
       targets: resolveDefaultRollbackTargets(options),
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
+      runningModules: () => runningModules(),
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
@@ -531,6 +543,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       }
     }
     policyRef = policy;
+    const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
+    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && hasOsContainment() && !isSandboxOff());
+    cleanupRefs.projectPlaces = projectPlaces;
     let judgmentRefreshChain: Promise<void> = Promise.resolve();
     const refreshJudgmentAndCalibration = (): Promise<void> => {
       const run = judgmentRefreshChain.then(async () => {
@@ -625,6 +640,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         },
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
+      onListChanged: (list) => {
+        if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list });
+      },
     });
     cleanupRefs.registry = registry;
 
@@ -687,7 +705,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     const pendingPhoneCommands = new Map<string, PendingPhoneCommandRecord>();
     cleanupRefs.pendingPhoneCommands = pendingPhoneCommands;
     const phoneCommandResults: PhoneCommandResultRecord[] = [];
-    const failedBootModules = new Map<string, string>();
+    const failedBootModules = new FailedModules(() => {
+      const failedModules = failedBootModules.list((id) => optInMap.get(id)?.manifest.name ?? id);
+      sink.setFailedModules(failedModules);
+      auth.broadcastCustomEvent({ type: 'settings.failed_modules', failedModules }, { adminOnly: true });
+    });
     const activePreviewTunnels = new Set<PreviewTunnelSession>();
     cleanupRefs.activePreviewTunnels = activePreviewTunnels;
     const activeTurnPowerReasons = new Map<string, string>();
@@ -740,6 +762,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      shareSignIns: {
+        restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
+        forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
+      },
       isUserPrincipalActive: (uid, ep, opts) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep, opts) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({
@@ -1064,6 +1090,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       if (key === 'permissions.mode' || key === 'autonomy.level' || key.startsWith('cloudflare.')) {
         auth.invalidateAuthCache();
       }
+      if (key === 'modules.enabled') bootRollback.noteRunningModules();
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {
@@ -1165,11 +1192,18 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
-    const connections = nativeDriver && new Connections(join(dataDir, 'providers.json'), secrets, nativeDriver, (id) =>
-      RESERVED_BUILTIN_PROVIDER_IDS.has(id)
-      || DriverIdSchema.safeParse(id).success
-      || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
-      || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id));
+    const connections = nativeDriver && new Connections({
+      path: join(dataDir, 'providers.json'),
+      secrets,
+      native: nativeDriver,
+      isTaken: (id) =>
+        RESERVED_BUILTIN_PROVIDER_IDS.has(id)
+        || DriverIdSchema.safeParse(id).success
+        || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
+        || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
+      onChanged: () => { if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true }); },
+      stopped: daemonShutdownAbort.signal,
+    });
     harnessProviderService.stopSessions = (driverId, { acpAgentId }) => programActivities.closeProgram({ driverId, acpAgentId });
     const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
     engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
@@ -1559,7 +1593,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBootTiming: bootTimer.snapshot,
       rpcBudgetMonitor: createDaemonRpcBudgetMonitor({ clockNow }),
       hasOsContainment,
-      isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment(),
+      isSandboxOff,
+      projectPlaces,
       secretValuesProvider,
       assertDriverAllowedByManagedPolicy,
       assertModuleAllowedByManagedPolicy,
@@ -1625,6 +1660,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
     // Only now is the list of ACP agents there.
     readDriverStatuses();
+    connections?.start();
 
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;
@@ -1874,8 +1910,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           : host;
     const httpUrl = `http://${connectableHost}:${actualPort}`;
     const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
-    const discoveryPath = join(dataDir, 'daemon.json');
-
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
@@ -1886,6 +1920,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     if (!options.checkStartOnly) {
       cleanupRefs.homeLock?.noteService('running');
       void sink.checkIntegrity();
+      if (cleanupRefs.writtenFolders) {
+        clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
+          console.warn(`[goodvibes-daemon] What an earlier start left half written is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
       if (isDaemonSupervised()) {
         completeServiceEntry().catch((err: unknown) => {
           console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
@@ -2030,6 +2069,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export {
+  completeSearchPath,
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,
   isStartCheck,

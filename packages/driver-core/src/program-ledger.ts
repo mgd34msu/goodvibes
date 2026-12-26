@@ -4,6 +4,7 @@
  */
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { unfinishedName } from '@goodvibes/sandbox';
 import { canReadProcesses, lookAt, type SeenProcess } from './processes.ts';
 import { endRemains, type ProgramIdentity } from './program-remains.ts';
 
@@ -34,7 +35,7 @@ async function writeRecord(folder: string, record: ProgramRecord): Promise<void>
   await mkdir(folder, { recursive: true, mode: 0o700 });
   const file = join(folder, `${record.pid}.json`);
   // Renamed when it is whole. A name that is not only digits is never read.
-  const unfinished = `${file}.${record.id}`;
+  const unfinished = join(folder, unfinishedName(`${record.pid}.json`));
   await writeFile(unfinished, JSON.stringify(record), { mode: 0o600 });
   await rename(unfinished, file);
 }

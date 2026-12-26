@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody } from '@goodvibes/contracts';
+import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -12,6 +12,9 @@ import {
   readBoundedTextStrict,
   requestUntilSilent,
   resolveSafeServiceDestination,
+  SILENCE_MS,
+  wasConnectionLost,
+  wasNeverSent,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -52,6 +55,32 @@ export interface HomeAssistantClientOptions {
 }
 
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+/** Nobody entered where Home Assistant is, or the token for it. */
+class NotConfiguredError extends Error {
+  constructor() {
+    super('Home Assistant URL and token are not configured');
+    this.name = 'NotConfiguredError';
+  }
+}
+
+/** For an action that Home Assistant takes long over. */
+export interface ActionWait {
+  /** Ends the waiting. What was begun goes on in Home Assistant. */
+  readonly signal?: AbortSignal | undefined;
+  /** Called when the action is not over at once, with the time since when it is waited for. */
+  readonly onWaiting?: ((since: number) => void) | undefined;
+}
+
+/** Home Assistant was given an action, and how that ended is not known here. It must not count as failed: it would be done again. */
+class OpenEndError extends Error {}
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Most actions are over before this, and need no word about waiting. */
+const SHOWN_AFTER_MS = 2_000;
+/** What a proxy in front of Home Assistant says when it got no answer from there, or gave up waiting for it. */
+const IN_BETWEEN_STATUS: ReadonlySet<number> = new Set([408, 502, 503, 504, 520, 521, 522, 523, 524]);
 
 const MAX_HA_RESPONSE_BYTES = 2 * 1024 * 1024;
 /** More than any reason why a request is refused. */
@@ -318,6 +347,14 @@ function assertSafeHaEntityId(val: string): string {
   return val;
 }
 
+/** Why Home Assistant refused a request, in its own words where it gives some. */
+async function refusalOf(resp: Response): Promise<Error> {
+  const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
+  return new Error(resp.status === 401
+    ? 'Home Assistant does not accept the access token. Enter a new one.'
+    : `Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
+}
+
 /** What the rooms template gives: each room's name with the entity_ids in it. */
 const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
 
@@ -470,7 +507,7 @@ export class HomeAssistantClient {
       || ((domain === 'homeassistant' || INDIRECT_HA_ENTITY_DOMAINS.has(domain)) && (service === 'reload' || service.startsWith('reload_')))
     ) {
       throw new Error(
-        `Refused dangerous Home Assistant service "${key}": RCE, Supervisor, backup, reload, and core lifecycle services are blocked unless explicitly allowlisted`,
+        `Refused dangerous Home Assistant service "${key}": actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked`,
       );
     }
     const isPhysicalSecurityCall =
@@ -666,7 +703,7 @@ export class HomeAssistantClient {
         rawToken = await this.lookupFirstEnvAsync(tokenKeys, 'token');
       }
     }
-    if (!rawUrl || !rawToken) throw new Error('Home Assistant URL and token are not configured');
+    if (!rawUrl || !rawToken) throw new NotConfiguredError();
     return {
       baseUrl: this.baseUrl ?? validateHaBaseUrl(rawUrl),
       token: validateResolvedHaToken(rawToken),
@@ -701,10 +738,13 @@ export class HomeAssistantClient {
       readonly method?: 'GET' | 'POST' | undefined;
       readonly headers: Record<string, string>;
       readonly body?: string | undefined;
+      /** Makes the request, for one that may stay without an answer for longer than a minute. */
+      readonly send?: ((request: (signal: AbortSignal) => Promise<Response>) => Promise<Response>) | undefined;
     },
     signal: AbortSignal,
     gen: number,
   ): Promise<Response> {
+    const send = init.send ?? ((request) => requestUntilSilent('Home Assistant', request, signal));
     this.assertRequestActive(signal, gen);
     const dest = await this.resolveDestination(baseUrl);
     this.assertRequestActive(signal, gen);
@@ -721,12 +761,13 @@ export class HomeAssistantClient {
     const safeBaseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
     const targetUrl = new URL(`${safeBaseUrl}${path}`);
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
-      const resp = await requestUntilSilent('Home Assistant', (untilSilent) => pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
+      const resp = await send((within) => pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
         method: init.method ?? 'GET',
         headers: init.headers,
         ...(init.body !== undefined ? { body: init.body } : {}),
-        signal: untilSilent,
-      }), signal);
+        signal: within,
+        isOpenEnded: init.send !== undefined,
+      }));
       this.assertRequestActive(signal, gen);
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
@@ -734,13 +775,13 @@ export class HomeAssistantClient {
       }
       return resp;
     }
-    const resp = await requestUntilSilent('Home Assistant', (untilSilent) => this.fetchImpl(targetUrl.toString(), {
+    const resp = await send((within) => this.fetchImpl(targetUrl.toString(), {
       ...(init.method ? { method: init.method } : {}),
       redirect: 'error',
       headers: init.headers,
-      signal: untilSilent,
+      signal: within,
       ...(init.body !== undefined ? { body: init.body } : {}),
-    }), signal);
+    }));
     this.assertRequestActive(signal, gen);
     return resp;
   }
@@ -755,8 +796,7 @@ export class HomeAssistantClient {
           headers: { authorization: `Bearer ${token}` },
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant states failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_STATES_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -786,8 +826,7 @@ export class HomeAssistantClient {
           throw new Error('reading them takes an access token of a Home Assistant administrator');
         }
         if (!resp.ok) {
-          const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
-          throw new Error(`Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
+          throw await refusalOf(resp);
         }
         const json = roomsIn(await readBoundedTextStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response'));
         this.assertRequestActive(signal, gen);
@@ -814,8 +853,7 @@ export class HomeAssistantClient {
           return null;
         }
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant state ${safeEntityId} failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -838,8 +876,7 @@ export class HomeAssistantClient {
           headers: { authorization: `Bearer ${token}` },
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant services failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -856,7 +893,7 @@ export class HomeAssistantClient {
     domain: string,
     service: string,
     data: Record<string, unknown> = {},
-    options?: {
+    options?: ActionWait & {
       readonly returnResponse?: boolean | undefined;
       readonly sessionId?: string | undefined;
       readonly ownerConfirmedPhysicalSecurity?: boolean | undefined;
@@ -864,57 +901,86 @@ export class HomeAssistantClient {
     sessionId?: string,
   ): Promise<unknown> {
     this.assertNotDisposed();
-    return this.withRequestSignal(async (signal, gen) => {
-      const { baseUrl, token } = await this.getConfigAsync();
-      this.assertRequestActive(signal, gen);
-      const d = assertSafeHaSlug(domain, 'domain');
-      const s = assertSafeHaSlug(service, 'service');
-      this.assertServicePermitted(d, s, data, options?.ownerConfirmedPhysicalSecurity);
-      const suffix = options?.returnResponse ? '?return_response' : '';
-      const sid = sessionId ?? options?.sessionId;
-      try {
-        const resp = await this.haRequest(baseUrl, `/api/services/${d}/${s}${suffix}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          body: JSON.stringify(data),
-        }, signal, gen);
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant service ${d}.${s} failed: HTTP ${resp.status}`);
-        }
-        const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
-        this.assertRequestActive(signal, gen);
-        this.recordResponseRead(sid, `${d}.${s}`, json);
-        return json;
-      } catch (err) {
-        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
-      }
-    });
+    const d = assertSafeHaSlug(domain, 'domain');
+    const s = assertSafeHaSlug(service, 'service');
+    this.assertServicePermitted(d, s, data, options?.ownerConfirmedPhysicalSecurity);
+    const answer = await this.act(`${d}.${s}`, `/api/services/${d}/${s}${options?.returnResponse ? '?return_response' : ''}`, data, options);
+    this.recordResponseRead(sessionId ?? options?.sessionId, `${d}.${s}`, answer);
+    return answer;
   }
 
   async fireEvent(eventType: string, eventData: Record<string, unknown> = {}, sessionId?: string): Promise<unknown> {
     this.assertNotDisposed();
-    return this.withRequestSignal(async (signal, gen) => {
+    const safeEventType = assertSafeHaSlug(eventType, 'event type');
+    this.assertEventPermitted(safeEventType);
+    const answer = await this.act(`The event ${safeEventType}`, `/api/events/${safeEventType}`, eventData);
+    this.recordResponseRead(sessionId, `event:${safeEventType}`, answer);
+    return answer;
+  }
+
+  /**
+   * Has Home Assistant do something. It answers only when that is over, for a script with pauses as late as those make
+   * it, and goes on with it when nobody listens any more. So the answer is waited for as long as Home Assistant is there,
+   * which it is asked once a minute.
+   */
+  private act(name: string, path: string, data: Record<string, unknown>, { signal: stop, onWaiting }: ActionWait = {}): Promise<unknown> {
+    return this.withRequestSignal(async (disposed, gen) => {
       const { baseUrl, token } = await this.getConfigAsync();
-      this.assertRequestActive(signal, gen);
-      const safeEventType = assertSafeHaSlug(eventType, 'event type');
-      this.assertEventPermitted(safeEventType);
+      const headers = { authorization: `Bearer ${token}` };
+      const over = new AbortController();
+      const signal = AbortSignal.any([disposed, over.signal, ...(stop ? [stop] : [])]);
+      const since = Date.now();
+      const shown = setTimeout(() => onWaiting?.(since), SHOWN_AFTER_MS);
+      let look: ReturnType<typeof setTimeout> | undefined;
+      let wasThere = false;
+      const lookLater = (): void => {
+        look = setTimeout(() => {
+          this.haRequest(baseUrl, '/api/', { headers }, signal, gen).then(async (resp) => {
+            await resp.body?.cancel().catch(() => {});
+            if (IN_BETWEEN_STATUS.has(resp.status)) throw new Error(`Home Assistant cannot be reached (HTTP ${resp.status})`);
+            wasThere = true;
+            lookLater();
+          }).catch((err: unknown) => over.abort(err));
+        }, SILENCE_MS);
+      };
+      const openEnd = (why: string, isStarted: boolean): Error => {
+        if (stop?.aborted) return new StoppedError(`Stopped waiting. ${name} was started and goes on in Home Assistant.`);
+        return new OpenEndError(`${isStarted ? `${name} was started, but its end is not known` : `It is not known whether ${name} was started`}: ${why.replace(/\.$/, '')}.`);
+      };
       try {
-        const resp = await this.haRequest(baseUrl, `/api/events/${safeEventType}`, {
+        const resp = await this.haRequest(baseUrl, path, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          body: JSON.stringify(eventData),
+          headers: { 'content-type': 'application/json', ...headers },
+          body: JSON.stringify(data),
+          send: async (request) => {
+            lookLater();
+            try {
+              return await request(signal);
+            } catch (err) {
+              throw wasNeverSent(err) ? err : openEnd(messageOf(err), wasThere || wasConnectionLost(err));
+            }
+          },
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant event ${safeEventType} failed: HTTP ${resp.status}`);
+          if (resp.status === 401) throw await refusalOf(resp);
+          const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
+          const why = `HTTP ${resp.status}${said ? `: ${said}` : ''}`;
+          if (IN_BETWEEN_STATUS.has(resp.status)) throw openEnd(why, wasThere || resp.status === 504 || resp.status === 524);
+          throw new Error(`${name} failed in Home Assistant: ${why}`);
         }
-        const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
-        this.assertRequestActive(signal, gen);
-        this.recordResponseRead(sessionId, `event:${safeEventType}`, json);
-        return json;
+        try {
+          return await readBoundedJsonStrict(resp, MAX_HA_STATES_BYTES, 'Home Assistant response');
+        } catch (err) {
+          throw new OpenEndError(`${name} is done, but what Home Assistant answered could not be read: ${messageOf(err).replace(/\.$/, '')}.`);
+        }
       } catch (err) {
-        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
+        if (err instanceof StoppedError) throw err;
+        const text = redactKnownValues(messageOf(err), [token]);
+        throw err instanceof OpenEndError ? new OpenEndError(text) : new Error(text);
+      } finally {
+        clearTimeout(shown);
+        clearTimeout(look);
+        over.abort();
       }
     });
   }
@@ -981,6 +1047,17 @@ function describeDevicesForAgent(
   };
 }
 
+/** What an action changed, and what it answered when that was asked for. */
+function describeAnswerForAgent(name: string, answer: unknown): string {
+  const { changed_states: changed = answer, service_response: response } = (Array.isArray(answer) ? {} : answer ?? {}) as { changed_states?: unknown; service_response?: unknown };
+  const states = Array.isArray(changed) ? changed.filter(isHomeAssistantState) : [];
+  return [
+    `${name} is done.${states.length > 0 ? ' It changed:' : ''}`,
+    ...states.map((s) => `- ${s.entity_id}: ${s.state}`),
+    ...(response !== undefined ? [JSON.stringify(response)] : Array.isArray(changed) ? [] : [JSON.stringify(answer)]),
+  ].join('\n');
+}
+
 export function createHomeAssistantModule(
   clientOrFactory: HomeAssistantClient | (() => HomeAssistantClient) = () => new HomeAssistantClient(),
   options?: {
@@ -1007,7 +1084,7 @@ export function createHomeAssistantModule(
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Inspect smart-home entity states and call Home Assistant services',
-      capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
+      capabilities: ['ha.configure', 'ha.states', 'ha.rooms', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
     },
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
@@ -1068,11 +1145,26 @@ export function createHomeAssistantModule(
       ctx.registerRpc({
         method: 'ha.states',
         riskClass: 'admin',
-        description: 'List Home Assistant entity states',
+        description: 'List Home Assistant entity states, and tell whether its address and token were entered at all',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           const sid = assertOwnerSession('ha.states', p?.sessionId);
-          return { states: await activeClient().listStates(sid) };
+          try {
+            return { states: await activeClient().listStates(sid), isConfigured: true };
+          } catch (err) {
+            if (err instanceof NotConfiguredError) return { states: [], isConfigured: false };
+            throw err;
+          }
+        },
+      });
+      ctx.registerRpc({
+        method: 'ha.rooms',
+        riskClass: 'admin',
+        description: 'Tell which room each Home Assistant entity is in, which takes the token of an administrator there',
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
+        handler: async (p) => {
+          const sid = assertOwnerSession('ha.rooms', p?.sessionId);
+          return { rooms: Object.fromEntries(await activeClient().listRooms(sid)) };
         },
       });
       ctx.registerRpc({
@@ -1107,7 +1199,7 @@ export function createHomeAssistantModule(
           ownerConfirmedPhysicalSecurity: z.boolean().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('ha.callService', p.sessionId);
           return {
             result: await activeClient().callService(
@@ -1117,6 +1209,7 @@ export function createHomeAssistantModule(
               {
                 returnResponse: p.returnResponse,
                 ownerConfirmedPhysicalSecurity: p.ownerConfirmedPhysicalSecurity,
+                signal: call?.signal,
               },
               sid,
             ),
@@ -1186,8 +1279,18 @@ export function createHomeAssistantModule(
           }
           const p = i as { domain: string; service: string; data?: Record<string, unknown>; returnResponse?: boolean };
           // LLM tool calls can never self-confirm physical-security actuation; only explicit allowlist or owner RPC can.
-          const res = await active.callService(p.domain, p.service, p.data ?? {}, { returnResponse: p.returnResponse }, toolCtx.sessionId);
-          return { output: JSON.stringify(res).slice(0, 1000), detail: `${p.domain}.${p.service}` };
+          const name = `${p.domain}.${p.service}`;
+          try {
+            const answer = await active.callService(p.domain, p.service, p.data ?? {}, {
+              returnResponse: p.returnResponse,
+              signal: toolCtx.signal,
+              onWaiting: (since) => toolCtx.onProgress?.('Waiting until Home Assistant is done', since),
+            }, toolCtx.sessionId);
+            return { output: describeAnswerForAgent(name, answer), detail: name };
+          } catch (err) {
+            if (!(err instanceof OpenEndError || err instanceof StoppedError)) throw err;
+            return { output: `${err.message} Look at the states with ha_list_states before you do it again.`, detail: name };
+          }
         },
       });
     },

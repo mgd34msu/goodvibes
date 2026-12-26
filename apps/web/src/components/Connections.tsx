@@ -1,12 +1,12 @@
 /** The proxies and model servers a person added: their list in the settings, and the form for one of them. */
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Pencil, PlugZap, Plus, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Pencil, PlugZap, Plus, Square, Trash2 } from 'lucide-react';
 import {
   checkConnection,
-  loadConnections,
   removeConnection,
   saveConnection,
   testConnection,
+  type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import {
@@ -15,6 +15,7 @@ import {
   connectionCheckLine,
   connectionKeyLine,
   connectionNameOf,
+  connectionStateLine,
   hasKeyFor,
   MAX_CONNECTION_NAME_CHARS,
   typedModels,
@@ -25,11 +26,13 @@ import {
   type ConnectionTest,
 } from '@goodvibes/contracts/connections';
 import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { AS_TYPED, COLUMN, Field, KeyField, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { programCallOf, SignInDialogFrame } from './ProgramSignIn.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 type Notify = (message: string, tone?: 'info' | 'success' | 'error') => void;
 
@@ -76,18 +79,21 @@ function ConnectionForm(props: {
   /** Missing for a new one. */
   readonly connection: Connection | undefined;
   readonly onNotify: Notify;
-  readonly onSaved: () => void;
   readonly onClose: () => void;
 }) {
-  const { client, onNotify, onSaved, onClose } = props;
+  const { client, onNotify, onClose } = props;
   const call = programCallOf(client);
   const [connection, setConnection] = useState(props.connection);
   const [draft, setDraft] = useState(() => draftOf(props.connection));
   const newest = useRef(draft);
   newest.current = draft;
-  const [check, setCheck] = useState<ConnectionCheck>();
-  const [saved, setSaved] = useState(false);
-  const [busy, setBusy] = useState<'check' | 'save'>();
+  /** What came of the last question to its server, here or after it was saved. */
+  const [check, setCheck] = useState<Omit<ConnectionCheck, 'address' | 'format'> | undefined>(() => (
+    typeof props.connection?.check === 'object' ? { ...props.connection.check, models: [] } : undefined
+  ));
+  const [isSaving, setSaving] = useState(false);
+  /** Reads the models now; aborting it stops that. */
+  const [reading, setReading] = useState<AbortController>();
   const [isLeaving, setLeaving] = useState(false);
   const isTyped = JSON.stringify(draft) !== JSON.stringify(draftOf(connection));
   const models = typedModels(draft.models);
@@ -99,15 +105,16 @@ function ConnectionForm(props: {
     : hasKey ? connection.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : undefined
     : 'Leave it empty if none is needed.';
 
-  /** Another one with every address, key or format: what comes of the one before is no longer of use. */
-  const asked = useRef(0);
+  const underWay = useRef(reading);
+  underWay.current = reading;
+  useEffect(() => () => underWay.current?.abort(), []);
   const change = (next: Partial<Draft>): void => {
     setDraft((now) => ({ ...now, ...next }));
-    setSaved(false);
     if (next.name !== undefined || next.models !== undefined) return;
-    asked.current += 1;
+    // With another address, key or format what comes of it is no longer of use.
+    reading?.abort();
+    setReading(undefined);
     setCheck(undefined);
-    setBusy((now) => (now === 'check' ? undefined : now));
   };
   const question = {
     ...(connection ? { id: connection.id } : {}),
@@ -119,49 +126,43 @@ function ConnectionForm(props: {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
   const read = async (): Promise<void> => {
-    const turn = asked.current;
-    setBusy('check');
+    const turn = new AbortController();
+    setReading(turn);
     try {
-      const found = await checkConnection(call, question);
-      if (asked.current !== turn) return;
+      const found = await checkConnection(call, question, turn.signal);
+      if (turn.signal.aborted) return;
       setCheck(found);
       if (hasKey && !isAtServerOf(found.address, draft.address)) setMovedTo(found.address);
       setDraft((now) => ({ ...now, address: found.address, format: found.format }));
-      setBusy(undefined);
     } catch (err) {
-      if (asked.current !== turn) return;
-      say(err);
-      setBusy(undefined);
+      if (!turn.signal.aborted) say(err);
+    } finally {
+      setReading((now) => (now === turn ? undefined : now));
     }
   };
   const save = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
-    const turn = asked.current;
-    setBusy('save');
+    reading?.abort();
+    setReading(undefined);
+    setSaving(true);
     try {
-      const { connection: kept, check: found } = await saveConnection(call, {
+      const kept = await saveConnection(call, {
         ...question,
         name: draft.name.trim() || connectionNameOf(draft.address),
         models,
       });
-      onSaved();
-      const isTypedOn = newest.current !== draft;
-      if (found.problem === undefined || models.length > 0) {
-        onNotify(`${kept.name} is saved. ${connectionCheckLine(found, models)}`, found.problem === undefined ? 'success' : 'info');
-        if (!isTypedOn) {
-          onClose();
-          return;
-        }
+      onNotify(`${kept.name} is saved.`, 'success');
+      if (newest.current === draft) {
+        onClose();
+        return;
       }
       setConnection(kept);
       // What was typed while it was saved stays, to be saved as well.
       setDraft((now) => typedSince(now, draft, draftOf(kept)));
-      if (asked.current === turn) setCheck(found);
-      setSaved(!isTypedOn);
     } catch (err) {
       say(err);
     } finally {
-      setBusy(undefined);
+      setSaving(false);
     }
   };
   const leave = (): void => { if (isTyped) setLeaving(true); else onClose(); };
@@ -181,9 +182,11 @@ function ConnectionForm(props: {
               value={draft.address}
               onChange={(event) => change({ address: event.target.value, ...(draft.isFormatChosen ? {} : { format: '' }) })}
             />
-            <button type="button" className="gv-btn" disabled={busy !== undefined || !draft.address.trim()} onClick={() => void read()}>
-              {busy === 'check' ? 'Reading…' : 'Read models'}
-            </button>
+            {reading ? (
+              <button type="button" className="gv-btn" onClick={() => { reading.abort(); setReading(undefined); }}>Stop</button>
+            ) : (
+              <button type="button" className="gv-btn" disabled={isSaving || !draft.address.trim()} onClick={() => void read()}>Read models</button>
+            )}
           </span>
         </Field>
         <KeyField
@@ -217,9 +220,9 @@ function ConnectionForm(props: {
             onChange={(event) => change({ name: event.target.value })}
           />
         </Field>
-        {check && (
-          <span role="status" style={check.problem === undefined ? { fontSize: 12 } : WARNING}>
-            {saved && 'Saved. '}{connectionCheckLine(check, models)}
+        {(reading || check) && (
+          <span role="status" style={reading || check?.problem === undefined ? { fontSize: 12 } : WARNING}>
+            {reading ? 'Reading its models…' : check && connectionCheckLine(check, models)}
           </span>
         )}
         {(check?.problem !== undefined || models.length > 0 || (connection?.models.length ?? 0) > 0) && (
@@ -234,9 +237,9 @@ function ConnectionForm(props: {
           </Field>
         )}
         <div className="gv-row-between">
-          <button type="button" className="gv-btn" onClick={leave}>{saved ? 'Close' : 'Cancel'}</button>
-          <button type="submit" className="gv-btn gv-btn-accent" disabled={busy !== undefined || !draft.address.trim() || (saved && !isTyped)}>
-            {busy === 'save' ? 'Saving…' : 'Save'}
+          <button type="button" className="gv-btn" onClick={leave}>Cancel</button>
+          <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || !draft.address.trim()}>
+            {isSaving ? 'Saving…' : 'Save'}
           </button>
         </div>
       </form>
@@ -253,54 +256,88 @@ function ConnectionForm(props: {
   );
 }
 
-export function Connections(props: { readonly client: GoodVibesClient; readonly onNotify: Notify; readonly onChanged: () => void }) {
-  const { client, onNotify, onChanged } = props;
+function ConnectionRow({ client, connection, onEdit, onRemove }: {
+  readonly client: GoodVibesClient;
+  readonly connection: Connection;
+  readonly onEdit: () => void;
+  readonly onRemove: () => void;
+}) {
+  const { id, name, address, format, problem, check } = connection;
+  /** A test that runs, or what the last one found out. */
+  const [test, setTest] = useState<AbortController | ConnectionTest>();
+  const underWay = useRef(test);
+  underWay.current = test;
+  const stop = (): void => {
+    if (underWay.current instanceof AbortController) underWay.current.abort();
+    setTest(undefined);
+  };
+  // It was changed, here or elsewhere: what a test says of it as it was no longer counts.
+  useEffect(() => { if (check === 'running') stop(); }, [check]);
+  useEffect(() => stop, []);
+  const begin = async (): Promise<void> => {
+    const turn = new AbortController();
+    setTest(turn);
+    let found: ConnectionTest | undefined;
+    try {
+      found = await testConnection(programCallOf(client), id, turn.signal);
+    } catch (err) {
+      if (!isStepUpCancelledError(err)) found = { works: false, message: errMsg(err) };
+    }
+    if (!turn.signal.aborted) setTest(found);
+  };
+  const isTesting = test instanceof AbortController;
+  const state = isTesting ? { text: 'Testing…', isProblem: false }
+    : test ? { text: test.message, isProblem: !test.works }
+    : connectionStateLine(connection);
+
+  return (
+    <div style={COLUMN}>
+      <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <div style={{ minWidth: 0, fontSize: 12 }}>
+          <strong>{name}</strong>
+          <div className="gv-mono" style={{ overflowWrap: 'anywhere' }}>{address}</div>
+          <div className="gv-muted">{CONNECTION_FORMAT_NAMES[format]} · {connectionKeyLine(connection)}</div>
+        </div>
+        <div className="gv-row-wrap">
+          {problem === undefined && (isTesting ? (
+            <button type="button" className="gv-btn" aria-label={`Stop the test of ${name}`} onClick={stop}><Square size={12} /> Stop</button>
+          ) : (
+            <button type="button" className="gv-btn" aria-label={`Test ${name}`} disabled={check === 'running'} onClick={() => void begin()}>
+              <PlugZap size={12} /> Test
+            </button>
+          ))}
+          <button type="button" className="gv-btn" aria-label={`Edit ${name}`} onClick={onEdit}><Pencil size={12} /> Edit</button>
+          <button type="button" className="gv-btn" aria-label={`Remove ${name}`} onClick={onRemove}><Trash2 size={12} /> Remove</button>
+        </div>
+      </div>
+      {problem && <span role="alert" style={WARNING}>Not used: {problem}</span>}
+      {state && <span role="status" style={state.isProblem ? WARNING : { fontSize: 12 }}>{state.text}</span>}
+    </div>
+  );
+}
+
+export function Connections(props: {
+  readonly client: GoodVibesClient;
+  readonly state: Pick<ClientRuntimeState, 'connection' | 'connectionChanges'>;
+  readonly onNotify: Notify;
+  readonly onChanged: () => void;
+}) {
+  const { client, state, onNotify, onChanged } = props;
   const [list, setList] = useState<ConnectionList>();
-  const [problem, setProblem] = useState<string>();
-  /** What the last test of a connection found out; nothing while it runs. */
-  const [tests, setTests] = useState<ReadonlyMap<string, ConnectionTest | undefined>>(new Map());
+  const { readings, read } = useReadings(client);
   const [edited, setEdited] = useState<Connection | 'new'>();
   const [removing, setRemoving] = useState<Connection>();
-  const shownClient = useRef<GoodVibesClient | undefined>(undefined);
+  useEffect(() => () => setList(undefined), [client]);
 
-  const read = useCallback(async (): Promise<void> => {
-    try {
-      const now = await loadConnections(programCallOf(client));
-      if (shownClient.current !== client) return;
-      setList(now);
-      setProblem(undefined);
-    } catch (err) {
-      if (shownClient.current === client) setProblem(errMsg(err));
-    }
-  }, [client]);
-  useEffect(() => {
-    shownClient.current = client;
-    setTests(new Map());
-    void read();
-    return () => { shownClient.current = undefined; };
-  }, [client, read]);
-
-  const changed = (): void => {
-    setTests(new Map());
-    onChanged();
-    void read();
-  };
-  const test = async ({ id }: Connection): Promise<void> => {
-    const show = (found: ConnectionTest | undefined): void => {
-      if (shownClient.current === client) setTests((known) => new Map(known).set(id, found));
-    };
-    show(undefined);
-    try {
-      show(await testConnection(programCallOf(client), id));
-    } catch (err) {
-      show({ works: false, message: errMsg(err) });
-    }
-  };
+  const load = (why?: WhyRead): Promise<void> => read<ConnectionList>('connections', 'providers.connections.list', {}, setList, why);
+  useReadingByItself(client, state.connection === 'connected', state.connectionChanges, (why) => {
+    void load(why);
+    if (why.isChanged) onChanged();
+  });
   const remove = async ({ id, name }: Connection): Promise<void> => {
     try {
       await removeConnection(programCallOf(client), id);
       onNotify(`${name} is removed.`, 'info');
-      changed();
     } catch (err) {
       if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
     }
@@ -316,40 +353,22 @@ export function Connections(props: { readonly client: GoodVibesClient; readonly 
         </button>
       </div>
       <span className="gv-muted" style={{ fontSize: 12 }}>Proxies and model servers of your own. Their models are in the model picker.</span>
-      {(problem ?? list?.problem) && <span role="alert" style={WARNING}>{problem ?? list?.problem}</span>}
-      {connections.map((connection) => {
-        const { id, name, address, format } = connection;
-        const found = tests.get(id);
-        const isTesting = tests.has(id) && !found;
-        return (
-          <div key={id} style={COLUMN}>
-            <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <div style={{ minWidth: 0, fontSize: 12 }}>
-                <strong>{name}</strong>
-                <div className="gv-mono" style={{ overflowWrap: 'anywhere' }}>{address}</div>
-                <div className="gv-muted">{CONNECTION_FORMAT_NAMES[format]} · {connectionKeyLine(connection)}</div>
-              </div>
-              <div className="gv-row-wrap">
-                {connection.problem === undefined && (
-                  <button type="button" className="gv-btn" aria-label={`Test ${name}`} disabled={isTesting} onClick={() => void test(connection)}>
-                    <PlugZap size={12} /> {isTesting ? 'Testing…' : 'Test'}
-                  </button>
-                )}
-                <button type="button" className="gv-btn" aria-label={`Edit ${name}`} onClick={() => setEdited(connection)}><Pencil size={12} /> Edit</button>
-                <button type="button" className="gv-btn" aria-label={`Remove ${name}`} onClick={() => setRemoving(connection)}><Trash2 size={12} /> Remove</button>
-              </div>
-            </div>
-            {connection.problem && <span role="alert" style={WARNING}>Not used: {connection.problem}</span>}
-            {found && <span role="status" style={found.works ? { fontSize: 12 } : WARNING}>{found.message}</span>}
-          </div>
-        );
-      })}
+      <ReadingLine reading={readings['connections']} what="Connections" onLoad={() => void load({ isByPerson: true })} />
+      {list?.problem && <span role="alert" style={WARNING}>{list.problem}</span>}
+      {connections.map((connection) => (
+        <ConnectionRow
+          key={connection.id}
+          client={client}
+          connection={connection}
+          onEdit={() => setEdited(connection)}
+          onRemove={() => setRemoving(connection)}
+        />
+      ))}
       {edited && (
         <ConnectionForm
           client={client}
           connection={edited === 'new' ? undefined : edited}
           onNotify={onNotify}
-          onSaved={changed}
           onClose={() => setEdited(undefined)}
         />
       )}

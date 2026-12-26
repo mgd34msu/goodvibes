@@ -3,8 +3,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { MAX_ATTACHMENT_BYTES, type ModuleToolRegistration, type RiskClass, type ToolOutput } from '@goodvibes/contracts';
-import { mediaTypeOf } from '@goodvibes/documents/pictures';
+import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
@@ -67,11 +66,12 @@ import {
 } from './multi-workspace.ts';
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
-import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
-import { noteOnPlace, readLargeFile, readTextPart, type LargeFilePlace } from './large-files.ts';
+import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
+import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { writeNewFile } from './new-file.ts';
 import { inspectSessionFile } from './session-files.ts';
-import { linesOfText, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, showLines, type ReadInput } from './text-lines.ts';
+import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
+import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
@@ -93,7 +93,8 @@ export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
-export { MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, showLines, type LineRange, type ReadInput, type SomeLines } from './text-lines.ts';
+export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
+export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -115,6 +116,7 @@ import {
   type OneUseSecretRefStore,
 } from './secret-ref-store.ts';
 export * from './secret-ref-store.ts';
+export { paceProgress } from './mcp/progress.ts';
 export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
 export * from './mcp/elicitation.ts';
@@ -209,14 +211,6 @@ export type AttachedFile = { readonly bytes: Buffer; readonly text?: string | un
 export const ATTACHMENT_PATH = 'attachment:';
 
 const attachedName = (path: string): string => path.slice(ATTACHMENT_PATH.length).replace(/^[^/]*\/(?=.)/, '');
-
-/** "12", "12-30" or "12-" */
-function pageRange(pages: string): ReadImage['pages'] {
-  const [, from, dash, to] = /^\s*(\d{1,7})\s*(?:([-–])\s*(\d{1,7})?)?\s*$/.exec(pages) ?? [];
-  const first = Number(from);
-  const last = to === undefined ? (dash ? undefined : first) : Number(to);
-  return first >= 1 && (last ?? first) >= first ? { first, last } : undefined;
-}
 
 /** A picture or another file a tool gave, for the conversation. */
 export interface ToolFile {
@@ -683,6 +677,9 @@ export function createBuiltinCoreTools(options?: {
 
   const throughLink = (label: string, action: string): string => `"${label}" traverses or targets a symbolic link; refusing to ${action} through symlinks.`;
 
+  /** Without the call to the system and the path it was made with. */
+  const notOpened = (label: string, err: unknown): string => `Unable to open "${label}": ${err instanceof Error ? err.message.replace(/, \w+ '[^]*'$/, '') : String(err)}`;
+
   /** `at` is where the file was found. A command can have put a link there since, or a folder on the way. */
   const readRegularFileNoFollowBounded = (
     at: PlaceOfFile,
@@ -704,7 +701,7 @@ export function createBuiltinCoreTools(options?: {
       if (code === 'EISDIR') {
         return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
       }
-      return { ok: false, reason: 'io', error: `Unable to open "${label}": ${err instanceof Error ? err.message : String(err)}` };
+      return { ok: false, reason: 'io', error: notOpened(label, err) };
     }
     try {
       const st = fstatSync(fd);
@@ -796,10 +793,6 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  /** Files that can be larger than a text. What is in them is told by their bytes. */
-  const MEDIA_ENDINGS = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|hei[cf]|avif|ico|pdf)$/i;
-  const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
-
   const writeRegularFileSafely = (
     workspaceOrCtx: string | MultiWorkspaceContextLike,
     rawPath: string,
@@ -854,36 +847,16 @@ export function createBuiltinCoreTools(options?: {
   };
 
   /** What `read` gives of a file it has opened. */
-  const readBytes = (input: ReadInput, bytes: Buffer, extracted?: string): ToolRunOutput => {
-    const mime = mediaTypeOf(bytes)
-      // Something can stand before the head of a PDF.
-      ?? (/\.pdf$/i.test(input.path) && bytes.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : undefined);
-    if (mime && input.pages !== undefined && mime !== 'application/pdf') {
-      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages.` };
-    }
-    if (mime) {
-      const pages = input.pages === undefined ? undefined : pageRange(input.pages);
-      if (input.pages !== undefined && !pages) return { ok: false, output: '', error: `"${input.pages}" is not a range of pages. Pass one like "12" or "12-30".` };
-      // The file goes beside the text, which would be flooded by it.
-      return {
-        ok: true,
-        output: `Attached ${mime} file "${input.path}" (${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`}) as structured multimodal input.`,
-        images: [{ mimeType: mime, dataBase64: bytes.toString('base64'), path: input.path, ...(pages ? { pages } : {}) }],
-        summary: `${input.path} (${mime}, ${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`})`,
-      };
-    }
-    return showLines(input, linesOfText(extracted ?? readableFileText(bytes), rangeOf(input)));
-  };
-
-  /** What `read` gives of a file that is too large to be opened as a whole. */
-  const readLarge = async (input: ReadInput, place: LargeFilePlace, signal: AbortSignal | undefined): Promise<ToolRunOutput> => {
-    const { start: first, column, end: last } = rangeOf(input);
-    const part = await readTextPart(place.file, { first, column, last, maxChars: MAX_READ_OUTPUT_CHARS }, signal);
-    if (part) return showLines(input, part, noteOnPlace(place));
-    const pages = input.pages === undefined ? undefined : pageRange(input.pages);
-    if (input.pages !== undefined && !pages) return { ok: false, output: '', error: `"${input.pages}" is not a range of pages. Pass one like "12" or "12-30".` };
-    return readLargeFile({ path: input.path, pages }, place, signal);
-  };
+  const readBytes = (input: ReadInput, bytes: Buffer, signal: AbortSignal, extracted?: string): Promise<ToolRunOutput> => showFile(input, {
+    head: bytes.subarray(0, HEAD_BYTES),
+    sizeBytes: bytes.byteLength,
+    fitsWhole: true,
+    whole: async () => bytes,
+    lines: async () => {
+      const text = extracted ?? textToShow(bytes);
+      return text === undefined ? undefined : linesOfText(text, rangeOf(input));
+    },
+  }, signal);
 
   /** What is in a folder, sorted, by its real path. The names of folders end with a slash. */
   const namesInFolder = async (realPath: string): Promise<string[]> => {
@@ -920,7 +893,7 @@ export function createBuiltinCoreTools(options?: {
   const readTool: CoreToolDefinition<ReadInput> = {
     name: 'read',
     riskClass: 'read',
-    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF (with optional range of pages) inside the workspace, or list the entries of a folder.',
+    description: 'Read a text file (with optional 1-based line range), the text of a Word, Excel or PowerPoint file (docx/xlsx/pptx), an image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or a PDF (with optional range of pages) inside the workspace, or list the entries of a folder.',
     inputSchema: z.object({
       path: z.string().min(1).describe(`Workspace-relative or workspace-contained file path, one in the temporary folder of your commands as they name it, or "${ATTACHMENT_PATH}<id>/<name>" as a message of this conversation names it`),
       startLine: z.number().int().positive().optional().describe('1-based starting line number, or entry of a folder'),
@@ -939,20 +912,28 @@ export function createBuiltinCoreTools(options?: {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
         const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
         if (!file) return { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
-        return 'file' in file ? readLarge(input, file, ctx.signal) : readBytes(input, file.bytes, file.text);
+        return 'file' in file
+          ? showFile(input, largeFile(file, rangeOf(input), ctx.signal), ctx.signal)
+          : readBytes(input, file.bytes, ctx.signal, file.text);
       }
-      const inspected = inspectReadPath(ctx, input.path);
-      if (!inspected.ok) {
-        if (inspected.reason === 'directory' && inspected.folder !== undefined) {
+      let inspected: ReturnType<typeof inspectReadPath>;
+      try {
+        inspected = inspectReadPath(ctx, input.path);
+        if (!inspected.ok && inspected.reason === 'directory' && inspected.folder !== undefined) {
           const entries = await namesInFolder(inspected.folder);
-          return showFolder(input, { ...linesOfText(entries.join('\n'), rangeOf(input)), total: entries.length });
+          const { start, column, end } = rangeOf(input);
+          return showFolder(input, { lines: fromColumn(entries.slice(start - 1, end), column), total: entries.length });
         }
-        return { ok: false, output: '', error: inspected.error };
+      } catch (err) {
+        if (!isNoAccessError(err)) throw err;
+        return { ok: false, output: '', error: notOpened(input.path, err) };
       }
-      const isNamedMedia = MEDIA_ENDINGS.test(inspected.fullPath);
-      const textRead = readRegularFileNoFollowBounded(inspected, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
-      if (textRead.ok) return readBytes(input, textRead.bytes);
-      return textRead.reason === 'too-large' ? readLarge(input, { file: inspected.realPath }, ctx.signal) : { ok: false, output: '', error: textRead.error };
+      if (!inspected.ok) return { ok: false, output: '', error: inspected.error };
+      const textRead = readRegularFileNoFollowBounded(inspected, wholeSize(input.path), input.path, 'read');
+      if (textRead.ok) return readBytes(input, textRead.bytes, ctx.signal);
+      return textRead.reason === 'too-large'
+        ? showFile(input, largeFile({ file: inspected.realPath }, rangeOf(input), ctx.signal), ctx.signal)
+        : { ok: false, output: '', error: textRead.error };
     },
   };
 
@@ -2740,6 +2721,7 @@ export class ToolRegistry {
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
           signal: ctx.signal,
+          onProgress: ctx.onProgress,
           ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),
         });
         return {

@@ -75,7 +75,7 @@ function KeptDictationRow({ one, client, language, onText, onNotify, onDesktopCh
       text = await attention.writeDown({ recordingId: id, language }).finally(attention.end);
     }
     if (text.trim()) onText(text.trim());
-    else onNotify('No speech detected', 'info');
+    else onNotify('No speech was heard', 'info');
     await discard();
   };
   const stop = async (): Promise<void> => {

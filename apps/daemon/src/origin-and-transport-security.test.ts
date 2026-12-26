@@ -5609,6 +5609,7 @@ describe('origin and transport security', () => {
         ['occasions.plans.list', {}],
         ['occasions.save', { title: 'Mom', month: 5, day: 10 }],
         ['ha.states', {}],
+        ['ha.rooms', {}],
         ['ha.getState', { entityId: 'light.kitchen' }],
         ['ha.listServices', {}],
         ['ha.callService', { domain: 'light', service: 'turn_on' }],

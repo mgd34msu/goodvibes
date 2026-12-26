@@ -844,6 +844,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
 
 /** The request ended with this error before anything of it can have arrived. */
 export function wasNeverSent(err: unknown): boolean {
+  if (err instanceof NoAnswerError && err.isLookup) return true;
   return err instanceof Error && 'code' in err && typeof err.code === 'string' && isNeverSentCode(err.code);
 }
 

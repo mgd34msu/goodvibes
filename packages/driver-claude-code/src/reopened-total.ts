@@ -42,6 +42,9 @@ export class ReopenedTotal {
   /** `null` when Claude Code does not say it. */
   private said: Frame | null | undefined;
   private first: { readonly cost: ReplyCost; readonly result: Frame; readonly total: number; readonly before: number | undefined } | undefined;
+  private readonly answer = Promise.withResolvers<void>();
+  /** Resolved once Claude Code has answered, or cannot any more. */
+  readonly isAnswered = this.answer.promise;
 
   /** The first result, which adds to the total asked for. `before` is the total of the last reply seen. */
   costOf(result: Frame, total: number, before: number | undefined): ReplyCost {
@@ -54,6 +57,7 @@ export class ReopenedTotal {
   answered(said: Frame | null): void {
     this.said = said;
     this.settle();
+    this.answer.resolve();
   }
 
   private settle(): void {

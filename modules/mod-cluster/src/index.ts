@@ -925,6 +925,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         'mod_cluster_secret_revisions',
         'mod_cluster_fencing_tokens',
         'mod_cluster_job_leases',
+        'mod_cluster_job_claims',
       ]);
       getService();
 

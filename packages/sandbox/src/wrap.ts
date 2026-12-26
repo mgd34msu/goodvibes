@@ -47,6 +47,7 @@ import {
 } from './paths.ts';
 import { withNamedGits } from './git-command.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
+import { assertLeadsWhereAdded } from './project-places.ts';
 import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
 import {
   hasActiveResourceLimits,
@@ -217,6 +218,10 @@ export function wrapContainedCommand(
     });
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
+    assertLeadsWhereAdded(options.cwd, realCwd, true);
+    for (const folder of [...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]) {
+      if (folder) assertLeadsWhereAdded(folder, resolveRealOrParent(folder), true);
+    }
     const rawHome = process.env['HOME']?.trim() || homedir();
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
     const productHomes = listGoodVibesProductHomes(realHome);

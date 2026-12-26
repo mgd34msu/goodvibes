@@ -179,21 +179,34 @@ export function discoverRecorderBackends(whichFn: (bin: string) => string | null
   return out;
 }
 
+const NO_RECORDER = 'No program that can record was found. Install one of pipewire, pulseaudio-utils, alsa-utils, ffmpeg and sox.';
+
+/** The program did not even start, so it has no words of its own that tell why. */
+function whyNotStarted(program: RecorderBackendKind, err: unknown, others: readonly RecorderBackendKind[]): string {
+  const isMissing = err instanceof Error && 'code' in err && err.code === 'ENOENT';
+  if (!isMissing) return `${program} could not be started: ${err instanceof Error ? err.message : String(err)}`;
+  if (others.length === 0) return NO_RECORDER;
+  return `${program} could not be started, because it is not on this computer. These are: ${others.join(', ')}.`;
+}
+
+/** Tells from what the program that records has written why there is no sound. */
 export function diagnoseRecorderFailure(stderr: string): RecorderFailureDiagnosis {
   const lower = stderr.toLowerCase();
-  if (/enoent|not found|no such file/.test(lower)) {
-    return { cause: 'backend_missing', summary: 'Audio recorder binary was not found on PATH (install pipewire, pulseaudio-utils, alsa-utils, ffmpeg, or sox).' };
+  // These programs don't write this themselves. It is how a program that is missing is told, which has "no such file" in it too
+  if (lower.includes('enoent')) return { cause: 'backend_missing', summary: NO_RECORDER };
+  // A microphone that isn't there is a file or a node to some of these programs
+  if (/no such (?:device|file|entity)|no target node|node not found|cannot find card|no audio|cannot open audio/.test(lower)) {
+    return { cause: 'device_missing', summary: 'No microphone was found' };
   }
+  if (lower.includes('not found')) return { cause: 'backend_missing', summary: NO_RECORDER };
   if (/permission denied|eacces|not authorized|microphone access/.test(lower)) {
-    return { cause: 'permission_denied', summary: 'Microphone capture permission was denied by the OS.' };
+    return { cause: 'permission_denied', summary: 'The system doesn\'t let GoodVibes use the microphone' };
   }
   if (/device or resource busy|ebusy|already in use/.test(lower)) {
-    return { cause: 'device_busy', summary: 'Audio capture device is currently locked by another process.' };
+    return { cause: 'device_busy', summary: 'Another program has the microphone' };
   }
-  if (/no such device|no audio|cannot open audio|node not found/.test(lower)) {
-    return { cause: 'device_missing', summary: 'No microphone capture device was detected or the configured device is unplugged.' };
-  }
-  return { cause: 'unknown', summary: 'Audio recorder exited unexpectedly.' };
+  const said = stderr.trim().split('\n').at(-1);
+  return { cause: 'unknown', summary: `The microphone could not be recorded${said ? `: ${said}` : ''}` };
 }
 
 export interface PushToTalkResult {
@@ -433,7 +446,7 @@ export class PushToTalkSession {
       const available = discover();
       const chosen = options?.backend ?? available[0]?.backend;
       if (!chosen) {
-        throw new Error('No local microphone capture backend found (install pw-record, parecord, arecord, ffmpeg, or sox).');
+        throw new Error(NO_RECORDER);
       }
       const spec = buildRecorderCommand(chosen, { sampleRate: this.sampleRate, device: options?.device });
       const spawnFn = this.options?.spawnProcess ?? spawnContainedProcess;
@@ -441,13 +454,18 @@ export class PushToTalkSession {
       if (resolvedCwd.ephemeral) {
         this.ephemeralCwd = resolvedCwd.cwd;
       }
-      this.child = spawnFn(spec.command, {
-        cwd: resolvedCwd.cwd,
-        env: buildAudioRecorderChildEnv(process.env),
-        sandboxPolicy: 'host',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
+      try {
+        this.child = spawnFn(spec.command, {
+          cwd: resolvedCwd.cwd,
+          env: buildAudioRecorderChildEnv(process.env),
+          sandboxPolicy: 'host',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+      } catch (err) {
+        const others = available.map((found) => found.backend).filter((backend) => backend !== chosen);
+        throw new Error(whyNotStarted(chosen, err, others), { cause: err });
+      }
 
       this.clearTimers();
       if (this.maxDurationMs !== undefined) {

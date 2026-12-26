@@ -1,0 +1,373 @@
+/**
+ * Files and folders on another computer, for the agent's tool for reading: the lines of a text are looked for there, and
+ * everything else is fetched in pieces and shown by the same functions as a file on this computer.
+ */
+import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
+import {
+  fromColumn,
+  HEAD_BYTES,
+  MAX_READ_OUTPUT_CHARS,
+  paceProgress,
+  rangeOf,
+  showFile,
+  showFolder,
+  wholeSize,
+  type ReadInput,
+  type ToolExecutionContext,
+  type ToolRunOutput,
+} from '@goodvibes/tools-core';
+
+const NOT_THERE = 'Use `glob` to locate the exact path in the workspace.';
+
+/** The part that runs on the other computer. Texts are decoded, cut and counted as `file-text.ts` and `large-files.ts` of the tools do it. */
+export const PYTHON_SSH_FILES = String.raw`
+PIECE = 1024 * 1024
+CONTROLS = re.compile(rb"[\x01-\x08\x0e-\x1a\x1c-\x1f]")
+UTF_16 = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}
+LINE_COUNTS = {}
+# The requests that read just now, and whether each of them was stopped
+READS = {}
+THIS_READ = threading.local()
+
+class NotRead(Exception):
+  pass
+
+def go_on_reading():
+  if READS.get(getattr(THIS_READ, "rid", None)):
+    raise NotRead("Stopped.")
+
+def why_not_read(path, err):
+  # In the words the tool has on the computer of the session.
+  name = '"' + str(path) + '"'
+  if err.errno == errno.ENOENT:
+    return "File not found: " + name + ". " + ${JSON.stringify(NOT_THERE)}
+  if err.errno == errno.ENOTDIR:
+    return name + " has a non-directory parent component."
+  if err.errno is not None:
+    return "Unable to open " + name + ": " + errno.errorcode.get(err.errno, "EIO") + ": " + os.strerror(err.errno).lower()
+  full = os.path.abspath(os.path.join(ROOT, str(path)))
+  if "\x00" in str(path) or is_prot_gv(full):
+    return str(err)
+  if not is_within_root(full):
+    return "Path " + name + ' escapes workspace root "' + ROOT + '"'
+  return name + " traverses or targets a symbolic link; refusing to read through symlinks."
+
+def text_of(data):
+  try:
+    return data.decode("utf-8")
+  except UnicodeDecodeError:
+    pass
+  if len(data) % 2 == 0 and data[:2] in UTF_16:
+    return data.decode(UTF_16[data[:2]], "surrogatepass")
+  text = data.decode("utf-8", "surrogateescape")
+  if re.search("[^\x00-\x7f\udc80-\udcff]", text):
+    return re.sub("[\udc80-\udcff]", "\ufffd", text)
+  if re.search("[\udc80-\udc9f]", text):
+    return data.decode("cp1252", "surrogateescape").translate({0xdc00 + odd: odd for odd in (0x81, 0x8d, 0x8f, 0x90, 0x9d)})
+  return data.decode("latin-1")
+
+def holds_text(data):
+  if b"\0" not in data or not CONTROLS.search(data) or (len(data) % 2 == 0 and data[:2] in UTF_16):
+    return True
+  try:
+    data.decode("utf-8")
+    return True
+  except UnicodeDecodeError:
+    return False
+
+def begins_as_text(head, is_all):
+  # Of a file that is too large to be looked at as a whole.
+  if head[:2] in UTF_16:
+    return "\0" not in head.decode(UTF_16[head[:2]], "replace")
+  if not is_all:
+    lead = len(head) - 1
+    while lead > len(head) - 4 and lead > 0 and head[lead] & 0xc0 == 0x80:
+      lead -= 1
+    if lead + (4 if head[lead] >= 0xf0 else 3 if head[lead] >= 0xe0 else 2 if head[lead] >= 0xc0 else 1) > len(head):
+      head = head[:lead]
+  if b"\0" in head:
+    return False
+  try:
+    head.decode("utf-8")
+    return True
+  except UnicodeDecodeError:
+    return not CONTROLS.search(head)
+
+def counted_as_there(text):
+  # Characters count as in JavaScript, which has two for some.
+  return re.sub("[\U00010000-\U0010ffff]", lambda one: chr(0xd7c0 + (ord(one.group()) >> 10)) + chr(0xdc00 + (ord(one.group()) & 0x3ff)), text)
+
+def lines_of_text(text, start, column, end, room):
+  total = text.count("\n") + 1
+  lines = []
+  if start <= total and start <= end:
+    for line in text.split("\n", start - 1)[-1].split("\n", end - start + 1)[:end - start + 1]:
+      line = counted_as_there(line)
+      lines.append((line if lines else line[column - 1:])[:room + 1])
+      room -= len(lines[-1]) + 1
+      if room < 0:
+        break
+  return lines, total
+
+def content_of(fd):
+  decoder = None
+  is_first = True
+  while True:
+    piece = os.read(fd, PIECE)
+    if not piece:
+      return
+    if is_first and piece[:2] in UTF_16:
+      decoder = codecs.getincrementaldecoder(UTF_16[piece[:2]])("replace")
+      piece = piece[2:]
+    is_first = False
+    yield decoder.decode(piece).encode("utf-8") if decoder else piece
+
+def text_pieces(fd):
+  # Whole lines, or a part of a line that is longer than a piece: the bytes, the number of the first line, how many line
+  # ends there are, and how many bytes of the first line came before.
+  line = 1
+  before = 0
+  rest = b""
+  for more in content_of(fd):
+    go_on_reading()
+    data = rest + more
+    size = data.rfind(b"\n") + 1
+    if size == 0 and len(data) >= PIECE:
+      size = len(data) - 1
+      while size > len(data) - 4 and data[size] & 0xc0 == 0x80:
+        size -= 1
+      if data[size] & 0xc0 == 0x80:
+        size = len(data) - 1
+    if size > 0:
+      piece = data[:size]
+      count = piece.count(b"\n")
+      yield piece, line, count, before
+      before = 0 if count else before + size
+      line += count
+    rest = data[size:]
+  if rest:
+    yield rest, line, 0, before
+
+def lines_of_file(fd, start, column, end, room):
+  st = os.fstat(fd)
+  if not begins_as_text(os.pread(fd, 65536, 0), st.st_size <= 65536):
+    return None, 0
+  key = state_of(st)
+  counted = LINE_COUNTS.get(key)
+  lines = []
+  chars = 0
+  skipped = column - 1
+  last = 1
+  ends_with_break = False
+  for data, line, count, before in text_pieces(fd):
+    if b"\0" in data:
+      return None, 0
+    last = line + count
+    ends_with_break = data.endswith(b"\n")
+    if last >= start and line <= end and chars <= room:
+      parts = text_of(data).split("\n")
+      if ends_with_break:
+        parts.pop()
+      for i in range(max(0, start - line), min(len(parts), end - line + 1)):
+        part = counted_as_there(parts[i])
+        if line + i == start:
+          rest = part[skipped:]
+          skipped -= len(part) - len(rest)
+          part = rest
+        part = part[:room + 1 - chars]
+        if i == 0 and before > 0 and lines:
+          lines[-1] += part
+        else:
+          lines.append(part)
+          chars += 1 if len(lines) > 1 else 0
+        chars += len(part)
+        if chars > room:
+          break
+    if counted is not None and (last > end or chars > room):
+      break
+  if counted is None:
+    counted = last - (1 if ends_with_break and last > 1 else 0)
+    if len(LINE_COUNTS) >= 256:
+      LINE_COUNTS.clear()
+    LINE_COUNTS[key] = counted
+  return [line[:-1] if line.endswith("\r") else line for line in lines], counted
+
+def state_of(st):
+  return " ".join(str(one) for one in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+
+def bytes_at(fd, start, length):
+  data = bytearray()
+  while len(data) < length:
+    more = os.pread(fd, length - len(data), start + len(data))
+    if not more:
+      break
+    data += more
+  return bytes(data)
+
+def encoded(data):
+  return base64.b64encode(data).decode("ascii")
+
+def read_folder(full, params):
+  with os.scandir(full) as found:
+    names = [os.fsencode(entry.name).decode("utf-8", "replace") + ("/" if entry.is_dir(follow_symlinks=False) else "") for entry in found]
+  names.sort(key=lambda name: name.encode("utf-16-be"))
+  return {"isFolder": True, "lines": names[int(params["startLine"]) - 1:int(params["endLine"])], "totalLines": len(names)}
+
+def read_path(full, given):
+  # A folder, some lines of a text, or a part of any file ("from", "length") as long as it is in the same state.
+  params = {"startLine": 1, "startColumn": 1, "endLine": 400, "maxChars": ${MAX_READ_OUTPUT_CHARS}, "wholeSize": ${wholeSize('')}, "length": 65536}
+  params.update(given)
+  if os.path.islink(full):
+    raise PermissionError("Refused symlink read")
+  if os.path.isdir(full):
+    return read_folder(full, params)
+  fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      raise NotRead('"' + params["path"] + '" is not a regular file.')
+    if params["path"].endswith("/"):
+      raise NotRead('"' + params["path"] + '" has a trailing slash on a non-directory path.')
+    if "from" in params:
+      data = b"" if state_of(st) != params["state"] else bytes_at(fd, int(params["from"]), int(params["length"]))
+      return {"data": encoded(data)} if state_of(os.fstat(fd)) == params["state"] else {"isChanged": True}
+    head = os.pread(fd, ${HEAD_BYTES}, 0)
+    if not params.get("asText") and (b"%PDF-" in head or (b"\0" in head and head[:2] not in UTF_16)):
+      # Most likely a picture, a document or a program, whose lines would be of no use.
+      return {"head": encoded(bytes_at(fd, 0, int(params["length"]))), "sizeBytes": st.st_size, "state": state_of(st)}
+    wanted = [int(params[name]) for name in ("startLine", "startColumn", "endLine", "maxChars")]
+    if st.st_size <= int(params["wholeSize"]):
+      data = bytes_at(fd, 0, int(params["wholeSize"]))
+      lines, total = lines_of_text(text_of(data), *wanted) if holds_text(data) else (None, 0)
+    else:
+      lines, total = lines_of_file(fd, *wanted)
+    return {"head": encoded(head), "sizeBytes": st.st_size, "state": state_of(st), "lines": lines, "totalLines": total}
+  finally:
+    os.close(fd)
+`.trim();
+
+/** So much is fetched at once, more the quicker it comes. The first piece of a file comes with the answer that says what it is. */
+const SMALLEST_PIECE = 64 * 1024;
+const LARGEST_PIECE = 1024 * 1024;
+const PIECES_AT_ONCE = 4;
+/** What was fetched last stays this long, as a document is often read in parts. */
+const KEPT_MS = 5 * 60_000;
+const MOST_TRIES = 3;
+
+interface FoundFile {
+  readonly isFolder?: false | undefined;
+  /** The first bytes in base64. */
+  readonly head: string;
+  readonly sizeBytes: number;
+  /** Another one as soon as the file is written to. */
+  readonly state: string;
+  /** Missing when they were not looked for, `null` when it holds no text. */
+  readonly lines?: readonly string[] | null | undefined;
+  readonly totalLines?: number | undefined;
+}
+
+interface FoundFolder {
+  readonly isFolder: true;
+  readonly lines: readonly string[];
+  readonly totalLines: number;
+}
+
+type ReadThere = (params: Record<string, unknown>, signal: AbortSignal | undefined) => Promise<unknown>;
+
+class ChangedFile extends Error {}
+
+/** All of a file, or a `ChangedFile` when it is written to meanwhile. */
+async function fetchFile(readThere: ReadThere, path: string, { head, sizeBytes, state }: FoundFile, onFetched: (count: number) => void, signal: AbortSignal | undefined): Promise<Buffer> {
+  const bytes = Buffer.allocUnsafe(sizeBytes);
+  let next = Math.min(bytes.write(head, 'base64'), sizeBytes);
+  let fetched = next;
+  let size = SMALLEST_PIECE;
+  const fetchPieces = async (): Promise<void> => {
+    while (next < sizeBytes) {
+      const from = next;
+      const length = Math.min(size, sizeBytes - from);
+      next += length;
+      const askedAt = performance.now();
+      const { data } = await readThere({ path, state, from, length }, signal) as { readonly data?: string | undefined };
+      if (data === undefined || Buffer.byteLength(data, 'base64') !== length) throw new ChangedFile();
+      bytes.write(data, from, 'base64');
+      const tookMs = performance.now() - askedAt;
+      size = tookMs < 200 ? Math.min(size * 2, LARGEST_PIECE) : tookMs > 500 ? Math.max(size / 2, SMALLEST_PIECE) : size;
+      fetched += length;
+      if (fetched < sizeBytes) onFetched(fetched);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: PIECES_AT_ONCE }, fetchPieces));
+    return bytes;
+  } finally {
+    // When one piece failed, the others need not come.
+    next = sizeBytes;
+  }
+}
+
+type RemoteReader = (input: ReadInput, ctx: Pick<ToolExecutionContext, 'signal' | 'onProgress'>) => Promise<ToolRunOutput>;
+
+/** `readThere` asks the program on the other computer, which `destination` names. */
+export function createRemoteReader(readThere: ReadThere, destination: string): RemoteReader {
+  let kept: { readonly key: string; readonly bytes: Buffer; readonly timer: ReturnType<typeof setTimeout> } | undefined;
+  const forget = (): void => {
+    clearTimeout(kept?.timer);
+    kept = undefined;
+  };
+  const keep = (key: string, bytes: Buffer): void => {
+    forget();
+    const timer = setTimeout(forget, KEPT_MS);
+    unrefTimer(timer);
+    kept = { key, bytes, timer };
+  };
+
+  const read: RemoteReader = async (input, { signal, onProgress }) => {
+    const { path } = input;
+    const range = rangeOf(input);
+    const params = {
+      path, startLine: range.start, startColumn: range.column, endLine: range.end, maxChars: MAX_READ_OUTPUT_CHARS, wholeSize: wholeSize(path), length: SMALLEST_PIECE,
+    };
+    for (let tries = 1; ; tries += 1) {
+      const found = await readThere(params, signal) as FoundFile | FoundFolder;
+      if (found.isFolder) return showFolder(input, { lines: fromColumn(found.lines, range.column), total: found.totalLines });
+      const { sizeBytes, state } = found;
+      let isChanged = false;
+      const whole = async (): Promise<Buffer> => {
+        const key = `${state} ${path}`;
+        if (kept?.key !== key) {
+          const progress = onProgress && paceProgress(onProgress);
+          const say = (count: number): void => progress?.said(`Fetched ${fileSizeText(count)} of ${fileSizeText(sizeBytes)} from ${destination}`);
+          try {
+            keep(key, await fetchFile(readThere, path, found, say, signal));
+          } catch (err) {
+            isChanged = err instanceof ChangedFile;
+            throw isChanged ? new Error(`It was written to on ${destination} each time it was fetched. Read it again when nothing writes to it any more.`) : err;
+          } finally {
+            progress?.end();
+          }
+        }
+        return kept!.bytes;
+      };
+      const shown = await showFile(input, {
+        head: Buffer.from(found.head, 'base64').subarray(0, HEAD_BYTES),
+        sizeBytes,
+        fitsWhole: sizeBytes <= wholeSize(path),
+        whole,
+        lines: async () => {
+          const { lines, totalLines = 0 } = found.lines === undefined ? await readThere({ ...params, asText: true }, signal) as FoundFile : found;
+          return lines ? { lines, total: totalLines } : undefined;
+        },
+      }, signal);
+      if (!isChanged || tries === MOST_TRIES) return shown;
+    }
+  };
+  return async (input, ctx) => {
+    try {
+      return await read(input, ctx);
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+}

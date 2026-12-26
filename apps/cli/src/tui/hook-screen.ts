@@ -30,8 +30,8 @@ const PROBLEM_HERE = 'Seconds are written as a number, such as 30.';
 
 const whatItDoes = ({ command, url, message }: ListedHook): string => command ?? url ?? message;
 
-class HookScreen extends PagesScreen<HookPage> {
-  readonly name = 'Lifecycle Hooks';
+export class HookScreen extends PagesScreen<HookPage> {
+  readonly name = 'Hooks';
   private draft: HookDraft = EMPTY_HOOK;
   private isMaking = false;
 
@@ -143,7 +143,7 @@ class HookScreen extends PagesScreen<HookPage> {
     return {
       title: run.name,
       lines: [{ text: `${runningHookText(run, Date.now())}, since ${new Date(run.startedAt).toLocaleTimeString()}` }],
-      rows: [{ id: 'stop', label: 'Stop it', isDanger: true, run: () => this.attempt(() => this.call('hooks.stop', { id: run.id })) }],
+      rows: [{ id: 'stop', label: 'Stop it', isDanger: true, decides: true, run: () => this.attempt(() => this.call('hooks.stop', { id: run.id })) }],
     };
   }
 

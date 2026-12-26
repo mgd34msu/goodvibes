@@ -128,10 +128,8 @@ function isCaptureUnavailableError(err: unknown): boolean {
   if (isRpcNotFound(err)) return true;
   const msg = errMsg(err).toLowerCase();
   return (
-    msg.includes('not found on path')
-    || msg.includes('backend_missing')
-    || msg.includes('no audio capture')
-    || msg.includes('no recorder backend')
+    msg.includes('no program that can record')
+    || msg.includes('could not be started')
     || msg.includes('no microphone')
     || msg.includes('enoent')
     || msg.includes('disabled')

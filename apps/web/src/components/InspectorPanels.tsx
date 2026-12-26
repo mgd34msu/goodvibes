@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   ExternalLink,
@@ -32,6 +32,7 @@ import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, r
 import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
   extractPreviewTargetPort,
@@ -1613,7 +1614,7 @@ export function InspectorPanels(props: {
                   className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
                   onClick={() => setActivePtyId(t.ptyId)}
                 >
-                  {t.label} {t.isNativePty ? '(PTY)' : ''}
+                  {t.label}
                 </button>
               ))}
             </div>
@@ -2063,8 +2064,8 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmKillPty !== null}
-        title="Kill Terminal Session?"
-        message={`Terminate terminal "${confirmKillPty?.label ?? ''}"? Any running process inside this PTY session will be terminated.`}
+        title="Kill Terminal?"
+        message={`Everything that runs in "${confirmKillPty?.label ?? ''}" ends with it.`}
         confirmLabel="Kill Terminal"
         danger
         onCancel={() => setConfirmKillPty(null)}

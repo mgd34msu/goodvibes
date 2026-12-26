@@ -1,4 +1,4 @@
-import { Suspense, lazy } from 'react';
+import { Suspense } from 'react';
 import {
   Download,
   FileCode2,
@@ -13,6 +13,7 @@ import type { ConnectionState } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import type { PluginStatusEntry } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
 import type { Destination } from './routes-and-cluster.ts';

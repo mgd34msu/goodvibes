@@ -141,8 +141,8 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   );
 
   return (
-    <div className="gv-card">
-      <div className="gv-row-between">
+    <div className="gv-card gv-first-on-phone">
+      <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
         <strong aria-live="polite">{stretch}{reading?.isShown ? ` (${events.length} event${events.length === 1 ? '' : 's'})` : ''}</strong>
         <div className="gv-row-wrap">
           <button type="button" className="gv-btn" aria-label="Month before" onClick={() => setMonthOffset((o) => o - 1)}>←</button>

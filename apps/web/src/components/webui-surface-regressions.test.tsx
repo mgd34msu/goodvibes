@@ -720,7 +720,7 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
       expect(text).toContain('bare-plugin');
 
       // L11: searching by provider name "groq" shows Groq's models, NOT previously selected Anthropic's models
-      const searchInput = findInputByPlaceholder(doc.body, 'Search 50+ providers');
+      const searchInput = findInputByPlaceholder(doc.body, 'Search providers and models');
       await act(async () => {
         fireInputChange(searchInput, 'groq');
         await flushMicrotasks();

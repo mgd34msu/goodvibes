@@ -159,6 +159,7 @@ import {
   keepSessionView,
   noteEntered,
   noteUnsent,
+  noteUnsentNow,
   restoreSessionView,
   setReplyDetails,
   showEndedCommand,
@@ -2767,7 +2768,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return {
       onQueued: () => noteEntered(tui, line, { isQueued: true }),
       isTakenBack: () => takenBack.has(line),
-      onBegun: (unanswered) => noteEntered(tui, line, { unanswered }),
+      onBegun: (unanswered) => {
+        noteEntered(tui, line, { unanswered });
+        return tui.files.soFar();
+      },
       onSent: () => noteEntered(tui, line, undefined),
       onFiles: (files) => {
         tui.sentFiles = files && { sessionId: line.sessionId, files };
@@ -3274,8 +3278,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
   const onSigterm = (): void => { tui.finishLoop?.(); };
   const onSighup = (): void => { restoreTtySync(); tui.finishLoop?.(); };
+  const writeDownNow = (): void => {
+    noteUnsentNow(tui);
+    typedHistory.finish();
+  };
   const onSigtstp = (): void => {
     restoreTtySync();
+    // Stopped in the middle of its turn, it would hold up the other windows.
+    writeDownNow();
     try { process.kill(process.pid, 'SIGSTOP'); } catch { /* ignore */ }
   };
   const onSigcont = (): void => {
@@ -3289,8 +3299,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const onProcessExit = (): void => {
     restoreTtySync();
     try {
-      noteUnsent(tui);
-      tui.live.end();
+      writeDownNow();
     } catch { /* what was written down before is there */ }
   };
 
@@ -3488,7 +3497,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('exit', onProcessExit);
     tui.compositor.leave();
     const kept = keepAllUnsent(tui);
-    typedHistory.save();
+    typedHistory.finish();
     tui.lines.close();
     for (const { stop } of tui.typedCommands.values()) stop();
     await tui.lines.settled();

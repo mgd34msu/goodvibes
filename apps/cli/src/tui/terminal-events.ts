@@ -1722,7 +1722,7 @@ export function handleDaemonEvent(
         actions.renderNow();
       }
     }
-    forgetDraft(tui, deletedId);
+    void forgetDraft(tui, deletedId);
     return;
   }
 

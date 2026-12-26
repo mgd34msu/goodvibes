@@ -231,7 +231,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Another thread for what may take long, searches and waiting for the disk, so that it holds up nobody who opens a conversation. */
   private readonly longWorker: SqliteReadWorkerClient | null;
   private lastLongJob: Promise<unknown> = Promise.resolve();
-  /** One more for the check, which reads the whole database. */
+  /** And one that reads the whole file, which takes a minute for a few GB. */
   private readonly checkWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly fanoutQueue: EventEnvelope[] = [];
@@ -313,13 +313,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.isToBeChecked = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
     this.bumpRuntimeEpoch();
     this.initFts5();
-    const hasThreads = dbPath !== ':memory:' && this.journalMode === 'wal';
-    this.readWorker = hasThreads ? new SqliteReadWorkerClient(dbPath) : null;
-    this.checkWorker = hasThreads ? new SqliteReadWorkerClient(dbPath) : null;
-    // Without a log nothing can be written while another thread reads the file, so there the start waits for it.
-    if (this.isToBeChecked && !hasThreads) this.noteCheck(quickCheck(this.db));
-    const longWorker = hasThreads ? new SqliteReadWorkerClient(dbPath) : null;
+    const isRead = dbPath !== ':memory:' && this.journalMode === 'wal';
+    this.readWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    const longWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
     this.longWorker = longWorker;
+    this.checkWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    // Without a log nothing can be written while another thread reads the file, so there the start waits for it.
+    if (this.isToBeChecked && !isRead) this.noteCheck(quickCheck(this.db));
     this.stepwise = new StepwiseWrites(this.db, () => this.closed, longWorker && {
       syncLog: () => this.inTurn(longWorker, (worker) => worker.syncLog()),
       checkpoint: () => this.inTurn(longWorker, (worker) => worker.checkpoint()),

@@ -1052,6 +1052,17 @@ export function populateOptInCatalog(deps: {
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
+    onCalendarChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'calendar.updated' }, { adminOnly: true });
+    },
+    onOccasionsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
+    },
+    whenStarted: () => daemonCtx.whenToolsReady([]),
+    onSecretChanged: (listener) => {
+      live.secretListeners.add(listener);
+      return () => live.secretListeners.delete(listener);
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
@@ -1224,6 +1235,7 @@ export async function registerCoreAndBuiltinModules(deps: {
   await registry.register(coreModule);
   await registry.register(createSecretsModule(secrets, {
     onChange: (changedKey) => {
+      for (const listener of live.secretListeners) listener(changedKey);
       daemonCtx.execution?.onSecretChanged(changedKey);
       const syncEval = buildJevEvaluator();
       policy.setJevEvaluator(syncEval);

@@ -131,6 +131,18 @@ const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKE
 const LISTENS_WITH: Readonly<Record<string, ChannelKind>> = {
   TELEGRAM_BOT_TOKEN: 'telegram', SLACK_APP_TOKEN: 'slack', DISCORD_BOT_TOKEN: 'discord', NTFY_ACCESS_TOKEN: 'ntfy', NTFY_SERVER_URL: 'ntfy',
 };
+
+interface WhichReviews {
+  readonly state?: DelegatedReviewState | undefined;
+  readonly channelId?: string | undefined;
+  /** Only those of a backup, or only those of unknown senders. */
+  readonly isFromBackup?: boolean | undefined;
+}
+
+const reviewOf = ({ id, record }: ReturnType<WaitingMessages['undecided']>[number]): DelegatedReviewRecord => ({
+  id, channelId: record.channelId, sender: record.sender, content: record.content, state: 'pending', createdAt: record.receivedAt, isFromBackup: true,
+});
+
 /** What else says whether a channel has the secrets it needs. */
 const OTHER_CHANNEL_SECRETS = new Set(['SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET', 'slack.signingSecret']);
 const SLACK_ALLOWED_EVENT_TYPES = new Set(['message', 'app_mention']);
@@ -1165,11 +1177,30 @@ export class ChannelManager implements MessageTaker {
   /** What had arrived when GoodVibes ended, and no session had yet. */
   private bringWaiting(): void {
     for (const { id, channelId, message } of this.waiting.list()) {
+      if (message.isFromBackup) {
+        if ('taken' in message) continue;
+        const { arrived } = message;
+        const profile = this.channelAt(arrived.place);
+        // One for a chat that only another machine has set up is asked for there.
+        this.db.transaction(() => {
+          if (profile && this.accepts({ ...arrived, id: arrived.id ?? '' })) this.keepFromBackup(profile, arrived);
+          this.waiting.remove(id);
+        })();
+        continue;
+      }
       const isGone = channelId !== undefined && this.readableProfile(channelId)?.enabled !== true;
       if (isGone) this.waiting.remove(id);
       else if ('taken' in message) this.handOver(id, message.taken);
       else this.pass(message.arrived, channelId, id).catch(() => { /* a repeat, or it stays for the next start */ });
     }
+  }
+
+  /** A message that had arrived when a backup was made. It may have been answered since, so the user decides on it. */
+  private keepFromBackup(profile: ChannelProfile, { id, ...message }: ReceivedMessage): void {
+    if (id !== undefined && !this.dedup.claim(`${profile.id}:${id}`)) return;
+    const code = needsKnownAccount(profile.kind, profile.target) ? accountCodeIn(message.content) : undefined;
+    if (code !== undefined) this.addAccountByCode(profile, code, message.sender);
+    else this.waiting.add(profile.id, { taken: this.store(profile, message, `chm_${randomUUID()}`), isFromBackup: true });
   }
 
   /** It stays among the waiting ones until its session has it; the rejection says that GoodVibes ends before that. */
@@ -1568,6 +1599,8 @@ export class ChannelManager implements MessageTaker {
     if (!updRaw || typeof updRaw !== 'object' || Array.isArray(updRaw)) return true;
     const upd = updRaw as {
       update_id?: number;
+      /** It came here in a backup, see `keepFromBackup`. */
+      isFromBackup?: boolean;
       message?: {
         chat?: { id?: number | string; type?: string } | null;
         from?: { id?: number | string; is_bot?: boolean; username?: string; first_name?: string } | null;
@@ -1595,7 +1628,7 @@ export class ChannelManager implements MessageTaker {
       && fromId === chatId;
     const externalMessageId = typeof upd.update_id === 'number' ? `tg_${upd.update_id}` : undefined;
     const listenerSessionId = target === polled ? sessionId || undefined : undefined;
-    const isShared = externalMessageId !== undefined && sharing?.isShared(place) === true;
+    const isShared = externalMessageId !== undefined && !upd.isFromBackup && sharing?.isShared(place) === true;
     const isAnswered = isShared && await sharing!.settle({
       place, id: externalMessageId, sender, content: msg.text, isGroup: isGroupChat, isDirect: isPrivateOwnerDm, sessionId: listenerSessionId,
     });
@@ -1608,6 +1641,9 @@ export class ChannelManager implements MessageTaker {
         this.delegatedReviews.enqueue({ channelId: holder.id, sender, content: msg.text });
         this.onChanged?.();
       }
+    } else if (upd.isFromBackup) {
+      this.keepFromBackup(target, { place, id: externalMessageId, sender, content: msg.text });
+      this.onChanged?.();
     } else if (!isShared) {
       const takenByPayments = isPrivateOwnerDm && await this.offerReply(msg.text, false);
       if (!isCurrent()) return false;
@@ -1706,10 +1742,30 @@ export class ChannelManager implements MessageTaker {
     return verifyWhatsAppChallenge({ mode, token, challenge, expectedVerifyToken: expected });
   }
 
-  /** List quarantined delegated Telegram reviews, recording exposure and taint when read by a verified session. */
-  listDelegatedReviews(state?: DelegatedReviewState, sessionId?: string, channelId?: string, limit?: number, offset?: number): DelegatedReviewRecord[] {
+  private reviewsFromBackup({ state = 'pending', channelId, isFromBackup = true }: WhichReviews): DelegatedReviewRecord[] {
+    return state === 'pending' && isFromBackup ? this.waiting.undecided(channelId).map(reviewOf) : [];
+  }
+
+  countDelegatedReviews(which: WhichReviews): number {
+    const ofUnknown = which.isFromBackup === true ? 0 : this.delegatedReviews.count(which.state, which.channelId);
+    return this.reviewsFromBackup(which).length + ofUnknown;
+  }
+
+  /**
+   * What waits for the user's decision: messages of a backup that no session had, and what unknown senders wrote on
+   * Telegram. Those of unknown senders mark the verified session that reads them.
+   */
+  listDelegatedReviews(
+    state?: DelegatedReviewState,
+    sessionId?: string,
+    { limit = 100, offset = 0, ...which }: Omit<WhichReviews, 'state'> & { readonly limit?: number | undefined; readonly offset?: number | undefined } = {},
+  ): DelegatedReviewRecord[] {
     const cleanSessionId = sessionId?.trim() || this.options?.resolveCallerSessionId?.()?.trim() || undefined;
-    const reviews = this.delegatedReviews.list(state, channelId, limit, offset);
+    const allFromBackup = this.reviewsFromBackup({ ...which, state });
+    const fromBackup = allFromBackup.slice(offset, offset + limit);
+    const reviews = which.isFromBackup === true || fromBackup.length === limit
+      ? []
+      : this.delegatedReviews.list(state, which.channelId, limit - fromBackup.length, Math.max(0, offset - allFromBackup.length));
     if (reviews.length > 0 && cleanSessionId && this.isVerifiedSession(cleanSessionId)) {
       for (const r of reviews) {
         const source = `${r.channelId}:${r.sender}`;
@@ -1717,7 +1773,7 @@ export class ChannelManager implements MessageTaker {
         this.options?.taintLedger?.recordRead(cleanSessionId, 'channel:telegram-delegated', source, `${r.sender}\n${r.content}`);
       }
     }
-    return reviews;
+    return [...fromBackup, ...reviews];
   }
 
   /** Resolve a quarantined delegated Telegram message; when approved, immediately dispatches it into `receiveInbound`. */
@@ -1727,6 +1783,7 @@ export class ChannelManager implements MessageTaker {
     sessionId?: string,
   ): { readonly review: ReturnType<DelegatedTelegramReviewQueue['resolve']>; readonly dispatched?: ChannelInboundMessage | undefined } {
     const cleanSessionId = sessionId?.trim() || undefined;
+    if (this.waiting.hasName(id)) return this.resolveFromBackup(id, decision, cleanSessionId);
     if (decision === 'approved') {
       const pending = this.delegatedReviews.get(id);
       if (!pending || pending.state !== 'pending') {
@@ -1750,6 +1807,25 @@ export class ChannelManager implements MessageTaker {
       return { review, dispatched };
     }
     return { review };
+  }
+
+  /** What the user himself had written goes to the agent as it would have when it arrived. */
+  private resolveFromBackup(
+    id: string,
+    decision: 'approved' | 'denied',
+    sessionId: string | undefined,
+  ): { readonly review: DelegatedReviewRecord; readonly dispatched?: ChannelInboundMessage | undefined } {
+    const waiting = this.waiting.undecided().find((message) => message.id === id);
+    const profile = waiting && this.getRawProfile(waiting.record.channelId);
+    if (decision === 'approved' && profile?.enabled === false) throw new Error(`Channel "${profile.label}" is disabled`);
+    const waitingId = this.waiting.decide(id, decision === 'approved');
+    if (!waiting || waitingId === undefined) throw new Error('This message was already approved or rejected.');
+    this.onChanged?.();
+    const review = { ...reviewOf(waiting), state: decision, resolvedAt: Date.now() };
+    if (decision === 'denied') return { review };
+    const dispatched = { ...waiting.record, ...(sessionId ? { sessionId } : {}) };
+    this.handOver(waitingId, dispatched);
+    return { review, dispatched };
   }
 
   /** Start a background Telegram polling loop for an enabled Telegram channel profile. */
@@ -2425,6 +2501,14 @@ export class ChannelManager implements MessageTaker {
     return resp;
   }
 
+  /** Puts a text that is not sent by itself among those that did not arrive, where the user can send it again. */
+  keepUndelivered(channelId: string, text: string, errorReason: string): void {
+    const target = this.getRawProfile(channelId)?.target;
+    if (target === undefined) return;
+    this.dlq.enqueue({ channelId, maskedTarget: maskChannelTarget(target, extractTargetSecrets(target)), rawTarget: target, text, errorReason });
+    this.onChanged?.();
+  }
+
   send(channelId: string, text: string, opts?: SendOptions): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
     const sent = this.sendText(channelId, text, opts);
     const settled = sent.then(() => {}, () => {}).then(() => { this.sending.delete(settled); });
@@ -3081,10 +3165,11 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.delegated.list',
         riskClass: 'admin',
-        description: 'List quarantined third-party delegated Telegram messages awaiting owner review, of all channels or of one, newest first, and how many there are',
+        description: 'List quarantined third-party delegated Telegram messages awaiting owner review and unanswered messages of an imported backup, of all channels or of one, newest first, and how many there are',
         inputSchema: z.object({
           state: z.enum(['pending', 'approved', 'denied']).optional(),
           channelId: z.string().min(1).optional(),
+          isFromBackup: z.boolean().optional(),
           sessionId: z.string().trim().min(1).optional(),
           limit: z.number().int().min(1).max(1_000).optional(),
           offset: z.number().int().min(0).optional(),
@@ -3093,8 +3178,8 @@ export function createChannelsModule(
           const cleanSessionId = assertOwnerSession('channels.delegated.list', p?.sessionId);
           const manager = getManager();
           return {
-            reviews: manager.listDelegatedReviews(p?.state, cleanSessionId, p?.channelId, p?.limit, p?.offset),
-            total: manager.delegatedReviews.count(p?.state, p?.channelId),
+            reviews: manager.listDelegatedReviews(p?.state, cleanSessionId, p),
+            total: manager.countDelegatedReviews(p ?? {}),
           };
         },
       });

@@ -59,6 +59,7 @@ import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
 import { ComposerBuffer, createPasteBurstGuard, unfoldPastes, type ComposerDraft } from './composer.ts';
+import { DraftImages, withoutImages } from './draft-images.ts';
 import {
   renderTurnFailureLines,
   renderUserMessageCard,
@@ -625,6 +626,7 @@ export interface TuiSessionState {
   kbSelCursor: { row: number; col: number } | null;
   readonly bookmarks: BookmarkStore;
   readonly foldStore: WorkTreeFoldStore;
+  readonly draftImages: DraftImages;
   readonly workTreeFocus: WorkTreeFocusController;
   /** The reply being written, by its message. */
   replyId: string | null;
@@ -958,6 +960,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     kbSelCursor: null,
     bookmarks,
     foldStore,
+    draftImages: new DraftImages(join(dataDir, 'unsent-images')),
     workTreeFocus,
     replyId: null,
     agentRuns: new Map(),
@@ -1133,25 +1136,27 @@ export function persistSessionFolds(s: TuiSessionState, sessionId: string): void
   try { s.foldStore.saveForSession(sessionId, folds); } catch { /* ignore */ }
 }
 
+const NOTHING_WRITTEN: ComposerDraft = { text: '', cursor: 0, pasteBlocks: [] };
+
 const draftText = ({ text, pasteBlocks }: ComposerDraft): string =>
   unfoldPastes(text, new Map(pasteBlocks.map((block) => [block.token, block])));
-const withoutImages = (text: string): string => text.replace(/\[Image #\d+\] ?/g, '');
 /** The message that goes out when `line` is entered. */
 const messageOf = (line: string): string => (/^\s*\/steer\s/i.test(line) ? line.trim().split(/\s+/).slice(1).join(' ') : line.trim());
 
 /** Keep what is being written in a session, also for when the app starts again. */
 export function keepDraft(s: TuiSessionState, sessionId: string, draft: ComposerDraft, scroll = s.foldStore.loadView(sessionId).scroll): void {
   s.drafts.set(sessionId, draft);
-  const written = draftText(draft);
-  // Pasted images only stay while the app runs.
-  const text = withoutImages(written);
+  const text = draftText(draft);
   const hasSecret = redactCommandLineForHistory(text, s.slashMap) !== text;
   try {
     s.foldStore.saveView(sessionId, {
       scroll,
-      ...(hasSecret ? {} : { draft: text, unanswered: unansweredMessage(s.client, sessionId, messageOf(written)) }),
+      ...(hasSecret ? {} : { draft: text, unanswered: unansweredMessage(s.client, sessionId, messageOf(text)) }),
     });
   } catch { /* the session opens at its end instead */ }
+  try {
+    s.draftImages.save(sessionId, hasSecret ? NOTHING_WRITTEN : draft, () => s.foldStore.sessionIds());
+  } catch { /* the text comes back without its images */ }
 }
 
 /** Remember how far the session on screen is scrolled and what is being written in it. */
@@ -1163,7 +1168,7 @@ export function keepSessionView(s: TuiSessionState): void {
 export function restoreSessionView(s: TuiSessionState): void {
   const { scroll = 0, draft = '', unanswered } = s.foldStore.loadView(s.activeSessionId);
   s.compositor.setScrollOffset(scroll);
-  s.composer.setDraft(s.drafts.get(s.activeSessionId) ?? { text: draft, cursor: draft.length, pasteBlocks: [] });
+  s.composer.setDraft(s.drafts.get(s.activeSessionId) ?? s.draftImages.load(s.activeSessionId, draft));
   if (unanswered) rememberUnanswered(s.client, s.activeSessionId, unanswered);
   dropArrivedDrafts(s);
 }
@@ -1173,9 +1178,8 @@ export function dropArrivedDrafts(s: TuiSessionState): void {
   for (const { sessionId, text } of arrivedMessages(s.client)) {
     const draft = sessionId === s.activeSessionId ? s.composer.getDraft() : s.drafts.get(sessionId);
     if (!draft || withoutImages(messageOf(draftText(draft))).trim() !== withoutImages(text).trim()) continue;
-    const empty: ComposerDraft = { text: '', cursor: 0, pasteBlocks: [] };
-    if (sessionId === s.activeSessionId) s.composer.setDraft(empty);
-    keepDraft(s, sessionId, empty);
+    if (sessionId === s.activeSessionId) s.composer.setDraft(NOTHING_WRITTEN);
+    keepDraft(s, sessionId, NOTHING_WRITTEN);
   }
 }
 

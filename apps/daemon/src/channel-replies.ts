@@ -97,8 +97,42 @@ export class ChannelReplies {
   /** The channels are there, at the start or turned on again: what waits for them is sent. */
   sendWaiting(): void {
     if (!this.hasStarted) return;
-    const waiting = this.sink.db.query<{ channelId: string }, []>('SELECT DISTINCT channel_id AS channelId FROM daemon_channel_texts').all();
+    this.keepTextsOfBackup();
+    const waiting = this.sink.db.query<{ channelId: string }, []>('SELECT DISTINCT channel_id AS channelId FROM daemon_channel_texts WHERE from_backup = 0').all();
     for (const { channelId } of waiting) this.sendTexts(channelId);
+  }
+
+  /** The texts a backup brought here may have arrived since: they are kept where the user can send them again. */
+  private keepTextsOfBackup(): void {
+    const { channelManager } = this.live;
+    const texts = this.sink.db.query<WaitingText, []>(`
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
+      FROM daemon_channel_texts WHERE from_backup = 1 ORDER BY id
+    `).all();
+    for (const { id, channelId, sessionId, text } of texts) {
+      const isPlugin = channelId.startsWith(PLUGIN);
+      if (!isPlugin && !channelManager) continue;
+      this.sink.db.transaction(() => {
+        if (!isPlugin) {
+          const limit = this.limitOf(channelId);
+          for (let [part, rest] = split(text, limit); part; [part, rest] = split(rest, limit)) {
+            channelManager?.keepUndelivered(channelId, part, 'It was still to be sent when the backup was made, and may have arrived since.');
+          }
+        } else if (this.sink.getSession(sessionId)) {
+          this.engine.addNote({
+            sessionId,
+            id: `backup_text_${id}`,
+            text: `This was still to be sent to ${channelId.slice(PLUGIN.length)} when the backup was made. It may have arrived since, so it was not sent again:\n\n${text}`,
+            tone: 'plain',
+          });
+        }
+        this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id);
+      })();
+    }
+  }
+
+  private limitOf(channelId: string): number {
+    return this.live.channelManager?.getProfile(channelId)?.kind === 'discord' ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS;
   }
 
   /** When nothing is on its way any more. What still waits is sent after the next start. */
@@ -289,8 +323,7 @@ export class ChannelReplies {
   private async sendAll(channelId: string): Promise<void> {
     try {
       for (let text = this.nextText(channelId); text; text = this.nextText(channelId)) {
-        const isDiscord = this.live.channelManager?.getProfile(channelId)?.kind === 'discord';
-        const [part, rest] = split(text.text, isDiscord ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS);
+        const [part, rest] = split(text.text, this.limitOf(channelId));
         const isDone = await this.send(text, part);
         if (!isDone || this.sink.isClosed()) return;
         if (rest) this.sink.db.query('UPDATE daemon_channel_texts SET text = ? WHERE id = ?').run(rest, text.id);
@@ -305,7 +338,7 @@ export class ChannelReplies {
     if (this.live.daemonStopped || this.sink.isClosed()) return undefined;
     return this.sink.db.query<WaitingText, [string]>(`
       SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
-      FROM daemon_channel_texts WHERE channel_id = ? ORDER BY id LIMIT 1
+      FROM daemon_channel_texts WHERE channel_id = ? AND from_backup = 0 ORDER BY id LIMIT 1
     `).get(channelId) ?? undefined;
   }
 

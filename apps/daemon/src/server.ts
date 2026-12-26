@@ -97,6 +97,7 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import { settleAfterImport } from './after-import.ts';
 import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
@@ -282,6 +283,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     optInRuntimes: createEmptyOptInRuntimes(),
+    secretListeners: new Set(),
     currentJudgmentPort: undefined,
     currentDecisionTarget: undefined,
     hub: null,
@@ -1171,6 +1173,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
     }, channelReplies);
+    settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.

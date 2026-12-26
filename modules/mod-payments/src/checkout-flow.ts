@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { redactPaymentCards } from '@goodvibes/redaction';
 import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS, MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
@@ -85,6 +85,7 @@ export const DECLINED = 'The user declined it.';
 export const NOT_CONFIRMED_IN_TIME = 'The user did not confirm it in time.';
 const STOPPED_AT_BANK = 'The user stopped it when the bank asked.';
 const NOT_ORDERED_IN_TIME = 'It was not ordered in time.';
+const OPEN_IN_BACKUP = 'It was open when the backup was made and may have been bought since, so it is not bought here by itself. Look in the shop before you have it bought again.';
 export const FILLING_IN = 'The card is being filled in.';
 export const NOT_FILLED_IN = 'The card could not be filled in. The agent can try again.';
 export const ORDER_SENT = 'The order was sent. The shop has not answered yet.';
@@ -901,6 +902,7 @@ export class PurchaseWindowManager {
    *   was ordered.
    * - One whose time ran out before the order was sent is over, except the ones the agent waits for: the user is asked
    *   about those again.
+   * - In a home that came here in a backup, no purchase that was open then is asked about or bought again.
    */
   runRecoverySweep(
     nowMs = Date.now(),
@@ -910,6 +912,14 @@ export class PurchaseWindowManager {
     readonly cutOffOrders: readonly PurchaseWindowRecord[];
   } {
     const excluded = options?.excludeWindowIds;
+    onceAfterImport(this.db, 'payments', () => {
+      const open = this.db.query<{ id: string; state: PurchaseWindowState }, []>(
+        `SELECT id, state FROM mod_payment_windows
+         WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filling', 'filled')
+           AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)`,
+      ).all();
+      for (const { id, state } of open) this.claimTransition(id, [state], 'cancelled', OPEN_IN_BACKUP);
+    });
     const filling = this.db.query<{ id: string }, []>("SELECT id FROM mod_payment_windows WHERE state = 'filling'").all();
     for (const { id } of filling) {
       if (excluded?.has(id)) continue;

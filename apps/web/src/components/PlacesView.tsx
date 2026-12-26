@@ -35,7 +35,7 @@ import {
 } from '../lib/cluster-routes.ts';
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
-import { UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
+import { MessagesOfBackup, UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
@@ -1579,6 +1579,7 @@ export function PlacesView(props: {
                   })}
                 </div>
               </div>
+              <MessagesOfBackup {...waitingMessages} />
               <UnknownSenderMessages {...waitingMessages}>
                 <div className="gv-row-wrap" style={{ gap: 8, alignItems: 'center', fontSize: 12 }}>
                   <label className="gv-row" style={{ gap: 4, cursor: 'pointer' }}>

@@ -433,7 +433,6 @@ function executeSessionDetail(
     const roots = listSessionWorkspacesInDb(db, sessionId);
     const session = rowToSession(sessionRow, roots.length > 0 ? roots : undefined);
     const cursor = readCurrentSeqFromDb(db);
-
     const read = readMessagesInDb(db, sessionId, part);
     if (part?.before !== undefined) return withTranscript(db, { cursor, session, ...read, queued: [], checkpoints: [] }, part);
 

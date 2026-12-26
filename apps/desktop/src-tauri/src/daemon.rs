@@ -547,17 +547,17 @@ pub(crate) fn ensure_local_daemon_and_notify(
 
 /// The caller has verified that `pid` is a live process of this user, and not this one.
 #[cfg(unix)]
-pub(crate) fn send_posix_signal(pid: u32, sig: i32) -> bool {
+pub(crate) fn send_signal(pid: u32, signal: libc::c_int) -> bool {
     let Some(raw_pid) = i32::try_from(pid).ok().filter(|raw_pid| *raw_pid > 0) else {
         return false;
     };
     // SAFETY: `kill` has no memory safety preconditions.
-    unsafe { libc::kill(raw_pid, sig) == 0 }
+    unsafe { libc::kill(raw_pid, signal) == 0 }
 }
 
 #[cfg(unix)]
 fn ask_to_end(pid: u32) -> bool {
-    send_posix_signal(pid, libc::SIGTERM)
+    send_signal(pid, libc::SIGTERM)
 }
 
 #[cfg(not(unix))]

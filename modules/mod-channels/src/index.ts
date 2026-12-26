@@ -1058,7 +1058,7 @@ export class ChannelManager implements MessageTaker {
       keep: (position) => this.keepReached(id, { ...this.reached(id), position }),
       repliesMissing: () => this.reached(id).repliesMissingFrom,
       keepRepliesMissing: (repliesMissingFrom) => this.keepReached(id, { ...this.reached(id), repliesMissingFrom }),
-      take:(message, position) => this.pass({
+      take: (message, position) => this.pass({
         ...message, place: `${kind}:${channel}`, sessionId, ...(isSlack ? { writtenAt: position } : {}),
       }, id),
       onChanged: () => this.onChanged?.(),

@@ -131,6 +131,16 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.renderNow();
   }
 
+  /** A list that is read page by page has changed: the page that shows it goes to the row selected there. False when nobody looks at it any more. */
+  follow(isPageOfIt: (page: Page) => boolean, selectedIndex: number): boolean {
+    if (this.isOver()) return false;
+    const { screen } = this;
+    for (const shown of screen.path) if (isPageOfIt(shown.page)) shown.selectedIndex = selectedIndex;
+    if (screen.path.slice(-1).some(({ page }) => isPageOfIt(page))) screen.selectedIndex = selectedIndex;
+    this.renderNow();
+    return true;
+  }
+
   private clear(): void {
     this.screen.editor = undefined;
     this.screen.search = '';

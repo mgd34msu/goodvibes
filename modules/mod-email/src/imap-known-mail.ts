@@ -67,8 +67,7 @@ async function signIn(mailbox: ImapMailbox): Promise<Connection> {
   const sock = mailbox.socketFactory
     ? await mailbox.socketFactory(host, port)
     : await connectPinnedMailSocket({ host, port, addresses, implicitTls: true, label: 'IMAP', signal });
-  // This may take as long as it needs; only a server that says nothing for a minute counts as gone.
-  const io = createLineSocketReader(sock, { idleTimeoutMs: 60_000, commandDeadlineMs: Infinity, sessionDeadlineMs: Infinity, signal });
+  const io = createLineSocketReader(sock, { signal });
   let sent = 0;
   const connection: Connection = {
     send: (command) => {

@@ -16,7 +16,7 @@ export async function requestUntilSilent(
   const signal = stop ? AbortSignal.any([silence.signal, stop]) : silence.signal;
   const listening = <T>(answer: Promise<T>): Promise<T> => new Promise<T>((resolve, reject) => {
     const end = (): void => reject(signal.reason);
-    const timer = setTimeout(() => silence.abort(new Error(`${who} did not answer for a minute`)), SILENCE_MS);
+    const timer = setTimeout(() => silence.abort(new DOMException(`${who} did not answer for a minute`, 'TimeoutError')), SILENCE_MS);
     unrefTimer(timer);
     if (signal.aborted) end();
     else signal.addEventListener('abort', end, { once: true });

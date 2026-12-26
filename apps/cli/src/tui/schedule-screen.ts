@@ -58,16 +58,10 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   ) {
     super(tui, renderNow, { at: scheduleId === undefined ? 'new' : 'schedule' });
     this.history = new PagedRows(async ({ limit, offset }) => {
-      const { runs, total } = await this.client.call<{ runs: ListedScheduleRun[]; total: number }>('schedules.runs', { scheduleId, limit, offset });
+      // A service up to 4.4.0 gives no total
+      const { runs, total = runs.length } = await this.client.call<{ runs: ListedScheduleRun[]; total?: number }>('schedules.runs', { scheduleId, limit, offset });
       return { items: runs, total };
-    }, () => {
-      if (this.isOver()) return false;
-      const { path } = this.screen;
-      for (const shown of path) if (shown.page.at === 'history') shown.selectedIndex = this.history.selectedIndex;
-      if (this.page.at === 'history') this.screen.selectedIndex = this.history.selectedIndex;
-      this.renderNow();
-      return true;
-    });
+    }, () => this.follow(({ at }) => at === 'history', this.history.selectedIndex));
   }
 
   private get schedule(): Schedule | undefined {

@@ -38,7 +38,7 @@ import {
   writePreviousVersionSidecar,
   type Place,
 } from './program-places.ts';
-import { versionOfData } from './version-of-data.ts';
+import { versionOfData, versionsNotedIn } from './version-of-data.ts';
 
 export { CRASH_LOOP_FAILED_START_THRESHOLD, normalizeVersion, writePreviousVersionSidecar, type LifecycleMarker };
 
@@ -448,8 +448,8 @@ export class BootRollbackCoordinator {
   private readonly runningModules: (() => readonly string[]) | undefined;
   private readonly now: () => number;
   private pendingHealthyTimer: ReturnType<typeof setTimeout> | null = null;
-  /** The service is up, and only has to go on running. */
-  private isUp = false;
+  /** Since when the service is up, and only has to go on running. */
+  private upSince: number | undefined;
   private bootHealthyCommitted = false;
   private supersededByUpgradeInstall = false;
 
@@ -513,7 +513,13 @@ export class BootRollbackCoordinator {
     readonly whileWriting?: ((write: () => Promise<void>) => Promise<void>) | undefined;
   }): Promise<boolean> {
     const marker = this.readMarker();
-    const fromCandidate = marker.lastStartedVersion ?? marker.previousVersion;
+    const isItsOwn = (marker.lastStartedVersion !== undefined && this.isThisVersion(marker.lastStartedVersion))
+      || rolledBackAt(marker, this.currentVersion) !== undefined;
+    // An older version may have worked with the data since, and ended before it had shown that it runs.
+    const notedVersions = this.mainBackup ? versionsNotedIn(this.mainBackup.database.path) : [];
+    const fromCandidate = isItsOwn
+      ? this.currentVersion
+      : notedVersions.find((version) => compareVersions(version, this.currentVersion) < 0) ?? marker.lastStartedVersion ?? marker.previousVersion;
     const versionUpgraded =
       fromCandidate !== undefined
       && normalizeVersion(fromCandidate) !== normalizeVersion(this.currentVersion);
@@ -986,7 +992,7 @@ export class BootRollbackCoordinator {
    */
   scheduleHealthyBootCommit(windowMs?: number, onCommitted?: () => void): () => void {
     this.cancelPendingHealthyBootCommit();
-    this.isUp = true;
+    this.upSince ??= performance.now();
     if (this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
       return () => {};
     }
@@ -1032,18 +1038,20 @@ export class BootRollbackCoordinator {
 
   /**
    * Handle an intentional graceful daemon shutdown (`daemon.stop()` / `SIGTERM` / `SIGINT`).
-   * Cancels any pending stability-window timer and commits healthy boot when this instance has
-   * not been superseded by an upgrade handover, so clean quick restarts never accumulate toward
-   * crash-loop rollback while actual crashes (which bypass graceful shutdown) retain their failed starts.
-   * Says whether that has just shown that this version runs. It may have run for long: a full disk can have kept that
-   * from being written down.
+   * Such a start has not failed, so quick restarts never add up to a crash loop. It only shows that this version runs when
+   * it has run for the stability window: until then the version before can still come back, with its data.
+   * Says whether that has just been shown. A full disk can have kept it from being written down at its time.
    */
   handleGracefulShutdown(): boolean {
     this.cancelPendingHealthyBootCommit();
-    if (!this.isUp || this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
+    if (this.upSince === undefined || this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
       return false;
     }
     if (!this.isThisVersion(this.readMarker().version)) return false;
+    if (performance.now() - this.upSince < this.stabilityWindowMs) {
+      this.dropStart();
+      return false;
+    }
     this.markBootHealthy();
     return true;
   }
@@ -1051,7 +1059,6 @@ export class BootRollbackCoordinator {
   /** Called once the daemon has cleanly bound its listener and remained healthy through its stability window. */
   markBootHealthy(): void {
     this.cancelPendingHealthyBootCommit();
-    this.bootHealthyCommitted = true;
     const prev = this.readMarker();
     const ranModules = this.runningModules ? this.runningModules() : prev.ranModules;
     this.writeMarker({
@@ -1065,9 +1072,9 @@ export class BootRollbackCoordinator {
         : {}),
       receipts: prev.receipts,
     });
-    // Current version booted healthy: prune pre-migration DB rollback backups created for this upgrade
-    if (this.dbBackupOfThisUpdate()) this.mainBackup?.drop();
-    for (const backup of this.otherBackups) backup.drop();
+    this.bootHealthyCommitted = true;
+    // Nobody goes back from here, and a copy that another version has left is not of the data as this one goes on with it.
+    for (const backup of this.allBackups()) backup.drop();
     // An older version that came back in the moment of a power cut has left it.
     for (const { path } of this.targets) {
       try { rmSync(asideOf(path), { force: true }); } catch { /* The next update puts it away */ }

@@ -12,7 +12,7 @@ import {
   type PermissionMode,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
-import { keepChoice } from '../../limited-rights.ts';
+import { keepChoice, keepOrSay } from '../../limited-rights.ts';
 import { modelNames, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
@@ -23,7 +23,7 @@ import {
   type SettingsModalEntry,
 } from '../modals.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
-import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, type ListRow } from '../found-chats.ts';
+import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
@@ -209,8 +209,10 @@ export function activateSettingsEntry(
       void tui.client.call('session.update', { sessionId: targetSessionId, driverId: nextChoice as DriverId })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          void keepChoice(tui.client, 'drivers.default', nextChoice).catch(() => {});
           tellOutcome(tui, actions, wm, doneNotice, `This chat now uses ${nameOfProgram(nextChoice as DriverId)}`);
+          void keepOrSay(tui.client, 'drivers.default', nextChoice).then((notKept) => {
+            if (notKept && !tui.closed) tellOutcome(tui, actions, wm, failedNotice, notKept);
+          });
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
@@ -453,13 +455,17 @@ export function handleThemeModalKey(
   if (nav === 'choose') {
     const chosen = wm.themes[wm.selectedIndex];
     actions.closeModal(null);
-    if (chosen) {
-      actions.setThemeId(chosen.id);
-      void keepChoice(tui.client, 'display.theme', chosen.id).catch(() => {});
-      actions.setTransientStatus(`Theme: ${chosen.name}`);
-    }
+    if (chosen) chooseTheme(tui, actions, chosen);
   }
   return;
+}
+
+export function chooseTheme(tui: TuiSessionState, actions: TuiSessionActions, { id, name }: { readonly id: string; readonly name: string }): void {
+  actions.setThemeId(id);
+  actions.setTransientStatus(`Theme: ${name}`);
+  void keepOrSay(tui.client, 'display.theme', id).then((notKept) => {
+    if (notKept && !tui.closed) actions.setTransientStatus(notKept);
+  });
 }
 
 /** Opens a chat of the list. With `--ssh` only those GoodVibes answers itself can be opened. */
@@ -509,6 +515,14 @@ export function handleSessionsModalKey(
     wm.selectedIndex = Math.min(Math.max(0, listed.length - 1), wm.selectedIndex + listStep(ev));
     readMoreFound(tui, actions, wm);
     actions.renderNow();
+    return;
+  }
+  if (ev.name === 'tab') {
+    showArchive(tui, actions, wm, !wm.isArchive);
+    return;
+  }
+  if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {
+    togglePlace(tui, actions, wm, ev.name === 'p' ? 'pinned' : 'archived');
     return;
   }
   if (ev.ctrl && ev.name === 'o') {
@@ -810,7 +824,9 @@ export function handleOnboardingModalKey(
             },
             onSuccess: () => {
               if (!tui.closed && tui.hostGen === hostGen) {
-                void tui.client.call('settings.set', { key: 'drivers.default', value: driverVal }).catch(() => {});
+                void keepOrSay(tui.client, 'drivers.default', driverVal).then((notKept) => {
+                  if (notKept && !tui.closed) actions.setTransientStatus(notKept);
+                });
               }
             },
           });

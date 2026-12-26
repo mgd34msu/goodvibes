@@ -60,14 +60,15 @@ export interface ChangedFileEntry {
   readonly isUnknownToGit?: boolean | undefined;
 }
 
-export function buildSteerMessageFromReviewComments(
-  comments: ReadonlyArray<{ readonly path: string; readonly line?: number | undefined; readonly comment: string }>,
-): string {
-  if (comments.length === 0) return '';
-  return [
-    'Please address these diff review comments:',
-    ...comments.map((c, i) => `${i + 1}. ${c.path}${c.line ? `:${c.line}` : ''} — ${c.comment}`),
-  ].join('\n');
+const REVIEW = 'Please address these diff review comments:';
+
+/** Adds a comment on a file to what stands in the message. Comments that follow each other are one list. */
+export function withReviewComment(message: string, path: string, comment: string): string {
+  const before = message.trimEnd();
+  const lines = before.slice(before.lastIndexOf(REVIEW) + REVIEW.length).split('\n').slice(1);
+  const goesOn = before.includes(REVIEW) && lines.length > 0 && lines.every((line, i) => line.startsWith(`${i + 1}. `));
+  const start = goesOn ? `${before}\n` : `${before}${before ? '\n\n' : ''}${REVIEW}\n`;
+  return `${start}${goesOn ? lines.length + 1 : 1}. ${path} — ${comment}`;
 }
 
 /** Whether the stage key stages what is not staged yet, or takes back what is. */

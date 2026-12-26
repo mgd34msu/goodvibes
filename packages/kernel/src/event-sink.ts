@@ -1478,8 +1478,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at, pinned, archived)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
@@ -1494,12 +1494,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             status = excluded.status,
             active_turn_id = excluded.active_turn_id,
             last_usage_json = COALESCE(excluded.last_usage_json, sessions.last_usage_json),
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            pinned = excluded.pinned,
+            archived = excluded.archived
         `).run(
           s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null,
           s.options ? JSON.stringify(s.options) : null, s.worktreePath ?? null, s.branchName ?? null,
           s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
           s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
+          s.pinned ? 1 : null, s.archived ? 1 : null,
         );
         if (isNewAgent) this.db.query('UPDATE sessions SET is_agent = 1 WHERE id = ?').run(s.id);
         if (s.workspaceRoots !== undefined) {
@@ -2129,6 +2132,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         'DELETE FROM idempotency WHERE created_at < ? AND rowid IN (SELECT rowid FROM idempotency ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 512)',
       ).run(now - 2 * RPC_RESEND_WITHIN_MS);
     })();
+  }
+
+  /** Whether the last card of a session was refused, or still open when GoodVibes ended. */
+  isLastApprovalDenied(sessionId: string): boolean {
+    return this.db.query<{ status: string }, [string]>(
+      'SELECT status FROM approvals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    ).get(sessionId)?.status === 'denied';
   }
 
   getApproval(approvalId: string): ApprovalRecord | undefined {
@@ -3231,6 +3241,8 @@ interface RawSessionRow {
   last_usage_json?: string | null;
   created_at: number;
   updated_at: number;
+  pinned: number | null;
+  archived: number | null;
 }
 
 function rowToSession(
@@ -3246,6 +3258,8 @@ function rowToSession(
     projectId: r.project_id,
     ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
+    ...(r.pinned ? { pinned: true } : {}),
+    ...(r.archived ? { archived: true } : {}),
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),

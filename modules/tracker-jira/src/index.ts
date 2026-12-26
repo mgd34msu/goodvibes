@@ -388,6 +388,7 @@ export function createJiraTrackerModule(
       });
       ctx.registerTool?.({
         name: 'jira_issues',
+        isRepeatable: true,
         description: 'Search Jira issues using a JQL query, maxResults (default 20) at a time.',
         riskClass: 'network',
         inputSchema: z.object({

@@ -542,6 +542,7 @@ export function createBitbucketForgeModule(
 
       ctx.registerTool?.({
         name: 'bitbucket_prs',
+        isRepeatable: true,
         description: 'List Bitbucket pull requests, 50 at a time: of the project you work in, or of another one with workspace and repoSlug.',
         riskClass: 'network',
         inputSchema: z.object({
@@ -566,6 +567,7 @@ export function createBitbucketForgeModule(
 
       ctx.registerTool?.({
         name: 'bitbucket_checks',
+        isRepeatable: true,
         description: 'Show what has checked the newest commit of a branch at Bitbucket, or of the main branch without ref: in the project you work in, or in another one with workspace and repoSlug.',
         riskClass: 'network',
         inputSchema: z.object({
@@ -588,6 +590,7 @@ export function createBitbucketForgeModule(
 
       ctx.registerTool?.({
         name: 'bitbucket_issues',
+        isRepeatable: true,
         description: 'List Bitbucket issues, 50 at a time: of the project you work in, or of another one with workspace and repoSlug.',
         riskClass: 'network',
         inputSchema: z.object({

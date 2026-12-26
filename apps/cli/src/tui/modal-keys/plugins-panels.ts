@@ -1,4 +1,4 @@
-import { whyNotLoaded } from '@goodvibes/client-runtime';
+import { whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   loadedRowsOf,
   PANEL_TABLE_ROWS,
@@ -44,7 +44,10 @@ import {
   type TuiSessionState,
 } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from '../below-chat.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
+
+type PanelsModal = Extract<ActiveWorkspaceModal, { kind: 'panels' }>;
 
 const MAX_PLUGIN_STATUS_SLOTS = 16;
 const MAX_PLUGIN_WIDGET_SLOTS = 8;
@@ -701,15 +704,49 @@ function pluginSaid({ message, result }: Record<string, unknown>): string | unde
   return said === undefined ? undefined : sanitizeDisplayText(said.trim());
 }
 
+/** The text field that takes what is typed. */
+function selectedText(wm: PanelsModal): string | undefined {
+  const targets = extractPanelInteractiveTargets(wm.renderedPanel);
+  const target = targets[Math.max(0, Math.min(targets.length - 1, wm.selectedActionIndex))];
+  if (target?.kind !== 'form-field' || target.fieldIndex === undefined) return undefined;
+  const field = wm.renderedPanel?.structured?.form?.fields[target.fieldIndex];
+  return field && field.kind !== 'toggle' && field.kind !== 'select' ? target.id : undefined;
+}
+
+function changeText(actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, change: (text: string) => string): boolean {
+  const name = selectedText(wm);
+  if (name === undefined) return false;
+  const before = wm.formValues[name];
+  wm.formEditing = true;
+  wm.formValues[name] = change(typeof before === 'string' ? before : '');
+  actions.renderNow();
+  return true;
+}
+
+export const typeInPanel = (actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, text: string): boolean =>
+  changeText(actions, wm, (before) => before + text);
+
+/** The pages whose plugin is still doing what was pressed last. */
+const running = new WeakMap<TuiSessionState, Set<string>>();
+
 function invokePanelActionAndRefresh(
   tui: TuiSessionState,
   actions: TuiSessionActions,
-  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+  wm: PanelsModal,
   panelKey: string,
   actionId: string,
   payload?: unknown,
 ): void {
   const hostGen = tui.hostGen;
+  const page = `${hostGen}:${panelKey}`;
+  const pages = running.get(tui) ?? new Set();
+  running.set(tui, pages);
+  if (pages.has(page)) {
+    wm.statusNotice = 'The plugin still works on what you pressed before.';
+    actions.renderNow();
+    return;
+  }
+  pages.add(page);
   wm.statusNotice = 'Waiting for the plugin…';
   actions.renderNow();
   void tui.client
@@ -724,10 +761,16 @@ function invokePanelActionAndRefresh(
       renderSelectedPluginPanel(tui, actions, wm, true);
     })
     .catch((err) => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      if (tui.activeWorkspaceModal !== wm) {
+        const page = wm.panels.find((panel) => getPanelKey(panel) === panelKey);
+        sayBelowChat(tui, actions.renderNow, sanitizeDisplayText(whyNotDone(`${page?.title || page?.id || 'The page of a plugin'}: it did not work`, err)), SAID_ELSEWHERE_MS);
+        return;
+      }
       wm.statusNotice = sanitizeDisplayText(failure(err, 'It did not work'));
       actions.renderNow();
-    });
+    })
+    .finally(() => pages.delete(page));
 }
 
 export function handlePanelsModalKey(
@@ -749,20 +792,8 @@ export function handlePanelsModalKey(
       actions.renderNow();
       return;
     }
-    if (focusedTarget?.kind === 'form-field') {
-      const cur = typeof wm.formValues[focusedTarget.id] === 'string'
-        ? (wm.formValues[focusedTarget.id] as string)
-        : '';
-      if (ev.name === 'backspace') {
-        wm.formValues[focusedTarget.id] = deleteLastCodePoint(cur);
-        actions.renderNow();
-        return;
-      }
-      if (ev.char && !ev.ctrl && !ev.alt) {
-        wm.formValues[focusedTarget.id] = cur + ev.char;
-        actions.renderNow();
-      }
-    }
+    if (ev.name === 'backspace') changeText(actions, wm, deleteLastCodePoint);
+    else if (ev.char && !ev.ctrl && !ev.alt) typeInPanel(actions, wm, ev.char);
     return;
   }
 
@@ -829,6 +860,8 @@ export function handlePanelsModalKey(
     return;
   }
 
+  if (ev.name === 'backspace' && changeText(actions, wm, deleteLastCodePoint)) return;
+  if (ev.char && !ev.ctrl && !ev.alt && ev.name !== 'return' && ev.name !== 'enter' && typeInPanel(actions, wm, ev.char)) return;
   if (ev.name === 'space' && focusedTarget?.kind === 'form-field' && focusedTarget.fieldIndex !== undefined) {
     const field = formFields[focusedTarget.fieldIndex];
     if (field?.kind === 'toggle') {

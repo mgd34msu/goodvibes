@@ -927,6 +927,15 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: `${DAEMON_LENT_DEVICES_DDL}\nWhat the agent asks of a device belongs to the session that waits for it.`,
     up: ensurePhoneCommandsSchema,
   },
+  {
+    version: 19,
+    name: 'daemon_step_tool_begun_v19',
+    checksumSource: 'The session of a workflow step keeps whether the tool of the step has begun.',
+    up(db) {
+      // Stays empty where nothing is known: a step of an earlier version, or one in which an agent works.
+      db.exec('ALTER TABLE daemon_workflow_run_sessions ADD COLUMN tool_begun INTEGER');
+    },
+  },
 ];
 
 export function runDaemonMigrations(sink: EventSink): SchemaMigrationResult {

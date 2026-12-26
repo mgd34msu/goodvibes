@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAY_HAVE_BEEN_DONE } from '@goodvibes/contracts';
 
 /**
  * Workflow DAG Step Placement Helpers.
@@ -115,9 +116,9 @@ export function isRemoteWorkerDisconnectError(err: unknown): boolean {
   return rec.code === 'WORKER_DISCONNECTED' || rec.name === 'RemoteWorkerDisconnectedError';
 }
 
-/** The step had begun on a node that was lost, so it may be done in part or in full. It is not tried again. */
-export function isRemoteStepLostError(err: unknown): boolean {
-  return err instanceof Error && 'code' in err && err.code === 'REMOTE_STEP_LOST';
+/** The step had begun where it was lost, so it may be done in part or in full. It is not tried again. */
+export function isStepLostError(err: unknown): boolean {
+  return err instanceof Error && (('code' in err && err.code === 'REMOTE_STEP_LOST') || err.message === MAY_HAVE_BEEN_DONE);
 }
 
 export interface ExecutedPlacedStepOutcome {

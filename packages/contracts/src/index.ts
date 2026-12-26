@@ -776,6 +776,11 @@ export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
   readonly riskClass: RiskClass;
+  /**
+   * A call that a restart cut off can simply be made again: the tool only reads, or finds what it had begun. Every tool
+   * of the class `read` counts as one.
+   */
+  readonly isRepeatable?: boolean | undefined;
   readonly inputSchema: z.ZodTypeAny;
   /** `findFile` takes a path as `openFile` does. */
   readonly activityLabel?: ((input: unknown, findFile: (path: string) => FoundFile | undefined) => string) | undefined;

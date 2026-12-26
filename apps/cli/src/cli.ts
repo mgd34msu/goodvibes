@@ -116,7 +116,6 @@ export {
   buildMcpWorkspaceModal,
   buildModelWorkspaceModal,
   buildOnboardingWizardModal,
-  buildSteerMessageFromReviewComments,
   buildSurfaceModalLayer,
   filterBookmarks,
   groupModelCatalog,

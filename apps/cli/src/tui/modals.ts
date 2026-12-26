@@ -13,7 +13,7 @@ export {
 export {
   type ChangesViewScope,
   type ChangedFileEntry,
-  buildSteerMessageFromReviewComments,
+  withReviewComment,
   canStopCommit,
   commitViewOf,
   isUnstaging,

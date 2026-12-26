@@ -1139,6 +1139,15 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       runStatements(db, CORE_V23_LARGE_PLUGIN_VALUES_DDL);
     },
   },
+  {
+    version: 24,
+    name: 'core_v4_pinned_and_archived',
+    checksumSource: '-- additive:sessions(pinned,archived)',
+    up(db) {
+      ensureColumn(db, 'sessions', 'pinned', 'INTEGER');
+      ensureColumn(db, 'sessions', 'archived', 'INTEGER');
+    },
+  },
 ];
 
 /**

@@ -335,7 +335,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     void Promise.all([read('display.showThinking'), read('display.showUsage')]).then(([thinking, usage]) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      setReplyDetails(tui, deps.verbose || (thinking ?? tui.showThinking), !deps.quiet && (usage ?? tui.showUsage));
+      setReplyDetails(tui, deps.verbose ? tui.showThinking : thinking ?? tui.showThinking, deps.quiet ? tui.showUsage : usage ?? tui.showUsage);
       renderNow();
     });
   };
@@ -1412,7 +1412,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const usageOn = showUsageRes?.value !== undefined && showUsageRes?.value !== null
         ? Boolean(showUsageRes.value)
         : tui.showUsage;
-      setReplyDetails(tui, thinkingOn, usageOn);
+      setReplyDetails(tui, deps.verbose ? tui.showThinking : thinkingOn, deps.quiet ? tui.showUsage : usageOn);
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'none';
@@ -3545,6 +3545,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
     } else if (prompt) {
       sendInitialPrompt(prompt);
+    }
+    if (deps.initialScreen) {
+      void openWorkspaceModal(deps.initialScreen).catch((err: unknown) => setTransientStatus(whyNotDone('It could not be opened', err)));
     }
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
     deps.onOpen?.({

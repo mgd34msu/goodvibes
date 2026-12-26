@@ -71,6 +71,11 @@ export class MuseOwnReplies {
     await this.own?.over.promise;
   }
 
+  /** Muse is idle, and its word of the end never came. The turn that shows the reply reads what is missing. */
+  noteOver(): void {
+    this.own?.over.resolve();
+  }
+
   /** Notes the state of a helper or a workflow. */
   noteHelper(method: string, item: Fields, isTurnRunning: boolean): void {
     const id = String(item['itemId'] ?? item['id'] ?? '');

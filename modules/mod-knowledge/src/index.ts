@@ -1653,6 +1653,17 @@ export class KnowledgeGraphStore {
     return { nodes: rowIds.flatMap((r) => byRowId.get(r) ?? []).map(rowToKnowledgeNode), total };
   }
 
+  /** All nodes that hold every word of a query, in the order of `listNodes`, without those that are known already. */
+  idsWithWords(query: string, space: string | undefined, known: ReadonlySet<string>): string[] {
+    const ids: string[] = [];
+    for (let offset = 0, total = 1; offset < total; offset += MAX_KNOWLEDGE_LIST_ROWS) {
+      const page = this.listNodes({ query, space, limit: MAX_KNOWLEDGE_LIST_ROWS, offset, bodyChars: 0 });
+      ids.push(...page.nodes.map((node) => node.id));
+      total = page.total;
+    }
+    return ids.filter((id) => !known.has(id));
+  }
+
   listSpaces(prefix?: string): string[] {
     if (prefix) {
       return this.db.query<{ space: string }, [string, string]>(
@@ -2369,12 +2380,21 @@ export function createKnowledgeModule(
             limit: MAX_KNOWLEDGE_SEARCH_HITS,
             signal: activeDisposeController.signal,
           })).filter((h) => !allowedSpace || h.node.space === allowedSpace);
-          const hits = found.slice(offset, offset + (parsed.limit ?? 8));
+          // After the best come all others that hold every word
+          const others = found.length < MAX_KNOWLEDGE_SEARCH_HITS
+            ? []
+            : activeStore.idsWithWords(parsed.query ?? '', effectiveSpace, new Set(found.map((h) => h.node.id)));
+          const total = found.length + others.length;
+          const end = offset + (parsed.limit ?? 8);
+          const nodes = [
+            ...found.slice(offset, end).map((h) => h.node),
+            ...others.slice(Math.max(0, offset - found.length), Math.max(0, end - found.length)).flatMap((id) => activeStore.getNode(id, { maxEdges: 1 })?.node ?? []),
+          ];
           const trustedSections: string[] = [];
           const untrustedLines: string[] = [];
           let roomLeft = room;
           let shown = 0;
-          for (const { node } of hits) {
+          for (const node of nodes) {
             const { text, isUntrusted } = entryText(node, 0, MAX_KNOWLEDGE_TOOL_BODY_CHARS, (next) => `The rest: id ${sanitizeToolProvenanceToken(node.id)}, offset ${next}.`);
             // An entry comes now, or with the next call.
             if (shown > 0 && text.length + 2 > roomLeft) break;
@@ -2383,20 +2403,18 @@ export function createKnowledgeModule(
             roomLeft -= text.length + 2;
             shown += 1;
           }
-          const areAll = found.length < MAX_KNOWLEDGE_SEARCH_HITS;
           if (shown === 0) {
-            const none = found.length > 0 ? `No more entries, ${areAll ? `there are ${found.length}` : `these were the ${found.length} best`}.` : 'No matching knowledge nodes.';
-            return { output: none, detail: '0 nodes' };
+            return { output: total > 0 ? `No more entries, there are ${total}.` : 'No matching knowledge nodes.', detail: '0 nodes' };
           }
           const next = offset + shown;
-          const place = `Entries ${offset + 1}-${next} of ${areAll ? '' : 'the best '}${found.length}, best match first.`;
+          const place = `Entries ${offset + 1}-${next} of ${total}, best match first.`;
           return {
             output: [
-              next < found.length ? `${place} The next ones: offset ${next}.` : place,
+              next < total ? `${place} The next ones: offset ${next}.` : place,
               ...(trustedSections.length > 0 ? [trustedSections.join('\n\n')] : []),
               ...(untrustedLines.length > 0 ? [untrustedBlock(untrustedLines.join('\n'))] : []),
             ].join('\n\n'),
-            detail: next === shown && shown === found.length ? `${shown} nodes` : `${offset + 1}-${next} of ${found.length} nodes`,
+            detail: shown === total ? `${shown} nodes` : `${offset + 1}-${next} of ${total} nodes`,
           };
         },
       });

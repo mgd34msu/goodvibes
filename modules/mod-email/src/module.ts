@@ -21,6 +21,9 @@ import { EmailService } from './service.ts';
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
 const MAIL_PIECE_CHARS = 192 * 1024;
 
+/** As in "2026-12-25 19:14". */
+const mailDate = (at: number): string => new Date(at).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' });
+
 export function createEmailModule(
   db: Database,
   exposure?: ExposureTracker,
@@ -182,24 +185,38 @@ export function createEmailModule(
       });
       ctx.registerTool?.({
         name: 'email_list',
-        description: 'List recent emails in inbox, sent, drafts, or archive (received Gmail mail that is not in its inbox). Reading received mail marks session externally exposed.',
+        description: 'List emails in inbox, sent, drafts, or archive (received Gmail mail that is not in its inbox), or with query those that hold all its words, newest first; offset goes on after those already seen. Reading received mail marks session externally exposed.',
         riskClass: 'read',
         inputSchema: z.object({
           folder: z.enum(EMAIL_FOLDERS).optional(),
+          query: z.string().max(2_000).optional().describe('Words from the addresses, subject, file names or text'),
           limit: z.number().int().min(1).max(50).optional(),
+          offset: z.number().int().nonnegative().optional(),
         }),
-        activityLabel: (input) => `Listing ${(input as { folder?: string }).folder ?? 'all'} emails`,
+        activityLabel: (input) => {
+          const { folder, query } = input as { folder?: string; query?: string };
+          return query ? `Searching ${folder ?? 'all'} emails for "${query.slice(0, 120)}"` : `Listing ${folder ?? 'all'} emails`;
+        },
         execute: async (input, toolCtx) => {
           const { sessionId, refused } = toolSession('email_list', toolCtx);
           if (refused) return refused;
-          const p = input as { folder?: EmailFolder; limit?: number };
-          const msgs = getService().list(p.folder, p.limit ?? 20, sessionId);
+          const { offset = 0, limit = 20, ...wanted } = input as { folder?: EmailFolder; query?: string; limit?: number; offset?: number };
+          const { messages, total } = getService().page({ ...wanted, offset, limit, previewChars: 0, sessionId });
+          if (messages.length === 0) {
+            return { output: total > 0 ? `No more emails, there are ${total}.` : wanted.query?.trim() ? 'No email holds all these words.' : '(no messages)', detail: '0 emails' };
+          }
+          const next = offset + messages.length;
+          const goOn = next < total ? ` The next ones: offset ${next}.` : '';
           return {
-            output: msgs.map((m) => {
-              const names = m.attachments?.map((a) => a.filename).join(', ');
-              return `[${m.id}] (${m.folder}) From: ${m.fromAddr}${m.replyTo ? ` | Reply to: ${m.replyTo}` : ''} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}`;
-            }).join('\n') || '(no messages)',
-            detail: `${msgs.length} emails`,
+            output: [
+              `Emails ${offset + 1}-${next} of ${total}, newest first.${goOn} Times are in ${Intl.DateTimeFormat().resolvedOptions().timeZone}.`,
+              ...messages.map((m) => {
+                const names = m.attachments?.map((a) => a.filename).join(', ');
+                const isOwn = m.folder === 'sent' || m.folder === 'drafts';
+                return `[${m.id}] (${m.folder}) ${mailDate(m.receivedAt)} | From: ${m.fromAddr}${isOwn ? ` | To: ${m.toAddr}` : ''}${m.replyTo ? ` | Reply to: ${m.replyTo}` : ''} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}`;
+              }),
+            ].join('\n'),
+            detail: messages.length === total ? `${total} emails` : `${offset + 1}-${next} of ${total} emails`,
           };
         },
       });
@@ -224,6 +241,7 @@ export function createEmailModule(
             `To: ${m.toAddr}`,
             ...(m.replyTo ? [`Reply to: ${m.replyTo}`] : []),
             ...(account ? [`Account: ${account}`] : []),
+            `Date: ${mailDate(m.receivedAt)} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`,
             `Subject: ${m.subject}`,
             ...(m.attachments ? ['Attachments:'] : []),
             ...(m.attachments ?? []).map((a) => (a.link

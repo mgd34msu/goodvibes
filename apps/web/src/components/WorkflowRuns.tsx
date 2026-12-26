@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { WORKFLOW_NODE_PREFIX, type FleetNodeRecord } from '@goodvibes/contracts';
-import { useListReading } from '../lib/readings.ts';
+import { countOf, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -60,7 +60,7 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, o
 
   return (
     <>
-    <strong>Runs ({runs.total})</strong>
+    <strong>Runs{countOf(runs.total)}</strong>
     {/* That the workflows are turned off is said by the list of them */}
     {!reading?.isOff && <ReadingLine reading={reading} what="The runs" onLoad={() => void load()} />}
     <div className="gv-long-list">
@@ -97,11 +97,11 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, o
               return (
                 <div key={asked.stepId} className="gv-banner-warn" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <div>
-                    <strong>Approval required: {asked.stepName}</strong> (<code>{asked.stepId}</code>)
+                    <strong>{asked.stepName}</strong> waits for you
                   </div>
                   <div className="gv-muted">{asked.prompt}</div>
                   {asked.choices && asked.choices.length > 0 && (
-                    <select aria-label={`Approval choice for ${asked.stepName}`} className="gv-select" value={choice} onChange={(e) => setChoices((before) => ({ ...before, [key]: e.target.value }))}>
+                    <select aria-label={`Your choice for ${asked.stepName}`} className="gv-select" value={choice} onChange={(e) => setChoices((before) => ({ ...before, [key]: e.target.value }))}>
                       {asked.choices.map((each) => <option key={each} value={each}>{each}</option>)}
                     </select>
                   )}

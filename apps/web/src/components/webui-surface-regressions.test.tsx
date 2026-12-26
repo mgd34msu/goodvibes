@@ -1368,8 +1368,8 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
       });
 
       await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'Team ID'), 'team-eng');
-        fireInputChange(findInputByPlaceholder(doc.body, 'New issue title'), 'Ship release notes');
+        fireInputChange(findInputByPlaceholder(doc.body, 'ID of the team'), 'team-eng');
+        fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Ship release notes');
       });
       await act(async () => {
         findButton(doc.body, 'Create Issue').click();
@@ -1384,8 +1384,8 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
         await flushMicrotasks();
       });
       await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'Project key'), 'ENG');
-        fireInputChange(findInputByPlaceholder(doc.body, 'Summary'), 'Audit mobile layout');
+        fireInputChange(findInputByPlaceholder(doc.body, 'Project, such as'), 'ENG');
+        fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Audit mobile layout');
       });
       await act(async () => {
         findButton(doc.body, 'Create Issue').click();
@@ -1489,27 +1489,27 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
 
       // Open Budget and Check Cap for Corp Visa
       await act(async () => {
-        findButton(doc.body, 'Check Cap').click();
+        findButton(doc.body, 'Check Limit').click();
         findButton(doc.body, 'Budget').click();
         await flushMicrotasks();
       });
-      expect(doc.body.textContent).toContain('Budget Status: Corp Visa');
-      expect(doc.body.textContent).toContain('ALLOWED');
+      expect(doc.body.textContent).toContain('Budget of Corp Visa');
+      expect(doc.body.textContent).toContain('Corp Visa: allowed');
 
       // Delete Corp Visa via ConfirmDialog
-      const delBtn = doc.body.querySelector('button[aria-label="Delete payment profile Corp Visa"]');
+      const delBtn = doc.body.querySelector('button[aria-label="Delete card Corp Visa"]');
       expect(delBtn).not.toBeNull();
       await act(async () => {
         delBtn!.click();
         await flushMicrotasks();
       });
       await act(async () => {
-        findButton(doc.body, 'Delete Profile').click();
+        findButton(doc.body, 'Delete Card').click();
         await flushMicrotasks();
       });
 
-      expect(doc.body.textContent).not.toContain('Budget Status: Corp Visa');
-      expect(doc.body.textContent).not.toContain('ALLOWED');
+      expect(doc.body.textContent).not.toContain('Budget of Corp Visa');
+      expect(doc.body.textContent).not.toContain('Corp Visa: allowed');
     } finally {
       act(() => root.unmount());
     }

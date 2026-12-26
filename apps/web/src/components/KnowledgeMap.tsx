@@ -298,7 +298,8 @@ export function KnowledgeMap(props: {
           />
           {showRawJson ? (
             <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto' }}>
-              {JSON.stringify({ nodes, edges }, null, 2)}
+              {/* The map is read without the texts of the entries */}
+              {JSON.stringify({ nodes: nodes.map(({ body: _, ...entry }) => entry), edges }, null, 2)}
             </pre>
           ) : (
             <>

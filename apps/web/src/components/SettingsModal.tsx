@@ -25,6 +25,7 @@ import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
+import { speechServiceDoes, speechServiceName, speechServiceStands, type SpeechService } from '../lib/speech-services.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptied } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -164,7 +165,7 @@ export function SettingsModal(props: {
   const [typedToolRounds, setTypedToolRounds] = useState<string>();
   const maxToolRoundsInput = typedToolRounds ?? storedToolRounds;
   const [savingMaxToolRounds, setSavingMaxToolRounds] = useState(false);
-  const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
+  const [voiceProviders, setVoiceProviders] = useState<readonly SpeechService[]>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
   const [storedVoiceName, setStoredVoiceName] = useState('');
   const [typedVoiceName, setTypedVoiceName] = useState<string>();
@@ -347,6 +348,9 @@ export function SettingsModal(props: {
   const readModules = (): void => {
     void read<{ modules: ModuleEntry[] }>('modules', 'modules.list', {}, (r) => setModules(r.modules));
   };
+  const readVoiceProviders = (): void => {
+    void read<{ providers: SpeechService[] }>('voiceProviders', 'voice.providers', {}, (r) => setVoiceProviders(r.providers));
+  };
   const readRules = (isByPerson = false): void => {
     void read<{ rules: PolicyRuleEntry[] }>('rules', 'permissions.rules.list', {}, (r) => setRules(r.rules), { isByPerson });
   };
@@ -400,7 +404,7 @@ export function SettingsModal(props: {
     const unsubPlugins = onPluginChanged(client, readProviders);
     readRules();
     readNeverRun();
-    void read<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voiceProviders', 'voice.providers', {}, (r) => setVoiceProviders(r.providers));
+    readVoiceProviders();
     const choices = voiceChoices.current;
     void read<{ value: unknown }>('voiceProvider', 'settings.get', { key: 'voice.ttsProvider' }, (r) => {
       if (voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
@@ -472,7 +476,7 @@ export function SettingsModal(props: {
               ['harnesses', 'Harnesses & Routing', Cpu],
               ['providers', isRead(readings['providers']) ? `Providers (${providers.length})` : 'Providers', KeyRound],
               ['permissions', 'Permissions & Jev', Shield],
-              ['voice', 'Voice (TTS / STT)', Volume2],
+              ['voice', 'Voice', Volume2],
               ['remote', 'Remote & QR Pairing', QrCode],
               ['modules', isRead(readings['modules']) ? `Modules (${modules.length})` : 'Modules', Puzzle],
               ['plugins', 'Plugins & Bundles', Puzzle],
@@ -1196,24 +1200,23 @@ export function SettingsModal(props: {
                   {readings['voiceLanguage'] && <ReadingLine reading={readings['voiceLanguage']} what="The language that is chosen" />}
                 </div>
                 <div className="gv-card">
-                  <strong>Voice Providers (TTS / STT)</strong>
+                  <strong>Speech Services</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Used for chat microphone dictation (MediaRecorder fallback on Linux/Firefox) and read-aloud TTS. Without a voice name, the provider speaks each text in its language.
+                    They write down what you say into the microphone and read answers aloud. Without the name of a voice, a service takes one for the language of the text.
                   </div>
-                  {!isVoiceOff && <ReadingLine reading={readings['voiceProviders']} what="The voice providers" />}
-                  {voiceChoiceProblem && <ReadingLine reading={voiceChoiceProblem} what="The provider and the voice that are chosen" />}
-                  {voiceProviders.length === 0 ? (isVoiceOff || isRead(readings['voiceProviders'])) && (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>
-                      Enable <code>mod-voice</code> in the Modules tab to activate OpenAI/ElevenLabs/local Whisper/Piper voice runtimes.
-                    </div>
-                  ) : (
-                    voiceProviders.map((vp) => (
-                      <div key={vp.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                        <span><strong>{vp.id}</strong> ({vp.supportsStt ? 'STT' : ''}{vp.supportsStt && vp.supportsTts ? '/' : ''}{vp.supportsTts ? 'TTS' : ''})</span>
-                        <span className={`gv-pill ${vp.available ? 'gv-pill-ok' : ''}`}>{vp.available ? 'ready' : 'unconfigured'}</span>
-                      </div>
-                    ))
+                  {!isVoiceOff && <ReadingLine reading={readings['voiceProviders']} what="The speech services" />}
+                  {voiceChoiceProblem && <ReadingLine reading={voiceChoiceProblem} what="The service and the voice that are chosen" />}
+                  {isVoiceOff && (
+                    <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-voice" onOn={readVoiceProviders} onError={notifyRpcErr}>
+                      Voice is switched off.
+                    </SwitchedOff>
                   )}
+                  {voiceProviders.map((service) => (
+                    <div key={service.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                      <span><strong>{speechServiceName(service.id)}</strong> {speechServiceDoes(service)}</span>
+                      <span className={`gv-pill ${service.available ? 'gv-pill-ok' : ''}`}>{speechServiceStands(service)}</span>
+                    </div>
+                  ))}
                   <div className="gv-row">
                     <select
                       className="gv-select"
@@ -1236,8 +1239,8 @@ export function SettingsModal(props: {
                         }
                       }}
                     >
-                      <option value="">Auto TTS provider</option>
-                      {voiceProviders.filter((v) => v.supportsTts).map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}
+                      <option value="">First one that is ready</option>
+                      {voiceProviders.filter((v) => v.supportsTts).map((v) => <option key={v.id} value={v.id}>{speechServiceName(v.id)}</option>)}
                     </select>
                     <input
                       className="gv-input"
@@ -1264,7 +1267,7 @@ export function SettingsModal(props: {
                           if (isCurrentHost(reqClient, reqHostGen)) {
                             setStoredVoiceName(nextVoice);
                             setTypedVoiceName((now) => (now === typedVoiceName ? undefined : now));
-                            onNotify('Saved voice preferences', 'success');
+                            onNotify('Saved the voice', 'success');
                           }
                         } catch (err) {
                           if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -1297,22 +1300,19 @@ export function SettingsModal(props: {
                             if (activeAudioRef.current === audio) activeAudioRef.current = null;
                           };
                           await audio.play();
-                          if (isCurrentHost(reqClient, reqHostGen) && openRef.current) {
-                            onNotify('Voice test succeeded', 'success');
-                          }
                         } catch (err) {
                           if (isCurrentHost(reqClient, reqHostGen) && openRef.current) notifyRpcErr(err);
                         }
                       }}
                     >
-                      Test TTS
+                      Hear It
                     </button>
                   </div>
                 </div>
                 <div className="gv-card">
-                  <strong>Hands-Free Wake Word (Opt-In)</strong>
+                  <strong>Wake Word</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Off by default. Uses single-tab Web Locks + local speech detection + VAD before sending audio to your configured STT provider.
+                    Say the wake word and then your message, without touching the page. This browser listens for it with its own speech recognition while GoodVibes is open, in one tab at a time. A speech service from above writes down what you say after it.
                   </div>
                   <label className="gv-check-label">
                     <input
@@ -1325,13 +1325,14 @@ export function SettingsModal(props: {
                         void callWithStepUp('settings.set', { key: 'voice.wake.enabled', value: next }).catch(() => {});
                       }}
                     />
-                    Enable wake-word listening in this browser
+                    Listen for the wake word in this browser
                   </label>
                   <div className="gv-row">
                     <input
                       className="gv-input"
                       style={{ flex: 1 }}
-                      placeholder="Wake phrase (e.g. hey goodvibes)"
+                      placeholder="hey goodvibes"
+                      aria-label="Wake word"
                       value={wakeWordPhrase}
                       onChange={(e) => setWakeWordPhrase(e.target.value)}
                     />
@@ -1340,10 +1341,10 @@ export function SettingsModal(props: {
                       className="gv-btn"
                       onClick={() => {
                         setWakeSettingsInStorage(wakeWordEnabled, wakeWordPhrase);
-                        onNotify(`Updated wake phrase to "${wakeWordPhrase.trim() || 'hey goodvibes'}"`, 'success');
+                        onNotify(`The wake word is "${wakeWordPhrase.trim() || 'hey goodvibes'}" now`, 'success');
                       }}
                     >
-                      Save Phrase
+                      Save Wake Word
                     </button>
                   </div>
                 </div>

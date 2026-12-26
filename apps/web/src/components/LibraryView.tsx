@@ -3,7 +3,7 @@ import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Pl
 import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
@@ -26,6 +26,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SkillHistory } from './SkillHistory.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -61,6 +62,14 @@ const TAB_MODULE: Record<LibraryTab, string> = {
   skills: 'mod-skills',
   templates: 'mod-templates',
   bookmarks: 'mod-bookmarks',
+};
+
+const WHEN_OFF: Record<LibraryTab, string> = {
+  memory: 'The memory is switched off.',
+  knowledge: 'Knowledge is switched off.',
+  skills: 'Skills are switched off.',
+  templates: 'Templates are switched off.',
+  bookmarks: 'Bookmarks are switched off.',
 };
 
 /** Says that a list has nothing to show, or that a search found nothing. */
@@ -316,22 +325,8 @@ export function LibraryView(props: {
 
   // Escape dismissal for render modal is routed centrally via `useModalFocusTrap({ onEscape: closeRenderModal })`
 
-  const enableModule = async (modId: string): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    try {
-      await reqClient.call('modules.setEnabled', { moduleId: modId, enabled: true });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(`Enabled ${modId}`, 'success');
-      await loadActive();
-    } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-    }
-  };
-
   const confirmDeleteMemory = useStableCallback((m: MemoryItem) => setConfirmAction({
-    title: 'Delete Durable Memory?',
+    title: 'Delete Memory?',
     message: `Permanently delete memory "${m.title}" (${m.scope})?`,
     confirmLabel: 'Delete Memory',
     danger: true,
@@ -369,7 +364,7 @@ export function LibraryView(props: {
       <div className="gv-dest-header">
         <div>
           <h2><BookOpen size={18} /> Library</h2>
-          <div className="gv-muted">Persistent memory, knowledge graph, skills, prompt templates, and bookmarks.</div>
+          <div className="gv-muted">What GoodVibes remembers and knows, skills, prompts you use again, and bookmarks.</div>
         </div>
         <div className="gv-row-wrap">
           {([
@@ -386,22 +381,25 @@ export function LibraryView(props: {
         </div>
       </div>
 
-      {moduleOff ? (
-        <div className="gv-card">
-          <strong>Module <code>{moduleOff}</code> is not enabled yet.</strong>
-          <p className="gv-muted">Enable this opt-in module live to activate it across WebUI, Desktop, CLI, and agent tools.</p>
-          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableModule(moduleOff)}>
-            Enable {moduleOff}
-          </button>
-        </div>
+      {client && moduleOff ? (
+        <SwitchedOff
+          key={moduleOff}
+          client={client}
+          call={(method, params) => client.call(method, params)}
+          moduleId={moduleOff}
+          onOn={() => void loadActive()}
+          onError={notifyRpcErr}
+        >
+          {WHEN_OFF[tab]}
+        </SwitchedOff>
       ) : (
         <>
           {tab === 'memory' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Save Durable Memory</strong>
+                <strong>Save a Memory</strong>
                 <input className="gv-input" placeholder="Title" value={memTitle} onChange={(e) => setMemTitle(e.target.value)} />
-                <textarea className="gv-input" rows={3} placeholder="Preference, convention, or decision..." value={memContent} onChange={(e) => setMemContent(e.target.value)} />
+                <textarea className="gv-input" rows={3} placeholder="What GoodVibes should remember in every chat" value={memContent} onChange={(e) => setMemContent(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -509,7 +507,7 @@ export function LibraryView(props: {
                 )}
                 <div className="gv-dest-stack" style={openedEntry === undefined ? undefined : HIDDEN}>
                   <div className="gv-row-between">
-                    <strong>Knowledge ({nodeList.total}{nodeList.shownQuery && ' found'})</strong>
+                    <strong>Knowledge{countOf(nodeList.total, nodeList.shownQuery && ' found')}</strong>
                     <button
                       type="button"
                       className="gv-btn"
@@ -563,10 +561,10 @@ export function LibraryView(props: {
           {tab === 'skills' && (
             <div className="gv-dest-stack">
               <div className="gv-card">
-                <strong>Discovered Workspace Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
+                <strong>Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
                 <ReadingLine reading={readings['skills']} what="The skills" onLoad={() => void loadSkills({ isByPerson: true })} />
                 {skills.length === 0 ? (
-                  isRead(readings['skills']) && <div className="gv-muted">No SKILL.md files found under the active workspace.</div>
+                  isRead(readings['skills']) && <div className="gv-muted">There are none yet. A skill is a folder with a file named SKILL.md.</div>
                 ) : (
                   skills.map((s) => {
                     const reviewState = s.reviewState ?? 'approved';
@@ -691,7 +689,7 @@ export function LibraryView(props: {
                                 aria-label={`Delete skill ${s.name}`}
                                 onClick={() => setConfirmAction({
                                   title: 'Delete Skill?',
-                                  message: `Permanently delete DB-backed skill "${s.name}" (${s.id})?`,
+                                  message: `Permanently delete skill "${s.name}"?`,
                                   confirmLabel: 'Delete Skill',
                                   danger: true,
                                   run: () => runGuardedMutation(
@@ -729,7 +727,7 @@ export function LibraryView(props: {
               {skillPreview && (
                 <div className="gv-card">
                   <div className="gv-row-between">
-                    <strong>Skill Preview: {skillPreview.name}</strong>
+                    <strong>{skillPreview.name}</strong>
                     <button type="button" className="gv-icon-btn" aria-label="Close skill preview" onClick={() => setSkillPreview(null)}><X size={14} /></button>
                   </div>
                   <pre className="gv-code" style={{ maxHeight: 340, overflowY: 'auto' }}>{skillPreview.content}</pre>
@@ -744,9 +742,9 @@ export function LibraryView(props: {
           {tab === 'templates' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Create Prompt Template</strong>
+                <strong>Save a Prompt to Use Again</strong>
                 <input className="gv-input" placeholder="Template name" value={tplName} onChange={(e) => setTplName(e.target.value)} />
-                <textarea className="gv-input" rows={4} placeholder="Use {{variable}} placeholders..." value={tplBody} onChange={(e) => setTplBody(e.target.value)} />
+                <textarea className="gv-input" rows={4} placeholder="The prompt. You are asked for whatever stands in double braces, such as {{name}}." value={tplBody} onChange={(e) => setTplBody(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -765,7 +763,7 @@ export function LibraryView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Saved Templates ({templates.length})</strong>
+                <strong>Saved Templates{countOf(templates.length)}</strong>
                 {templates.map((t) => (
                   <div key={t.id} className="gv-card">
                     <div className="gv-row-between">
@@ -791,7 +789,7 @@ export function LibraryView(props: {
                             }
                           }}
                         >
-                          {t.variables?.length ? 'Render & Use' : 'Use in Chat'}
+                          {t.variables?.length ? 'Fill In and Send' : 'Send in Chat'}
                         </button>
                         <button
                           type="button"
@@ -799,8 +797,8 @@ export function LibraryView(props: {
                           title="Delete template"
                           aria-label={`Delete template ${t.name}`}
                           onClick={() => setConfirmAction({
-                            title: 'Delete Prompt Template?',
-                            message: `Permanently delete prompt template "${t.name}"?`,
+                            title: 'Delete Template?',
+                            message: `Permanently delete template "${t.name}"?`,
                             confirmLabel: 'Delete Template',
                             danger: true,
                             run: () => runGuardedMutation(
@@ -879,15 +877,15 @@ export function LibraryView(props: {
             }
           }}
         >
-          <div ref={renderModalDialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label={`Render Template: ${renderModalTpl.name}`} style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+          <div ref={renderModalDialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label={`Fill In: ${renderModalTpl.name}`} style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
             <div className="gv-row-between" style={{ marginBottom: 10 }}>
-              <strong>Render Template: {renderModalTpl.name}</strong>
-              <button type="button" className="gv-icon-btn" aria-label="Close render template dialog" onClick={closeRenderModal}><X size={15} /></button>
+              <strong>Fill In: {renderModalTpl.name}</strong>
+              <button type="button" className="gv-icon-btn" aria-label="Close" onClick={closeRenderModal}><X size={15} /></button>
             </div>
             <div className="gv-dest-stack">
               {renderModalTpl.variables.map((v) => (
                 <label key={v} style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                  <span><code>{`{{${v}}}`}</code></span>
+                  <span>{v}</span>
                   <input
                     className="gv-input"
                     value={renderVars[v] ?? ''}
@@ -929,7 +927,7 @@ export function LibraryView(props: {
                     }
                   }}
                 >
-                  {renderingTpl ? 'Sending…' : 'Send Rendered Prompt'}
+                  {renderingTpl ? 'Sending…' : 'Send in Chat'}
                 </button>
               </div>
             </div>

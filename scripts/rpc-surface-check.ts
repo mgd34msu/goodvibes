@@ -355,6 +355,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'ha.fireEvent': 'agent',
   'ha.getState': 'agent',
   'ha.listServices': 'agent',
+  'ha.rooms': 'ui',
   'ha.states': 'ui',
   'hooks.dispatch': 'internal',
   'hooks.list': 'ui',

@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Check, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { countOf } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { usePagedList } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -111,7 +112,7 @@ export function ConsolidationReceipts({ client, onChanged, onNotify }: {
   return (
     <div className="gv-card">
       <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
-        <strong><Sparkles size={14} /> Memory Consolidation ({receipts.total})</strong>
+        <strong><Sparkles size={14} /> Memory Consolidation{countOf(receipts.total)}</strong>
         <div className="gv-row-wrap">
           <button type="button" className="gv-btn" onClick={() => void load()}>
             <RefreshCw size={12} /> Refresh

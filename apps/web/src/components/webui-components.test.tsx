@@ -181,7 +181,6 @@ describe('component parity & defect regression proofs', () => {
         client={null}
         enabled={true}
         content="Normal response without any memories."
-        onNotify={noop}
       />,
     );
     expect(emptyHtml).toBe('');
@@ -200,10 +199,9 @@ describe('component parity & defect regression proofs', () => {
         enabled={true}
         explicitMemoryIds={['mem_alpha', 'mem_beta']}
         content="Response using injected context."
-        onNotify={noop}
       />,
     );
-    expect(populatedHtml).toContain('Memory provenance (2 records)');
+    expect(populatedHtml).toContain('Used 2 memories');
   });
 
   test('AttemptComparison supports live mod-contracts ContractAttemptRecord fields (unifiedDiff, verificationStatus) and guards failed winners', () => {

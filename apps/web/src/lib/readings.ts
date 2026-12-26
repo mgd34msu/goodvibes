@@ -30,6 +30,9 @@ export const READ: Reading = { isShown: true };
 /** Whether it is known, so that "there is none" is true. */
 export const isRead = (reading: Reading | undefined): boolean => reading?.isShown === true && reading.problem === undefined;
 
+/** How many there are, for a heading. Nothing for none, which may only mean that they are not read yet. */
+export const countOf = (total: number, more = ''): string => (total > 0 ? ` (${total}${more})` : '');
+
 /** After a reading that failed. `isChanged` says that something has changed for sure since the one before. */
 export function readingAfter(before: Reading | undefined, err: unknown, isChanged: boolean): Reading {
   const isShown = before?.isShown === true;

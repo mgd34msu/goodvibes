@@ -1355,29 +1355,34 @@ export class KnowledgeGraphStore {
   }
 
   /** The first nodes that `listNodes` finds with the links between them, and how many it finds in all. */
-  getGraph(opts?: {
-    readonly space?: string | undefined;
-    readonly query?: string | undefined;
-    readonly limit?: number | undefined;
-    readonly excludeBrowserHistory?: boolean | undefined;
-  }): {
+  getGraph(opts?: Parameters<KnowledgeGraphStore['listNodes']>[0]): {
     readonly nodes: readonly KnowledgeNode[];
+    /** With an offset also those that lead to the nodes before it, so that all parts together have every link. */
     readonly edges: readonly KnowledgeEdge[];
     readonly totalNodeCount: number;
     readonly totalEdgeCount: number;
   } {
-    const limit = clampKnowledgeInt(opts?.limit, 80, 1, 200);
-    const { nodes, total: totalNodeCount } = this.listNodes({ ...opts, limit });
+    const { nodes, total: totalNodeCount } = this.listNodes({ ...opts, limit: opts?.limit ?? 80 });
     let edges: KnowledgeEdge[] = [];
     if (nodes.length > 0) {
-      const nodeIdList = nodes.map((n) => n.id);
-      const placeholders = nodeIdList.map(() => '?').join(', ');
+      const before: string[] = [];
+      for (let offset = 0; offset < (opts?.offset ?? 0); offset += MAX_KNOWLEDGE_LIST_ROWS) {
+        const limit = Math.min(MAX_KNOWLEDGE_LIST_ROWS, (opts?.offset ?? 0) - offset);
+        before.push(...this.listNodes({ ...opts, limit, offset, bodyChars: 0 }).nodes.map(({ id }) => id));
+      }
+      const here = nodes.map(({ id }) => id);
       const edgeRows = this.db.query<
         { id: string; from_id: string; to_id: string; relation: string; created_at: number },
         string[]
       >(
-        `SELECT * FROM mod_knowledge_edges WHERE from_id IN (${placeholders}) AND to_id IN (${placeholders}) ORDER BY created_at DESC, rowid DESC LIMIT 1000`,
-      ).all(...nodeIdList, ...nodeIdList);
+        `SELECT id, from_id, to_id, relation, created_at FROM (
+           SELECT rowid AS place, * FROM mod_knowledge_edges
+           WHERE from_id IN (SELECT value FROM json_each(?)) AND to_id IN (SELECT value FROM json_each(?))
+           UNION ALL
+           SELECT rowid AS place, * FROM mod_knowledge_edges
+           WHERE to_id IN (SELECT value FROM json_each(?)) AND from_id IN (SELECT value FROM json_each(?))
+         ) ORDER BY created_at DESC, place DESC`,
+      ).all(JSON.stringify(here), JSON.stringify([...here, ...before]), JSON.stringify(here), JSON.stringify(before));
       edges = edgeRows.map((e) => ({
         id: e.id,
         fromId: e.from_id,
@@ -1957,17 +1962,19 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.graph',
         riskClass: 'read',
-        description: 'Return knowledge graph nodes and edges for visual map rendering',
+        description: 'Return knowledge graph nodes, without their texts, and the edges between them for visual map rendering, page by page, and how many there are in all',
         inputSchema: z.object({
           space: z.string().max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
           query: z.string().max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS).optional(),
-          limit: z.number().int().positive().max(200).optional(),
+          limit: z.number().int().positive().max(MAX_KNOWLEDGE_LIST_ROWS).optional(),
+          offset: z.number().int().nonnegative().optional(),
         }).optional(),
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.graph', p?.space);
           const excludeBrowserHistory = isDeviceCaller();
           return assertActive().getGraph({
             ...(p ?? {}),
+            bodyChars: 0,
             ...(excludeBrowserHistory ? { excludeBrowserHistory: true } : {}),
           });
         },

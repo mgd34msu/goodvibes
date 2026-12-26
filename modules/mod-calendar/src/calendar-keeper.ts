@@ -4,7 +4,7 @@
  */
 import { networkInterfaces } from 'node:os';
 import { unrefTimer } from '@goodvibes/contracts';
-import { asSyncError, type CalendarSyncError } from './sync-errors.ts';
+import { asSyncError, NotWantedError, type CalendarSyncError } from './sync-errors.ts';
 
 const MINUTE_MS = 60_000;
 export const SYNC_EVERY_MS = 15 * MINUTE_MS;
@@ -19,9 +19,9 @@ const WAITS_MS: Readonly<Record<CalendarSyncError['kind'], readonly number[]>> =
   other: [SYNC_EVERY_MS],
 };
 
-/** Another calendar, or a feed, whose events are taken over. */
+/** Another calendar, or a feed, whose events are taken over, or the list of an account that says which calendars it has. */
 export interface SyncSource {
-  /** Of a further calendar of an account it is the account's id, a `\0` and more. */
+  /** Of a further calendar of an account, and of its list, it is the account's id, a `\0` and more. */
   readonly id: string;
   /** When it was last seen to be in step. */
   readonly lastSyncedAt?: number | undefined;
@@ -77,18 +77,31 @@ export class CalendarKeeper {
     this.looking = undefined;
   }
 
-  /** Why the last sync of an account or a feed failed. */
+  /** Why the last sync of a calendar, a list of calendars or a feed failed. */
   problemOf(id: string): string | undefined {
-    return this.failures.get(id)?.problem ?? [...this.failures].find(([key]) => key.startsWith(`${id}\0`))?.[1].problem;
+    return this.failures.get(id)?.problem;
   }
 
   /** Syncs an account or a feed now that was just added or changed. What went wrong with it before does not count any more. */
-  async begin(id: string): Promise<void> {
-    const isOfIt = (key: string): boolean => key === id || key.startsWith(`${id}\0`);
-    for (const key of [...this.failures.keys()].filter(isOfIt)) this.failures.delete(key);
-    if (!this.looking) return;
-    const sources = await this.getSources();
-    await Promise.all(sources.filter((source) => isOfIt(source.id)).map((source) => this.syncByItself(source)));
+  begin(id: string): Promise<void> {
+    return this.syncNow((key) => key === id || key.startsWith(`${id}\0`));
+  }
+
+  /** The same for one calendar of an account. */
+  beginOne(id: string): Promise<void> {
+    return this.syncNow((key) => key === id);
+  }
+
+  private async syncNow(isMeant: (id: string) => boolean): Promise<void> {
+    for (const key of [...this.failures.keys()].filter(isMeant)) this.failures.delete(key);
+    const begun = new Set<string>();
+    // The list of an account brings its calendars to light, which are synced as well.
+    while (this.looking) {
+      const next = (await this.getSources()).filter(({ id }) => isMeant(id) && !begun.has(id));
+      if (next.length === 0) return;
+      for (const { id } of next) begun.add(id);
+      await Promise.all(next.map((source) => this.syncByItself(source)));
+    }
   }
 
   /** Syncs all that are due, a few at a time. Each look lets some more begin, so that slow ones hold up nothing else. */
@@ -122,7 +135,8 @@ export class CalendarKeeper {
       if (this.failures.delete(id)) this.onState();
       return result;
     } catch (err) {
-      if (!this.isOver) this.failed(id, asSyncError(err), isByItself);
+      if (err instanceof NotWantedError) this.failures.delete(id);
+      else if (!this.isOver) this.failed(id, asSyncError(err), isByItself);
       throw err;
     } finally {
       if (this.underWay.get(id) === ended) this.underWay.delete(id);

@@ -14,9 +14,11 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
+import type { ListedCalendar } from './account-calendars.ts';
 import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
 import { asSyncError, CalendarSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { FIRST_CALENDAR } from './sync-marks.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
 
@@ -132,8 +134,22 @@ export interface SyncNews {
   readonly mark: string | null;
 }
 
-interface GraphPage {
-  readonly value?: GraphEventPayload[];
+/** A calendar as Microsoft Graph gives it. */
+interface GraphCalendarPayload {
+  readonly id?: string;
+  readonly name?: string;
+  readonly isDefaultCalendar?: boolean;
+  readonly owner?: { readonly name?: string; readonly address?: string };
+}
+
+/** What the person can do when a sign-in does not allow the list of calendars. */
+export const NEEDS_CALENDAR_RIGHT = {
+  'google-oauth': 'Sign in again with a refresh token that has the right https://www.googleapis.com/auth/calendar.',
+  'msgraph-oauth': 'Sign in again with a refresh token that has the right Calendars.ReadWrite.',
+} as const;
+
+interface GraphPage<T = GraphEventPayload> {
+  readonly value?: T[];
   readonly '@odata.nextLink'?: string;
   /** On the last page: where to ask later for what has changed since. */
   readonly '@odata.deltaLink'?: string;
@@ -169,6 +185,14 @@ function graphAddress(raw: string): string {
 }
 
 const GRAPH_PAGE_SIZE = 250;
+const GRAPH_CALENDARS_PAGE_SIZE = 100;
+
+/** The path of a calendar of the mailbox that is signed in to. Its main one has one that needs no id. */
+function graphCalendarPath(calendarId: string): string {
+  if (calendarId === FIRST_CALENDAR['msgraph-oauth']) return '/v1.0/me/calendar';
+  const path = `/v1.0/me/calendars/${encodeURIComponent(assertSafeCalendarPathSegment(calendarId, 'Microsoft Graph calendarId'))}`;
+  return new URL(assertExactPathname(`https://graph.microsoft.com${path}`, path, 'Microsoft Graph calendarId')).pathname;
+}
 
 /** What was typed as the address of a feed. Links that calendars offer often begin with webcal:// and lead to the same file. */
 function feedAddress(typed: string): string {
@@ -341,6 +365,8 @@ function normalizeUrlOrigin(raw?: string | null): string | null {
 export class CalendarAccountRegistry {
   private readonly inflightRefresh = new Map<string, Promise<string>>();
   private readonly accountGen = new Map<string, number>();
+  /** What was begun last in each Microsoft account. */
+  private readonly outlookTurns = new Map<string, Promise<void>>();
 
   constructor(
     private readonly db: Database,
@@ -527,7 +553,9 @@ export class CalendarAccountRegistry {
     this.secretStore?.delete(`calendar.account.${id}`);
     const removed = this.db.transaction(() => {
       if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE account_id = ?').run(id);
-      if (hasTable(this.db, 'mod_calendar_sync_marks')) this.db.query('DELETE FROM mod_calendar_sync_marks WHERE source = ?').run(id);
+      for (const table of ['mod_calendar_sync_marks', 'mod_calendar_calendars', 'mod_calendar_lists']) {
+        if (hasTable(this.db, table)) this.db.query(`DELETE FROM ${table} WHERE source = ?`).run(id);
+      }
       return this.db.query('DELETE FROM mod_calendar_accounts WHERE id = ?').run(id).changes > 0;
     })();
     this.on.changed();
@@ -1061,18 +1089,19 @@ export class CalendarAccountRegistry {
   }
 
   /** One Microsoft Graph list, page after page, all of it or up to `maxPages`. `complete` when Microsoft had no more to give. */
-  private async listGraphPages(
+  private async listGraphPages<T extends { readonly id?: string } = GraphEventPayload>(
     request: SignedRequest,
     firstUrl: string,
     maxPages = Number.POSITIVE_INFINITY,
-  ): Promise<{ readonly items: readonly GraphEventPayload[]; readonly complete: boolean }> {
-    const items = new Map<string | undefined, GraphEventPayload>();
+    whatNow: string = CONNECT_WITH_TOKENS,
+  ): Promise<{ readonly items: readonly T[]; readonly complete: boolean }> {
+    const items = new Map<string | undefined, T>();
     const trail = new PageTrail();
     let complete = false;
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
-      const data = await this.readGraphPage(request, url, 'outlook.timezone="UTC"');
-      if (!data) throw refusedSync('Microsoft', 410, CONNECT_WITH_TOKENS);
+      const data = await this.readGraphPage<GraphPage<T>>(request, url, 'outlook.timezone="UTC"', whatNow);
+      if (!data) throw refusedSync('Microsoft', 410, whatNow);
       if (!Array.isArray(data.value)) break;
       const before = items.size;
       for (const item of data.value) items.set(item.id, item);
@@ -1086,37 +1115,79 @@ export class CalendarAccountRegistry {
   }
 
   /** `null` when Microsoft does not know any more what this address asks for. */
-  private async readGraphPage(request: SignedRequest, url: string, prefer: string): Promise<GraphPage | null> {
+  private async readGraphPage<T = GraphPage>(request: SignedRequest, url: string, prefer: string, whatNow: string = CONNECT_WITH_TOKENS): Promise<T | null> {
     const resp = await request(url, { headers: { accept: 'application/json', prefer } });
     this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       if (resp.status === 410) return null;
-      throw refusedSync('Microsoft', resp.status, CONNECT_WITH_TOKENS);
+      throw refusedSync('Microsoft', resp.status, whatNow);
     }
-    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft Graph calendar')) as GraphPage;
+    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft Graph calendar')) as T;
     this.assertNotDisposed();
     return page;
   }
 
   /**
-   * Whether anything in the account's calendar has changed since `mark` was given (`calendarView/delta`). Without a mark, or
-   * with one that ran out, every event is gone through once; from then on it is one request with a short answer.
+   * Outlook answers at most four requests at a time for one mailbox. The calendars of an account are read one after the
+   * other, each with two at a time.
    */
-  async microsoftGraphNews(accountId: string, mark: string | null, now = Date.now()): Promise<SyncNews> {
+  private inTurn<T>(accountId: string, work: () => Promise<T>): Promise<T> {
+    const mine = (this.outlookTurns.get(accountId) ?? Promise.resolve()).then(work);
+    this.outlookTurns.set(accountId, mine.then(() => {}, () => {}));
+    return mine;
+  }
+
+  /** The calendars of a Microsoft account, those that others share with it among them. */
+  async listMicrosoftCalendars(accountId: string): Promise<ListedCalendar[]> {
     this.assertNotDisposed();
     const request = await this.signedIn(accountId, 'msgraph-oauth');
+    const whatNow = NEEDS_CALENDAR_RIGHT['msgraph-oauth'];
+    const { items, complete } = await this.listGraphPages<GraphCalendarPayload>(
+      request, `https://graph.microsoft.com/v1.0/me/calendars?$top=${GRAPH_CALENDARS_PAGE_SIZE}&$select=id,name,owner,isDefaultCalendar`, undefined, whatNow,
+    );
+    // Not every answer says which one is the main one.
+    const mainId = items.find(({ isDefaultCalendar }) => isDefaultCalendar === true)?.id
+      ?? (await this.readGraphPage<GraphCalendarPayload>(request, 'https://graph.microsoft.com/v1.0/me/calendar?$select=id', 'outlook.timezone="UTC"', whatNow))?.id;
+    const main = items.find(({ id }) => id !== undefined && id === mainId);
+    if (!complete || !main) throw new CalendarSyncError('other', 'Microsoft did not give the whole list.');
+    const nameOf = ({ name = '', owner }: GraphCalendarPayload): string => {
+      const isOfAnother = owner?.address !== undefined && owner.address.toLowerCase() !== main.owner?.address?.toLowerCase();
+      return isOfAnother ? `${name.trim()} (${owner.name?.trim() || owner.address})` : name.trim() || NO_TITLE;
+    };
+    return items.flatMap((calendar) => (typeof calendar.id === 'string' && isSafeCalendarPathSegment(calendar.id)
+      ? [{
+          ...(calendar === main ? { calendarId: FIRST_CALENDAR['msgraph-oauth'], ownId: calendar.id } : { calendarId: calendar.id }),
+          address: '',
+          name: nameOf(calendar),
+          isOnAtFirst: true,
+        }]
+      : []));
+  }
+
+  /**
+   * Whether anything in a calendar of the account has changed since `mark` was given (`calendarView/delta`). Without a mark, or
+   * with one that ran out, every event is gone through once; from then on it is one request with a short answer.
+   */
+  microsoftGraphNews(accountId: string, mark: string | null, calendarId: string = FIRST_CALENDAR['msgraph-oauth']): Promise<SyncNews> {
+    return this.inTurn(accountId, () => this.readGraphNews(accountId, mark, calendarId));
+  }
+
+  private async readGraphNews(accountId: string, mark: string | null, calendarId: string, now = Date.now()): Promise<SyncNews> {
+    this.assertNotDisposed();
+    const request = await this.signedIn(accountId, 'msgraph-oauth');
+    const base = calendarId === FIRST_CALENDAR['msgraph-oauth'] ? '/v1.0/me' : graphCalendarPath(calendarId);
     const known = readGraphMark(mark);
     const isAsked = known !== undefined && now < known.until;
     const until = isAsked ? known.until : now + GRAPH_CHANGES_MS;
     const isoAt = (ms: number): string => encodeURIComponent(new Date(ms).toISOString());
     let url = isAsked
       ? graphAddress(known.link)
-      : `https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime=${isoAt(now - 30 * 86_400_000)}&endDateTime=${isoAt(until + 400 * 86_400_000)}`;
+      : `https://graph.microsoft.com${base}/calendarView/delta?startDateTime=${isoAt(now - 30 * 86_400_000)}&endDateTime=${isoAt(until + 400 * 86_400_000)}`;
     let isNew = !isAsked;
     for (let count = 0; count < MAX_GRAPH_CHANGES_PAGES; count += 1) {
       const page = await this.readGraphPage(request, url, `odata.maxpagesize=${GRAPH_CHANGES_PAGE_SIZE}`);
-      if (page === null && isAsked) return this.microsoftGraphNews(accountId, null, now);
+      if (page === null && isAsked) return this.readGraphNews(accountId, null, calendarId, now);
       const next = page?.['@odata.nextLink'];
       const last = page?.['@odata.deltaLink'];
       if (!Array.isArray(page?.value) || (!next && !last)) break;
@@ -1129,16 +1200,21 @@ export class CalendarAccountRegistry {
 
   /**
    * The events of a Microsoft Graph calendar. From 30 days back to 400 days ahead every date of a series is an event of its own
-   * (`calendarView`); single events before and after that come from `/me/events`. With `limit`, only that many of `/me/events`.
+   * (`calendarView`); single events before and after that come from its `events`. With `limit`, only that many of `events`.
    */
-  async fetchMicrosoftGraphEvents(accountId: string, limit?: number): Promise<MicrosoftGraphListing> {
+  fetchMicrosoftGraphEvents(accountId: string, limit?: number, calendarId: string = FIRST_CALENDAR['msgraph-oauth']): Promise<MicrosoftGraphListing> {
+    return this.inTurn(accountId, () => this.readGraphEvents(accountId, limit, calendarId));
+  }
+
+  private async readGraphEvents(accountId: string, limit: number | undefined, calendarId: string): Promise<MicrosoftGraphListing> {
     this.assertNotDisposed();
+    const calendar = `https://graph.microsoft.com${graphCalendarPath(calendarId)}`;
     const request = await this.signedIn(accountId, 'msgraph-oauth');
     const fromMs = Date.now() - 30 * 86_400_000;
     const toMs = Date.now() + 400 * 86_400_000;
     const fields = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees';
-    const eventsUrl = `https://graph.microsoft.com/v1.0/me/events?$top=${limit === undefined ? GRAPH_PAGE_SIZE : Math.min(100, Math.max(1, limit))}&${fields}`;
-    const viewUrl = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${new Date(fromMs).toISOString()}&endDateTime=${new Date(toMs).toISOString()}&$top=${GRAPH_PAGE_SIZE}&${fields}`;
+    const eventsUrl = `${calendar}/events?$top=${limit === undefined ? GRAPH_PAGE_SIZE : Math.min(100, Math.max(1, limit))}&${fields}`;
+    const viewUrl = `${calendar}/calendarView?startDateTime=${new Date(fromMs).toISOString()}&endDateTime=${new Date(toMs).toISOString()}&$top=${GRAPH_PAGE_SIZE}&${fields}`;
     const [view, rest] = limit === undefined
       ? await Promise.all([
           this.listGraphPages(request, viewUrl),
@@ -1193,7 +1269,7 @@ export class CalendarAccountRegistry {
     for (const ev of [...view.items, ...rest.items]) {
       if (typeof ev.id !== 'string' || listedIds.has(ev.id)) continue;
       if (ev.seriesMasterId) seriesIds.add(ev.seriesMasterId);
-      // `/me/events` gives a series once, with its first date. Its dates come one by one from `calendarView`.
+      // `events` gives a series once, with its first date. Its dates come one by one from `calendarView`.
       if (ev.type === 'seriesMaster') {
         seriesIds.add(ev.id);
         continue;
@@ -1240,22 +1316,22 @@ export class CalendarAccountRegistry {
     };
   }
 
+  private static graphEventUrl(eventId: string, calendarId: string): string {
+    const base = calendarId === FIRST_CALENDAR['msgraph-oauth'] ? '/v1.0/me' : graphCalendarPath(calendarId);
+    const path = `${base}/events/${encodeURIComponent(assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId'))}`;
+    return assertExactPathname(`https://graph.microsoft.com${path}`, path, 'Microsoft Graph event URL');
+  }
+
   /** RSVP to a Microsoft Graph calendar event (`/accept`, `/decline`, `/tentativelyAccept`). */
-  async rsvpMicrosoftGraphEvent(accountId: string, eventId: string, status: RsvpStatus): Promise<{ readonly ok: boolean }> {
+  async rsvpMicrosoftGraphEvent(accountId: string, eventId: string, status: RsvpStatus, calendarId: string = FIRST_CALENDAR['msgraph-oauth']): Promise<{ readonly ok: boolean }> {
     this.assertNotDisposed();
     if (status === 'NEEDS-ACTION') {
       throw new Error('Microsoft Graph calendar RSVP does not support NEEDS-ACTION (use ACCEPTED, DECLINED, or TENTATIVE).');
     }
-    const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
-    const encEventId = encodeURIComponent(safeEventId);
+    const eventUrl = CalendarAccountRegistry.graphEventUrl(eventId, calendarId);
     const request = await this.signedIn(accountId, 'msgraph-oauth');
     const action = status === 'ACCEPTED' ? 'accept' : status === 'DECLINED' ? 'decline' : 'tentativelyAccept';
-    const rsvpUrl = assertExactPathname(
-      `https://graph.microsoft.com/v1.0/me/events/${encEventId}/${action}`,
-      `/v1.0/me/events/${encEventId}/${action}`,
-      'Microsoft Graph RSVP URL',
-    );
-    const resp = await request(rsvpUrl, {
+    const resp = await request(`${eventUrl}/${action}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sendResponse: true }),
@@ -1267,17 +1343,11 @@ export class CalendarAccountRegistry {
   }
 
   /** Delete a Microsoft Graph calendar event. */
-  async deleteMicrosoftGraphEvent(accountId: string, eventId: string): Promise<{ readonly deleted: boolean }> {
+  async deleteMicrosoftGraphEvent(accountId: string, eventId: string, calendarId: string = FIRST_CALENDAR['msgraph-oauth']): Promise<{ readonly deleted: boolean }> {
     this.assertNotDisposed();
-    const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
-    const encEventId = encodeURIComponent(safeEventId);
+    const eventUrl = CalendarAccountRegistry.graphEventUrl(eventId, calendarId);
     const request = await this.signedIn(accountId, 'msgraph-oauth');
-    const deleteUrl = assertExactPathname(
-      `https://graph.microsoft.com/v1.0/me/events/${encEventId}`,
-      `/v1.0/me/events/${encEventId}`,
-      'Microsoft Graph delete URL',
-    );
-    const resp = await request(deleteUrl, { method: 'DELETE' });
+    const resp = await request(eventUrl, { method: 'DELETE' });
     const alreadyGone = resp.status === 404 || resp.status === 410;
     if (!resp.ok && !alreadyGone) throw await refusedChange('Microsoft', resp);
     await resp.body?.cancel().catch(() => {});

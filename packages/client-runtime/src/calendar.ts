@@ -138,11 +138,28 @@ export interface CalendarSyncState {
   readonly lastSyncedAt?: number | undefined;
   /** Why its events don't come at the moment. */
   readonly problem?: string | undefined;
+  /** Those of an account. */
+  readonly calendars?: readonly AccountCalendar[] | undefined;
 }
 
-/** Another calendar that is connected, whose events are taken over. */
-export interface CalendarAccount extends CalendarSyncState {
+/** One calendar of an account. */
+export interface AccountCalendar extends CalendarSyncState {
   readonly id: string;
+  /** Together with `id` it says which one it is. */
+  readonly address: string;
+  readonly name: string;
+  /** Whether its events are taken over. */
+  readonly isOn: boolean;
+}
+
+interface WithCalendars extends CalendarSyncState {
+  readonly id: string;
+  /** Empty until it was read which ones there are. */
+  readonly calendars: readonly AccountCalendar[];
+}
+
+/** An account elsewhere that is connected, whose events are taken over. */
+export interface CalendarAccount extends WithCalendars {
   readonly label: string;
   readonly provider: keyof typeof CALENDAR_PROVIDERS;
   readonly emailOrUser: string;
@@ -157,7 +174,7 @@ export interface CalendarFeed extends CalendarSyncState {
 }
 
 /** A calendar the service is signed in to by its settings, without a connected account. */
-export interface CalendarWithoutAccount extends CalendarSyncState {
+export interface CalendarWithoutAccount extends WithCalendars {
   readonly provider: 'google-oauth' | 'caldav';
 }
 
@@ -175,11 +192,23 @@ export async function loadCalendars(client: Pick<GoodVibesClient, 'call'>): Prom
   return { accounts, withoutAccount, feeds: subscriptions };
 }
 
-/** How it stands with the events of another calendar, in words. */
-export function calendarSyncText({ lastSyncedAt, problem }: CalendarSyncState): string {
+/** How it stands with the events of another calendar, or of all calendars of an account, in words. */
+export function calendarSyncText({ lastSyncedAt, problem, calendars = [] }: CalendarSyncState): string {
+  if (problem === undefined && calendars.length > 0 && !calendars.some(({ isOn }) => isOn)) return 'None of its calendars is switched on';
   if (lastSyncedAt === undefined) return problem ?? 'Not all of its events are here yet';
   if (problem === undefined) return 'Kept up to date';
   return `${problem} · Last up to date ${new Date(lastSyncedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`;
+}
+
+/** What there is to say of one calendar beside what the line of its account says. */
+export function oneCalendarText(calendar: AccountCalendar, account: CalendarSyncState): string | undefined {
+  if (!calendar.isOn || (calendar.problem === undefined ? calendar.lastSyncedAt !== undefined : calendar.problem === account.problem)) return undefined;
+  return calendarSyncText(calendar);
+}
+
+/** Switches a calendar of an account on, which takes over its events, or off, which removes them here. */
+export async function turnCalendar(client: Pick<GoodVibesClient, 'call'>, account: WithCalendars, { id, address }: AccountCalendar, isOn: boolean): Promise<void> {
+  await client.call('calendar.accounts.setCalendar', { id: account.id, calendarId: id, address, isOn });
 }
 
 /** What a person fills in to connect another calendar. */
@@ -220,9 +249,9 @@ export async function connectCalendar(client: GoodVibesClient, { label, provider
 
 const SYNC_METHODS = { 'google-oauth': 'calendar.syncGoogle', 'msgraph-oauth': 'calendar.syncMicrosoftGraph', caldav: 'calendar.syncCalDav' } as const;
 
-/** Gets the events of another calendar now. The number of them. */
+/** Gets the events of an account now, of all its calendars that are switched on. The number of them. */
 export async function syncCalendar(client: GoodVibesClient, calendar: CalendarAccount | CalendarWithoutAccount): Promise<number> {
-  const { synced = 0 } = await client.call<{ synced?: number }>(SYNC_METHODS[calendar.provider], 'id' in calendar ? { accountId: calendar.id } : {});
+  const { synced = 0 } = await client.call<{ synced?: number }>(SYNC_METHODS[calendar.provider], 'label' in calendar ? { accountId: calendar.id } : {});
   return synced;
 }
 

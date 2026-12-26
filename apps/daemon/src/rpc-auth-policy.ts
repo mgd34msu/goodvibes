@@ -182,6 +182,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'calendar.accounts.list': ADMIN_FORBIDDEN,
   'calendar.accounts.register': ADMIN_FORBIDDEN,
   'calendar.accounts.remove': ADMIN_FORBIDDEN,
+  'calendar.accounts.setCalendar': ADMIN_FORBIDDEN,
   'calendar.caldav.discover': ADMIN_FORBIDDEN,
   'calendar.change': ADMIN_FORBIDDEN,
   'calendar.delete': ADMIN_FORBIDDEN,

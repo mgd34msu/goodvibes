@@ -25,10 +25,12 @@ import {
   loadCalendarEvents,
   loadCalendars,
   localDateTimeInput,
+  oneCalendarText,
   repeatProblem,
   syncCalendar,
   syncedText,
   syncFeed,
+  turnCalendar,
   whyNotDone,
   whyNotLoaded,
   withStart,
@@ -527,6 +529,7 @@ class CalendarScreen extends PagesScreen<Page> {
             return `Disconnected ${account.label}`;
           }),
         },
+        ...this.calendarRows(account),
       ],
     };
   }
@@ -535,8 +538,26 @@ class CalendarScreen extends PagesScreen<Page> {
     return {
       title: CALENDAR_PROVIDERS[calendar.provider],
       lines: [{ text: 'It is set up in the settings of the service.' }, standingLine(calendar)],
-      rows: [{ id: 'sync', label: 'Sync now', run: () => this.sync(calendar) }],
+      rows: [{ id: 'sync', label: 'Sync now', run: () => this.sync(calendar) }, ...this.calendarRows(calendar)],
     };
+  }
+
+  /** The calendars of an account, each switched on or off by its row. */
+  private calendarRows(account: CalendarAccount | CalendarWithoutAccount): Row[] {
+    return headed('Its calendars', account.calendars.map((calendar) => {
+      const { id, address, name, isOn, problem } = calendar;
+      const text = oneCalendarText(calendar, account);
+      return {
+        id: `calendar:${id}\0${address}`,
+        label: name,
+        right: isOn ? 'on' : 'off',
+        ...(text === undefined ? {} : { detail: text, isDanger: problem !== undefined }),
+        run: () => this.change(isOn ? 'Removing its events here' : 'Switching it on', async () => {
+          await turnCalendar(this.client, account, calendar, !isOn);
+          return isOn ? `The events of ${name} are not here any more.` : `${name} is switched on.`;
+        }),
+      };
+    }));
   }
 
   private feedView(feed: CalendarFeed): View {

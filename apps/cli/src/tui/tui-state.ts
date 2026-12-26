@@ -668,6 +668,7 @@ export interface RpcModelCatalogItem {
     readonly multimodal?: boolean | undefined;
   } | undefined;
   readonly source?: 'live' | 'models.dev' | 'cache' | 'builtin' | 'synthetic' | undefined;
+  readonly releaseDate?: string | undefined;
   readonly listedAt?: number | undefined;
   readonly available: boolean;
   readonly synthetic?: {
@@ -981,6 +982,7 @@ export function mapRpcModelToEntry(m: RpcModelCatalogItem, curModel: string | un
     ...(m.outputPerMTok !== undefined ? { outputPerMTok: m.outputPerMTok } : {}),
     ...(m.capabilities ? { capabilities: m.capabilities } : {}),
     ...(m.source ? { source: m.source } : {}),
+    ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}),
     ...(m.listedAt !== undefined ? { listedAt: m.listedAt } : {}),
     ...(m.synthetic ? { synthetic: m.synthetic } : {}),
     available: m.available,

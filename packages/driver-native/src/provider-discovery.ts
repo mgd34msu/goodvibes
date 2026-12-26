@@ -342,12 +342,17 @@ async function fetchSubscriptionModels(
   }, new URL(`${base}${path}`))));
 }
 
-/** Tells the accounts of a subscription apart without keeping the sign-in itself. */
-function subscriptionAccount(providerId: string, key: string | undefined): { readonly account?: string } {
-  if (!key || !SUBSCRIPTION_PROVIDERS.has(providerId)) return {};
+/** Tells apart whose list a provider gave, by the sign-in or the key and the address, without keeping any of them. */
+function accountOf(
+  { id, baseUrlEnv }: BuiltinProviderSpec,
+  key: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly account?: string } {
+  if (!key) return {};
   // A ChatGPT token is renewed every few days; the account inside it stays the same.
-  const who = (providerId === 'openai-codex' ? extractChatGptAccountId(key) : undefined) ?? key;
-  return { account: createHash('sha256').update(`${providerId}\n${who}`).digest('hex').slice(0, 24) };
+  const who = (id === 'openai-codex' ? extractChatGptAccountId(key) : undefined) ?? key;
+  const address = baseUrlEnv && Object.hasOwn(env, baseUrlEnv) ? env[baseUrlEnv]?.trim() : undefined;
+  return { account: createHash('sha256').update([id, who, ...(address ? [address] : [])].join('\n')).digest('hex').slice(0, 24) };
 }
 
 /** Resolve a live endpoint for `model`, transparently exchanging cloud/OAuth tokens when needed. */
@@ -614,7 +619,7 @@ export function listProvidersWithStatus(
         || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
         || (p.id === 'anthropic-vertex' && hasGoogleAdc),
       );
-      return { ...p, configured: hasKey, ...subscriptionAccount(p.id, key) };
+      return { ...p, configured: hasKey, ...accountOf(p, key, env) };
     };
     return [
       ...BUILTIN_PROVIDERS.map(formatProvider),
@@ -658,7 +663,7 @@ export async function listProvidersWithStatusAsync(
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
       || (p.id === 'anthropic-vertex' && hasGoogleAdc),
     );
-    return { ...p, configured: hasKey, ...subscriptionAccount(p.id, altKey) };
+    return { ...p, configured: hasKey, ...accountOf(p, altKey, env) };
   };
   return Promise.all([
     ...BUILTIN_PROVIDERS.map(formatProvider),

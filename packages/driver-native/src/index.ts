@@ -164,6 +164,7 @@ export {
 } from './provider-catalog.ts';
 export * from './catalog.ts';
 export * from './model-catalog-service.ts';
+export * from './listed-thinking.ts';
 export * from './cloud-auth.ts';
 export * from './compaction.ts';
 export * from './routing-batteries.ts';
@@ -394,8 +395,8 @@ export class NativeAgentDriver implements AgentDriver {
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
       modelsDevUrl: options.modelsDevUrl,
-      listProviders: () => this.listProviders(),
-      listProvidersAsync: () => this.listProvidersAsync(),
+      listProviders: () => listProvidersWithStatus(this.discoveryContext()),
+      listProvidersAsync: () => listProvidersWithStatusAsync(this.discoveryContext()),
       discoverProviderModels: (pid) => this.discoverProviderModels(pid),
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
@@ -761,15 +762,18 @@ export class NativeAgentDriver implements AgentDriver {
     return resolveLiveProviderEndpoint(this.discoveryContext(), model, env, fetchImpl, signal);
   }
 
-  /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
+  /** Every provider and connection with what is set up of it now, and the models it offers first. */
   listProviders(): ProviderWithStatus[] {
-    return listProvidersWithStatus(this.discoveryContext());
+    return listProvidersWithStatus(this.discoveryContext()).map(this.withFirstModels);
   }
 
   /** Async variant of `listProviders()` that resolves external secret refs such as `op://`. */
   async listProvidersAsync(): Promise<ProviderWithStatus[]> {
-    return listProvidersWithStatusAsync(this.discoveryContext());
+    return (await listProvidersWithStatusAsync(this.discoveryContext())).map(this.withFirstModels);
   }
+
+  private readonly withFirstModels = (provider: ProviderWithStatus): ProviderWithStatus =>
+    (provider.defaultModels.length > 0 ? provider : { ...provider, defaultModels: this.modelCatalog.suggestedModels(provider) });
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const configured = (await this.listProvidersAsync()).filter((p) => p.configured);
@@ -778,9 +782,7 @@ export class NativeAgentDriver implements AgentDriver {
       displayName: this.displayName,
       installed: true,
       authenticated: configured.length > 0 || Boolean(this.options.resolveEndpoint),
-      models: configured.length > 0
-        ? configured.flatMap((p) => p.defaultModels)
-        : ['openai/gpt-5.4', 'openai/gpt-4.1', 'anthropic/claude-sonnet-4-6', 'google/gemini-2.5-pro'],
+      models: configured.flatMap((p) => p.defaultModels),
       capabilities: this.capabilities,
     };
   }
@@ -918,7 +920,7 @@ export class NativeAgentDriver implements AgentDriver {
             { maxRetries: 0, baseDelayMs: 50 },
             {
               config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds,
-              isWithoutThinking: isThinkingRefused, onThinkingRefused,
+              isWithoutThinking: isThinkingRefused, onThinkingRefused, thinking: this.modelCatalog.thinkingOf(mdl),
             },
             this.getEffectiveSecretValues(),
           ));
@@ -1384,6 +1386,7 @@ export class NativeAgentDriver implements AgentDriver {
                     providerId: provId,
                     customProviderIds,
                     maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
+                    thinking: this.modelCatalog.thinkingOf(mdl),
                     maxTokensOverride: longestAnswer,
                     isWithoutThinking: isThinkingRefused,
                     onThinkingRefused,
@@ -1405,6 +1408,7 @@ export class NativeAgentDriver implements AgentDriver {
                   extra?.noCacheWrite ? undefined : this.geminiCache,
                   extraSecrets,
                   customProviderIds,
+                  this.modelCatalog.thinkingOf(mdl),
                 );
               }
               if (epWithSession.kind === 'openai-responses') {

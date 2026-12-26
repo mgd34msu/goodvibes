@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { readableErrorBody } from '@goodvibes/contracts';
 import {
   DEFAULT_LOCAL_OPENAI_RUNTIMES,
@@ -10,13 +11,16 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { readListedPrice, readPriceList, savedPriceList, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
-import { FALLBACK_CONTEXT_WINDOW, listedModels, resolveModelPricing, type ModelLimits, type ModelPrice } from './catalog.ts';
+import { listedPrice, readListedPrice, readPriceList, savedPriceList, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
+import { listedModels, resolveModelPricing, type ModelLimits, type ModelPrice } from './catalog.ts';
 import { ConnectionListError, readConnectionModels, whySilent } from './connection-check.ts';
+import knownModels from './known-models.json.gz' with { type: 'file' };
+import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } from './listed-thinking.ts';
 import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
 import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
 import { atomicWriteJson } from './saved-json.ts';
+import { suggestModels } from './suggested-models.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
 
 export type ModelCatalogFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -109,7 +113,6 @@ interface StoredModelsDevEntry {
   readonly displayName: string;
   readonly family?: string | undefined;
   readonly pricingTier: ModelCatalogPricingTier;
-  readonly qualityTier: ModelCatalogQualityTier;
   readonly contextWindow?: number | undefined;
   readonly maxOutputTokens?: number | undefined;
   readonly inputPerMTok?: number | undefined;
@@ -118,7 +121,11 @@ interface StoredModelsDevEntry {
   readonly cacheWritePerMTok?: number | undefined;
   readonly longRequests?: ListedPrice['longRequests'];
   readonly capabilities?: ModelCatalogCapabilities | undefined;
+  /** How it thinks; left out for a model that doesn't. */
+  readonly thinking?: ListedThinking | undefined;
   readonly releaseDate?: string | undefined;
+  /** `alpha`, `beta` or `deprecated`. */
+  readonly status?: string | undefined;
 }
 
 interface ModelsDevCacheFile {
@@ -127,10 +134,8 @@ interface ModelsDevCacheFile {
   readonly ttlMs: number;
   readonly etag?: string | undefined;
   readonly models: readonly StoredModelsDevEntry[];
-  /** What the makers take for all models in the list. A file from an older version does not have it. */
-  readonly prices?: PriceList | undefined;
-  /** Whether the list says of every model if it reads pictures and PDFs. In a file from an older version it does not. */
-  readonly hasInputs?: boolean | undefined;
+  /** What the makers take for all models in the list. */
+  readonly prices: PriceList;
 }
 
 interface ProviderModelsCacheFile {
@@ -143,7 +148,8 @@ interface ProviderModelsCacheFile {
 }
 
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
-const MODELS_DEV_CACHE_VERSION = 2;
+/** A file of an earlier version is not read: it says less about the models than the list that comes with GoodVibes. */
+const MODELS_DEV_CACHE_VERSION = 3;
 export const SYNTHETIC_MULTI_PROVIDER_ID = 'multi';
 export const CLOUD_PROVIDERS: ReadonlySet<string> = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000;
@@ -247,7 +253,6 @@ function asFiniteNumber(value: unknown): number | undefined {
 }
 
 const VALID_PRICING_TIERS: ReadonlySet<string> = new Set(['free', 'paid', 'subscription', 'unknown']);
-const VALID_QUALITY_TIERS: ReadonlySet<string> = new Set(['frontier', 'strong', 'fast', 'unknown']);
 
 function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null {
   const rec = asRecord(raw);
@@ -263,10 +268,6 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
       : 'unknown';
   const isFreeTagged = rawId.toLowerCase().endsWith(':free') || id.toLowerCase().endsWith(':free');
   const pricingTier: ModelCatalogPricingTier = isFreeTagged ? 'free' : rawPricingTier;
-  const qualityTier: ModelCatalogQualityTier =
-    typeof rec['qualityTier'] === 'string' && VALID_QUALITY_TIERS.has(rec['qualityTier'])
-      ? (rec['qualityTier'] as ModelCatalogQualityTier)
-      : 'unknown';
   const family = typeof rec['family'] === 'string' && rec['family'].trim() ? rec['family'].trim() : undefined;
   const contextWindow = asFiniteNumber(rec['contextWindow']);
   const maxOutputTokens = asFiniteNumber(rec['maxOutputTokens']);
@@ -282,11 +283,12 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
         ...(capsRec['toolCalling'] === true ? { toolCalling: true } : {}),
         ...(capsRec['reasoning'] === true ? { reasoning: true } : {}),
         ...(capsRec['multimodal'] === true ? { multimodal: true } : {}),
-        // A file from an older version only says that a model reads pictures, PDFs or both.
-        ...(typeof capsRec['pictures'] === 'boolean' ? { pictures: capsRec['pictures'] } : capsRec['multimodal'] === true ? { pictures: true } : {}),
+        ...(typeof capsRec['pictures'] === 'boolean' ? { pictures: capsRec['pictures'] } : {}),
         ...(typeof capsRec['pdfs'] === 'boolean' ? { pdfs: capsRec['pdfs'] } : {}),
       }
     : undefined;
+  const thinking = savedThinking(rec['thinking']);
+  const status = typeof rec['status'] === 'string' ? rec['status'] : undefined;
   return {
     id,
     rawId,
@@ -294,7 +296,6 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
     displayName,
     ...(family ? { family } : {}),
     pricingTier,
-    qualityTier,
     ...(contextWindow && contextWindow > 0 ? { contextWindow: Math.floor(contextWindow) } : {}),
     ...(maxOutputTokens && maxOutputTokens > 0 ? { maxOutputTokens: Math.floor(maxOutputTokens) } : {}),
     ...(inputPerMTok !== undefined ? { inputPerMTok } : {}),
@@ -303,7 +304,9 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
     ...(cacheWritePerMTok !== undefined ? { cacheWritePerMTok } : {}),
     ...(!stripStoredPaidRates && Array.isArray(rec['longRequests']) ? { longRequests: rec['longRequests'] as ListedPrice['longRequests'] } : {}),
     ...(capabilities ? { capabilities } : {}),
+    ...(thinking ? { thinking } : {}),
     ...(releaseDate ? { releaseDate } : {}),
+    ...(status ? { status } : {}),
   };
 }
 
@@ -464,40 +467,10 @@ export function buildSyntheticMultiProviderModels(
   return out;
 }
 
-function inferQualityTier(modelId: string, inputPerMTok?: number, reasoning?: boolean): ModelCatalogQualityTier {
-  const lower = modelId.toLowerCase();
-  if (
-    lower.includes('opus')
-    || lower.includes('gpt-5')
-    || lower.includes('o3-pro')
-    || lower.includes('o1-pro')
-    || lower.includes('gemini-2.5-pro')
-    || lower.includes('gemini-3')
-    || lower.includes('grok-4')
-    || lower.includes('sonnet-4')
-    || lower.includes('reasoner')
-    || lower.includes('r1')
-    || (inputPerMTok !== undefined && inputPerMTok >= 2.5)
-  ) {
-    return 'frontier';
-  }
-  if (
-    lower.includes('mini')
-    || lower.includes('nano')
-    || lower.includes('haiku')
-    || lower.includes('flash')
-    || lower.includes('lite')
-    || lower.includes('8b')
-    || lower.includes('7b')
-    || lower.includes('3b')
-    || (inputPerMTok !== undefined && inputPerMTok > 0 && inputPerMTok <= 0.35)
-  ) {
-    return 'fast';
-  }
-  if (reasoning || lower.includes('coder') || lower.includes('pro') || lower.includes('large') || lower.includes('70b') || lower.includes('480b')) {
-    return 'strong';
-  }
-  return 'strong';
+/** How strong a model is, by what its maker takes for a million tokens of input: the list has nothing else to tell it by. */
+function qualityByPrice(input: number | undefined): ModelCatalogQualityTier {
+  if (!input) return 'unknown';
+  return input >= 2.5 ? 'frontier' : input <= 0.35 ? 'fast' : 'strong';
 }
 
 function inferPricingTier(
@@ -586,7 +559,7 @@ export function parseModelsDevApiJson(
       const limit = asRecord(m['limit']);
       const contextWindow = asFiniteNumber(limit?.['context']);
       const maxOutputTokens = asFiniteNumber(limit?.['output']);
-      const reasoning = m['reasoning'] === true;
+      const thinking = readListedThinking(m);
       const toolCalling = m['tool_call'] === true;
       const multimodal = Boolean(inputMods?.some((mod) => mod === 'image' || mod === 'pdf' || mod === 'video' || mod === 'audio'));
       const displayName = typeof m['name'] === 'string' && m['name'].trim() ? m['name'].trim() : rawId;
@@ -603,7 +576,6 @@ export function parseModelsDevApiJson(
         displayName,
         ...(family ? { family } : {}),
         pricingTier: entryPricingTier,
-        qualityTier: inferQualityTier(rawId, inputPerMTok, reasoning),
         ...(contextWindow && contextWindow > 0 ? { contextWindow: Math.floor(contextWindow) } : {}),
         ...(maxOutputTokens && maxOutputTokens > 0 ? { maxOutputTokens: Math.floor(maxOutputTokens) } : {}),
         ...(!omitPaidRates && inputPerMTok !== undefined ? { inputPerMTok } : {}),
@@ -613,15 +585,52 @@ export function parseModelsDevApiJson(
         ...(!omitPaidRates && longRequests ? { longRequests } : {}),
         capabilities: {
           ...(toolCalling ? { toolCalling: true } : {}),
-          ...(reasoning ? { reasoning: true } : {}),
+          ...(thinking ? { reasoning: true } : {}),
           ...(multimodal ? { multimodal: true } : {}),
           ...(inputMods ? inputsOfKinds(inputMods) : {}),
         },
+        ...(thinking ? { thinking } : {}),
         ...(releaseDate ? { releaseDate } : {}),
+        ...(typeof m['status'] === 'string' ? { status: m['status'] } : {}),
       });
     }
   }
   return entries;
+}
+
+/** Everything GoodVibes keeps of the `models.dev` list. */
+export function keptOfModelsDev(payload: unknown, knownProviderIds: ReadonlySet<string>, fetchedAt: number): ModelsDevCacheFile {
+  return {
+    version: MODELS_DEV_CACHE_VERSION,
+    fetchedAt,
+    ttlMs: MODELS_DEV_TTL_MS,
+    models: parseModelsDevApiJson(payload, knownProviderIds),
+    prices: readPriceList(payload, fetchedAt),
+  };
+}
+
+function savedModelsDev(text: string): ModelsDevCacheFile | null {
+  const rec = asRecord(JSON.parse(text));
+  if (rec?.['version'] !== MODELS_DEV_CACHE_VERSION) return null;
+  const { fetchedAt, ttlMs, etag, models } = rec;
+  const prices = savedPriceList(rec['prices']);
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || !Array.isArray(models) || !prices) return null;
+  return {
+    version: MODELS_DEV_CACHE_VERSION,
+    fetchedAt,
+    ttlMs: typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : MODELS_DEV_TTL_MS,
+    ...(typeof etag === 'string' ? { etag } : {}),
+    models: models.map(sanitizeStoredModelsDevEntry).filter((entry) => entry !== null),
+    prices,
+  };
+}
+
+let shippedModels: ModelsDevCacheFile | null | undefined;
+
+/** The list as it was when this version of GoodVibes was made. It stands in until the present one is there. */
+function shippedModelsDev(): ModelsDevCacheFile | null {
+  shippedModels ??= savedModelsDev(gunzipSync(readFileSync(knownModels)).toString('utf8'));
+  return shippedModels;
 }
 
 export interface ModelCatalogServiceOptions {
@@ -639,17 +648,20 @@ export interface ModelCatalogServiceOptions {
 }
 
 /**
- * Unified live model catalog & provider discovery service (v3 parity):
- * - Caches `models.dev/api.json` on disk with 24h TTL + ETag conditional 304 checks.
- * - Caches per-provider live `/models` discovery on disk with 1h TTL.
- * - Probes local OpenAI-compatible runtimes (Ollama, LM Studio, llama.cpp, vLLM, SGLang).
- * - Merges live provider lists with `models.dev` metadata and built-in fallbacks so the catalog is never empty and never silently stale.
- * - A subscription shows only the list of the account that is signed in: `models.dev` adds details to it, never models.
+ * Which models there are, and what is known of them:
+ * - A provider that is connected with a key, a sign-in or an address says itself which models there are; exactly those are shown.
+ *   Its list is kept for an hour.
+ * - `models.dev` says the rest: prices, sizes, thinking levels and age. Its list is kept for a day; one comes with GoodVibes.
+ * - The models `models.dev` has of a provider are shown only while the provider itself has given no list.
+ * - Servers on this computer (Ollama, LM Studio, llama.cpp, vLLM, SGLang) are looked for where they usually are.
  */
 export class ModelCatalogService {
   private modelsDevCache: ModelsDevCacheFile | null = null;
   private pricesOfProviders: { readonly from: ModelsDevCacheFile | null; readonly prices: Readonly<Record<string, ModelPrice>> } = { from: null, prices: {} };
   private listed: { readonly from: ModelsDevCacheFile | null; readonly find: ReturnType<typeof listedModels<StoredModelsDevEntry>> } = { from: null, find: () => undefined };
+  private byProvider: { readonly from: ModelsDevCacheFile | null; readonly models: ReadonlyMap<string, readonly StoredModelsDevEntry[]> } = { from: null, models: new Map() };
+  /** By provider: out of its own list `own`, or out of models.dev. */
+  private readonly suggested = new Map<string, { readonly own: readonly string[] | undefined; readonly models: readonly string[] }>();
   /** What the providers' own lists say of what their models read. */
   readonly inputs: KnownInputs;
   /** Hears of something new in the catalog, and of another reason why a list could not be read. */
@@ -697,35 +709,12 @@ export class ModelCatalogService {
     const mdPath = this.getModelsDevCachePath();
     if (mdPath && existsSync(mdPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(mdPath, 'utf8')) as unknown;
-        const rec = asRecord(parsed);
-        if (
-          rec
-          && rec['version'] === MODELS_DEV_CACHE_VERSION
-          && typeof rec['fetchedAt'] === 'number'
-          && Number.isFinite(rec['fetchedAt'])
-          && Array.isArray(rec['models'])
-        ) {
-          const sanitizedModels: StoredModelsDevEntry[] = [];
-          for (const item of rec['models']) {
-            const valid = sanitizeStoredModelsDevEntry(item);
-            if (valid) sanitizedModels.push(valid);
-          }
-          const rawTtl = rec['ttlMs'];
-          this.modelsDevCache = {
-            version: MODELS_DEV_CACHE_VERSION,
-            fetchedAt: rec['fetchedAt'],
-            ttlMs: typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : MODELS_DEV_TTL_MS,
-            etag: typeof rec['etag'] === 'string' ? rec['etag'] : undefined,
-            models: sanitizedModels,
-            prices: savedPriceList(rec['prices']),
-            hasInputs: rec['hasInputs'] === true,
-          };
-        }
+        this.modelsDevCache = savedModelsDev(readFileSync(mdPath, 'utf8'));
       } catch {
         // Ignore corrupt cache file; next refresh will rewrite atomically
       }
     }
+    this.modelsDevCache ??= shippedModelsDev();
     const providers = this.options.listProviders();
     for (const p of providers) {
       this.loadProviderCacheFromDisk(p.id.toLowerCase());
@@ -784,17 +773,12 @@ export class ModelCatalogService {
     };
   }
 
-  /** Whether everything is in the saved list that this version reads out of it. */
-  private isListWhole(): boolean {
-    return this.modelsDevCache?.prices !== undefined && this.modelsDevCache.hasInputs === true;
-  }
-
   private isModelsDevStale(): boolean {
-    if (!this.modelsDevCache || !this.isListWhole() || this.modelsDevCache.models.length === 0) return true;
+    if (!this.modelsDevCache || this.modelsDevCache === shippedModels || this.modelsDevCache.models.length === 0) return true;
     return this.now() - this.modelsDevCache.fetchedAt >= this.modelsDevCache.ttlMs;
   }
 
-  /** What the makers take for their models; `undefined` while the list was never fetched. */
+  /** What the makers take for their models. */
   priceList(): PriceList | undefined {
     this.hydrateFromDisk();
     return this.modelsDevCache?.prices;
@@ -829,11 +813,10 @@ export class ModelCatalogService {
       // Being signed in to a cloud on this machine doesn't mean that it has models to offer.
       .sort((a, b) => Number(CLOUD_PROVIDERS.has(a.id)) - Number(CLOUD_PROVIDERS.has(b.id)));
     if (current && providers.some((p) => current.toLowerCase().startsWith(`${p.id.toLowerCase()}/`))) return current;
-    /** Out of its built-in names and its saved list. */
+    /** Out of the names typed in for it, its saved list and models.dev. */
     const modelOf = (provider: ProviderWithStatus): string | undefined => {
-      const preferred = provider.id === 'openai' ? ['openai/gpt-4.1', ...provider.defaultModels] : provider.defaultModels;
       const listed = (this.savedList(provider)?.models ?? []).map((m) => qualifyModel(provider.id.toLowerCase(), m));
-      return preferred.find((m) => listed.length === 0 || listed.includes(m)) ?? listed[0];
+      return provider.defaultModels.find((m) => listed.length === 0 || listed.includes(m)) ?? this.suggestedModels(provider)[0] ?? listed[0];
     };
     const modelHere = (): string | undefined => {
       for (const { id } of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
@@ -897,6 +880,41 @@ export class ModelCatalogService {
     return this.listedModel(model)?.entry;
   }
 
+  /** How a model thinks; `undefined` for one that is not in the list. */
+  thinkingOf(model: string): ListedThinking | undefined {
+    const found = this.listedModel(model);
+    return found && (found.entry.thinking ?? NO_THINKING);
+  }
+
+  /** What models.dev has of a provider. */
+  private modelsOf(providerId: string): readonly StoredModelsDevEntry[] {
+    if (this.byProvider.from !== this.modelsDevCache) {
+      this.byProvider = { from: this.modelsDevCache, models: Map.groupBy(this.modelsDevCache?.models ?? [], ({ provider }) => provider) };
+      this.suggested.clear();
+    }
+    return this.byProvider.models.get(providerId) ?? [];
+  }
+
+  /** The models to offer first of a provider; of a subscription and a connection none, their own lists say what there is. */
+  suggestedModels(provider: ProviderWithStatus): readonly string[] {
+    this.hydrateFromDisk();
+    const id = provider.id.toLowerCase();
+    if (provider.isConnection || SUBSCRIPTION_PROVIDERS.has(id)) return [];
+    const own = this.savedList(provider)?.models;
+    // Only the cloud itself knows which models an account of it may use.
+    if (!own && CLOUD_PROVIDERS.has(id)) return [];
+    const all = this.modelsOf(id);
+    const known = this.suggested.get(id);
+    if (known && known.own === own) return known.models;
+    const offered = own?.flatMap((name) => {
+      const entry = this.listedModel(qualifyModel(id, name))?.entry;
+      return entry ? [{ ...entry, id: qualifyModel(id, name) }] : [];
+    });
+    const models = suggestModels(offered ?? all, (maker) => normalizeProviderId(maker) === id);
+    this.suggested.set(id, { own, models });
+    return models;
+  }
+
   private listedModel(model: string): { readonly entry: StoredModelsDevEntry; readonly isOfMaker: boolean } | undefined {
     this.hydrateFromDisk();
     if (this.listed.from !== this.modelsDevCache) this.listed = { from: this.modelsDevCache, find: listedModels(this.modelsDevCache?.models ?? []) };
@@ -908,14 +926,11 @@ export class ModelCatalogService {
     return this.now() - cached.fetchedAt >= cached.ttlMs;
   }
 
-  /**
-   * The saved list of a provider; that of a subscription only while the account it belongs to is signed in,
-   * that of a connection only while it leads to the same address.
-   */
+  /** The saved list of a provider, as long as it is the one of the key, the sign-in or the address in use. */
   private savedList(provider: ProviderWithStatus): ProviderModelsCacheFile | undefined {
     const saved = this.loadProviderCacheFromDisk(provider.id);
-    if (!saved || !(provider.isConnection || SUBSCRIPTION_PROVIDERS.has(provider.id.toLowerCase()))) return saved;
-    return provider.configured && saved.account === provider.account ? saved : undefined;
+    if (saved?.account !== provider.account) return undefined;
+    return provider.configured || !(provider.isConnection || SUBSCRIPTION_PROVIDERS.has(provider.id.toLowerCase())) ? saved : undefined;
   }
 
   private nextProviderSeq(pid: string): number {
@@ -1025,6 +1040,10 @@ export class ModelCatalogService {
     let modelsDevCount = 0;
     let builtinCount = 0;
 
+    const prices = this.modelsDevCache?.prices;
+    const qualityOf = (model: string): ModelCatalogQualityTier =>
+      qualityByPrice(mdById.get(model.toLowerCase())?.inputPerMTok || (prices && listedPrice(prices, model)?.input));
+
     const enrichFromCatalog = (
       providerId: string,
       qualifiedId: string,
@@ -1046,7 +1065,7 @@ export class ModelCatalogService {
           effectiveTier === 'subscription'
           || isLocalProviderId(providerId, localProviderIds)
           || (effectiveTier === 'free' && ((md.inputPerMTok ?? 0) > 0 || (md.outputPerMTok ?? 0) > 0));
-        const { longRequests: _longRates, ...shown } = md;
+        const { longRequests: _longRates, thinking: _thinking, status: _status, ...shown } = md;
         const {
           inputPerMTok: _inRate,
           outputPerMTok: _outRate,
@@ -1061,6 +1080,7 @@ export class ModelCatalogService {
           bareModelName,
           provider: providerId,
           pricingTier: effectiveTier,
+          qualityTier: qualityOf(qualifiedId),
           source,
           available,
           ...(listedAt !== undefined ? { listedAt } : {}),
@@ -1068,8 +1088,7 @@ export class ModelCatalogService {
       }
       const pricing = resolveModelPricing(qualifiedId, { localProviderIds, list: this.modelsDevCache?.prices });
       const rawRates = pricing.status === 'priced' ? pricing.rates : undefined;
-      const builtin = resolveModelPricing(qualifiedId, { localProviderIds });
-      const sizes = builtin.status === 'priced' && builtin.source === 'catalog' ? builtin.rates : undefined;
+      const ofMaker = this.listedModel(qualifiedId)?.entry;
       const pricingTier: ModelCatalogPricingTier =
         pricing.status === 'subscription' || SUBSCRIPTION_PROVIDERS.has(providerId)
           ? 'subscription'
@@ -1082,12 +1101,6 @@ export class ModelCatalogService {
         && (pricingTier !== 'free' || (rawRates.inputPerMTok === 0 && rawRates.outputPerMTok === 0))
           ? rawRates
           : undefined;
-      const contextWindow = sizes?.contextWindow
-        ?? (rawId.toLowerCase().includes('gemini') ? 1_048_576
-          : rawId.toLowerCase().includes('claude') ? 200_000
-            : rawId.toLowerCase().includes('gpt-5') ? 400_000
-              : rawId.toLowerCase().includes('gpt-4.1') ? 1_047_576
-                : FALLBACK_CONTEXT_WINDOW);
       return {
         id: qualifiedId,
         rawId,
@@ -1096,9 +1109,11 @@ export class ModelCatalogService {
         displayName: bareModelName || rawId,
         family: bareModelName.split(/[-/:]/)[0] ?? providerId,
         pricingTier,
-        qualityTier: inferQualityTier(rawId, attachRates?.inputPerMTok),
-        contextWindow,
-        ...(sizes?.maxOutputTokens ? { maxOutputTokens: sizes.maxOutputTokens } : {}),
+        qualityTier: qualityOf(qualifiedId),
+        ...(ofMaker?.contextWindow ? { contextWindow: ofMaker.contextWindow } : {}),
+        ...(ofMaker?.maxOutputTokens ? { maxOutputTokens: ofMaker.maxOutputTokens } : {}),
+        ...(ofMaker?.capabilities ? { capabilities: ofMaker.capabilities } : {}),
+        ...(ofMaker?.releaseDate ? { releaseDate: ofMaker.releaseDate } : {}),
         ...(attachRates ? { inputPerMTok: attachRates.inputPerMTok, outputPerMTok: attachRates.outputPerMTok } : {}),
         ...(attachRates?.cacheReadPerMTok !== undefined ? { cacheReadPerMTok: attachRates.cacheReadPerMTok } : {}),
         ...(attachRates?.cacheWritePerMTok !== undefined ? { cacheWritePerMTok: attachRates.cacheWritePerMTok } : {}),
@@ -1108,8 +1123,9 @@ export class ModelCatalogService {
       };
     };
 
-    // 1. Live / cached provider-discovered models first (authoritative for configured/local providers)
+    // 1. What the providers list themselves. It says exactly which models there are for the key or the sign-in in use.
     const visitedProviders = new Set<string>();
+    const withOwnList = new Set<string>();
     for (const p of providers) {
       const pid = p.id.toLowerCase();
       visitedProviders.add(pid);
@@ -1118,6 +1134,7 @@ export class ModelCatalogService {
       const cached = this.savedList(p);
       if (cached && cached.models.length > 0) {
         liveProvidersCount += 1;
+        withOwnList.add(pid);
         const report = this.lastReports.get(pid);
         const src: ModelCatalogSource = report?.source === 'live' ? 'live' : 'cache';
         for (const rawModelId of cached.models) {
@@ -1150,9 +1167,10 @@ export class ModelCatalogService {
       }
     }
 
-    // 2. models.dev shared catalog entries (gives thousands of models with real context windows, pricing, capabilities)
+    // 2. What models.dev has of the providers that gave no list
     for (const entry of this.modelsDevCache?.models ?? []) {
       const pid = entry.provider.toLowerCase();
+      if (withOwnList.has(pid)) continue;
       if (directFilter && pid !== directFilter) continue;
       const spec = providerById.get(pid);
       const available = Boolean(spec?.configured);
@@ -1160,8 +1178,10 @@ export class ModelCatalogService {
       if (SUBSCRIPTION_PROVIDERS.has(pid) && !(available && this.withoutList.has(pid))) continue;
       const k = entry.id.toLowerCase();
       if (merged.has(k)) continue;
+      const { longRequests: _longRates, thinking: _thinking, status: _status, ...shown } = entry;
       merged.set(k, {
-        ...entry,
+        ...shown,
+        qualityTier: qualityOf(entry.id),
         bareModelName: extractBareModelName(pid, entry.id),
         source: 'models.dev',
         available,
@@ -1170,7 +1190,7 @@ export class ModelCatalogService {
       modelsDevCount += 1;
     }
 
-    // 3. Built-in defaults for any provider that still has no models
+    // 3. The names typed in for a connection
     for (const p of providers) {
       const pid = p.id.toLowerCase();
       if (directFilter && pid !== directFilter) continue;
@@ -1196,7 +1216,7 @@ export class ModelCatalogService {
       if (b.provider === SYNTHETIC_MULTI_PROVIDER_ID && a.provider !== SYNTHETIC_MULTI_PROVIDER_ID) return 1;
       const pCmp = a.provider.localeCompare(b.provider);
       if (pCmp !== 0) return pCmp;
-      return a.id.localeCompare(b.id);
+      return (b.releaseDate ?? '').localeCompare(a.releaseDate ?? '') || a.id.localeCompare(b.id);
     });
 
     const anyConfiguredStale = providers.some((p) => p.configured && this.isStale(this.savedList(p)));
@@ -1275,7 +1295,7 @@ export class ModelCatalogService {
         accept: 'application/json',
         'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       };
-      if (!force && this.modelsDevCache?.etag && this.isListWhole()) {
+      if (!force && this.modelsDevCache?.etag) {
         headers['if-none-match'] = this.modelsDevCache.etag;
       }
       const { host } = dest.url;
@@ -1305,24 +1325,15 @@ export class ModelCatalogService {
       let rawJson: unknown;
       try { rawJson = JSON.parse(text); } catch { /* A page, or nothing at all. */ }
       const knownIds = new Set(this.options.listProviders().map((p) => p.id.toLowerCase()));
-      const parsed = parseModelsDevApiJson(rawJson, knownIds);
-      if (parsed.length === 0) return without(`${host} answers, but not with a list of models.`);
+      const kept = keptOfModelsDev(rawJson, knownIds, this.now());
+      if (kept.models.length === 0) return without(`${host} answers, but not with a list of models.`);
       if (mySeq < this.modelsDevLastCommittedSeq) {
         // A newer refresh already committed fresher data; discard stale response.
         return 'cache';
       }
       this.modelsDevLastCommittedSeq = mySeq;
       const etag = resp.headers.get('etag')?.trim() || undefined;
-      const fetchedAt = this.now();
-      const nextCache: ModelsDevCacheFile = {
-        version: MODELS_DEV_CACHE_VERSION,
-        fetchedAt,
-        ttlMs: MODELS_DEV_TTL_MS,
-        ...(etag ? { etag } : {}),
-        models: parsed,
-        prices: readPriceList(rawJson, fetchedAt),
-        hasInputs: true,
-      };
+      const nextCache: ModelsDevCacheFile = { ...kept, ...(etag ? { etag } : {}) };
       this.modelsDevCache = nextCache;
       this.save(this.getModelsDevCachePath(), nextCache);
       this.noteModelsDev(undefined);
@@ -1454,12 +1465,12 @@ export class ModelCatalogService {
           const latestPrev = this.savedList(spec) ?? prev;
           this.report({
             providerId: pid,
-            count: latestPrev?.models.length ?? spec.defaultModels.length,
+            count: latestPrev?.models.length ?? (subscription ? 0 : this.modelsOf(pid).length + spec.defaultModels.length),
             source: latestPrev ? 'cache' : subscription ? 'none' : 'builtin',
             added: 0,
             removed: 0,
             ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
-            // The built-in names are all there is to have of a service that never had a list.
+            // What models.dev has is all there is to have of a service that never had a list.
             ...(err instanceof NoModelListError && !subscription && !latestPrev ? {} : { error: err instanceof Error ? err.message : String(err) }),
           });
         }
@@ -1507,7 +1518,9 @@ export class ModelCatalogService {
       await Promise.all(
         localEntries.map(async (rt) => {
           const pid = rt.pid;
-          const prev = this.loadProviderCacheFromDisk(pid);
+          const own = providers.find((p) => p.id.toLowerCase() === pid);
+          const savedNow = (): ProviderModelsCacheFile | undefined => (own ? this.savedList(own) : this.loadProviderCacheFromDisk(pid));
+          const prev = savedNow();
           if (!force && prev && !this.isStale(prev)) {
             updatedLocalIds.add(pid);
             this.lastReports.set(pid, {
@@ -1542,10 +1555,10 @@ export class ModelCatalogService {
               );
               this.inputs.list(listed.flatMap(({ id, inputs }) => (inputs ? [[qualifyModel(pid, id), inputs] as const] : [])));
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
-              keep(pid, listed.map(({ id }) => id), this.loadProviderCacheFromDisk(pid) ?? prev, mySeq);
+              keep(pid, listed.map(({ id }) => id), savedNow() ?? prev, mySeq, own?.account);
             } catch (error) {
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
-              const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
+              const latestPrev = savedNow() ?? prev;
               const why = { error: error instanceof Error ? error.message : String(error), ...(rt.isSetUp ? {} : { isUnused: true }) };
               if (!(error instanceof ConnectionListError) || error.isKeptBack) {
                 this.report({

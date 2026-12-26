@@ -1,7 +1,7 @@
 /** The vectors of what is kept in entries, such as memories. A long entry has one for every piece of it and is found by the closest. */
 import type { Database } from 'bun:sqlite';
 import { cutAt, firstChars } from '@goodvibes/contracts';
-import { doAtOnce, Pace } from '@goodvibes/sandbox';
+import { doAtOnce, doInSteps, Pace } from '@goodvibes/sandbox';
 import { embeddingSpaceKey, HASHED_EMBEDDING_PROVIDER, type EmbeddingProvider } from './embeddings.ts';
 import { ChangedEntries, KeptVectors } from './kept-vectors.ts';
 import { CODE_VECTOR_DIMS, encodeEmbeddingBlob, loadSqliteVecOrFallback, normalizeVector } from './sqlite-vec-loader.ts';
@@ -117,6 +117,9 @@ export interface EntryVectorStats {
 /** Does many writes, one small piece of `writes` after the other, with everything else going on in between. */
 export type WriteInSteps = (writes: Iterator<void>) => Promise<void>;
 
+/** Reads the ids of very many entries, with everything else going on meanwhile. */
+type ReadIds = (sql: string, params: (string | number | null)[], signal?: AbortSignal) => Promise<Iterable<{ readonly id: string }>>;
+
 const inTurn = (db: Database): WriteInSteps => async (writes) => {
   const pace = new Pace();
   for (let isDone = false; !isDone; await pace.rest()) {
@@ -137,18 +140,21 @@ export class EntryVectors {
   /** The entries whose vectors are being made, so that nobody makes them a second time meanwhile. */
   private readonly making = new Set<string>();
   private readonly writeInSteps: WriteInSteps;
+  private readonly readIds: ReadIds;
   private current: EmbeddingProvider;
 
   constructor(
     private readonly db: Database,
     private readonly tables: VectorTables,
-    { provider = HASHED_EMBEDDING_PROVIDER, writeInSteps = inTurn(db) }: {
+    { provider = HASHED_EMBEDDING_PROVIDER, writeInSteps = inTurn(db), readIds = async (sql, params) => db.query<{ id: string }, (string | number | null)[]>(sql).all(...params) }: {
       readonly provider?: EmbeddingProvider | undefined;
       readonly writeInSteps?: WriteInSteps | undefined;
+      readonly readIds?: ReadIds | undefined;
     } = {},
   ) {
     this.current = provider;
     this.writeInSteps = writeInSteps;
+    this.readIds = readIds;
     this.dropCopy();
     this.kept = new KeptVectors(db, tables.vectors, tables.id);
     this.changed = new ChangedEntries(db, `${tables.entries}_waiting`, [
@@ -334,7 +340,15 @@ export class EntryVectors {
       if (seen.has(piece.id)) continue;
       seen.add(piece.id);
       if (seen.size === ASKED_ONE_BY_ONE) {
-        wanted = new Set(this.db.query<{ id: string }, (string | number | null)[]>(ids).all(...filter.params).map(({ id }) => id));
+        const rows = await this.readIds(ids, [...filter.params], signal);
+        wanted = await doInSteps((function* () {
+          const all = new Set<string>();
+          for (const { id } of rows) {
+            all.add(id);
+            yield;
+          }
+          return all;
+        })(), signal);
       }
       if (wanted ? wanted.has(piece.id) : one.get(...filter.params, piece.id) !== null) found.push(piece);
       if (pace.isDue()) await pace.rest();

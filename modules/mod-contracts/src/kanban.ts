@@ -847,7 +847,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
   ctx.registerRpc({
     method: 'kanban.cards.claim',
     riskClass: 'write',
-    description: 'Take a card of the board for a while, so that nobody else takes it. The answer has the leaseToken for moving it on or giving it back.',
+    description: 'Take a card of the board for a while, so that no other agent takes it. The answer has the leaseToken for moving it on or giving it back.',
     inputSchema: z.object({
       cardId: z.string().min(1),
       workerId: z.string().trim().min(1).max(256),

@@ -70,6 +70,7 @@ export {
 
 export { PluginRuntimeHost } from './host.ts';
 export { panelNamed } from './host-dispatch.ts';
+export { runForPlugin } from './host-calls.ts';
 export {
   getActivePluginWorkspaceRoot,
   normalizePluginWorkspaceRoot,

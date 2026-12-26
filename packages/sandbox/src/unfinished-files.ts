@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
+import { isGitDir } from './git-dir.ts';
 import { processStartedAt } from './process-start.ts';
 
 /**
@@ -75,10 +76,10 @@ function isInRepository(path: string): boolean {
   return folder !== path && (isTopOfRepository(folder) || isInRepository(folder));
 }
 
-/** `.git` is a folder or a file. Git passes over an empty folder of that name and looks further up. */
+/** `.git` is a folder or a file. */
 function isTopOfRepository(folder: string): boolean {
   const own = join(folder, '.git');
-  return existsSync(join(own, 'HEAD')) || (existsSync(own) && !existsSync(`${own}/`));
+  return isGitDir(own) || (existsSync(own) && !existsSync(`${own}/`));
 }
 
 /**

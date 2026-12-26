@@ -8,10 +8,7 @@ import type { BundleCapabilityGuard, BundleKind } from './bundles.ts';
 import type {
   BridgedPluginHookAction,
   BridgedPluginHookType,
-  PluginHostExecOptions,
-  PluginHostExecResult,
-  PluginHostFetchInit,
-  PluginHostFetchResponse,
+  BridgedPluginHostCallbacks,
   PluginPanelRenderedOutput,
   PluginPanelSlot,
   PluginStructuredPanelContent,
@@ -20,6 +17,7 @@ import type {
 import type { PluginTrustTier } from './trust.ts';
 
 export const MAX_PLUGIN_EVENT_DEPTH = 8;
+/** A plugin that still works on so many events gets no more of them until it has done one. */
 export const MAX_PLUGIN_EVENT_PENDING = 128;
 export const MAX_PLUGIN_EVENTS_PER_WINDOW = 64;
 export const PLUGIN_EVENT_WINDOW_MS = 1_000;
@@ -346,7 +344,10 @@ export type PluginRuntimeUiPromptRequest =
   | { readonly pluginId: string; readonly kind: 'confirm'; readonly prompt: string }
   | { readonly pluginId: string; readonly kind: 'input'; readonly prompt: string };
 
-export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
+/** What takes the place of the service's own files, requests, programs and storage of a plugin. */
+type PluginHostStandIns = Pick<BridgedPluginHostCallbacks, Extract<keyof BridgedPluginHostCallbacks, `host${string}`>>;
+
+export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, PluginHostStandIns {
   readonly registerTool?: ((tool: PluginRuntimeToolRegistration) => void) | undefined;
   readonly unregisterTool?: ((name: string, pluginId: string) => void) | undefined;
   readonly registerCommand?: ((command: PluginRuntimeCommandRegistration) => void) | undefined;
@@ -368,7 +369,7 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   readonly emitEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => Promise<void> | void) | undefined;
   readonly uiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
   readonly uiPrompt?: ((request: PluginRuntimeUiPromptRequest) => Promise<string | boolean | undefined> | string | boolean | undefined) | undefined;
-  /** Told of every command of a hook, so that the user sees it run and can end it. */
+  /** Told of every hook that runs a command or a plugin's own code, so that the user sees it run and can end it. */
   readonly onHookRun?: HookRunWatcher | undefined;
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
   readonly checkNeverRun?: ((command: string, cwd?: string) => { readonly blocked: boolean; readonly reason?: string | undefined } | string | undefined) | undefined;
@@ -382,16 +383,6 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
   /** One that was shown as being loaded has come up or has been turned away. */
   readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
-  readonly hostFsRead?: ((pluginId: string, relPath: string) => Promise<string> | string) | undefined;
-  readonly hostFsWrite?: ((pluginId: string, relPath: string, content: string) => Promise<void> | void) | undefined;
-  readonly hostFsListDir?: ((pluginId: string, relPath?: string) => Promise<readonly string[]> | readonly string[]) | undefined;
-  readonly hostFsExists?: ((pluginId: string, relPath: string) => Promise<boolean> | boolean) | undefined;
-  readonly hostFetch?: ((pluginId: string, url: string, init?: PluginHostFetchInit) => Promise<PluginHostFetchResponse>) | undefined;
-  readonly hostExec?: ((pluginId: string, command: string, args?: readonly string[], opts?: PluginHostExecOptions) => Promise<PluginHostExecResult>) | undefined;
-  readonly hostStorageGet?: ((pluginId: string, key: string) => Promise<unknown> | unknown) | undefined;
-  readonly hostStorageSet?: ((pluginId: string, key: string, value: unknown) => Promise<void> | void) | undefined;
-  readonly hostStorageDelete?: ((pluginId: string, key: string) => Promise<boolean> | boolean) | undefined;
-  readonly hostStorageList?: ((pluginId: string, prefix?: string) => Promise<readonly string[]> | readonly string[]) | undefined;
   readonly onHotReloaded?: ((changedPluginIds: readonly string[], statuses: readonly PluginRuntimeStatus[]) => void) | undefined;
 }
 
@@ -458,6 +449,8 @@ export interface ActivePluginRecord {
   readonly guard: BundleCapabilityGuard;
   readonly instance: SandboxedPluginInstance;
   readonly unloadState: { unloaded: boolean };
+  /** The events it was given and still works on. */
+  readonly unfinishedEvents: { count: number };
   readonly tools: readonly PluginRuntimeToolRegistration[];
   readonly commands: readonly PluginRuntimeCommandRegistration[];
   readonly hooks: readonly PluginRuntimeHookRegistration[];

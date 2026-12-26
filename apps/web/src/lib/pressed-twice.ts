@@ -8,6 +8,14 @@
 import { controlOf } from './click-place.ts';
 import { changeNumber, isSecondClick, pressNumber } from './one-press.ts';
 
+/** Is told what GoodVibes refused of what a press asked for. */
+type OnRefused = (params: unknown, err: unknown) => void;
+let noteEntry: (() => OnRefused | undefined) | undefined;
+/** Has `note` look at what is typed on the page at every press that asks GoodVibes for something. */
+export function watchEntries(note: () => OnRefused | undefined): void {
+  noteEntry = note;
+}
+
 interface Asked {
   readonly client: object;
   readonly method: string;
@@ -16,6 +24,7 @@ interface Asked {
   readonly button: EventTarget | null;
   /** How often something was typed or chosen before it. */
   readonly changes: number;
+  readonly onRefused: OnRefused | undefined;
   readonly answer: Promise<unknown>;
   /** What was asked for when the answer was there. */
   readonly next: Asked[];
@@ -76,9 +85,12 @@ export function askOnce<T>(client: object, method: string, params: unknown, ask:
     same.isShared = true;
     return handOver(same);
   }
-  const asked: Asked = { client, method, params, press, button, changes, answer: ask(), next: [], isAnswered: false, isShared: false };
-  const end = (): void => { asked.isAnswered = true; };
-  asked.answer.then(end, end);
+  const onRefused = before ? before.onRefused : noteEntry?.();
+  const asked: Asked = { client, method, params, press, button, changes, onRefused, answer: ask(), next: [], isAnswered: false, isShared: false };
+  asked.answer.then(() => { asked.isAnswered = true; }, (err: unknown) => {
+    asked.isAnswered = true;
+    onRefused?.(params, err);
+  });
   if (before) before.next.push(asked);
   else pressed = [...pressed.filter((one) => isUnderWay(one) || one.press === press), asked];
   return handOver(asked);

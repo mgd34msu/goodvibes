@@ -482,12 +482,19 @@ const IS_CHANGE = `gv_is_change() {
   [ "$gv_how" != reads ] || { [ "\${GV_IN_COPY-}" = "$gv_copy" ] && [ -f "$gv_copy/HEAD" ]; }
 }`;
 
+/** With GIT_COMMON_DIR, Git no longer passes over a `.git` that has nothing but a HEAD. */
+const NAME_COMMON = `  if [ -n "$gv_passed" ]; then
+    [ -n "$gv_top" ] || ${AS_CALLED}
+    export GIT_DIR="$gv_own" GIT_WORK_TREE="$gv_top"
+  fi
+  export GIT_COMMON_DIR="$gv_copy"`;
+
 /** Has Git work in the second folder, or in the one in it that stands for the folder of a linked worktree. */
 const runAlone = (outside: string): string => `# Loose branches would be gone from the real folder before the packed ones are there.
 [ "$gv_name" != pack-refs ] || set -- "$@" --no-prune
 gv_main=
 if [ "$gv_how" = common ]; then
-  export GIT_COMMON_DIR="$gv_copy"
+${NAME_COMMON}
 elif [ -z "$gv_shell" ]; then
   gv_main=1
   if [ "$gv_own" -ef "$gv_common" ]; then
@@ -677,6 +684,7 @@ ${Object.entries(vars).map(([name, value]) => `      [ "\${${name}-}" != ${quote
     ;;
 esac
 ${isAlone ? '' : `${USES}\n`}
+gv_passed=
 if [ -n "$gv_dir" ]; then
   gv_top=.
   case $gv_dir in
@@ -686,12 +694,30 @@ if [ -n "$gv_dir" ]; then
 else
   gv_top=$(CDPATH= cd -P -- "$gv_at" 2>/dev/null && pwd -P) || exec "$gv_git" "$@"
   while :; do
-    if [ -e "$gv_top/.git/HEAD" ] || [ -h "$gv_top/.git/HEAD" ]; then
-      # Git passes over one that has no more than that, but not with GIT_COMMON_DIR.
-      [ -d "$gv_top/.git/objects" ] || exec "$gv_git" "$@"
-      gv_own=$gv_top/.git
-      break
+    gv_head=
+    if [ -h "$gv_top/.git/HEAD" ]; then
+      gv_head=refs/
+    elif [ -f "$gv_top/.git/HEAD" ]; then
+      { IFS= read -r gv_head < "$gv_top/.git/HEAD"; } 2>/dev/null
     fi
+    # Git passes over a folder whose HEAD names no branch and no commit.
+    case $gv_head in
+      ref:*)
+        gv_head=\${gv_head#ref:}
+        gv_head=\${gv_head#"\${gv_head%%[![:space:]]*}"}
+        ;;
+      *[!0-9A-Fa-f]*) ;;
+      *) [ \${#gv_head} -lt 40 ] || gv_head=refs/ ;;
+    esac
+    case $gv_head in
+      refs/*)
+        if [ -x "$gv_top/.git/objects" ] && [ -x "$gv_top/.git/refs" ]; then
+          gv_own=$gv_top/.git
+          break
+        fi
+        gv_passed=1
+        ;;
+    esac
     if [ -f "$gv_top/.git" ]; then
       IFS= read -r gv_own < "$gv_top/.git"
       gv_own=\${gv_own#gitdir: }
@@ -728,7 +754,7 @@ export GIT_TRACE2_PARENT_NAME=${BY_NAME}
 case \${GIT_CONFIG_GLOBAL-} in ${quoted(person)} | ${quoted(join(own, WITH_HOOKS))}) export GIT_CONFIG_GLOBAL="$gv_settings" ;; esac
 ${isAlone ? `# GoodVibes has to know about each one that changes something.
 [ "$gv_how" = reads ] || export ${Object.entries(vars).map(([name, value]) => `${name}=${quoted(value)}`).join(' ')}
-${runAlone(join(own, OUTSIDE))}` : 'export GIT_COMMON_DIR="$gv_copy"'}
+${runAlone(join(own, OUTSIDE))}` : NAME_COMMON}
 ${AS_CALLED}
 `;
 }

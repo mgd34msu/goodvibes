@@ -5,7 +5,7 @@ import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgmen
 import { MemoryStore, MemoryUsageTracker } from './index.ts';
 
 describe('mod-memory', () => {
-  test('saves as written, searches by keywords, and deletes memories', () => {
+  test('saves as written, searches by keywords, and deletes memories', async () => {
     const db = new Database(':memory:');
     try {
       const store = new MemoryStore(db);
@@ -18,7 +18,7 @@ describe('mod-memory', () => {
         tags: ['build', 'ci'],
       });
       expect(store.get(saved.id)?.content).toBe(content);
-      expect(store.search('typecheck').length).toBe(1);
+      expect(await store.hybridSearch('typecheck', { mode: 'lexical' })).toHaveLength(1);
       expect(store.get(saved.id)?.title).toBe('Build command');
       expect(store.delete(saved.id)).toBe(true);
       expect(store.list().length).toBe(0);

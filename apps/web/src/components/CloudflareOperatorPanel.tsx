@@ -13,6 +13,7 @@ import { CloudflareWorkers } from './CloudflareWorkers.tsx';
 import { Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 
 const TABS = [['tunnels', 'Tunnels'], ['names', 'Names (DNS)'], ['access', 'Who gets in'], ['workers', 'Workers']] as const;
 
@@ -118,12 +119,14 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
               </button>
             ))}
           </div>
-          {tab === 'tunnels' && <CloudflareTunnels {...part} key={account.id} accountId={account.id} />}
-          {tab === 'names' && (zone
-            ? <CloudflareNames {...part} key={zone.id} zone={zone} />
-            : <div className="gv-muted">{zones.length > 0 ? 'Choose a domain above first.' : 'This account has no domain.'}</div>)}
-          {tab === 'access' && <CloudflareAccess {...part} key={account.id} accountId={account.id} />}
-          {tab === 'workers' && <CloudflareWorkers {...part} key={account.id} accountId={account.id} />}
+          <Tab id="tunnels" shown={tab}><CloudflareTunnels {...part} key={account.id} accountId={account.id} /></Tab>
+          <Tab id="names" shown={tab}>
+            {zone
+              ? <CloudflareNames {...part} key={zone.id} zone={zone} />
+              : <div className="gv-muted">{zones.length > 0 ? 'Choose a domain above first.' : 'This account has no domain.'}</div>}
+          </Tab>
+          <Tab id="access" shown={tab}><CloudflareAccess {...part} key={account.id} accountId={account.id} /></Tab>
+          <Tab id="workers" shown={tab}><CloudflareWorkers {...part} key={account.id} accountId={account.id} /></Tab>
         </div>
       )}
     </div>

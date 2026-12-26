@@ -32,6 +32,7 @@ export * from './program-sign-ins.ts';
 export * from './commits.ts';
 export * from './call-times.ts';
 export * from './contract-change.ts';
+export * from './line-diff.ts';
 export * from './conversation-list.ts';
 export * from './chat-search.ts';
 export * from './deleted-chats.ts';

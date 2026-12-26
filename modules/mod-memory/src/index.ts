@@ -1,11 +1,12 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
-import { matchOfWord, runSchemaMigrations, wordsOf } from '@goodvibes/kernel';
+import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece } from '@goodvibes/contracts';
+import { matchOfWord, type ReadApart, runSchemaMigrations, TableReads, wordsOf } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
+import { doInSteps, Pace, sortedInSteps } from '@goodvibes/sandbox';
 import {
   type CloseEntry,
   type EmbeddingProvider,
@@ -210,24 +211,56 @@ function parseStringArrayJson(raw: string | null | undefined): string[] {
   }
 }
 
+/** What the place of a memory among the hits of a search depends on. */
+type MemoryStanding = Pick<MemoryRecord, 'id' | 'confidence' | 'reviewState' | 'validFrom' | 'validUntil' | 'updatedAt'>;
+type StandingRow = Pick<RawMemoryRow, 'id' | 'confidence' | 'review_state' | 'valid_from' | 'valid_until' | 'updated_at'>;
+type TextsRow = Pick<RawMemoryRow, 'title' | 'content' | 'tags_json'>;
+const STANDING_COLUMNS = 'm.id, m.confidence, m.review_state, m.valid_from, m.valid_until, m.updated_at';
+const TEXT_COLUMNS = 'm.title, m.content, m.tags_json';
+
+function standingOf(r: StandingRow): MemoryStanding {
+  return {
+    id: r.id,
+    confidence: Number.isFinite(r.confidence) ? Math.max(0, Math.min(100, Math.round(r.confidence))) : 80,
+    reviewState: (r.review_state || 'fresh') as MemoryReviewState,
+    ...(r.valid_from !== null && r.valid_from !== undefined && Number.isFinite(r.valid_from) ? { validFrom: r.valid_from } : {}),
+    ...(r.valid_until !== null && r.valid_until !== undefined && Number.isFinite(r.valid_until) ? { validUntil: r.valid_until } : {}),
+    updatedAt: Number.isFinite(r.updated_at) ? r.updated_at : 0,
+  };
+}
+
+/** A memory that a search has found by its words, by what it means or by both. */
+interface Candidate {
+  readonly memory: MemoryStanding;
+  readonly lex?: number;
+  close?: CloseEntry;
+}
+
+/** A hit without the memory itself, of which there may be very many. */
+type RankedHit = Omit<MemorySearchHit, 'record'> & { readonly id: string; readonly updatedAt: number };
+
+/** The hits with their memories. One that has gone meanwhile is left out. */
+function withRecords(hits: readonly RankedHit[], records: ReadonlyMap<string, MemoryRecord>): MemorySearchHit[] {
+  return hits.flatMap(({ id, updatedAt: _, ...hit }) => {
+    const record = records.get(id);
+    return record ? [{ ...hit, record }] : [];
+  });
+}
+
 function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
   const tags = parseStringArrayJson(r.tags_json);
   const provenance = parseStringArrayJson(r.provenance_json);
   return {
-    id: r.id,
+    ...standingOf(r),
     scope: r.scope as MemoryRecord['scope'],
     ...(r.scope_id ? { scopeId: r.scope_id } : {}),
     title: r.title,
     content: r.content,
     tags,
     cls: (r.cls || 'fact') as MemoryClass,
-    confidence: Number.isFinite(r.confidence) ? Math.max(0, Math.min(100, Math.round(r.confidence))) : 80,
-    reviewState: (r.review_state || 'fresh') as MemoryReviewState,
     ...(r.stale_reason ? { staleReason: r.stale_reason } : {}),
     provenance,
     ...(r.written_by ? { writtenBy: r.written_by } : {}),
-    ...(r.valid_from !== null && r.valid_from !== undefined && Number.isFinite(r.valid_from) ? { validFrom: r.valid_from } : {}),
-    ...(r.valid_until !== null && r.valid_until !== undefined && Number.isFinite(r.valid_until) ? { validUntil: r.valid_until } : {}),
     injectedCount: r.injected_count ?? 0,
     assessedCount: r.assessed_count ?? 0,
     referencedCount: r.referenced_count ?? 0,
@@ -236,18 +269,7 @@ function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
     revision: r.revision || computeContentRevision(r.title, r.content, tags),
     ...(r.origin_node_id ? { originNodeId: r.origin_node_id } : {}),
     ...(typeof r.lamport_rev === 'number' && Number.isFinite(r.lamport_rev) ? { lamportRev: r.lamport_rev } : {}),
-    updatedAt: Number.isFinite(r.updated_at) ? r.updated_at : 0,
   };
-}
-
-function normalizeBm25Scores(ranks: readonly number[]): number[] {
-  if (ranks.length === 0) return [];
-  const magnitudes = ranks.map((r) => (Number.isFinite(r) ? Math.max(0, -r) : 0));
-  const maxMag = magnitudes.reduce((acc, m) => (m > acc ? m : acc), 0);
-  if (maxMag > 0) {
-    return magnitudes.map((m) => Math.max(1e-6, Math.min(1, m / maxMag)));
-  }
-  return ranks.map((_, idx) => 1 / (1 + idx));
 }
 
 function normalizeVisibleSessionId(value: string | null | undefined): string | null | undefined {
@@ -285,11 +307,12 @@ const MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS = 800;
 const CONSOLIDATION_RUN_MS = 30_000;
 /** How many memories the consolidation reads at once. */
 const CONSOLIDATION_PAGE = 1_000;
+/** And a search that needs their texts. */
+const READ_AT_ONCE = 1_000;
 /** A longer memory is written so that nothing else waits for the disk because of it. */
 const LARGE_WRITE_CHARS = 100_000;
 /** How many merged and deleted memories stay in the list of decisions. */
 const KEPT_DECISIONS = 2_000;
-const REVIEW_QUEUE_JUDGMENT_TOTAL_BUDGET_MS = 20_000;
 
 function isTrustedOwnerMemory(rec: Pick<MemoryRecord, 'writtenBy'>): boolean {
   return !rec.writtenBy || rec.writtenBy === 'owner';
@@ -336,8 +359,11 @@ function clampMemoryInt(value: number | undefined, fallback: number, min: number
 }
 
 /** What the vectors of a memory are made from. */
-function textsOf({ id, title, content, tags, revision }: MemoryRecord): EntryTexts {
-  return { id, revision, texts: piecesOf(content).map(({ text }) => `${firstChars(title, MAX_MEMORY_TITLE_CHARS)}\n${text}\n${tags.join(' ')}`) };
+const textsForVectors = ({ title, content, tags }: Pick<MemoryRecord, 'title' | 'content' | 'tags'>): string[] =>
+  piecesOf(content).map(({ text }) => `${firstChars(title, MAX_MEMORY_TITLE_CHARS)}\n${text}\n${tags.join(' ')}`);
+
+function textsOf(memory: MemoryRecord): EntryTexts {
+  return { id: memory.id, revision: memory.revision, texts: textsForVectors(memory) };
 }
 
 function memoryFilter({ scope, scopeId, visibleSessionId, includeExpired, now }: {
@@ -412,7 +438,8 @@ export class MemoryStore {
   /** Called when a memory comes, changes or goes, or when something was looked through or decided. Not when one is used. */
   onListChanged: (() => void) | undefined;
   /** The order of the hits of the latest searches, for the pages that follow the first. */
-  private readonly rankings = new Map<string, ReadonlyArray<Omit<MemorySearchHit, 'record'> & { readonly id: string }>>();
+  private readonly rankings = new Map<string, readonly RankedHit[]>();
+  private readonly reads: TableReads;
 
   constructor(
     private readonly db: Database,
@@ -423,9 +450,12 @@ export class MemoryStore {
       readonly writeLarge?: ((write: () => void) => void) | undefined;
       /** Does many writes, one small piece of `writes` after the other. */
       readonly writeInSteps?: WriteInSteps | undefined;
+      /** Reads what takes long in a thread. */
+      readonly readApart?: ReadApart | undefined;
     },
   ) {
     this.nodeId = options?.nodeId?.trim() || 'local';
+    this.reads = new TableReads(db, 'mod_memories', options?.readApart);
     this.writeLarge = options?.writeLarge ?? ((write) => write());
     runSchemaMigrations(this.db, 'mod-memory', MOD_MEMORY_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -438,7 +468,11 @@ export class MemoryStore {
       meta: 'mod_memory_meta',
       id: 'record_id',
       revision: 'source_revision',
-    }, { provider: options?.embeddingProvider, writeInSteps: options?.writeInSteps });
+    }, {
+      provider: options?.embeddingProvider,
+      writeInSteps: options?.writeInSteps,
+      readIds: (sql, params, signal) => this.reads.rows(sql, params, signal),
+    });
   }
 
   private syncFtsIfNeeded(): boolean {
@@ -684,130 +718,81 @@ export class MemoryStore {
     return out;
   }
 
-  private searchWithScores(
+  /** The memories with the words of a search, or all of them without words, those that fit best first. */
+  private async findByWords(
     query: string,
-    limit: number | 'all' = 20,
-    filters?: {
-      readonly scope?: 'global' | 'project' | 'session' | undefined;
-      readonly scopeId?: string | undefined;
-      readonly visibleSessionId?: string | null | undefined;
-      readonly includeExpired?: boolean | undefined;
-      readonly now?: number | undefined;
-    },
-  ): Array<{ readonly record: MemoryRecord; readonly score: number }> {
-    // SQLite reads -1 as no limit
-    const safeLimit = limit === 'all' ? -1 : clampMemoryInt(limit, 20, 1, 200);
-    const first = <T>(rows: T[]): T[] => (limit === 'all' ? rows : rows.slice(0, safeLimit));
-    const visibleSessionId = normalizeVisibleSessionId(filters?.visibleSessionId);
-    const restrictSessionVisibility = visibleSessionId === undefined ? 0 : 1;
-    const allowedSessionId = visibleSessionId ?? null;
-    const includeExpiredFlag = filters?.includeExpired === false ? 0 : 1;
-    const now = filters?.now !== undefined && Number.isFinite(filters.now) ? filters.now : Date.now();
+    limit: number | 'all',
+    { sql: where, params }: EntryFilter,
+    pace: Pace,
+    signal: AbortSignal | undefined,
+  ): Promise<Array<{ readonly memory: MemoryStanding; readonly score: number }>> {
     const terms = extractBoundedSearchTerms(query);
     if (terms.length > 0) {
       try {
         const words = wordsOf(this.db, 'mod_memories_fts');
-        const ftsExpr = terms.map((t) => matchOfWord(words, t)).join(' OR ');
-        const rows = this.db.query<
-          RawMemoryRow & { readonly bm25_rank: number },
-          [string, string | null, string | null, string | null, string | null, number, string | null, string | null, number, number, number, number]
-        >(`
-          SELECT m.*, bm25(mod_memories_fts) AS bm25_rank
-          FROM mod_memories_fts f
-          JOIN mod_memories m ON m.rowid = f.rowid
-          WHERE mod_memories_fts MATCH ?
-            AND (? IS NULL OR m.scope = ?)
-            AND (? IS NULL OR m.scope_id = ?)
-            AND (? = 0 OR m.scope != 'session' OR (? IS NOT NULL AND m.scope_id = ?))
-            AND (? = 1 OR ((m.valid_from IS NULL OR m.valid_from <= ?) AND (m.valid_until IS NULL OR m.valid_until > ?)))
+        const match = terms.map((t) => matchOfWord(words, t)).join(' OR ');
+        // SQLite reads -1 as no limit, and with CROSS JOIN it asks the index only once
+        const rows = await this.reads.rows<StandingRow & { readonly bm25_rank: number }>(`
+          SELECT ${STANDING_COLUMNS}, bm25(mod_memories_fts) AS bm25_rank
+          FROM mod_memories_fts f CROSS JOIN mod_memories m ON m.rowid = f.rowid
+          WHERE mod_memories_fts MATCH ? AND ${where}
           ORDER BY bm25_rank, m.updated_at DESC, m.rowid DESC
-          LIMIT ?
-        `).all(
-          ftsExpr,
-          filters?.scope ?? null,
-          filters?.scope ?? null,
-          filters?.scopeId ?? null,
-          filters?.scopeId ?? null,
-          restrictSessionVisibility,
-          allowedSessionId,
-          allowedSessionId,
-          includeExpiredFlag,
-          now,
-          now,
-          safeLimit,
-        );
-        if (rows.length > 0) {
-          const visibleRows = rows
-            .map((r) => ({ record: rowToMemoryRecord(r), bm25Rank: r.bm25_rank }))
-            .filter((entry) => isVisibleToSession(entry.record, visibleSessionId));
-          const normScores = normalizeBm25Scores(visibleRows.map((entry) => entry.bm25Rank));
-          return visibleRows.map((entry, idx) => ({
-            record: entry.record,
-            score: normScores[idx] ?? 1 / (1 + idx),
-          }));
-        }
-      } catch {
-        // Fall back to substring scan on malformed FTS syntax
+          LIMIT ?`, [match, ...params, limit === 'all' ? -1 : limit], signal);
+        const found = await doInSteps((function* () {
+          const inOrder: Array<{ readonly memory: MemoryStanding; readonly score: number }> = [];
+          let best = 0;
+          for (const row of rows) {
+            // The lower the rank, the better, and the first one is the lowest
+            best ||= Math.max(0, -row.bm25_rank);
+            const score = best > 0 ? Math.max(1e-6, Math.min(1, Math.max(0, -row.bm25_rank) / best)) : 1 / (1 + inOrder.length);
+            inOrder.push({ memory: standingOf(row), score });
+            yield;
+          }
+          return inOrder;
+        })(), signal, pace);
+        if (found.length > 0) return found;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        // The index can't answer, so the texts themselves are looked through
       }
     }
     const lowerTerms = terms.map((t) => t.toLowerCase());
-    const fallbackRows = this.db.query<
-      RawMemoryRow,
-      [string | null, string | null, string | null, string | null, number, string | null, string | null, number, number, number, number]
-    >(`
-      SELECT *
-      FROM mod_memories
-      WHERE (? IS NULL OR scope = ?)
-        AND (? IS NULL OR scope_id = ?)
-        AND (? = 0 OR scope != 'session' OR (? IS NOT NULL AND scope_id = ?))
-        AND (? = 1 OR ((valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)))
-      ORDER BY updated_at DESC, rowid DESC
-      LIMIT ?
-    `).all(
-      filters?.scope ?? null,
-      filters?.scope ?? null,
-      filters?.scopeId ?? null,
-      filters?.scopeId ?? null,
-      restrictSessionVisibility,
-      allowedSessionId,
-      allowedSessionId,
-      includeExpiredFlag,
-      now,
-      now,
-      limit === 'all' ? -1 : 1000,
-    );
-    const all = fallbackRows.map(rowToMemoryRecord).filter((item) => isVisibleToSession(item, visibleSessionId));
-    if (lowerTerms.length === 0) {
-      return first(all).map((record, idx) => ({ record, score: 1 / (1 + idx) }));
+    const most = lowerTerms.length === 0 && limit !== 'all' ? limit : READ_AT_ONCE;
+    const found: Array<{ readonly memory: MemoryStanding; readonly matched: number }> = [];
+    for (let last: { readonly at: number; readonly row: number } | undefined; ;) {
+      const rows = await this.reads.rows<StandingRow & Partial<TextsRow> & { readonly row: number }>(`
+        SELECT ${STANDING_COLUMNS}, m.rowid AS row${lowerTerms.length > 0 ? `, ${TEXT_COLUMNS}` : ''}
+        FROM mod_memories m
+        WHERE ${where}${last ? ' AND (m.updated_at, m.rowid) < (?, ?)' : ''}
+        ORDER BY m.updated_at DESC, m.rowid DESC
+        LIMIT ?`, [...params, ...(last ? [last.at, last.row] : []), most], signal);
+      const read: number = await doInSteps((function* () {
+        let count = 0;
+        for (const row of rows) {
+          count += 1;
+          last = { at: row.updated_at, row: row.row };
+          const text = `${row.title} ${row.content} ${parseStringArrayJson(row.tags_json).join(' ')}`.toLowerCase();
+          const matched = lowerTerms.filter((t) => text.includes(t)).length;
+          if (matched > 0 || lowerTerms.length === 0) found.push({ memory: standingOf(row), matched });
+          yield;
+        }
+        return count;
+      })(), signal, pace);
+      if (limit !== 'all' || read < most) break;
     }
-    const matching = all
-      .map((item) => {
-        const hay = `${item.title} ${item.content} ${item.tags.join(' ')}`.toLowerCase();
-        const matched = lowerTerms.reduce((acc, t) => acc + (hay.includes(t) ? 1 : 0), 0);
-        return { item, matched };
-      })
-      .filter((x) => x.matched > 0)
-      .sort((a, b) => b.matched - a.matched || b.item.updatedAt - a.item.updatedAt);
-    return first(matching).map((x) => ({ record: x.item, score: x.matched / lowerTerms.length }));
-  }
-
-  search(
-    query: string,
-    limit = 20,
-    filters?: {
-      readonly scope?: 'global' | 'project' | 'session' | undefined;
-      readonly scopeId?: string | undefined;
-      readonly visibleSessionId?: string | null | undefined;
-    },
-  ): MemoryRecord[] {
-    return this.searchWithScores(query, limit, filters).map((x) => x.record);
+    return doInSteps((function* () {
+      if (lowerTerms.length === 0) return found.map(({ memory }, idx) => ({ memory, score: 1 / (1 + idx) }));
+      const inOrder = yield* sortedInSteps(found, (a, b) => b.matched - a.matched || b.memory.updatedAt - a.memory.updatedAt);
+      return inOrder.slice(0, limit === 'all' ? undefined : limit).map(({ memory, matched }) => ({ memory, score: matched / lowerTerms.length }));
+    })(), signal, pace);
   }
 
   /** The hits that fit best. */
   async hybridSearch(query: string, opts?: MemorySearchOptions): Promise<MemorySearchHit[]> {
     const limit = clampMemoryInt(opts?.limit, 20, 1, 100);
-    const hits = await this.rankHits(query, opts, limit);
-    return (await this.rerankTop(query, hits.slice(0, Math.max(limit, 12)), opts)).slice(0, limit);
+    const ranked = await this.rankHits(query, opts, limit);
+    const hits = (await this.rerankTop(query, ranked.slice(0, Math.max(limit, 12)), opts)).slice(0, limit);
+    return withRecords(hits, this.getManyByIds(hits.map(({ id }) => id)));
   }
 
   /** One page of all hits, and how many there are. The pages after the first go on in the order the first one had. */
@@ -828,7 +813,7 @@ export class MemoryStore {
       // Only the start of a search asks the model which hits come first
       const ordered = offset > 0 ? ranked : await this.rerankTop(query, ranked, opts);
       if (opts?.signal?.aborted) return { hits: [], total: 0 };
-      ranking = ordered.map(({ record, ...hit }) => ({ ...hit, id: record.id }));
+      ranking = ordered;
       this.rankings.delete(search);
       this.rankings.set(search, ranking);
       const oldest = this.rankings.keys().next().value;
@@ -840,22 +825,31 @@ export class MemoryStore {
       scopeId: opts?.scopeId,
       visibleSessionId,
     });
-    return {
-      hits: page.flatMap(({ id, ...hit }) => {
-        const record = records.get(id);
-        return record ? [{ ...hit, record }] : [];
-      }),
-      total: ranking.length,
-    };
+    return { hits: withRecords(page, records), total: ranking.length };
   }
 
-  /** The hits by how well they fit: all of them, or enough to choose `limit` from. */
-  private async rankHits(query: string, opts: MemorySearchOptions | undefined, limit: number | 'all'): Promise<MemorySearchHit[]> {
+  /** The hits by how well they fit: all of them, or enough to choose `limit` from. None when it was stopped. */
+  private async rankHits(query: string, opts: MemorySearchOptions | undefined, limit: number | 'all'): Promise<RankedHit[]> {
+    try {
+      return await this.rank(query, opts, limit);
+    } catch (err) {
+      if (opts?.signal?.aborted) return [];
+      throw err;
+    }
+  }
+
+  private async rank(query: string, opts: MemorySearchOptions | undefined, limit: number | 'all'): Promise<RankedHit[]> {
     if (opts?.signal?.aborted) return [];
     const mode = opts?.mode ?? 'hybrid';
     const now = opts?.now !== undefined && Number.isFinite(opts.now) ? opts.now : Date.now();
     const trimmed = query.trim().slice(0, 16_384);
-    const visibleSessionId = normalizeVisibleSessionId(opts?.visibleSessionId);
+    const filter = memoryFilter({
+      scope: opts?.scope,
+      scopeId: opts?.scopeId,
+      visibleSessionId: normalizeVisibleSessionId(opts?.visibleSessionId),
+      includeExpired: opts?.includeExpired === true,
+      now,
+    });
 
     if (trimmed.length > 0 && mode !== 'lexical') {
       try {
@@ -866,125 +860,119 @@ export class MemoryStore {
       if (opts?.signal?.aborted) return [];
     }
 
-    const hydratedById = new Map<string, MemoryRecord>();
-    const includeExpired = opts?.includeExpired === true;
-    const lexicalHits = mode !== 'semantic'
-      ? this.searchWithScores(trimmed, limit === 'all' ? limit : limit * 2, {
-          scope: opts?.scope,
-          scopeId: opts?.scopeId,
-          visibleSessionId,
-          includeExpired,
-          now,
-        })
-      : [];
-    const lexicalRank = new Map<string, number>();
-    for (const hit of lexicalHits) {
-      lexicalRank.set(hit.record.id, hit.score);
-      hydratedById.set(hit.record.id, hit.record);
-    }
-
-    const closest = new Map<string, CloseEntry>();
+    const atLeast = limit === 'all' ? limit : limit * 2;
+    const pace = new Pace();
+    const byWords = mode !== 'semantic' ? await this.findByWords(trimmed, atLeast, filter, pace, opts?.signal) : [];
+    let closest: readonly CloseEntry[] = [];
     if (trimmed.length > 0 && mode !== 'lexical') {
+      if (limit === 'all') await pace.rest();
       try {
-        const filter = memoryFilter({ scope: opts?.scope, scopeId: opts?.scopeId, visibleSessionId, includeExpired, now });
-        for (const entry of await this.vectors.closestTo(trimmed, filter, limit === 'all' ? Infinity : limit * 2, opts?.signal)) {
-          closest.set(entry.id, entry);
-        }
+        closest = await this.vectors.closestTo(trimmed, filter, atLeast === 'all' ? Infinity : atLeast, opts?.signal);
       } catch {
         // Degrade gracefully to FTS5 lexical retrieval when embedding provider fails
       }
       if (opts?.signal?.aborted) return [];
     }
 
-    const candidateIds = new Set<string>([...lexicalRank.keys(), ...closest.keys()]);
-    const missingIds = [...candidateIds].filter((id) => !hydratedById.has(id));
-    if (missingIds.length > 0) {
-      for (const [id, rec] of this.getManyByIds(missingIds).entries()) {
-        hydratedById.set(id, rec);
-      }
-    }
-
     const { isSemantic } = this.vectors;
-    const isLikeQuery = isSemantic ? () => true : holdsWordLike(trimmed);
-    const hits: MemorySearchHit[] = [];
-    for (const id of candidateIds) {
-      const rec = hydratedById.get(id);
-      if (!rec) continue;
-      const close = closest.get(id);
-      if (!lexicalRank.has(id) && close && !isLikeQuery(textsOf(rec).texts[close.piece] ?? '')) continue;
-      if (opts?.scope !== undefined && rec.scope !== opts.scope) continue;
-      if (opts?.scopeId !== undefined && rec.scopeId !== opts.scopeId) continue;
-      if (!isVisibleToSession(rec, visibleSessionId)) continue;
-      const temporalStatus = getTemporalStatus(rec, now);
-      if (!opts?.includeExpired && temporalStatus !== 'active') continue;
-      const lex = lexicalRank.get(id) ?? 0;
-      const vec = close?.similarity ?? 0;
-      const ageMs = Number.isFinite(now) && Number.isFinite(rec.updatedAt)
-        ? Math.max(0, now - rec.updatedAt)
-        : 180 * 86_400_000;
-      const recencyBoost = Math.max(0, Math.min(1, 1 - ageMs / (180 * 86_400_000))) * 0.1;
-      const safeConfidence = Number.isFinite(rec.confidence) ? Math.max(0, Math.min(100, rec.confidence)) : 80;
-      const confidenceFactor = 0.5 + (safeConfidence / 200);
-      const stalePenalty = rec.reviewState === 'stale' ? 0.8 : rec.reviewState === 'contradicted' ? 0.4 : 1;
-      const combined = (lex * 0.55 + vec * 0.45 + recencyBoost) * confidenceFactor * stalePenalty;
-      const retrievalMode: 'hybrid' | 'lexical' | 'semantic' =
-        lex > 0 && vec > 0
-          ? 'hybrid'
-          : vec > 0 && isSemantic
-            ? 'semantic'
-            : 'lexical';
-      hits.push({
-        record: rec,
-        score: combined,
-        retrievalMode,
-        temporalStatus,
-        ...(close ? { vectorSimilarity: vec, closestPiece: close.piece } : {}),
-      });
-    }
+    const byId = new Map<string, Candidate>();
+    const onlyClose = new Map<string, CloseEntry>();
+    await doInSteps((function* () {
+      for (const { memory, score } of byWords) {
+        byId.set(memory.id, { memory, lex: score });
+        yield;
+      }
+      for (const close of closest) {
+        const known = byId.get(close.id);
+        if (known) known.close = close;
+        else onlyClose.set(close.id, close);
+        yield;
+      }
+    })(), opts?.signal, pace);
+    await this.addClose(onlyClose, byId, filter, isSemantic ? undefined : holdsWordLike(trimmed), pace, opts?.signal);
 
-    return hits.sort((a, b) => b.score - a.score || b.record.updatedAt - a.record.updatedAt || a.record.id.localeCompare(b.record.id));
+    return doInSteps((function* () {
+      const hits: RankedHit[] = [];
+      for (const { memory, lex = 0, close } of byId.values()) {
+        const vec = close?.similarity ?? 0;
+        const ageMs = Number.isFinite(now) && Number.isFinite(memory.updatedAt)
+          ? Math.max(0, now - memory.updatedAt)
+          : 180 * 86_400_000;
+        const recencyBoost = Math.max(0, Math.min(1, 1 - ageMs / (180 * 86_400_000))) * 0.1;
+        const confidenceFactor = 0.5 + (memory.confidence / 200);
+        const stalePenalty = memory.reviewState === 'stale' ? 0.8 : memory.reviewState === 'contradicted' ? 0.4 : 1;
+        hits.push({
+          id: memory.id,
+          updatedAt: memory.updatedAt,
+          score: (lex * 0.55 + vec * 0.45 + recencyBoost) * confidenceFactor * stalePenalty,
+          retrievalMode: lex > 0 && vec > 0
+            ? 'hybrid'
+            : vec > 0 && isSemantic
+              ? 'semantic'
+              : 'lexical',
+          temporalStatus: getTemporalStatus(memory, now),
+          ...(close ? { vectorSimilarity: vec, closestPiece: close.piece } : {}),
+        });
+        yield;
+      }
+      return yield* sortedInSteps(hits, (a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    })(), opts?.signal, pace);
+  }
+
+  /** Adds the memories that are only close to a search and don't have its words. With `isLikeQuery`: when their text says something like it. */
+  private async addClose(
+    onlyClose: ReadonlyMap<string, CloseEntry>,
+    to: Map<string, Candidate>,
+    { sql: where, params }: EntryFilter,
+    isLikeQuery: ((text: string) => boolean) | undefined,
+    pace: Pace,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const ids = [...onlyClose.keys()];
+    for (let from = 0; from < ids.length; from += READ_AT_ONCE) {
+      const rows = await this.reads.rows<StandingRow & Partial<TextsRow>>(`
+        SELECT ${STANDING_COLUMNS}${isLikeQuery ? `, ${TEXT_COLUMNS}` : ''} FROM mod_memories m
+        WHERE m.id IN (SELECT value FROM json_each(?)) AND ${where}`, [JSON.stringify(ids.slice(from, from + READ_AT_ONCE)), ...params], signal);
+      await doInSteps((function* () {
+        for (const row of rows) {
+          const close = onlyClose.get(row.id)!;
+          const { title = '', content = '', tags_json: tags } = row;
+          if (!isLikeQuery || isLikeQuery(textsForVectors({ title, content, tags: parseStringArrayJson(tags) })[close.piece] ?? '')) {
+            to.set(row.id, { memory: standingOf(row), close });
+          }
+          yield;
+        }
+      })(), signal, pace);
+    }
   }
 
   /** The hits with the first ten in the order the decision model gives them, when there is one. */
-  private async rerankTop(query: string, hits: MemorySearchHit[], opts: MemorySearchOptions | undefined): Promise<MemorySearchHit[]> {
+  private async rerankTop(query: string, hits: RankedHit[], opts: MemorySearchOptions | undefined): Promise<RankedHit[]> {
     if (opts?.signal?.aborted) return [];
     const trimmed = query.trim().slice(0, 16_384);
     if (opts?.judgmentPort && trimmed.length > 0 && hits.length > 1) {
-      const controller = new AbortController();
-      const onExternalAbort = (): void => {
-        controller.abort(opts.signal?.reason ?? new Error('Memory search aborted'));
-      };
-      opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(new DOMException('Memory rerank timed out', 'TimeoutError')), 8_000);
-      unrefTimer(timer);
+      const port = opts.judgmentPort;
       try {
-        const reranked = await memorySearchRerankBattery.rerank(
-          opts.judgmentPort,
-          trimmed,
-          hits.slice(0, 10).map((h) => ({
-            id: h.record.id,
-            content: `${h.record.title}: ${partOfEntry(h.record.content, trimmed, 400, h.closestPiece)}`,
-          })),
-          { site: 'mod-memory.hybrid-search', signal: controller.signal },
-        );
+        const first = new Map(hits.slice(0, 10).map((h) => [h.id, h]));
+        const shown = withRecords([...first.values()], this.getManyByIds([...first.keys()])).map(({ record, closestPiece }) => ({
+          id: record.id,
+          content: `${record.title}: ${partOfEntry(record.content, trimmed, 400, closestPiece)}`,
+        }));
+        const reranked = await withCallLimit(port, CALL_LIMIT_MS, opts.signal, (signal) =>
+          memorySearchRerankBattery.rerank(port, trimmed, shown, { site: 'mod-memory.hybrid-search', signal }));
         if (opts.signal?.aborted) return [];
-        const byId = new Map(hits.map((h) => [h.record.id, h]));
-        const reordered: MemorySearchHit[] = [];
+        const reordered: RankedHit[] = [];
         for (const r of reranked.ranked) {
-          const hit = byId.get(r.id);
+          const hit = first.get(r.id);
           if (hit) {
             reordered.push({ ...hit, score: r.probability });
-            byId.delete(r.id);
+            first.delete(r.id);
           }
         }
-        for (const rem of byId.values()) reordered.push(rem);
-        return reordered;
+        return reordered.concat([...first.values()], hits.slice(10));
       } catch {
         if (opts.signal?.aborted) return [];
         // Fall back to hybrid score ordering
-      } finally {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', onExternalAbort);
       }
     }
 
@@ -1153,28 +1141,16 @@ export class MemoryStore {
       LIMIT ?
     `).all(candidateCap);
     const candidates = rows.map(rowToMemoryRecord);
-    if (!opts?.judgmentPort || candidates.length <= 1) {
+    const port = opts?.judgmentPort;
+    if (!port || candidates.length <= 1) {
       return candidates.slice(0, limit);
     }
-    const scoreCount = Math.min(candidates.length, 16);
     const scored: Array<{ rec: MemoryRecord; priority: number }> = [];
-    const deadlineMs = Date.now() + REVIEW_QUEUE_JUDGMENT_TOTAL_BUDGET_MS;
-    let processedCount = 0;
-    for (const rec of candidates.slice(0, scoreCount)) {
+    for (const rec of candidates.slice(0, 16)) {
       if (opts.signal?.aborted) return [];
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs < 250) break;
-      processedCount += 1;
-      const controller = new AbortController();
-      const onExternalAbort = (): void => {
-        controller.abort(opts.signal?.reason ?? new Error('Memory review queue aborted'));
-      };
-      opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(new DOMException('Memory review priority timed out', 'TimeoutError')), Math.min(8_000, remainingMs));
-      unrefTimer(timer);
       try {
-        const run = await memoryReviewPriorityBattery.run(
-          opts.judgmentPort,
+        const run = await withCallLimit(port, CALL_LIMIT_MS, opts.signal, (signal) => memoryReviewPriorityBattery.run(
+          port,
           {
             record: {
               title: rec.title,
@@ -1183,24 +1159,19 @@ export class MemoryStore {
               confidence: rec.confidence,
             },
           },
-          { site: 'mod-memory.review-queue', signal: controller.signal },
-        );
+          { site: 'mod-memory.review-queue', signal },
+        ));
         if (opts.signal?.aborted) return [];
         const needsReview = run.readings.needs_review;
         run.recordAction(`memory:review-priority:${needsReview.outcome}:${needsReview.verdict}`);
         scored.push({ rec, priority: needsReview.probability });
       } catch {
-        if (opts.signal?.aborted) return [];
         scored.push({ rec, priority: rec.reviewState === 'contradicted' ? 0.9 : 0.5 });
-      } finally {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', onExternalAbort);
       }
     }
     if (opts.signal?.aborted) return [];
     scored.sort((a, b) => b.priority - a.priority);
-    const overflow = candidates.slice(processedCount);
-    return [...scored.map((s) => s.rec), ...overflow].slice(0, limit);
+    return [...scored.map((s) => s.rec), ...candidates.slice(scored.length)].slice(0, limit);
   }
 
   /** Memories that nobody changed for 90 days, and those that were given to the agent five times or more and never used. */
@@ -1773,6 +1744,7 @@ export function createMemoryModule(
     readonly onConsolidationReceipt?: ((receipt: MemoryConsolidationReceipt, formatted: string) => void) | undefined;
     readonly writeLarge?: ((write: () => void) => void) | undefined;
     readonly writeInSteps?: WriteInSteps | undefined;
+    readonly readApart?: ReadApart | undefined;
   },
 ): GoodVibesModule {
   let store: MemoryStore | null = null;
@@ -1788,6 +1760,7 @@ export function createMemoryModule(
         embeddingProvider: options?.embeddingProvider,
         writeLarge: options?.writeLarge,
         writeInSteps: options?.writeInSteps,
+        readApart: options?.readApart,
       });
     }
     return store;
@@ -2036,30 +2009,20 @@ export function createMemoryModule(
           if (!port) {
             return { evaluatedBy: 'classic', promote: safe.length >= 16, containsSecret: false, kind: 'fact', durability: 2 };
           }
-          const controller = new AbortController();
-          const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Memory module disposed'));
-          activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
-          const timer = setTimeout(() => controller.abort(new DOMException('Memory curation timed out', 'TimeoutError')), 15_000);
-          unrefTimer(timer);
-          try {
-            const [scoreRun, classRun] = await Promise.all([
-              curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
-              memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
-            ]);
-            if (!isActive()) {
-              throw new Error('Memory module disposed');
-            }
-            const containsSecret = !(scoreRun.readings.contains_secret.outcome === 'act' && scoreRun.readings.contains_secret.verdict === 'no');
-            const durability = scoreRun.readings.durability.level;
-            const kind = classRun.readings.kind.choice;
-            const promote = !containsSecret && durability >= 2;
-            scoreRun.recordAction(promote ? 'memory:promote' : 'memory:drop');
-            classRun.recordAction(`memory:class:${kind}`);
-            return { evaluatedBy: 'system-one', promote, containsSecret, kind, durability };
-          } finally {
-            clearTimeout(timer);
-            activeDisposeController.signal.removeEventListener('abort', onDisposeAbort);
+          const [scoreRun, classRun] = await withCallLimit(port, CALL_LIMIT_MS, activeDisposeController.signal, (signal) => Promise.all([
+            curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal }),
+            memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal }),
+          ]));
+          if (!isActive()) {
+            throw new Error('Memory module disposed');
           }
+          const containsSecret = !(scoreRun.readings.contains_secret.outcome === 'act' && scoreRun.readings.contains_secret.verdict === 'no');
+          const durability = scoreRun.readings.durability.level;
+          const kind = classRun.readings.kind.choice;
+          const promote = !containsSecret && durability >= 2;
+          scoreRun.recordAction(promote ? 'memory:promote' : 'memory:drop');
+          classRun.recordAction(`memory:class:${kind}`);
+          return { evaluatedBy: 'system-one', promote, containsSecret, kind, durability };
         },
       });
       ctx.registerTool?.({

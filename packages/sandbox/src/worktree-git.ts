@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { isGitDir } from './git-dir.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
 
@@ -190,7 +191,7 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
     lstatSync(pointer);
   } catch {
     // Nor further up than a Git folder itself, such as that of a submodule. `.git` belongs to the folder it is in.
-    return basename(top) !== '.git' && ['HEAD', 'objects', 'refs'].every((name) => existsSync(join(top, name))) ? null : undefined;
+    return basename(top) !== '.git' && isGitDir(top) ? null : undefined;
   }
   try {
     const found = statSync(pointer, { throwIfNoEntry: false });
@@ -198,8 +199,7 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
     if (found.isDirectory()) {
       const own = realpathSync(pointer);
       if (!isPathAtOrInside(own, top)) return null;
-      const [head, common, objects, refs] = ['HEAD', 'commondir', 'objects', 'refs'].map((name) => existsSync(join(own, name)));
-      if (!head || (!common && !(objects && refs))) return undefined;
+      if (!isGitDir(own)) return undefined;
       return isGitFolder(own) ? { project: own, own } : null;
     }
     const target = /^gitdir: (.+)$/.exec(smallFile(pointer) ?? '')?.[1];

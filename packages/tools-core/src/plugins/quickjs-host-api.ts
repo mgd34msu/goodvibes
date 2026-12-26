@@ -7,8 +7,9 @@ import {
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
 } from './path-domain-guard.ts';
+import { stopOfPluginCall, type PluginHostCall } from './host-calls.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
-import { FORBIDDEN_DUMP_KEYS, NotPassedOnError, readQuickJsLength } from '../quickjs-values.ts';
+import { FORBIDDEN_DUMP_KEYS, NotPassedOnError } from '../quickjs-values.ts';
 import type { QuickJsVmSession } from './quickjs-bridge.ts';
 import {
   PluginTierRefusalError,
@@ -18,10 +19,6 @@ import {
 import {
   ALLOWED_PLUGIN_FETCH_METHODS,
   FORBIDDEN_PLUGIN_FETCH_HEADERS,
-  MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
-  MAX_PLUGIN_HOST_FETCH_BYTES,
-  MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS,
-  MAX_PLUGIN_HOST_FS_BYTES,
   MAX_PLUGIN_STORAGE_KEY_CHARS,
   MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
   MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN,
@@ -38,6 +35,7 @@ import {
   SANDBOX_HOST_CALL_WINDOW_MS,
   SANDBOX_UI_PROMPT_WINDOW_MS,
   isPluginEventEmissionAllowed,
+  timeLimit,
   tooLargeForPlugin,
   type LoadLimitedPluginOptions,
   type PluginHostExecOptions,
@@ -53,7 +51,6 @@ export function attachPluginHostApis(
   localEventDepthStore: AsyncLocalStorage<number>,
 ): void {
   const { ctx } = vm;
-  let localPendingEvents = 0;
   let localEventWindowStartMs = 0;
   let localEventWindowCount = 0;
   let uiPromptWindowStartMs = 0;
@@ -87,7 +84,8 @@ export function attachPluginHostApis(
         new Error(emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName.slice(0, 64)}".`),
       );
     }
-    if (localPendingEvents >= MAX_SANDBOX_PENDING_EVENTS) {
+    // With a host, each plugin that listens counts what it still works on
+    if (!options.host?.onEventEmitted && vm.getActiveWaits('event') >= MAX_SANDBOX_PENDING_EVENTS) {
       return vm.rejectPromiseWithError(
         new Error(`Plugin "${options.pluginId}" exceeded max pending events (${MAX_SANDBOX_PENDING_EVENTS})`),
       );
@@ -105,9 +103,9 @@ export function attachPluginHostApis(
       );
     }
 
-    // Reserve depth & pending slot SYNCHRONOUSLY BEFORE scheduling the microtask so
-    // fire-and-forget microtask event loops cannot reset depth/pending back to 0.
-    let hostReservation: { readonly inheritedDepth: number; readonly release: () => void } | undefined;
+    // Take the depth SYNCHRONOUSLY BEFORE scheduling the microtask so
+    // fire-and-forget microtask event loops cannot reset it back to 0.
+    let hostReservation: { readonly inheritedDepth: number } | undefined;
     const inheritedLocalDepth = (localEventDepthStore.getStore() ?? 0) + 1;
     if (options.host?.reserveEventEmit) {
       try {
@@ -123,18 +121,17 @@ export function attachPluginHostApis(
 
     let scheduled = false;
     let deferred: QuickJSDeferredPromise | undefined;
-    let localPendingIncremented = false;
+    let endWait: (() => void) | undefined;
     try {
       const payload = payloadH ? vm.dumpVm(payloadH) : undefined;
       const checkedDeferred = vm.newCheckedPromise();
       if (!checkedDeferred) {
-        hostReservation?.release();
         return ctx.undefined;
       }
       deferred = checkedDeferred;
-      vm.registerPendingDeferred(deferred, undefined);
-      localPendingEvents += 1;
-      localPendingIncremented = true;
+      const over = vm.beginWait('event');
+      endWait = over;
+      vm.registerPendingDeferred(deferred, over);
       localEventWindowCount += 1;
 
       const activeDeferred = deferred;
@@ -164,17 +161,12 @@ export function attachPluginHostApis(
         .then(async () => {
           if (vm.isDisposed() || vm.isCpuQuarantined()) return;
           if (options.host?.onEventEmitted) {
-            await options.host.onEventEmitted(
-              eventName,
-              payload,
-              hostReservation
-                ? { inheritedDepth: hostReservation.inheritedDepth, preReservedPending: true }
-                : undefined,
-            );
+            await options.host.onEventEmitted(eventName, payload, hostReservation);
           } else {
             await dispatchLocalEvent(eventName, payload, inheritedLocalDepth);
           }
         })
+        .finally(over)
         .then(
           () => {
             if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(activeDeferred)) return;
@@ -194,11 +186,7 @@ export function attachPluginHostApis(
               settleRejectArmed(err);
             });
           },
-        )
-        .finally(() => {
-          localPendingEvents = Math.max(0, localPendingEvents - 1);
-          hostReservation?.release();
-        });
+        );
       scheduled = true;
       return activeDeferred.handle;
     } catch (err) {
@@ -207,10 +195,7 @@ export function attachPluginHostApis(
           vm.deletePendingDeferred(deferred);
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
-        if (localPendingIncremented) {
-          localPendingEvents = Math.max(0, localPendingEvents - 1);
-        }
-        hostReservation?.release();
+        endWait?.();
       }
       throw err;
     }
@@ -245,7 +230,7 @@ export function attachPluginHostApis(
         if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
           return vm.returnSafeError(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`);
         }
-        if (vm.getActiveUiPromptWaits() >= MAX_SANDBOX_CONCURRENT_UI_PROMPTS) {
+        if (vm.getActiveWaits('prompt') >= MAX_SANDBOX_CONCURRENT_UI_PROMPTS) {
           return vm.rejectPromiseWithError(
             new Error(
               `Plugin "${options.pluginId}" exceeded concurrent UI prompt limit (${MAX_SANDBOX_CONCURRENT_UI_PROMPTS}).`,
@@ -269,7 +254,7 @@ export function attachPluginHostApis(
           return ctx.undefined;
         }
         uiPromptWindowCount += 1;
-        const endUiWait = vm.beginUiPromptWait();
+        const endUiWait = vm.beginWait('prompt');
         vm.registerPendingDeferred(deferred, endUiWait);
         const settleRejectArmed = (err: unknown): void => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -348,6 +333,19 @@ export function attachPluginHostApis(
     uiObj.dispose();
   }
 
+  const callOfPlugin = (): PluginHostCall => ({ signal: stopOfPluginCall(vm.ended.signal), underWay: vm.underWay });
+
+  /** The bytes of the texts that the call being prepared sends. */
+  let bytesTaken = 0;
+  /** A text that leaves the sandbox. It counts as under way until the call is over. */
+  const takeText = (textH: QuickJSHandle, what: string): string => {
+    const text = vm.takeText(textH, what);
+    const bytes = Buffer.byteLength(text);
+    if (!vm.underWay.take(bytes)) throw tooLargeForPlugin(what);
+    bytesTaken += bytes;
+    return text;
+  };
+
   // Guarded Host I/O Bridges (`api.fs`, `api.fetch`, `api.exec`) with strict capability & tier enforcement
   const bridgeAsyncHost = (
     target: QuickJSHandle,
@@ -358,7 +356,7 @@ export function attachPluginHostApis(
       if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
         return vm.returnSafeError(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`);
       }
-      if (vm.getActiveHostIoWaits() >= MAX_SANDBOX_CONCURRENT_HOST_CALLS) {
+      if (vm.getActiveWaits('host') >= MAX_SANDBOX_CONCURRENT_HOST_CALLS) {
         return vm.rejectPromiseWithError(
           new Error(
             `Plugin "${options.pluginId}" exceeded concurrent host call limit (${MAX_SANDBOX_CONCURRENT_HOST_CALLS}).`,
@@ -378,17 +376,25 @@ export function attachPluginHostApis(
         );
       }
       let run: () => Promise<unknown>;
+      const bytesOfOther = bytesTaken;
+      bytesTaken = 0;
+      let bytes = 0;
       try {
         run = prepare(...fnArgs);
       } catch (err) {
+        vm.underWay.giveBack(bytesTaken);
         return vm.rejectPromiseWithError(err);
+      } finally {
+        bytes = bytesTaken;
+        bytesTaken = bytesOfOther;
       }
       const deferred = vm.newCheckedPromise();
       if (!deferred) {
+        vm.underWay.giveBack(bytes);
         return ctx.undefined;
       }
       hostCallWindowCount += 1;
-      const endHostIoWait = vm.beginHostIoWait();
+      const endHostIoWait = vm.beginWait('host');
       vm.registerPendingDeferred(deferred, endHostIoWait);
       const settleRejectArmed = (err: unknown): void => {
         const eh = err instanceof PluginTierRefusalError
@@ -417,6 +423,7 @@ export function attachPluginHostApis(
           }
           return run();
         })
+        .finally(() => vm.underWay.giveBack(bytes))
         .then((val) => {
           endHostIoWait();
           if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) return;
@@ -623,7 +630,7 @@ export function attachPluginHostApis(
       if (!handler) {
         throw new Error('Host filesystem read bridge is not configured');
       }
-      return async () => handler(options.pluginId, relPath);
+      return async () => handler(options.pluginId, relPath, callOfPlugin());
     });
 
     bridgeAsyncHost(fsObj, 'writeText', (relPathH, contentH) => {
@@ -635,24 +642,14 @@ export function attachPluginHostApis(
       if (!contentH || ctx.typeof(contentH) !== 'string') {
         throw new Error('api.fs.writeText requires a string content argument');
       }
-      const contentLen = readQuickJsLength(ctx, contentH);
-      if (contentLen > MAX_PLUGIN_HOST_FS_BYTES) {
-        throw new Error(`api.fs.writeText content exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte limit`);
-      }
-      const rawContent = vm.takeVm(contentH);
-      if (typeof rawContent !== 'string') {
-        throw new Error('api.fs.writeText requires a string content argument');
-      }
-      if (Buffer.byteLength(rawContent, 'utf8') > MAX_PLUGIN_HOST_FS_BYTES) {
-        throw new Error(`api.fs.writeText content exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte limit`);
-      }
       const relPath = checkAllowedPath(rawPath.trim(), 'filesystem.write');
       const handler = options.host?.hostFsWrite;
       if (!handler) {
         throw new Error('Host filesystem write bridge is not configured');
       }
+      const content = takeText(contentH, `The text for "${relPath}"`);
       return async () => {
-        await handler(options.pluginId, relPath, rawContent);
+        await handler(options.pluginId, relPath, content, callOfPlugin());
       };
     });
 
@@ -704,61 +701,55 @@ export function attachPluginHostApis(
     checkAllowedDomain(safeUrl);
     let fetchInit: PluginHostFetchInit | undefined;
     if (vm.isNonNullObject(initH)) {
-      const bodyPropH = ctx.getProp(initH, 'body');
-      try {
-        if (ctx.typeof(bodyPropH) === 'string' && readQuickJsLength(ctx, bodyPropH) > MAX_PLUGIN_HOST_FETCH_BYTES) {
-          throw new Error(`api.fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit`);
+      const inInit = <T>(name: string, take: (valueH: QuickJSHandle) => T): T => {
+        const valueH = ctx.getProp(initH, name);
+        try {
+          return take(valueH);
+        } finally {
+          valueH.dispose();
         }
-      } finally {
-        bodyPropH.dispose();
+      };
+      const headers = inInit('headers', vm.takeVm);
+      const rawMethod = inInit('method', vm.takeVm);
+      let safeHeaders: Record<string, string> | undefined;
+      if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+        safeHeaders = {};
+        for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+          if (FORBIDDEN_DUMP_KEYS.has(k)) continue;
+          const trimmedKey = k.trim();
+          const lowerKey = trimmedKey.toLowerCase();
+          if (!trimmedKey || FORBIDDEN_PLUGIN_FETCH_HEADERS.has(lowerKey) || /[\r\n\0]/.test(trimmedKey)) {
+            continue;
+          }
+          if (typeof v === 'string' && !/[\r\n\0]/.test(v)) {
+            safeHeaders[trimmedKey] = v;
+          }
+        }
       }
-      const dumped = vm.takeVm(initH);
-      if (dumped && typeof dumped === 'object' && !Array.isArray(dumped)) {
-        const rec = dumped as Record<string, unknown>;
-        assertNoUnconsumedSecretRefs(
-          { url: safeUrl, headers: rec['headers'], body: rec['body'] },
-          `plugin "${options.pluginId}" fetch request`,
-        );
-        let safeHeaders: Record<string, string> | undefined;
-        if (rec['headers'] && typeof rec['headers'] === 'object' && !Array.isArray(rec['headers'])) {
-          safeHeaders = {};
-          for (const [k, v] of Object.entries(rec['headers'] as Record<string, unknown>)) {
-            if (FORBIDDEN_DUMP_KEYS.has(k)) continue;
-            const trimmedKey = k.trim();
-            const lowerKey = trimmedKey.toLowerCase();
-            if (!trimmedKey || FORBIDDEN_PLUGIN_FETCH_HEADERS.has(lowerKey) || /[\r\n\0]/.test(trimmedKey)) {
-              continue;
-            }
-            if (typeof v === 'string' && !/[\r\n\0]/.test(v)) {
-              safeHeaders[trimmedKey] = v;
-            }
-          }
+      let method: string | undefined;
+      if (rawMethod !== undefined) {
+        if (typeof rawMethod !== 'string' || /[\r\n\0]/.test(rawMethod)) {
+          throw new Error('Unsupported api.fetch HTTP method.');
         }
-        let method: string | undefined;
-        if (rec['method'] !== undefined) {
-          if (typeof rec['method'] !== 'string' || /[\r\n\0]/.test(rec['method'])) {
-            throw new Error('Unsupported api.fetch HTTP method.');
-          }
-          const normalizedMethod = rec['method'].trim().toUpperCase();
-          if (!normalizedMethod || !ALLOWED_PLUGIN_FETCH_METHODS.has(normalizedMethod)) {
-            throw new Error(`Unsupported api.fetch HTTP method "${normalizedMethod}".`);
-          }
-          method = normalizedMethod;
+        const normalizedMethod = rawMethod.trim().toUpperCase();
+        if (!normalizedMethod || !ALLOWED_PLUGIN_FETCH_METHODS.has(normalizedMethod)) {
+          throw new Error(`Unsupported api.fetch HTTP method "${normalizedMethod}".`);
         }
-        const body = typeof rec['body'] === 'string' ? rec['body'] : undefined;
-        if (body !== undefined && Buffer.byteLength(body, 'utf8') > MAX_PLUGIN_HOST_FETCH_BYTES) {
-          throw new Error(`api.fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit`);
-        }
-        const timeoutMs = typeof rec['timeoutMs'] === 'number' && Number.isFinite(rec['timeoutMs']) && rec['timeoutMs'] > 0
-          ? Math.min(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS, Math.max(100, Math.floor(rec['timeoutMs'])))
-          : undefined;
-        fetchInit = {
-          ...(method !== undefined ? { method } : {}),
-          ...(safeHeaders !== undefined ? { headers: safeHeaders } : {}),
-          ...(body !== undefined ? { body } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        };
+        method = normalizedMethod;
       }
+      const body = inInit('body', (bodyH) => {
+        const type = ctx.typeof(bodyH);
+        if (type === 'string') return takeText(bodyH, `The text for ${new URL(safeUrl).host}`);
+        if (type === 'undefined' || (type === 'object' && !vm.isNonNullObject(bodyH))) return undefined;
+        throw new Error('api.fetch can only send text as the body of a request.');
+      });
+      assertNoUnconsumedSecretRefs({ url: safeUrl, headers, body }, `plugin "${options.pluginId}" fetch request`);
+      fetchInit = {
+        ...(method !== undefined ? { method } : {}),
+        ...(safeHeaders !== undefined ? { headers: safeHeaders } : {}),
+        ...(body !== undefined ? { body } : {}),
+        ...timeLimit(inInit('timeoutMs', vm.dumpVm)),
+      };
     }
     if (options.allowedDomains && options.allowedDomains.length > 0) {
       fetchInit = {
@@ -770,7 +761,7 @@ export function attachPluginHostApis(
     if (!handler) {
       throw new Error('Host outbound fetch bridge is not configured');
     }
-    return async () => handler(options.pluginId, safeUrl, fetchInit);
+    return async () => handler(options.pluginId, safeUrl, fetchInit, callOfPlugin());
   });
 
   bridgeAsyncHost(apiObj, 'exec', (commandH, argsH, optsH) => {
@@ -802,15 +793,12 @@ export function attachPluginHostApis(
         const cwd = typeof rec['cwd'] === 'string' && rec['cwd'].trim() && !rec['cwd'].includes('\0')
           ? rec['cwd'].trim()
           : undefined;
-        const timeoutMs = typeof rec['timeoutMs'] === 'number' && Number.isFinite(rec['timeoutMs']) && rec['timeoutMs'] > 0
-          ? Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, Math.max(100, Math.floor(rec['timeoutMs'])))
-          : undefined;
         const readOnlyCwd = rec['readOnlyCwd'] === true ? true : undefined;
         const isolateNetwork = rec['isolateNetwork'] === true ? true : undefined;
         const requireOsContainment = rec['requireOsContainment'] === true ? true : undefined;
         execOpts = {
           ...(cwd !== undefined ? { cwd } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...timeLimit(rec['timeoutMs']),
           ...(readOnlyCwd ? { readOnlyCwd: true } : {}),
           ...(isolateNetwork ? { isolateNetwork: true } : {}),
           ...(requireOsContainment ? { requireOsContainment: true } : {}),
@@ -821,6 +809,6 @@ export function attachPluginHostApis(
     if (!handler) {
       throw new Error('Host exec bridge is not configured');
     }
-    return async () => handler(options.pluginId, command, execArgs, execOpts);
+    return async () => handler(options.pluginId, command, execArgs, execOpts, callOfPlugin());
   });
 }

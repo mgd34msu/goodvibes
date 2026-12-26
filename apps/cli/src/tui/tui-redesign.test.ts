@@ -1253,7 +1253,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
     const nonGitDir = mkdtempSync(join(tmpdir(), 'gv-vim-nongit-'));
     const gitDir = mkdtempSync(join(tmpdir(), 'gv-vim-git-'));
     try {
-      mkdirSync(join(gitDir, '.git'), { recursive: true });
+      mkdirSync(join(gitDir, '.git', 'objects'), { recursive: true });
+      mkdirSync(join(gitDir, '.git', 'refs'));
       writeFileSync(join(gitDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
       // An empty one is no repository
       mkdirSync(join(nonGitDir, '.git'));

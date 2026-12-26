@@ -1,5 +1,4 @@
 import { useEffect, type RefObject } from 'react';
-import { rowOf } from './use-list-place.ts';
 
 const ACTS = ['wheel', 'touchmove', 'keydown', 'pointerdown'] as const;
 
@@ -14,7 +13,8 @@ export function useWantedRow(pageRef: RefObject<HTMLElement | null>, id: string 
     if (!page || id === undefined) return undefined;
     let shown: HTMLElement | undefined;
     const show = (): void => {
-      const row = rowOf(page, id);
+      // A tab that isn't shown can have one with the same id
+      const row = [...page.querySelectorAll<HTMLElement>('[data-row]')].find((one) => one.dataset['row'] === id && one.getClientRects().length > 0);
       if (!row) return;
       if (row !== shown) {
         shown = row;

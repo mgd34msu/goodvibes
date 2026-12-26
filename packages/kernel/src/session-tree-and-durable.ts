@@ -677,6 +677,38 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
   return shownMessageRows(db, sessionId).map(rowToMessageWithTree);
 }
 
+/** So many messages are read at once from the newest backwards. */
+const NEWEST_AT_ONCE = 20;
+
+/** The messages on the branch a session shows, newest first. No more are read than are asked for, also in a very long chat. */
+export function* newestMessagesInDb(db: Database, sessionId: string): Generator<MessageRecord> {
+  type Row = RawMessageRowWithTree & { readonly rid: number };
+  const row = db.query<Row, [string, string]>('SELECT *, rowid AS rid FROM messages WHERE id = ? AND session_id = ?');
+  const leafId = db.query<{ active_leaf_id: string | null }, [string]>('SELECT active_leaf_id FROM sessions WHERE id = ?').get(sessionId)?.active_leaf_id;
+  let last = leafId ? row.get(leafId, sessionId) : null;
+  if (!last) {
+    const before = db.query<Row, [string, number, number, number]>(`
+      SELECT *, rowid AS rid FROM messages WHERE session_id = ? AND (created_at, rowid) < (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `);
+    const newest = db.query<Row, [string, number]>('SELECT *, rowid AS rid FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?');
+    let rows = newest.all(sessionId, NEWEST_AT_ONCE);
+    for (let oldest = rows.at(-1); oldest; oldest = rows.at(-1)) {
+      for (const each of rows) yield rowToMessageWithTree(each);
+      rows = rows.length < NEWEST_AT_ONCE ? [] : before.all(sessionId, oldest.created_at, oldest.rid, NEWEST_AT_ONCE);
+    }
+    return;
+  }
+  const seen = new Set<string>();
+  for (let next: Row | null = last; next && !seen.has(next.id); next = next.parent_id ? row.get(next.parent_id, sessionId) : null) {
+    last = next;
+    seen.add(next.id);
+    yield rowToMessageWithTree(next);
+  }
+  if (last.parent_id || last.branch_id) return;
+  // The branch can start from messages that were stored before sessions had any.
+  for (const each of shownMessageRows(db, sessionId).reverse()) if (!seen.has(each.id)) yield rowToMessageWithTree(each);
+}
+
 /** The newest messages of a session, or the newest of those before one of them, up to about `maxChars` together. */
 export interface SessionPart {
   readonly maxChars: number;
@@ -1337,7 +1369,7 @@ export function appendMessageWithBridge(
     const now = Date.now();
     const sess = bridge.getSession(input.sessionId);
     if (sess?.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
-    const fallbackParentId = sess?.activeLeafId ?? listMessagesTreeAwareInDb(bridge.db, input.sessionId).at(-1)?.id;
+    const fallbackParentId = sess?.activeLeafId ?? newestMessagesInDb(bridge.db, input.sessionId).next().value?.id;
     const parentId = input.parentId ?? fallbackParentId;
     message = {
       ...input,

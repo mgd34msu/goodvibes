@@ -64,6 +64,6 @@ export class PausedTurns {
  */
 function turnCutOffEarlier(sink: EventSink, sessionId: string): string | undefined {
   const pausedAt = sink.listFleetNodes().find((node) => node.id === `session:${sessionId}`)?.updatedAt;
-  const reply = sink.listMessages(sessionId).findLast((message) => message.role === 'assistant');
+  const reply = sink.lastMessage(sessionId, (message) => message.role === 'assistant');
   return pausedAt !== undefined && reply?.deliveryState === 'cancelled' && reply.updatedAt >= pausedAt ? reply.turnId : undefined;
 }

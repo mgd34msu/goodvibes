@@ -1128,8 +1128,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             exposure.inherit(child.id, req.parentSessionId);
             policy.taintLedger.inherit(child.id, req.parentSessionId);
             narrowSessionCeiling(req.parentSessionId, child.id);
-            const msgs = sink.listMessages(req.childSessionId);
-            const last = msgs.findLast((m) => m.role === 'assistant');
+            const last = sink.lastMessage(req.childSessionId, (m) => m.role === 'assistant');
             const status: 'completed' | 'failed' | 'cancelled' =
               last?.deliveryState === 'failed'
                 ? 'failed'
@@ -2442,21 +2441,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
           if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
+          const program = cached!;
           // Messages of turns that were stopped or failed first go to the program with this one, those that
           // a rewind has not taken out of the conversation.
-          const transcript = sink.listMessages(ctx.session.id);
-          const inTranscript = new Set(transcript.map((m) => m.id));
-          const handed = isHeld ? [] : undelivered.list(ctx.session.id).filter((m) => inTranscript.has(m.id));
+          const isStored = (id: string | undefined): id is string => id !== undefined && sink.getMessage(id)?.sessionId === ctx.session.id;
+          const waiting = isHeld ? [] : undelivered.list(ctx.session.id).filter((m) => isStored(m.id));
+          const sought = new Set([...waiting.map((m) => m.id), program.seenThrough].filter(isStored));
+          const recent = sink.newestMessages(ctx.session.id, ({ id }) => {
+            sought.delete(id);
+            return sought.size === 0;
+          });
+          const handed = waiting.filter((m) => !sought.has(m.id));
           const missed = handed.filter((m) => m.id !== ctx.userMessageId);
           let attachments: readonly AttachmentRecord[] = ctx.attachments ?? [];
           let userRequest = ctx.prompt;
-          const program = cached!;
           const currentInstructions = instructionsHash(program.systemPrompt);
           // What was said without the program, with another one or before a restart.
-          const seen = transcript.findIndex((m) => m.id === program.seenThrough);
+          const seen = recent.findIndex((m) => m.id === program.seenThrough);
           const unseen = seen < 0
             ? []
-            : transcript.slice(seen + 1).filter((m) =>
+            : recent.slice(seen + 1).filter((m) =>
                 m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
                 && !handed.some((h) => h.id === m.id));
           const hasMissedMessage = unseen.some((m) => m.role === 'user' && !m.ownTurn);
@@ -2565,9 +2569,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             assistantMessageId: ctx.assistantMessageId,
             ...(driver.id === 'native' ? {
               userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt,
-              lastModel: transcript.findLast((m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
+              lastModel: sink.lastMessage(ctx.session.id, (m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
             } : {}),
-            title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
+            title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, () => sink.listMessages(ctx.session.id)),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,
             onTyped: (message) => {

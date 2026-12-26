@@ -1418,7 +1418,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (takenBack) {
                       sink.rewindSessionMessages(sessionId, takenBack.keepUpTo);
                       if (res?.driverRolledBack && liveDs) {
-                        liveDs.seenThrough = sink.listMessages(sessionId).at(-1)?.id;
+                        liveDs.seenThrough = sink.lastMessage(sessionId)?.id;
                         deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
                       }
                     }

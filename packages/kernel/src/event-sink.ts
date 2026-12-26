@@ -673,7 +673,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     // With those of an earlier end, when GoodVibes ended again before they went on. Kept before the turns end below.
     const cutOffTurns = [
       ...this.keptCutOffTurns().filter(({ sessionId, assistantMessageId }) =>
-        sessionById.get(sessionId)?.status === 'idle' && this.listMessages(sessionId).at(-1)?.id === assistantMessageId),
+        sessionById.get(sessionId)?.status === 'idle' && this.lastMessage(sessionId)?.id === assistantMessageId),
       ...cutOffNow,
     ];
     this.keepCutOffTurns(cutOffTurns);
@@ -2323,6 +2323,24 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas([sessionId]);
     return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
+  }
+
+  /** The newest messages a session shows, oldest first, back to the first one that `isEnough`, or else all of them. */
+  newestMessages(sessionId: string, isEnough: (message: MessageRecord) => boolean): MessageRecord[] {
+    this.flushStreamingDeltas([sessionId]);
+    const messages: MessageRecord[] = [];
+    for (const message of treeDurable.newestMessagesInDb(this.db, sessionId)) {
+      messages.push(message);
+      if (isEnough(message)) break;
+    }
+    return messages.reverse();
+  }
+
+  /** The newest message a session shows, or the newest of those that `isIt`. */
+  lastMessage(sessionId: string, isIt: (message: MessageRecord) => boolean = () => true): MessageRecord | undefined {
+    this.flushStreamingDeltas([sessionId]);
+    for (const message of treeDurable.newestMessagesInDb(this.db, sessionId)) if (isIt(message)) return message;
+    return undefined;
   }
 
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */

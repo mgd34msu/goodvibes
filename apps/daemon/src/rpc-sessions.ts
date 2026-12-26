@@ -1597,7 +1597,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (takenBack) {
         sink.rewindSessionMessages(p.sessionId, takenBack.keepUpTo);
         if (driverRolledBack && liveDs) {
-          liveDs.seenThrough = sink.listMessages(p.sessionId).at(-1)?.id;
+          liveDs.seenThrough = sink.lastMessage(p.sessionId)?.id;
           idleDriverSessions.remember(p.sessionId, liveDs);
         }
       }

@@ -253,6 +253,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'decision.drift': 'ui',
   'decision.model.get': 'ui',
   'decision.model.save': 'ui',
+  'decision.model.test': 'ui',
   'delegate.spawn': 'ui',
   'device.commandResult': 'ui',
   'drivers.accounts.change': 'ui',

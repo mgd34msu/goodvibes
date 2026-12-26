@@ -607,7 +607,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   const buildAutonomyFallbackMeta = (configuredLevel: AutonomyLevel) => {
-    const failing = policy.isModelFailing();
+    const failure = policy.whyModelFails();
+    const failing = failure !== undefined;
+    const why = failure === undefined ? 'No decision model is set'
+      : failure === 'no-credential' ? "There is no key for the decision model's server"
+        : failure === 'key-refused' ? "The decision model's server refuses its key"
+          : 'The decision model does not answer';
     const decisionModelAvailable = Boolean(live.currentJudgmentPort) && !failing;
     const withoutModel = (configuredLevel === 'medium' || configuredLevel === 'high') && !decisionModelAvailable;
     // An organisation's limit below Max keeps these levels from running things unasked.
@@ -622,7 +627,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       fallbackActive: withoutModel && failing,
       ...(withoutModel
         ? {
-            fallbackReason: `${failing ? 'The decision model does not answer' : 'No decision model is set'}, so this level acts like ${effectiveLevel === 'max' ? 'Max' : 'Low'}.`,
+            fallbackReason: `${why}, so this level acts like ${effectiveLevel === 'max' ? 'Max' : 'Low'}.`,
           }
         : {}),
     };

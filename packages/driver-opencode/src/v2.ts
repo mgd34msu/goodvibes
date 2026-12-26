@@ -285,7 +285,7 @@ export interface OpenCodeV2SessionInput {
   /** The conversation goes on in a copy, which gets the rules this one has. */
   readonly moveTo: (remoteSessionId: string) => Promise<void>;
   /** What has to be so before OpenCode gets a message. */
-  readonly beforeTurn?: (() => Promise<void>) | undefined;
+  readonly beforeTurn?: ((callbacks: DriverTurnCallbacks) => Promise<void>) | undefined;
   readonly systemAppend: string;
   /** The conversation before this session, as text for the first message. */
   readonly handoffPrefix: string;
@@ -557,7 +557,7 @@ class OpenCodeV2Conversation implements DriverSession {
     await this.useModel(variant, over.signal);
     if (refused.length > 0) isolated(() => { callbacks.onOptionsRefused?.(refused); });
     await this.giveInstructions(over.signal);
-    if (this.input.beforeTurn) await doneOrAborted(this.input.beforeTurn(), over.signal);
+    if (this.input.beforeTurn) await doneOrAborted(this.input.beforeTurn(callbacks), over.signal);
     const isCompaction = isCompactCommand(prompt);
     const command = isCompaction ? undefined : await openCodeCommandOf(prompt, this.input.loadCommands);
     if (over.signal.aborted) return;

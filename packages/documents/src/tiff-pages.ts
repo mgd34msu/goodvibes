@@ -1,5 +1,4 @@
 /** Reads the pages of a TIFF. A library undoes the compression; what the numbers mean is worked out here. */
-import type { IFD } from 'utif2';
 import { checkSize, ofUnknownKind, UnreadablePicture, type Pixels } from './pixels.ts';
 
 /** What the library is told about a page. It adds the unpacked `data`. */
@@ -9,8 +8,15 @@ interface Tags {
 }
 
 interface Utif {
-  decode(file: ArrayBuffer): IFD[];
   decodeImage(file: ArrayBuffer, page: Tags): void;
+}
+
+/** Where the entries of a page stand in the file, twelve bytes each. */
+interface Page {
+  readonly view: DataView;
+  readonly isLittleEndian: boolean;
+  readonly start: number;
+  readonly count: number;
 }
 
 type Numbers = Uint8Array | Uint16Array | Uint32Array | Float32Array | Float64Array;
@@ -75,12 +81,40 @@ const REVERSED = Uint8Array.from({ length: 256 }, (_, byte) => {
   return reversed;
 });
 
-function tag(page: IFD, id: number): readonly number[] | undefined {
-  const value = page[`t${id}`];
-  return typeof value === 'object' ? Array.from<string | number, number>(value, Number) : undefined;
+/** How many bytes a number of each kind of entry takes, and how it is read. The kinds that hold text or fractions are not needed. */
+const KINDS: Readonly<Record<number, readonly [number, 'getUint8' | 'getUint16' | 'getUint32' | 'getInt8' | 'getInt16' | 'getInt32']>> = {
+  1: [1, 'getUint8'], 3: [2, 'getUint16'], 4: [4, 'getUint32'], 6: [1, 'getInt8'], 7: [1, 'getUint8'], 8: [2, 'getInt16'], 9: [4, 'getInt32'], 13: [4, 'getUint32'],
+};
+
+/** The pages, each named once: a damaged file can lead back to one that has been there. */
+function pagesIn(view: DataView): readonly Page[] {
+  const isLittleEndian = view.getUint8(0) === 0x49;
+  const pages = new Map<number, Page>();
+  for (let at = view.getUint32(4, isLittleEndian); at !== 0 && at + 2 <= view.byteLength && !pages.has(at);) {
+    const start = at + 2;
+    const count = view.getUint16(at, isLittleEndian);
+    pages.set(at, { view, isLittleEndian, start, count });
+    const end = start + count * 12;
+    at = end + 4 <= view.byteLength ? view.getUint32(end, isLittleEndian) : 0;
+  }
+  return [...pages.values()];
 }
 
-const first = (page: IFD, id: number, otherwise: number): number => tag(page, id)?.[0] ?? otherwise;
+/** The numbers of an entry, as far as the file has them: it can say that there are billions. */
+function tag({ view, isLittleEndian, start, count }: Page, id: number): readonly number[] | undefined {
+  for (let at = start; at < start + count * 12 && at + 12 <= view.byteLength; at += 12) {
+    if (view.getUint16(at, isLittleEndian) !== id) continue;
+    const [size, read] = KINDS[view.getUint16(at + 2, isLittleEndian)] ?? [];
+    if (!size || !read) return undefined;
+    const claimed = view.getUint32(at + 4, isLittleEndian);
+    const from = claimed * size <= 4 ? at + 8 : view.getUint32(at + 8, isLittleEndian);
+    const length = Math.min(claimed, Math.floor((view.byteLength - from) / size));
+    return length > 0 ? Array.from({ length }, (_, i) => view[read](from + i * size, isLittleEndian)) : undefined;
+  }
+  return undefined;
+}
+
+const first = (page: Page, id: number, otherwise: number): number => tag(page, id)?.[0] ?? otherwise;
 
 interface Part {
   readonly start: number;
@@ -88,18 +122,19 @@ interface Part {
 }
 
 /** Where the strips or tiles of a page stand in the file. */
-function partsOf(page: IFD, isTiled: boolean, fileSize: number): readonly Part[] {
+function partsOf(page: Page, isTiled: boolean, fileSize: number): readonly Part[] {
   const starts = tag(page, isTiled ? TILES : STRIPS) ?? [];
   const sizes = tag(page, isTiled ? TILE_SIZES : STRIP_SIZES);
   return starts.map((start, i) => {
     const next = starts[i + 1] ?? 0;
     // Old programs left the sizes out.
-    return { start, size: sizes?.[i] ?? (next > start ? next : fileSize) - start };
+    const size = sizes?.[i] ?? (next > start ? next : fileSize) - start;
+    return { start, size: Math.max(0, Math.min(size, fileSize - start)) };
   });
 }
 
 /** The older way to put a JPEG into a TIFF: the whole of it stands in one piece. */
-function olderJpeg(file: Uint8Array, page: IFD, parts: readonly Part[]): Part | undefined {
+function olderJpeg(file: Uint8Array, page: Page, parts: readonly Part[]): Part | undefined {
   return [first(page, OLD_JPEG_AT, -1), parts.length === 1 ? parts[0]!.start : -1]
     .filter((at) => file[at] === 0xff && file[at + 1] === 0xd8)
     .map((start) => ({ start, size: file.length - start }))[0];
@@ -207,7 +242,7 @@ function toRgb(pixels: Uint8Array, colours: number): void {
   }
 }
 
-function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: IFD): Pixels {
+function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels {
   const width = first(page, WIDTH, 0);
   const height = first(page, HEIGHT, 0);
   checkSize(width, height);
@@ -333,7 +368,7 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: IFD): Pixels 
 /** One after another, since a page can be large. */
 export function* tiffPages(utif: Utif, bytes: Uint8Array): Generator<TiffPage> {
   const file = new Uint8Array(bytes);
-  const pictures = utif.decode(file.buffer).filter((page) => tag(page, WIDTH) && tag(page, HEIGHT));
+  const pictures = pagesIn(new DataView(file.buffer)).filter((page) => tag(page, WIDTH) && tag(page, HEIGHT));
   // The file can hold small copies of its pages, and masks for them.
   const pages = pictures.filter((page) => (first(page, 254, 0) & 5) === 0);
   for (const page of pages.length > 0 ? pages : pictures) {

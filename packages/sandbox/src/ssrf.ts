@@ -894,6 +894,11 @@ interface SafePublicOptions {
   readonly requireHttps?: boolean | undefined;
   readonly isOpenEnded?: boolean | undefined;
   readonly isPacked?: boolean | undefined;
+  /**
+   * Hears of each address that answers, before anything is made of the answer. From then on an error can hold words of a
+   * server, as in the address that it leads to.
+   */
+  readonly onAnswer?: ((url: string) => void) | undefined;
 }
 
 /** As many as browsers follow. */
@@ -942,6 +947,7 @@ export async function openSafePublic(rawUrl: string, options?: SafePublicOptions
           headers: activeHeaders,
           signal,
         });
+    options?.onAnswer?.(url.toString());
 
     if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {
       const location = resp.headers.get('location');

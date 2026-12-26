@@ -47,6 +47,9 @@ const MAX_KEPT_CHARS = 16 * 1024 * 1024;
 
 type Kind = { readonly isHtml: boolean; readonly set: string | undefined } | { readonly isNoText: string };
 
+/** A kind as a server may name it. Those of Office files have up to 73 letters; anything else there could be words for the agent. */
+const isKind = (type: string): boolean => type.length <= 75 && /^[a-z]+\/[a-z0-9][a-z0-9.+_-]*$/.test(type);
+
 /** What it is, by its first bytes and by what the server says about it. */
 function kindOf(head: Uint8Array, said: string): Kind {
   const type = said.split(';')[0]!.trim().toLowerCase();
@@ -55,7 +58,7 @@ function kindOf(head: Uint8Array, said: string): Kind {
     : (head[0] === 0xff && head[1] === 0xfe) || (head[0] === 0xfe && head[1] === 0xff) ? 'utf-16' : undefined;
   const isWide = /^utf-?(?:16|32)/i.test(mark ?? named ?? '');
   const found = mediaTypeOf(head) ?? (Buffer.from(head).includes('%PDF-') && type === 'application/pdf' ? type : undefined);
-  if (found || !(isWide || textToShow(head) !== undefined)) return { isNoText: found ?? (/^(?:text\/|$)/.test(type) ? 'application/octet-stream' : type) };
+  if (found || !(isWide || textToShow(head) !== undefined)) return { isNoText: found ?? (isKind(type) && !type.startsWith('text/') ? type : 'an unknown kind') };
   const start = Buffer.from(head).toString('latin1');
   const isHtml = /^(?:text\/html|application\/xhtml\+xml)$/.test(type) || (type === '' && /^\s*<(?:!doctype html|html|head|body)\b/i.test(start));
   const written = (isHtml ? /<meta[^>]*?\bcharset\s*=\s*["']?([\w:.-]+)/i : /^\s*<\?xml[^>]*?\bencoding\s*=\s*["']([\w:.-]+)/i).exec(start)?.[1];
@@ -69,7 +72,7 @@ export class WebPages {
 
   /**
    * `get` asks for the page. `limit` stops after the time that the agent has given for it, and `stop` when somebody ends the
-   * call. `onRead` hears of every text that goes to the agent.
+   * call. `onRead` hears of everything from there that goes to the agent.
    */
   async show(
     input: PageInput,
@@ -93,6 +96,7 @@ export class WebPages {
       const answer = await get();
       page = await load(answer, wanted, input.raw ?? false, limit, stop, progress);
       if ('isNoText' in page) {
+        onRead(answer.url, `${answer.url} ${page.isNoText}`);
         const size = page.sizeBytes > 0 ? `, ${fileSizeText(page.sizeBytes)}` : '';
         return { ok: false, output: '', error: `${answer.url} holds no text (${page.isNoText}${size}). Save it with a command such as curl. Then "read" shows it, if it is a picture, a PDF or an Office file.` };
       }

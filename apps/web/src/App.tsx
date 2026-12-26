@@ -1103,17 +1103,17 @@ export function App() {
     }
   }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, projects, sessions]);
 
-  /** Sends to the chat what was written on another page. When that fails, it stands in the message box. */
+  /** Sends to the chat what was written on another page. When that fails, it stands in the message box of the computer it was for. */
   const sendToChat = async (text: string): Promise<void> => {
-    const client = clientRef.current;
+    const service = clientRef.current?.getState().serviceId;
     const reqEpoch = hostEpochRef.current;
     const sentAt = performance.now();
     navigate('chat');
     const sid = await ensureSession();
     let failure: string | undefined;
     try {
-      if (hostEpochRef.current !== reqEpoch) return;
-      if (sid) {
+      if (hostEpochRef.current !== reqEpoch) failure = 'This was not sent, because you went to another computer first.';
+      else if (sid) {
         await callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() });
         return;
       }
@@ -1121,7 +1121,7 @@ export function App() {
       if (!isStepUpCancelledError(err)) failure = errMsg(err);
     }
     const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
-    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure, sentAt });
+    putInBox(sid, activeEnvId, service, { text, failure, sentAt });
   };
 
   /**
@@ -1779,8 +1779,8 @@ export function App() {
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                     usageMachines={machinesToAsk()}
                     onOpenConversation={(id, chosen) => {
-                      const environmentId = machines.find(({ machineId }) => machineId === chosen)?.environmentId;
-                      if (environmentId !== undefined && environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
+                      const environmentId = machines.find(({ machineId }) => machineId === chosen)?.environmentId ?? chosen;
+                      if (environmentId !== activeEnvId && !handleSwitchPoolEnvironment(environmentId)) return;
                       setActiveSessionId(id);
                       navigate('chat');
                     }}

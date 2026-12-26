@@ -5,7 +5,7 @@
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { CLOUD_PROVIDERS, isUnresolvedSecretRef, listProvidersWithStatus, nameStoredKey } from '@goodvibes/driver-native';
+import { CLOUD_PROVIDERS, isUnresolvedSecretRef, listProvidersWithStatus, nameStoredKey, SIGN_IN_PROVIDERS } from '@goodvibes/driver-native';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import type { DaemonContext } from './daemon-context.ts';
 import { logProblem } from './log-problem.ts';
@@ -35,9 +35,6 @@ interface FormerKeysFile {
   /** Added by this version, so that each start makes the same choice. 4.4 leaves it out when it writes the file. */
   readonly choices: readonly Choice[];
 }
-
-/** What is signed in to rather than given a key. Only a sign-in made in GoodVibes can renew itself. */
-const SIGN_INS: ReadonlySet<string> = new Set(['openai-codex', 'github-copilot']);
 
 const nameOf = (providerId: string, slotId: string): string => `provider.pool.${providerId}.${slotId}`;
 
@@ -94,7 +91,8 @@ export class FormerKeys {
       }
       const hasOwn = [keySecret, apiKeyEnv, altApiKeyEnv].some((name) => name !== undefined
         && (stored.has(name) || Boolean(process.env[name]?.trim()) || isUnresolvedSecretRef(name)));
-      const staysSignedIn = SIGN_INS.has(id) ? hasOwn : CLOUD_PROVIDERS.has(id) && !hasOwn && configured;
+      // Only a sign-in made in GoodVibes can renew itself.
+      const staysSignedIn = SIGN_IN_PROVIDERS.has(id) ? hasOwn : CLOUD_PROVIDERS.has(id) && !hasOwn && configured;
       const best = staysSignedIn ? undefined : keys
         .filter(({ slotId }) => stored.has(nameOf(id, slotId)))
         .map((key) => ({ ...key, isRefused: wasRefused(key), isWaiting: (key.cooldownUntil ?? 0) > now }))

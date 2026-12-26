@@ -3348,7 +3348,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
           new AbortController().signal,
         ),
-      ).rejects.toThrow(/Acme Cloud credentials not configured/);
+      ).rejects.toThrow('There is no API key for Acme Cloud yet');
       expect(customFetchUrls).toEqual([]);
 
       // Unknown explicit provider prefix fails closed (never leaks to api.openai.com)
@@ -7421,10 +7421,10 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         throw new Error('should not make outbound HTTP call when unauthenticated');
       },
     });
-    for (const { model, expectedKey } of [
-      { model: 'openai/gpt-4.1', expectedKey: 'OPENAI_API_KEY' },
-      { model: 'github-copilot/gpt-4.1', expectedKey: 'GITHUB_COPILOT_TOKEN' },
-      { model: 'anthropic-vertex/claude-sonnet-4', expectedKey: 'GOOGLE_VERTEX_ACCESS_TOKEN' },
+    for (const { model, missing } of [
+      { model: 'openai/gpt-4.1', missing: 'There is no API key for OpenAI yet' },
+      { model: 'github-copilot/gpt-4.1', missing: 'There is no sign-in for GitHub Copilot yet' },
+      { model: 'anthropic-vertex/claude-sonnet-4', missing: 'There is no API key for Anthropic on Google Vertex yet' },
     ]) {
       const sess = await offlineDriver.startSession({ sessionId: `s-r16-offline-${model}`, cwd: '/tmp', model });
       let caughtErr: unknown;
@@ -7435,8 +7435,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       }
       expect(caughtErr).toBeInstanceOf(Error);
       const msg = (caughtErr as Error).message;
-      expect(msg).toContain('credentials not configured');
-      expect(msg).toContain(expectedKey);
+      expect(msg).toContain(missing);
       expect(msg).not.toMatch(/DNS resolution failed|ENOTFOUND/i);
       await sess.stop();
     }

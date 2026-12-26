@@ -639,6 +639,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
+  /** False for a module that the user turns on later. */
+  readonly isServiceStarting?: (() => boolean) | undefined;
   /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
   readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
@@ -978,6 +980,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isServiceStarting: deps.isServiceStarting,
         isOn: areSchedulesAndWatchersOn,
         ...(deps.subscribeSetting ? { onSwitch: (listener) => deps.subscribeSetting!(SCHEDULES_AND_WATCHERS.key, listener) } : {}),
       });

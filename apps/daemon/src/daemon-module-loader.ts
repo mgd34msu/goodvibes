@@ -1071,6 +1071,7 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
     },
     whenStarted: () => daemonCtx.whenToolsReady([]),
+    isServiceStarting: () => !daemonCtx.cutOffWork.hasStarted,
     isEnding: () => live.daemonStopped,
     onSecretChanged: (listener) => {
       live.secretListeners.add(listener);

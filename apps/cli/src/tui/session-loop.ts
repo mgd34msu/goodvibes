@@ -28,6 +28,7 @@ import {
   type ProgramRef,
   unrefTimer,
 } from '@goodvibes/contracts';
+import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../begun-commits.ts';
@@ -1226,7 +1227,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'modules') {
       const { answer, problem } = await answered('The modules', tui.client.call<{
-        modules?: Array<{ id: string; name: string; category?: string; description?: string; enabled: boolean; builtIn?: boolean }>;
+        modules?: Array<{ id: string; name: string; category?: string; description?: string; enabled: boolean; builtIn?: boolean; bootError?: string }>;
       }>('modules.list', {}));
       if (isStaleOpen()) return;
       const modules: ModuleModalEntry[] = (answer?.modules ?? [])
@@ -1236,7 +1237,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           name: m.name,
           category: m.category ?? 'extension',
           description: m.description ?? m.name,
-          enabled: m.enabled,
+          enabled: isSwitchedOn(m),
+          bootError: m.bootError,
         }));
       tui.activeWorkspaceModal = {
         kind: 'modules',

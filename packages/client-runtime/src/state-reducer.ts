@@ -6,6 +6,7 @@ import type {
   DriverId,
   DriverStatusRecord,
   EventEnvelope,
+  FailedModule,
   FleetNodeRecord,
   MessagePart,
   MessageRecord,
@@ -68,6 +69,7 @@ export interface ClientRuntimeState {
   readonly sessions: readonly SessionRecord[];
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
+  readonly failedModules?: readonly FailedModule[] | undefined;
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
@@ -425,6 +427,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     sessions: snap.sessions,
     approvals: snap.approvals,
     pendingSecretPrompts,
+    failedModules: snap.failedModules,
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
@@ -1633,6 +1636,8 @@ export function applySessionEvent(
       return { ...state, programServers: ev.programServers };
     case 'settings.program_accounts':
       return { ...state, programAccounts: ev.programAccounts };
+    case 'settings.failed_modules':
+      return { ...state, failedModules: ev.failedModules };
     default:
       // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
       // or unknown future event variants leave core ClientRuntimeState intact.

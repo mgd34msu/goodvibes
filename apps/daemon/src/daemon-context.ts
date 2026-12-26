@@ -96,6 +96,7 @@ import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { ProjectPlaces } from './project-places.ts';
 import type { RunningHooks } from './running-hooks.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
@@ -582,6 +583,7 @@ export interface DaemonContext {
   readonly hasOsContainment: () => boolean;
   /** Whether the user has switched the sandbox off for the commands of GoodVibes' own agent. */
   readonly isSandboxOff: () => boolean;
+  readonly projectPlaces: ProjectPlaces;
   readonly secretValuesProvider: () => readonly string[];
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
   readonly assertModuleAllowedByManagedPolicy: (moduleId: string) => void;

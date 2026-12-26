@@ -36,7 +36,8 @@ import { RELAY_CODE_HEADER, RELAY_VIA_HEADER } from './opt-in-ports.ts';
 import type { PolicyGate } from '@goodvibes/policy';
 import type { ExportRedactionContext } from '@goodvibes/redaction';
 import {
-  assertSafeWorkspaceDir,
+  assertLeadsWhereAdded,
+  assertSafeNewWorkspaceDir,
   assertWithinWorkspace,
   isPathAtOrInside,
   resolvePathThroughSymlinks,
@@ -142,9 +143,17 @@ export const FORBIDDEN_WORKSPACE_PREFIXES = [
   '/private/etc/',
 ];
 
+/** The same for a folder that is worked in: it has to lead where it led when the user added it. */
+export function validateWorkspaceInUse(rawPath: string): string {
+  const folder = validateWorkspacePath(rawPath);
+  assertLeadsWhereAdded(folder, resolvePathThroughSymlinks(folder));
+  return folder;
+}
+
+/** For a folder that the user is adding or asks about. */
 export function validateWorkspacePath(rawPath: string): string {
   const resolved = resolve(rawPath.trim());
-  assertSafeWorkspaceDir(resolved, 'workspace/worktree path');
+  assertSafeNewWorkspaceDir(resolved, 'workspace/worktree path');
   const real = resolvePathThroughSymlinks(resolved);
   for (const c of [resolved, real]) {
     if (!c || FORBIDDEN_WORKSPACE_PREFIXES.some((prefix) => c.startsWith(prefix))) {
@@ -2435,7 +2444,7 @@ export interface WorkspaceContainmentTools {
 
 export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceContainmentTools {
   const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
-    const root = validateWorkspacePath(rawPath);
+    const root = validateWorkspaceInUse(rawPath);
     const caller = requestPrincipalStorage.getStore();
     if (isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) {
       for (const proj of sink.listProjects()) {

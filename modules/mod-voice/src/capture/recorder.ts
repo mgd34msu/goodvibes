@@ -179,21 +179,23 @@ export function discoverRecorderBackends(whichFn: (bin: string) => string | null
   return out;
 }
 
+const NO_RECORDER = 'No program that can record was found. Install one of pipewire, pulseaudio-utils, alsa-utils, ffmpeg and sox.';
+
 export function diagnoseRecorderFailure(stderr: string): RecorderFailureDiagnosis {
   const lower = stderr.toLowerCase();
-  if (/enoent|not found|no such file/.test(lower)) {
-    return { cause: 'backend_missing', summary: 'No program that can record was found. Install one of pipewire, pulseaudio-utils, alsa-utils, ffmpeg and sox.' };
+  // A microphone that isn't there is a file or a node to some of these programs
+  if (/no such (?:device|file|entity)|no target node|node not found|cannot find card|no audio|cannot open audio/.test(lower)) {
+    return { cause: 'device_missing', summary: 'No microphone was found' };
   }
+  if (/enoent|not found/.test(lower)) return { cause: 'backend_missing', summary: NO_RECORDER };
   if (/permission denied|eacces|not authorized|microphone access/.test(lower)) {
     return { cause: 'permission_denied', summary: 'The system doesn\'t let GoodVibes use the microphone' };
   }
   if (/device or resource busy|ebusy|already in use/.test(lower)) {
     return { cause: 'device_busy', summary: 'Another program has the microphone' };
   }
-  if (/no such device|no audio|cannot open audio|node not found/.test(lower)) {
-    return { cause: 'device_missing', summary: 'No microphone was found' };
-  }
-  return { cause: 'unknown', summary: 'The microphone could not be recorded' };
+  const said = stderr.trim().split('\n').at(-1);
+  return { cause: 'unknown', summary: `The microphone could not be recorded${said ? `: ${said}` : ''}` };
 }
 
 export interface PushToTalkResult {
@@ -433,7 +435,7 @@ export class PushToTalkSession {
       const available = discover();
       const chosen = options?.backend ?? available[0]?.backend;
       if (!chosen) {
-        throw new Error('No local microphone capture backend found (install pw-record, parecord, arecord, ffmpeg, or sox).');
+        throw new Error(NO_RECORDER);
       }
       const spec = buildRecorderCommand(chosen, { sampleRate: this.sampleRate, device: options?.device });
       const spawnFn = this.options?.spawnProcess ?? spawnContainedProcess;

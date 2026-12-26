@@ -17,18 +17,19 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import type { ListPage } from '@goodvibes/contracts';
+import { CI_WATCH_NODE_PREFIX, type ListPage } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { countOf } from '../lib/readings.ts';
+import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isPasskeyMissing, isStepUpCancelledError, unwrapStepUpRawClient, type Asker } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { WorkflowRuns } from './WorkflowRuns.tsx';
@@ -205,7 +206,9 @@ export function AutomationView(props: {
   const { client, state, activeProjectId, activeCwd, initialTab, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
   const [tab, setTab] = useState<AutomationSubTab>(initialTab ?? 'workflows');
-  const [disabledMod, setDisabledMod] = useState<string | null>(null);
+  /** The tab that found its part of GoodVibes switched off, where it isn't one of the readings. */
+  const [offTab, setOffTab] = useState<AutomationSubTab>();
+  const { readings, read } = useReadings(client);
 
   // Workflows
   const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; projectId?: string; steps: ReadonlyArray<{ id: string; name: string; kind?: string; prompt: string; dependsOn?: readonly string[] }> }>>([]);
@@ -283,7 +286,6 @@ export function AutomationView(props: {
     readonly danger?: boolean | undefined;
     readonly run: () => Promise<void>;
   } | null>(null);
-  const loadGenRef = useRef(0);
   const busyActionRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -303,7 +305,6 @@ export function AutomationView(props: {
     return () => {
       mountedRef.current = false;
       hostGenRef.current += 1;
-      loadGenRef.current += 1;
       busyActionRef.current = null;
     };
   }, []);
@@ -339,11 +340,10 @@ export function AutomationView(props: {
     if (prevClientRef.current !== client) {
       prevClientRef.current = client;
       hostGenRef.current += 1;
-      loadGenRef.current += 1;
       busyActionRef.current = null;
       setBusyAction(null);
       setConfirmAction(null);
-      setDisabledMod(null);
+      setOffTab(undefined);
       setWorkflows([]);
       setTriggers([]);
       setTriggerGrants([]);
@@ -358,87 +358,59 @@ export function AutomationView(props: {
   const showForgeList = async <T,>(
     ofTab: AutomationSubTab,
     list: ForgeList<T>,
-    readPage: (reqClient: GoodVibesClient, cursor: string) => Promise<ListPage<T>>,
+    readPage: (from: Asker, cursor: string) => Promise<ListPage<T>>,
+    { isByPerson = false }: WhyRead = { isByPerson: true },
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeTabRef.current !== ofTab) return;
     const reqHostGen = hostGenRef.current;
-    await list.load((cursor) => readPage(reqClient, cursor), (err) => {
+    const from = isByPerson ? reqClient : unwrapStepUpRawClient(reqClient);
+    await list.load((cursor) => readPage(from, cursor), (err) => {
       if (!isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== ofTab) return;
-      if (isRpcNotFound(err)) setDisabledMod(AUTO_MOD[ofTab]);
-      else notifyRpcErr(err);
+      if (isRpcNotFound(err)) setOffTab(ofTab);
+      else if (!isPasskeyMissing(err)) notifyRpcErr(err);
     });
   };
 
-  const loadTab = async (expectedTab: AutomationSubTab = tab): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient) return;
-    if (activeTabRef.current !== expectedTab) return;
-    const reqHostGen = hostGenRef.current;
-    const targetTab = expectedTab;
-    const reqGen = ++loadGenRef.current;
-    setDisabledMod(null);
-    try {
-      if (targetTab === 'workflows') {
-        const w = await reqClient.call<{ workflows: typeof workflows }>('workflows.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setWorkflows(w.workflows ?? []);
-      } else if (targetTab === 'triggers') {
-        const [res, grantsRes] = await Promise.all([
-          reqClient.call<{ triggers: typeof triggers }>('triggers.list', {}),
-          reqClient.call<{ grants?: typeof triggerGrants }>('triggers.grants.list', {}).catch(() => ({ grants: [] })),
-        ]);
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setTriggers(res.triggers ?? []);
-        setTriggerGrants(grantsRes.grants ?? []);
-      } else if (targetTab === 'watchers') {
-        const res = await reqClient.call<{ watchers: typeof watchers; recentChanges?: WatcherChangeView[] }>('watchers.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+  const loadMergeRequests = (why?: WhyRead): Promise<void> => showForgeList('gitlab', glMrs, async (from, cursor) => {
+    const res = await from.call<{ mergeRequests?: readonly MergeRequestRow[]; nextCursor?: string }>('gitlab.mrs.list', { projectPath: glPath.trim(), cursor });
+    return { items: res.mergeRequests ?? [], nextCursor: res.nextCursor };
+  }, why);
+
+  /** Reads what the open tab shows. Without anything, after a press of the person that changed something. */
+  const loadTab = async (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
+    if (tab === 'workflows') {
+      await read<{ workflows?: typeof workflows }>('workflows', 'workflows.list', {}, (res) => setWorkflows(res.workflows ?? []), why);
+    } else if (tab === 'triggers') {
+      await Promise.all([
+        read<{ triggers?: typeof triggers }>('triggers', 'triggers.list', {}, (res) => setTriggers(res.triggers ?? []), why),
+        read<{ grants?: typeof triggerGrants }>('grants', 'triggers.grants.list', {}, (res) => setTriggerGrants(res.grants ?? []), why),
+      ]);
+    } else if (tab === 'watchers') {
+      await read<{ watchers?: typeof watchers; recentChanges?: WatcherChangeView[] }>('watchers', 'watchers.list', {}, (res) => {
         setWatchers(res.watchers ?? []);
         setWatcherChanges(res.recentChanges ?? []);
-      } else if (targetTab === 'ci') {
-        const res = await reqClient.call<{ targets: typeof ciTargets }>('ci.watch.list', { includeRetired: true });
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setCiTargets(res.targets ?? []);
-      } else if (targetTab === 'gitlab') {
-        if (glPath.trim()) {
-          await showForgeList('gitlab', glMrs, async (from, cursor) => {
-            const res = await from.call<{ mergeRequests?: readonly MergeRequestRow[]; nextCursor?: string }>('gitlab.mrs.list', { projectPath: glPath.trim(), cursor });
-            return { items: res.mergeRequests ?? [], nextCursor: res.nextCursor };
-          });
-        } else {
-          // Probe enabled status via modules.list
-          const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-          if (!mods.modules.find((m) => m.id === 'forge-gitlab')?.enabled) setDisabledMod('forge-gitlab');
-        }
-      } else if (targetTab === 'forgejo') {
-        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        if (!mods.modules.find((m) => m.id === 'forge-forgejo')?.enabled) setDisabledMod('forge-forgejo');
-      } else if (targetTab === 'linear') {
-        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        if (!mods.modules.find((m) => m.id === 'tracker-linear')?.enabled) setDisabledMod('tracker-linear');
-      } else if (targetTab === 'jira') {
-        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        if (!mods.modules.find((m) => m.id === 'tracker-jira')?.enabled) setDisabledMod('tracker-jira');
-      }
-    } catch (err) {
-      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-      if (isRpcNotFound(err)) setDisabledMod(AUTO_MOD[targetTab]);
-      else notifyRpcErr(err);
+      }, why);
+    } else if (tab === 'ci') {
+      await read<{ targets?: typeof ciTargets }>('ci', 'ci.watch.list', { includeRetired: true }, (res) => setCiTargets(res.targets ?? []), why);
+    } else if (tab === 'gitlab' && glPath.trim()) {
+      await loadMergeRequests(why);
+    } else if (tab !== 'schedules' && tab !== 'hooks') {
+      // Their lists are asked for with a press, which says too when it is switched off
+      await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
+        if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
+      });
     }
   };
 
   useEffect(() => {
     setConfirmAction(null);
-    if (state.connection === 'connected') void loadTab();
-    return () => {
-      loadGenRef.current += 1;
-    };
+    if (state.connection === 'connected') setOffTab(undefined);
   }, [tab, state.connection, client]);
+  const ciNews = tab === 'ci'
+    ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()
+    : undefined;
+  useReadingByItself(client, state.connection === 'connected', ciNews, (why) => void loadTab(why), tab);
 
   const loadForgejoPrs = (): Promise<void> => showForgeList('forgejo', fjPrs, async (from, cursor) => {
     const res = await from.call<{ pullRequests?: readonly PullRequestRow[]; nextCursor?: string }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim(), cursor });
@@ -480,13 +452,16 @@ export function AutomationView(props: {
       {/* Also while the hooks are off: those of plugins run then too. */}
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
-      {client && disabledMod ? (
+      {client && (offTab === tab || readings[tab]?.isOff) ? (
         <SwitchedOff
-          key={disabledMod}
+          key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
-          moduleId={disabledMod}
-          onOn={() => void loadTab()}
+          moduleId={AUTO_MOD[tab]}
+          onOn={() => {
+            setOffTab(undefined);
+            void loadTab();
+          }}
           onError={notifyRpcErr}
         >
           {WHEN_OFF[tab]}
@@ -780,12 +755,9 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>Workflows{countOf(workflows.length)}</strong>
-                  <button type="button" className="gv-btn" onClick={() => { void loadTab('workflows'); setStartedRuns((n) => n + 1); }}>
-                    <RefreshCw size={12} /> Refresh
-                  </button>
-                </div>
+                <strong>Workflows{countOf(workflows.length)}</strong>
+                <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
+                {isRead(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
                   <div key={w.id} className="gv-row-between">
                     <div>
@@ -829,7 +801,7 @@ export function AutomationView(props: {
               activeProjectId={activeProjectId}
               fleet={state.fleet}
               onNotify={onNotify}
-              onModuleOff={() => setDisabledMod(AUTO_MOD.schedules)}
+              onModuleOff={() => setOffTab('schedules')}
             />
           )}
 
@@ -876,8 +848,11 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Triggers{countOf(triggers.length)}</strong>
+                <ReadingLine reading={readings['triggers']} what="The triggers" onLoad={() => void loadTab({ isByPerson: true })} />
+                {isRead(readings['triggers']) && triggers.length === 0 && <div className="gv-muted">There are no triggers yet.</div>}
                 {triggers.map((t) => {
                   const grant = t.grantId ? triggerGrants.find((g) => g.id === t.grantId) : undefined;
+                  const areCommandsKnown = readings['grants']?.isShown === true;
                   const isRunnable = grant !== undefined && grant.digest === t.grantDigest;
                   return (
                   <div key={t.id} className="gv-row-between">
@@ -885,9 +860,12 @@ export function AutomationView(props: {
                       <strong>{t.name}</strong> · {TRIGGER_EVENTS[t.eventType] ?? t.eventType}
                       <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="runs in the project of the event" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>
-                        {!t.grantId ? t.actionPrompt : isRunnable ? <>Runs <code>{commandLine(grant)}</code></> : `Runs nothing: the command ${t.grantId} was ${grant ? 'changed' : 'taken back'}.`}
+                        {!t.grantId ? t.actionPrompt
+                          : isRunnable ? <>Runs <code>{commandLine(grant)}</code></>
+                          : areCommandsKnown ? `Runs nothing: the command ${t.grantId} was ${grant ? 'changed' : 'taken back'}.`
+                          : `Runs the command ${t.grantId}`}
                       </div>
-                      {(triggerGrants.length > 0 || t.grantId) && (
+                      {areCommandsKnown && (triggerGrants.length > 0 || t.grantId) && (
                         <select
                           className="gv-select"
                           aria-label={`What trigger ${t.name} does`}
@@ -898,7 +876,7 @@ export function AutomationView(props: {
                             void runGuardedMutation(
                               (c) => c.call('triggers.setGrant', { id: t.id, grantId: next || null }),
                               async () => {
-                                await loadTab('triggers');
+                                await loadTab();
                                 onNotify(next ? `${t.name} now runs ${next}` : `${t.name} now sends its prompt`, 'success');
                               },
                               `trigger-grant:${t.id}`,
@@ -963,7 +941,7 @@ export function AutomationView(props: {
                       }),
                       async () => {
                         setGrantId(''); setGrantDesc(''); setGrantCmd(''); setGrantArgs(''); setGrantCwd('');
-                        await loadTab('triggers');
+                        await loadTab();
                         onNotify('Added the command', 'success');
                       },
                     );
@@ -973,14 +951,10 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>Commands for Triggers{countOf(triggerGrants.length)}</strong>
-                  <button type="button" className="gv-btn" onClick={() => void loadTab('triggers')}>
-                    <RefreshCw size={12} /> Refresh
-                  </button>
-                </div>
+                <strong>Commands for Triggers{countOf(triggerGrants.length)}</strong>
+                <ReadingLine reading={readings['grants']} what="The commands" onLoad={() => void loadTab({ isByPerson: true })} />
                 {triggerGrants.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>There are no commands yet.</div>
+                  isRead(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
                 ) : (
                   triggerGrants.map((g) => (
                     <div key={g.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
@@ -1002,7 +976,7 @@ export function AutomationView(props: {
                             run: () => runGuardedMutation(
                               (c) => c.call('triggers.grants.revoke', { id: g.id }),
                               async () => {
-                                await loadTab('triggers');
+                                await loadTab();
                                 onNotify(`Took back the command ${g.id}`, 'info');
                               },
                             ),
@@ -1064,7 +1038,7 @@ export function AutomationView(props: {
                               : 'Nothing new.',
                           'info',
                         );
-                        await loadTab('watchers');
+                        await loadTab();
                       },
                       'watchers-poll',
                     )}
@@ -1076,6 +1050,8 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Watched{countOf(watchers.length)}</strong>
+                <ReadingLine reading={readings['watchers']} what="The watched files and folders" onLoad={() => void loadTab({ isByPerson: true })} />
+                {isRead(readings['watchers']) && watchers.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 {watchers.map((w) => {
                   const isPaused = w.state === 'paused' || w.state === 'stopped';
                   const statusLabel = w.state ?? 'running';
@@ -1102,7 +1078,7 @@ export function AutomationView(props: {
                             onClick={() => void runGuardedMutation(
                               (c) => c.call('watchers.resume', { id: w.id }),
                               async () => {
-                                await loadTab('watchers');
+                                await loadTab();
                                 onNotify(`Resumed watcher ${w.path}`, 'success');
                               },
                               `watcher-resume:${w.id}`,
@@ -1119,7 +1095,7 @@ export function AutomationView(props: {
                             onClick={() => void runGuardedMutation(
                               (c) => c.call('watchers.pause', { id: w.id }),
                               async () => {
-                                await loadTab('watchers');
+                                await loadTab();
                                 onNotify(`Paused watcher ${w.path}`, 'info');
                               },
                               `watcher-pause:${w.id}`,
@@ -1137,7 +1113,7 @@ export function AutomationView(props: {
                             message: `Stop watching "${w.path}"${w.label ? ` (${w.label})` : ''}?`,
                             confirmLabel: 'Stop Watching',
                             danger: true,
-                            run: () => runGuardedMutation((c) => c.call('watchers.remove', { id: w.id }), () => loadTab('watchers')),
+                            run: () => runGuardedMutation((c) => c.call('watchers.remove', { id: w.id }), () => loadTab()),
                           })}
                         >
                           <Trash2 size={13} />
@@ -1186,6 +1162,8 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
+                <ReadingLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
+                {isRead(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
                   <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
@@ -1230,7 +1208,7 @@ export function AutomationView(props: {
                                 `${t.owner}/${t.repo} @ ${t.ref}: ${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ` and ${failed.length - 3} more` : ''})` : ''}`,
                                 target.lastStatus === 'passing' ? 'success' : target.lastStatus === 'failing' ? 'error' : 'info',
                               );
-                              await loadTab('ci');
+                              await loadTab();
                             },
                             `ci-check:${t.id}`,
                           )}
@@ -1265,7 +1243,7 @@ export function AutomationView(props: {
               client={client}
               isConnected={state.connection === 'connected'}
               onNotify={onNotify}
-              onModuleOff={() => setDisabledMod(AUTO_MOD.hooks)}
+              onModuleOff={() => setOffTab('hooks')}
             />
           )}
 
@@ -1275,7 +1253,7 @@ export function AutomationView(props: {
                 <strong>New Merge Request</strong>
                 <div className="gv-row">
                   <input className="gv-input" style={{ flex: 1 }} placeholder="Project, such as group/project" value={glPath} onChange={(e) => setGlPath(e.target.value)} />
-                  <button type="button" className="gv-btn" onClick={() => void loadTab()}>Load</button>
+                  <button type="button" className="gv-btn" disabled={!glPath.trim()} onClick={() => void loadMergeRequests()}>Show</button>
                 </div>
                 <input className="gv-input" placeholder="Title" value={glTitle} onChange={(e) => setGlTitle(e.target.value)} />
                 <div className="gv-row">
@@ -1295,7 +1273,7 @@ export function AutomationView(props: {
                     }),
                     async () => {
                       setGlTitle(''); setGlSource('');
-                      await loadTab();
+                      await loadMergeRequests();
                       onNotify('Created the merge request', 'success');
                     },
                     'gitlab.mrs.create',

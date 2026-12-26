@@ -1,4 +1,4 @@
-import { NoAnswerError } from '@goodvibes/sandbox';
+import { NoAnswerError, wasNeverSent } from '@goodvibes/sandbox';
 
 /** Why the events of another calendar did not come, in words for the person. */
 export class CalendarSyncError extends Error {
@@ -20,6 +20,15 @@ function isUnreachable(err: unknown): boolean {
 export function asSyncError(err: unknown, message = err instanceof Error ? err.message : String(err)): CalendarSyncError {
   if (err instanceof CalendarSyncError) return new CalendarSyncError(err.kind, message);
   return new CalendarSyncError(isUnreachable(err) ? 'unreachable' : 'other', message);
+}
+
+const CHANGING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/** What an error of a request says. A change whose answer never came can have been made all the same. */
+export function whyRequestFailed(err: unknown, method = 'GET'): string {
+  const said = err instanceof Error ? err.message : String(err);
+  if (!CHANGING_METHODS.has(method) || !isUnreachable(err) || wasNeverSent(err)) return said;
+  return `${said.replace(/\.$/, '')}. The change can have been made there all the same. Sync the calendar to see it.`;
 }
 
 /** What the status of an answer means for a sync. `whatNow` says what the person can do when it is a refusal. */

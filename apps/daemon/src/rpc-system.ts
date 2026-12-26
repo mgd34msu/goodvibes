@@ -60,6 +60,7 @@ import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, valida
 import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
@@ -92,8 +93,16 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'plugins.',
   'permissions.neverrun',
   'events.retention.',
-  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
+  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.',
 ] as const;
+
+/** Written by the service alone. */
+const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
+  LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
+  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
+  DECISION_KEYS_SETTING,
+  PROJECT_PLACES_SETTING,
+]);
 
 /** An empty cursor asks for the first page, like none. */
 const OutboxPageInputSchema = z.object({
@@ -306,6 +315,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(id !== undefined ? { id } : {}),
         ...(defaultBranch !== undefined ? { defaultBranch } : {}),
       });
+      // Starting to work in a folder is not adding it again.
+      if (!p.orProjectAbove) daemon.projectPlaces.take(path);
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },
@@ -396,6 +407,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const resolvedPath = validateWorkspacePath(p.path);
       const record = sink.setWorkspaceTrust(resolvedPath, p.trusted);
       if (p.trusted) {
+        if (daemon.projectPlaces.has(resolvedPath)) daemon.projectPlaces.take(resolvedPath);
         const promotedSkills = live.skillsRegistry?.approveWorkspaceRoot(record.path) ?? 0;
         if (live.skillsRegistry) {
           try {
@@ -1033,7 +1045,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
         throw new Error('session.ceiling.* is daemon-managed and cannot be deleted directly');
       }
-      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING || p.key === DECISION_KEYS_SETTING) {
+      if (SERVICE_SETTINGS.has(p.key)) {
         throw new Error(`${p.key} is daemon-managed and cannot be deleted directly`);
       }
       if (p.key === 'modules.enabled') {
@@ -1041,7 +1053,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const hadSetting = sink.hasSetting('modules.enabled');
         try {
           for (const modId of optInMap.keys()) {
-            if (!registry.has(modId)) continue;
+            if (!registry.has(modId)) {
+              failedBootModules.delete(modId);
+              continue;
+            }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                 throw new Error('Daemon is shutting down');
@@ -1180,7 +1195,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         try {
           for (const [modId, entry] of optInMap.entries()) {
             const wantEnabled = desiredSet.has(modId);
-            if (wantEnabled === registry.has(modId)) continue;
+            if (wantEnabled === registry.has(modId)) {
+              if (!wantEnabled) failedBootModules.delete(modId);
+              continue;
+            }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                 throw new Error('Daemon is shutting down');
@@ -1204,7 +1222,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           loopErr = err;
         }
         if (!live.daemonStopped && !sink.isClosed()) {
-          const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId));
+          // One that did not start before and still doesn't was not switched off by that.
+          const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId) || (desiredSet.has(modId) && failedBootModules.has(modId)));
           sink.setSetting('modules.enabled', effectiveEnabled);
           notifySettingChanged('modules.enabled', effectiveEnabled);
           syncClusterSetting('modules.enabled', effectiveEnabled);
@@ -1384,7 +1403,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
         throw new Error('session.ceiling.* is daemon-managed and cannot be modified directly');
       }
-      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING || p.key === DECISION_KEYS_SETTING) {
+      if (SERVICE_SETTINGS.has(p.key)) {
         throw new Error(`${p.key} is daemon-managed and cannot be modified directly`);
       }
       if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {

@@ -29,8 +29,8 @@ export interface TextPart {
   readonly lines: readonly string[];
   readonly first: number;
   readonly last: number;
-  /** How many lines the file has. */
-  readonly total: number;
+  /** How many lines the file has, when it was read to its end. A large one is read no further than to the lines asked for. */
+  readonly total?: number | undefined;
   /** The line is so long that only its beginning is here. */
   readonly isLineCut: boolean;
   readonly sizeBytes: number;
@@ -42,16 +42,6 @@ interface TextRange {
   readonly column?: number | undefined;
   readonly last?: number | undefined;
   readonly maxChars: number;
-}
-
-/** How many lines the files have that were read last, so that the next part of one is there without reading all of it again. */
-const lineCounts = new Map<string, number>();
-const MAX_LINE_COUNTS = 256;
-
-function rememberLines(key: string, count: number): void {
-  const [oldest] = lineCounts.keys();
-  if (oldest !== undefined && lineCounts.size >= MAX_LINE_COUNTS) lineCounts.delete(oldest);
-  lineCounts.set(key, count);
 }
 
 /** Bytes from the middle of a UTF-8 text, without the part of a character they end with. */
@@ -80,15 +70,16 @@ function isText(head: Buffer, sizeBytes: number): boolean {
 export async function readTextPart(path: string, { first = 1, column = 1, last = Infinity, maxChars }: TextRange, signal?: AbortSignal): Promise<TextPart | undefined> {
   const fd = openInPlace(path);
   try {
-    const { size: sizeBytes, dev, ino, mtimeMs } = fstatSync(fd);
+    const { size: sizeBytes } = fstatSync(fd);
     if (!isText(headOf(fd, TOLD_BY_BYTES), sizeBytes)) return undefined;
-    const key = `${dev} ${ino} ${sizeBytes} ${mtimeMs}`;
-    const counted = lineCounts.get(key);
     const lines: string[] = [];
-    let [chars, skipped, end, endsWithBreak] = [0, column - 1, 1, false];
+    let [chars, skipped, end, endsWithBreak, isEnough, isAtEnd] = [0, column - 1, 1, false, false, true];
     for await (const { bytes, line, newLines, before } of textPieces(fd)) {
       signal?.throwIfAborted();
-      if (bytes.includes(0)) return undefined;
+      if (isEnough) {
+        isAtEnd = false;
+        break;
+      }
       end = line + newLines;
       endsWithBreak = bytes.at(-1) === LINE_FEED;
       if (end >= first && line <= last && chars <= maxChars) {
@@ -107,10 +98,9 @@ export async function readTextPart(path: string, { first = 1, column = 1, last =
           chars += part.length;
         }
       }
-      if (counted !== undefined && (end > last || chars > maxChars)) break;
+      isEnough = end > last || chars > maxChars;
     }
-    const total = counted ?? end - (endsWithBreak && end > 1 ? 1 : 0);
-    if (counted === undefined) rememberLines(key, total);
+    const total = isAtEnd ? end - (endsWithBreak && end > 1 ? 1 : 0) : undefined;
     const isCut = chars > maxChars;
     const isLineCut = isCut && lines.length === 1;
     // Only whole lines, unless the first alone is too long.

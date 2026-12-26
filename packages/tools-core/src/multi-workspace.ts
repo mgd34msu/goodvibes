@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
+  assertLeadsWhereAdded,
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
@@ -136,6 +137,7 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
   const primaryRoot = ctx.workspaceRoot;
   const baseDir = resolve(primaryRoot);
   const primaryCanonical = canonicalizeRootBestEffort(primaryRoot);
+  assertLeadsWhereAdded(baseDir, primaryCanonical);
   const primaryKey = normalizeComparePath(primaryCanonical);
   const isReadOnlySession = ctx.isReadOnlySession === true;
   const primaryReadOnly = isReadOnlySession || isPathInsideReadOnlyRoot(primaryRoot, ctx);
@@ -149,6 +151,7 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
     const trimmedRo = rawRo.trim();
     const resolvedEntry = normalizeEntry(trimmedRo);
     const canon = canonicalizeRootBestEffort(trimmedRo, baseDir);
+    assertLeadsWhereAdded(resolvedEntry, canon);
     const key = normalizeComparePath(canon);
     if (!readOnlyKeySet.has(key)) {
       readOnlyKeySet.add(key);
@@ -167,6 +170,7 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
     const trimmedAdd = rawAdd.trim();
     const resolvedEntry = normalizeEntry(trimmedAdd);
     const canon = canonicalizeRootBestEffort(trimmedAdd, baseDir);
+    assertLeadsWhereAdded(resolvedEntry, canon);
     const key = normalizeComparePath(canon);
     if (seenAll.has(key)) continue;
     seenAll.add(key);

@@ -14,7 +14,7 @@ import {
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
-import { asSyncError, CalendarSyncError, refusedSync } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
 
@@ -772,6 +772,8 @@ export class CalendarAccountRegistry {
       const askWith = async (accessToken: string): Promise<Response | null> => {
         const resp = await this.askUntilSilent(SIGN_IN_AT[provider], url, {
           ...init, headers: { ...init.headers, authorization: `Bearer ${accessToken}` },
+        }).catch((err: unknown) => {
+          throw asSyncError(err, whyRequestFailed(err, init.method));
         });
         if (resp.status !== 401) return resp;
         await resp.body?.cancel().catch(() => {});

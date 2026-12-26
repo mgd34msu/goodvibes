@@ -75,6 +75,7 @@ describe('mod-voice', () => {
     expect(buildRecorderCommand('sox').command[0]).toBe('sox');
     expect(diagnoseRecorderFailure('EACCES: microphone permission denied').cause).toBe('permission_denied');
     expect(diagnoseRecorderFailure('Device or resource busy').cause).toBe('device_busy');
+    expect(diagnoseRecorderFailure('arecord: main:850: audio open error: No such file or directory').cause).toBe('device_missing');
 
     // Feed silent PCM -> isSilent: true
     const silentSession = new PushToTalkSession({ enableNoiseSuppression: false, silenceRmsFloor: 150 });
@@ -425,7 +426,7 @@ describe('mod-voice', () => {
     try {
       // Failed start MUST NOT leak a capture slot
       failNextStart = true;
-      await expect(voiceSvc.startCapture()).rejects.toThrow(/No local microphone capture backend/i);
+      await expect(voiceSvc.startCapture()).rejects.toThrow('No program that can record was found');
       failNextStart = false;
 
       const ids: string[] = [];

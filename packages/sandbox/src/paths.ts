@@ -2,6 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSyn
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { removeTreeSync } from './fs-safety.ts';
+import { assertLeadsWhereAdded } from './project-places.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
 
 function joinRawPath(base: string, tail: string): string {
@@ -744,6 +745,20 @@ export function startIn<T>(folder: string, start: () => T): T {
  * Single canonical home used by daemon, PTY, and policy layers.
  */
 export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'): string {
+  let real: string;
+  try {
+    real = assertSafeNewWorkspaceDir(rawPath, label);
+  } catch (err) {
+    // A link that wasn't there before leads to the refused place: that is what the user has to know.
+    assertLeadsWhereAdded(rawPath, resolveRealOrParent(rawPath));
+    throw err;
+  }
+  assertLeadsWhereAdded(rawPath, real);
+  return real;
+}
+
+/** For a folder that the user is adding, wherever it leads: that is where it leads from now on. */
+export function assertSafeNewWorkspaceDir(rawPath: string, label = 'workspace path'): string {
   const abs = resolve(rawPath);
   const absNorm = stripTrailingSeparators(abs);
   const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
@@ -757,6 +772,7 @@ export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'
 export function assertWithinWorkspace(workspaceRoot: string, targetPath: string): string {
   const lexicalRoot = resolve(workspaceRoot);
   const root = resolveRealOrParent(workspaceRoot);
+  assertLeadsWhereAdded(lexicalRoot, root);
   const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
   const lexEscapesReal = !isPathAtOrInside(lexicalFull, root);
   const lexEscapesLex = !isPathAtOrInside(lexicalFull, lexicalRoot);
@@ -824,6 +840,7 @@ export function assertWithinAnyWorkspace(
         // Try next root
       }
     }
+    assertLeadsWhereAdded(targetPath, resolveRealOrParent(targetPath));
     throw new Error(`Path "${targetPath}" escapes all allowed workspace roots`);
   }
 

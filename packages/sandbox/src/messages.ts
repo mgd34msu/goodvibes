@@ -1,5 +1,5 @@
 /** The messages of a program or a server, put together from the pieces they come in. */
-import { freemem, totalmem } from 'node:os';
+import { hasRoomForText, roomForGrowing } from './free-memory.ts';
 import { sizeText } from './free-space.ts';
 import { boundedPieces, TooLargeError } from './ssrf.ts';
 
@@ -18,38 +18,26 @@ export type RoomFor = (chars: number) => boolean;
 
 /** A message of this length always has room. */
 const ALWAYS_KEPT = 16 * 1024 * 1024;
-/** The pieces, the whole text, what is read out of it, and what is made of that for the chat. */
-const COPIES = 6;
-/** JavaScript has no texts of more than four times this length, and needs twice the length to put one together. */
-const LONGEST_TEXT = 2 ** 29;
-
-/** macOS only counts as free what nothing was ever kept in, though it gives much more when it is asked. */
-const freeMemory = (): number => (process.platform === 'darwin' ? Math.max(freemem(), totalmem() / 4) : freemem());
-
-const hasRoomFor: RoomFor = (chars) => chars < LONGEST_TEXT && chars * COPIES < freeMemory();
 
 /** Whether a text of this length can be kept and read. */
-export const hasRoom: RoomFor = (chars) => chars <= ALWAYS_KEPT || hasRoomFor(chars);
+export const hasRoom: RoomFor = (chars) => chars <= ALWAYS_KEPT || hasRoomForText(chars);
 
 /** Counts what is kept of something that goes on and on, and fails when the free memory has no room for more. */
 export class KeptInMemory {
   private chars = 0;
-  private looksAgainAt = ALWAYS_KEPT;
+  private readonly hasRoom = roomForGrowing();
 
   /** `what` begins the sentence that says why it failed. */
   constructor(private readonly what: string) {}
 
   add(chars: number): void {
     this.chars += chars;
-    if (this.chars <= this.looksAgainAt) return;
-    this.looksAgainAt = this.chars + ALWAYS_KEPT;
-    if (!hasRoomFor(this.chars)) throw new TooLargeError(`${this.what} is too large for the free memory of this computer (more than ${sizeText(this.chars)}).`);
+    if (!this.hasRoom(this.chars)) throw new TooLargeError(`${this.what} is too large for the free memory of this computer (more than ${sizeText(this.chars)}).`);
   }
 
   /** Nothing of it is kept any more. */
   clear(): void {
     this.chars = 0;
-    this.looksAgainAt = ALWAYS_KEPT;
   }
 }
 
@@ -76,7 +64,7 @@ export class IncomingMessage {
   private looksAgainAt = ALWAYS_KEPT;
   private head: MessageHead | undefined;
 
-  constructor(private readonly roomFor: RoomFor = hasRoomFor) {}
+  constructor(private readonly roomFor: RoomFor = hasRoomForText) {}
 
   /** What is known of it so far, once it is too large. */
   get tooLarge(): TooLargeMessage | undefined {

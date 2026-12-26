@@ -2849,7 +2849,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly limit?: number | undefined;
   }): ExternalProtocolRunRecord[] {
     if (this.closed) return [];
-    const limit = Math.max(1, Math.min(2_000, Math.floor(opts?.limit ?? 500)));
+    // To SQLite, less than nothing means all.
+    const limit = opts?.limit ?? -1;
     const statuses = opts?.statuses?.filter((s) => s.length > 0) ?? [];
     if (statuses.length === 0) {
       return this.db.query<RawExternalProtocolRunRow, [number]>(
@@ -2862,38 +2863,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).all(...statuses, limit).map(rowToExternalProtocolRun);
   }
 
-  pruneExternalProtocolRuns(opts?: {
-    readonly maxRows?: number | undefined;
-    readonly maxAgeMs?: number | undefined;
-    readonly now?: number | undefined;
-  }): number {
+  /** Forgets the runs that ended before a time, and gives their number. */
+  pruneExternalProtocolRuns({ endedBefore }: { readonly endedBefore: number }): number {
     if (this.closed) return 0;
-    const now = opts?.now ?? Date.now();
-    const maxRows = Math.max(1, Math.floor(opts?.maxRows ?? 2_000));
-    let removed = 0;
-    if (opts?.maxAgeMs !== undefined && opts.maxAgeMs > 0) {
-      const cutoff = now - Math.floor(opts.maxAgeMs);
-      const ageRes = this.db.query(
-        "DELETE FROM external_protocol_runs WHERE status IN ('completed', 'failed', 'canceled') AND updated_at < ?",
-      ).run(cutoff);
-      removed += ageRes.changes;
-    }
-    const countRow = this.db.query<{ cnt: number }, []>(
-      'SELECT COUNT(*) AS cnt FROM external_protocol_runs',
-    ).get();
-    const excess = (countRow?.cnt ?? 0) - maxRows;
-    if (excess > 0) {
-      const capRes = this.db.query(
-        `DELETE FROM external_protocol_runs WHERE id IN (
-          SELECT id FROM external_protocol_runs
-          WHERE status IN ('completed', 'failed', 'canceled')
-          ORDER BY updated_at ASC, id ASC
-          LIMIT ?
-        )`,
-      ).run(excess);
-      removed += capRes.changes;
-    }
-    return removed;
+    return this.db.query(
+      "DELETE FROM external_protocol_runs WHERE status IN ('completed', 'failed', 'canceled') AND updated_at < ?",
+    ).run(endedBefore).changes;
   }
 
   /**

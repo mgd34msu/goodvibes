@@ -42,6 +42,8 @@ export {
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 export { isLeftBehind, isMakerRunning, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
+export { freeMemory, roomForGrowing } from './free-memory.ts';
+export { fetchPublicFile } from './public-file.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';

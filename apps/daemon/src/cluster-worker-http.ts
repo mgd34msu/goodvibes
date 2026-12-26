@@ -1,9 +1,9 @@
 /** Requests to a machine whose access token was set by hand, which need no link between the machines. */
 import { randomBytes } from 'node:crypto';
-import { freemem } from 'node:os';
 import { MAX_RPC_BODY_BYTES, MAX_RPC_CALL_BYTES, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import type { ClusterNodeRecord } from '@goodvibes/mod-cluster';
 import {
+  freeMemory,
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
@@ -94,7 +94,7 @@ export async function postToWorker(request: {
   let answer: unknown;
   try {
     // What it has written may have any length that this machine has the memory for.
-    answer = await readBoundedJsonStrict(resp, freemem() / 4, 'Cluster workflow step response');
+    answer = await readBoundedJsonStrict(resp, freeMemory() / 4, 'Cluster workflow step response');
   } catch {
     throw lost();
   }

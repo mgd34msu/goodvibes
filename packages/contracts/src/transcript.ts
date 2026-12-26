@@ -58,6 +58,18 @@ export const MessagePartSchema = z.discriminatedUnion('kind', [
 ]);
 export type MessagePart = z.infer<typeof MessagePartSchema>;
 
+/**
+ * How a reply that is being written is divided (`withDivision`). It goes to a device that can't tell that from the pieces: some
+ * of the text goes out later, because it might have been the beginning of something that is hidden from the device.
+ */
+export const ReplyDivisionSchema = z.object({
+  parts: z.array(MessagePartSchema),
+  /** Up to where in the text, and in the thinking, that holds. */
+  text: z.number().int().nonnegative(),
+  thinking: z.number().int().nonnegative(),
+});
+export type ReplyDivision = z.infer<typeof ReplyDivisionSchema>;
+
 /** Text the app showed in a session that no message holds: notices, errors and the output of `!` commands. */
 export const SessionNoteSchema = z.object({
   id: z.string().min(1).max(128),

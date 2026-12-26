@@ -28,7 +28,15 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { addTextPart, addThinkingPart, putPart, settleParts, withProgress, withToolAttachments } from '@goodvibes/contracts/message-parts';
+import {
+  addTextPart,
+  addThinkingPart,
+  putPart,
+  settleParts,
+  withDivision,
+  withProgress,
+  withToolAttachments,
+} from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import type { WaitingCall } from './answered-call.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
@@ -885,6 +893,17 @@ export function applySessionEvent(
   options?: ApplyEventOptions,
 ): ClientRuntimeState {
   const effectiveTs = typeof eventTs === 'number' && Number.isFinite(eventTs) ? eventTs : Date.now();
+  if ('division' in ev && ev.division) {
+    const { division, ...piece } = ev;
+    const next = applySessionEvent(state, piece, isEphemeral, eventSeq, eventTs, options);
+    const messages = getOwn(next.messagesBySession, ev.sessionId);
+    if (!messages) return next;
+    return {
+      ...next,
+      messagesBySession: setOwnRecordEntry(next.messagesBySession, ev.sessionId, messages.map((m) => (
+        m.id === ev.assistantMessageId && m.deliveryState === 'streaming' ? withParts(m, (parts) => withDivision(parts, division)) : m))),
+    };
+  }
   switch (ev.type) {
     case 'project.upserted':
       return { ...state, projects: upsertById(state.projects, ev.project) };

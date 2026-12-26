@@ -353,6 +353,10 @@ export class ChannelReplies {
     if (plugin === undefined) {
       const { channelManager } = this.live;
       if (!channelManager) return false;
+      if (channelManager.getProfile(channelId)?.enabled === false) {
+        channelManager.keepUndelivered(channelId, part, 'The channel was turned off.');
+        return true;
+      }
       // GoodVibes may end between the service taking it and the note of that here.
       const onceId = `gvt${createHash('sha256').update(JSON.stringify([id, sessionId, turnId, text])).digest('hex').slice(0, 20)}`;
       const sent = await channelManager.send(channelId, part, { onceId }).catch(() => undefined);

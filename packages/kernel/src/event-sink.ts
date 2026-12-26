@@ -126,6 +126,14 @@ export interface OutboxRow {
   readonly deadLetteredAt?: number | undefined;
 }
 
+export interface OutboxPage {
+  readonly rows: readonly OutboxRow[];
+  /** What asks for the page after this one. The last page has none. */
+  readonly nextCursor?: string | undefined;
+  /** How many there are on all pages. */
+  readonly total: number;
+}
+
 /** A turn that goes on with work that was cut off. */
 export interface TurnContinuation {
   /** It goes on with a reply, not only with work left in the background. */
@@ -1792,9 +1800,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return Math.max(0, row.next_at - now);
   }
 
-  listDeadLetterOutbox(limit = 50): OutboxRow[] {
+  listDeadLetterOutbox(limit = 50): readonly OutboxRow[] {
+    return this.pageOfOutbox('dead_letter', limit).rows;
+  }
+
+  /**
+   * A page of what failed for good, the last one first, or of what a restart left unknown, the first one first. The
+   * cursor names the last row of the page before, which need not be in the list any more.
+   */
+  pageOfOutbox(status: 'dead_letter' | 'unknown', limit = 50, cursor = ''): OutboxPage {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-    return this.db.query<
+    const [at, after] = cursor.split('.').map(Number);
+    const isUnknown = status === 'unknown';
+    const found = this.db.query<
       {
         id: number;
         event_seq: number;
@@ -1809,10 +1827,20 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         last_error: string | null;
         dead_lettered_at: number | null;
       },
-      [number]
-    >('SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'dead_letter\' ORDER BY dead_lettered_at DESC, id DESC LIMIT ?')
-      .all(clamped)
-      .map((r) => ({
+      [string, number, number, number]
+    >(`
+      SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at
+      FROM outbox WHERE status = ? AND ${isUnknown
+        ? '(0, id) > (?, ?) ORDER BY id'
+        : '(COALESCE(dead_lettered_at, 0), id) < (?, ?) ORDER BY COALESCE(dead_lettered_at, 0) DESC, id DESC'}
+      LIMIT ?
+    `).all(status, cursor ? at! : isUnknown ? 0 : Number.MAX_SAFE_INTEGER, cursor ? after! : 0, clamped + 1);
+    const last = found.length > clamped ? found[clamped - 1] : undefined;
+    const { total } = this.db.query<{ total: number }, [string]>('SELECT COUNT(*) AS total FROM outbox WHERE status = ?').get(status)!;
+    return {
+      total,
+      ...(last ? { nextCursor: `${isUnknown ? 0 : last.dead_lettered_at ?? 0}.${last.id}` } : {}),
+      rows: found.slice(0, clamped).map((r) => ({
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
@@ -1825,44 +1853,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         nextAttemptAt: r.next_attempt_at,
         ...(r.last_error ? { lastError: r.last_error } : {}),
         ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
-      }));
+      })),
+    };
   }
 
   /** List `process_bound` outbox rows whose prior-epoch execution outcome is unknown after an unclean restart. */
-  listUnknownOutboxRows(limit = 50): OutboxRow[] {
-    const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-    return this.db.query<
-      {
-        id: number;
-        event_seq: number;
-        kind: string;
-        payload_json: string;
-        session_id: string | null;
-        replay_class: string | null;
-        owner_epoch: number | null;
-        attempts: number;
-        max_attempts: number;
-        next_attempt_at: number;
-        last_error: string | null;
-        dead_lettered_at: number | null;
-      },
-      [number]
-    >('SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'unknown\' ORDER BY id ASC LIMIT ?')
-      .all(clamped)
-      .map((r) => ({
-        id: r.id,
-        eventSeq: r.event_seq,
-        kind: r.kind,
-        payload: JSON.parse(r.payload_json) as Record<string, unknown>,
-        ...(r.session_id ? { sessionId: r.session_id } : {}),
-        replayClass: normalizeReplayClass(r.replay_class),
-        ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
-        attempts: r.attempts,
-        maxAttempts: r.max_attempts,
-        nextAttemptAt: r.next_attempt_at,
-        ...(r.last_error ? { lastError: r.last_error } : {}),
-        ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
-      }));
+  listUnknownOutboxRows(limit = 50): readonly OutboxRow[] {
+    return this.pageOfOutbox('unknown', limit).rows;
   }
 
   /** Explicitly resolve an `'unknown'` outbox row by either re-queuing it or abandoning it permanently. */

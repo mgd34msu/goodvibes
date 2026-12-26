@@ -60,6 +60,7 @@ export * from './worktrees.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
+export * from './pasted-secret.ts';
 export * from './rpc-parts.ts';
 export * from './files-along.ts';
 export * from './pdf-question.ts';
@@ -639,16 +640,11 @@ export const RPC_SESSION_SCOPE_MODES = ['required', 'filtered', 'forbidden'] as 
 export const RpcSessionScopeModeSchema = z.enum(RPC_SESSION_SCOPE_MODES);
 export type RpcSessionScopeMode = z.infer<typeof RpcSessionScopeModeSchema>;
 
-export const RPC_STEP_UP_MODES = ['never', 'relay', 'always'] as const;
-export const RpcStepUpModeSchema = z.enum(RPC_STEP_UP_MODES);
-export type RpcStepUpMode = z.infer<typeof RpcStepUpModeSchema>;
-
 export interface RpcAuthPolicy {
   readonly access: RpcAuthAccess;
   readonly requiredScopes?: readonly string[] | undefined;
   readonly peerAllowed?: boolean | undefined;
   readonly sessionScoped?: RpcSessionScopeMode | undefined;
-  readonly stepUp?: RpcStepUpMode | undefined;
 }
 
 /** What a handler can know about the call it works on. */

@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   PtyManager,
-  resolveIsolatedPosixLeaderSessionId,
   sanitizeTerminalOutput,
   selectBsdSessionOrphansFromRows,
   stripDangerousTerminalEscapesStreaming,
@@ -297,43 +296,25 @@ describe('pty', () => {
     expect(sanitizeTerminalOutput('headXXXX\x1b[4D\x1b[0Jtail')).toBe('headtail');
   });
 
-  test('POSIX/BSD session orphan resolution ignores ownSess initial capture and falls back to live ps row (M2)', () => {
-    // 1. Initial spawn capture rejects ownSess, '0', and missing ownSess
-    expect(resolveIsolatedPosixLeaderSessionId('S_OWN', 'S_OWN')).toBeUndefined();
-    expect(resolveIsolatedPosixLeaderSessionId('0', 'S_OWN')).toBeUndefined();
-    expect(resolveIsolatedPosixLeaderSessionId('S_CHILD', undefined)).toBeUndefined();
-    expect(resolveIsolatedPosixLeaderSessionId('S_CHILD', 'S_OWN')).toBe('S_CHILD');
-
+  test('what a terminal leaves behind is found by its session, and nothing of the session of GoodVibes', () => {
     const rows = [
-      { pid: 100, ppid: 1, pgid: 100, sess: 'S_OWN' }, // GoodVibes host process
-      { pid: 101, ppid: 100, pgid: 101, sess: 'S_OWN' }, // Unrelated sibling in host session
-      { pid: 200, ppid: 100, pgid: 200, sess: 'S_CHILD' }, // PTY root after setsid() executed
-      { pid: 201, ppid: 1, pgid: 250, sess: 'S_CHILD' }, // Reparented background orphan in child session
-      { pid: 202, ppid: 201, pgid: 250, sess: 'S_CHILD' }, // Grandchild of orphan
+      { pid: 100, ppid: 1, pgid: 100, sid: 90 }, // GoodVibes
+      { pid: 101, ppid: 100, pgid: 101, sid: 90 }, // another program in its session
+      { pid: 200, ppid: 100, pgid: 200, sid: 200 }, // the shell
+      { pid: 201, ppid: 1, pgid: 250, sid: 200 }, // its job in the background, given to another parent
+      { pid: 202, ppid: 201, pgid: 250, sid: 200 },
     ];
+    expect(selectBsdSessionOrphansFromRows(rows, 200, 100).map((p) => p.pid).sort()).toEqual([201, 202]);
+    // The shell has ended.
+    expect(selectBsdSessionOrphansFromRows(rows.filter(({ pid }) => pid !== 200), 200, 100).map((p) => p.pid).sort()).toEqual([201, 202]);
 
-    // 2. When initial leaderSessionId mistakenly captured ownSess, fall back to live ps row (S_CHILD)
-    const fromOwnSess = selectBsdSessionOrphansFromRows(rows, 200, 100, 'S_OWN').map((p) => p.pid);
-    expect(fromOwnSess).toContain(201);
-    expect(fromOwnSess).toContain(202);
-    expect(fromOwnSess).not.toContain(100);
-    expect(fromOwnSess).not.toContain(101);
-    expect(fromOwnSess).not.toContain(200);
-
-    // 3. When initial leaderSessionId is undefined (deferred), resolve from live ps row (S_CHILD)
-    const fromUndefined = selectBsdSessionOrphansFromRows(rows, 200, 100, undefined).map((p) => p.pid);
-    expect(fromUndefined).toContain(201);
-    expect(fromUndefined).toContain(202);
-    expect(fromUndefined).not.toContain(101);
-
-    // 4. When child never isolated its session (live ps row also reports S_OWN), never touch host siblings
+    // The shell never got a session of its own.
     const unisolatedRows = [
-      { pid: 100, ppid: 1, pgid: 100, sess: 'S_OWN' },
-      { pid: 101, ppid: 100, pgid: 101, sess: 'S_OWN' },
-      { pid: 200, ppid: 100, pgid: 200, sess: 'S_OWN' },
+      { pid: 100, ppid: 1, pgid: 100, sid: 90 },
+      { pid: 101, ppid: 100, pgid: 101, sid: 90 },
+      { pid: 200, ppid: 100, pgid: 200, sid: 90 },
     ];
-    const unisolated = selectBsdSessionOrphansFromRows(unisolatedRows, 200, 100, 'S_OWN').map((p) => p.pid);
-    expect(unisolated).toEqual([]);
+    expect(selectBsdSessionOrphansFromRows(unisolatedRows, 200, 100)).toEqual([]);
   });
 
   test('sanitizeTerminalOutput handles 8-bit C1 CSI sequences without leaking parameter/final bytes', () => {

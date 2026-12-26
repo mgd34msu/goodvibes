@@ -564,7 +564,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         error: 'overwrite attempt',
       });
       expect(duplicateReport.ok).toBe(false);
-      expect(duplicateReport.message ?? '').toMatch(/already completed/i);
+      expect(duplicateReport.message ?? '').toMatch(/has an answer to this already/);
 
       const unknownReport = await callRpc(daemon.url, daemon.token, 'phone.result', {
         commandId: 'phcmd_does_not_exist',

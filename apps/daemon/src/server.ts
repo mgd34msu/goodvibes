@@ -2069,6 +2069,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export {
+  completeSearchPath,
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,
   isStartCheck,

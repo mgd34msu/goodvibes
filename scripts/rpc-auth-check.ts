@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import ts from 'typescript';
-import type { RpcAuthAccess, RpcAuthPolicy, RpcSessionScopeMode, RpcStepUpMode } from '@goodvibes/contracts';
+import type { RpcAuthAccess, RpcAuthPolicy, RpcSessionScopeMode } from '@goodvibes/contracts';
 import { RPC_AUTH_POLICY_MAP } from '../apps/daemon/src/rpc-auth-policy.ts';
 
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
@@ -9,13 +9,11 @@ const SCAN_ROOTS: readonly string[] = ['packages', 'modules', 'apps'];
 
 const VALID_ACCESS: ReadonlySet<string> = new Set<RpcAuthAccess>(['owner-only', 'admin', 'scoped']);
 const VALID_SESSION_SCOPED: ReadonlySet<string> = new Set<RpcSessionScopeMode>(['required', 'filtered', 'forbidden']);
-const VALID_STEP_UP: ReadonlySet<string> = new Set<RpcStepUpMode>(['never', 'relay', 'always']);
 
 interface InlineAuthPolicySummary {
   readonly access?: string | undefined;
   readonly peerAllowed?: boolean | undefined;
   readonly sessionScoped?: string | undefined;
-  readonly stepUp?: string | undefined;
   readonly requiredScopes?: readonly string[] | undefined;
 }
 
@@ -85,7 +83,6 @@ function readInlineAuthPolicy(expr: ts.Expression): InlineAuthPolicySummary | un
   let access: string | undefined;
   let peerAllowed: boolean | undefined;
   let sessionScoped: string | undefined;
-  let stepUp: string | undefined;
   let requiredScopes: string[] | undefined;
 
   for (const prop of expr.properties) {
@@ -98,8 +95,6 @@ function readInlineAuthPolicy(expr: ts.Expression): InlineAuthPolicySummary | un
       else if (prop.initializer.kind === ts.SyntaxKind.FalseKeyword) peerAllowed = false;
     } else if (key === 'sessionScoped') {
       sessionScoped = readStringLiteralValue(prop.initializer);
-    } else if (key === 'stepUp') {
-      stepUp = readStringLiteralValue(prop.initializer);
     } else if (key === 'requiredScopes' && ts.isArrayLiteralExpression(prop.initializer)) {
       const scopes: string[] = [];
       for (const el of prop.initializer.elements) {
@@ -111,7 +106,7 @@ function readInlineAuthPolicy(expr: ts.Expression): InlineAuthPolicySummary | un
       requiredScopes = scopes;
     }
   }
-  return { access, peerAllowed, sessionScoped, stepUp, requiredScopes };
+  return { access, peerAllowed, sessionScoped, requiredScopes };
 }
 
 function extractRegisteredRpcs(prodFiles: readonly string[], repoRoot: string): RegisteredRpc[] {
@@ -169,9 +164,6 @@ function validatePolicyObject(method: string, source: string, policy: RpcAuthPol
   }
   if (policy.sessionScoped !== undefined && !VALID_SESSION_SCOPED.has(policy.sessionScoped)) {
     return `RPC INVALID AUTH POLICY "${method}" (${source}): invalid sessionScoped "${String(policy.sessionScoped)}"`;
-  }
-  if (policy.stepUp !== undefined && !VALID_STEP_UP.has(policy.stepUp)) {
-    return `RPC INVALID AUTH POLICY "${method}" (${source}): invalid stepUp "${String(policy.stepUp)}"`;
   }
   if (policy.access === 'scoped') {
     const scopes = policy.requiredScopes;
@@ -242,13 +234,6 @@ for (const method of [...registeredByMethod.keys()].sort()) {
       if (rpc.inlineAuthPolicy.sessionScoped !== undefined && !VALID_SESSION_SCOPED.has(rpc.inlineAuthPolicy.sessionScoped)) {
         console.error(
           `RPC INVALID INLINE AUTH POLICY "${method}" (${rpc.file}:${rpc.line}): invalid sessionScoped "${rpc.inlineAuthPolicy.sessionScoped}"`,
-        );
-        violations += 1;
-        continue;
-      }
-      if (rpc.inlineAuthPolicy.stepUp !== undefined && !VALID_STEP_UP.has(rpc.inlineAuthPolicy.stepUp)) {
-        console.error(
-          `RPC INVALID INLINE AUTH POLICY "${method}" (${rpc.file}:${rpc.line}): invalid stepUp "${rpc.inlineAuthPolicy.stepUp}"`,
         );
         violations += 1;
         continue;

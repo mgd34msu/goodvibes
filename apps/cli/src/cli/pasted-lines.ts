@@ -1,13 +1,13 @@
 import type { Interface } from 'node:readline';
 import { foldPaste, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, unfoldPastes, type PasteBlock } from '../tui/composer.ts';
-import { PASTE_START, TERM_PASTE_DISABLE, TERM_PASTE_ENABLE, type TypingStdin } from '../tui/typed-ahead.ts';
-
-/** Whether what came in one go has a line break with more text after it. */
-const hasLinesTogether = (typed: string): boolean => /[\r\n][^\x00-\x08\x0a-\x1f\x7f]/.test(typed);
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE, type TypingStdin } from '../tui/typed-ahead.ts';
+import { hasLinesTogether, UnmarkedPastes } from '../tui/unmarked-pastes.ts';
 
 interface TypedKey {
   readonly name?: string | undefined;
   readonly sequence?: string | undefined;
+  readonly ctrl?: boolean | undefined;
+  readonly meta?: boolean | undefined;
 }
 
 /** Readline's own methods for a line that is being written, which its types leave out. */
@@ -19,6 +19,8 @@ interface LineEditor {
   cursor: number;
   /** How many rows the line has above the cursor. */
   prevRows?: number;
+  /** The lines that the up arrow brings back, the newest first. */
+  history?: string[];
 }
 
 export function isLineEditor(rl: object): rl is LineEditor {
@@ -30,11 +32,11 @@ export class PastesInLine {
   private readonly blocks = new Map<string, PasteBlock>();
   /** The paste that is coming in; the terminal marks the end of a marked one. */
   private paste: { text: string; readonly isMarked: boolean } | undefined;
-  /** Whether this terminal marks its pastes. Where it doesn't, lines that come together are one. */
-  private hasMarks = false;
-  private pastedAt = -Infinity;
+  private readonly unmarked = new UnmarkedPastes();
   private isTypedAhead = false;
-  private endLost: ReturnType<typeof setTimeout> | undefined;
+  private hasFoldedEarlier = false;
+  /** Runs until nothing more of the paste is awaited. */
+  private end: ReturnType<typeof setTimeout> | undefined;
 
   /** `typedAheadBytes`: how much of the input was typed before the chat was open. It comes all at once. */
   constructor(
@@ -50,7 +52,12 @@ export class PastesInLine {
       else if (this.paste) this.paste.text += key?.sequence ?? text ?? '';
       // Before the program has the keyboard, the lines of a paste end like this, and Enter was told from them.
       else if (this.isTypedAhead && key?.name === 'enter') rl._insertString('\n');
-      else if (!this.removeToken(key?.name)) takeKey(text, key);
+      else if (!key || !this.removeToken(key)) {
+        if (key?.name === 'up' || (key?.ctrl && key.name === 'p')) this.foldEarlier();
+        const from = rl.cursor;
+        takeKey(text, key);
+        this.leaveToken(from);
+      }
     };
     stdin.prependListener('data', this.onTyped);
     const mark = (): void => write(TERM_PASTE_ENABLE);
@@ -62,7 +69,7 @@ export class PastesInLine {
     rl.once('close', () => {
       stdin.off('data', this.onTyped);
       process.off('exit', unmark);
-      clearTimeout(this.endLost);
+      clearTimeout(this.end);
     });
     mark();
   }
@@ -79,68 +86,81 @@ export class PastesInLine {
     if (shown) this.rl._insertString(shown);
   }
 
+  /** What was sent in earlier chats comes back as it was typed, with a short token for a long text. */
+  private foldEarlier(): void {
+    const { history } = this.rl;
+    if (this.hasFoldedEarlier || !history) return;
+    this.hasFoldedEarlier = true;
+    for (const [i, line] of history.entries()) {
+      // One that was sent in this chat has its tokens already.
+      const { shown, block } = foldPaste(line, this.blocks.size + 1);
+      if (!block) continue;
+      this.blocks.set(block.token, block);
+      history[i] = shown;
+    }
+  }
+
   /** A line with the texts its tokens stand for. */
   unfold(line: string): string {
     return unfoldPastes(line, this.blocks);
   }
 
-  /** Backspace and Delete take away a whole token: a part of one would be sent as it is. */
-  private removeToken(key: string | undefined): boolean {
-    if (key !== 'backspace' && key !== 'delete') return false;
+  /** What is deleted by a character or a word takes a whole token with it: a part of one would be sent as it is. */
+  private removeToken({ name, ctrl = false, meta = false }: TypedKey): boolean {
+    const isBack = name === 'backspace' || (ctrl && (name === 'w' || name === 'h'));
+    if (!isBack && name !== 'delete' && !((ctrl || meta) && name === 'd')) return false;
+    const isWord = name === 'w' || meta || (ctrl && (name === 'backspace' || name === 'delete'));
     const { rl } = this;
     const before = rl.line.slice(0, rl.cursor);
     const after = rl.line.slice(rl.cursor);
-    const token = [...this.blocks.keys()].find((known) => (key === 'delete' ? after.startsWith(known) : before.endsWith(known)));
+    // The spaces between go with a word.
+    const left = isWord ? before.trimEnd() : before;
+    const right = isWord ? after.trimStart() : after;
+    const token = [...this.blocks.keys()].find((known) => (isBack ? left.endsWith(known) : right.startsWith(known)));
     if (token === undefined) return false;
-    const kept = key === 'delete' ? before : before.slice(0, -token.length);
-    rl.line = kept + (key === 'delete' ? after.slice(token.length) : after);
+    const kept = isBack ? left.slice(0, -token.length) : before;
+    rl.line = kept + (isBack ? after : right.slice(token.length));
     rl.cursor = kept.length;
     rl.prompt(true);
     return true;
   }
 
+  /** The cursor goes over a token as over one character. */
+  private leaveToken(from: number): void {
+    const { rl } = this;
+    for (const token of this.blocks.keys()) {
+      for (let start = rl.line.indexOf(token); start !== -1; start = rl.line.indexOf(token, start + 1)) {
+        const end = start + token.length;
+        if (start >= rl.cursor || rl.cursor >= end) continue;
+        rl.cursor = rl.cursor < from ? start : end;
+        rl.prompt(true);
+        return;
+      }
+    }
+  }
+
   private begin(isMarked: boolean): void {
     this.paste = { text: this.paste?.text ?? '', isMarked };
-    if (!isMarked) return;
-    this.hasMarks = true;
-    clearTimeout(this.endLost);
-    this.endLost = setTimeout(this.finish, PASTE_INACTIVITY_TIMEOUT_MS);
-    this.endLost.unref();
+    this.unmarked.hasMarks ||= isMarked;
+    clearTimeout(this.end);
+    this.end = setTimeout(this.finish, isMarked ? PASTE_INACTIVITY_TIMEOUT_MS : PASTE_FLOOD_WINDOW_MS);
   }
 
   private readonly finish = (): void => {
-    clearTimeout(this.endLost);
+    clearTimeout(this.end);
     const { paste } = this;
     if (!paste) return;
     this.paste = undefined;
-    this.pastedAt = performance.now();
     this.insert(paste.text);
-  };
-
-  /** Lines without marks have no end but that of what came together. */
-  private readonly finishUnmarked = (): void => {
-    if (this.paste?.isMarked === false) this.finish();
   };
 
   /** Sees what comes before readline takes it apart into keys. */
   private readonly onTyped = (chunk: Buffer | string): void => {
-    this.finishUnmarked();
     this.isTypedAhead = this.typedAheadBytes > 0;
-    if (this.isTypedAhead) {
-      this.typedAheadBytes -= Buffer.byteLength(chunk);
-      return;
-    }
-    if (this.paste) {
-      this.endLost?.refresh();
-      return;
-    }
-    const typed = chunk.toString();
-    this.hasMarks ||= typed.includes(PASTE_START);
-    if (this.hasMarks) return;
-    const isMoreOfIt = performance.now() - this.pastedAt < PASTE_FLOOD_WINDOW_MS && /[\r\n]/.test(typed);
-    if (!isMoreOfIt && !hasLinesTogether(typed)) return;
-    this.begin(false);
-    process.nextTick(this.finishUnmarked);
+    if (this.isTypedAhead) this.typedAheadBytes -= Buffer.byteLength(chunk);
+    else if (this.paste?.isMarked) this.end?.refresh();
+    else if (this.unmarked.isPaste(chunk.toString())) this.begin(false);
+    else this.finish();
   };
 }
 

@@ -8,6 +8,7 @@ import {
   type ProgramAccountSettings,
 } from '@goodvibes/contracts/programs';
 import { draftedFields, type AccountDraft, type DraftProblems, type NewVariable, type VariableEdit } from '../lib/account-draft.ts';
+import { SecretInput } from './SecretInput.tsx';
 
 /** What the browser must not change or offer to keep. */
 const AS_TYPED = { autoComplete: 'off', autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
@@ -90,15 +91,15 @@ function FieldControl({ field, form }: { readonly field: AccountField; readonly 
   return (
     <Row label={field.label} help={`${field.help ?? ''}${now}`.trim()} problem={problem}>
       <span className="gv-row">
-        <input
+        <SecretInput
           {...AS_TYPED}
           className="gv-input gv-mono"
           style={{ flex: 1, minWidth: 0 }}
-          type={field.kind === 'secret' && !account.fields[field.id] ? 'password' : 'text'}
+          isShown={field.kind !== 'secret' || Boolean(account.fields[field.id])}
           maxLength={MAX_ACCOUNT_VALUE_CHARS}
           placeholder={isDeleted ? 'Deleted when you save' : isStored ? STORED : field.example}
           value={value}
-          onChange={(event) => set(event.target.value)}
+          onText={set}
         />
         {isStored && (
           <button type="button" className="gv-btn" onClick={() => set(isDeleted ? '' : null)}>{isDeleted ? 'Keep it' : 'Delete'}</button>
@@ -146,15 +147,15 @@ function VariableRow(props: {
         {onName
           ? <input {...AS_TYPED} aria-label="Name of the variable" placeholder="NAME" className="gv-input gv-mono" style={{ flex: '1 1 150px', minWidth: 0 }} value={name} onChange={(event) => onName(event.target.value)} />
           : <code className="gv-mono" style={{ flex: '1 1 150px', minWidth: 0, overflowWrap: 'anywhere' }}>{name}</code>}
-        <input
+        <SecretInput
           {...AS_TYPED}
           aria-label={`Value of ${name || 'the variable'}`}
           className="gv-input gv-mono"
           style={{ flex: '2 1 180px', minWidth: 0 }}
-          type={isSecret && known?.value === undefined ? 'password' : 'text'}
+          isShown={!isSecret || known?.value !== undefined}
           placeholder={isStored ? STORED : 'Value or op://...'}
           value={value}
-          onChange={(event) => onEdit({ value: event.target.value })}
+          onText={(text) => onEdit({ value: text })}
         />
         <label className="gv-check-label" title={isStored ? 'Remove the variable and add it again to show its value.' : undefined}>
           <input type="checkbox" checked={isSecret} disabled={isStored} onChange={(event) => onEdit({ isSecret: event.target.checked })} />

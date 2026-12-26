@@ -1,12 +1,14 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
+  pastedSecret,
   scheduleTimeText,
+  typedSecret,
   type DeletedKey,
   type DriverId,
   type FleetNodeRecord,
@@ -14,16 +16,21 @@ import {
   type PermissionMode,
   type ProjectRecord,
 } from '@goodvibes/contracts';
-import { runContained } from '@goodvibes/sandbox';
+import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
-import { lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import { LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
+import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
+import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
+import { deleteLastCodePoint } from './tui/width.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 const TERMINAL_WORKFLOW_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -146,7 +153,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
       '<plist version="1.0">',
       '<dict>',
-      '  <key>Label</key><string>dev.goodvibes.daemon</string>',
+      `  <key>Label</key><string>${LAUNCHD_LABEL}</string>`,
       '  <key>ProgramArguments</key>',
       '  <array>',
       ...programArgs,
@@ -251,14 +258,20 @@ export async function readHiddenSecretFromTty(
     return new Promise<string | null>((resolveSecret) => {
       let buf = '';
       let done = false;
+      const utf8 = new StringDecoder('utf8');
+      const keys = new TerminalInputDecoder();
+      const unmarkedPastes = new UnmarkedPastes();
+      let waiting: ReturnType<typeof setTimeout> | undefined;
       const cleanup = (val: string | null): void => {
         if (done) return;
         done = true;
+        clearTimeout(waiting);
         inputStream.off('data', onData);
         inputStream.off('end', onTerminate);
         inputStream.off('close', onTerminate);
         inputStream.off('error', onTerminate);
         signal?.removeEventListener('abort', onTerminate);
+        out(TERM_PASTE_DISABLE);
         try { inputStream.setRawMode?.(false); } catch { /* ignore */ }
         try { inputStream.pause?.(); } catch { /* ignore */ }
         out('\n');
@@ -267,24 +280,36 @@ export async function readHiddenSecretFromTty(
       const onTerminate = (): void => {
         cleanup(null);
       };
-      const onData = (chunk: Buffer | string): void => {
-        const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        for (const ch of s) {
-          if (ch === '\x03' || ch === '\x04') {
-            cleanup(null);
-            return;
-          }
-          if (ch === '\r' || ch === '\n') {
-            cleanup(isExact ? buf : buf.trim());
-            return;
-          }
-          if (ch === '\x7f' || ch === '\x08') {
-            buf = buf.slice(0, -1);
-            continue;
-          }
-          if (ch >= ' ') buf += ch;
+      /** A pasted private key goes in whole; Enter alone ends the answer. */
+      const takePaste = (text: string): void => {
+        const pasted = stripAllAnsi(pastedSecret(text));
+        buf += pasted;
+        const lines = pasted.trimEnd().split('\n').length;
+        if (lines > 1) out(`(${lines} lines pasted, press Enter) `);
+      };
+      const take = (events: readonly TerminalEvent[]): void => {
+        for (const event of events) {
+          if (done) return;
+          if (event.kind === 'paste') takePaste(event.text);
+          if (event.kind !== 'key') continue;
+          const { name, char, ctrl, alt } = event;
+          if (ctrl && (name === 'c' || name === 'd')) cleanup(null);
+          else if (name === 'return' || (ctrl && name === 'j')) cleanup(isExact ? buf : typedSecret(buf));
+          else if (name === 'backspace') buf = deleteLastCodePoint(buf);
+          else if (char && !ctrl && !alt) buf += char;
         }
       };
+      const onData = (chunk: Buffer | string): void => {
+        const typed = typeof chunk === 'string' ? chunk : utf8.write(chunk);
+        if (!keys.isInPaste() && !keys.hasPendingEscape() && unmarkedPastes.isPaste(typed)) takePaste(typed);
+        else take(keys.feed(typed));
+        clearTimeout(waiting);
+        if (done) return;
+        const pause = keys.isInPaste() ? PASTE_INACTIVITY_TIMEOUT_MS : keys.getPendingFlushDelayMs();
+        // Nothing follows: it was the Esc key, or the end of the paste got lost.
+        if (pause !== null) waiting = setTimeout(() => take(keys.isInPaste() ? keys.flushStalePaste() : keys.flushEscape()), pause);
+      };
+      out(TERM_PASTE_ENABLE);
       try { inputStream.setRawMode?.(true); } catch { /* ignore */ }
       inputStream.resume?.();
       inputStream.on('data', onData);
@@ -374,23 +399,12 @@ export async function handleServiceSubcommand(
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
-    const tmpPath = `${unitPath}.tmp.${process.pid}.${randomUUID()}`;
-    try {
-      writeFileSync(tmpPath, generateServiceConfig(kind, resolvedBin, home), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      chmodSync(tmpPath, 0o600);
-      renameSync(tmpPath, unitPath);
-    } catch (err) {
-      try { unlinkSync(tmpPath); } catch { /* ignore */ }
-      throw err;
-    }
+    removeUnfinishedFiles(dirname(unitPath), 'project');
+    writeFileAtomic(unitPath, generateServiceConfig(kind, resolvedBin, home), { mode: 0o600, ensurePrivateParent: false });
     let systemdEnabled = false;
     if (kind === 'systemd' && whichFn('systemctl')) {
-      await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
-      const enableRes = await runContainedFn(['systemctl', '--user', 'enable', SYSTEMD_UNIT], {
-        cwd,
-        useBubblewrap: false,
-        timeoutMs: 10_000,
-      }).catch(() => null);
+      await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false }).catch(() => {});
+      const enableRes = await runContainedFn(['systemctl', '--user', 'enable', SYSTEMD_UNIT], { cwd, useBubblewrap: false }).catch(() => null);
       if (enableRes && enableRes.exitCode === 0) {
         systemdEnabled = true;
       } else {
@@ -417,7 +431,10 @@ export async function handleServiceSubcommand(
     if (kind === 'systemd' && Bun.which('systemctl')) {
       await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])).catch(() => {});
     } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
-      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
+      const { stopWithLaunchd } = await import('./launchd.ts');
+      await whileWaiting(stopWithLaunchd(unitPath)).catch((err: unknown) => {
+        errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+      });
     }
     if (existsSync(unitPath)) rmSync(unitPath, { force: true });
     out(`Removed ${kind} service (${unitPath}).\n`);
@@ -433,22 +450,21 @@ export async function handleServiceSubcommand(
       return res.exitCode;
     }
     if (!Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }
-    if (action === 'restart') {
-      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
-      const loadRes = await run(['launchctl', 'load', '-w', unitPath]);
-      if (loadRes.stdout) out(loadRes.stdout);
-      if (loadRes.stderr) errOut(loadRes.stderr);
-      return loadRes.exitCode;
+    if (action === 'status') {
+      const res = await run(['launchctl', 'list', LAUNCHD_LABEL]);
+      if (res.stdout) out(res.stdout);
+      if (res.stderr) errOut(res.stderr);
+      return res.exitCode;
     }
-    const cmdArgs = action === 'start'
-      ? ['launchctl', 'load', '-w', unitPath]
-      : action === 'stop'
-        ? ['launchctl', 'unload', unitPath]
-        : ['launchctl', 'list', 'dev.goodvibes.daemon'];
-    const res = await (action === 'stop' ? whileWaiting(run(cmdArgs)) : run(cmdArgs));
-    if (res.stdout) out(res.stdout);
-    if (res.stderr) errOut(res.stderr);
-    return res.exitCode;
+    const { startWithLaunchd, stopWithLaunchd } = await import('./launchd.ts');
+    try {
+      if (action !== 'start') await whileWaiting(stopWithLaunchd(unitPath));
+      if (action !== 'stop') await startWithLaunchd(unitPath);
+      return 0;
+    } catch (err) {
+      errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+      return 1;
+    }
   }
   errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|refresh|uninstall)\n`);
   return 2;
@@ -716,7 +732,7 @@ export async function handleExtendedSubcommand(input: {
       const positionalVal = subArgs.slice(2).join(' ').trim();
       let val = '';
       if (readStdin) {
-        val = (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+        val = typedSecret(stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
         errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes auth set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
         val = positionalVal;

@@ -21,7 +21,7 @@ export interface ListedMcpServer extends McpServerStanding {
 }
 
 export function mcpServerListText(servers: readonly ListedMcpServer[]): string {
-  if (servers.length === 0) return 'There are no MCP servers yet.\n';
+  if (servers.length === 0) return 'No MCP server is added yet.\n';
   const lines = servers.flatMap((s) => {
     const next = mcpServerNextLine(s);
     return [

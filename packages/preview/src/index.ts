@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, type PreviewTargetRecord, type SessionEvent } from '@goodvibes/contracts';
 import {
   assertSafeServiceBaseUrl,
   ensurePrivateSafeTmpCwd,
+  lookUpName,
   resolveSafeServiceDestination,
   runContained,
   type DnsLookupFn,
@@ -316,7 +316,7 @@ export class PreviewRegistry {
     });
     const addressesToVerify: string[] = [...resolved.addresses];
     if (validated.normalizedHost === 'localhost') {
-      const lookupFn = this.dnsLookupFn ?? ((h: string) => dnsLookup(h, { all: true }));
+      const lookupFn = this.dnsLookupFn ?? lookUpName;
       let records: ReadonlyArray<{ readonly address: string }>;
       try {
         records = await lookupFn('localhost');

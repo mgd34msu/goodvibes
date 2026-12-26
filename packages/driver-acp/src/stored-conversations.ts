@@ -3,7 +3,7 @@
  * said in it comes once more as reports, without times.
  */
 import { basename, isAbsolute } from 'node:path';
-import { MAX_ADDITIONAL_FOLDERS, titleFrom, unrefTimer, type AttachmentRecord, type ProgramConversation } from '@goodvibes/contracts';
+import { MAX_ADDITIONAL_FOLDERS, titleFrom, unrefTimer, type ProgramConversation } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   AskedProgram,
@@ -15,6 +15,7 @@ import {
   readTaskList,
   storedAttachment,
   StoredMessages,
+  type SentFile,
   type StoredConversation,
   type StoredConversationPage,
   type StoredConversations,
@@ -221,12 +222,11 @@ export class Replay {
     if (!request) return;
     this.lastPiece = undefined;
     this.requests += 1;
-    const attached: AttachmentRecord[] = [];
+    const attached: SentFile[] = [];
     const text = request.blocks.map((entry, i) => {
       const block = asRecord(entry);
       if (block?.['type'] === 'image' || block?.['type'] === 'audio') {
-        const file = storedAttachment(`${this.requests}-${i}`, String(block['type']), String(block['mimeType'] ?? ''), String(block['data'] ?? ''));
-        if (file) attached.push(file);
+        attached.push(storedAttachment(`${this.requests}-${i}`, String(block['type']), String(block['mimeType'] ?? ''), String(block['data'] ?? '')));
         return '';
       }
       // A file that was named or handed along.

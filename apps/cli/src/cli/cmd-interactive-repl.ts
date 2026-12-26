@@ -1087,8 +1087,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else if (kind === 'bookmarks') {
         const store = new BookmarkStore(join(dataDir, 'bookmarks.json'), join(dataDir, 'saved-blocks'));
         const items = store.list();
+        const problem = store.problem();
         writeInline(items.length === 0
-          ? 'Bookmarks: none saved yet.\n'
+          ? `Bookmarks: ${problem ?? 'none saved yet.'}\n`
           : `Bookmarks (${items.length}):\n${items.map((b) => `  - ${sanitizeDisplayText(b.label)} [${sanitizeDisplayText(b.key)}]${b.savedPath ? ` (${sanitizeDisplayText(b.savedPath)})` : ''}`).join('\n')}\n`);
       } else if (kind === 'mcp') {
         if (parsed.sshTarget) {

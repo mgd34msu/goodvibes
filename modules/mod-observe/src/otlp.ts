@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { firstChars } from '@goodvibes/contracts';
+import { cantBeRead, firstChars, hasLineBreak, notEncrypted } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText, redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
@@ -9,6 +9,9 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+
+/** The name of the secret that is sent as the Authorization header. */
+export const OTLP_HEADER_KEY = 'OTEL_EXPORTER_OTLP_AUTH_HEADER';
 
 export interface OtlpConfig {
   readonly enabled: boolean;
@@ -44,6 +47,8 @@ export interface OtlpStatusSnapshot {
   readonly droppedTotal: number;
   readonly lastExportAt?: number | undefined;
   readonly lastError?: string | undefined;
+  /** The address that the saved Authorization header is for. Missing when none is saved. */
+  readonly headerIsFor?: string | undefined;
 }
 
 export interface OtlpConfigPatch {
@@ -323,7 +328,8 @@ function isStrictLoopbackAddress(rawAddr: string): boolean {
 function normalizeSafeOtlpEndpoint(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  const safe = assertSafeServiceBaseUrl(trimmed, 'OTLP collector endpoint');
+  if (!/^https?:\/\//i.test(trimmed) || !URL.canParse(trimmed)) throw new Error('The address has to look like http://127.0.0.1:4318.');
+  const safe = assertSafeServiceBaseUrl(trimmed, 'the address');
   const parsed = new URL(safe);
   parsed.username = '';
   parsed.password = '';
@@ -358,6 +364,13 @@ function extractAuthSecrets(auth: string | undefined): string[] {
   return secrets;
 }
 
+function whyRefused({ host, href }: URL, status: number, hasHeader: boolean): string {
+  if (status === 401 || status === 403) {
+    return `${host} ${hasHeader ? 'did not accept the key' : 'asks for a key'} (HTTP ${status}).`;
+  }
+  return status === 404 ? `There is nothing at ${href} (HTTP 404).` : `${host} did not take the measurements (HTTP ${status}).`;
+}
+
 export class OtlpExporter {
   private config: OtlpConfig;
   private readonly queue: QueuedExport[] = [];
@@ -373,7 +386,7 @@ export class OtlpExporter {
   private stopController: AbortController | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly getAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
-  private readonly getAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
+  private readonly getAuthHeaderAsync?: ((goesTo: string) => Promise<string | undefined>) | undefined;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -382,7 +395,7 @@ export class OtlpExporter {
     readonly config?: Partial<OtlpConfig> | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly getAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
-    readonly getAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
+    readonly getAuthHeaderAsync?: ((goesTo: string) => Promise<string | undefined>) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly sleepImpl?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -471,7 +484,7 @@ export class OtlpExporter {
     let auth: string | undefined;
     try {
       const rawAuth = this.getAuthHeaderAsync
-        ? await this.getAuthHeaderAsync()
+        ? await this.getAuthHeaderAsync(targetUrl)
         : await this.getAuthHeader?.();
       auth = rawAuth?.trim() || undefined;
     } catch (err) {
@@ -479,15 +492,15 @@ export class OtlpExporter {
     }
     if (auth) {
       if (/[\r\n\0]/.test(auth)) {
-        return { ok: false, error: 'OTLP auth header contains invalid control characters' };
+        return { ok: false, error: hasLineBreak(OTLP_HEADER_KEY) };
       }
       if (UNRESOLVED_AUTH_SECRET_REF_RE.test(auth)) {
-        return { ok: false, error: 'OTLP auth header contains an unresolved secret reference' };
+        return { ok: false, error: cantBeRead(OTLP_HEADER_KEY) };
       }
       headers['Authorization'] = auth;
     }
 
-    let lastErr = 'Unknown OTLP export error';
+    let lastErr = '';
     const attempts = this.config.maxRetries + 1;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (stopSignal?.aborted) {
@@ -496,10 +509,12 @@ export class OtlpExporter {
       // Re-validate DNS/SSRF on EVERY retry attempt and pin sockets to validated IPs to prevent DNS rebinding
       let dest;
       try {
-        dest = await resolveSafeServiceDestination(targetUrl, 'OTLP collector endpoint', {
+        dest = await resolveSafeServiceDestination(targetUrl, 'address', {
           ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+          signal: stopSignal,
         });
       } catch (err) {
+        if (stopSignal?.aborted) return { ok: false, error: 'OTLP exporter stopped' };
         return { ok: false, error: this.redactError(err instanceof Error ? err.message : String(err), auth) };
       }
       if (auth && dest.url.protocol === 'http:') {
@@ -507,7 +522,7 @@ export class OtlpExporter {
         if (!allLoopback) {
           return {
             ok: false,
-            error: 'Refusing to send OTLP Authorization header over cleartext http:// to a non-loopback endpoint; use https://',
+            error: notEncrypted(OTLP_HEADER_KEY, dest.url.host),
           };
         }
       }
@@ -532,10 +547,10 @@ export class OtlpExporter {
         // Discard response body without buffering unbounded payloads into RAM
         try { await res.body?.cancel(); } catch { /* ignore */ }
         if (res.status >= 300 && res.status < 400) {
-          return { ok: false, error: 'OTLP collector redirects are not allowed' };
+          return { ok: false, error: `${dest.url.host} sends to another address (HTTP ${res.status}). Enter that one instead.` };
         }
         if (res.ok) return { ok: true };
-        lastErr = `OTLP HTTP ${res.status}`;
+        lastErr = whyRefused(dest.url, res.status, auth !== undefined);
         if (res.status < 500 && res.status !== 429) {
           return { ok: false, error: lastErr };
         }

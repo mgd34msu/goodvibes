@@ -306,7 +306,7 @@ export class KnowledgeGraphStore {
     this.vectors = new EntryVectors(this.db, {
       entries: 'mod_knowledge_nodes',
       vectors: 'mod_knowledge_vectors',
-      nearest: 'mod_knowledge_vec0',
+      copy: 'mod_knowledge_vec0',
       meta: 'mod_knowledge_meta',
       id: 'node_id',
       revision: 'revision',
@@ -1005,7 +1005,7 @@ export class KnowledgeGraphStore {
     if (deletes.length > MAX_WORK_PLAN_BATCH_SIZE) {
       throw new Error(`Work plan commit deletes exceeds maximum batch size (${MAX_WORK_PLAN_BATCH_SIZE}).`);
     }
-    const writtenBy = input.writtenBy?.trim().slice(0, 128) || null;
+    const writtenBy = firstChars(input.writtenBy?.trim() ?? '', 128) || null;
     return this.db.transaction(() => {
       const metaMax = this.db.query<{ r: number }, [string, string]>(
         'SELECT last_revision AS r FROM mod_knowledge_work_plan_meta WHERE space_id = ? AND work_plan_id = ?',

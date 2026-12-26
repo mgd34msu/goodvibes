@@ -246,6 +246,7 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
         : !useRealTransport
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
+      signal: opts.signal,
     });
   }
   if (opts?.allowHttp && isThisComputer(hostLower)) {
@@ -253,6 +254,7 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(opts.dnsLookupFn ? { dnsLookupFn: opts.dnsLookupFn } : {}),
+      signal: opts.signal,
     });
   }
   // Public internet OAuth endpoints MUST always use HTTPS even when allowHttp is enabled for local/approved endpoints.
@@ -262,7 +264,7 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
   if (!useRealTransport && !opts?.dnsLookupFn) {
     return { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
   }
-  return resolveSafePublicDestination(rawUrl, opts?.dnsLookupFn, { requireHttps: true });
+  return resolveSafePublicDestination(rawUrl, opts?.dnsLookupFn, { requireHttps: true, signal: opts?.signal });
 }
 
 /**

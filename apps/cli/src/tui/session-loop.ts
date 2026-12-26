@@ -43,7 +43,7 @@ import {
 } from '@goodvibes/contracts';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
-import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
   CORE_SLASH_COMMANDS,
@@ -1587,7 +1587,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Bookmarks',
           description: 'The replies and pieces of code you saved: find, copy or remove them.',
           kind: 'action',
-          value: String(tui.bookmarks.list().length),
+          value: tui.bookmarks.problem() === undefined ? String(tui.bookmarks.list().length) : "Can't be read",
         },
         {
           id: 'open:mail',
@@ -3417,7 +3417,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
+    const problems = [tui.foldStore.problem(), ...tui.keybindings.problems()].flatMap((problem) => problem ? [sanitizeDisplayText(problem)] : []);
+    if (problems.length > 0) appendTextToTranscript(tui, problems.join('\n'), true);
     renderNow();
+    // The first picture doesn't wait for it. After a crash the terminal is free again only once the crash file is written.
+    setImmediate(shortenCrashFile);
     void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({

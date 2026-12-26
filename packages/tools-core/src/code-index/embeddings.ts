@@ -213,11 +213,14 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
       const dest = await resolveSafeServiceDestination(
         endpoint,
         'embedding provider URL',
-        cfg.dnsLookupFn
-          ? { dnsLookupFn: cfg.dnsLookupFn }
-          : !useRealTransport
-            ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
-            : undefined,
+        {
+          ...(cfg.dnsLookupFn
+            ? { dnsLookupFn: cfg.dnsLookupFn }
+            : !useRealTransport
+              ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+              : {}),
+          signal,
+        },
       );
 
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };

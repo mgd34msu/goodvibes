@@ -4,6 +4,7 @@ import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@g
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -89,7 +90,7 @@ export function LibraryView(props: {
   readonly onInsertPrompt: (text: string) => void;
 }) {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
-  const [tab, setTab] = useState<LibraryTab>('memory');
+  const [tab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
 
   const [memQuery, setMemQuery] = useState('');
   const [memTitle, setMemTitle] = useState('');
@@ -100,7 +101,7 @@ export function LibraryView(props: {
   const [nodeTitle, setNodeTitle] = useState('');
   const [nodeBody, setNodeBody] = useState('');
   /** The entry open in the place of the list, after those it was reached through. */
-  const [openedEntries, setOpenedEntries] = useState<readonly string[]>([]);
+  const [openedEntries, setOpenedEntries] = usePlaceState<readonly string[]>('knowledge.opened', []);
   const openedEntry = openedEntries.at(-1);
   const entriesRef = useRef<HTMLDivElement | null>(null);
   const { columnRef, backRef, comeFrom } = useInPlaceOfList(openedEntry, (id) => buttonOfRow(entriesRef.current, id));
@@ -225,10 +226,12 @@ export function LibraryView(props: {
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
+      const isFirst = !prevClientRef.current;
       prevClientRef.current = client;
       hostGenRef.current += 1;
       skillReadGenRef.current += 1;
       renderModalGenRef.current += 1;
+      if (isFirst) return;
       renderingTplRef.current = false;
       setRenderingTpl(false);
       setConfirmAction(null);
@@ -721,7 +724,7 @@ export function LibraryView(props: {
                 </div>
               )}
               <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-                <EcosystemOpsPanel client={client} state={state} initialSection="proposals" onNotify={onNotify} />
+                <EcosystemOpsPanel client={client} state={state} isOnlySkills onNotify={onNotify} />
               </Suspense>
             </div>
           )}

@@ -220,6 +220,8 @@ export function buildSeatbeltRules(
     readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder` and others with settings: they lie in there as well. */
     readonly settingsFolders?: ReadonlyArray<string | undefined> | undefined;
+    /** Files with settings of the person that are closed for writing alone. */
+    readonly openSettings?: ReadonlySet<string> | undefined;
     readonly forGit?: ForGit | undefined;
     /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
     readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable' | 'socket'> | null | undefined;
@@ -710,6 +712,7 @@ export function buildSeatbeltRules(
       ? [`(allow file-read* ${macPathVariants(folder).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
       : [])),
     ...otherDenyReadRules,
+    ...variantsOf([...(extra?.openSettings ?? [])]).map((p) => `(allow file-read* (literal "${p}"))`),
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,
     ...worktreeWriteCarveOut,

@@ -238,7 +238,7 @@ describe('security & convergence regressions', () => {
       const harvestedAuthRaw = await harvestedAuthP;
       expect(meshA.connectedPeerIds()).not.toContain('node-b');
       meshA.disconnectPeer('node-b');
-      await expect(mitmConnectP).rejects.toThrow(/superseded or disconnected/i);
+      await expect(mitmConnectP).rejects.toThrow('ended by a newer one');
       const harvestedAuth = JSON.parse(harvestedAuthRaw) as Record<string, unknown>;
       expect(harvestedAuth.kind).toBe('mesh.auth');
       expect(harvestedAuth.nodeId).toBe('node-a');

@@ -341,52 +341,33 @@ const MovedMessageSchema = z.object({
   hadImages: z.boolean().optional(),
 }) satisfies z.ZodType<KeptMessage>;
 
-/** What the model was given in the turns of a session that moves to another machine. */
-export const MovedConversationSchema = z.array(z.object({
+/** What the model was given in a turn of a session that moves to another machine, or a part of it. */
+export const MovedPartSchema = z.object({
   turnId: z.string(),
   summaryId: z.string().optional(),
   messages: z.array(MovedMessageSchema),
-}));
-export type MovedConversation = z.infer<typeof MovedConversationSchema>;
+});
+export type MovedPart = z.infer<typeof MovedPartSchema>;
 
-/** The thinking stays here: it is signed, and `clean` could change it. */
-export function conversationToMove(sink: EventSink, sessionId: string, clean: (text: string) => string): MovedConversation {
-  const turnIds = new Set(sink.listMessages(sessionId).map((m) => m.turnId));
-  return [...listModelMessageParts(sink.db, sessionId)].flatMap(([turnId, parts]) => (!turnIds.has(turnId) ? [] : parts.map((part) => ({
-    turnId,
-    ...(part.summaryId === undefined ? {} : { summaryId: part.summaryId }),
-    messages: readPart(sink, { sessionId, turnId }, part).map(({ thinkingBlocks: _signed, content, written, toolCalls, ...rest }) => MovedMessageSchema.parse({
-      ...rest,
-      ...(content === undefined ? {} : { content: clean(content) }),
-      ...(written === undefined ? {} : { written: clean(written) }),
-      ...(toolCalls ? { toolCalls: toolCalls.map((call) => ({ ...call, arguments: clean(call.arguments) })) } : {}),
-    })),
-  }))));
+/** One part after the other of what the model was given in these turns. The thinking stays here: it is signed, which may count for the account here only. */
+export function* partsToMove(sink: EventSink, sessionId: string, turnIds: ReadonlySet<string | undefined>): Generator<MovedPart> {
+  for (const [turnId, parts] of listModelMessageParts(sink.db, sessionId)) {
+    if (!turnIds.has(turnId)) continue;
+    for (const part of parts) {
+      yield {
+        turnId,
+        ...(part.summaryId === undefined ? {} : { summaryId: part.summaryId }),
+        messages: readPart(sink, { sessionId, turnId }, part).map(({ thinkingBlocks: _signed, ...message }) => MovedMessageSchema.parse(message)),
+      };
+    }
+  }
 }
 
-/** Which files the model was given in a conversation that moves, the last first. */
-export const filesToMove = (moved: MovedConversation): ReadonlySet<string> =>
-  new Set(moved.flatMap(({ messages }) => messages.flatMap((m) => (m.seen ?? []).map(({ hash }) => hash))).reverse());
+/** The files the model was given with a part, by their hashes. */
+export const filesOfPart = ({ messages }: MovedPart): string[] => messages.flatMap((m) => (m.seen ?? []).map(({ hash }) => hash));
 
-export function keepMovedConversation(
-  sink: EventSink,
-  dataDir: string,
-  sessionId: string,
-  { conversation, attached, files, messageIds }: {
-    readonly conversation: MovedConversation;
-    /** The hashes of the attachments that are kept beside the messages. */
-    readonly attached: readonly string[];
-    readonly files: z.infer<typeof MovedFilesSchema>;
-    readonly messageIds: ReadonlyMap<string, string>;
-  },
-): void {
-  for (const { turnId, summaryId, messages } of conversation) {
-    addModelMessages(sink.db, sessionId, turnId, withMessageIds(messages, messageIds), { startsTurn: false, summaryId });
-  }
-  for (const hash of new Set([...filesToMove(conversation), ...attached])) {
-    const dataBase64 = files[hash];
-    if (dataBase64 !== undefined) keepSeenFile(dataDir, sessionId, { mimeType: '', dataBase64 });
-  }
+export function keepMovedPart(sink: EventSink, sessionId: string, { turnId, summaryId, messages }: MovedPart, messageIds: ReadonlyMap<string, string>): void {
+  addModelMessages(sink.db, sessionId, turnId, withMessageIds(messages, messageIds), { startsTurn: false, summaryId });
 }
 
 /** The messages the user left out of what the model gets, or gave it in other words, by session. */

@@ -13,7 +13,7 @@ import {
   type SessionWorkspaceRoot,
   firstChars,
 } from '@goodvibes/contracts';
-import { discoverAcpPresets } from '@goodvibes/driver-core';
+import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
@@ -465,6 +465,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   // E3: Dynamic ACP Registry (`acp.agents.*`)
   // =========================================================================
 
+  /** Says whether the program of an agent is on this computer. */
+  const withInstalled = <A extends { readonly binary: string }>(agent: A): A & { readonly installed: boolean } => ({
+    ...agent,
+    installed: resolveHarnessBinary(agent.binary) !== null,
+  });
+
   ctx.registerRpc({
     method: 'acp.agents.list',
     riskClass: 'read',
@@ -473,7 +479,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async () => {
       const execution = requireExecution();
       execution.syncAcpRegistryFromSink();
-      const agents = execution.acpRegistry.listAgents();
+      const agents = execution.acpRegistry.listAgents().map(withInstalled);
       const persisted = sink.listAcpAgents(false);
       const presets = discoverAcpPresets();
       return { agents, persisted, presets };
@@ -583,7 +589,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         enabled: true,
         updatedAt: daemon.clockNow(),
       });
-      return { ok: true, agent: saved, descriptor };
+      return { ok: true, agent: saved, descriptor: withInstalled(descriptor) };
     },
   });
 
@@ -670,7 +676,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           workspaceRoot: wsRoot,
           toolName: `mcp_${p.serverName}_apps_read`,
           riskClass: 'read',
-          summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
+          summary: `MCP ${p.serverName}: read ${firstChars(trimmedUri, 120)}`,
           rawInput: { uri: trimmedUri },
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
@@ -698,7 +704,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           workspaceRoot: wsRoot,
           toolName: `mcp_${p.serverName}_apps_read`,
           riskClass: 'read',
-          summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
+          summary: `MCP ${p.serverName}: read ${firstChars(trimmedUri, 120)}`,
           mode: effectiveMode,
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
@@ -829,7 +835,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             workspaceRoot: wsRoot,
             toolName: tool.name,
             riskClass,
-            summary: `MCP App ${p.serverName}/${p.toolName}`,
+            summary: `MCP ${p.serverName}:${p.toolName}`,
             rawInput: argsObj,
             ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
             ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
@@ -863,7 +869,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             : {}),
           toolName: tool.name,
           riskClass,
-          summary: `MCP App ${p.serverName}/${p.toolName}`,
+          summary: `MCP ${p.serverName}:${p.toolName}`,
           mode: effectiveMode,
           ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
           ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),

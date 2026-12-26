@@ -129,12 +129,14 @@ async function resolveProviderDestination(
   label: string,
   fetchImpl: VoiceFetchLike,
   dnsLookupFn?: DnsLookupFn,
+  signal?: AbortSignal,
 ): Promise<ResolvedDestination> {
   const opts = { allowQuery: true, preserveTrailingSlash: true } as const;
   if (fetchImpl === fetch || dnsLookupFn) {
     return resolveSafeServiceDestination(raw, label, {
       ...opts,
       ...(dnsLookupFn ? { dnsLookupFn } : {}),
+      signal,
     });
   }
   return { url: new URL(assertSafeServiceBaseUrl(raw, label, opts)), addresses: [] };
@@ -144,10 +146,11 @@ async function resolvePublicHttpsProviderDestination(
   raw: string,
   fetchImpl: VoiceFetchLike,
   dnsLookupFn?: DnsLookupFn,
+  signal?: AbortSignal,
 ): Promise<ResolvedDestination> {
   const parsed = assertSafePublicHttpsUrl(raw.trim());
   if (fetchImpl === fetch || dnsLookupFn) {
-    return resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true });
+    return resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true, signal });
   }
   return { url: parsed, addresses: [] };
 }
@@ -571,7 +574,7 @@ export class VoiceService {
       if (known) return known;
     }
     // Not asked yet, or a voice may have been added since.
-    const dest = await resolveProviderDestination(url, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn);
+    const dest = await resolveProviderDestination(url, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn, signal);
     const read = async (name: string): Promise<unknown> => {
       const resp = await requestUntilSilent(PIPER, (within) => this.requestService('GET', new URL(name, dest.url), dest, { signal: within }), signal);
       const answer = await readBoundedTextStrict(resp, MAX_VOICE_LIST_BYTES, 'The list of voices');
@@ -671,7 +674,7 @@ export class VoiceService {
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!rawUrl) throw await this.nothingFor('GOODVIBES_PIPER_URL');
-      const dest = await resolveProviderDestination(rawUrl, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn);
+      const dest = await resolveProviderDestination(rawUrl, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn, opSignal);
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       try {
@@ -690,7 +693,7 @@ export class VoiceService {
     const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync();
     this.assertNotDisposed();
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
-    const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
+    const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn, opSignal);
     this.assertNotDisposed();
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
     try {
@@ -871,7 +874,7 @@ export class VoiceService {
       const rawWhisper = await this.lookupAsync('GOODVIBES_WHISPER_URL');
       this.assertNotDisposed();
       if (!rawWhisper) throw await this.nothingFor('GOODVIBES_WHISPER_URL');
-      const whisperDest = await resolveProviderDestination(rawWhisper, 'GOODVIBES_WHISPER_URL', this.fetchImpl, this.dnsLookupFn);
+      const whisperDest = await resolveProviderDestination(rawWhisper, 'GOODVIBES_WHISPER_URL', this.fetchImpl, this.dnsLookupFn, signal);
       this.assertNotDisposed();
       try {
         const resp = await this.postServiceEndpoint(whisperDest, '', {
@@ -893,7 +896,7 @@ export class VoiceService {
     if (provider === 'openai') {
       const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync();
       this.assertNotDisposed();
-      const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
+      const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn, signal);
       this.assertNotDisposed();
       const form = new FormData();
       // OpenAI switches the older models off on February 26, 2027. Other servers may only know those.

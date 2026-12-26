@@ -8,6 +8,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   symlinkSync,
   writeFileSync,
   type BigIntStats,
@@ -17,7 +18,7 @@ import { runBackendSyncProbe } from './backends.ts';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { boxGit, hasGitBox } from './git-box.ts';
-import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
+import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
@@ -404,6 +405,35 @@ export class GitSettingsCopy {
   /** Throws while the command has closed them, or a folder on the way: then Git doesn't find anything there. */
   checkIsOpen(): void {
     this.inRealFolder((folder) => closeSync(folder.open(basename(this.file), TO_READ)));
+  }
+
+  /**
+   * Git before 2.48 writes into a new worktree where its folder is by way of the one that it was told. That goes with the
+   * command, so such a worktree is led to the real one. Nothing but this very line is replaced.
+   */
+  correctWorktrees(): void {
+    const all = join(dirname(this.file), 'worktrees');
+    let names: readonly string[];
+    try {
+      names = readdirSync(all);
+    } catch {
+      return; // There are none.
+    }
+    for (const name of names) {
+      try {
+        const pointer = readFileAt(join(all, name, 'gitdir')).text.toString().trimEnd();
+        const folder = openFolder(dirname(pointer));
+        try {
+          const line = readOpened(folder.open(basename(pointer), TO_READ)).text.toString().trimEnd();
+          if (line !== `gitdir: ${join(realpathSync(this.folder), 'worktrees', name)}`) continue;
+          writeWholeIn(folder, basename(pointer), Buffer.from(`gitdir: ${join(all, name)}\n`));
+        } finally {
+          folder.close();
+        }
+      } catch {
+        // Its files are gone, or it is no worktree yet.
+      }
+    }
   }
 
   remove(): void {

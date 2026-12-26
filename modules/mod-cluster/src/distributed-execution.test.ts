@@ -961,7 +961,7 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
             { preconnect: fetch.preconnect },
           ),
         }),
-      ).rejects.toThrow(/cleartext http/i);
+      ).rejects.toThrow('without encryption');
       expect(fetchCalled).toBe(false);
 
       // Private HTTPS/HTTP worker throwing an error containing bearerToken MUST scrub bearerToken

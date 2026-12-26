@@ -223,7 +223,7 @@ async function cloudVoicePost(
   },
 ): Promise<Response> {
   if (fetchImpl === fetch) {
-    const dest = await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true });
+    const dest = await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true, signal: init.signal });
     const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
       method: 'POST',
       headers: init.headers,
@@ -238,7 +238,7 @@ async function cloudVoicePost(
     return resp;
   }
   if (dnsLookupFn) {
-    await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true });
+    await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true, signal: init.signal });
   }
   return fetchImpl(url, {
     method: 'POST',

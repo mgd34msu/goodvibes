@@ -251,8 +251,8 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         standaloneDaemonOptions: { dataDir },
       });
       expect(ttySetCode).toBe(0);
-      expect(ttyOut).toContain('Enter value for TTY_SECRET_KEY (hidden):');
-      expect(ttyOut).toContain('Stored encrypted secret "TTY_SECRET_KEY"');
+      expect(ttyOut).toContain('Enter TTY_SECRET_KEY (it is not shown):');
+      expect(ttyOut).toContain('"TTY_SECRET_KEY" is stored encrypted.');
       expect(ttyErr).toBe('');
 
       // 3. secrets delete WITHOUT --yes in non-TTY mode MUST refuse (exit 2) and NOT delete
@@ -458,7 +458,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
       });
       expect(code).not.toBe(0);
       // Should refuse missing --yes confirmation (NOT try to read a key file named "--yes"!)
-      expect(errText).toContain('explicit --yes confirmation');
+      expect(errText).toContain('confirm it with --yes');
       expect(outText).not.toContain('Trusted plugin');
     } finally {
       rmSync(dir, { recursive: true, force: true });

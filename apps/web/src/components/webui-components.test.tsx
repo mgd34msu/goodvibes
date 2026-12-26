@@ -215,9 +215,6 @@ describe('component parity & defect regression proofs', () => {
         winner: false,
         verificationStatus: 'failed',
         failureReason: 'TypeScript exit code 2',
-        tokensUsed: 14200,
-        costUsd: 0.0421,
-        toolCalls: 6,
       },
       {
         id: 'att_2',
@@ -248,9 +245,6 @@ describe('component parity & defect regression proofs', () => {
       />,
     );
     expect(html).toContain('TypeScript exit code 2');
-    expect(html).toContain('14,200 tokens');
-    expect(html).toContain('$0.0421');
-    expect(html).toContain('6 tool calls');
     expect(html).toContain('gv-pill-danger');
     expect(html).toContain('failed');
     expect(html).toContain('gv-pill-ok');

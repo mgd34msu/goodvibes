@@ -206,6 +206,7 @@ export function isStreamingOnlyStateDelta(
     || prev.lastSignalBySession !== next.lastSignalBySession
     || prev.lastError !== next.lastError
     || prev.waitingCalls !== next.waitingCalls
+    || prev.endsAfter !== next.endsAfter
     || prev.needsResync !== next.needsResync
   ) {
     return false;

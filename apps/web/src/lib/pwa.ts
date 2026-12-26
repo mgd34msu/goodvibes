@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { appOnDisk, restartDesktopApp, type AppOnDisk } from './desktop-app.ts';
 import { getAppBasePath, isTauriDesktop } from './desktop-bridge.ts';
+import { keepPage, watchTyping } from './page-place.ts';
 
 export type PwaSwState = 'idle' | 'registering' | 'active' | 'update-ready' | 'error' | 'unsupported';
 export type PwaInstallOutcome = 'accepted' | 'dismissed' | 'unavailable';
@@ -21,6 +22,8 @@ export interface PwaState {
   readonly swScope?: string | undefined;
   readonly swError?: string | undefined;
   readonly updateAvailable: boolean;
+  /** Tells the new version apart from others. */
+  readonly servedBuild?: string | undefined;
 }
 
 export interface PwaController {
@@ -159,6 +162,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
     else if (typeof window !== 'undefined') window.removeEventListener(type, fn);
   };
   const doReload = (): void => {
+    keepPage();
     if (env?.reload) env.reload();
     else if (typeof window !== 'undefined') window.location.reload();
   };
@@ -206,6 +210,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
         ? { swError: 'swError' in patch ? patch.swError : state.swError }
         : {}),
       updateAvailable: patch.updateAvailable ?? state.updateAvailable,
+      servedBuild: patch.servedBuild ?? state.servedBuild,
     };
     if (
       next.supported === state.supported &&
@@ -216,7 +221,8 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       next.swState === state.swState &&
       next.swScope === state.swScope &&
       next.swError === state.swError &&
-      next.updateAvailable === state.updateAvailable
+      next.updateAvailable === state.updateAvailable &&
+      next.servedBuild === state.servedBuild
     ) {
       return;
     }
@@ -373,8 +379,9 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       const open = new Set(buildFiles(env?.getOpenPage ? env.getOpenPage() : document.head.outerHTML));
       const files = buildFiles(served);
       if (open.size > 0 && files.length === 0) throw new Error('GoodVibes could not be reached to look for a new version.');
-      if (registration?.waiting) setState({ swState: 'update-ready', updateAvailable: true });
-      else if (files.some((file) => !open.has(file))) setState({ updateAvailable: true });
+      const servedBuild = files.join(' ');
+      if (registration?.waiting) setState({ swState: 'update-ready', updateAvailable: true, servedBuild });
+      else if (files.some((file) => !open.has(file))) setState({ updateAvailable: true, servedBuild });
       return state.updateAvailable;
     },
     applyUpdate: async (say) => {
@@ -402,6 +409,7 @@ function getDefaultPwaController(): PwaController {
 }
 
 export function initPwaLifecycle(): void {
+  watchTyping();
   getDefaultPwaController().init();
 }
 

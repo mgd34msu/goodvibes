@@ -36,7 +36,7 @@ type View = PagesView<unknown>;
 const WHEN_TEXTS: Readonly<Record<ScheduleDraft['when'], string>> = {
   once: 'Once, at a date and time',
   days: 'At a time on days of the week',
-  every: 'Every so many minutes, hours or days',
+  every: 'Every so often',
   cron: 'By a cron line',
 };
 const ROW_CHARS = 200;

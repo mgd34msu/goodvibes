@@ -204,6 +204,7 @@
   right: 16px;
   bottom: 16px;
   z-index: 1200;
+  max-width: calc(100vw - 32px);
 }
 
 .gv-toast-stack,
@@ -426,6 +427,11 @@
   padding: 0;
   border: 0;
   min-width: 0;
+}
+
+.gv-option-search {
+  width: calc(100% - 20px);
+  margin: 2px 10px 6px;
 }
 
 .gv-option-group:disabled .gv-option-row,

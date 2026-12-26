@@ -454,22 +454,19 @@ describe('Track A R423 audit fixes', () => {
       expect(delC.result?.worktreePreserved).toBeUndefined();
       expect(existsSync(childC.worktreePath)).toBe(false);
 
-      // Case D: v1 session.handoff on a CLEAN managed worktree with 1 unmerged commit MUST preserve it (not mark closed)
-      const childD = await spawnAndSettle('V1 Handoff Child');
+      // Case D: session.handoff without its files, on a CLEAN managed worktree with 1 unmerged commit, MUST preserve it (not mark closed)
+      const childD = await spawnAndSettle('Handoff Child');
       writeFileSync(join(childD.worktreePath, 'handoff-commit.txt'), 'committed\n', 'utf8');
       await runContained(['git', 'add', '-A'], { cwd: childD.worktreePath, workspaceRoot: childD.worktreePath });
       await runContained(['git', 'commit', '-m', 'unmerged handoff work'], { cwd: childD.worktreePath, workspaceRoot: childD.worktreePath });
 
-      // Stub peer daemon receiver for v1 handoff
+      // Stands for an older GoodVibes, which takes a chat in one request.
       const peerServer = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
-        async fetch(req) {
-          if (new URL(req.url).pathname === '/api/rpc' && req.method === 'POST') {
-            return Response.json({ ok: true, result: { sessionId: 'remote_sess_1' } });
-          }
-          return new Response('Not Found', { status: 404 });
-        },
+        fetch: (req) => (new URL(req.url).pathname === '/api/handoff/upload'
+          ? Response.json({ ok: true, sessionId: 'remote_sess_1' })
+          : Response.json({ ok: false, code: 'METHOD_NOT_FOUND', message: 'Unknown RPC method' }, { status: 404 })),
       });
       servers.push(peerServer);
 
@@ -480,7 +477,8 @@ describe('Track A R423 audit fixes', () => {
       }>(daemon.url, ownerAuth, 'session.handoff', {
         sessionId: childD.sessionId,
         targetUrl: `http://127.0.0.1:${peerServer.port}`,
-        version: 1,
+        targetBearerToken: 'token-of-the-other-computer',
+        includeDiff: false,
       });
       expect(handoffRes.ok).toBe(true);
       expect(handoffRes.result?.worktreePreserved).toBe(true);

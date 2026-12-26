@@ -606,8 +606,8 @@ async function run(): Promise<void> {
         const cliWebHtml = await cliWebIndexResp.text();
         assert(cliWebHtml.toLowerCase().includes('<html'), 'Served `goodvibes web` root did not contain <html');
         assert(
-          cliWebStdout.includes('WebUI available at '),
-          `Expected \`goodvibes web\` stdout to announce WebUI availability, got: ${cliWebStdout}`,
+          cliWebStdout.includes('The web app: '),
+          `Expected \`goodvibes web\` to print the address of the web app, got: ${cliWebStdout}`,
         );
         console.log('[release-smoke] OK compiled `goodvibes web --port 0` serves packaged web-dist/index.html');
 

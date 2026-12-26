@@ -442,6 +442,16 @@ function stoppedPluginsLine(stopped: readonly string[], id: string | undefined):
   return id ? `"${sanitizeDisplayText(id)}" was not running.` : 'No plugin was running.';
 }
 
+/** A plugin in a list: what it is, whether it runs, how far it is trusted, and why it doesn't run. */
+function pluginLine(p: Readonly<Record<string, unknown>>): string {
+  const state = pluginStateLabel(String(p['state'] ?? p['status'] ?? (p['enabled'] === false ? 'disabled' : 'loaded')));
+  const reason = typeof p['reason'] === 'string' ? p['reason'].trim() : '';
+  return sanitizeDisplayText(
+    `${String(p['id'] ?? p['name'] ?? 'unknown')}${p['version'] ? `@${String(p['version'])}` : ''}`
+    + ` [${state}${p['trustTier'] ? `, ${String(p['trustTier'])}` : ''}]${reason ? ` (${reason})` : ''}`,
+  );
+}
+
 const NEEDS_SERVICE = 'GoodVibes has to be running for this.';
 
 /**
@@ -512,13 +522,13 @@ export async function handlePluginSubcommand(input: {
     return emitError(err instanceof Error ? err.message : String(err), 1, 'managed_policy_error');
   }
 
-  const enforceThirdPartyPluginsAllowed = (operation: string, pluginId?: string): number | null => {
+  const enforceThirdPartyPluginsAllowed = (pluginId?: string): number | null => {
     if (managedPolicy?.limits?.allowThirdPartyPlugins === false) {
-      return emitError(`Third-party plugin operation "${operation}" is disabled by enterprise managed policy (${managedPolicy.organization}: limits.allowThirdPartyPlugins = false).`, 1, 'managed_policy_refusal');
+      return emitError(`The managed policy of this computer (${managedPolicy.organization}) allows no plugins.`, 1, 'managed_policy_refusal');
     }
     if (pluginId && managedPolicy?.lockedSettings && (Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowed') || Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowlist'))) {
       const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
-      const denyAllowlist = () => emitError(`Plugin "${pluginId}" is not permitted by enterprise managed policy allowlist (${managedPolicy.organization}).`, 1, 'managed_policy_refusal');
+      const denyAllowlist = () => emitError(`The managed policy of this computer (${managedPolicy.organization}) does not allow the plugin "${pluginId}".`, 1, 'managed_policy_refusal');
       if (!Array.isArray(rawAllowlist) || !rawAllowlist.every((entry): entry is string => typeof entry === 'string')) return denyAllowlist();
       const allowSet = new Set(rawAllowlist.map((entry) => entry.trim().toLowerCase()).filter((s) => s.length > 0));
       const { kind, bareId } = splitQualifiedTrustId(pluginId);
@@ -549,7 +559,7 @@ export async function handlePluginSubcommand(input: {
   ): Promise<T> => {
     if (input.withDaemonRpc) return input.withDaemonRpc(fn);
     if (input.callDaemonRpc) return fn(input.callDaemonRpc);
-    throw new Error('Daemon RPC connection is unavailable.');
+    throw new Error(NEEDS_SERVICE);
   };
 
   /** Tell what was changed with the installed plugins, once a running service goes by it. `isToRun`: also what of it doesn't work then. */
@@ -569,28 +579,7 @@ export async function handlePluginSubcommand(input: {
   const rest = subArgs.slice(1);
 
   if (action === 'help' || action === '--help' || action === '-h') {
-    out(
-      [
-        'goodvibes plugin <subcommand>:',
-        '  goodvibes plugin bundles browse <index-url-or-file>',
-        '  goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]',
-        '  goodvibes plugin bundles list',
-        '  goodvibes plugin bundles uninstall|remove <id>',
-        '  goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]',
-        '  goodvibes plugin build|pack <dir> [--out <outDir>] [--bundle-npm]',
-        '  goodvibes plugin validate [<dir>] | --manifest <path> | --index <path>',
-        '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
-        '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
-        '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>] [--pubkey <ed25519.pub.pem>] [--yes]',
-        '  goodvibes plugin trust list | revoke <id>',
-        '  goodvibes plugin status [--json]',
-        '  goodvibes plugin reload [<id>] [--json]',
-        '  goodvibes plugin run|invoke <command-name> [args...] [--json]',
-        '  goodvibes plugin panel [<panelId> [actionId]] [--width <n>] [--height <n>] [--json]',
-        '  goodvibes plugin unload <id>|--all [--json]',
-        '',
-      ].join('\n'),
-    );
+    out((await import('./cli/help-texts.ts')).helpForCommand('plugin') ?? '');
     return 0;
   }
 
@@ -603,21 +592,12 @@ export async function handlePluginSubcommand(input: {
       const pluginsList = Array.isArray(res['plugins']) ? (res['plugins'] as Array<Record<string, unknown>>) : [];
       const lines = pluginsList.length === 0
         ? 'No plugins are installed.\n'
-        : `${pluginsList.map((p) => {
-            const pid = sanitizeDisplayText(String(p['id'] ?? p['name'] ?? 'unknown'));
-            const st = sanitizeDisplayText(pluginStateLabel(String(p['state'] ?? p['status'] ?? (p['enabled'] === false ? 'disabled' : 'loaded'))));
-            const ver = p['version'] ? `@${sanitizeDisplayText(String(p['version']))}` : '';
-            const tier = p['trustTier'] ? ` tier=${sanitizeDisplayText(String(p['trustTier']))}` : '';
-            const reason = typeof p['reason'] === 'string' && p['reason'].trim()
-              ? ` (${sanitizeDisplayText(p['reason'].trim())})`
-              : '';
-            return `${pid}${ver} [${st}]${tier}${reason}`;
-          }).join('\n')}\n`;
+        : `${pluginsList.map(pluginLine).join('\n')}\n`;
       emit({ ok: true, ...res }, lines);
       return 0;
     } catch (err) {
       return emitError(
-        whyNotDone('Failed to query plugin status', err),
+        whyNotDone('The plugins could not be read', err),
         1,
         'plugin_status_failed',
       );
@@ -637,7 +617,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        whyNotDone('Failed to reload plugins', err),
+        whyNotDone('The plugins could not be loaded again', err),
         1,
         'plugin_reload_failed',
       );
@@ -645,7 +625,7 @@ export async function handlePluginSubcommand(input: {
   }
 
   if (action === 'run' || action === 'invoke') {
-    const policyRefusal = enforceThirdPartyPluginsAllowed('plugin run');
+    const policyRefusal = enforceThirdPartyPluginsAllowed();
     if (policyRefusal !== null) return policyRefusal;
     if (!hasDaemonRpc) {
       return emitError(NEEDS_SERVICE, 1, 'daemon_unavailable');
@@ -682,13 +662,13 @@ export async function handlePluginSubcommand(input: {
         textOut = `${formattedResult}\n`;
       }
       if (!textOut) {
-        textOut = `Ran plugin command "/${sanitizeDisplayText(rawName)}".\n`;
+        textOut = `The command "${sanitizeDisplayText(rawName)}" is done.\n`;
       }
       emit({ ok: true, ...res }, textOut);
       return 0;
     } catch (err) {
       return emitError(
-        whyNotDone(`Failed to run plugin command "${rawName}"`, err),
+        whyNotDone(`The command "${rawName}" failed`, err),
         1,
         'plugin_command_failed',
       );
@@ -706,14 +686,14 @@ export async function handlePluginSubcommand(input: {
     if (rawWidth !== undefined) {
       const parsedW = Number.parseInt(rawWidth, 10);
       if (!Number.isFinite(parsedW) || parsedW < 10 || parsedW > 400) {
-        return emitError('Flag "--width" must be an integer between 10 and 400.', 2, 'usage_error');
+        return emitError('--width takes a whole number from 10 to 400.', 2, 'usage_error');
       }
       width = parsedW;
     }
     if (rawHeight !== undefined) {
       const parsedH = Number.parseInt(rawHeight, 10);
       if (!Number.isFinite(parsedH) || parsedH < 4 || parsedH > 200) {
-        return emitError('Flag "--height" must be an integer between 4 and 200.', 2, 'usage_error');
+        return emitError('--height takes a whole number from 4 to 200.', 2, 'usage_error');
       }
       height = parsedH;
     }
@@ -729,7 +709,7 @@ export async function handlePluginSubcommand(input: {
         return 0;
       } catch (err) {
         return emitError(
-          whyNotDone('Failed to list plugin panels', err),
+          whyNotDone('The pages of the plugins could not be read', err),
           1,
           'plugin_panel_list_failed',
         );
@@ -743,14 +723,14 @@ export async function handlePluginSubcommand(input: {
         return 0;
       } catch (err) {
         return emitError(
-          whyNotDone(`Failed to render plugin panel "${panelId}"`, err),
+          whyNotDone(`The page "${panelId}" could not be shown`, err),
           1,
           'plugin_panel_render_failed',
         );
       }
     }
 
-    const panelPolicyRefusal = enforceThirdPartyPluginsAllowed('plugin panel action');
+    const panelPolicyRefusal = enforceThirdPartyPluginsAllowed();
     if (panelPolicyRefusal !== null) return panelPolicyRefusal;
 
     try {
@@ -776,7 +756,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        whyNotDone(`Failed to invoke action "${actionId}" on plugin panel "${panelId}"`, err),
+        whyNotDone(`"${actionId}" on the page "${panelId}" failed`, err),
         1,
         'plugin_panel_action_failed',
       );
@@ -808,7 +788,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        whyNotDone('Failed to unload plugin', err),
+        whyNotDone(pluginId ? `"${pluginId}" could not be stopped` : 'The plugins could not be stopped', err),
         1,
         'plugin_unload_failed',
       );
@@ -827,8 +807,8 @@ export async function handlePluginSubcommand(input: {
       });
       const lines =
         installed.length === 0
-          ? 'No capability bundles installed.\n'
-          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}) sha256=${sanitizeDisplayText(b.sha256.slice(0, 12))} tier=${b.trustTier}${b.quarantined ? " [doesn't run until it is limited or trusted]" : ''}`).join('\n')}\n`;
+          ? 'No bundle is installed.\n'
+          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}), ${b.trustTier}${b.quarantined ? ": it doesn't run until it is limited or trusted" : ''}, checksum ${sanitizeDisplayText(b.sha256.slice(0, 12))}…`).join('\n')}\n`;
       emit({ ok: true, bundles: installed }, lines);
       return 0;
     }
@@ -843,21 +823,21 @@ export async function handlePluginSubcommand(input: {
         const byService = await input.callRunningService?.<{ readonly removed: boolean }>('plugins.bundles.uninstall', { id });
         const removed = byService ? byService.result.removed : await uninstallWithoutService(dataDir, id, trustStore);
         if (!removed) {
-          return emitError(`Bundle "${sanitizeDisplayText(id)}" is not installed.`, 1, 'not_found');
+          return emitError(`"${sanitizeDisplayText(id)}" is not installed.`, 1, 'not_found');
         }
-        emit({ ok: true, removed: id }, `Uninstalled bundle "${sanitizeDisplayText(id)}".\n`);
+        emit({ ok: true, removed: id }, `"${sanitizeDisplayText(id)}" is uninstalled.\n`);
         return 0;
       } catch (err) {
-        return emitError(`Failed to uninstall bundle: ${err instanceof Error ? err.message : String(err)}`, 1, 'uninstall_failed');
+        return emitError(whyNotDone(`"${id}" could not be uninstalled`, err), 1, 'uninstall_failed');
       }
     }
 
     if (sub === 'browse') {
-      const policyRefusal = enforceThirdPartyPluginsAllowed('plugin bundles browse');
+      const policyRefusal = enforceThirdPartyPluginsAllowed();
       if (policyRefusal !== null) return policyRefusal;
       if (hasAnyFlagForm(subRest, '--allow-localhost')) {
         return emitError(
-          'Flag "--allow-localhost" is forbidden: marketplace URLs must pass public SSRF validation.',
+          '--allow-localhost does not work here: a catalog comes from a public address, or from a file.',
           2,
           'security_refusal',
         );
@@ -865,7 +845,7 @@ export async function handlePluginSubcommand(input: {
       const pos = positionalArgs(subRest, VALUE_FLAGS);
       const target = pos[0]?.trim();
       if (!target) {
-        return emitError('Usage: goodvibes plugin bundles browse <index-url-or-file>', 2, 'usage_error');
+        return emitError('Usage: goodvibes plugin bundles browse <address or file of a catalog>', 2, 'usage_error');
       }
       try {
         const rawParsed = /^https?:\/\//i.test(target)
@@ -878,11 +858,11 @@ export async function handlePluginSubcommand(input: {
         const index = verifiedCatalog.index;
         const lines =
           index.bundles.length === 0
-            ? 'Marketplace index contains 0 bundles.\n'
+            ? 'The catalog is empty.\n'
             : `${index.bundles
                 .map(({ id, version, kind, capabilities, description, source }) => [
-                  `${sanitizeDisplayText(id)}@${sanitizeDisplayText(version)} (${kind})${capabilities.highRisk ? ' [HIGH-RISK]' : ''} — ${sanitizeDisplayText(description)}`,
-                  `  goodvibes plugin bundles install ${shownArgument(source.location)} --sha256 ${source.sha256}${source.ref ? ` --ref ${shownArgument(source.ref)}` : ''}`,
+                  `${sanitizeDisplayText(id)}@${sanitizeDisplayText(version)} (${kind})${capabilities.highRisk ? ' [high risk]' : ''}: ${sanitizeDisplayText(description)}`,
+                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${source.ref ? ` --ref ${shownArgument(source.ref)}` : ''} --sha256 ${source.sha256}`,
                 ].join('\n'))
                 .join('\n')}\n`;
         emit({ ok: true, index }, lines);
@@ -894,18 +874,18 @@ export async function handlePluginSubcommand(input: {
     }
 
     if (sub === 'install') {
-      const policyRefusal = enforceThirdPartyPluginsAllowed('plugin bundles install');
+      const policyRefusal = enforceThirdPartyPluginsAllowed();
       if (policyRefusal !== null) return policyRefusal;
       if (hasAnyFlagForm(subRest, '--allow-localhost')) {
         return emitError(
-          'Flag "--allow-localhost" is forbidden: bundle URLs must pass public SSRF validation.',
+          '--allow-localhost does not work here: a bundle comes from a public address, or from a file.',
           2,
           'security_refusal',
         );
       }
       if (hasAnyFlagForm(subRest, '--trust-tier')) {
         return emitError(
-          'Flag "--trust-tier" is forbidden on install: bundles always install at "untrusted". Use "goodvibes plugin trust <id> <tier>" separately.',
+          'Nothing is trusted while it is installed, so --trust-tier does not work here. Afterwards: goodvibes plugin trust <id> <limited|trusted>',
           2,
           'security_refusal',
         );
@@ -920,7 +900,7 @@ export async function handlePluginSubcommand(input: {
       const gitRef = readFlag(subRest, '--ref')?.trim();
       const confirmYes = yesFlag.value || Boolean(input.yes);
       if (!refLoc) {
-        return emitError('Usage: goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]', 2, 'usage_error');
+        return emitError('Usage: goodvibes plugin bundles install <from> --sha256 <checksum> [--ref <branch or tag>] [--yes]', 2, 'usage_error');
       }
       // Fail-closed security invariant: newly installed bundles ALWAYS start at `untrusted`.
       const trustTier: PluginTrustTier = 'untrusted';
@@ -934,19 +914,19 @@ export async function handlePluginSubcommand(input: {
         const verified = await stoppable('the plugin', (stop) => fetchAndVerifyBundle(source, { stop, dnsLookupFn: input.dnsLookupFn }));
         const unpacked = unpackBundleArchive(verified.bytes);
         const qualifiedBundleId = `${unpacked.manifest.kind}:${unpacked.manifest.id}`;
-        const allowlistRefusal = enforceThirdPartyPluginsAllowed('plugin bundles install', qualifiedBundleId);
+        const allowlistRefusal = enforceThirdPartyPluginsAllowed(qualifiedBundleId);
         if (allowlistRefusal !== null) return allowlistRefusal;
         const plan = planBundleActivation(unpacked.manifest, { trustTier });
 
         if (!confirmYes) {
-          const wanted = plan.manifest.capabilities.runtime.map((c) => sanitizeDisplayText(c)).join(', ') || '(none)';
+          const wanted = plan.manifest.capabilities.runtime.map((c) => sanitizeDisplayText(c)).join(', ') || 'nothing';
           const previewText = [
-            `Bundle preview: ${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)})`,
-            `  SHA-256 verified: ${sanitizeDisplayText(verified.sha256)}`,
+            `${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)}) is not installed yet.`,
+            `  The checksum is right: ${sanitizeDisplayText(verified.sha256)}`,
             `  Asks for: ${wanted}`,
             ...(plan.quarantine.required ? [`  ${sanitizeDisplayText(plan.quarantine.reason)}`] : []),
-            `  Trust tier: ${plan.trustTier}. It doesn't run until you set its trust.`,
-            'Re-run with --yes to commit this verified install.',
+            "  It doesn't run until you set its trust.",
+            'To install it, run this again with --yes.',
             '',
           ].join('\n');
           emit({ ok: true, preview: true, sha256: verified.sha256, plan }, previewText);
@@ -960,13 +940,13 @@ export async function handlePluginSubcommand(input: {
           ecosystemDir,
           trustTier,
         });
-        const text = `Installed bundle "${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" to ${sanitizeDisplayText(receipt.installDir)}. It doesn't run until you set its trust: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} limited`;
+        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. It doesn't run until you set its trust: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} limited`;
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
         if (err instanceof StoppedCallError) return emitError(err.message, 130, 'stopped');
         const isPin = err instanceof BundlePinRefusal;
-        return emitError(whyNotDone('The plugin was not installed', err), isPin ? 2 : 1, isPin ? 'pin_refusal' : 'install_failed');
+        return emitError(whyNotDone('Nothing was installed', err), isPin ? 2 : 1, isPin ? 'pin_refusal' : 'install_failed');
       }
     }
 
@@ -1464,8 +1444,8 @@ export async function handlePluginSubcommand(input: {
       const records = trustStore.list();
       const lines =
         records.length === 0
-          ? 'No plugin trust records stored.\n'
-          : `${records.map((r) => `${sanitizeDisplayText(r.pluginName)}: ${r.tier} (${sanitizeDisplayText(r.grantedBy)}${r.boundDir ? `, dir=${sanitizeDisplayText(r.boundDir)}` : ''})`).join('\n')}\n`;
+          ? 'You have not set the trust of a plugin yet.\n'
+          : `${records.map((r) => `${sanitizeDisplayText(r.pluginName)}: ${r.tier}${r.grantedBy === 'signed-manifest' ? ', by its signature' : ''}${r.boundDir ? `, in ${sanitizeDisplayText(r.boundDir)}` : ''}`).join('\n')}\n`;
       emit({ ok: true, records }, lines);
       return 0;
     }
@@ -1473,12 +1453,12 @@ export async function handlePluginSubcommand(input: {
       try {
         const removed = trustStore.revoke(pos[1]);
         if (!removed) {
-          return emitError(`No trust record for "${sanitizeDisplayText(pos[1])}".`, 1, 'not_found');
+          return emitError(`You have not set the trust of "${sanitizeDisplayText(pos[1])}".`, 1, 'not_found');
         }
-        await emitPluginChange(pos[1], { ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
+        await emitPluginChange(pos[1], { ok: true, revoked: pos[1] }, `"${sanitizeDisplayText(pos[1])}" is no longer trusted.`);
         return 0;
       } catch (err) {
-        return emitError(`Failed to revoke trust: ${err instanceof Error ? err.message : String(err)}`, 1, 'trust_revoke_failed');
+        return emitError(whyNotDone(`The trust of "${pos[1]}" was not taken back`, err), 1, 'trust_revoke_failed');
       }
     }
     const id = pos[0]?.trim() ?? '';
@@ -1487,7 +1467,7 @@ export async function handlePluginSubcommand(input: {
       return emitError('Usage: goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>] [--pubkey <ed25519.pub.pem>] [--yes]', 2, 'usage_error');
     }
     if (tier !== 'untrusted') {
-      const policyRefusal = enforceThirdPartyPluginsAllowed(`plugin trust ${tier}`);
+      const policyRefusal = enforceThirdPartyPluginsAllowed();
       if (policyRefusal !== null) return policyRefusal;
     }
     const dirFlag = readFlag(rest, '--dir');
@@ -1498,9 +1478,10 @@ export async function handlePluginSubcommand(input: {
     }
     const confirmYes = confirmFlag.value || Boolean(input.yes);
     const { kind: qualifiedKind, bareId } = splitQualifiedTrustId(id);
+    const notSet = `The trust of "${id}" was not changed.`;
     let pluginDir = dirFlag ? resolve(cwd, dirFlag) : undefined;
     if (pluginDir && !existsSync(pluginDir)) {
-      return emitError(`Plugin directory does not exist: ${pluginDir}`, 1, 'not_found');
+      return emitError(`There is no folder ${pluginDir}`, 1, 'not_found');
     }
     // Auto-resolve installed bundle directory when `--dir` is omitted so CLI `plugin trust <id> <tier>`
     // produces a content-bound grant (matching daemon `plugins.trust.set`) that activates cleanly on load.
@@ -1519,7 +1500,7 @@ export async function handlePluginSubcommand(input: {
       if (tier !== 'untrusted' && installedMatches.length > 1) {
         const kinds = installedMatches.map((b) => b.kind).join(', ');
         return emitError(
-          `Multiple installed bundles match "${id}" (${kinds}); specify a qualified id (e.g. "${installedMatches[0]!.kind}:${bareId}") or pass --dir.`,
+          `More than one with the ID "${id}" is installed (${kinds}). Say which one, such as ${installedMatches[0]!.kind}:${bareId}, or give its folder with --dir.`,
           2,
           'ambiguous_bundle_id',
         );
@@ -1544,7 +1525,7 @@ export async function handlePluginSubcommand(input: {
           parsedJson = JSON.parse(readRegularFileBounded(manifestPath, MAX_MANIFEST_BYTES));
         } catch (err) {
           return emitError(
-            `Refused setting trust for "${id}": malformed manifest.json in "${pluginDir}" (${err instanceof Error ? err.message : String(err)}).`,
+            `${notSet} The manifest.json in ${pluginDir} can't be read: ${err instanceof Error ? err.message : String(err)}`,
             1,
             'invalid_manifest',
           );
@@ -1552,7 +1533,7 @@ export async function handlePluginSubcommand(input: {
         const parsedManifest = validatePluginManifest(parsedJson);
         if (!parsedManifest.ok) {
           return emitError(
-            `Refused setting trust for "${id}": invalid manifest.json in "${pluginDir}" (${parsedManifest.errors.join('; ')}).`,
+            `${notSet} The manifest.json in ${pluginDir} is wrong: ${parsedManifest.errors.join('; ')}`,
             1,
             'invalid_manifest',
           );
@@ -1569,7 +1550,7 @@ export async function handlePluginSubcommand(input: {
           parsedJson = JSON.parse(readRegularFileBounded(bundleManifestPath, MAX_MANIFEST_BYTES));
         } catch (err) {
           return emitError(
-            `Refused setting trust for "${id}": malformed goodvibes-bundle.json in "${pluginDir}" (${err instanceof Error ? err.message : String(err)}).`,
+            `${notSet} The goodvibes-bundle.json in ${pluginDir} can't be read: ${err instanceof Error ? err.message : String(err)}`,
             1,
             'invalid_manifest',
           );
@@ -1577,7 +1558,7 @@ export async function handlePluginSubcommand(input: {
         const parsedBundle = validateBundleManifest(parsedJson);
         if (!parsedBundle.ok) {
           return emitError(
-            `Refused setting trust for "${id}": invalid goodvibes-bundle.json in "${pluginDir}" (${parsedBundle.errors.join('; ')}).`,
+            `${notSet} The goodvibes-bundle.json in ${pluginDir} is wrong: ${parsedBundle.errors.join('; ')}`,
             1,
             'invalid_manifest',
           );
@@ -1589,42 +1570,42 @@ export async function handlePluginSubcommand(input: {
 
     if (pluginDir && tier !== 'untrusted' && manifestName === undefined && bundleManifestId === undefined) {
       return emitError(
-        `Refused setting trust for "${id}": "${pluginDir}" contains neither manifest.json nor goodvibes-bundle.json.`,
+        `${notSet} In ${pluginDir} is neither a manifest.json nor a goodvibes-bundle.json.`,
         1,
         'manifest_name_mismatch',
       );
     }
     if (manifestName !== undefined && manifestName !== bareId) {
       return emitError(
-        `Refused setting trust for "${id}": manifest.json name "${manifestName}" does not match target plugin id "${bareId}".`,
+        `${notSet} The manifest.json in ${pluginDir ?? 'its folder'} is that of "${manifestName}".`,
         1,
         'manifest_name_mismatch',
       );
     }
     if (bundleManifestId !== undefined && bundleManifestId !== bareId) {
       return emitError(
-        `Refused setting trust for "${id}": goodvibes-bundle.json id "${bundleManifestId}" does not match target plugin id "${bareId}".`,
+        `${notSet} The goodvibes-bundle.json in ${pluginDir ?? 'its folder'} is that of "${bundleManifestId}".`,
         1,
         'manifest_name_mismatch',
       );
     }
     if (qualifiedKind !== undefined && bundleManifestKind !== undefined && bundleManifestKind !== qualifiedKind) {
       return emitError(
-        `Refused setting trust for "${id}": goodvibes-bundle.json kind "${bundleManifestKind}" does not match target kind "${qualifiedKind}".`,
+        `${notSet} It is a ${bundleManifestKind}, not a ${qualifiedKind}.`,
         1,
         'manifest_name_mismatch',
       );
     }
     if (qualifiedKind !== undefined && qualifiedKind !== 'plugin' && manifestName !== undefined && bundleManifestKind === undefined) {
       return emitError(
-        `Refused setting trust for "${id}": manifest.json describes a "plugin", not "${qualifiedKind}".`,
+        `${notSet} It is a plugin, not a ${qualifiedKind}.`,
         1,
         'manifest_name_mismatch',
       );
     }
 
     if (tier !== 'untrusted') {
-      const allowlistRefusal = enforceThirdPartyPluginsAllowed(`plugin trust ${tier}`, `${qualifiedKind ?? bundleManifestKind ?? 'plugin'}:${bareId}`);
+      const allowlistRefusal = enforceThirdPartyPluginsAllowed(`${qualifiedKind ?? bundleManifestKind ?? 'plugin'}:${bareId}`);
       if (allowlistRefusal !== null) return allowlistRefusal;
     }
 
@@ -1639,11 +1620,11 @@ export async function handlePluginSubcommand(input: {
       let signatureVerified = false;
       if (pubKeyFlag) {
         if (!pluginDir) {
-          return emitError('Granting "trusted" with --pubkey also requires --dir <pluginDir>.', 2, 'usage_error');
+          return emitError('With --pubkey, give the folder of the plugin too: --dir <folder>', 2, 'usage_error');
         }
         if (manifestName !== bareId) {
           return emitError(
-            `Refused granting "trusted" to "${id}": valid manifest.json with name "${bareId}" is required in "${pluginDir}" for signed-manifest trust.`,
+            `${notSet} For its signature to count, ${pluginDir} has to hold a manifest.json with the name "${bareId}".`,
             1,
             'manifest_name_mismatch',
           );
@@ -1653,7 +1634,7 @@ export async function handlePluginSubcommand(input: {
           const sigRes = validatePluginSignature(pluginDir, pubPem, { requireCodeDigests: true });
           if (!sigRes.valid || !sigRes.aggregateDigest) {
             return emitError(
-              `Refused granting "trusted" to "${id}": signature check failed (${sigRes.reason ?? 'invalid signature'}).`,
+              `${notSet} Its signature is not right${sigRes.reason ? ` (${sigRes.reason})` : ''}.`,
               1,
               'signature_invalid',
             );
@@ -1666,7 +1647,7 @@ export async function handlePluginSubcommand(input: {
           verifiedAggregateDigest = sigRes.aggregateDigest;
         } catch (err) {
           return emitError(
-            `Refused granting "trusted" to "${id}": ${err instanceof Error ? err.message : String(err)}`,
+            `${notSet} ${err instanceof Error ? err.message : String(err)}`,
             1,
             'signature_error',
           );
@@ -1674,7 +1655,7 @@ export async function handlePluginSubcommand(input: {
       }
       if (!signatureVerified && !confirmYes) {
         return emitError(
-          `Refused granting in-process "trusted" tier to "${id}" without signature verification (--dir <dir> --pubkey <ed25519.pub.pem>) or explicit --yes confirmation.`,
+          `${notSet} A trusted plugin can do everything it asks for. Give its signature with --dir <folder> --pubkey <file.pem>, or confirm it with --yes.`,
           2,
           'trust_confirmation_required',
         );
@@ -1699,12 +1680,12 @@ export async function handlePluginSubcommand(input: {
       await emitPluginChange(
         id,
         { ok: true, record },
-        `Set trust for "${sanitizeDisplayText(id)}" to "${tier}"${record.contentDigest ? ` (bound ${sanitizeDisplayText(record.contentDigest.slice(0, 19))})` : ''}.`,
+        `"${sanitizeDisplayText(id)}" is ${tier} now${record.contentDigest ? ', as long as its files stay as they are' : ''}.`,
         tier !== 'untrusted',
       );
       return 0;
     } catch (err) {
-      return emitError(`Failed to set trust: ${err instanceof Error ? err.message : String(err)}`, 1, 'trust_set_failed');
+      return emitError(`${notSet} ${err instanceof Error ? err.message : String(err)}`, 1, 'trust_set_failed');
     }
   }
 
@@ -1725,13 +1706,7 @@ export async function runPluginsSlashCommand(args: readonly string[], ctx: Slash
       ctx.write('No plugins are installed. You start one of your own with `goodvibes plugin init`.\n');
       return;
     }
-    ctx.write(`Plugins (${list.length}):\n${list.map((p) => {
-      const id = sanitizeDisplayText(String(p['id'] ?? p['name'] ?? 'unknown'));
-      const state = sanitizeDisplayText(pluginStateLabel(String(p['state'] ?? p['status'] ?? 'loaded')));
-      const tier = p['trustTier'] ? ` tier=${sanitizeDisplayText(String(p['trustTier']))}` : '';
-      const reason = typeof p['reason'] === 'string' && p['reason'].trim() ? ` (${sanitizeDisplayText(p['reason'].trim())})` : '';
-      return `  ${id} [${state}]${tier}${reason}`;
-    }).join('\n')}\n`);
+    ctx.write(`Plugins (${list.length}):\n${list.map((p) => `  ${pluginLine(p)}`).join('\n')}\n`);
     return;
   }
   if (sub === 'reload' || sub === 'unload') {

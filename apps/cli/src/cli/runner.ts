@@ -5,7 +5,6 @@ import { takeKeyboard } from '../tui/typed-ahead.ts';
 import {
   CLI_VERSION,
   emitUsageError,
-  formatCliHelpText,
   generateShellCompletion,
   parseCliArgs,
   resolveGoodVibesV4HomeFast,
@@ -31,6 +30,7 @@ async function handleEarlyCliCommandsLazy(input: {
   }
 
   if (parsed.command === 'help') {
+    const { formatCliHelpText } = await import('./help-texts.ts');
     out(formatCliHelpText(parsed));
     return { kind: 'exit', exitCode: 0 };
   }
@@ -44,7 +44,7 @@ async function handleEarlyCliCommandsLazy(input: {
     return {
       kind: 'exit',
       exitCode: emitUsageError(
-        '--port and --hostname are only valid with `goodvibes daemon`, `goodvibes web`, `goodvibes relay`, or offline `--intake-status`/`--intake-cancel`.',
+        '--port and --hostname go only with `goodvibes serve`, `goodvibes web` and `goodvibes relay serve`, and with `goodvibes run` for --intake-status and --intake-cancel.',
         parsed.output,
         out,
         errOut,
@@ -61,7 +61,7 @@ async function handleEarlyCliCommandsLazy(input: {
     return {
       kind: 'exit',
       exitCode: emitUsageError(
-        `-c / --config is not supported for \`goodvibes ${parsed.command}\` (only interactive TUI, \`run\`, and \`acp\`).`,
+        `-c and --config go only with the terminal app, \`goodvibes run\` and \`goodvibes acp\`, not with \`goodvibes ${parsed.command}\`.`,
         parsed.output,
         out,
         errOut,
@@ -171,7 +171,7 @@ async function handleEarlyCliCommandsLazy(input: {
         agentPane: parsed.agentPane || route === 'work' || route === 'places',
       };
     } else {
-      out(`GoodVibes deep link target: #/${route || 'chat'}\n`);
+      out(`The link leads to #/${route || 'chat'}. Run in a terminal, this command opens it.\n`);
       return { kind: 'exit', exitCode: 0 };
     }
   }
@@ -245,7 +245,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const tty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
       if (!tty) {
         return emitUsageError(
-          'Interactive TUI requires a TTY (both stdin and stdout). Use `goodvibes run "<prompt>"` (or `-p`) for piped/non-interactive execution.',
+          'The terminal app needs a terminal to read from and to write to. For a script: goodvibes run "<message>"',
           parsed.output,
           out,
           errOut,
@@ -355,6 +355,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         stdin: options.stdin,
         stdinText: options.stdinText,
         isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        isReadByPerson: options.isTty ?? (options.stdout === undefined && process.stdout.isTTY),
         accessible: parsed.accessible,
         noColor: parsed.noColor,
         pickerImpl: options.pickerImpl,

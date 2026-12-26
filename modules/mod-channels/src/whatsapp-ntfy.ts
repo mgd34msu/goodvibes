@@ -10,7 +10,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import type { Sent } from './outgoing.ts';
-import { movedText, refusalOf } from './refusals.ts';
+import { lookedUp, movedText, refusalOf } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -141,6 +141,15 @@ export function normalizeWhatsAppPhone(raw: string): string {
   return raw.trim().replace(/^\+/, '').replace(/[\s()-]+/g, '');
 }
 
+/** The ID that Meta gives a number, which becomes a part of the address messages are sent to. */
+export function whatsAppNumberId(raw: string): string {
+  const id = raw.trim();
+  if (!/^\d{1,32}$/.test(id)) {
+    throw new Error('The ID of your WhatsApp number has only digits. Meta shows it beside the number.');
+  }
+  return id;
+}
+
 export async function sendWhatsAppMessage(params: {
   readonly phoneNumberId: string;
   readonly to: string;
@@ -155,10 +164,7 @@ export async function sendWhatsAppMessage(params: {
     throw new Error('The saved token for WhatsApp is not one (WHATSAPP_ACCESS_TOKEN).');
   }
   const fetchImpl = params.fetchImpl ?? fetch;
-  const phoneId = params.phoneNumberId.trim();
-  if (!/^\d{1,32}$/.test(phoneId)) {
-    throw new Error('The ID of your WhatsApp number has only digits. Meta shows it beside the number.');
-  }
+  const phoneId = whatsAppNumberId(params.phoneNumberId);
   const recipient = params.to.trim();
   const normalizedRecipient = normalizeWhatsAppPhone(recipient);
   if (!recipient || recipient === '*' || !/^\d{5,20}$/.test(normalizedRecipient)) {
@@ -176,7 +182,9 @@ export async function sendWhatsAppMessage(params: {
     type: 'text',
     text: { body: params.text },
   });
-  const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, params.dnsLookupFn, { requireHttps: true }) : undefined;
+  const dest = fetchImpl === fetch
+    ? await lookedUp(resolveSafePublicDestination(url, params.dnsLookupFn, { requireHttps: true, signal: params.stop }), params.stop)
+    : undefined;
   const resp = await requestUntilSilent('WhatsApp', (signal) => (dest
     ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal })
     : fetchImpl(url, { method: 'POST', redirect: 'error', headers, body, signal })), params.stop);
@@ -220,7 +228,7 @@ export async function publishNtfy(params: {
   const requireHttps = Boolean(accessToken);
   const parsed = requireHttps ? assertSafePublicHttpsUrl(params.topicUrl) : assertSafePublicHttpUrl(params.topicUrl);
   const dest = fetchImpl === fetch || params.dnsLookupFn
-    ? await resolveSafePublicDestination(parsed.toString(), params.dnsLookupFn, { requireHttps })
+    ? await lookedUp(resolveSafePublicDestination(parsed.toString(), params.dnsLookupFn, { requireHttps, signal: params.stop }), params.stop)
     : { url: parsed, addresses: [] as readonly string[] };
   const headers: Record<string, string> = {
     'content-type': 'text/plain; charset=utf-8',
@@ -333,7 +341,7 @@ export class NtfySubscriber {
     if (since !== undefined) parsedTopic.searchParams.set('since', String(since));
     const streamUrl = parsedTopic.toString();
     const dest = fetchImpl === fetch || this.options.dnsLookupFn
-      ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps })
+      ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps, signal: this.stopping })
       : { url: parsedTopic, addresses: [] as readonly string[] };
     if (this.stopped || gen !== this.startGen) return null;
     const ac = new AbortController();

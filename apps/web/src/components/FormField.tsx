@@ -22,10 +22,11 @@ export function KeyField(props: {
   /** There is one for the address that is typed. */
   readonly hasKey: boolean;
   readonly isRemovable: boolean;
+  readonly placeholder?: string | undefined;
   readonly help?: string | undefined;
   readonly onChange: (typed: string, isRemoved: boolean) => void;
 }) {
-  const { typed, isRemoved, hasKey, isRemovable, help, onChange } = props;
+  const { typed, isRemoved, hasKey, isRemovable, placeholder = '', help, onChange } = props;
   return (
     <Field label="Key" help={help}>
       <span className="gv-row">
@@ -34,7 +35,7 @@ export function KeyField(props: {
           className="gv-input gv-mono"
           style={{ flex: 1, minWidth: 0 }}
           autoComplete="new-password"
-          placeholder={isRemoved ? 'Removed when you save' : hasKey ? 'Stored' : ''}
+          placeholder={isRemoved ? 'Removed when you save' : hasKey ? 'Stored' : placeholder}
           disabled={isRemoved}
           value={typed}
           onText={(text) => onChange(text, false)}

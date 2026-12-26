@@ -2,7 +2,7 @@
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, relative, sep } from 'node:path';
 import { getSessionInfo, getSessionMessages, listSessions } from '@anthropic-ai/claude-agent-sdk';
-import { titleFrom, type AttachmentRecord } from '@goodvibes/contracts';
+import { titleFrom } from '@goodvibes/contracts';
 import {
   describeTaskList,
   readTaskList,
@@ -10,6 +10,7 @@ import {
   StoredMessages,
   type AddedMessages,
   type KnownPosition,
+  type SentFile,
   type StoredConversation,
   type StoredConversationPage,
 } from '@goodvibes/driver-core';
@@ -273,7 +274,7 @@ const blocksOf = (entry: Fields): readonly Fields[] => {
 const isAside = (entry: Fields): boolean => entry['is_meta'] === true || entry['isCompactSummary'] === true;
 
 /** What the user wrote and attached in an entry of type `user`, which can also come from Claude Code. */
-function fromUser(entry: Fields): { readonly typed: string; readonly attached: readonly AttachmentRecord[]; readonly isStop: boolean } {
+function fromUser(entry: Fields): { readonly typed: string; readonly attached: readonly SentFile[]; readonly isStop: boolean } {
   if (OWN_WRITERS.has(asPlainRecord(entry['origin'])?.['kind'])) return { typed: '', attached: [], isStop: false };
   const blocks = blocksOf(entry);
   const texts = blocks.flatMap((block) => (block['type'] === 'text' ? [String(block['text'] ?? '')] : []));
@@ -356,11 +357,10 @@ export function asTyped(message: string): string {
   return shell ? `!${shell}` : words;
 }
 
-function attachmentIn(block: Fields, id: string): AttachmentRecord | undefined {
+function attachmentIn(block: Fields, id: string): SentFile | undefined {
   if (block['type'] !== 'image' && block['type'] !== 'document') return undefined;
   const source = asPlainRecord(block['source']);
-  const [mimeType, data] = [text(source?.['media_type']), text(source?.['data'])];
-  if (source?.['type'] !== 'base64' || !mimeType || !data) return undefined;
-  const name = text(block['title']) ?? `${block['type'] === 'image' ? 'picture' : 'document'}.${mimeType.split('/')[1] ?? 'bin'}`;
-  return storedAttachment(id, name, mimeType, data);
+  const [mimeType = '', data = ''] = source?.['type'] === 'base64' ? [text(source['media_type']), text(source['data'])] : [];
+  const kind = block['type'] === 'image' ? 'picture' : 'document';
+  return storedAttachment(id, text(block['title']) ?? (mimeType ? `${kind}.${mimeType.split('/')[1] ?? 'bin'}` : kind), mimeType, data);
 }

@@ -110,13 +110,13 @@ const StoredOidcConfigSchema = z.object({
   issuerUrl: z.string().trim().min(1).max(2048),
   clientId: z.string().trim().min(1).max(512),
   redirectUri: z.string().trim().min(1).max(2048),
-  scopes: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
+  scopes: z.array(z.string().trim().min(1).max(128)).optional(),
   roleClaim: z.string().trim().min(1).max(128).optional(),
   roleMapping: z.record(z.string().trim().min(1).max(256), UserWorkspaceRoleSchema).optional(),
   defaultRole: UserWorkspaceRoleSchema.optional(),
-  workspaceIds: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
-  allowedEmails: z.array(z.string().trim().min(1).max(320)).max(256).optional(),
-  allowedEmailDomains: z.array(z.string().trim().min(1).max(255)).max(128).optional(),
+  workspaceIds: z.array(z.string().trim().min(1).max(256)).optional(),
+  allowedEmails: z.array(z.string().trim().min(1).max(320)).optional(),
+  allowedEmailDomains: z.array(z.string().trim().min(1).max(255)).optional(),
   requireEmailVerified: z.boolean().optional(),
   allowInsecureLoopback: z.boolean().optional(),
   clockSkewSeconds: z.number().int().min(0).max(300).optional(),
@@ -191,26 +191,16 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     return out;
   };
 
-  const MAX_STATUS_REVOKED_USERS = 200;
-
-  const listBlockedRevokedUsers = (): {
-    readonly total: number;
-    readonly users: readonly RevokedUserSummary[];
-  } => {
-    const blocked = Object.entries(readRevokedUsers())
-      .filter(([, entry]) => entry.blocked !== false)
-      .map(([userId, entry]): RevokedUserSummary => ({
-        userId,
-        revokedAt: entry.revokedAt,
-        epoch: entry.epoch,
-        ...(entry.reason ? { reason: entry.reason } : {}),
-      }))
-      .sort((a, b) => (b.revokedAt - a.revokedAt) || a.userId.localeCompare(b.userId));
-    return {
-      total: blocked.length,
-      users: blocked.slice(0, MAX_STATUS_REVOKED_USERS),
-    };
-  };
+  /** The one blocked last comes first. */
+  const listBlockedRevokedUsers = (): readonly RevokedUserSummary[] => Object.entries(readRevokedUsers())
+    .filter(([, entry]) => entry.blocked !== false)
+    .map(([userId, entry]): RevokedUserSummary => ({
+      userId,
+      revokedAt: entry.revokedAt,
+      epoch: entry.epoch,
+      ...(entry.reason ? { reason: entry.reason } : {}),
+    }))
+    .sort((a, b) => (b.revokedAt - a.revokedAt) || a.userId.localeCompare(b.userId));
 
   /** Whether the stored client secret was saved for this provider; `former` is the one it was used at until now. */
   const isSecretFor = (issuerUrl: string, former = issuerUrl): boolean =>
@@ -586,8 +576,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
             enabled: false,
             openToAllVerifiedAccounts: false,
             hasClientSecret,
-            revokedUsersCount: revoked.total,
-            ...(canReadRevokedList ? { revokedUsers: revoked.users } : {}),
+            revokedUsersCount: revoked.length,
+            ...(canReadRevokedList ? { revokedUsers: revoked } : {}),
           };
         }
         const openStatus = computeOidcOpenAllowlistStatus(cfg);
@@ -610,8 +600,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(openStatus.warning ? { warning: openStatus.warning } : {}),
           hasClientSecret: hasClientSecret && !problem,
           ...(problem ? { secretProblem: problem } : {}),
-          revokedUsersCount: revoked.total,
-          ...(canReadRevokedList ? { revokedUsers: revoked.users } : {}),
+          revokedUsersCount: revoked.length,
+          ...(canReadRevokedList ? { revokedUsers: revoked } : {}),
         };
       },
     });
@@ -627,13 +617,13 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         redirectUri: z.string().trim().min(1).max(2048),
         clientSecret: z.string().max(1024).optional(),
         clearClientSecret: z.boolean().optional(),
-        scopes: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
+        scopes: z.array(z.string().trim().min(1).max(128)).optional(),
         roleClaim: z.string().trim().min(1).max(128).optional(),
         roleMapping: z.record(z.string().trim().min(1).max(256), UserWorkspaceRoleSchema).optional(),
         defaultRole: UserWorkspaceRoleSchema.optional(),
-        workspaceIds: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
-        allowedEmails: z.array(z.string().trim().min(1).max(320)).max(256).optional(),
-        allowedEmailDomains: z.array(z.string().trim().min(1).max(255)).max(128).optional(),
+        workspaceIds: z.array(z.string().trim().min(1).max(256)).optional(),
+        allowedEmails: z.array(z.string().trim().min(1).max(320)).optional(),
+        allowedEmailDomains: z.array(z.string().trim().min(1).max(255)).optional(),
         requireEmailVerified: z.boolean().optional(),
         allowInsecureLoopback: z.boolean().optional(),
         clockSkewSeconds: z.number().int().min(0).max(300).optional(),
@@ -643,6 +633,12 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         if (caller && !isAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may configure OIDC SSO');
         }
+        const prevCfg = readStoredConfig(daemon.sink);
+        // No form shows these two: they stay as they are while they are not named.
+        const {
+          allowInsecureLoopback = prevCfg?.allowInsecureLoopback,
+          clockSkewSeconds = prevCfg?.clockSkewSeconds,
+        } = p;
         const cfg: StoredOidcConfig = {
           enabled: p.enabled ?? true,
           issuerUrl: p.issuerUrl,
@@ -656,14 +652,13 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(p.allowedEmails !== undefined ? { allowedEmails: p.allowedEmails } : {}),
           ...(p.allowedEmailDomains !== undefined ? { allowedEmailDomains: p.allowedEmailDomains } : {}),
           ...(p.requireEmailVerified !== undefined ? { requireEmailVerified: p.requireEmailVerified } : {}),
-          ...(p.allowInsecureLoopback !== undefined ? { allowInsecureLoopback: p.allowInsecureLoopback } : {}),
-          ...(p.clockSkewSeconds !== undefined ? { clockSkewSeconds: p.clockSkewSeconds } : {}),
+          ...(allowInsecureLoopback !== undefined ? { allowInsecureLoopback } : {}),
+          ...(clockSkewSeconds !== undefined ? { clockSkewSeconds } : {}),
         };
         // Validate URLs & config immediately via constructor
         const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
         new OidcSsoServiceCtor(cfg, { nowFn: daemon.clockNow });
 
-        const prevCfg = readStoredConfig(daemon.sink);
         const stored = daemon.secrets.get(OIDC_CLIENT_SECRET_KEY);
         const typed = p.clientSecret?.trim();
         const isElsewhere = stored !== undefined && !isSecretFor(cfg.issuerUrl, prevCfg?.issuerUrl);

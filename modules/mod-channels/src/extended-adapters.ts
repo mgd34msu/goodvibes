@@ -18,7 +18,7 @@ import {
 import { notAmong, sinceThere } from './arrived.ts';
 import { ircLines, sayOnIrc, type IrcSent, type IrcTransportFn } from './irc.ts';
 import type { Route, Sent } from './outgoing.ts';
-import { movedText, noneSaved, refusalOf, serviceName } from './refusals.ts';
+import { lookedUp, movedText, noneSaved, refusalOf, serviceName } from './refusals.ts';
 
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
 export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];
@@ -457,9 +457,10 @@ async function executePinnedServiceRequest(opts: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<Response> {
   const dest = opts.fetchImpl === fetch || opts.dnsLookupFn
-    ? await resolveSafeServiceDestination(opts.baseUrl, opts.label, {
+    ? await lookedUp(resolveSafeServiceDestination(opts.baseUrl, opts.label, {
         ...(opts.dnsLookupFn ? { dnsLookupFn: opts.dnsLookupFn } : {}),
-      })
+        signal: opts.stop,
+      }), opts.stop)
     : { url: new URL(assertSafeServiceBaseUrl(opts.baseUrl, opts.label)), addresses: [] as readonly string[] };
   if (dest.url.protocol === 'http:') {
     const isPrivateTarget = dest.addresses.length > 0
@@ -615,7 +616,7 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
     service,
     send: async (text, _id, stop, end) => {
       const resolved = !ctx.ircTransport || ctx.dnsLookupFn
-        ? await resolveSafePublicDestination(`https://${parsedIrc.host}:${parsedIrc.port}/`, ctx.dnsLookupFn, { requireHttps: true })
+        ? await lookedUp(resolveSafePublicDestination(`https://${parsedIrc.host}:${parsedIrc.port}/`, ctx.dnsLookupFn, { requireHttps: true, signal: stop }), stop)
         : { addresses: [bareIrcHost] as readonly string[] };
       const lines = ircLines(text, parsedIrc.channel, parsedIrc.nick);
       if (lines.length === 0) throw new Error('There is nothing to say in this message');

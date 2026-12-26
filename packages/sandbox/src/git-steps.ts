@@ -1,0 +1,517 @@
+import {
+  closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync,
+  unlinkSync, writeFileSync, writeSync, type BigIntStats,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { runBackendSyncProbe } from './backends.ts';
+import forArm64 from './git-steps-arm64.so' with { type: 'file' };
+import forX64 from './git-steps-x64.so' with { type: 'file' };
+import { makePipe, openPlace } from './held-folder.ts';
+import { Pace } from './pace.ts';
+import { isPathAtOrInside } from './paths.ts';
+
+/**
+ * Landlock alone knows folders and no names. Where something in a folder is closed, such as `.git` in the top folder of a
+ * repository, a command can't make, rename or delete anything directly in that folder. A Git that switches to another branch
+ * would stop there, halfway.
+ *
+ * So the Gits of a command that change files get a small library (`git-steps.c`). When the system refuses to make, rename or
+ * delete something, it asks here, by a named pipe, because such a command may have no sockets before Linux 7. What is asked
+ * for is done for the names that are open to the command, as with Bubblewrap. The command can ask as well, so nothing is
+ * taken for granted about a question: it can only be about the files of its own repositories, each folder on the way is opened
+ * from the top one without following a link, and what is closed is closed here too.
+ */
+
+/** Which names are closed in a folder that can't be opened to a command as a whole: `later` is a folder that is missing, in which something is. */
+export type ClosedNames = ReadonlyMap<string, 'never' | 'later'>;
+
+/** What a command with Landlock may change: all in the `writable` places, and in the folders that are `held` what isn't closed. */
+export interface LandlockRights {
+  readonly held: ReadonlyMap<string, ClosedNames>;
+  readonly writable: ReadonlySet<string>;
+}
+
+/** What the folder of a command for this is called. */
+export const STEPS = 'steps';
+/** Names that folder to the library. A Git that changes files has it in any case. */
+export const STEPS_VARIABLE = 'GV_STEPS';
+/** The named pipe for the questions. */
+const QUESTIONS = 'ask';
+/** The answers besides the errors of the system. */
+const [DONE, NO] = [0, 255];
+/** No question is longer, so that nothing gets in between. */
+const LONGEST_QUESTION = 4096;
+/** Something stands between any two questions that is in none of them. */
+const BETWEEN = Buffer.from([0, 0]);
+
+/** A handle on the place of a folder. Node has no name for the first one. */
+const PLACE = 0o10000000 | constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
+
+/** Paths are bytes, and need not be text. Here each byte is a letter. */
+const bytesOf = (path: string): Buffer => Buffer.from(path, 'latin1');
+const lettersOf = (path: string): string => Buffer.from(path).toString('latin1');
+/** As everything else names it. */
+const textOf = (letters: string): string => bytesOf(letters).toString();
+
+const statOf = (path: string): BigIntStats | undefined => lstatSync(bytesOf(path), { bigint: true, throwIfNoEntry: false });
+
+const isSame = (a: BigIntStats | undefined, b: BigIntStats | undefined): boolean => a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+
+const errorNumber = (err: unknown): number => {
+  const number = err instanceof Error && 'errno' in err && typeof err.errno === 'number' ? Math.abs(err.errno) : NO;
+  return number > DONE && number < NO ? number : NO;
+};
+
+/** The permissions that new files of GoodVibes don't get. Asking the system for them any other way would take them away for a moment. */
+let ownUmask: number | undefined;
+const umaskHere = (): number => ownUmask ??= Number.parseInt(/^Umask:\s*([0-7]+)/m.exec(readFileSync('/proc/self/status', 'latin1'))?.[1] ?? '22', 8);
+
+/** The top folder of a worktree. */
+interface Top {
+  readonly path: string;
+  readonly letters: string;
+  readonly fd: number;
+  readonly ignoresCase: boolean;
+  /** The folder of its repository. */
+  readonly real: string;
+}
+
+/** Where a command may change something: a folder that is open, and the name in it. */
+interface Place {
+  readonly at: string;
+  readonly path: string;
+  readonly top: Top;
+  readonly close: () => void;
+}
+
+/** These make, rename or delete files that are checked out. */
+const CHANGES_FILES: ReadonlySet<string> = new Set([
+  'am', 'apply', 'bisect', 'checkout', 'checkout-index', 'cherry-pick', 'clean', 'merge', 'mergetool', 'mv', 'pull', 'read-tree', 'rebase', 'reset', 'restore', 'revert', 'rm', 'stash', 'switch',
+  'worktree',
+]);
+
+/** By other names for the same, which the library doesn't stand before. */
+const PAST_IT = new Set(['openat', 'openat64', '__openat_2', '__openat64_2', 'creat', 'creat64', 'unlinkat', 'mkdirat', 'symlinkat', 'renameat', 'renameat2', 'syscall', 'posix_spawn', 'posix_spawnp']);
+
+/** Files that Git makes in the top folder for a program of the person that joins two versions, and deletes after it. */
+const FOR_MERGE_PROGRAMS = /^\.merge_file_\w{6}$/;
+
+/** What a program for Linux takes from its libraries. Null if it doesn't say. */
+function takenBy(fd: number): readonly string[] | null {
+  const read = (from: number, length: number): Buffer => {
+    const part = Buffer.alloc(length);
+    if (readSync(fd, part, 0, length, from) !== length) throw new Error('it ends too early');
+    return part;
+  };
+  const size = fstatSync(fd).size;
+  const head = read(0, 64);
+  // Only the kinds with 64 bits and the lowest byte first are of use here.
+  if (head.readUInt32BE(0) !== 0x7f454c46 || head[4] !== 2 || head[5] !== 1) return null;
+  const [from, each, count] = [Number(head.readBigUInt64LE(40)), head.readUInt16LE(58), head.readUInt16LE(60)];
+  if (each !== 64 || count === 0) return null;
+  const sections = read(from, each * count);
+  const section = (i: number): Buffer => sections.subarray(i * each, (i + 1) * each);
+  const piece = (header: Buffer): Buffer => {
+    const length = Number(header.readBigUInt64LE(32));
+    if (length > size) throw new Error('it is broken');
+    return read(Number(header.readBigUInt64LE(24)), length);
+  };
+  for (let i = 0; i < count; i += 1) {
+    const header = section(i);
+    if (header.readUInt32LE(4) !== 11) continue;
+    const [symbols, names] = [piece(header), piece(section(header.readUInt32LE(40)))];
+    const taken: string[] = [];
+    for (let at = 24; at + 24 <= symbols.length; at += 24) {
+      const start = symbols.readUInt32LE(at);
+      // Those that belong to no part of the program itself come from elsewhere.
+      if (symbols.readUInt16LE(at + 6) === 0) taken.push(names.toString('latin1', start, names.indexOf(0, start)));
+    }
+    return taken;
+  }
+  return null;
+}
+
+/** Whether a program changes files only in ways that the library stands before, for each that has been looked at. */
+const looked = new Map<string, boolean>();
+
+function canBeHelped(program: string): boolean {
+  const fd = openSync(program, constants.O_RDONLY);
+  try {
+    const { dev, ino, size, mtimeNs } = fstatSync(fd, { bigint: true });
+    const key = `${dev}:${ino}:${size}:${mtimeNs}`;
+    let answer = looked.get(key);
+    if (answer === undefined) {
+      const taken = takenBy(fd);
+      looked.set(key, answer = taken !== null && taken.includes('unlink') && !taken.some((name) => PAST_IT.has(name)));
+    }
+    return answer;
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Puts the library into the first of these folders that it can be loaded from: no program may be started from some drives, and
+ * its path can't have certain letters. Null if there is none.
+ */
+export function writeStepsLibrary(folders: readonly string[]): string | null {
+  const library = process.platform !== 'linux' ? undefined : process.arch === 'x64' ? forX64 : process.arch === 'arm64' ? forArm64 : undefined;
+  if (library === undefined) return null;
+  for (const folder of folders) {
+    const path = join(folder, 'git-steps.so');
+    if (/[\s:$]/.test(path)) continue;
+    try {
+      // In a compiled GoodVibes it lies in the program itself.
+      writeFileSync(path, readFileSync(library), { mode: 0o600 });
+      const shown = runBackendSyncProbe(['env', `LD_PRELOAD=${path}`, 'cat', '/proc/self/maps'], { stdout: 'pipe', stderr: 'ignore' }).stdout;
+      if (Buffer.from(shown).includes(path)) return path;
+    } catch {
+      // The next one.
+    }
+  }
+  return null;
+}
+
+/** The questions of the Gits of one command. */
+export class GitSteps {
+  /** With the pipes for questions and answers. The command can do with it what it wants. */
+  readonly folder: string;
+  /** What the Gits load. Null if they can't. */
+  library: string | null = null;
+  private here: number | undefined;
+  private rights: LandlockRights = { held: new Map(), writable: new Set() };
+  private tops: readonly Top[] | undefined;
+  /** Folders that were made here: nothing in them is open to the command yet. */
+  private readonly made = new Map<string, BigIntStats>();
+  /** The second names of new files that a Git has not opened yet, by the name of the question. */
+  private readonly seconds = new Map<string, { readonly at: string; readonly file: BigIntStats }>();
+  /** The files for merge programs, which lie elsewhere, by the path of the link that leads there. */
+  private readonly linked = new Map<string, { readonly at: string; readonly by: number }>();
+  private readonly notes = new Set<string>();
+  private stop: (() => void) | undefined;
+
+  /** `real` is the folder of a repository, and `top` one with its files. */
+  constructor(dir: string, private readonly repositories: readonly { readonly real: string; readonly top: string }[]) {
+    this.folder = join(dir, STEPS);
+    mkdirSync(this.folder, { mode: 0o700 });
+  }
+
+  begin(library: string | null): void {
+    this.library = library;
+    if (library === null) return;
+    this.here = openSync(this.folder, PLACE);
+    const questions = join(this.folder, QUESTIONS);
+    // Never one that another command has had: what is left of that could still have it open.
+    makePipe(questions);
+    // Open at both ends, so that it goes on when the last Git has ended.
+    const fd = openSync(questions, constants.O_RDWR | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const reader = Bun.file(fd).stream().getReader();
+    let isOver = false;
+    const listen = async (): Promise<void> => {
+      const pace = new Pace();
+      let rest = Buffer.alloc(0);
+      while (!isOver) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        rest = Buffer.concat([rest, value]);
+        for (let cut = rest.indexOf(BETWEEN); cut >= 0 && !isOver; cut = rest.indexOf(BETWEEN)) {
+          // One that isn't as it should be can leave another zero here.
+          if (cut > 0) this.answer(rest.toString('latin1', rest[0] === 0 ? 1 : 0, cut).split('\0'));
+          rest = rest.subarray(cut + BETWEEN.length);
+          if (pace.isDue()) await pace.rest();
+        }
+        // That is no question.
+        if (rest.length > LONGEST_QUESTION) rest = rest.subarray(-1);
+      }
+    };
+    // Nobody waits for an answer once this end is closed.
+    const listening = listen().catch(() => {}).finally(() => closeSync(fd));
+    this.stop = () => {
+      isOver = true;
+      void reader.cancel().catch(() => {}).then(() => listening);
+    };
+  }
+
+  /** What the command may change. Until this is known it gets no help. */
+  setRights(rights: LandlockRights): void {
+    this.rights = rights;
+  }
+
+  /** For the `git` that comes before the real one, where it is about one of the repositories. */
+  toShell(): string {
+    const steps = this.library === null ? "''" : `'${this.folder.replaceAll("'", `'\\''`)}' LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}${this.library}"`;
+    return `  case $gv_name in ${[...CHANGES_FILES].join(' | ')}) export ${STEPS_VARIABLE}=${steps} ;; esac\n`;
+  }
+
+  /**
+   * Whether a Git may go on that was called with this name, in the repository with this folder. It has started, and has
+   * changed nothing yet. Without the library it would stop halfway. `isMarked`: it has the variable, whatever its name is.
+   */
+  mayGoOn(pid: number, name: string, isMarked: boolean, real: string): boolean {
+    if (!isMarked && !CHANGES_FILES.has(name)) return true;
+    if (!this.findTops().some((top) => top.real === real)) return true;
+    const program = `/proc/${pid}/exe`;
+    if (this.library !== null && readFileSync(`/proc/${pid}/maps`).includes(this.library) && canBeHelped(program)) return true;
+    this.notes.add(`git ${name} was not begun, and nothing is changed: in this sandbox, ${readlinkSync(program)} can't make or delete files directly in the top folder of the repository.`);
+    return false;
+  }
+
+  private answer([name = '', what = '', mode = '', umask = '', first = '', second = '']: readonly string[]): void {
+    if (!/^\d{1,10}-\d{1,10}$/.test(name) || this.here === undefined) return;
+    let answer = NO;
+    try {
+      if (this.act(name, what, Number(mode) & 0o777, Number(umask) & 0o777, first, second)) answer = DONE;
+    } catch (err) {
+      answer = errorNumber(err);
+    }
+    try {
+      const fd = openSync(`/proc/self/fd/${this.here}/${name}`, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+      try {
+        if (fstatSync(fd).isFIFO()) writeSync(fd, Uint8Array.of(answer));
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // Nobody waits for it any more.
+    }
+  }
+
+  /** Whether it is done. Throws what the system says. */
+  private act(name: string, what: string, mode: number, umask: number, first: string, second: string): boolean {
+    const places: Place[] = [];
+    const at = (path: string, isNewFolder = false): Place | null => {
+      const place = this.placeOf(path, isNewFolder);
+      if (place) places.push(place);
+      return place;
+    };
+    try {
+      const to = at(what === 'link' || what === 'rename' ? second : first, what === 'folder');
+      if (!to) return false;
+      const path = bytesOf(to.at);
+      switch (what) {
+        case 'file':
+          return this.makeFile(name, to, mode, umask, first);
+        case 'folder':
+          mkdirSync(path, { mode });
+          this.noteFolder(to, umask === umaskHere() ? undefined : mode & ~umask);
+          return true;
+        case 'unlink':
+          if (!this.unlinkLinked(first, to)) unlinkSync(path);
+          return true;
+        case 'rmdir':
+          rmdirSync(path);
+          return true;
+        case 'link':
+          symlinkSync(bytesOf(first), path);
+          return true;
+        case 'rename': {
+          const from = at(first);
+          if (!from) return false;
+          renameSync(bytesOf(from.at), path);
+          for (const [path, folder] of [...this.made]) {
+            if (!isPathAtOrInside(path, from.path)) continue;
+            this.made.delete(path);
+            this.made.set(to.path + path.slice(from.path.length), folder);
+          }
+          return true;
+        }
+        default:
+          return false;
+      }
+    } finally {
+      for (const place of places) place.close();
+    }
+  }
+
+  private noteFolder({ at, path }: Place, mode: number | undefined): void {
+    const fd = openSync(bytesOf(at), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+    try {
+      if (mode !== undefined) fchmodSync(fd, mode);
+      this.made.set(path, fstatSync(fd, { bigint: true }));
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** The folder of a path that is open to the command, opened from the top one on, and what the path is called from there. */
+  private placeOf(path: string, isNewFolder: boolean): Place | null {
+    const top = this.findTops().filter(({ letters }) => path.startsWith(`${letters}/`)).sort((a, b) => b.letters.length - a.letters.length)[0];
+    if (!top) return null;
+    const names = path.slice(top.letters.length + 1).split('/');
+    // In a linked worktree, `.git` is a file that says where its repository is.
+    if (names[0]?.toLowerCase() === '.git' || names.some((name) => name === '' || name === '.' || name === '..')) return null;
+    const last = names.pop() ?? '';
+    let [shown, fd] = [top.path, top.fd];
+    const close = (): void => {
+      if (fd !== top.fd) closeSync(fd);
+    };
+    try {
+      for (const name of names) {
+        const child = join(shown, textOf(name));
+        if ((this.isClosed(shown, name, top) && !this.rights.held.has(child)) || this.isRepository(child)) return close(), null;
+        const next = openSync(bytesOf(`/proc/self/fd/${fd}/${name}`), PLACE);
+        close();
+        [shown, fd] = [child, next];
+      }
+      const kind = this.isClosed(shown, last, top);
+      const own = join(shown, textOf(last));
+      if ((kind && !(kind === 'later' && isNewFolder)) || this.isRepository(own) || !this.mayChangeIn(shown, fd)) return close(), null;
+      return { at: `/proc/self/fd/${fd}/${last}`, path: own, top, close };
+    } catch (err) {
+      close();
+      throw err;
+    }
+  }
+
+  /** Whether a folder is one with something closed in it, one that was made here, or one that the command may change anyway. */
+  private mayChangeIn(folder: string, fd: number): boolean {
+    return this.rights.held.has(folder)
+      || isSame(this.made.get(folder), fstatSync(fd, { bigint: true }))
+      || [...this.rights.writable].some((writable) => isPathAtOrInside(folder, writable));
+  }
+
+  private isClosed(folder: string, name: string, top: Top): 'never' | 'later' | undefined {
+    const names = this.rights.held.get(folder);
+    const text = textOf(name);
+    if (!names || !top.ignoresCase) return names?.get(text);
+    return [...names].find(([closed]) => closed.toLowerCase() === text.toLowerCase())?.[1];
+  }
+
+  /** The folder of a repository is held as well, but it isn't for the files of one. */
+  private isRepository(path: string): boolean {
+    return this.repositories.some(({ real }) => real === path);
+  }
+
+  /** The top folders of the worktrees, where they are held. */
+  private findTops(): readonly Top[] {
+    if (this.tops) return this.tops;
+    const found = new Map<string, string>();
+    for (const { real, top } of this.repositories) {
+      found.set(top, real);
+      try {
+        for (const id of readdirSync(join(real, 'worktrees'))) {
+          const own = join(real, 'worktrees', id);
+          try {
+            found.set(dirname(resolve(own, readFileSync(join(own, 'gitdir'), 'utf8').trimEnd())), real);
+          } catch {
+            // It is no worktree.
+          }
+        }
+      } catch {
+        // There are none.
+      }
+    }
+    return this.tops = [...found].flatMap(([path, real]) => {
+      if (!this.rights.held.has(path)) return [];
+      try {
+        const fd = openPlace(path);
+        const [own, other] = ['.git', '.GIT'].map((name) => statOf(`/proc/self/fd/${fd}/${name}`));
+        return [{ path, letters: lettersOf(path), fd, ignoresCase: isSame(own, other), real }];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  /** Deletes such a link and the file behind it. False if there is none there. */
+  private unlinkLinked(path: string, place: Place): boolean {
+    const linked = this.linked.get(path);
+    this.linked.delete(path);
+    if (!linked || !statOf(place.at)?.isSymbolicLink() || readlinkSync(bytesOf(place.at)) !== linked.at) return false;
+    unlinkSync(bytesOf(place.at));
+    rmSync(linked.at, { force: true });
+    return true;
+  }
+
+  /**
+   * Makes a new file, and gives it a second name where the command may write, on the same drive: it can only open it there.
+   * The library takes that name away again. One that is for another program lies there altogether, and `place` leads to it:
+   * that program opens it by its path.
+   */
+  private makeFile(name: string, place: Place, mode: number, umask: number, path: string): boolean {
+    this.tidyUp();
+    const objects = join(place.top.real, 'objects');
+    const isLinked = FOR_MERGE_PROGRAMS.test(basename(place.path));
+    const own = isLinked ? Buffer.from(join(objects, `tmp_obj_gvm${name}`)) : bytesOf(place.at);
+    const fd = openSync(own, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+    let second = '';
+    try {
+      if (umask !== umaskHere()) fchmodSync(fd, mode & ~umask);
+      const file = fstatSync(fd, { bigint: true });
+      const folder = [objects, ...this.rights.writable].find((path) => {
+        const st = statOf(lettersOf(path));
+        return st?.isDirectory() && st.dev === file.dev;
+      });
+      if (folder === undefined) throw new Error('nothing is open to the command on this drive');
+      // Git deletes one with such a name by itself if it is ever left there.
+      second = join(folder, `tmp_obj_gv${name}`);
+      linkSync(own, second);
+      this.seconds.set(name, { at: second, file });
+      if (!isSame(statOf(lettersOf(second)), file)) throw new Error('something else is there now');
+      symlinkSync(second, `/proc/self/fd/${this.here}/${name}.new`);
+      if (isLinked) {
+        symlinkSync(own, bytesOf(place.at));
+        this.linked.set(path, { at: own.toString(), by: Number.parseInt(name, 10) });
+      }
+      return true;
+    } catch (err) {
+      if (isSame(statOf(own.toString('latin1')), fstatSync(fd, { bigint: true }))) unlinkSync(own);
+      this.takeAway(name);
+      // Git gets the error that it had already.
+      if (second !== '' || !(err instanceof Error && 'errno' in err)) return false;
+      throw err;
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  private takeAway(name: string): void {
+    const second = this.seconds.get(name);
+    this.seconds.delete(name);
+    try {
+      if (second && isSame(statOf(lettersOf(second.at)), second.file)) unlinkSync(second.at);
+    } catch {
+      // It is gone.
+    }
+  }
+
+  /** Second names that a Git has left because it was ended. */
+  private tidyUp(isLast = false): void {
+    for (const name of this.seconds.keys()) {
+      const isLeft = this.here !== undefined && statOf(`/proc/self/fd/${this.here}/${name}.new`) !== undefined;
+      if (!isLeft) this.seconds.delete(name);
+      else if (isLast || !isRunning(Number.parseInt(name, 10))) this.takeAway(name);
+    }
+    for (const [path, { by }] of this.linked) {
+      if (isRunning(by)) continue;
+      try {
+        const place = this.placeOf(path, false);
+        if (place) this.unlinkLinked(path, place);
+        place?.close();
+      } catch {
+        // It is gone.
+      }
+      this.linked.delete(path);
+    }
+  }
+
+  /** Once the command has ended. Returns what the person or the model should know. */
+  finish(): readonly string[] {
+    this.stop?.();
+    this.tidyUp(true);
+    for (const fd of [...(this.tops ?? []).map((top) => top.fd), ...(this.here === undefined ? [] : [this.here])]) closeSync(fd);
+    this.tops = [];
+    this.here = undefined;
+    return [...this.notes];
+  }
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch (err) {
+    return !(err instanceof Error && 'code' in err && err.code === 'ESRCH');
+  }
+}

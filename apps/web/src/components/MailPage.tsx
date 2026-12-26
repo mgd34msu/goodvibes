@@ -23,7 +23,9 @@ import {
   type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
-import { fileAtHand, filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
+import { fileAtHand } from '../lib/file-at-hand.ts';
+import { filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
+import { placeBefore, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
 import { isRead as isKnown, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
@@ -145,7 +147,7 @@ export function MailPage(props: {
 }) {
   const { client, hostId, isConnected, onNotify } = props;
   /** The folder that was chosen last. The one before it is shown until its mails are there. */
-  const [chosen, setChosen] = useState<MailFolder>('inbox');
+  const [chosen, setChosen] = usePlaceState<MailFolder>('mail.folder', 'inbox');
   const [setup, setSetup] = useState<{ readonly accounts: MailAccounts; readonly awaited: readonly AwaitedMail[] }>({
     accounts: { accounts: [] },
     awaited: [],
@@ -269,6 +271,14 @@ export function MailPage(props: {
     open({ kind: 'new' });
     write(unsentMail(hostId, NEW_MAIL) ?? { to: '', subject: '', body: '' });
   };
+  // Without the text, which is read again
+  useKeptPlace('mail.opened', () => (opened?.kind === 'mail' ? { ...opened.mail, body: '' } : opened && NEW_MAIL));
+  useEffect(() => {
+    const before = placeBefore<Mail | typeof NEW_MAIL>('mail.opened');
+    if (!isConnected || !before || opened) return;
+    if (before === NEW_MAIL) newMail();
+    else void showMail(before);
+  }, [isConnected]);
   /**
    * Sent, kept as a draft or discarded: the text goes, and the form if it still shows it. A draft that is not among
    * the drafts any more, or has another text now, is closed with it.

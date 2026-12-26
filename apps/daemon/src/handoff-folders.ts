@@ -1,20 +1,23 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { MAX_HANDOFF_SUBAGENT_DEPTH, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
+import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
+  commitsHere,
   execHardenedGit,
   importGitBundle,
   materializeHandoffWorktree,
   MissingCommitsError,
-  packHandoffRepository,
   removeManagedWorktree,
   removeWorktree,
   resolveGitRepoRoot,
   sanitizeHandoffSlug,
+  setCommitNames,
+  type HandoffWorktreeSource,
+  type PackedHandoffRepository,
   type VcsContainmentOptions,
 } from '@goodvibes/vcs-git';
 import { isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
@@ -59,8 +62,19 @@ const HandoffPlaceSchema = z.object({
 });
 type HandoffPlace = z.infer<typeof HandoffPlaceSchema>;
 
-/** The folders a session and its agents work in, and their files when they travel along. */
-export const HandoffFoldersSchema = z.object({
+export const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
+
+/** A file that goes along with a chat. */
+export const FileOfChatSchema = z.object({ sha256: Sha256Schema, sizeBytes: z.number().int().min(0) });
+export type FileOfChat = z.infer<typeof FileOfChatSchema>;
+
+/** The same with where it lies here. */
+export interface FileHere extends FileOfChat {
+  readonly path: string;
+}
+
+/** The folders a session and its agents work in, and their files when they travel along: `repository` says how. */
+export const foldersSchema = <T extends z.ZodType>(repository: T) => z.object({
   projects: z.record(KeySchema, HandoffProjectSchema),
   worktrees: z.record(KeySchema, z.object({
     repository: KeySchema,
@@ -68,7 +82,7 @@ export const HandoffFoldersSchema = z.object({
     filesSha: ShaSchema,
     stagedSha: ShaSchema.optional(),
   })),
-  repositories: z.record(KeySchema, z.object({ sha256: z.string(), bundleBase64: z.string() })),
+  repositories: z.record(KeySchema, repository),
   sessions: z.record(KeySchema, z.object({
     place: HandoffPlaceSchema,
     attached: z.array(z.object({ place: HandoffPlaceSchema, readOnly: z.boolean().optional() })),
@@ -82,7 +96,35 @@ export const HandoffFoldersSchema = z.object({
     })),
   })),
 });
+
+/** Each bundle is a file that goes along. The later ones only hold what the ones before it lack. */
+export const HandoffFoldersSchema = foldersSchema(z.object({ bundles: z.array(FileOfChatSchema) }));
 export type HandoffFolders = z.infer<typeof HandoffFoldersSchema>;
+
+/** What a computer that is to take a chat in is asked before anything is packed for it. */
+export const PrepareSchema = z.object({
+  projects: z.record(KeySchema, HandoffProjectSchema),
+  /** Those a session works in; the others are only folders beside them. */
+  sessionProjects: z.array(KeySchema),
+  /** The one of the chat itself. */
+  rootProject: KeySchema,
+  targetProjectId: KeySchema.optional(),
+  repositories: z.record(KeySchema, z.object({
+    projects: z.array(KeySchema),
+    /** Commits it may have as well. */
+    commits: z.array(ShaSchema),
+  })),
+});
+export type Prepare = z.infer<typeof PrepareSchema>;
+
+/** By repository. One that is not here is no Git repository on that computer, so nothing of it has to be packed. */
+export const PreparedSchema = z.object({
+  repositories: z.record(KeySchema, z.object({
+    /** Which of the commits are there with all that came before them. Missing when that can't be said. */
+    commits: z.array(ShaSchema).optional(),
+  })),
+});
+export type Prepared = z.infer<typeof PreparedSchema>;
 
 const real = (path: string): string => {
   try { return realpathSync(path); } catch { return resolve(path); }
@@ -104,7 +146,7 @@ function hostedAt(url: string): string | undefined {
 }
 
 type Containment = Pick<Required<VcsContainmentOptions>, 'requireOsContainment'>;
-const containment = (daemon: Pick<DaemonContext, 'policy'>): Containment => ({ requireOsContainment: () => daemon.policy.requiresOsContainment() });
+export const containment = (daemon: Pick<DaemonContext, 'policy'>): Containment => ({ requireOsContainment: () => daemon.policy.requiresOsContainment() });
 
 interface FolderHere {
   readonly repoRoot: string | null;
@@ -157,31 +199,76 @@ export async function findSameProject(daemon: Pick<DaemonContext, 'sink' | 'poli
   return found?.inside === '' ? found.project : undefined;
 }
 
-/** The session and every one below it, as far down as a session can be sent. */
-export function handoffTree(sessions: readonly SessionRecord[], rootId: string): SessionRecord[] {
-  const tree = sessions.filter((s) => s.id === rootId);
-  let above = new Set(tree.map((s) => s.id));
-  for (let depth = 1; depth <= MAX_HANDOFF_SUBAGENT_DEPTH; depth += 1) {
-    const next = sessions.filter((s) => s.parentSessionId !== undefined && above.has(s.parentSessionId) && !tree.some((t) => t.id === s.id));
-    tree.push(...next);
-    above = new Set(next.map((s) => s.id));
+/** The session and every one below it, each after the one it belongs to. */
+export function handoffTree(sessions: readonly SessionRecord[], rootId: string, maxDepth = Infinity): SessionRecord[] {
+  const startedBy = new Map<string, SessionRecord[]>();
+  for (const s of sessions) {
+    if (s.parentSessionId === undefined || s.id === rootId) continue;
+    const others = startedBy.get(s.parentSessionId);
+    if (others) others.push(s);
+    else startedBy.set(s.parentSessionId, [s]);
+  }
+  let above = sessions.filter((s) => s.id === rootId);
+  const tree = [...above];
+  for (let depth = 1; depth <= maxDepth && above.length > 0; depth += 1) {
+    above = above.flatMap((s) => startedBy.get(s.id) ?? []);
+    tree.push(...above);
   }
   return tree;
 }
 
-export interface CollectedHandoffFolders {
-  readonly folders: HandoffFolders;
-  readonly warnings: readonly string[];
-  /** The same for the same folders with the same files. */
-  readonly contentKey: string;
+export interface RepositoryHere {
+  readonly key: string;
+  /** Its Git folder, which all of its worktrees share. */
+  readonly dir: string;
+  readonly worktrees: readonly HandoffWorktreeSource[];
+  /** The projects whose folders are in it. */
+  readonly projects: readonly string[];
 }
 
-/** The folders the sessions work in, with their files, history and checkpoints as far as `maxGitBytes` goes. */
-export async function collectHandoffFolders(
+/** The folders the sessions of a chat work in, before anything of them is packed. */
+export interface DescribedFolders {
+  readonly projects: HandoffFolders['projects'];
+  readonly sessions: HandoffFolders['sessions'];
+  /** Empty when files don't go along. */
+  readonly repositories: readonly RepositoryHere[];
+  readonly warnings: readonly string[];
+}
+
+/** Without the checkpoints that don't travel. */
+export function withPacked<T>(
+  { projects, sessions, repositories }: DescribedFolders,
+  packed: ReadonlyMap<string, PackedHandoffRepository>,
+  sent: Readonly<Record<string, T>>,
+): Omit<HandoffFolders, 'repositories'> & { repositories: Record<string, T> } {
+  const worktrees: HandoffFolders['worktrees'] = {};
+  const travelling = new Set<string>();
+  for (const { key, worktrees: sources } of repositories) {
+    for (const { id, headSha, filesSha, stagedSha, checkpointIds } of packed.get(key)?.worktrees ?? []) {
+      worktrees[id] = { repository: key, filesSha, ...(headSha ? { headSha } : {}), ...(stagedSha ? { stagedSha } : {}) };
+      const kept = new Set(checkpointIds);
+      for (const checkpoint of sources.find((w) => w.id === id)?.checkpoints ?? []) if (kept.has(checkpoint.id)) travelling.add(`${id} ${checkpoint.commitSha}`);
+    }
+  }
+  return {
+    projects,
+    worktrees,
+    repositories: { ...sent },
+    sessions: Object.fromEntries(Object.entries(sessions).map(([id, session]) => [id, {
+      ...session,
+      checkpoints: session.checkpoints.filter(({ place, commitSha }) => travelling.has(`${place.worktree ?? ''} ${commitSha}`)),
+    }])),
+  };
+}
+
+/** Folders that never travel, wherever they are. */
+export const staysBehind = (daemon: Pick<DaemonContext, 'dataDir'>): readonly string[] => [daemon.dataDir, join(homedir(), '.goodvibes')];
+
+export async function describeHandoffFolders(
   daemon: DaemonContext,
   sessions: readonly SessionRecord[],
-  opts: { readonly includeGit: boolean; readonly maxGitBytes: number; readonly cleanText: (text: string) => string },
-): Promise<CollectedHandoffFolders> {
+  opts: { readonly includeGit: boolean },
+): Promise<DescribedFolders> {
   const c = containment(daemon);
   const allProjects = daemon.sink.listProjects();
   const allSessions = daemon.sink.listSessions();
@@ -247,7 +334,7 @@ export async function collectHandoffFolders(
         checkpoints.push({
           place: { ...(holding ?? place), ...(inWorktree !== undefined ? { inWorktree } : {}) },
           commitSha: cp.commitSha,
-          label: opts.cleanText(cp.label),
+          label: cp.label,
           ...(cp.turnId ? { turnId: cp.turnId } : {}),
           ...(cp.groupId ? { groupId: cp.groupId } : {}),
           createdAt: cp.createdAt,
@@ -257,57 +344,27 @@ export async function collectHandoffFolders(
     placed[session.id] = { place, attached, checkpoints };
   }
 
-  const repositories = new Map<string, { readonly key: string; readonly bytes: number; readonly worktrees: Worktree[] }>();
-  for (const worktree of worktrees.values()) {
-    const shared = await execHardenedGit(worktree.top, ['rev-parse', '--path-format=absolute', '--git-common-dir'], c);
-    const at = shared.ok ? real(shared.stdout.trim()) : worktree.top;
-    let repository = repositories.get(at);
-    if (!repository) {
-      const counted = (await execHardenedGit(worktree.top, ['count-objects', '-v'], c)).stdout;
-      const kilobytes = [...counted.matchAll(/^size(?:-pack)?: (\d+)$/gm)].reduce((sum, match) => sum + Number(match[1]), 0);
-      repository = { key: `r${repositories.size}`, bytes: kilobytes * 1024, worktrees: [] };
-      repositories.set(at, repository);
-    }
-    repository.worktrees.push(worktree);
-  }
-
-  const packed: HandoffFolders['repositories'] = {};
-  const packedWorktrees: HandoffFolders['worktrees'] = {};
-  const travelling = new Set<string>();
-  const contents: string[] = [];
-  const tmpDir = join(daemon.dataDir, 'tmp');
-  let left = opts.maxGitBytes;
-  // The small ones first, so that a long history shortens only itself.
-  for (const repository of [...repositories.values()].sort((a, b) => a.bytes - b.bytes)) {
-    const outFile = join(tmpDir, `handoff-export-${randomUUID()}.bundle`);
-    try {
-      const bundle = await packHandoffRepository(
-        repository.worktrees.map((w) => ({ id: w.key, worktree: w.top, checkpoints: w.checkpoints })),
-        { ...c, outFile, maxBytes: left, leaveOut: [daemon.dataDir, join(homedir(), '.goodvibes')] },
-      );
-      left -= bundle.bundleByteLength;
-      packed[repository.key] = { sha256: bundle.bundleSha256, bundleBase64: readFileSync(outFile).toString('base64') };
-      for (const warning of bundle.warnings) warnings.add(warning);
-      for (const { id, headSha, filesSha, stagedSha, checkpointIds, contentKey } of bundle.worktrees) {
-        packedWorktrees[id] = { repository: repository.key, filesSha, ...(headSha ? { headSha } : {}), ...(stagedSha ? { stagedSha } : {}) };
-        for (const checkpointId of checkpointIds) travelling.add(checkpointId);
-        contents.push(`${id} ${contentKey}`);
-      }
-    } finally {
-      rmSync(outFile, { force: true });
+  const usedBy = new Map<string, Set<string>>();
+  for (const { place, attached } of Object.values(placed)) {
+    for (const { worktree, project } of [place, ...attached.map((a) => a.place)]) {
+      if (worktree !== undefined) usedBy.set(worktree, (usedBy.get(worktree) ?? new Set()).add(project));
     }
   }
-  for (const session of sessions) {
-    const own = placed[session.id]!;
-    const kept = new Set(daemon.sink.listCheckpoints(session.id).filter((cp) => travelling.has(`${session.id} ${cp.id}`)).map((cp) => cp.commitSha));
-    own.checkpoints = own.checkpoints.filter((cp) => kept.has(cp.commitSha));
+  const repositories = new Map<string, { readonly key: string; readonly dir: string; readonly worktrees: HandoffWorktreeSource[]; projects: string[] }>();
+  for (const { key, top, checkpoints } of worktrees.values()) {
+    const shared = await execHardenedGit(top, ['rev-parse', '--path-format=absolute', '--git-common-dir'], c);
+    const dir = shared.ok ? real(shared.stdout.trim()) : top;
+    const repository = repositories.get(dir) ?? { key: `r${repositories.size}`, dir, worktrees: [], projects: [] };
+    repositories.set(dir, repository);
+    repository.worktrees.push({ id: key, worktree: top, checkpoints });
+    repository.projects = [...new Set([...repository.projects, ...usedBy.get(key) ?? []])];
   }
 
-  const about = Object.fromEntries([...projects.values()].map(({ key, about: project }) => [key, project]));
   return {
-    folders: { projects: about, worktrees: packedWorktrees, repositories: packed, sessions: placed },
+    projects: Object.fromEntries([...projects.values()].map(({ key, about }) => [key, about])),
+    sessions: placed,
+    repositories: [...repositories.values()],
     warnings: [...warnings],
-    contentKey: JSON.stringify([about, placed, contents.sort()]),
   };
 }
 
@@ -421,9 +478,7 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
   // Git that is stopped while it makes the folder takes the folder away again, but not the branch.
   await execHardenedGit(repoRoot, ['branch', '-D', branchName], c).catch(() => {});
   const refs = await execHardenedGit(repoRoot, ['for-each-ref', '--format=%(refname)', `refs/goodvibes/handoff/${slug}/`], c).catch(() => undefined);
-  for (const refName of refs?.ok ? refs.stdout.split('\n').filter(Boolean) : []) {
-    await execHardenedGit(repoRoot, ['update-ref', '-d', '--', refName], c).catch(() => {});
-  }
+  await setCommitNames(repoRoot, refs?.ok ? refs.stdout.split('\n').flatMap((name) => (name ? [[name, undefined] as const] : [])) : [], c).catch(() => {});
 }
 
 /** Removes what was made for sessions that never arrived because GoodVibes ended in the middle. */
@@ -463,6 +518,58 @@ export interface ArrivedHandoffFolders {
   readonly undo: () => Promise<void>;
 }
 
+/** For both sides: what is sent of the history begins after commits the other computer doesn't have. */
+export const lacksCommits = (project: string): Error => new Error(
+  `"${project}" on the other computer lacks commits this session is based on, and not all of its history could be sent along. Fetch them there, then send the session again.`,
+);
+
+/** Where the folders that are asked for are here. An error names those that aren't. */
+async function foldersHere(
+  daemon: DaemonContext,
+  { projects, sessionProjects, rootProject }: Pick<Prepare, 'projects' | 'sessionProjects' | 'rootProject'>,
+  opts: {
+    /** The project picked for the session itself. */
+    readonly picked?: ProjectRecord | undefined;
+    readonly caller: AuthPrincipal | undefined;
+  },
+): Promise<ReadonlyMap<string, LocalFolder>> {
+  const find = createFolderFinder(daemon, opts.caller);
+  const local = new Map<string, LocalFolder>();
+  const missing: string[] = [];
+  for (const [key, project] of Object.entries(projects)) {
+    const at = key === rootProject && opts.picked
+      ? { ...await lookAt(opts.picked.path, containment(daemon)), project: opts.picked, path: opts.picked.path, inside: '' }
+      : await find(project, sessionProjects.includes(key) ? 'project' : 'folder');
+    if (at) local.set(key, at);
+    else missing.push(`"${project.name}"`);
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `The other computer has no project ${missing.join(' or ')}. Open ${missing.length === 1 ? 'its folder' : 'their folders'} in GoodVibes there, then send the session again.`,
+    );
+  }
+  return local;
+}
+
+/** What of a chat that is to come is here already. */
+export async function prepareForChat(
+  daemon: DaemonContext,
+  asked: Prepare,
+  opts: { readonly picked?: ProjectRecord | undefined; readonly caller: AuthPrincipal | undefined },
+): Promise<Prepared> {
+  const local = await foldersHere(daemon, asked, opts);
+  const repositories: Prepared['repositories'] = {};
+  for (const [key, { projects, commits }] of Object.entries(asked.repositories)) {
+    const roots = new Set(projects.flatMap((project) => local.get(project)?.repoRoot ?? []));
+    if (roots.size === 0) continue;
+    let known: readonly string[] | undefined = commits;
+    // It can be more than one here. Then each of them needs all that one lacks.
+    for (const root of roots) known &&= await commitsHere(root, known, containment(daemon));
+    repositories[key] = known ? { commits: [...known] } : {};
+  }
+  return { repositories };
+}
+
 /** Finds the folders of the sessions here and makes a worktree for each one whose files came along. */
 export async function arriveHandoffFolders(
   daemon: DaemonContext,
@@ -473,30 +580,23 @@ export async function arriveHandoffFolders(
     /** The project picked for the session itself. */
     readonly rootProject?: ProjectRecord | undefined;
     readonly caller: AuthPrincipal | undefined;
+    /** Where the files that came along are. */
+    readonly fileOf: (sha256: string) => string;
+    readonly signal?: AbortSignal | undefined;
   },
 ): Promise<ArrivedHandoffFolders> {
-  const c = containment(daemon);
-  const find = createFolderFinder(daemon, opts.caller);
+  const c = { ...containment(daemon), signal: opts.signal };
   const rootPlace = sent.sessions[opts.rootSessionId]?.place;
   if (!rootPlace) throw new Error('The session that was sent has no folder.');
-  const sessionProjects = new Set(Object.values(sent.sessions).map((s) => s.place.project));
-  const local = new Map<string, LocalFolder>();
-  const missing: string[] = [];
-  for (const [key, project] of Object.entries(sent.projects)) {
-    const at = key === rootPlace.project && opts.rootProject
-      ? { ...await lookAt(opts.rootProject.path, c), project: opts.rootProject, path: opts.rootProject.path, inside: '' }
-      : await find(project, sessionProjects.has(key) ? 'project' : 'folder');
-    if (at) local.set(key, at);
-    else missing.push(`"${project.name}"`);
-  }
-  if (missing.length > 0) {
-    throw new Error(
-      `The other computer has no project ${missing.join(' or ')}. Open ${missing.length === 1 ? 'its folder' : 'their folders'} in GoodVibes there, then send the session again.`,
-    );
-  }
+  const local = await foldersHere(daemon, {
+    projects: sent.projects,
+    sessionProjects: Object.values(sent.sessions).map((s) => s.place.project),
+    rootProject: rootPlace.project,
+  }, { picked: opts.rootProject, caller: opts.caller });
 
   const warnings = new Set<string>();
-  const refs: { readonly repoRoot: string; readonly refName: string }[] = [];
+  /** The names the bundles brought along, by repository. */
+  const refs = new Map<string, string[]>();
   const made = new Map<string, { readonly worktreePath: string; readonly branchName: string }>();
   const madeKey = (worktree: string, repoRoot: string): string => `${worktree} ${repoRoot}`;
   const making: ArrivingWorktree[] = [];
@@ -507,36 +607,30 @@ export async function arriveHandoffFolders(
     made.clear();
   };
 
-  const tmpDir = join(daemon.dataDir, 'tmp');
   const places = Object.values(sent.sessions).flatMap((s) => [s.place, ...s.attached.map((a) => a.place)]);
   const imported = new Set<string>();
   try {
     for (const place of places) {
       if (!place.worktree) continue;
-      const worktree = sent.worktrees[place.worktree];
-      const repository = worktree && sent.repositories[worktree.repository];
-      const here = local.get(place.project)!;
-      if (!worktree || !repository) throw new Error('The files of the session did not arrive as a whole.');
+      const here = local.get(place.project);
+      if (!here) throw new Error('The session did not arrive as a whole.');
       if (!here.repoRoot) {
         warnings.add(`"${sent.projects[place.project]!.name}" is not a Git repository on the computer the session moved to, so its files did not travel: the session works with the ones on that computer.`);
         continue;
       }
+      const worktree = sent.worktrees[place.worktree];
+      const repository = worktree && sent.repositories[worktree.repository];
+      if (!worktree || !repository) throw new Error('The files of the session did not arrive as a whole.');
       if (made.has(madeKey(place.worktree, here.repoRoot))) continue;
       const slug = sanitizeHandoffSlug(`${opts.handoffId.slice(0, 30)}-${made.size}-${randomBytes(3).toString('hex')}`);
       making.push({ repoRoot: here.repoRoot, slug });
       setArriving(daemon, (all) => [...all, making.at(-1)!]);
       if (!imported.has(madeKey(worktree.repository, here.repoRoot))) {
-        mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-        const file = join(tmpDir, `handoff-import-${randomUUID()}.bundle`);
-        try {
-          writeFileSync(file, Buffer.from(repository.bundleBase64, 'base64'), { mode: 0o600, flag: 'wx' });
-          const { refs: arrived } = await importGitBundle(here.repoRoot, file, slug, { ...c, expectedSha256: repository.sha256 });
-          for (const { targetRef } of arrived) refs.push({ repoRoot: here.repoRoot, refName: targetRef });
-        } catch (err) {
-          if (!(err instanceof MissingCommitsError)) throw err;
-          throw new Error(`"${sent.projects[place.project]!.name}" on the other computer lacks commits this session is based on, and its history is too large to send along. Fetch them there, then send the session again.`);
-        } finally {
-          rmSync(file, { force: true });
+        for (const { sha256 } of repository.bundles) {
+          const { refs: arrived } = await importGitBundle(here.repoRoot, opts.fileOf(sha256), slug, { ...c, expectedSha256: sha256 }).catch((err: unknown) => {
+            throw err instanceof MissingCommitsError ? lacksCommits(sent.projects[place.project]!.name) : err;
+          });
+          refs.set(here.repoRoot, [...refs.get(here.repoRoot) ?? [], ...arrived.map(({ targetRef }) => targetRef)]);
         }
         imported.add(madeKey(worktree.repository, here.repoRoot));
       }
@@ -573,8 +667,8 @@ export async function arriveHandoffFolders(
     warnings: [...warnings],
     arrived: () => setArriving(daemon, (all) => all.filter((arriving) => !isMine(arriving))),
     settle: async () => {
-      for (const { repoRoot, refName } of refs) {
-        await execHardenedGit(repoRoot, ['update-ref', '-d', '--', refName], c).catch(() => {});
+      for (const [repoRoot, names] of refs) {
+        await setCommitNames(repoRoot, names.map((name) => [name, undefined] as const), containment(daemon)).catch(() => {});
       }
     },
     undo,

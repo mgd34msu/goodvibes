@@ -27,7 +27,7 @@ export function SpeechServices({ client, call, services, onNotify, onSaved }: Pi
       <div key={id} className="gv-dest-stack" style={{ gap: 8 }}>
         <div className="gv-row-between">
           <span><strong>{name}</strong> {speechServiceDoes(service)}</span>
-          <span className="gv-row">
+          <span className="gv-row" style={{ flexShrink: 0 }}>
             <span className={`gv-pill ${available ? 'gv-pill-ok' : ''}`}>{speechServiceStands(service)}</span>
             {needs.length > 0 && (
               <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`${available ? 'Change' : 'Set up'} ${name}`} onClick={() => setOpenId(isOpen ? undefined : id)}>

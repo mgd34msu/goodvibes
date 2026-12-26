@@ -21,6 +21,7 @@ import { CI_WATCH_NODE_PREFIX, joinCommandLine, splitCommandLine } from '@goodvi
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -213,7 +214,7 @@ export function AutomationView(props: {
 }) {
   const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
-  const [tab, setTab] = useState<AutomationSubTab>(initialTab ?? 'workflows');
+  const [tab, setTab] = usePlaceState<AutomationSubTab>('automation', initialTab ?? 'workflows');
   /** The tab that found its part of GoodVibes switched off, where it isn't one of the readings. */
   const [offTab, setOffTab] = useState<AutomationSubTab>();
   const { readings, read } = useReadings(client);
@@ -224,7 +225,7 @@ export function AutomationView(props: {
   const [wfId, setWfId] = useState('');
   const [wfName, setWfName] = useState('');
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
-  const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
+  const [wfSteps, setWfSteps] = usePlaceState<WorkflowDraftStep[]>('typed.workflow.steps', () => [createDraftStep(1)]);
   const wfRows = useRowKeys(wfSteps.length);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, tab === 'workflows');
 

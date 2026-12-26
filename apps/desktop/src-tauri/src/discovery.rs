@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::routes::validate_external_url;
@@ -250,7 +251,7 @@ pub struct HomeHolder {
     /// "starting", "copying", "waiting", "running" or "ending". A command, or a service older than
     /// this, says nothing.
     pub service: Option<String>,
-    /// For "waiting": for what, as a sentence.
+    /// For "waiting", and for "ending" while it still works: for what it waits, as a sentence.
     pub why: Option<String>,
     /// For "waiting": "without-secrets" when it can also start without the stored passwords and API
     /// keys, which it can't open.
@@ -274,7 +275,9 @@ impl HomeHolder {
             Some("starting" | "waiting") => format!("GoodVibes is starting{which}…"),
             Some("copying") => "Keeping a copy of your data before the update…".to_string(),
             Some("ending") => {
-                format!("GoodVibes{which} is ending. Waiting until it has stored everything…")
+                let why = self.why.as_deref();
+                let why = why.unwrap_or("Waiting until it has stored everything…");
+                format!("GoodVibes{which} is ending. {why}")
             }
             Some(_) => format!(
                 "GoodVibes{which} is running, but has not answered yet. Waiting for it…"
@@ -286,16 +289,20 @@ impl HomeHolder {
     }
 }
 
+fn claim_in(data_dir: &Path) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(data_dir.join("owner.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn claimed_by(claim: &serde_json::Value) -> Option<u32> {
+    claim["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok())
+}
+
 /// Whoever has the data folder keeps a lock on `owner.writer.sqlite`, which the system takes back
 /// when that process ends, and says in `owner.json` what it is.
 pub fn home_holder(data_dir: &Path) -> Option<HomeHolder> {
-    let claim = fs::read_to_string(data_dir.join("owner.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-    let claimed_pid = claim
-        .as_ref()
-        .and_then(|c| c["pid"].as_u64())
-        .and_then(|pid| u32::try_from(pid).ok());
+    let claim = claim_in(data_dir);
+    let claimed_pid = claim.as_ref().and_then(claimed_by);
     #[cfg(unix)]
     let pid = write_lock_holder(&data_dir.join("owner.writer.sqlite"))?;
     #[cfg(not(unix))]
@@ -384,6 +391,12 @@ pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, St
             "Refusing stale or foreign daemon.json PID {}",
             parsed.pid
         ));
+    }
+    // It still answers while another machine takes over its chats, and is gone a moment later.
+    if claim_in(data_dir)
+        .is_some_and(|claim| claimed_by(&claim) == Some(parsed.pid) && claim["service"] == "ending")
+    {
+        return Err(format!("The local daemon (process {}) is ending", parsed.pid));
     }
     if parsed.port == 0 {
         return Err("Refusing port 0 in daemon.json".to_string());
@@ -682,10 +695,23 @@ pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, Stri
     )
 }
 
+/// The process of the service a window was on last.
+static LAST_SERVICE: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) fn discover_daemon_blocking() -> Result<DaemonDiscovery, String> {
     let disc = resolve_daemon_discovery(&resolve_v4_home())?;
     if !is_daemon_reachable(&disc) {
         return Err(format!("Local daemon on {}:{} is not reachable yet", disc.host, disc.port));
     }
+    LAST_SERVICE.store(disc.pid, Ordering::Relaxed);
     Ok(disc)
+}
+
+/// Whether the service starts again although nobody has the data folder now: after an update the
+/// one before stays until the new one runs, where no service manager starts it.
+pub(crate) fn is_started_again() -> bool {
+    match LAST_SERVICE.load(Ordering::Relaxed) {
+        0 => false,
+        pid => is_daemon_pid_alive(pid),
+    }
 }

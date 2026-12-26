@@ -2,6 +2,7 @@
 import { useState, type FormEvent } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import { POLICY_DECISIONS, emailsOf, policyLine, type AccessPolicy, type CloudflarePart, type PolicyDecision } from '../lib/cloudflare.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { CloudflareList, useCloudflareRead } from './CloudflareList.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -19,9 +20,9 @@ const NO_APP = { name: '', domain: '' };
 
 export function CloudflareAccess(part: InAccount) {
   const { call, act, isOff, accountId } = part;
-  const list = useCloudflareRead<AccessApp>(part,'cloudflare.access.apps.list', { accountId }, ({ apps }: { readonly apps: readonly AccessApp[] }) => apps);
-  const [open, setOpen] = useState<string>();
-  const [typed, setTyped] = useState<{ readonly appId?: string; readonly name: string; readonly domain: string }>(NO_APP);
+  const list = useCloudflareRead<AccessApp>(part, 'cloudflare.access.apps.list', { accountId }, ({ apps }: { readonly apps: readonly AccessApp[] }) => apps);
+  const [open, setOpen] = usePlaceState<string | undefined>('cloudflare.app', undefined);
+  const [typed, setTyped] = usePlaceState<{ readonly appId?: string; readonly name: string; readonly domain: string }>('typed.cloudflare.app', NO_APP);
   const [leaving, setLeaving] = useState<AccessApp>();
   const { appId } = typed;
   const name = typed.name.trim();
@@ -118,8 +119,8 @@ const split = (emails: string): readonly string[] => emails.split(/[,\s]+/).filt
 
 function Policies({ client, call, act, isOff, changes, accountId, app }: InAccount & { readonly app: AccessApp }) {
   const place = { accountId, appId: app.id };
-  const list = useCloudflareRead<AccessPolicy>({ client, changes },'cloudflare.access.policies.list', place, ({ policies }: { readonly policies: readonly AccessPolicy[] }) => policies);
-  const [typed, setTyped] = useState(NO_POLICY);
+  const list = useCloudflareRead<AccessPolicy>({ client, changes }, 'cloudflare.access.policies.list', place, ({ policies }: { readonly policies: readonly AccessPolicy[] }) => policies);
+  const [typed, setTyped] = usePlaceState(`typed.cloudflare.policy ${app.id}`, NO_POLICY);
   const [leaving, setLeaving] = useState<AccessPolicy>();
   const { policy: changed } = typed;
   const name = typed.name.trim();

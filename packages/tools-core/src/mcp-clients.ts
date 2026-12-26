@@ -1442,6 +1442,9 @@ export class McpHttpSseClient extends McpClientBase {
     this.begin();
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP server "${this.config.id}" url is empty`);
+    this.sseAbort?.abort();
+    const abort = new AbortController();
+    this.sseAbort = abort;
     const sseDest = await resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
       allowQuery: true,
       preserveTrailingSlash: true,
@@ -1450,15 +1453,16 @@ export class McpHttpSseClient extends McpClientBase {
         : this.fetchImpl !== fetch
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
+      signal: abort.signal,
+    }).catch((err: unknown) => {
+      if (!abort.signal.aborted) throw err;
+      throw new Error(`MCP server "${this.config.id}" stopped during start`);
     });
     if (this.closed) {
       throw new Error(`MCP server "${this.config.id}" stopped during start`);
     }
     const url = sseDest.url.toString();
     this.sseUrl = url;
-    this.sseAbort?.abort();
-    const abort = new AbortController();
-    this.sseAbort = abort;
 
     const openSseStream = async (allowOAuthRetry: boolean): Promise<Response> => {
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
@@ -1693,6 +1697,7 @@ export class McpHttpSseClient extends McpClientBase {
     if (this.closed || !endpoint || !abort || abort.signal.aborted) {
       throw new Error(`MCP server "${this.config.id}" is not started`);
     }
+    const signal = AbortSignal.any([abort.signal, tooLate]);
     const dest = await resolveSafeServiceDestination(endpoint, `MCP server "${this.config.id}" endpoint`, {
       allowQuery: true,
       preserveTrailingSlash: true,
@@ -1701,13 +1706,16 @@ export class McpHttpSseClient extends McpClientBase {
         : this.fetchImpl !== fetch
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
+      signal,
+    }).catch((err: unknown) => {
+      if (!abort.signal.aborted) throw err;
+      throw new Error(`MCP server "${this.config.id}" was stopped before the answer came`);
     });
     if (this.closed || this.sseAbort !== abort || abort.signal.aborted || !this.messageEndpoint) {
       throw new Error(`MCP server "${this.config.id}" was stopped before the answer came`);
     }
     const authTargetUrl = this.resolvePostOAuthTargetUrl();
     const accessTokenAtSend = this.oauthToken?.accessToken;
-    const signal = AbortSignal.any([abort.signal, tooLate]);
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
       headers: mergeMcpProtocolHeaders(this.buildAuthHeaders(authTargetUrl), {
@@ -1894,7 +1902,7 @@ export class McpHttpClient extends McpClientBase {
     return this.standaloneSseStatus;
   }
 
-  private async resolveDestination(): Promise<ResolvedDestination> {
+  private async resolveDestination(signal: AbortSignal): Promise<ResolvedDestination> {
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP server "${this.config.id}" url is empty`);
     return resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
@@ -1905,6 +1913,7 @@ export class McpHttpClient extends McpClientBase {
         : this.fetchImpl !== fetch
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
+      signal,
     });
   }
 
@@ -1990,10 +1999,11 @@ export class McpHttpClient extends McpClientBase {
   }
 
   private async postJsonRpcResponse(responsePayload: Record<string, unknown>): Promise<void> {
-    const resp = await this.sendRenewed(await this.resolveDestination(), (url) => ({
+    const signal = AbortSignal.any([this.lifecycleAbort.signal, this.life.signal]);
+    const resp = await this.sendRenewed(await this.resolveDestination(signal), (url) => ({
       method: 'POST',
       headers: this.buildHeaders(url, undefined, { acceptSse: false }),
-      signal: AbortSignal.any([this.lifecycleAbort.signal, this.life.signal]),
+      signal,
       body: JSON.stringify(responsePayload),
       isOpenEnded: true,
     }));
@@ -2078,7 +2088,7 @@ export class McpHttpClient extends McpClientBase {
       if (retryMs !== undefined) await waitUnlessStopped(retryMs, stopped);
       if (stopped.aborted) throw whyStopped(stopped);
       const from: string = lastEventId;
-      const resp = await this.sendRenewed(await this.resolveDestination(), (url) => ({
+      const resp = await this.sendRenewed(await this.resolveDestination(stopped), (url) => ({
         method: 'GET',
         headers: mergeMcpProtocolHeaders(
           mergeOAuthHeader(this.config.headers, this.oauthToken, url),
@@ -2125,7 +2135,9 @@ export class McpHttpClient extends McpClientBase {
     if (this.closed || this.lifecycleAbort.signal.aborted) {
       throw new Error(`MCP server "${this.config.id}" is stopped`);
     }
-    const dest = await this.resolveDestination().catch((err: unknown) => {
+    const stopped = AbortSignal.any([this.lifecycleAbort.signal, call?.signal ?? this.life.signal]);
+    const dest = await this.resolveDestination(stopped).catch((err: unknown) => {
+      if (stopped.aborted) throw whyStopped(stopped);
       if (this.lastAnswerAt > 0) this.reportUnreachable(`it cannot be reached: ${err instanceof Error ? err.message : String(err)}`, call !== undefined);
       throw err;
     });
@@ -2273,12 +2285,13 @@ export class McpHttpClient extends McpClientBase {
 
   protected async notify(method: string, params: unknown): Promise<void> {
     if (this.closed || this.lifecycleAbort.signal.aborted) return;
-    const dest = await this.resolveDestination();
+    const signal = AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(10_000)]);
+    const dest = await this.resolveDestination(signal);
     if (this.closed || this.lifecycleAbort.signal.aborted) return;
     const resp = await this.sendRenewed(dest, (url) => ({
       method: 'POST',
       headers: this.buildHeaders(url, method, { acceptSse: false }),
-      signal: AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(10_000)]),
+      signal,
       body: JSON.stringify({ jsonrpc: '2.0', method, params }),
     }));
     if (resp.status >= 300 && resp.status < 400) {
@@ -2432,7 +2445,7 @@ export class McpHttpClient extends McpClientBase {
         let resp: Response;
         try {
           const safeLastEventId = sanitizeLastEventIdHeader(lastEventId);
-          resp = await this.sendRenewed(await this.resolveDestination(), (url) => ({
+          resp = await this.sendRenewed(await this.resolveDestination(abort.signal), (url) => ({
             method: 'GET',
             headers: mergeMcpProtocolHeaders(
               mergeOAuthHeader(this.config.headers, this.oauthToken, url),
@@ -2598,7 +2611,8 @@ export class McpHttpClient extends McpClientBase {
       const sessionId = this.mcpSessionId;
       this.mcpSessionId = undefined;
       try {
-        const dest = await this.resolveDestination();
+        const signal = AbortSignal.timeout(5_000);
+        const dest = await this.resolveDestination(signal);
         const url = dest.url.toString();
         const delHeaders = mergeMcpProtocolHeaders(
           mergeOAuthHeader(this.config.headers, this.oauthToken, url),
@@ -2610,7 +2624,7 @@ export class McpHttpClient extends McpClientBase {
         const delResp = await sendMcpHttpRequest(this.fetchImpl, dest, {
           method: 'DELETE',
           headers: delHeaders,
-          signal: AbortSignal.timeout(5_000),
+          signal,
         });
         await cancelResponseBody(delResp);
       } catch {

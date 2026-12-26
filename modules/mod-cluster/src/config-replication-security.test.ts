@@ -852,8 +852,9 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
       });
 
       // listNodes survives corrupt capabilities_json cleanly
-      const listed = coord.listNodes(60_000, 10);
+      const listed = coord.listNodes(60_000);
       expect(listed[0]?.capabilities).toEqual([]);
+      expect(listed).toHaveLength(221);
 
       // routeJob queries WHERE draining = 0 AND last_heartbeat_at >= ? in SQL so >200 stale rows cannot hide online worker!
       const routed = coord.routeJob({ requiredCapabilities: ['gpu'], staleAfterMs: 60_000 });

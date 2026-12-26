@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
   PURCHASE_TOOL,
-  unrefTimer,
   type EventEnvelope,
   type ProjectRecord,
   type SessionRecord,
@@ -20,6 +19,7 @@ import type { TriggerRule } from '@goodvibes/mod-triggers';
 import type { WatcherChange } from '@goodvibes/mod-watchers';
 import {
   createProtectedSourceOwner,
+  piecesToScreen,
   type ExposureTracker,
   type PolicyGate,
 } from '@goodvibes/policy';
@@ -239,7 +239,6 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const screenUntrustedContent: DaemonChannelBridge['screenUntrustedContent'] = async (origin, rawText) => {
-    const trimmed = rawText.slice(0, 39_000);
     const ac = new AbortController();
     const rev = `screen_${++sourceScreeningSeq}`;
     const owner = createProtectedSourceOwner({
@@ -260,12 +259,15 @@ export function createDaemonChannelBridge(deps: {
       declaredSecrets: secretValuesProvider,
     });
     try {
-      const captured = owner.capture([trimmed]);
-      const screened = await owner.screen(captured, { signal: daemonShutdownAbort.signal });
-      if (screened.status === 'settled') return { text: trimmed, held: false };
-      return { text: trimmed, held: true, holdReason: screened.reason };
+      for (const piece of piecesToScreen(rawText)) {
+        const captured = owner.capture([piece]);
+        const screened = await owner.screen(captured, { signal: daemonShutdownAbort.signal });
+        if (screened.status === 'held') return { text: rawText, held: true, holdReason: screened.reason };
+        await owner.release(captured);
+      }
+      return { text: rawText, held: false };
     } catch {
-      return { text: trimmed, held: true, holdReason: 'route-unavailable' };
+      return { text: rawText, held: true, holdReason: 'route-unavailable' };
     } finally {
       await owner.close().catch(() => {});
     }
@@ -1086,7 +1088,7 @@ export function createDaemonChannelBridge(deps: {
     return new Promise<string>((resolveReply, rejectReply) => {
       let settled = false;
       const cleanup = (): void => {
-        clearTimeout(timer);
+        hangWatch.cancel();
         unsub();
         daemonShutdownAbort.signal.removeEventListener('abort', onShutdown);
       };
@@ -1102,17 +1104,23 @@ export function createDaemonChannelBridge(deps: {
         safeCancelTurn();
         rejectReply(new Error('Daemon shutting down'));
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        safeCancelTurn();
-        rejectReply(new Error('Home Assistant turn timed out'));
-      }, 60_000);
-      unrefTimer(timer);
+      const hangWatch = watchForHang({
+        sessionId: sess.id,
+        getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
+        isTurnRunning: (id) => engine.isTurnRunning(id),
+        isPaused: (id) => engine.isCutOffByPause(id),
+        onHang: () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          safeCancelTurn();
+          rejectReply(new Error(`The answer was ${TURN_HUNG}`));
+        },
+      });
       daemonShutdownAbort.signal.addEventListener('abort', onShutdown, { once: true });
       const unsub = sink.subscribe((envelope) => {
         if (settled) return;
+        hangWatch.onEnvelope(envelope);
         if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
         if (envelope.event.type === 'turn.completed') {
           settled = true;

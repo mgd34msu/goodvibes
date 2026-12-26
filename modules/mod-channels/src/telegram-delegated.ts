@@ -85,7 +85,6 @@ export class DurableChannelOffsetStore {
 
 const MAX_DELEGATED_REVIEW_ROWS = 1_000;
 const MAX_DELEGATED_SENDER_CHARS = 128;
-const MAX_DELEGATED_CONTENT_CHARS = 32_768;
 
 export class DelegatedTelegramReviewQueue {
   constructor(private readonly db: Database) {
@@ -103,16 +102,15 @@ export class DelegatedTelegramReviewQueue {
     `);
   }
 
-  enqueue(input: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
+  enqueue({ channelId, content, ...input }: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
     const id = `drev_${randomUUID().slice(0, 10)}`;
     const sender = senderLine(input.sender, MAX_DELEGATED_SENDER_CHARS);
-    const content = input.content.slice(0, MAX_DELEGATED_CONTENT_CHARS);
     const createdAt = Date.now();
     this.db.query(
       "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-    ).run(id, input.channelId, sender, content, createdAt);
+    ).run(id, channelId, sender, content, createdAt);
     this.pruneOverflow();
-    return { id, channelId: input.channelId, sender, content, state: 'pending', createdAt };
+    return { id, channelId, sender, content, state: 'pending', createdAt };
   }
 
   private pruneOverflow(): void {

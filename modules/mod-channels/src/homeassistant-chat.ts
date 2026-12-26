@@ -35,7 +35,6 @@ export interface HomeAssistantSessionEntry {
 const MAX_HA_SESSIONS = 500;
 const MAX_HA_SEEN_MESSAGES = 2_000;
 const MAX_HA_CONVERSATION_ID_LEN = 128;
-const MAX_HA_TURN_TEXT_CHARS = 16_384;
 const CORE_SESSION_ID_PREFIX_RE = /^(?:sess|session)[_:-]/i;
 
 function normalizeHaConversationId(raw?: string): string {
@@ -115,7 +114,7 @@ export class HomeAssistantChatRuntime {
     }
 
     const area = input.area ?? existing?.area;
-    const text = input.text.trim().slice(0, MAX_HA_TURN_TEXT_CHARS);
+    const text = input.text.trim();
     // Refresh Map insertion order on active turns so size-cap eviction removes least-recently-used sessions.
     this.sessions.delete(conversationId);
     this.sessions.set(conversationId, {
@@ -142,11 +141,7 @@ export class HomeAssistantChatRuntime {
       throw err;
     }
 
-    return {
-      conversationId,
-      deduplicated: false,
-      reply: reply.slice(0, MAX_HA_TURN_TEXT_CHARS),
-    };
+    return { conversationId, deduplicated: false, reply };
   }
 
   listSessions(): HomeAssistantSessionEntry[] {

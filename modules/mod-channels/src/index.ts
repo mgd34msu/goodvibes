@@ -3409,7 +3409,7 @@ export function createChannelsModule(
           messageId: z.string().max(128).optional(),
           deviceId: z.string().trim().min(1).max(128),
           area: z.string().max(128).optional(),
-          text: z.string().min(1).max(16_384),
+          text: z.string().min(1),
           inputMode: z.enum(['typed', 'spoken']),
         }),
         handler: async (p) => {

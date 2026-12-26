@@ -46,6 +46,7 @@ export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './error-answers.ts';
 export * from './failed-modules.ts';
+export * from './forge-repositories.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';

@@ -319,7 +319,7 @@ function calls(source: Source): CodeDeletion[] {
         found.push(named(receiver, language));
       }
     } else if (receiver === undefined ? !/::Path=[\w,]*$/.test(before) : receiver === 'File::Path') {
-      const isKey =/[\w>\]]\{\s*$/.test(before) && /^\s*\}/.test(bare.slice(match.index + name.length, match.index + name.length + 50));
+      const isKey = /[\w>\]]\{\s*$/.test(before) && /^\s*\}/.test(bare.slice(match.index + name.length, match.index + name.length + 50));
       if (!isKey && (language === 'perl' || args !== undefined)) deletesGiven(language === 'perl');
     }
   }

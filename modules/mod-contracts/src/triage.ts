@@ -1,3 +1,4 @@
+import { BOARD_SOURCES, heldBackLine, type BoardSource } from '@goodvibes/contracts/board';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
   createProtectedSourceOwner,
@@ -25,7 +26,7 @@ export interface ForgeInboundComment {
 export interface InboundForgeItemInput {
   readonly projectId: string;
   readonly contractId?: string | null | undefined;
-  readonly forge: 'github' | 'gitlab' | 'forgejo' | 'bitbucket' | 'azure-devops' | 'generic';
+  readonly forge: BoardSource;
   readonly kind: 'pr' | 'issue';
   readonly repo: string;
   readonly number: number | string;
@@ -128,29 +129,34 @@ function detectPromptInjection(rawText: string): string | null {
   return null;
 }
 
+interface ScreeningOptions {
+  readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
+  readonly judgmentPort?: JudgmentPort | undefined;
+  readonly declaredSecrets?: (() => readonly string[]) | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 export async function screenForgeUntrustedText(
   origin: string,
   rawText: string,
-  opts?: {
-    readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
-    readonly judgmentPort?: JudgmentPort | undefined;
-    readonly declaredSecrets?: (() => readonly string[]) | undefined;
-    readonly signal?: AbortSignal | undefined;
-  },
+  opts?: ScreeningOptions,
 ): Promise<ScreenedUntrustedTextResult> {
-  const trimmed = rawText.slice(0, MAX_SCREEN_CHARS);
+  // The patterns look at the whole text, so that none of them is cut in two. One that is found holds the text back.
+  const injectionReason = detectPromptInjection(rawText);
+  if (injectionReason) return { text: rawText, held: true, holdReason: injectionReason };
+  const texts: string[] = [];
+  let start = 0;
+  do {
+    const piece = await screenPiece(origin, rawText.slice(start, start + MAX_SCREEN_CHARS), opts);
+    if (piece.held) return { ...piece, text: rawText };
+    texts.push(piece.text);
+    start += MAX_SCREEN_CHARS;
+  } while (start < rawText.length);
+  return { text: texts.join(''), held: false };
+}
 
-  // 1. Deterministic prompt-injection screening always runs first (fail closed).
-  const injectionReason = detectPromptInjection(trimmed);
-  if (injectionReason) {
-    return {
-      text: trimmed,
-      held: true,
-      holdReason: injectionReason,
-    };
-  }
-
-  // 2. If a daemon/caller-supplied screener is injected, run it and fail closed on hold or error.
+/** Checks as much text as the check takes at once. When it fails, the text is held back. */
+async function screenPiece(origin: string, trimmed: string, opts: ScreeningOptions | undefined): Promise<ScreenedUntrustedTextResult> {
   if (opts?.screenUntrustedContent) {
     try {
       const external = await opts.screenUntrustedContent(origin, trimmed);
@@ -174,7 +180,7 @@ export async function screenForgeUntrustedText(
     }
   }
 
-  // 3. Default @goodvibes/policy ProtectedSourceOwner screening (semantic if judgmentPort present, classic otherwise).
+  // Default @goodvibes/policy ProtectedSourceOwner screening (semantic if judgmentPort present, classic otherwise).
   const ac = new AbortController();
   const signal = opts?.signal ?? ac.signal;
   const rev = `triage_${++triageScreenSeq}`;
@@ -279,6 +285,7 @@ export async function triageInboundForgeItem(
 
   const quarantined = quarantineReasons.length > 0;
   const safeKindLabel = input.kind === 'pr' ? 'PR' : 'Issue';
+  const kindName = input.kind === 'pr' ? 'pull request' : 'issue';
   const rawCombinedForLedger = [
     `[${input.forge} ${safeKindLabel}] ${safeRepoForRef}#${safeNumberForRef}`,
     ...(screenedUrl ? [`URL: ${screenedUrl}`] : []),
@@ -294,18 +301,20 @@ export async function triageInboundForgeItem(
     options?.taintLedger?.recordRead(sid, 'forge-triage', sourceRef, rawCombinedForLedger);
   }
 
+  const reasons = quarantineReasons.join('; ');
   const cardTitle = quarantined
-    ? `[QUARANTINED ${safeKindLabel}] ${safeRepoForRef}#${safeNumberForRef}`
-    : `[${safeKindLabel}] ${screenedTitle}`.slice(0, 512);
+    ? `Held back: ${kindName} ${safeRepoForRef}#${safeNumberForRef}`
+    : `[${safeKindLabel}] ${screenedTitle}`;
 
   const cardDescription = quarantined
     ? [
-        `Quarantined inbound ${input.forge} ${safeKindLabel} (${sourceRef}).`,
-        `Reasons: ${quarantineReasons.join(', ')}`,
-        'Raw untrusted payload withheld from automated triage execution; manual owner review required.',
+        `${BOARD_SOURCES[input.forge]}, ${kindName} ${safeRepoForRef}#${safeNumberForRef}.`,
+        heldBackLine(reasons),
+        'Its text is not kept here, so that no agent reads it. Look at it where it comes from.',
+        `The check found it in: ${[...new Set(quarantineReasons.map((reason) => reason.split(/[:[]/, 1)[0]))].join(', ')}.`,
       ].join('\n')
     : [
-        `Source: forge:${input.forge}:${screenedRepo}#${screenedNumber}`,
+        `From: ${BOARD_SOURCES[input.forge]}, ${kindName} ${screenedRepo}#${screenedNumber}`,
         ...(screenedUrl ? [`URL: ${screenedUrl}`] : []),
         `Author: ${screenedAuthor}`,
         ...(screenedLabels.length > 0 ? [`Labels: ${screenedLabels.join(', ')}`] : []),
@@ -331,7 +340,7 @@ export async function triageInboundForgeItem(
     sourceRef,
     tainted: true,
     quarantined,
-    quarantineReason: quarantined ? quarantineReasons.join('; ') : null,
+    quarantineReason: quarantined ? reasons : null,
     exposed: true,
     turnInputParty: 'other',
   });

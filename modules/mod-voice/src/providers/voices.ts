@@ -36,7 +36,7 @@ export class NoSpeechServiceError extends Error {
   }
 }
 
-type Tagged =readonly (readonly [string, string])[];
+type Tagged = readonly (readonly [string, string])[];
 const tagged = (entries: string, tagOf: (entry: string) => string): Tagged => entries.split(' ').map((entry) => [entry, tagOf(entry)] as const);
 const find = (entries: Tagged, tag: string): string | undefined => voiceForLanguage(entries, ([, of]) => of, tag)?.[0];
 

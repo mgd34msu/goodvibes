@@ -188,7 +188,7 @@ export class CutOffWork {
     return turn.explicitOwnerTurn || this.jobs.stateOf(session.id) === undefined;
   }
 
-  private isSwitchedOn(): boolean {
+  isSwitchedOn(): boolean {
     return isSwitchOn(CONTINUE_AFTER_RESTART, this.sink.getSetting<unknown>(CONTINUE_AFTER_RESTART.key, undefined));
   }
 

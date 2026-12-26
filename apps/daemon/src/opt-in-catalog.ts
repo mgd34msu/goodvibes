@@ -532,6 +532,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
   readonly hasDecisionId?: ((id: string) => boolean) | undefined;
   readonly onContractsReady?: ((engine: ContractEngine | null) => void) | undefined;
+  readonly onBoardChanged?: ((projectId: string) => void) | undefined;
   readonly defaultTriggerCwd?: (() => string | undefined) | string | undefined;
   readonly workflowStepRunner?: WorkflowStepRunner | undefined;
   readonly workflowToolRunner?: WorkflowToolRunner | undefined;
@@ -550,6 +551,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly getProjectRoot?: (() => string | undefined) | undefined;
   readonly getProjectRoots?: (() => readonly string[]) | undefined;
   readonly onSkillsReady?: ((registry: SkillRegistry | null) => void) | undefined;
+  readonly onSkillProposalsChanged?: (() => void) | undefined;
   readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
@@ -592,6 +594,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
   readonly onChannelInbound?: ((msg: { readonly id?: string | undefined; readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
   readonly onChannelMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
+  readonly isMessageInSession?: ((messageId: string) => boolean) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
@@ -1181,6 +1184,7 @@ export function createDefaultOptInCatalog(deps: {
         getProjectRoots: getSortedProjectRoots,
         projectOf: deps.projectFolderOf,
         projectFor: deps.projectFolderFor,
+        onProposalsChanged: deps.onSkillProposalsChanged,
         ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
       };
       const skillsReg = new SkillRegistry(deps.db, skillOpts);
@@ -1401,6 +1405,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveHomeAssistantBaseUrl,
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
+        isInSession: deps.isMessageInSession,
         sharing: deps.messageSharing,
         onPaymentReplyOffer: async (replyText, isOneOfSeveral) => {
           if (!activePayments) return { handled: false };
@@ -1938,6 +1943,7 @@ export function createDefaultOptInCatalog(deps: {
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.getExtraSecrets,
         onReady: deps.onContractsReady,
+        onBoardChanged: deps.onBoardChanged,
       });
     }),
     entry('mod-power', async () => {

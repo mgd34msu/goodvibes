@@ -98,6 +98,10 @@ export interface ClientRuntimeState {
   readonly calendarChanges?: number | undefined;
   /** The same for the dates to remember, plans and gift ideas. */
   readonly occasionChanges?: number | undefined;
+  /** The same for the board, whichever project the card is in. */
+  readonly boardChanges?: number | undefined;
+  /** The same for the proposed skills. */
+  readonly skillProposalChanges?: number | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -1104,6 +1108,10 @@ export function applySessionEvent(
       return { ...state, calendarChanges: (state.calendarChanges ?? 0) + 1 };
     case 'occasions.updated':
       return { ...state, occasionChanges: (state.occasionChanges ?? 0) + 1 };
+    case 'board.updated':
+      return { ...state, boardChanges: (state.boardChanges ?? 0) + 1 };
+    case 'skill-proposals.updated':
+      return { ...state, skillProposalChanges: (state.skillProposalChanges ?? 0) + 1 };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.

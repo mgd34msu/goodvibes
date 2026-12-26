@@ -1,0 +1,42 @@
+/** Says how it stands with what is read here: that it is on its way, why it isn't there, or that it waits for a press. */
+import type { Reading } from '../lib/readings.ts';
+import { WARNING } from './FormField.tsx';
+
+const LINE = { fontSize: 12 } as const;
+
+function waitingLine(waits: NonNullable<Reading['waits']>, what: string): string {
+  const inSentence = `${what.charAt(0).toLowerCase()}${what.slice(1)}`;
+  switch (waits) {
+    case 'unread': return `Over this connection, ${inSentence} are only shown with your passkey.`;
+    case 'more': return `Over this connection, the rest of ${inSentence} is only shown with your passkey.`;
+    case 'search': return 'Over this connection, this search needs your passkey.';
+    case 'changed': return `${what} have changed.`;
+    case 'unsure': return `${what} may have changed.`;
+    case 'closed': return `You closed the question for your passkey, so ${inSentence} were not loaded.`;
+  }
+}
+
+function loadLabel({ isShown, waits }: Reading): string {
+  if (waits === 'search') return 'Search';
+  return isShown && waits !== 'more' ? 'Load them again' : 'Load them';
+}
+
+export function ReadingLine({ reading, what, onLoad }: {
+  readonly reading: Reading | undefined;
+  /** More than one of something, as a sentence begins with it. */
+  readonly what: string;
+  /** Loads it with the passkey. */
+  readonly onLoad?: (() => void) | undefined;
+}) {
+  if (reading === undefined) return <div className="gv-muted" role="status" style={LINE}>Loading…</div>;
+  if (reading.problem !== undefined) return <div role="alert" style={WARNING}>{what} could not be loaded: {reading.problem}</div>;
+  if (!reading.waits) return null;
+  return (
+    <div className="gv-row-wrap" role="status" style={LINE}>
+      <span>{waitingLine(reading.waits, what)}</span>
+      {onLoad && (
+        <button type="button" className="gv-btn" onClick={() => onLoad()}>{loadLabel(reading)}</button>
+      )}
+    </div>
+  );
+}

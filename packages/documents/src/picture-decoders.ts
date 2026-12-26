@@ -2,6 +2,7 @@
 import avifWasm from '@jsquash/avif/codec/dec/avif_dec.wasm' with { type: 'file' };
 import heifWasm from 'libheif-js/libheif-wasm/libheif.wasm' with { type: 'file' };
 import { avifOrientation } from './avif-orientation.ts';
+import { partOfProgram } from './packed-files.ts';
 import type { Picture } from './pictures.ts';
 import { latin1 } from './picture-types.ts';
 import { checkSize, ofUnknownKind, UnreadablePicture, type Pixels } from './pixels.ts';
@@ -82,7 +83,7 @@ const OTHER_HEIF = /infe.{8,10}(?:avc1|vvc1|jpeg|j2k1|unci)/s;
 
 async function heic(bytes: Uint8Array): Promise<Picture[]> {
   const { default: start } = await import('libheif-js/libheif-wasm/libheif.js');
-  const { HeifDecoder } = await start({ wasmBinary: await Bun.file(heifWasm).arrayBuffer() });
+  const { HeifDecoder } = await start({ wasmBinary: await partOfProgram(heifWasm) });
   const images = new HeifDecoder().decode(bytes);
   const image = images.find((one) => one.is_primary()) ?? images[0];
   if (!image) throw new UnreadablePicture('There is no picture in it.');
@@ -100,7 +101,7 @@ async function heic(bytes: Uint8Array): Promise<Picture[]> {
 
 async function avif(bytes: Uint8Array): Promise<Picture[]> {
   const { default: decode, init } = await import('@jsquash/avif/decode.js');
-  await init(await WebAssembly.compile(await Bun.file(avifWasm).arrayBuffer()));
+  await init(await WebAssembly.compile(await partOfProgram(avifWasm)));
   const image = await decode(bytes.slice().buffer);
   if (!image) throw new UnreadablePicture('It is damaged.');
   const { width, height, data } = image;

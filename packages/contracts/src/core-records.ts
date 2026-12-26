@@ -177,7 +177,7 @@ export const AttachmentRecordSchema = z.object({
   /** `dataBase64` was too large to come along, see `STREAM_FILES_CHARS`. `session.file` has it. */
   dataLeftOut: z.boolean().optional(),
 });
-export type AttachmentRecord= z.infer<typeof AttachmentRecordSchema>;
+export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
 
 export const TurnUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative(),
@@ -350,7 +350,7 @@ export const ToolActivitySummarySchema = z.object({
   /** The page its MCP server has for it; `mcp.apps.ofCall` says what to tell that page. */
   page: z.object({ server: z.string(), uri: z.string() }).optional(),
 });
-export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
+export type ToolActivitySummary = z.infer<typeof ToolActivitySummarySchema>;
 
 export const OwnTurnReasonSchema = z.object({
   isHeld: z.boolean(),

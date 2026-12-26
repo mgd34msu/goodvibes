@@ -2283,7 +2283,7 @@ export class AcpAgentDriver implements AgentDriver {
         if (promptSteers) {
           await begun;
           // The agent takes no message while a request of its own waits for an answer.
-          if (isAsking() || activeStopSignal?.aborted ||!steerWithPrompt?.(trimmed, attachments)) {
+          if (isAsking() || activeStopSignal?.aborted || !steerWithPrompt?.(trimmed, attachments)) {
             throw new SteerNotPossibleError(`${this.displayName} cannot take a message right now`);
           }
           return;

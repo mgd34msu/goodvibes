@@ -95,6 +95,12 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
 ] as const;
 
+/** An empty cursor asks for the first page, like none. */
+const OutboxPageInputSchema = z.object({
+  limit: z.number().int().min(1).max(200).optional(),
+  cursor: z.string().regex(/^(?:\d{1,16}\.\d{1,16})?$/).optional(),
+}).optional();
+
 function isAdminOnlySettingKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();
   if (normalized === 'owner.profilemarkdown' || normalized === 'session.overrides') return true;
@@ -715,11 +721,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'outbox.listUnknown',
     riskClass: 'admin',
-    description: 'List process-bound outbox rows left in unknown state after an unclean daemon restart',
-    inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
-    handler: async (p) => ({
-      rows: engine.listUnknownOutboxRows(p?.limit ?? 50),
-    }),
+    description: 'List process-bound outbox rows left in unknown state after an unclean daemon restart, page by page',
+    inputSchema: OutboxPageInputSchema,
+    handler: async (p) => sink.pageOfOutbox('unknown', p?.limit, p?.cursor),
   });
 
   ctx.registerRpc({
@@ -1750,9 +1754,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.outbox.deadLetters',
     riskClass: 'admin',
-    description: 'List dead-lettered outbox side effects for operator inspection',
-    inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
-    handler: async (p) => ({ rows: engine.listDeadLetterOutbox(p?.limit ?? 50) }),
+    description: 'List dead-lettered outbox side effects for operator inspection, page by page',
+    inputSchema: OutboxPageInputSchema,
+    handler: async (p) => sink.pageOfOutbox('dead_letter', p?.limit, p?.cursor),
   });
 
   ctx.registerRpc({

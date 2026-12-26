@@ -1177,6 +1177,12 @@ export class ClusterJobLeaseManager {
     return { accepted: true, lease: updated };
   }
 
+  /** Gives a job up whose machine does not come back. */
+  giveUp(jobId: string): void {
+    const lease = this.getLease(jobId);
+    if (lease) this.expireLease(lease, this.nowFn());
+  }
+
   /**
    * Dispatch a fenced remote `job.control` frame (`interrupt` | `kill` | `pause` | `resume` | `steer`)
    * targeting the job's current worker and fencing epoch.

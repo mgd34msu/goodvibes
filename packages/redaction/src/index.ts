@@ -746,19 +746,31 @@ function classifyKey(
   return undefined;
 }
 
+function isNamedLikeSecret(name: string, value: string): boolean {
+  return classifyKey(name, [], 'local') === 'secret' || isLikelySecret(name, value);
+}
+
+/** The password and the keys in an address like `postgres://user:…@host/db?api_key=…`, as they are written and as they are read. */
+function secretValuesInAddress(address: string): string[] {
+  if (!address.includes('://') || !URL.canParse(address)) return [];
+  const { protocol, username, password, searchParams } = new URL(address);
+  // On the web a name without a password is a key; the user name of a database is none.
+  const isKey = !password && /^https?:$/.test(protocol) && shouldRedactSingleUrlUserinfo(protocol.slice(0, -1), username);
+  return [
+    ...(password ? [password, new URLSearchParams(`p=${password.replaceAll('+', '%2B')}`).get('p') ?? ''] : []),
+    ...(isKey ? [username] : []),
+    ...[...searchParams].flatMap(([name, value]) => (isNamedLikeSecret(name, value) ? [value, encodeURIComponent(value)] : [])),
+  ];
+}
+
 /**
- * The keys among the headers, variables and address that a service is called with, for `redactKnownValues`
- * to hide in what the service answers.
+ * The keys among the headers, variables, arguments and address that a service or program is called with, for
+ * `redactKnownValues` to hide in what it answers.
  */
 export function secretValuesIn(named: Readonly<Record<string, string | undefined>>, address?: string): string[] {
-  const out = Object.entries(named).flatMap(([name, value]) =>
-    value !== undefined && (classifyKey(name, [], 'local') === 'secret' || isLikelySecret(name, value))
-      ? [value, value.replace(/^(?:Bearer|Basic|Token|ApiKey)\s+/i, '')]
-      : []);
-  if (address !== undefined && URL.canParse(address)) {
-    const { password, search } = new URL(address);
-    out.push(password, search.slice(1));
-  }
+  const out = Object.entries(named).flatMap(([name, value = '']) =>
+    isNamedLikeSecret(name, value) ? [value, value.replace(/^(?:Bearer|Basic|Token|ApiKey)\s+/i, '')] : secretValuesInAddress(value));
+  if (address !== undefined && URL.canParse(address)) out.push(...secretValuesInAddress(address), new URL(address).search.slice(1));
   return out.filter(Boolean);
 }
 

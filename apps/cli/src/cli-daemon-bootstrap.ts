@@ -256,9 +256,26 @@ export function waitingLines(say: SayWaiting = (line) => { process.stderr.write(
 
 const isStarting = (pid: number | undefined): string => `GoodVibes is starting${pid ? ` (process ${pid})` : ''}…`;
 
-export function whyWaiting({ pid, service }: HomeOwnerClaim): string {
+/**
+ * Brings a service the key to the saved passwords when that waits for a keychain it can't reach, as one does that was started
+ * without the desktop. Gets told what has the data folder now, and is ended by its signal.
+ */
+export function keyBringer(dataDir: string, signal: AbortSignal): (holder: HomeOwnerClaim) => void {
+  let broughtTo: string | undefined;
+  return ({ pid, service, why }) => {
+    const wait = `${pid} ${why}`;
+    if (service !== 'waiting' || wait === broughtTo) return;
+    broughtTo = wait;
+    Promise.all([import('@goodvibes/secrets'), import('@goodvibes/sandbox')])
+      .then(([{ bringKeyWithinReach }, { createContainedKeychainRunner }]) => bringKeyWithinReach(dataDir, createContainedKeychainRunner(), signal))
+      .catch(() => {}); // The service says for what it still waits.
+  };
+}
+
+export function whyWaiting({ pid, service, why }: HomeOwnerClaim): string {
   const which = pid > 0 ? ` (process ${pid})` : '';
-  if (service === 'starting') return isStarting(pid);
+  if (service === 'waiting' && why !== undefined) return why;
+  if (service === 'starting' || service === 'waiting') return isStarting(pid);
   if (service === 'copying') return KEEPS_COPY;
   if (service === 'ending') return `GoodVibes${which} is ending. Waiting until it has stored everything…`;
   if (service === 'running') return `GoodVibes${which} is running, but has not answered yet. Waiting for it…`;
@@ -280,16 +297,23 @@ function hasSaidWhereItIs(dataDir: string, pid: number): boolean {
  */
 export async function runningService(dataDir: string, say?: SayWaiting): Promise<DiscoveryFile | undefined> {
   const tell = waitingLines(say);
-  while (true) {
-    const service = await readLiveDiscovery(dataDir);
-    if (service) return service;
-    const holder = homeHolder(dataDir);
-    if (!holder) return undefined;
-    if (holder.service === 'running' && !hasSaidWhereItIs(dataDir, holder.pid)) {
-      throw new HomeLockBusyError(dataDir, holder.pid, holder.claimedAt);
+  const isOver = new AbortController();
+  const bringKey = keyBringer(dataDir, isOver.signal);
+  try {
+    while (true) {
+      const service = await readLiveDiscovery(dataDir);
+      if (service) return service;
+      const holder = homeHolder(dataDir);
+      if (!holder) return undefined;
+      if (holder.service === 'running' && !hasSaidWhereItIs(dataDir, holder.pid)) {
+        throw new HomeLockBusyError(dataDir, holder.pid, holder.claimedAt);
+      }
+      bringKey(holder);
+      tell(whyWaiting(holder));
+      await pause(LOOK_MS);
     }
-    tell(whyWaiting(holder));
-    await pause(LOOK_MS);
+  } finally {
+    isOver.abort();
   }
 }
 
@@ -867,6 +891,8 @@ export async function handleDaemonOrWebCommand(input: {
         autoUpdate: mergedAutoUpdate,
       });
     } catch (startErr) {
+      // Up to there the new version starts, and the service will wait for the key.
+      if (isStartCheck() && startErr instanceof Error && startErr.name === 'KeyOutOfReachError') return 0;
       if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
         console.error(`[goodvibes-daemon] ${startErr.message}`);
         relaunchWhenUnwatched();

@@ -3,6 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
 import { HomeLockBusyError } from '@goodvibes/kernel';
 import { endProgram } from '@goodvibes/sandbox';
+import { KeyOutOfReachError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { isStartCheck, ownCheckout, relaunchDaemonDetached, relaunchWhenUnwatched } from './relaunch.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
@@ -122,6 +123,8 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
       },
     });
   } catch (err) {
+    // Up to there the new version starts, and the service will wait for the key.
+    if (isStartCheck() && err instanceof KeyOutOfReachError) endProgram(0);
     if (err instanceof BootRollbackTriggeredError) {
       console.error(`[goodvibes-daemon] ${err.message}`);
       // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`KeepAlive`)

@@ -117,6 +117,7 @@ const keptByAnother = (running: Running): string => (
 const HOW_FAR: Readonly<Record<NonNullable<HomeOwnerClaim['service']>, string>> = {
   starting: 'is starting',
   copying: 'is starting. It keeps a copy of your data before the update first',
+  waiting: 'is starting',
   running: 'runs, but does not answer',
   ending: 'is ending. It stores everything first',
 };
@@ -125,7 +126,7 @@ const HOW_FAR: Readonly<Record<NonNullable<HomeOwnerClaim['service']>, string>> 
 async function describe({ isInstalled, notInstalled, keptPid }: Place, running: Running): Promise<readonly string[]> {
   if (!running.address) {
     if (running.service === undefined) return [`Another GoodVibes program${numbered(running)} is at work on the data.`];
-    return [`GoodVibes${numbered(running)} ${HOW_FAR[running.service]}.`];
+    return [`GoodVibes${numbered(running)} ${HOW_FAR[running.service]}.`, ...(running.why === undefined ? [] : [running.why])];
   }
   const where = `${running.address.url} (process ${running.pid})`;
   const pid = await keptPid();

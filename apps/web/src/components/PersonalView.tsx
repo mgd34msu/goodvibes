@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User, X } from 'lucide-react';
 import {
   listedPurchases,
+  openMail,
   purchaseActions,
   purchaseAmount,
   purchaseNote,
@@ -11,7 +12,7 @@ import {
   type GoodVibesClient,
   type Purchase,
 } from '@goodvibes/client-runtime';
-import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
+import { isPurchaseWait, MAIL_IS_INCOMPLETE, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
 import { CALENDAR_SYNC_TIMEOUT_MS, importIcs, loadCalendarEvents } from '../lib/calendar-load.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -76,7 +77,7 @@ export function PersonalView(props: {
   const [expFromPattern, setExpFromPattern] = useState('');
   const [expSubjectPattern, setExpSubjectPattern] = useState('');
   const [expTtlHours, setExpTtlHours] = useState('72');
-  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; replyTo?: string; subject: string; body: string; accountId?: string; createdAt?: number; attachments?: readonly MailAttachment[] } | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; replyTo?: string; subject: string; body: string; accountId?: string; createdAt?: number; attachments?: readonly MailAttachment[]; isIncomplete?: boolean } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -1331,18 +1332,11 @@ export function PersonalView(props: {
                             const reqHostGen = hostGenRef.current;
                             const reqGen = ++emailReadGenRef.current;
                             try {
-                              const full = await reqClient.call<typeof selectedEmail>(
-                                'email.read',
-                                { id: em.id },
-                              );
-                              if (
-                                reqGen === emailReadGenRef.current
-                                && activeTabRef.current === 'mail'
-                                && isCurrentHost(reqClient, reqHostGen)
-                                && full
-                              ) {
-                                setSelectedEmail(full);
-                              }
+                              await openMail<NonNullable<typeof selectedEmail>>(reqClient, em.id, (full) => {
+                                if (reqGen === emailReadGenRef.current && activeTabRef.current === 'mail' && isCurrentHost(reqClient, reqHostGen)) {
+                                  setSelectedEmail(full);
+                                }
+                              });
                             } catch (err) {
                               if (reqGen === emailReadGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                             }
@@ -1385,13 +1379,23 @@ export function PersonalView(props: {
                             Reply
                           </button>
                         )}
-                        <button type="button" className="gv-btn" onClick={() => setSelectedEmail(null)}>Close</button>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={() => {
+                            emailReadGenRef.current += 1;
+                            setSelectedEmail(null);
+                          }}
+                        >
+                          Close
+                        </button>
                       </div>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
                       From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
                       {selectedEmail.replyTo ? ` · Reply to: ${selectedEmail.replyTo}` : ''}
                     </div>
+                    {selectedEmail.isIncomplete && <div className="gv-muted">{MAIL_IS_INCOMPLETE}</div>}
                     <MailContent key={selectedEmail.id} client={client} body={selectedEmail.body} attachments={selectedEmail.attachments} onNotify={onNotify} />
                   </div>
                 )}

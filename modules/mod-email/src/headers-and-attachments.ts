@@ -46,6 +46,8 @@ export interface EmailMessageRecord {
   readonly flags?: readonly string[] | undefined;
   readonly triageStatus?: string | undefined;
   readonly attachments?: readonly ListedAttachment[] | undefined;
+  /** Only of a mail that is read: whether its mail server has not sent all of its text or said what is attached. */
+  readonly isIncomplete?: boolean | undefined;
 }
 
 export interface StoredEmailAttachment extends ListedAttachment {

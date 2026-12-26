@@ -41,7 +41,7 @@ GitHub needs no module. It can also be a GitHub Enterprise Server or a company's
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-schedules` | `@goodvibes/mod-schedules` | Work that starts by itself: once at a date and time, on days of the week, every so often, or by a cron line. Times on days of the week, cron times, and one-time runs without an offset, are in the time zone of your profile, without one in that of the computer, unless a schedule names its own. One that is turned on again goes on with its next time: what came while it was off is left out |
+| `mod-schedules` | `@goodvibes/mod-schedules` | Work that starts by itself: once at a date and time, on days of the week, every so often, or by a cron line. Times on days of the week, cron times, and one-time runs without an offset, are in the time zone of your profile, without one in that of the computer, unless a schedule names its own. One that is turned on again goes on with its next time: what came while it was off is left out. Up to 16 run at once, and further ones wait until one of them ends |
 | `mod-workflows` | `@goodvibes/mod-workflows` | Workflows of several steps, one after another or at the same time, in which the agent works, a tool runs or you decide how it goes on |
 | `mod-watchers` | `@goodvibes/mod-watchers` | Filesystem and state watchers |
 | `mod-triggers` | `@goodvibes/mod-triggers` | Event-driven automation triggers |

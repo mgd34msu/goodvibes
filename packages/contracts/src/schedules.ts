@@ -163,11 +163,18 @@ export interface ListedScheduleRun {
   readonly scheduleId: string;
   readonly ranAt: number;
   readonly status: string;
+  /** When it should have started, if it was late. */
+  readonly dueAt?: number | undefined;
   /** Why it failed, was late or was left out, or on which machine it ran. */
   readonly note?: string | undefined;
 }
 
+/** What the history says about a run besides its time and how it went. `timeText` writes a time as the reader is used to. */
+export const scheduleRunNote = ({ dueAt, note }: Pick<ListedScheduleRun, 'dueAt' | 'note'>, timeText: (at: number) => string): string =>
+  [dueAt === undefined ? undefined : `Its time was ${timeText(dueAt)}`, note].filter(Boolean).join('. ');
+
 const RUN_TEXTS: Readonly<Record<string, string>> = {
+  waiting: 'waiting',
   dispatched: 'started',
   missed_catchup: 'started late',
   skipped_overlap: 'skipped',

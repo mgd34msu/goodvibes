@@ -309,7 +309,7 @@ export function MailPage(props: {
     setAskingFor(listed);
     askedFor.current = listed;
     await run(
-      (c) => c.call('email.older', { folder, query: mails.shownQuery, retry }, { timeoutMs: 0 }).then(() => undefined, errMsg),
+      (c) => c.call('email.older', { folder, query: mails.shownQuery, retry }, { isShown: true }).then(() => undefined, errMsg),
       async (error) => {
         setAskFailed(error === undefined ? undefined : { listed, error });
         if (error === undefined && folderRef.current === folder) await mails.reloadFrom(firstMissing.current);

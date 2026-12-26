@@ -990,10 +990,10 @@ export class EmailService {
   }
 
   /** An attachment with its file; a very large one comes in pieces, each from its `offset` on. */
-  async getAttachment(attachmentId: string, sessionId?: string, offset = 0): Promise<AttachmentPiece> {
+  async getAttachment(attachmentId: string, sessionId?: string, offset = 0, signal?: AbortSignal): Promise<AttachmentPiece> {
     const row = this.attachmentRow(attachmentId);
     const end = offset + FILE_PIECE_BYTES;
-    const bytes = await this.attachmentBytes(row, end);
+    const bytes = await this.attachmentBytes(row, end, signal);
     this.recordOpened(sessionId, row, bytes);
     const { id, emailId, filename, contentType, createdAt } = row;
     return {
@@ -1842,7 +1842,7 @@ export class EmailService {
    * Fetch new mail for every connected account and for the mailbox set up in the settings, if there is one.
    * One that fails does not keep the others from being fetched; it fails as a whole only when nothing could be.
    */
-  async syncAll(limit = 10): Promise<{
+  async syncAll(limit = 10, signal?: AbortSignal): Promise<{
     readonly synced: number;
     readonly provider: string;
     /** How many mailboxes there are. */
@@ -1853,8 +1853,8 @@ export class EmailService {
   }> {
     type Synced = Awaited<ReturnType<EmailService['syncInbound'] | EmailService['syncAccount']>>;
     const jobs: ReadonlyArray<{ readonly id: string; readonly mailbox: string; readonly run: () => Promise<Synced> }> = [
-      { id: 'default', mailbox: SETTINGS_MAILBOX, run: () => this.syncInbound(limit) },
-      ...this.accounts.listAccounts().map((a) => ({ id: a.id, mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit) })),
+      { id: 'default', mailbox: SETTINGS_MAILBOX, run: () => this.syncInbound(limit, signal) },
+      ...this.accounts.listAccounts().map((a) => ({ id: a.id, mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit, signal) })),
     ];
     const results = await Promise.allSettled(jobs.map((job) => job.run()));
     const done: Synced[] = [];
@@ -1891,7 +1891,7 @@ export class EmailService {
   }
 
   /** Fetches what came in for the IMAP or Gmail mailbox set up in the settings. */
-  async syncInbound(limit = 10): Promise<{
+  async syncInbound(limit = 10, signal?: AbortSignal): Promise<{
     readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none'; readonly goesOn?: boolean | undefined;
   }> {
     if (this.disposed) {
@@ -1899,7 +1899,8 @@ export class EmailService {
     }
     const mailbox = await this.defaultMailbox();
     if (this.disposed || !mailbox) return { synced: 0, provider: 'none' };
-    return { provider: mailbox.kind === 'gmail' ? 'gmail' : 'imap', ...(await this.syncMailbox(mailbox, limit, this.disposeController.signal)) };
+    const until = AbortSignal.any([this.disposeController.signal, ...(signal ? [signal] : [])]);
+    return { provider: mailbox.kind === 'gmail' ? 'gmail' : 'imap', ...(await this.syncMailbox(mailbox, limit, until)) };
   }
 
   /**

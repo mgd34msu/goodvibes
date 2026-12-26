@@ -74,7 +74,7 @@ function fetchOlder(tui: TuiSessionState, actions: TuiSessionActions, screen: Ma
     if (isShown()) {
       older.wasAsked = true;
       try {
-        await tui.client.call('email.older', { folder, query, retry: isRetry }, { timeoutMs: 0 });
+        await tui.client.call('email.older', { folder, query, retry: isRetry }, { isShown: true });
         older.error = undefined;
         if (isShown()) await mails.reloadFrom(Math.min(mails.rows?.length ?? 0, ...olderLines(screen).map(({ index }) => index)));
       } catch (err) {

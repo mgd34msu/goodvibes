@@ -4,7 +4,17 @@ import {
   stripDynamicLinkerEnv,
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
-import { resolveEditText, type CoreToolDefinition, type ToolRegistry } from '@goodvibes/tools-core';
+import {
+  MAX_READ_OUTPUT_CHARS,
+  rangeOf,
+  resolveEditText,
+  showFolder,
+  showLines,
+  type CoreToolDefinition,
+  type ReadInput,
+  type ToolRegistry,
+  type ToolRunOutput,
+} from '@goodvibes/tools-core';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
   PYTHON_SSH_PTY_KEEPER_DISPATCH,
@@ -117,7 +127,7 @@ export function validatePtyOpenOptions(opts: RemotePtyOpenOptions): void {
  * `mcp_spawn`/`mcp_send`/`mcp_close`, and process-group cancellation via `os.killpg`.
  */
 export const PYTHON_SSH_TOOL_SHIM = `
-import errno, fcntl, fnmatch, json, math, os, pty, re, select, signal, stat, struct, subprocess, sys, termios, threading, time
+import codecs, errno, fcntl, fnmatch, json, math, os, pty, re, select, signal, stat, struct, subprocess, sys, termios, threading, time
 
 SEND_LOCK = threading.Lock()
 STATE_LOCK = threading.RLock()
@@ -226,6 +236,69 @@ def scrub_env(extra):
     if not is_dangerous_env_key(k, is_extra=True):
       env[str(k)] = str(v)
   return env
+
+def pieces_of(fd):
+  # A text file in pieces, as UTF-8.
+  decoder = None
+  is_first = True
+  while True:
+    piece = os.read(fd, 1024 * 1024)
+    if is_first and piece[:2] in (b"\\xff\\xfe", b"\\xfe\\xff"):
+      decoder = codecs.getincrementaldecoder("utf-16-le" if piece[:1] == b"\\xff" else "utf-16-be")("replace")
+      piece = piece[2:] if len(piece) > 2 else os.read(fd, 1024 * 1024)
+    is_first = False
+    if not piece:
+      return
+    yield decoder.decode(piece).encode("utf-8", errors="replace") if decoder else piece
+
+LINE_COUNTS = {}
+
+def lines_of(fd, start, column, end, room):
+  # The lines from start to end as one text, the first from this column on, and how many lines the file has. No more of
+  # them than there is room for, but then so much that it can be seen. Characters count as in JavaScript.
+  st = os.fstat(fd)
+  key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+  counted = LINE_COUNTS.get(key)
+  line = 1
+  last = b""
+  skip = column - 1
+  in_first = codecs.getincrementaldecoder("utf-8")("replace")
+  taken = bytearray()
+  is_done = is_cut = False
+  for piece in pieces_of(fd):
+    if is_done and counted is not None:
+      break
+    last = piece
+    count = piece.count(b"\\n")
+    if not is_done and line + count >= start:
+      rest = piece.split(b"\\n", start - line)[-1] if line < start else piece
+      at = max(line, start)
+      if skip and at == start:
+        first, ends, after = rest.partition(b"\\n")
+        units = in_first.decode(first, bool(ends)).encode("utf-16-le", errors="surrogatepass")
+        rest = ends + after
+        if len(units) >= 2 * skip:
+          rest = units[2 * skip:].decode("utf-16-le", errors="replace").encode("utf-8", errors="replace") + in_first.getstate()[0] + rest
+        skip = 0 if ends else max(0, skip - len(units) // 2)
+      left = end - at + 1
+      found = rest.split(b"\\n", left)
+      if len(found) > left:
+        rest = rest[:len(rest) - len(found[-1]) - 1]
+        is_done = True
+      taken += rest
+      # No character takes more than three bytes for each one of JavaScript.
+      if len(taken) > 3 * (room + 2):
+        is_done = is_cut = True
+        del taken[3 * (room + 2):]
+    line += count
+  if counted is None:
+    counted = 0 if not last else line - (1 if last.endswith(b"\\n") else 0)
+    if len(LINE_COUNTS) >= 256:
+      LINE_COUNTS.clear()
+    LINE_COUNTS[key] = counted
+  if not is_done and taken.endswith(b"\\n"):
+    del taken[-1:]
+  return codecs.getincrementaldecoder("utf-8")("replace").decode(bytes(taken), not is_cut), counted
 
 def kill_proc_group(proc, wait_s=1.0):
   try:
@@ -359,84 +432,21 @@ def handle(req):
       full = check_gv_path(params["path"])
       if os.path.islink(full):
         raise PermissionError("Refused symlink read")
-      raw_start = params.get("startLine")
-      raw_end = params.get("endLine")
-      start_line = int(raw_start) if isinstance(raw_start, int) and not isinstance(raw_start, bool) and raw_start >= 1 else None
-      end_line = int(raw_end) if isinstance(raw_end, int) and not isinstance(raw_end, bool) and raw_end >= 1 else None
-      raw_max = params.get("maxBytes", 131072)
-      try:
-        max_bytes = max(1024, min(1048576, int(raw_max)))
-      except Exception:
-        max_bytes = 131072
+      start_line = max(1, int(params.get("startLine", 1)))
+      end_line = max(1, int(params.get("endLine", start_line + 399)))
+      if os.path.isdir(full):
+        with os.scandir(full) as found:
+          names = sorted(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "") for entry in found)
+        send({"jsonrpc": "2.0", "id": rid, "result": {"isFolder": True, "lines": names[start_line - 1:end_line], "totalLines": len(names)}})
+        return
       fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-      selected_parts = []
-      selected_bytes = 0
-      total_lines = 0
-      truncated = False
       try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
           raise PermissionError("Refused non-regular file read")
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="") as f:
-          fd = -1
-          if start_line is None and end_line is None:
-            raw_chunk = f.read(max_bytes + 1)
-            if len(raw_chunk) > max_bytes:
-              data = raw_chunk[:max_bytes]
-              truncated = True
-              total_newlines = raw_chunk.count("\\n")
-              last_char = raw_chunk[-1]
-              while True:
-                more = f.read(65536)
-                if not more:
-                  break
-                total_newlines += more.count("\\n")
-                last_char = more[-1]
-              total_lines = total_newlines + (0 if last_char == "\\n" else 1)
-            else:
-              data = raw_chunk
-              if not data:
-                total_lines = 0
-              else:
-                total_lines = data.count("\\n") + (0 if data.endswith("\\n") else 1)
-          else:
-            eff_start = start_line or 1
-            for line_no, raw_line in enumerate(f, start=1):
-              total_lines = line_no
-              if line_no < eff_start:
-                continue
-              if end_line is not None and line_no > end_line:
-                continue
-              if truncated:
-                continue
-              line_bytes = len(raw_line.encode("utf-8", errors="replace"))
-              if selected_bytes + line_bytes > max_bytes:
-                remaining = max(0, max_bytes - selected_bytes)
-                if remaining > 0:
-                  selected_parts.append(raw_line.encode("utf-8", errors="replace")[:remaining].decode("utf-8", errors="ignore"))
-                  selected_bytes = max_bytes
-                truncated = True
-              else:
-                selected_parts.append(raw_line)
-                selected_bytes += line_bytes
-            data = "".join(selected_parts)
-            if data.endswith("\\n"):
-              data = data[:-1]
-            if data.endswith("\\r"):
-              data = data[:-1]
+        text, total_lines = lines_of(fd, start_line, max(1, int(params.get("startColumn", 1))), end_line, int(params.get("maxChars", 49152)))
       finally:
-        if fd >= 0:
-          try:
-            os.close(fd)
-          except Exception:
-            pass
-      send({"jsonrpc": "2.0", "id": rid, "result": {
-        "content": data,
-        "totalLines": total_lines,
-        "truncated": truncated,
-        **({"startLine": start_line} if start_line is not None else {}),
-        **({"endLine": end_line} if end_line is not None else {}),
-      }})
+        os.close(fd)
+      send({"jsonrpc": "2.0", "id": rid, "result": {"lines": text.split("\\n"), "totalLines": total_lines}})
       return
     if method == "write":
       full = check_gv_path(params["path"])
@@ -1450,7 +1460,7 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
   const overridden: string[] = [];
   const wrapTool = (
     name: string,
-    handler: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<{ readonly ok: boolean; readonly output: string; readonly summary?: string; readonly error?: string }>,
+    handler: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolRunOutput>,
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
@@ -1473,40 +1483,28 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
 
   wrapTool('read', async (input, signal) => {
     const path = String(input['path'] ?? '');
-    const start =
-      typeof input['startLine'] === 'number' && input['startLine'] > 0
-        ? Math.floor(input['startLine'])
-        : typeof input['offset'] === 'number' && input['offset'] > 0
-          ? Math.floor(input['offset'])
-          : 1;
-    const end =
-      typeof input['endLine'] === 'number' && input['endLine'] > 0
-        ? Math.floor(input['endLine'])
-        : typeof input['limit'] === 'number' && input['limit'] > 0
-          ? start + Math.floor(input['limit']) - 1
-          : start + 399;
-    const res = await sshClient.invokeTool('read', { path, startLine: start, endLine: end }, signal) as {
-      content?: string;
-      totalLines?: number;
-      truncated?: boolean;
+    const numberIn = (...names: readonly string[]): number | undefined => {
+      const value = names.map((name) => input[name]).find((one): one is number => typeof one === 'number' && one >= 1);
+      return value === undefined ? undefined : Math.floor(value);
     };
-    const content = typeof res?.content === 'string' ? res.content : '';
-    const totalLines = typeof res?.totalLines === 'number' && Number.isFinite(res.totalLines)
-      ? res.totalLines
-      : (content ? content.split('\n').length : 0);
-    const truncated = Boolean(res?.truncated);
-    const lines = content.length > 0 ? content.split('\n') : [];
-    const numbered = start <= end && lines.length > 0
-      ? lines.map((l, i) => `${start + i}: ${l}`).join('\n')
-      : '';
-    const output = truncated
-      ? `${numbered}${numbered ? '\n' : ''}[Truncated at 128 KiB byte cap — narrow startLine/endLine to read more]`
-      : numbered;
-    return {
-      ok: true,
-      output,
-      summary: `Read ${path} (${totalLines} total lines${truncated ? ', truncated' : ''}) over SSH`,
+    const startLine = numberIn('startLine', 'offset') ?? 1;
+    const limit = numberIn('limit');
+    const asked: ReadInput = {
+      path,
+      startLine,
+      startColumn: numberIn('startColumn'),
+      endLine: numberIn('endLine') ?? (limit === undefined ? undefined : startLine + limit - 1),
     };
+    if (typeof input['pages'] === 'string') return { ok: false, output: '', error: `Pages can't be read over SSH. Use startLine and endLine, or a command.` };
+    const range = rangeOf(asked);
+    const res = await sshClient.invokeTool('read', {
+      path, startLine: range.start, startColumn: range.column, endLine: range.end, maxChars: MAX_READ_OUTPUT_CHARS,
+    }, signal) as { lines?: unknown; totalLines?: unknown; isFolder?: unknown } | undefined;
+    const lines = Array.isArray(res?.lines) ? res.lines.map(String) : [];
+    const total = typeof res?.totalLines === 'number' && Number.isFinite(res.totalLines) ? res.totalLines : lines.length;
+    // An empty file has one empty line, as it does on this computer.
+    const shown = res?.isFolder ? showFolder(asked, { lines, total }) : showLines(asked, { lines, total: Math.max(1, total) });
+    return shown.ok ? { ...shown, summary: `${shown.summary ?? path} over SSH` } : shown;
   });
 
   wrapTool('write', async (input, signal) => {

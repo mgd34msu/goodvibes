@@ -163,7 +163,7 @@ const REASONS: ReadonlyArray<readonly [error: RegExp, reason: string]> = [
   [/\bis a directory\b|\bEISDIR\b/i, 'a folder, not a file'],
   [/symbolic link/i, 'a symbolic link'],
   [/outside (?:of )?the (?:workspace|project)|escapes (?:the )?workspace/i, 'outside the project'],
-  [/timed out|timeout|\bETIMEDOUT\b/i, 'timed out'],
+  [/timed out|timeout|\bETIMEDOUT\b|:\/\/\S+ did not answer\.|^no full answer from /i, 'timed out'],
   [/\bECONNREFUSED\b|connection refused|refused the connection/i, 'connection refused'],
   [/\bENOTFOUND\b|could not resolve host|getaddrinfo|^the address \S+ was not found/i, 'host not found'],
   [/^the name \S+ could not be looked up|can't be reached from this computer/i, 'not reachable'],

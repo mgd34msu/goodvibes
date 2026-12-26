@@ -17,6 +17,7 @@ import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  endSignals,
   ensurePrivateSafeTmpCwd,
   runContained,
   spawnContainedProcess,
@@ -590,8 +591,6 @@ export function readStdoutLinesBounded(
 /** Narrow slice of `process` used by process-death hooks (injectable for tests). */
 export type PowerExitProcess = Pick<NodeJS.Process, 'on' | 'removeListener' | 'listeners' | 'kill' | 'pid'>;
 
-const DEATH_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-
 interface ProcessDeathHooks {
   readonly cleanups: Set<() => void>;
   readonly uninstall: () => void;
@@ -613,7 +612,7 @@ function installProcessDeathHooks(proc: PowerExitProcess): ProcessDeathHooks {
   };
   proc.on('exit', runAll);
   const signalHandlers = new Map<NodeJS.Signals, () => void>();
-  for (const signal of DEATH_SIGNALS) {
+  for (const signal of endSignals()) {
     const handler = (): void => {
       if (proc.listeners(signal).some((listener) => listener !== handler)) return;
       runAll();

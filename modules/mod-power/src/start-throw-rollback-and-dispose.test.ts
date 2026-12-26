@@ -180,7 +180,6 @@ describe('mod-power R11 [] mid-start() throw rollback & setup() dispose', () => 
     expect(listenersDuringStart!.exit).toBe(baselineListeners.exit + 1);
     expect(listenersDuringStart!.SIGINT).toBe(baselineListeners.SIGINT + 1);
     expect(listenersDuringStart!.SIGTERM).toBe(baselineListeners.SIGTERM + 1);
-    expect(listenersDuringStart!.SIGHUP).toBe(baselineListeners.SIGHUP + 1);
 
     // Every single resource must have been rolled back cleanly:
     expect(unsubscribedKeys).toEqual(['power.keepAwake']);

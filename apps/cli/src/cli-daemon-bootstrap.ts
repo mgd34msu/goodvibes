@@ -42,7 +42,7 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from '@goodvibes/policy';
-import { createContainedKeychainRunner, keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
+import { createContainedKeychainRunner, endSignals, keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { withWayOut } from './host-keys.ts';
 
@@ -959,9 +959,7 @@ export async function handleDaemonOrWebCommand(input: {
           if (stopping) return;
           stopping = true;
           resolveRunWait = null;
-          process.off('SIGINT', stop);
-          process.off('SIGTERM', stop);
-          process.off('SIGHUP', stop);
+          for (const signal of endSignals()) process.off(signal, stop);
           resolveStop();
         };
         const stop = (): void => {
@@ -971,15 +969,12 @@ export async function handleDaemonOrWebCommand(input: {
           process.off('SIGINT', stop);
           // A window that is closed sends its signal more than once, and that must not cut off what is still being stored.
           void activeRunning.stop().catch(() => {}).finally(() => {
-            process.off('SIGTERM', stop);
-            process.off('SIGHUP', stop);
+            for (const signal of endSignals()) process.off(signal, stop);
             resolveStop();
           });
         };
         resolveRunWait = finish;
-        process.on('SIGINT', stop);
-        process.on('SIGTERM', stop);
-        process.on('SIGHUP', stop);
+        for (const signal of endSignals()) process.on(signal, stop);
         input.onStarted?.(activeRunning);
       });
     } else {
@@ -1087,15 +1082,11 @@ export async function handleRelayCommand(input: {
     const stop = (): void => {
       if (settled) return;
       settled = true;
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-      process.off('SIGHUP', stop);
+      for (const signal of endSignals()) process.off(signal, stop);
       abortSignal?.removeEventListener('abort', stop);
       void Promise.resolve(handle.stop()).catch(() => {}).finally(resolveStop);
     };
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
-    process.on('SIGHUP', stop);
+    for (const signal of endSignals()) process.on(signal, stop);
     abortSignal?.addEventListener('abort', stop, { once: true });
   });
   return 0;

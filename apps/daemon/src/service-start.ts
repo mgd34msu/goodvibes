@@ -6,7 +6,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from '@goodvibes/kernel/home-lock';
-import { endProgram, endThread, isDiskFull, startThread, unrefTimer, whyNoRoom } from '@goodvibes/sandbox';
+import { endProgram, endSignals, endThread, isDiskFull, startThread, unrefTimer, whyNoRoom } from '@goodvibes/sandbox';
 import {
   CRASH_LOOP_FAILED_START_THRESHOLD,
   failedStarts,
@@ -24,7 +24,6 @@ import { START_AGAIN } from './supervised.ts';
 import { readPlan } from './whole-checkout.ts';
 
 const BUNDLED_WATCH = '/$bunfs/root/apps/daemon/src/start-watch-worker-entry.js';
-const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const;
 
 export interface ServiceStart {
   /** It counts as failed until something else is noted. */
@@ -67,18 +66,18 @@ async function endAfter<T>(dataDir: string, work: (signal: AbortSignal) => Promi
   const endWithIt = (signal: NodeJS.Signals): void => {
     ending.abort();
     const endNow = (): void => {
-      for (const one of SIGNALS) process.off(one, endWithIt);
+      for (const one of endSignals()) process.off(one, endWithIt);
       endBy(signal, dataDir);
     };
     done.then(endNow, endNow);
   };
-  for (const signal of SIGNALS) process.on(signal, endWithIt);
+  for (const signal of endSignals()) process.on(signal, endWithIt);
   try {
     return await done;
   } finally {
     // Nothing is to follow while it ends.
     if (ending.signal.aborted) await new Promise(() => {});
-    for (const signal of SIGNALS) process.off(signal, endWithIt);
+    for (const signal of endSignals()) process.off(signal, endWithIt);
   }
 }
 
@@ -159,7 +158,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     }
   };
   const end = (): void => {
-    for (const signal of SIGNALS) process.off(signal, onSignal);
+    for (const signal of endSignals()) process.off(signal, onSignal);
     process.off('uncaughtException', onError);
     process.off('unhandledRejection', onError);
     isUp();
@@ -174,7 +173,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
   const onError = (err: unknown): void => {
     if (isDiskFull(err) || whyNoRoom(dataDir) !== undefined) drop();
   };
-  for (const signal of SIGNALS) process.on(signal, onSignal);
+  for (const signal of endSignals()) process.on(signal, onSignal);
   if (isNoted) {
     process.prependListener('uncaughtException', onError);
     process.prependListener('unhandledRejection', onError);

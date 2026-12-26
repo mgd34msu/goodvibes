@@ -3,13 +3,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
+import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
-  readBoundedTextStream,
   resolveSafeServiceDestination,
   signalCommand,
   wasConnectionLost,
@@ -71,10 +71,10 @@ import {
   type McpToolExposure,
   type McpToolInfo,
 } from './mcp/app-resources.ts';
+import { IncomingMessage, SseFrameParser, type ParsedSseEvent, type RoomFor, type TooLargeMessage } from './mcp/messages.ts';
 import { readMcpToolResult } from './mcp/tool-result.ts';
 import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
-import { unrefTimer } from '@goodvibes/contracts';
 
 export {
   buildMcpToolInfos,
@@ -136,6 +136,8 @@ export interface McpServerConfig {
   readonly enableStandaloneSse?: boolean | undefined;
   /** Optional DNS lookup function for SSRF verification & pinned egress testing. */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  /** Whether a message of so many characters can be kept; without it the free memory says so. */
+  readonly roomFor?: RoomFor | undefined;
 }
 
 interface PendingRpc {
@@ -193,9 +195,15 @@ export class McpUnauthorizedError extends Error {
   }
 }
 
-export const MAX_STDIO_LINE_BYTES = 16 * 1024 * 1024;
-export const MAX_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
-export const DEFAULT_MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
+const tooLargeError = (serverId: string, { chars }: TooLargeMessage): Error => new Error(
+  `The answer of the MCP server "${serverId}" is too large for the free memory: more than ${fileSizeText(chars)}. Ask it for less at once.`,
+);
+
+/** Refuses the call a message answers that is too large; everything else goes on. */
+function refuseTooLarge(serverId: string, pending: ReadonlyMap<number, PendingRpc>, message: TooLargeMessage | undefined): void {
+  if (message?.answers !== undefined) pending.get(message.answers)?.reject(tooLargeError(serverId, message));
+}
+
 export const MAX_POST_SSE_RESUME_ATTEMPTS = 2;
 
 const CLIENT_INFO = { name: 'GoodVibes', version: GOODVIBES_VERSION } as const;
@@ -818,131 +826,25 @@ function buildCoreTools(
   });
 }
 
-interface ParsedSseEvent {
-  readonly event: string;
-  readonly data: string;
-  readonly id?: string | undefined;
-  readonly retryMs?: number | undefined;
-}
-
-export class SseFrameParser {
-  private buf = '';
-  private pendingCr = false;
-  private eventName = 'message';
-  private dataLines: string[] = [];
-  private lastId: string | undefined;
-  private retryMs: number | undefined;
-  private eventBytes = 0;
-  private hasEventFields = false;
-
-  constructor(private readonly maxEventBytes = DEFAULT_MAX_SSE_EVENT_BYTES) {}
-
-  push(chunk: string): ParsedSseEvent[] {
-    let incoming = chunk;
-    if (this.pendingCr) {
-      this.pendingCr = false;
-      if (incoming.startsWith('\n')) {
-        incoming = incoming.slice(1);
-      }
+/** The body of an answer, read in pieces and given up as soon as it is too large. */
+async function readBody(resp: Response, { id, roomFor }: McpServerConfig): Promise<string> {
+  if (!resp.body) return '';
+  const body = new IncomingMessage(roomFor);
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  try {
+    while (!body.tooLarge) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      body.add(decoder.decode(value, { stream: true }));
     }
-    this.buf += incoming;
-    if (Buffer.byteLength(this.buf, 'utf8') > this.maxEventBytes) {
-      this.buf = '';
-      throw new Error(`MCP SSE stream line exceeded ${this.maxEventBytes} byte cap`);
-    }
-    const out: ParsedSseEvent[] = [];
-    while (true) {
-      const nlIdx = this.buf.indexOf('\n');
-      const crIdx = this.buf.indexOf('\r');
-      let idx = -1;
-      if (nlIdx !== -1 && crIdx !== -1) idx = Math.min(nlIdx, crIdx);
-      else if (nlIdx !== -1) idx = nlIdx;
-      else if (crIdx !== -1) idx = crIdx;
-      if (idx === -1) break;
-      const line = this.buf.slice(0, idx);
-      if (this.buf[idx] === '\r') {
-        if (idx + 1 < this.buf.length && this.buf[idx + 1] === '\n') {
-          this.buf = this.buf.slice(idx + 2);
-        } else {
-          if (idx + 1 === this.buf.length) {
-            this.pendingCr = true;
-          }
-          this.buf = this.buf.slice(idx + 1);
-        }
-      } else {
-        this.buf = this.buf.slice(idx + 1);
-      }
-      const evt = this.processLine(line);
-      if (evt) out.push(evt);
-    }
-    return out;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-
-  flush(): ParsedSseEvent[] {
-    this.pendingCr = false;
-    const out: ParsedSseEvent[] = [];
-    if (this.buf.length > 0) {
-      const evt = this.processLine(this.buf.replace(/\r$/, ''));
-      this.buf = '';
-      if (evt) out.push(evt);
-    }
-    const final = this.emitCurrent();
-    if (final) out.push(final);
-    return out;
-  }
-
-  private processLine(line: string): ParsedSseEvent | undefined {
-    if (line === '') {
-      return this.emitCurrent();
-    }
-    if (line.startsWith(':')) return undefined;
-    const colon = line.indexOf(':');
-    const field = colon === -1 ? line : line.slice(0, colon);
-    let value = colon === -1 ? '' : line.slice(colon + 1);
-    if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'event') {
-      this.eventName = value || 'message';
-      this.hasEventFields = true;
-    } else if (field === 'data') {
-      this.eventBytes += Buffer.byteLength(value, 'utf8') + 1;
-      if (this.eventBytes > this.maxEventBytes) {
-        throw new Error(`MCP SSE event exceeded ${this.maxEventBytes} byte cap`);
-      }
-      this.dataLines.push(value);
-      this.hasEventFields = true;
-    } else if (field === 'id') {
-      if (!value.includes('\0')) {
-        this.lastId = value;
-        this.hasEventFields = true;
-      }
-    } else if (field === 'retry') {
-      if (/^\d+$/.test(value)) {
-        this.retryMs = Math.min(60_000, Number(value));
-        this.hasEventFields = true;
-      }
-    }
-    return undefined;
-  }
-
-  private emitCurrent(): ParsedSseEvent | undefined {
-    if (!this.hasEventFields) {
-      this.eventName = 'message';
-      this.eventBytes = 0;
-      return undefined;
-    }
-    const evt: ParsedSseEvent = {
-      event: this.eventName,
-      data: this.dataLines.join('\n'),
-      ...(this.lastId !== undefined ? { id: this.lastId } : {}),
-      ...(this.retryMs !== undefined ? { retryMs: this.retryMs } : {}),
-    };
-    this.eventName = 'message';
-    this.dataLines = [];
-    this.eventBytes = 0;
-    this.retryMs = undefined;
-    this.hasEventFields = false;
-    return evt;
-  }
+  const text = body.take();
+  if (typeof text === 'string') return text;
+  throw tooLargeError(id, text);
 }
 
 async function resolveSseEndpointDestination(
@@ -1222,103 +1124,73 @@ export class McpStdioPluginClient extends McpClientBase {
     return said ? `${how}: ${said}` : how;
   }
 
+  private handleLine(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, line: string): void {
+    let msg: JsonRpcMessage;
+    try {
+      const parsed = parseJsonExactly(line);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      msg = parsed as JsonRpcMessage;
+    } catch {
+      // What a program prints besides its messages.
+      return;
+    }
+    this.hear(msg);
+    if (isValidJsonRpcRequest(msg)) {
+      if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
+        this.answerServer(proc, {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32000, message: 'Too many concurrent server-initiated requests' },
+        });
+        return;
+      }
+      this.queuedServerRequests += 1;
+      this.serverRequestChain = this.serverRequestChain
+        .then(async () => {
+          if (this.proc !== proc || this.closed) return;
+          const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
+          if (reply) this.answerServer(proc, reply);
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.queuedServerRequests = Math.max(0, this.queuedServerRequests - 1);
+        });
+      return;
+    }
+    if (typeof msg.id !== 'number' || !isValidJsonRpcResponse(msg)) return;
+    const waiting = this.pending.get(msg.id);
+    if (msg.error !== undefined && msg.error !== null) waiting?.reject(extractJsonRpcError(msg.error, 'MCP error', this.config));
+    else waiting?.resolve(msg.result);
+  }
+
+  private answerServer(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, reply: Record<string, unknown>): void {
+    if (this.proc !== proc || this.closed) return;
+    try {
+      proc.stdin.write(`${JSON.stringify(reply)}\n`);
+    } catch {
+      // Its input is closed.
+    }
+  }
+
   private async readLoop(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, stream: ReadableStream<Uint8Array>): Promise<void> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
-    let buf = '';
-    let bufferedBytes = 0;
-    let tooLong: string | undefined;
-    const abortLineOverflow = async (): Promise<never> => {
-      tooLong = `it sent more than ${MAX_STDIO_LINE_BYTES / (1024 * 1024)} MB in one line`;
-      await reader.cancel().catch(() => {});
-      this.killProcessGroup(proc, 'SIGKILL');
-      throw new Error(tooLong);
-    };
+    const message = new IncomingMessage(this.config.roomFor);
     try {
       while (!this.closed && this.proc === proc) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (!value) continue;
-        if (bufferedBytes + value.byteLength > MAX_STDIO_LINE_BYTES) {
-          const firstNl = value.indexOf(0x0a);
-          const pendingLineBytes = firstNl === -1 ? bufferedBytes + value.byteLength : bufferedBytes + firstNl;
-          if (pendingLineBytes > MAX_STDIO_LINE_BYTES) {
-            await abortLineOverflow();
-          }
+        this.heard();
+        const lines = decoder.decode(value, { stream: true }).split('\n');
+        const rest = lines.pop()!;
+        for (const line of lines) {
+          message.add(line);
+          const whole = message.take();
+          if (typeof whole !== 'string') refuseTooLarge(this.config.id, this.pending, whole);
+          else if (whole.trim()) this.handleLine(proc, whole);
         }
-        buf += decoder.decode(value, { stream: true });
-        bufferedBytes = Buffer.byteLength(buf, 'utf8');
-        if (bufferedBytes > MAX_STDIO_LINE_BYTES && buf.indexOf('\n') === -1) {
-          await abortLineOverflow();
-        }
-        while (true) {
-          const idx = buf.indexOf('\n');
-          if (idx === -1) break;
-          const rawLine = buf.slice(0, idx);
-          if (Buffer.byteLength(rawLine, 'utf8') > MAX_STDIO_LINE_BYTES) {
-            await abortLineOverflow();
-          }
-          const line = rawLine.trim();
-          buf = buf.slice(idx + 1);
-          bufferedBytes = Buffer.byteLength(buf, 'utf8');
-          if (!line) continue;
-          try {
-            const parsed = parseJsonExactly(line);
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-            const msg = parsed as JsonRpcMessage;
-            this.hear(msg);
-            if (isValidJsonRpcRequest(msg)) {
-              if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
-                if (this.proc === proc && !this.closed) {
-                  try {
-                    proc.stdin.write(
-                      `${JSON.stringify({
-                        jsonrpc: '2.0',
-                        id: msg.id,
-                        error: { code: -32000, message: 'Too many concurrent server-initiated requests' },
-                      })}\n`,
-                    );
-                  } catch {
-                    // child stdin closed
-                  }
-                }
-                continue;
-              }
-              this.queuedServerRequests += 1;
-              this.serverRequestChain = this.serverRequestChain
-                .then(async () => {
-                  if (this.proc !== proc || this.closed) return;
-                  const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-                  if (reply && this.proc === proc && !this.closed) {
-                    try {
-                      proc.stdin.write(`${JSON.stringify(reply)}\n`);
-                    } catch {
-                      // child stdin closed before elicitation reply could be written
-                    }
-                  }
-                })
-                .catch(() => {
-                  // ignore elicitation handler/write failures on closing child
-                })
-                .finally(() => {
-                  this.queuedServerRequests = Math.max(0, this.queuedServerRequests - 1);
-                });
-              continue;
-            }
-            if (typeof msg.id === 'number' && isValidJsonRpcResponse(msg)) {
-              const p = this.pending.get(msg.id);
-              if (p) {
-                const rpcErr = msg.error !== undefined && msg.error !== null
-                  ? extractJsonRpcError(msg.error, 'MCP error', this.config)
-                  : undefined;
-                if (rpcErr) p.reject(rpcErr);
-                else p.resolve(msg.result);
-              }
-            }
-          } catch {
-            // ignore non-JSON diagnostic lines
-          }
-        }
+        message.add(rest);
+        refuseTooLarge(this.config.id, this.pending, message.tooLarge);
       }
     } catch {
       // stream closed on kill or plugin exit
@@ -1334,7 +1206,7 @@ export class McpStdioPluginClient extends McpClientBase {
         const reason = this.whyItEnded(proc);
         // Ensure a child that closes stdout without exiting is terminated and never detached from stop()
         this.teardownPromise = reason.then(() => this.beginProcTeardown(proc, tmpDirToClean));
-        const why = tooLong ?? await reason;
+        const why = await reason;
         for (const p of unanswered) {
           p.reject(new Error(`MCP plugin "${this.config.id}" disconnected: ${why}`));
         }
@@ -1609,32 +1481,28 @@ export class McpHttpSseClient extends McpClientBase {
   ): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
-    const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
+    const parser = new SseFrameParser(this.config.roomFor);
     let resolvedEndpoint = false;
+    const handleEvent = ({ event, data, tooLarge }: ParsedSseEvent): void => {
+      if (tooLarge) {
+        refuseTooLarge(this.config.id, this.pending, tooLarge);
+      } else if (event === 'endpoint' && !resolvedEndpoint) {
+        resolvedEndpoint = true;
+        onEndpoint(data.trim());
+      } else {
+        this.handleSsePayload(data);
+      }
+    };
     try {
       while (!this.closed && !abort.signal.aborted) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value) continue;
         this.heard();
-        const events = parser.push(decoder.decode(value, { stream: true }));
-        for (const evt of events) {
-          if (evt.event === 'endpoint' && !resolvedEndpoint) {
-            resolvedEndpoint = true;
-            onEndpoint(evt.data.trim());
-            continue;
-          }
-          this.handleSsePayload(evt.data);
-        }
+        for (const evt of parser.push(decoder.decode(value, { stream: true }))) handleEvent(evt);
+        refuseTooLarge(this.config.id, this.pending, parser.tooLarge);
       }
-      for (const evt of parser.flush()) {
-        if (evt.event === 'endpoint' && !resolvedEndpoint) {
-          resolvedEndpoint = true;
-          onEndpoint(evt.data.trim());
-          continue;
-        }
-        this.handleSsePayload(evt.data);
-      }
+      for (const evt of parser.flush()) handleEvent(evt);
       if (!resolvedEndpoint) {
         onEndpointError(new Error(`MCP HTTP+SSE "${this.config.id}" closed before sending endpoint event`));
       }
@@ -1820,11 +1688,7 @@ export class McpHttpSseClient extends McpClientBase {
     const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (resp.status === 200 && ct.includes('application/json')) {
       try {
-        const body = await readBoundedTextStream(resp, MAX_JSON_RESPONSE_BYTES);
-        if (body.truncated) {
-          throw new Error(`MCP HTTP+SSE "${this.config.id}" JSON response exceeded ${MAX_JSON_RESPONSE_BYTES} byte cap`);
-        }
-        const parsedRaw = parseJsonExactly(body.text || '{}');
+        const parsedRaw = parseJsonExactly((await readBody(resp, this.config)) || '{}');
         if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
           const parsed = parsedRaw as JsonRpcMessage;
           if (parsed.id === id && isValidJsonRpcResponse(parsed)) {
@@ -2046,12 +1910,19 @@ export class McpHttpClient extends McpClientBase {
     if (!resp.body) return {};
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
-    const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
+    const parser = new SseFrameParser(this.config.roomFor);
     let matched: JsonRpcMessage | undefined;
+    let tooLarge: Error | undefined;
     let lastEventId: string | undefined;
     let retryMs: number | undefined;
 
+    const refuseIfAnswer = (message: TooLargeMessage | undefined): void => {
+      if (message?.answers !== targetId) return;
+      tooLarge = tooLargeError(this.config.id, message);
+      throw tooLarge;
+    };
     const inspectEvent = async (evt: ParsedSseEvent): Promise<void> => {
+      refuseIfAnswer(evt.tooLarge);
       if (evt.id !== undefined) lastEventId = evt.id;
       if (evt.retryMs !== undefined) retryMs = evt.retryMs;
       const payload = evt.data.trim();
@@ -2085,6 +1956,7 @@ export class McpHttpClient extends McpClientBase {
           await inspectEvent(evt);
           if (matched) break;
         }
+        refuseIfAnswer(parser.tooLarge);
       }
       if (!matched) {
         for (const evt of parser.flush()) {
@@ -2094,7 +1966,7 @@ export class McpHttpClient extends McpClientBase {
       }
     } catch (err) {
       // A call whose stream was lost can go on where it was, when the server numbers its messages.
-      if (!call || call.signal.aborted || this.closed || lastEventId === undefined) throw err;
+      if (tooLarge || !call || call.signal.aborted || this.closed || lastEventId === undefined) throw err;
     } finally {
       await reader.cancel().catch(() => {});
       reader.releaseLock();
@@ -2294,11 +2166,7 @@ export class McpHttpClient extends McpClientBase {
       return resultOf(method, matched.result);
     }
 
-    const body = await readBoundedTextStream(resp, MAX_JSON_RESPONSE_BYTES);
-    if (body.truncated) {
-      throw new Error(`MCP HTTP "${this.config.id}" JSON response exceeded ${MAX_JSON_RESPONSE_BYTES} byte cap`);
-    }
-    const trimmed = body.text.trim();
+    const trimmed = (await readBody(resp, this.config)).trim();
     if (!trimmed) {
       throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned empty response body`);
     }
@@ -2515,7 +2383,7 @@ export class McpHttpClient extends McpClientBase {
         let serverRetryMs: number | undefined;
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
-        const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
+        const parser = new SseFrameParser(this.config.roomFor);
         const handleStandaloneEvent = async (evt: ParsedSseEvent): Promise<void> => {
           receivedAnyEvent = true;
           if (evt.id !== undefined) lastEventId = evt.id;

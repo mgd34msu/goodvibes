@@ -345,7 +345,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
           <div className="gv-card">
             <div className="gv-row-between" style={{ marginBottom: 6 }}>
               <strong>SQLite CAS Kanban Board ({cards.length})</strong>
-              <div className="gv-row" style={{ gap: 6 }}>
+              <div className="gv-row-wrap">
                 <input
                   className="gv-input gv-mono"
                   style={{ width: 130 }}

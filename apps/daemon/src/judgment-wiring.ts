@@ -2,14 +2,11 @@ import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import {
   computeStatisticalDrift,
   createSystemOnePort,
-  DEFAULT_MODEL,
-  endpointKind,
   HOSTED_BASE_URL,
   JudgmentError,
   truthOf,
   withDecisionLog,
   type AnswerWatches,
-  type JudgmentAdapterKind,
   type JudgmentConfig,
   type JudgmentFallback,
   type JudgmentPort,
@@ -26,7 +23,7 @@ import {
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import type { DaemonLiveServices, DecisionDriftSummary } from './daemon-context.ts';
-import { DecisionModel, storedFallbacks, type KeyPlace } from './decision-model.ts';
+import { adapterOf, decisionEndpoint, DecisionModel, storedFallbacks, type KeyPlace } from './decision-model.ts';
 
 export interface DaemonJudgmentDeps {
   readonly dataDir: string;
@@ -37,8 +34,8 @@ export interface DaemonJudgmentDeps {
   readonly secretValuesProvider: () => readonly string[];
   readonly getCalibrationRecords?: (() => readonly GateCalibrationRecord[]) | undefined;
   readonly onCalibrationApplied?: ((records: readonly GateCalibrationRecord[], endpoint: string | undefined) => void) | undefined;
-  /** Whether a reply is running, so that the decision model may be needed soon. */
-  readonly isNeeded: () => boolean;
+  /** When the longest running reply began, by `performance.now()`; undefined while none runs. */
+  readonly runningSince: () => number | undefined;
   /** Told when the decision model stops answering and when it answers again. */
   readonly onAnswering: (answers: boolean) => void;
 }
@@ -48,11 +45,6 @@ export interface DaemonJudgmentTools {
   readonly buildJevEvaluatorAsync: () => Promise<ReturnType<typeof createJudgmentPolicyEvaluator> | undefined>;
   readonly computeDecisionDrift: (limit?: number) => DecisionDriftSummary;
 }
-
-const parseAdapterKind = (val: unknown): JudgmentAdapterKind | undefined =>
-  val === 'system-one' || val === 'cloudflare-workers-ai' || val === 'laya' || val === 'openai-logprobs'
-    ? val
-    : undefined;
 
 const ALLOWED_PROVIDER_API_KEY_NAMES: ReadonlySet<string> = (() => {
   const set = new Set<string>([
@@ -101,8 +93,13 @@ export function isAllowedEmbeddingsSecretKey(rawKey: string): boolean {
   return isAllowedDecisionSecretKey(trimmed);
 }
 
+export function decisionTimeoutMs(sink: EventSink): number {
+  const saved = sink.getSetting<unknown>('decision.timeoutMs', 30_000);
+  return typeof saved === 'number' && Number.isFinite(saved) ? Math.max(2_000, Math.min(120_000, Math.floor(saved))) : 30_000;
+}
+
 /** Where a name leads to: a variable counts before what is stored. */
-const placeOf = (name: string): KeyPlace => ({ name, isVariable: Boolean(process.env[name]?.trim()) });
+export const placeOf = (name: string): KeyPlace => ({ name, isVariable: Boolean(process.env[name]?.trim()) });
 
 export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgmentTools {
   const { dataDir, sink, secrets, decisionLog, live, secretValuesProvider } = deps;
@@ -149,28 +146,30 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       const place = decisionModel.keyFor(address);
       return (place && resolve(place)?.trim()) ?? '';
     };
-    const { main, usual } = decisionModel.settings();
+    const { main, usual, fallbacks: setFallbacks } = decisionModel.settings();
+    /** Every question to a model that is set but can't be asked fails, which is shown. */
+    const cannotAsk = (reason: 'no-credential' | 'target-configuration', message: string): NonNullable<ReturnType<typeof createJudgmentPolicyEvaluator>> => {
+      commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
+      return { cannotAnswer: reason, evaluate: () => Promise.reject(new JudgmentError('invalid-request', message, { reason })) };
+    };
     if (sink.getSetting<string>('decision.policy', 'hybrid') === 'no-decision-model') {
       commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
       return undefined;
     }
 
     try {
-      const safeBaseUrl = assertSafeServiceBaseUrl(main.address || usual.address, 'decision.baseUrl');
-      const kind = endpointKind(safeBaseUrl);
-      const apiKey = keyFor(safeBaseUrl);
-      // Hosted default endpoint requires an API key; self-hosted/local endpoints may run keyless (`authentication: 'none'`)
-      if (!apiKey && safeBaseUrl === HOSTED_BASE_URL) {
-        commitJudgmentState(undefined, undefined, activeCalibrationRecords, main.address ? safeBaseUrl : undefined);
-        return undefined;
+      const mainAddress = assertSafeServiceBaseUrl(main.address || usual.address, 'decision.baseUrl');
+      const mainKey = keyFor(mainAddress);
+      const targets: JudgmentFallback[] = [];
+      // The hosted server answers nobody without a key; others may need none.
+      if (mainKey || mainAddress !== HOSTED_BASE_URL) {
+        targets.push({
+          endpoint: decisionEndpoint(mainAddress, mainKey, adapterOf(sink.getSetting<unknown>('decision.adapter', null))),
+          model: main.model || usual.model,
+        });
       }
-      const model = main.model || usual.model;
-      const adapter = parseAdapterKind(sink.getSetting<unknown>('decision.adapter', null));
-
-      const fallbacks: JudgmentFallback[] = [];
       for (const rec of storedFallbacks(sink)) {
-        const fbModel = typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : DEFAULT_MODEL;
-        const fbAdapter = parseAdapterKind(rec['adapter']);
+        const fbModel = typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : usual.model;
         try {
           const fbUrl = assertSafeServiceBaseUrl(String(rec['baseUrl']), 'decision.fallbacks[].baseUrl');
           const fbKeyName = typeof rec['secretKey'] === 'string' && rec['secretKey'].trim() ? rec['secretKey'].trim() : undefined;
@@ -179,40 +178,30 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
             continue;
           }
           const fbApiKey = fbKeyName === undefined ? keyFor(fbUrl) : resolve(placeOf(fbKeyName))?.trim() ?? '';
-          const fbAuth: 'bearer' | 'none' = rec['authentication'] === 'none' || !fbApiKey ? 'none' : 'bearer';
           if (fbUrl === HOSTED_BASE_URL && !fbApiKey) continue;
-          fallbacks.push({
-            endpoint: {
-              kind: endpointKind(fbUrl),
-              baseURL: fbUrl,
-              apiKey: fbApiKey,
-              authentication: fbAuth,
-              ...(fbAdapter !== undefined ? { adapter: fbAdapter } : {}),
-            },
-            model: fbModel,
-          });
+          const isKeyless = rec['authentication'] === 'none' || !fbApiKey;
+          targets.push({ endpoint: decisionEndpoint(fbUrl, fbApiKey, adapterOf(rec['adapter']), isKeyless ? 'none' : 'bearer'), model: fbModel });
         } catch {
           // Skip invalid fallback entry without poisoning primary target
         }
       }
+      const [first, ...fallbacks] = targets;
+      if (first === undefined) {
+        if (main.address || main.model || setFallbacks.length > 0) return cannotAsk('no-credential', 'The server of the decision model has no key.');
+        commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
+        return undefined;
+      }
+      const { model, endpoint } = first;
+      const safeBaseUrl = endpoint.baseURL;
 
-      const savedTimeout = sink.getSetting<unknown>('decision.timeoutMs', 30_000);
-      const timeoutMs = typeof savedTimeout === 'number' && Number.isFinite(savedTimeout)
-        ? Math.max(2_000, Math.min(120_000, Math.floor(savedTimeout)))
-        : 30_000;
+      const timeoutMs = decisionTimeoutMs(sink);
       const cfg: JudgmentConfig = {
-        endpoint: {
-          kind,
-          baseURL: safeBaseUrl,
-          apiKey,
-          authentication: apiKey ? 'bearer' : 'none',
-          ...(adapter !== undefined ? { adapter } : {}),
-        },
+        endpoint,
         model,
         timeoutMs,
         retry: {},
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
-        isNeeded: deps.isNeeded,
+        runningSince: deps.runningSince,
         onAnswering: deps.onAnswering,
         watches,
       };
@@ -223,7 +212,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       const nextTarget: DaemonLiveServices['currentDecisionTarget'] = {
         endpoint: safeBaseUrl,
         model,
-        adapter: adapter ?? 'auto',
+        adapter: endpoint.adapter ?? 'auto',
       };
 
       // Optional low-stakes local target for stakes-tiered routing (calibrated independently per target endpoint/model!)
@@ -238,20 +227,13 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
           if (safeLowUrl !== HOSTED_BASE_URL || Boolean(lowKey)) {
             const lowModelRaw = sink.getSetting<unknown>('decision.lowStakesModel', null);
             const lowModel = typeof lowModelRaw === 'string' && lowModelRaw.trim() ? lowModelRaw.trim() : model;
-            const lowAdapter = parseAdapterKind(sink.getSetting<unknown>('decision.lowStakesAdapter', null));
             const lowPort = withDecisionLog(
               createSystemOnePort({
-                endpoint: {
-                  kind: endpointKind(safeLowUrl),
-                  baseURL: safeLowUrl,
-                  apiKey: lowKey,
-                  authentication: lowKey ? 'bearer' : 'none',
-                  ...(lowAdapter !== undefined ? { adapter: lowAdapter } : {}),
-                },
+                endpoint: decisionEndpoint(safeLowUrl, lowKey, adapterOf(sink.getSetting<unknown>('decision.lowStakesAdapter', null))),
                 model: lowModel,
                 timeoutMs,
                 retry: {},
-                isNeeded: deps.isNeeded,
+                runningSince: deps.runningSince,
                 watches: lowStakesWatches,
               }),
               decisionLog,
@@ -283,13 +265,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       commitJudgmentState(highPort, nextTarget, activeCalibrationRecords, safeBaseUrl);
       return evaluator;
     } catch {
-      // A model is set but its settings can't be used: every question to it fails, which is shown.
-      commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
-      return {
-        evaluate: () => Promise.reject(
-          new JudgmentError('invalid-request', 'The decision model settings cannot be used.', { reason: 'target-configuration' }),
-        ),
-      };
+      return cannotAsk('target-configuration', 'The decision model settings cannot be used.');
     }
   };
 

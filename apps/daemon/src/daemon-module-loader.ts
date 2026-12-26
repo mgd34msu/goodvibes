@@ -730,7 +730,9 @@ export function populateOptInCatalog(deps: {
     },
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
-      if (mgr) mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      if (!mgr) return;
+      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      channelReplies.sendWaiting();
     },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
@@ -1115,7 +1117,11 @@ export function populateOptInCatalog(deps: {
         });
       }
     },
-    onChannelInbound: (msg, mayGoElsewhere) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere }),
+    onChannelInbound: async (msg, mayGoElsewhere) => {
+      // What had arrived before the last end comes while the modules still begin.
+      await daemonCtx.whenToolsReady([]);
+      return channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere });
+    },
     isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),

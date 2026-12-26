@@ -22,6 +22,7 @@ test('a chat gets each answer and what follows from it once, and nothing of what
       return { pluginId: 'p', id: 'c', surface: 'p', result: undefined };
     },
   }, () => hasWork);
+  replies.start();
   const project = engine.upsertProject({ name: 'p', path: dir });
   const { id: sessionId } = engine.createSession({ projectId: project.id, title: 'Chat', driverId: 'claude-code' });
   const chat = { channelId: 'plugin:p:c', sender: 'me' };

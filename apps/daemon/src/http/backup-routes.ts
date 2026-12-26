@@ -1,16 +1,4 @@
-import { Database } from 'bun:sqlite';
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  lstatSync,
-  mkdtempSync,
-  openSync,
-  readSync,
-  rmSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
@@ -18,8 +6,8 @@ import {
   STEP_UP_ASSERTION_HEADER,
 } from '../opt-in-ports.ts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { chmodPrivateFile, createContainedKeychainRunner } from '@goodvibes/sandbox';
-import { exportEncryptedHomeBackup } from '@goodvibes/secrets';
+import { createContainedKeychainRunner } from '@goodvibes/sandbox';
+import { BACKUP_BYTES_HEADER, openEncryptedHomeBackup, type HomeBackup } from '@goodvibes/secrets';
 import {
   isRelayedHttpRequest,
   relayStepUpVerifiedStorage,
@@ -31,11 +19,12 @@ import type { HttpRequestContext } from './loopback-uid.ts';
 import type { HttpRequestHelpers } from './shared.ts';
 
 const MAX_BACKUP_EXPORT_BODY_BYTES = 16 * 1024;
-const STREAM_CHUNK_BYTES = 64 * 1024;
 
 const BackupExportBodySchema = z.object({
   passphrase: z.string().min(1, 'passphrase must be a non-empty string').max(4096, 'passphrase is too long'),
   includeCodeIndexes: z.boolean().optional(),
+  /** How much space is free where the backup is to go. */
+  freeBytes: z.number().int().nonnegative().optional(),
 });
 
 export interface BackupRouteHandlers {
@@ -53,10 +42,6 @@ function isStrictOwnerPrincipal(principal: AuthPrincipal): boolean {
     && principal.sessionId === undefined
     && principal.authSource !== 'continuation'
   );
-}
-
-function escapeSqliteStringLiteral(value: string): string {
-  return value.replace(/'/g, "''");
 }
 
 function jsonNoStore(
@@ -122,59 +107,33 @@ async function readBoundedTextBody(
   return { ok: true, text: new TextDecoder('utf-8', { fatal: false }).decode(combined) };
 }
 
-function createTempFileCleanupStream(
-  filePath: string,
-  signal: AbortSignal,
-  cleanupWorkDir: () => void,
-): ReadableStream<Uint8Array> {
-  let fd: number | null = openSync(filePath, 'r');
-  let finished = false;
-  const finish = (): void => {
-    if (finished) return;
-    finished = true;
-    signal.removeEventListener('abort', onAbort);
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-      fd = null;
-    }
-    cleanupWorkDir();
-  };
-  const onAbort = (): void => { finish(); };
-  if (signal.aborted) {
-    finish();
-  } else {
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
-
+/** The backup is packed and sealed as fast as it is taken. `close` is called once, however it ends. */
+function streamOf(backup: HomeBackup, close: () => void): ReadableStream<Uint8Array> {
+  const pieces = backup.pieces();
   return new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (finished || fd === null || signal.aborted) {
-        finish();
-        try { controller.close(); } catch { /* ignore */ }
-        return;
-      }
+    async pull(controller) {
       try {
-        const buf = new Uint8Array(STREAM_CHUNK_BYTES);
-        const bytesRead = readSync(fd, buf, 0, STREAM_CHUNK_BYTES, null);
-        if (bytesRead <= 0) {
-          finish();
-          controller.close();
+        const { done, value } = await pieces.next();
+        if (!done) {
+          controller.enqueue(value);
           return;
         }
-        controller.enqueue(bytesRead === STREAM_CHUNK_BYTES ? buf : buf.subarray(0, bytesRead));
+        close();
+        controller.close();
       } catch (err) {
-        finish();
+        close();
         controller.error(err);
       }
     },
-    cancel() {
-      finish();
+    async cancel() {
+      await pieces.return(undefined).catch(() => {});
+      close();
     },
   });
 }
 
 export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHandlers {
-  const { dataDir, options, sink, live, auth, secretValuesProvider } = daemon;
+  const { dataDir, dbPath, options, sink, live, auth, secretValuesProvider } = daemon;
 
   const verifyMandatoryRelayedBackupStepUp = async (input: {
     readonly req: Request;
@@ -396,70 +355,25 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
       }
     }
 
-    const workDir = mkdtempSync(join(tmpdir(), 'gvbackup-online-'));
-    chmodSync(workDir, 0o700);
-    let workDirCleaned = false;
-    let handoffToStream = false;
-    const cleanupWorkDir = (): void => {
-      if (workDirCleaned) return;
-      workDirCleaned = true;
-      try {
-        rmSync(workDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort temp cleanup
-      }
-    };
-
+    let close = (): void => {};
+    let isHandedOver = false;
     try {
-      // 1. Capture consistent online SQLite snapshots via VACUUM INTO inside 0700 workDir
       sink.flushStreamingDeltas();
-      const gvSnapPath = join(workDir, 'goodvibes.db');
-      sink.db.exec(`VACUUM INTO '${escapeSqliteStringLiteral(gvSnapPath)}';`);
-      chmodPrivateFile(gvSnapPath);
-
-      let decSnapPath: string | undefined;
-      const decisionsLivePath = join(dataDir, 'decisions.db');
-      if (existsSync(decisionsLivePath)) {
-        const decSt = lstatSync(decisionsLivePath);
-        if (!decSt.isSymbolicLink() && decSt.isFile()) {
-          decSnapPath = join(workDir, 'decisions.db');
-          const decDb = new Database(decisionsLivePath);
-          try {
-            decDb.exec('PRAGMA busy_timeout = 5000;');
-            decDb.exec('PRAGMA trusted_schema = OFF;');
-            decDb.exec(`VACUUM INTO '${escapeSqliteStringLiteral(decSnapPath)}';`);
-          } finally {
-            decDb.close();
-          }
-          chmodPrivateFile(decSnapPath);
-        }
-      }
-
-      // 2. Build portable AEAD-encrypted .gvbackup archive without acquiring offline writer lock
-      const outFile = join(workDir, 'goodvibes-backup.gvbackup');
-      const exportResult = await exportEncryptedHomeBackup({
+      // The home folder is this service's own, so nobody else has to be kept out of it.
+      const opened = await openEncryptedHomeBackup({
         dataDir,
-        outFile,
+        ...(dbPath !== ':memory:' && resolve(dbPath) !== resolve(dataDir, 'goodvibes.db') ? { mainDatabase: resolve(dbPath) } : {}),
         passphrase: parsedBody.data.passphrase,
-        ...(parsedBody.data.includeCodeIndexes !== undefined
-          ? { includeCodeIndexes: parsedBody.data.includeCodeIndexes }
-          : {}),
-        dbSnapshots: {
-          goodvibesDb: gvSnapPath,
-          ...(decSnapPath !== undefined ? { decisionsDb: decSnapPath } : {}),
-        },
+        includeCodeIndexes: parsedBody.data.includeCodeIndexes,
         allowWithoutLock: true,
         secretsStoreOptions: {
           keychainRunner: createContainedKeychainRunner(),
           ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
         },
+        signal: req.signal,
       });
-
-      // Immediately remove intermediate unencrypted SQLite snapshots before streaming encrypted output
-      try { rmSync(gvSnapPath, { force: true }); } catch { /* ignore */ }
-      if (decSnapPath) {
-        try { rmSync(decSnapPath, { force: true }); } catch { /* ignore */ }
-      }
+      close = opened.close;
+      await opened.backup.expectToFit(parsedBody.data.freeBytes, 'where it is to go');
 
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -468,26 +382,27 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
         return withCors(new Response('Service Unavailable', { status: 503 }));
       }
 
-      const stream = createTempFileCleanupStream(outFile, req.signal, cleanupWorkDir);
-      handoffToStream = true;
       const headers = new Headers(securityHeaders());
       headers.set('Content-Type', 'application/octet-stream');
       headers.set('Content-Disposition', 'attachment; filename="goodvibes-backup.gvbackup"');
-      headers.set('Content-Length', String(exportResult.bytesWritten));
+      headers.set(BACKUP_BYTES_HEADER, String(opened.backup.bytes));
       headers.set('Cache-Control', 'no-store');
       headers.set('X-Content-Type-Options', 'nosniff');
       if (allowedCorsOrigin) {
-        headers.set('Access-Control-Expose-Headers', 'Content-Disposition');
+        headers.set('Access-Control-Expose-Headers', `Content-Disposition, ${BACKUP_BYTES_HEADER}`);
       }
-      return withCors(new Response(stream, { status: 200, headers }));
+      const answer = withCors(new Response(streamOf(opened.backup, close), { status: 200, headers }));
+      isHandedOver = true;
+      return answer;
     } catch (err) {
+      if (req.signal.aborted) {
+        return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeMsg = redactLocalText(rawMsg, [...secretValuesProvider(), parsedBody.data.passphrase]);
       return withCors(jsonNoStore({ ok: false, code: 'BACKUP_EXPORT_FAILED', message: safeMsg }, 500));
     } finally {
-      if (!handoffToStream) {
-        cleanupWorkDir();
-      }
+      if (!isHandedOver) close();
     }
   };
 

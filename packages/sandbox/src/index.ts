@@ -35,6 +35,8 @@ export {
   writeAllSync,
   writeFileAtomic,
 } from './fs-safety.ts';
+export { endWithout } from './busy-threads.ts';
+export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -52,6 +54,7 @@ export {
   type DiscoverOpenAiModelsOptions,
   type LocalRuntimeDescriptor,
 } from './local-discovery.ts';
+export { untilSilent } from './silence.ts';
 export {
   compileSafeRegex,
   SafeRegex,

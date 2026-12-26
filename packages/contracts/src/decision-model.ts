@@ -4,10 +4,28 @@
  */
 import { isAtServerOf, keyIsForLine } from './server-address.ts';
 
+/** How a server is asked for a decision. */
+export const DECISION_FORMATS = ['decision', 'laya', 'openai'] as const;
+export type DecisionFormat = (typeof DECISION_FORMATS)[number];
+
+export const DECISION_FORMAT_NAMES: Readonly<Record<DecisionFormat, string>> = {
+  decision: 'Decision model',
+  laya: 'Laya',
+  openai: 'OpenAI',
+};
+
+/** What a form says under the chosen format. */
+export const DECISION_FORMAT_HELP: Readonly<Record<DecisionFormat, string>> = {
+  decision: 'For Jev and other models made for decisions.',
+  laya: 'For a Laya server.',
+  openai: 'For a chat model whose server says how sure it is of each word, as llama.cpp, vLLM, Ollama and LM Studio do.',
+};
+
 /** Where a decision model is and what it is called there. Fields of the main one are empty while its usual ones count. */
 export interface DecisionTarget {
   readonly address: string;
   readonly model: string;
+  readonly format: DecisionFormat;
   /** The variable or stored name a setting written by hand takes the key from. */
   readonly keyName?: string | undefined;
 }
@@ -22,7 +40,7 @@ export interface DecisionModelKey {
 export interface DecisionModelSettings {
   readonly main: DecisionTarget;
   /** What counts where a field of the main one is empty. */
-  readonly usual: DecisionTarget;
+  readonly usual: Pick<DecisionTarget, 'address' | 'model'>;
   /** The one address that is asked with a key only. */
   readonly hosted: string;
   /** Asked in this order when the main one does not answer. */
@@ -35,6 +53,7 @@ export interface DecisionModelSettings {
 export interface DecisionTargetInput {
   readonly address: string;
   readonly model: string;
+  readonly format: DecisionFormat;
   /** Missing: the one its server has. `null`: none. */
   readonly key?: string | null | undefined;
 }

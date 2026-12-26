@@ -74,7 +74,8 @@ export class DeviceRequests {
       deviceId,
       title: 'The agent asks this device for something',
       body: 'Open GoodVibes to answer it.',
-      data: { kind: 'phone.command', ...requestForDevice(request) },
+      // A push holds less than 4 KB. GoodVibes gets the request itself once it is open there.
+      data: { kind: 'phone.command', commandId: request.commandId, deviceId },
     }).catch(() => {});
     this.tell(deviceId, { type: 'phone.command', ...requestForDevice(request) });
     return request;

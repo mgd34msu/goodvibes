@@ -1091,10 +1091,7 @@ export function populateOptInCatalog(deps: {
       channelBridge.dispatchScopedPush({
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
         body: lines.join(' '),
-        data: {
-          kind: 'occasion-due',
-          occasionIds: due.map((o) => o.id),
-        },
+        data: { kind: 'occasion-due' },
         requiredAnyScopes: ['admin'],
       });
     },

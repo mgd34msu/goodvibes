@@ -11,6 +11,7 @@ import {
   type InboundTriageNotice,
 } from './inbound-supervisor.ts';
 import type { WriteInSteps } from './kept-files.ts';
+import { addressOnTheWay, sameForAddress } from './mail-address.ts';
 import {
   decodeRfc2047,
   sanitizeMimeContentType,
@@ -206,9 +207,12 @@ function formatMailbox(name: string, address: string): string {
 
 /** A person or a list a mail goes to. */
 export interface Mailbox {
+  /** As it was written, which is how it is shown. */
   readonly address: string;
+  /** What a mail service is told. */
+  readonly sentTo: string;
   readonly name: string;
-  /** Both as they are written in a mail. */
+  /** The name and the address as they were written. */
   readonly header: string;
 }
 
@@ -260,21 +264,24 @@ function splitAddresses(header: string): string[] {
 
 /** One person, given as `name@host` or `Name <name@host>`; undefined for anything else. */
 function parseMailbox(entry: string): Mailbox | undefined {
-  if (SINGLE_EMAIL_RE.test(entry)) return { address: entry, name: '', header: entry };
+  const mailbox = (address: string, name = ''): Mailbox | undefined => {
+    const sentTo = addressOnTheWay(address);
+    return sentTo === undefined ? undefined : { address, sentTo, name, header: formatMailbox(name, address) };
+  };
+  if (SINGLE_EMAIL_RE.test(entry)) return mailbox(entry);
   const canonical = extractCanonicalEmailAddress(entry);
   if (!canonical) return undefined;
   const open = findTopLevelAngleOpen(entry);
-  if (open === -1) return { address: canonical, name: '', header: canonical };
+  if (open === -1) return mailbox(canonical);
   const address = entry.slice(open + 1, entry.indexOf('>', open)).trim();
   if (address.toLowerCase() !== canonical) return undefined;
-  const name = unquoteDisplayPrefix(entry.slice(0, open));
-  return { address, name, header: formatMailbox(name, address) };
+  return mailbox(address, unquoteDisplayPrefix(entry.slice(0, open)));
 }
 
 /** Each address once. */
 function eachOnce(mailboxes: readonly Mailbox[]): Mailbox[] {
   const known = new Set<string>();
-  return mailboxes.filter((m) => known.size < known.add(m.address.toLowerCase()).size);
+  return mailboxes.filter((m) => known.size < known.add(m.sentTo.toLowerCase()).size);
 }
 
 const headerOf = (mailboxes: readonly Mailbox[]): string => mailboxes.map((m) => m.header).join(', ');
@@ -295,7 +302,7 @@ export function parseRecipients(raw: string): { readonly mailboxes: readonly Mai
 export function replyAddresses(replyTo: string | undefined, from: string): string | undefined {
   const mailboxes = eachOnce(splitAddresses(sanitizeInboundHeader(replyTo ?? ''))
     .flatMap((entry) => parseMailbox(formatDecodedAddressHeader(entry)) ?? []));
-  const isSender = mailboxes.length === 1 && mailboxes[0]!.address.toLowerCase() === extractCanonicalEmailAddress(from);
+  const isSender = mailboxes.length === 1 && mailboxes[0]!.sentTo.toLowerCase() === sameForAddress(extractCanonicalEmailAddress(from));
   return mailboxes.length > 0 && !isSender ? headerOf(mailboxes) : undefined;
 }
 

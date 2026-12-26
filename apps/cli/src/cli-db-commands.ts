@@ -1,5 +1,8 @@
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { BootRollbackCoordinator } from '@goodvibes/daemon';
 import {
+  acquireHomeSingleWriterLock,
   HomeLockBusyError,
   HomeLockUnavailableError,
   salvageGoodVibesHomeDatabase,
@@ -7,6 +10,9 @@ import {
   type SalvageReport,
 } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+import { A_LATER_VERSION } from '../../daemon/src/boot-rollback.ts';
+import { whatIsKept } from '../../daemon/src/kept-database.ts';
+import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
@@ -21,15 +27,21 @@ export interface DbCommandOptions {
 
 export function formatDbHelpText(): string {
   return [
-    'goodvibes db <salvage> — Offline SQLite database recovery & maintenance',
+    'goodvibes db <check|restore|salvage> — Offline SQLite database recovery & maintenance',
     '',
     'Usage:',
+    '  goodvibes db check [--data-dir <dir>] [--json]',
+    '      Say whether this version can read the data, or whether a newer one has used it.',
+    '  goodvibes db restore [--data-dir <dir>] [--json]',
+    '      Put the data back as it was before the update to this version, with what was done since, to install',
+    '      the version before again. This works as long as the new version has not yet run without a failure.',
     '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] [--allow-foreign-key-violations] [--json]',
+    '      Repair a damaged database.',
     '',
     'Notes:',
-    '  - GoodVibes must not run meanwhile. To end it: goodvibes service stop',
-    '  - Preserves the original DB non-destructively as <db>.corrupt.<timestamp> before atomic swap.',
-    '  - Quarantines process-bound outbox rows, settles stuck sessions/messages/approvals, and rebuilds FTS5.',
+    '  - GoodVibes must not run during restore and salvage. To end it: goodvibes service stop',
+    '  - Salvage preserves the original DB non-destructively as <db>.corrupt.<timestamp> before atomic swap.',
+    '  - It quarantines process-bound outbox rows, settles stuck sessions/messages/approvals, and rebuilds FTS5.',
     '',
   ].join('\n');
 }
@@ -89,6 +101,27 @@ function formatSalvageReportText(report: SalvageReport): string {
   return lines.join('\n');
 }
 
+/** The data as the version before the update to this one left it, with what was done since. */
+function putDataBack(dataDir: string, usedBy: string | undefined): { readonly to: string; readonly message: string } {
+  // Only the version that has changed the data knows how it was.
+  if (usedBy !== undefined) {
+    const user = usedBy === A_LATER_VERSION ? 'A later version of GoodVibes' : `GoodVibes ${usedBy}`;
+    throw new Error(`The data was not put back. ${user} has used it last, and only that version can put it back.`);
+  }
+  const lock = acquireHomeSingleWriterLock(dataDir, { retryMs: 0 });
+  try {
+    const rollback = new BootRollbackCoordinator({ dataDir, currentVersion: GOODVIBES_VERSION, dbPath: join(dataDir, 'goodvibes.db') });
+    const done = rollback.putDataBack();
+    if (!done) {
+      throw new Error(`There is no copy of the data from before the update to GoodVibes ${GOODVIBES_VERSION}. It goes once that has run without a failure. Nothing was changed.`);
+    }
+    const { to, databases } = done;
+    return { to, message: `GoodVibes ${to} can read the data again. ${whatIsKept(databases, to)}` };
+  } finally {
+    lock.release();
+  }
+}
+
 /**
  * Offline `goodvibes db` command handler.
  * Dispatched before `bootstrapDaemonConnection()` so it never spawns a daemon or mutates a live WAL.
@@ -109,9 +142,9 @@ export async function runDbCommand(
     return 0;
   }
 
-  if (subcommand !== 'salvage') {
+  if (subcommand !== 'salvage' && subcommand !== 'check' && subcommand !== 'restore') {
     return emitUsageError(
-      `Unknown \`goodvibes db\` subcommand "${argv[0]!}" (expected: salvage)`,
+      `Unknown \`goodvibes db\` subcommand "${argv[0]!}" (expected: check, restore or salvage)`,
       errorOutput,
       out,
       errOut,
@@ -130,7 +163,7 @@ export async function runDbCommand(
     }
     if (!raw.startsWith('-')) {
       return emitUsageError(
-        `Unexpected positional argument "${raw}" for \`goodvibes db salvage\``,
+        `Unexpected positional argument "${raw}" for \`goodvibes db ${subcommand}\``,
         errorOutput,
         out,
         errOut,
@@ -139,6 +172,9 @@ export async function runDbCommand(
 
     const eqIdx = raw.indexOf('=');
     const flag = eqIdx >= 0 ? raw.slice(0, eqIdx) : raw;
+    if (subcommand !== 'salvage' && (flag === '--db' || flag === '--allow-foreign-key-violations')) {
+      return emitUsageError(`Unknown option "${flag}" for \`goodvibes db ${subcommand}\``, errorOutput, out, errOut);
+    }
     const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
     const assertNoVal = (): string | null => (
       inlineVal !== undefined ? `Flag "${flag}" does not accept a value` : null
@@ -201,7 +237,7 @@ export async function runDbCommand(
       }
       default:
         return emitUsageError(
-          `Unknown option "${flag}" for \`goodvibes db salvage\``,
+          `Unknown option "${flag}" for \`goodvibes db ${subcommand}\``,
           errorOutput,
           out,
           errOut,
@@ -209,7 +245,24 @@ export async function runDbCommand(
     }
   }
 
+  const isJson = output === 'json' || output === 'stream-json';
+  if (subcommand === 'check') {
+    const usedBy = newerVersionIn(dataDir);
+    // `scripts/install.sh` reads `usedBy`.
+    if (isJson) out(`${JSON.stringify({ schemaVersion: 1, ok: usedBy === undefined, usedBy })}\n`);
+    else out(usedBy === undefined ? `GoodVibes ${GOODVIBES_VERSION} can read the data in ${dataDir}.\n` : `${newerDataText(usedBy).join('\n')}\n`);
+    return usedBy === undefined ? 0 : 1;
+  }
+
   try {
+    const isMain = dbName === 'goodvibes.db';
+    const usedBy = isMain ? newerVersionIn(dataDir) : undefined;
+    if (subcommand === 'restore') {
+      const { to, message } = putDataBack(dataDir, usedBy);
+      out(isJson ? `${JSON.stringify({ schemaVersion: 1, ok: true, to, message })}\n` : `${message}\n`);
+      return 0;
+    }
+    if (usedBy !== undefined) throw new Error(`${dbName} was not repaired. ${newerDataText(usedBy).join(' ')}`);
     const report = await salvageGoodVibesHomeDatabase(dataDir, {
       dbName,
       lockRetryMs: 0,
@@ -217,7 +270,7 @@ export async function runDbCommand(
       ...(opts?.now !== undefined ? { now: opts.now } : {}),
     });
 
-    if (output === 'json' || output === 'stream-json') {
+    if (isJson) {
       out(`${JSON.stringify({ schemaVersion: 1, ok: true, ...report }, null, 2)}\n`);
     } else {
       out(formatSalvageReportText(report));
@@ -226,12 +279,12 @@ export async function runDbCommand(
   } catch (err) {
     let rawMsg: string;
     if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
-      rawMsg = `${dbName} was not repaired. ${err.message}`;
+      rawMsg = `${subcommand === 'restore' ? 'The data was not put back' : `${dbName} was not repaired`}. ${err.message}`;
     } else {
       rawMsg = err instanceof Error ? err.message : String(err);
     }
     const safeMsg = stripAllAnsi(redactLocalText(rawMsg));
-    if (output === 'json' || output === 'stream-json') {
+    if (isJson) {
       out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: safeMsg })}\n`);
     } else {
       errOut(`Error: ${safeMsg}\n`);

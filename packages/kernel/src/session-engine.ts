@@ -48,6 +48,7 @@ import {
   keptAnswerFor,
   modelFailureText,
   PolicyGate,
+  runsOnAnotherMachine,
   type KeptAnswer,
   type OwnerApproval,
   type RequestContext,
@@ -1931,8 +1932,10 @@ export class SessionEngine {
       };
     }
 
+    // On another machine there is no network that could be closed.
     const needsNetworkReview =
       !keepsNetwork
+      && !runsOnAnotherMachine(input.toolName)
       && (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
       && decision.isolateNetwork === true;
     const sess = this.sink.getSession(input.sessionId);

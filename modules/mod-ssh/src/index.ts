@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import type { SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
+import type { SshHost, SshHostKey, SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {
   assertNotGoodVibesProductHome,
   isCloudMetadataHost,
@@ -14,16 +14,11 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { SshCommands, type SshRunner, type SshTarget } from './commands.ts';
+import { HostKeys, nameInSsh } from './host-keys.ts';
 
 export type { SshRunner } from './commands.ts';
 
-export interface SshHostProfile {
-  readonly id: string;
-  readonly label: string;
-  readonly host: string;
-  readonly port: number;
-  readonly username: string;
-  readonly identityFile?: string | undefined;
+export interface SshHostProfile extends SshHost {
   readonly createdAt: number;
 }
 
@@ -45,7 +40,6 @@ export interface SshCommandInput {
   readonly command: string;
   /** Without one, it runs until it is done or stopped. */
   readonly timeoutMs?: number | undefined;
-  readonly acceptNewHostKey?: boolean | undefined;
   readonly sessionId?: string | undefined;
 }
 
@@ -82,6 +76,10 @@ const commandSchema = z.string().trim().min(1).max(120_000);
 
 const stateOf = ({ state, ending = 'ended' }: SshRun): string => (state === 'ended' ? ending : state);
 
+/** For the agent, which can't do anything about the key of a host. */
+const keyNote = ({ hostKey }: SshRun): string =>
+  hostKey ? '\nOnly the user can trust the key, in GoodVibes under SSH Hosts. Tell them. Then the command can be run again.' : '';
+
 const SAFE_HOST_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,252}|:[A-Fa-f0-9:.]{1,44})$/;
 const SAFE_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
 
@@ -103,11 +101,7 @@ function validateSshHost(raw: string): string {
   return host;
 }
 
-async function resolveSafeSshTarget(
-  host: string,
-  port: number,
-  dnsLookupFn?: DnsLookupFn,
-): Promise<{ readonly connectHosts: readonly string[]; readonly hostKeyAlias?: string | undefined }> {
+async function resolveSafeSshTarget(host: string, port: number, dnsLookupFn?: DnsLookupFn): Promise<readonly string[]> {
   const urlHostInput = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   const dest = await resolveSafeServiceDestination(`http://${urlHostInput}:${port}/`, 'SSH host', {
     ...(dnsLookupFn ? { dnsLookupFn } : {}),
@@ -128,11 +122,7 @@ async function resolveSafeSshTarget(
   if (uniqueAddrs.length === 0) {
     throw new Error(`Blocked SSH host "${host}": DNS resolution returned no addresses`);
   }
-  const normalizedHost = host.replace(/^\[|\]$/g, '');
-  if (uniqueAddrs.length === 1 && uniqueAddrs[0]!.toLowerCase() === normalizedHost.toLowerCase()) {
-    return { connectHosts: uniqueAddrs };
-  }
-  return { connectHosts: uniqueAddrs, hostKeyAlias: normalizedHost };
+  return uniqueAddrs;
 }
 
 function validateSshUser(raw: string): string {
@@ -237,6 +227,7 @@ function validateIdentityFile(raw: string, homeDir?: string): string {
 export class SshService {
   private disposed = false;
   readonly commands: SshCommands;
+  private readonly keys: HostKeys;
   private readonly isDefaultRunner: boolean;
 
   constructor(
@@ -245,7 +236,12 @@ export class SshService {
     private readonly options?: SshServiceOptions,
   ) {
     this.isDefaultRunner = runner === undefined;
-    this.commands = new SshCommands(runner, () => options?.onRuns?.(this.commands.areRunning));
+    this.keys = new HostKeys(runner, options?.homeDir);
+    this.commands = new SshCommands(
+      runner,
+      () => options?.onRuns?.(this.commands.areRunning),
+      (target, address, signal) => this.keys.unknownAt(target, address, signal),
+    );
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_ssh_hosts (
         id TEXT PRIMARY KEY,
@@ -423,66 +419,51 @@ export class SshService {
     this.options?.taintLedger?.recordRead(sessionId, 'ssh', origin, text);
   }
 
+  /** The key a host shows, when it is not one that is known for it. Fails when the host can't be reached. */
+  async unknownKeyOf(hostId: string, signal?: AbortSignal): Promise<SshHostKey | undefined> {
+    this.assertNotDisposed();
+    this.assertAllowed('ssh.hosts.check');
+    return this.keys.check(await this.targetOf(hostId), signal);
+  }
+
+  /** From now on a host is known by this key, which the person has seen. */
+  async trustKey(hostId: string, { name, key }: Pick<SshHostKey, 'name' | 'key'>): Promise<void> {
+    this.assertNotDisposed();
+    this.assertAllowed('ssh.hosts.trust');
+    const host = this.hostKnownAs(hostId);
+    if (name !== host.knownAs) throw new Error(`The address of ${host.host} has changed since it showed this key.`);
+    await this.keys.trust(host, key);
+    this.commands.updateHostKeys(host.knownAs, () => undefined);
+  }
+
+  /** Forgets the keys that are known for a host, which is a new one then. */
+  async forgetKeys(hostId: string): Promise<void> {
+    this.assertNotDisposed();
+    this.assertAllowed('ssh.hosts.forgetKey');
+    const host = this.hostKnownAs(hostId);
+    await this.keys.forget(host);
+    this.commands.updateHostKeys(host.knownAs, (key) => ({ ...key, known: [] }));
+  }
+
+  /** What the person calls a host. */
+  labelOf(hostId: string): string | undefined {
+    return this.db.query<{ label: string }, [string]>('SELECT label FROM mod_ssh_hosts WHERE id = ?').get(hostId)?.label;
+  }
+
+  private hostKnownAs(hostId: string): { readonly host: string; readonly knownAs: string } {
+    const row = this.db.query<{ label: string; host: string; port: number }, [string]>('SELECT label, host, port FROM mod_ssh_hosts WHERE id = ?').get(hostId);
+    if (!row) throw new Error(`Unknown SSH host: ${hostId}`);
+    return { host: row.label, knownAs: nameInSsh(row.host, row.port) };
+  }
+
   /** Starts a command, which runs until it is done or stopped. */
   async start(input: SshCommandInput, shownOfEach?: number): Promise<SshRun> {
     this.assertNotDisposed();
     const sessionId = this.assertAllowed('ssh.exec', input.sessionId);
-    const r = this.db.query<
-      { id: string; label: string; host: string; port: number; username: string; identity_file: string | null },
-      [string]
-    >('SELECT id, label, host, port, username, identity_file FROM mod_ssh_hosts WHERE id = ?').get(input.hostId);
-    if (!r) throw new Error(`Unknown SSH host: ${input.hostId}`);
     if (/[\0]/.test(input.command) || !input.command.trim()) {
       throw new Error('SSH command cannot be empty or contain NUL bytes');
     }
-    const host = validateSshHost(r.host);
-    const username = validateSshUser(r.username);
-    if (!Number.isInteger(r.port) || r.port < 1 || r.port > 65535) {
-      throw new Error(`Invalid persisted SSH port: ${r.port}`);
-    }
-    const identityFile = r.identity_file !== null ? validateIdentityFile(r.identity_file, this.options?.homeDir) : undefined;
-    const hostKeyChecking = input.acceptNewHostKey === true ? 'accept-new' : 'yes';
-
-    // Fail-closed DNS resolution & IP pinning whenever executing real `ssh` or when a custom dnsLookupFn is provided.
-    let targetHosts: readonly string[] = [host];
-    let hostKeyAlias: string | undefined;
-    if (this.isDefaultRunner || this.options?.dnsLookupFn) {
-      const resolved = await resolveSafeSshTarget(host, r.port, this.options?.dnsLookupFn);
-      if (this.disposed) {
-        throw new Error('SSH service disposed');
-      }
-      targetHosts = resolved.connectHosts;
-      hostKeyAlias = resolved.hostKeyAlias;
-    }
-
-    const options: string[] = [
-      '-F', '/dev/null',
-      '-T',
-      '-o', 'BatchMode=yes',
-      '-o', `StrictHostKeyChecking=${hostKeyChecking}`,
-      '-o', 'UpdateHostKeys=no',
-      '-o', 'CanonicalizeHostname=no',
-      '-o', 'IdentitiesOnly=yes',
-      '-o', 'PermitLocalCommand=no',
-      '-o', 'ClearAllForwardings=yes',
-      '-o', 'ForwardAgent=no',
-      '-o', 'ForwardX11=no',
-      '-p', String(r.port),
-    ];
-    if (hostKeyAlias !== undefined) {
-      options.push('-o', `HostKeyAlias=${hostKeyAlias}`);
-    }
-    if (identityFile) {
-      options.push('-i', identityFile);
-    }
-    const target: SshTarget = {
-      hostId: r.id,
-      host: r.label,
-      origin: `ssh:${r.id}:${username}@${host}:${r.port}`,
-      username,
-      addresses: targetHosts,
-      options,
-    };
+    const target = await this.targetOf(input.hostId);
     const { dataDir } = this.options ?? {};
     // The commands and tools of the conversation can read what is in there. Without one, it goes with the next start.
     const folder = dataDir === undefined ? undefined : sessionFolder(sessionId ?? 'no-session', dataDir);
@@ -493,6 +474,59 @@ export class SshService {
       timeoutMs: timeoutMs !== undefined && Number.isFinite(timeoutMs) ? Math.max(1_000, Math.min(LONGEST_TIMER_MS, Math.floor(timeoutMs))) : undefined,
       shownOfEach,
     });
+  }
+
+  /** How a host is reached now, with nothing in it that was not checked. */
+  private async targetOf(hostId: string): Promise<SshTarget> {
+    const r = this.db.query<
+      { id: string; label: string; host: string; port: number; username: string; identity_file: string | null },
+      [string]
+    >('SELECT id, label, host, port, username, identity_file FROM mod_ssh_hosts WHERE id = ?').get(hostId);
+    if (!r) throw new Error(`Unknown SSH host: ${hostId}`);
+    const host = validateSshHost(r.host);
+    const username = validateSshUser(r.username);
+    if (!Number.isInteger(r.port) || r.port < 1 || r.port > 65535) {
+      throw new Error(`Invalid persisted SSH port: ${r.port}`);
+    }
+    const identityFile = r.identity_file !== null ? validateIdentityFile(r.identity_file, this.options?.homeDir) : undefined;
+
+    // Fail-closed DNS resolution & IP pinning whenever executing real `ssh` or when a custom dnsLookupFn is provided.
+    let addresses: readonly string[] = [host];
+    if (this.isDefaultRunner || this.options?.dnsLookupFn) {
+      addresses = await resolveSafeSshTarget(host, r.port, this.options?.dnsLookupFn);
+    }
+    const hostKeyAlias = await this.keys.nameFor(host, r.port);
+    this.assertNotDisposed();
+
+    const options: string[] = [
+      '-F', '/dev/null',
+      '-T',
+      '-o', 'BatchMode=yes',
+      '-o', 'StrictHostKeyChecking=yes',
+      // It is reached by its address, and known by its name.
+      '-o', `HostKeyAlias=${hostKeyAlias}`,
+      '-o', 'UpdateHostKeys=no',
+      '-o', 'CanonicalizeHostname=no',
+      '-o', 'IdentitiesOnly=yes',
+      '-o', 'PermitLocalCommand=no',
+      '-o', 'ClearAllForwardings=yes',
+      '-o', 'ForwardAgent=no',
+      '-o', 'ForwardX11=no',
+      '-p', String(r.port),
+    ];
+    if (identityFile) {
+      options.push('-i', identityFile);
+    }
+    return {
+      hostId: r.id,
+      host: r.label,
+      origin: `ssh:${r.id}:${username}@${host}:${r.port}`,
+      username,
+      port: r.port,
+      knownAs: nameInSsh(host, r.port),
+      addresses,
+      options,
+    };
   }
 }
 
@@ -511,7 +545,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
-      capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec', 'ssh.runs', 'ssh.output', 'ssh.stop', 'ssh.forget'],
+      capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.hosts.check', 'ssh.hosts.trust', 'ssh.hosts.forgetKey', 'ssh.exec', 'ssh.runs', 'ssh.output', 'ssh.stop', 'ssh.forget'],
     },
     setup(ctx) {
       disposed = false;
@@ -588,6 +622,39 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         },
       });
       ctx.registerRpc({
+        method: 'ssh.hosts.check',
+        riskClass: 'read',
+        description: 'Connect to an SSH host and see whether it shows a key that is known for it. Gives back the key when it is not',
+        inputSchema: z.object({ hostId: z.string().min(1) }),
+        handler: async ({ hostId }, call): Promise<{ readonly hostKey?: SshHostKey }> => {
+          assertOwnerSession('ssh.hosts.check');
+          const hostKey = await assertActive().unknownKeyOf(hostId, call?.signal);
+          return hostKey ? { hostKey } : {};
+        },
+      });
+      ctx.registerRpc({
+        method: 'ssh.hosts.trust',
+        riskClass: 'admin',
+        description: 'Trust the key that ssh.hosts.check or a command has shown for an SSH host, when none is known for it',
+        inputSchema: z.object({ hostId: z.string().min(1), name: z.string().min(1).max(300), key: z.string().min(1).max(20_000).regex(/^\S+ \S+$/) }),
+        handler: async ({ hostId, ...shown }): Promise<{ readonly trusted: true }> => {
+          assertOwnerSession('ssh.hosts.trust');
+          await assertActive().trustKey(hostId, shown);
+          return { trusted: true };
+        },
+      });
+      ctx.registerRpc({
+        method: 'ssh.hosts.forgetKey',
+        riskClass: 'admin',
+        description: 'Forget the key that is known for an SSH host, for one that was set up anew',
+        inputSchema: z.object({ hostId: z.string().min(1) }),
+        handler: async ({ hostId }): Promise<{ readonly forgotten: true }> => {
+          assertOwnerSession('ssh.hosts.forgetKey');
+          await assertActive().forgetKeys(hostId);
+          return { forgotten: true };
+        },
+      });
+      ctx.registerRpc({
         method: 'ssh.exec',
         riskClass: 'exec',
         description: 'Run a command on a registered SSH host until it is done, or with wait: false start it and follow it with ssh.output',
@@ -595,7 +662,6 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           hostId: z.string().min(1),
           command: commandSchema,
           timeoutMs: z.number().int().min(1000).max(LONGEST_TIMER_MS).optional(),
-          acceptNewHostKey: z.boolean().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
           wait: z.boolean().optional(),
         }),
@@ -665,8 +731,10 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           id: z.string().min(1).max(64).optional().describe('Which command, for "output" and "stop"'),
         }),
         activityLabel: (input) => {
-          const { action, command = '' } = input as { readonly action?: string; readonly command?: string };
-          const on = 'on an SSH host';
+          const { action, hostId, id, command = '' } = input as { readonly action?: string; readonly hostId?: string; readonly id?: string; readonly command?: string };
+          const { commands } = activeService;
+          const host = id !== undefined ? commands.find(id)?.host : hostId === undefined ? undefined : activeService.labelOf(hostId);
+          const on = host === undefined || action === 'list' ? 'on an SSH host' : `on ${host}`;
           if (action === 'list') return `Listing commands ${on}`;
           if (action === 'output') return `Reading the output of a command ${on}`;
           if (action === 'stop') return `Stopping a command ${on}`;
@@ -694,7 +762,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
               const now = action === 'stop' ? await commands.stop(run.id) : run;
               const text = await commands.textOf(run.id);
               active.remember(run.id, text, sessionId);
-              return { output: `[${stateOf(now)}]\n${text || '(no output)'}`, detail: stateOf(now) };
+              return { output: `[${stateOf(now)}]${keyNote(now)}\n${text || '(no output)'}`, detail: stateOf(now) };
             }
             if (!hostId || !command) return failed(`"${action}" needs a hostId and a command.`);
             const { id: runId } = await active.start({ hostId, command, sessionId });
@@ -707,7 +775,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
             active.remember(runId, text, sessionId);
             return run.exitCode === 0
               ? { output: text || '(no output)', detail: stateOf(run) }
-              : { output: `${text}${text && !text.endsWith('\n') ? '\n' : ''}[${stateOf(run)}]`, detail: stateOf(run), isError: true };
+              : { output: `${text}${text && !text.endsWith('\n') ? '\n' : ''}[${stateOf(run)}]${keyNote(run)}`, detail: stateOf(run), isError: true };
           } catch (err) {
             return failed(err instanceof Error ? err.message : String(err));
           }

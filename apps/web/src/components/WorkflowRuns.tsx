@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { RUNS_KEPT } from '@goodvibes/contracts';
 import { countOf, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -72,6 +73,7 @@ export function WorkflowRuns({ client, isConnected, workflows, changes, onNotify
     <strong>Runs{countOf(runs.total)}</strong>
     {/* That the workflows are turned off is said by the list of them */}
     {!reading?.isOff && <ReadingLine reading={reading} what="The runs" onLoad={() => void load()} />}
+    {runs.items.length > 0 && <div className="gv-muted" style={{ fontSize: 12 }}>The newest {RUNS_KEPT} of each workflow are kept.</div>}
     <div className="gv-long-list">
       {runs.items.map((r) => {
         const workflow = workflows.find(({ id }) => id === r.workflowId) ?? r.deletedWorkflow;

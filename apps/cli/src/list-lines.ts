@@ -103,10 +103,37 @@ export interface ListedWorkflow extends InProject { readonly id: string; readonl
 export const workflowLines = (workflows: readonly ListedWorkflow[]): string =>
   linesOf(workflows, 'There are no workflows yet.', ({ id, name, project }) => [id, name, inProject(project)]);
 
-export interface ListedRun { readonly runId: string; readonly workflowId: string; readonly status: string }
+/** A step that waits for the person. */
+export interface AskedStep { readonly stepId: string; readonly prompt: string; readonly choices?: readonly string[] | undefined }
 
-export const workflowRunLines = (runs: readonly ListedRun[]): string =>
-  linesOf(runs, 'No workflow has run yet.', ({ runId, workflowId, status }) => [runId, workflowId, `[${stateWords(status)}]`]);
+const askedLine = ({ stepId, prompt, choices = [] }: AskedStep): string =>
+  `${clean(stepId)}: ${clean(prompt)}${choices.length > 0 ? ` (${choices.map(clean).join(' / ')})` : ''}`;
+
+export interface ListedRun {
+  readonly runId: string;
+  readonly workflowId: string;
+  readonly status: string;
+  readonly waitsOn?: string | undefined;
+  readonly pendingApprovals?: readonly AskedStep[] | undefined;
+}
+
+/** With what the steps ask that wait for the person. */
+export const workflowRunLines = (runs: readonly ListedRun[]): string => (runs.length === 0
+  ? linesOf(runs, 'No workflow has run yet.', () => [])
+  : runs.map((run) => {
+    const { runId, workflowId, status, waitsOn, pendingApprovals = [] } = run;
+    const state = status === 'running' && pendingApprovals.length > 0 ? stateWords('waiting_approval') : waitsOn ?? stateWords(status);
+    return `${linesOf([run], '', () => [runId, workflowId, `[${state}]`])}${pendingApprovals.map((step) => `    ${askedLine(step)}\n`).join('')}`;
+  }).join(''));
+
+/** Someone who waits for a run is told that it waits for them, and how to answer. */
+export const askedRunLines = (runId: string, step: AskedStep): string =>
+  `Waits for you: ${askedLine(step)}\nAnswer in an app or with \`goodvibes workflows approve ${clean(runId)} ${clean(step.stepId)}${step.choices?.length ? ' <choice>' : ''}\`.\n`;
+
+export const answeredStepLine = (stepId: string, isApproved: boolean): string => `${isApproved ? 'Approved' : 'Rejected'} the step ${clean(stepId)}.\n`;
+
+export const cancelledRunLine = (runId: string, isCancelled: boolean): string =>
+  (isCancelled ? `The run ${clean(runId)} is cancelled.\n` : `No run "${clean(runId)}" is going.\n`);
 
 /** `runs`: the command that shows how it goes. */
 export const startedRunLine = (runId: string, runs: string): string => `The workflow has started (${clean(runId)}). \`${runs}\` shows how it goes.\n`;

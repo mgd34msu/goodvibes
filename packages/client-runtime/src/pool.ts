@@ -46,6 +46,8 @@ export interface EnvironmentPoolRecord {
   readonly activeTransport: ActiveClientTransport | null;
   readonly connected: boolean;
   readonly lastError?: string | undefined;
+  /** Which service answered. */
+  readonly serviceId?: string | undefined;
 }
 
 export interface EnvironmentOperationOutcome {
@@ -486,6 +488,7 @@ export class MultiEnvironmentConnectionPool {
         activeTransport: st.connection === 'disconnected' ? null : entry.client.getActiveTransport(),
         connected: st.connection === 'connected',
         ...(st.lastError !== undefined ? { lastError: st.lastError } : {}),
+        ...(st.serviceId !== undefined ? { serviceId: st.serviceId } : {}),
       });
     }
     return out;

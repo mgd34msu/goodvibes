@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type Dispatch,
@@ -51,6 +52,16 @@ import {
   type PluginWidgetEntry,
 } from '../lib/plugin-ui-state.ts';
 import {
+  ANOTHER_COMPUTER,
+  askPageAddress,
+  keptRecords,
+  machinesOf,
+  noteAnswers,
+  PAGE_ADDRESS,
+  THIS_COMPUTER,
+  type Machine,
+} from '../lib/pooled-machines.ts';
+import {
   getPushOwnerScope,
   isPushOwnedByClient,
   PUSH_NEEDS_PASSKEY,
@@ -91,9 +102,6 @@ import {
   normalizeHttpBaseUrl,
 } from './routes-and-cluster.ts';
 import type { AskForPasskey } from './useStepUpQueue.ts';
-
-const THIS_COMPUTER = 'This computer';
-const ANOTHER_COMPUTER = 'Another computer';
 
 function hasAnyStoredPhoneNodeIdentity(): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
@@ -148,6 +156,9 @@ export interface UseClientPoolParams {
 
 export interface UseClientPoolResult {
   readonly clientStore: ClientStore;
+  /** Each machine once, however many connections lead to it. */
+  readonly machines: readonly Machine[];
+  /** All connections. */
   readonly poolEnvironments: readonly EnvironmentPoolRecord[];
   readonly poolRef: RefObject<MultiEnvironmentConnectionPool | null>;
   /** For what a person does on any of their machines: also on one that isn't open it asks for the passkey where that is needed. */
@@ -176,11 +187,15 @@ export interface UseClientPoolResult {
 }
 
 /** What a machine is called among the others, with its id where two have the same name. */
-function machineName(machines: readonly EnvironmentPoolRecord[], envId: string): string {
-  const label = machines.find(({ environmentId }) => environmentId === envId)?.label;
-  if (!label) return envId;
-  return machines.some((one) => one.environmentId !== envId && one.label === label) ? `${label} · ${envId}` : label;
+function machineName(machines: readonly Machine[], envId: string): string {
+  const machine = machines.find(({ connections }) => connections.includes(envId));
+  if (!machine?.label) return envId;
+  return machines.some((one) => one !== machine && one.label === machine.label) ? `${machine.label} · ${envId}` : machine.label;
 }
+
+/** In a browser the page can come from anywhere, in the desktop app it is GoodVibes itself. */
+const listMachines = (records: readonly EnvironmentPoolRecord[], activeEnvId: string): readonly Machine[] =>
+  machinesOf(records, activeEnvId, isTauriDesktop());
 
 /** How the connection pool reaches the computer of a pairing. */
 function relayEnvironment({ environmentId, routeId, label, relay }: RelayPairing) {
@@ -261,6 +276,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const connection = useConnectionState(clientStore);
   const lastError = useLastError(clientStore);
   const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
+  const machines = useMemo(() => listMachines(poolEnvironments, activeEnvId), [poolEnvironments, activeEnvId]);
   const [signedOut, setSignedOut] = useState(false);
   const [pluginStatuses, setPluginStatuses] = useState<readonly PluginStatusEntry[]>([]);
   const [pluginWidgets, setPluginWidgets] = useState<readonly PluginWidgetEntry[]>([]);
@@ -295,7 +311,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       poolRef.current = pool;
       poolUnsubRef.current = pool.subscribe((records) => {
         if (poolRef.current === pool) {
-          setPoolEnvironments(records);
+          noteAnswers(records);
+          setPoolEnvironments((before) => keptRecords(before, records));
         }
       });
       setPoolEnvironments(pool.listEnvironments());
@@ -310,7 +327,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const raw = poolRef.current?.getClient(envId);
     if (!raw) return null;
     const asking = askingClientsRef.current.get(raw) ?? createStepUpAwareClientProxy(raw, (ctx) => requestGlobalStepUpAssertion(ctx, {
-      name: machineName(poolRef.current?.listEnvironments() ?? [], envId),
+      name: machineName(listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current), envId),
       isCurrent: () => poolRef.current?.getClient(envId) === raw,
     }));
     askingClientsRef.current.set(raw, asking);
@@ -492,13 +509,16 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       const direct = validateDaemonWsUrl(defaultSameOriginWsUrl());
       if (direct.ok) {
         ensurePool().registerEnvironment({
-          environmentId: 'default',
+          environmentId: PAGE_ADDRESS,
           label: isDefaultLocalDaemonTarget(direct) || isTauriDesktop() ? THIS_COMPUTER : window.location.host,
           routes: buildClientRoutes(direct.wsUrl),
           powerState: 'online',
         });
       }
       listPairings(pairings);
+      if (!isTauriDesktop() && environmentId !== PAGE_ADDRESS) {
+        void askPageAddress().then(() => setPoolEnvironments(poolRef.current?.listEnvironments() ?? []));
+      }
       return true;
     };
 
@@ -644,7 +664,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     let cancelled = false;
     /** Known once the service has told its cluster. */
     let isAlone = false;
-    const knowsOtherServices = (): boolean => !isAlone || (poolRef.current?.listEnvironments().length ?? 0) > 1;
+    const knowsOtherServices = (): boolean => !isAlone || listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current).length > 1;
     const refreshClusterMembership = (): Promise<void> =>
       loadPart(() => import('../lib/cluster-routes.ts'))
         .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
@@ -1096,13 +1116,15 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
     const rawClient = pool.getClient(envId);
-    const record = pool.listEnvironments().find((e) => e.environmentId === envId);
+    const records = pool.listEnvironments();
+    const record = records.find((e) => e.environmentId === envId);
+    const machine = listMachines(records, envId).find(({ environmentId }) => environmentId === envId);
     if (!rawClient || !record) {
       notify('This connection is not in the list any more. Connect to the computer again.', 'error');
       return;
     }
     if (record.powerState === 'sleeping' || record.powerState === 'offline') {
-      notify(`${record.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
+      notify(`${machine?.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
       return;
     }
     const primaryRoute = record.activeRoute ?? record.routes[0] ?? null;
@@ -1179,7 +1201,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientStore.setClient(rawClient);
     if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
-    notify(`Now on ${record.label ?? 'the other computer'}`, 'info');
+    notify(`Now on ${machine?.label ?? 'the other computer'}`, 'info');
   }, [
     activeEnvIdRef,
     cancelAllGlobalStepUps,
@@ -1218,27 +1240,25 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           return true;
         }
       }
-      const machines = poolRef.current?.listEnvironments() ?? [];
-      const machine = machines.find(({ environmentId, label }) => environmentId === hostId || label === hostId)
-        ?? (hostId === 'local' ? machines.find(({ environmentId }) => environmentId === 'default') : undefined);
+      const machine = listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current)
+        .find(({ connections, label }) => connections.includes(hostId) || label === hostId || (hostId === 'local' && connections.includes(PAGE_ADDRESS)));
       if (machine) return goTo(machine.environmentId);
       notify(`“${hostId}” isn't in the list of hosts.`, 'error');
     } catch (err) {
       notify(errMsg(err), 'error');
     }
     return false;
-  }, [ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
+  }, [activeEnvIdRef, ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
 
   const handleDisconnectPoolEnvironment = useCallback((envId: string) => {
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
     if (activeEnvIdRef.current === envId) return;
-    const client = pool.getClient(envId);
-    if (!client) return;
-    client.disconnect();
-    const environments = pool.listEnvironments();
-    setPoolEnvironments(environments);
-    notify(`${environments.find((e) => e.environmentId === envId)?.label ?? 'The other computer'} is disconnected.`, 'info');
+    const machine = listMachines(pool.listEnvironments(), activeEnvIdRef.current).find(({ connections }) => connections.includes(envId));
+    if (!machine) return;
+    for (const connection of machine.connections) pool.getClient(connection)?.disconnect();
+    setPoolEnvironments(pool.listEnvironments());
+    notify(`${machine.label ?? 'The other computer'} is disconnected.`, 'info');
   }, [activeEnvIdRef, notify]);
 
   const signOut = useCallback((isToldByOtherTab: boolean) => {
@@ -1346,6 +1366,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   return {
     clientStore,
+    machines,
     poolEnvironments,
     poolRef,
     clientOfMachine,

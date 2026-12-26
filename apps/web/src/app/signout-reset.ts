@@ -4,6 +4,7 @@ import { HOST_OF_WINDOW, isDesktopShell } from '../lib/desktop-bridge.ts';
 import { forgetAllDrafts } from '../lib/kept-drafts.ts';
 import { forgetKeptForms } from '../lib/kept-form.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
+import { forgetAnswers } from '../lib/pooled-machines.ts';
 import { forgetAllRelayPairings, tellOtherTabs } from '../lib/relay-pairings.ts';
 import { safeRemoveSessionStorage, safeSetSessionStorage } from '../lib/safe-browser.ts';
 import { endSignIns } from '../lib/sign-out.ts';
@@ -46,6 +47,7 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   forgetBegunCommits();
   forgetKeptForms();
   forgetAllRelayPairings();
+  forgetAnswers();
   if (!hooks.isToldByOtherTab) tellOtherTabs();
 
   const clients = new Set([...(prevClient ? [prevClient] : []), ...extraClients]);

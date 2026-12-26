@@ -23,14 +23,16 @@ const DAY = 86_400;
 /** Excel counts them up to the end of the year 9999. */
 const DAYS = 2_958_466;
 
+/** A format without texts in quotes, escapes, blanks as wide as a letter, and colours or conditions in brackets. */
+export const formatOnly = (code: string): string => code.replace(/"[^"]*"|[\\_*].|\[(?!h+\]|m+\]|s+\])[^\]]*\]/gi, '');
+
 /** How a number with this format is shown, if it is shown as a date. `code`: the format itself, where the file has its own for this id. */
 export function dateStyle(id: number, code: string | undefined): DateStyle | undefined {
   if (code === undefined) {
     const [, , kind, digits = 0] = BUILT_IN.find(([from, to]) => id >= from && id <= to) ?? [];
     return kind && { kind, digits };
   }
-  // Text in quotes, escapes, blanks as wide as a letter, and colours or conditions in brackets are not the format itself.
-  const plain = code.replace(/"[^"]*"|[\\_*].|\[(?!h+\]|m+\]|s+\])[^\]]*\]/gi, '');
+  const plain = formatOnly(code);
   const digits = Math.min(3, /s\]?\.(0+)/i.exec(plain)?.[1]?.length ?? 0);
   if (/\[[hms]+\]/i.test(plain)) return { kind: 'length', digits };
   const hasTime = /[hs]/i.test(plain);
@@ -47,13 +49,14 @@ function shownLength(days: number, digits: number): string {
   return `${days < 0 && seconds > 0 ? '-' : ''}${parts.join(':')}`;
 }
 
-export function shownDate(serial: number, { kind, digits }: DateStyle, startsIn1904: boolean): string {
-  if (!Number.isSafeInteger(Math.round(serial * DAY * 1000))) return String(serial);
+/** Nothing when there is no such date in Excel. */
+export function shownDate(serial: number, { kind, digits }: DateStyle, startsIn1904: boolean): string | undefined {
+  if (!Number.isSafeInteger(Math.round(serial * DAY * 1000))) return undefined;
   // Excel shows a time before the first day only as a length.
   if (kind === 'length' || (kind === 'time' && serial < 0)) return shownLength(serial, digits);
   // Excel counts 29 February 1900, which did not exist.
   const days = startsIn1904 ? serial + 1462 : serial < 60 ? serial + 1 : serial;
-  if (serial < 0 || days >= DAYS) return String(serial);
+  if (serial < 0 || days >= DAYS) return undefined;
   const at = new Date(Date.UTC(1899, 11, 30) + Math.round((Math.round(days * DAY * 10 ** digits) / 10 ** digits) * 1000));
   const [day, clock] = at.toISOString().split('T');
   const time = clock?.slice(0, digits === 0 ? 8 : 9 + digits) ?? '';

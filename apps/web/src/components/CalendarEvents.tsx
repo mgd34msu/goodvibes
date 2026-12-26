@@ -3,13 +3,14 @@ import { useEffect, useRef, useState } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
   answeringAddress, answerInvitation, answerOf, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, exportIcs, invitedLines,
-  loadCalendarEvents, type CalendarEvent, type EventAnswer, type EventDraft, type GoodVibesClient,
+  loadCalendarEvents, repeatProblem, type CalendarEvent, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { EventForm } from './EventForm.tsx';
+import { WARNING } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -177,11 +178,14 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
         return (
           <div key={ev.id} className="gv-card">
             <div className="gv-row-between">
-              <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+              <div style={{ flex: '1 1 160px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 <strong style={ev.cancelled ? { textDecoration: 'line-through' } : undefined}>{ev.title}</strong>
                 {ev.cancelled && <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>Cancelled</span>}
                 <div className="gv-muted" style={{ fontSize: 12 }}>{eventWhen(ev)}</div>
                 {ev.location && <div style={{ fontSize: 12 }}>{ev.location}</div>}
+                {changing?.id !== ev.id && repeatProblem(ev) && (
+                  <div style={WARNING}>{ev.keptIn ? repeatProblem(ev) : 'Its other dates are unknown.'}</div>
+                )}
                 {ev.keptIn && <div className="gv-muted" style={{ fontSize: 11 }}>Kept in {ev.keptIn}, where it can be changed.</div>}
                 {invitedLines(ev).map((line, at) => <div key={at} className="gv-muted" style={{ fontSize: 11 }}>{line}</div>)}
               </div>

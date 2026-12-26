@@ -10,6 +10,7 @@ import {
   matchesCurrentSwScope,
   takePendingDeepLink,
 } from '../lib/desktop-bridge.ts';
+import { loadPart } from '../lib/lazy-part.ts';
 import {
   getPushOwnerScope,
   PUSH_NEEDS_PASSKEY,
@@ -27,6 +28,8 @@ import {
   type WorkSubTab,
 } from '../lib/work-deeplink.ts';
 import type { Destination } from './routes-and-cluster.ts';
+
+const NOT_OF_THIS_COMPUTER = 'Nothing was done, as this was asked on another computer. Switch to it first.';
 
 export interface PendingApprovalActionState extends PendingApprovalDeepLink {
   readonly targetHostScope?: string | null | undefined;
@@ -53,7 +56,7 @@ export interface UseDeepLinksParams {
   readonly pendingApprovalAction: PendingApprovalActionState | null;
   readonly setPendingApprovalAction: Dispatch<SetStateAction<PendingApprovalActionState | null>>;
   readonly setConfirmDenyApproval: Dispatch<SetStateAction<ConfirmDenyApprovalState | null>>;
-  readonly setDestination: Dispatch<SetStateAction<Destination>>;
+  readonly setDestination: (next: Destination) => void;
   readonly setActiveSessionId: Dispatch<SetStateAction<string | undefined>>;
   readonly setSidebarOpen: Dispatch<SetStateAction<boolean>>;
   readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>>;
@@ -178,17 +181,11 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
             const paramHostScope = rawParamHostScope ? resolvePushHostScope(rawParamHostScope) : null;
             // NEVER let untrusted `?hostScope=` URL parameters override `gv_push_owner_scope`.
             if (pushOwnerScope && paramHostScope && paramHostScope !== pushOwnerScope) {
-              notify(
-                'Ignored approval deny link whose host scope does not match the registered push owner host.',
-                'info',
-              );
+              notify(NOT_OF_THIS_COMPUTER, 'info');
             } else if (fromSwPush) {
               // Verified Service Worker notificationclick `postMessage` flow: enforce push owner scope strictly.
               if (pushOwnerScope && opts?.targetHostScope && opts.targetHostScope !== pushOwnerScope) {
-                notify(
-                  'Ignored push notification deny action for a different host — switch back to the originating daemon first.',
-                  'info',
-                );
+                notify(NOT_OF_THIS_COMPUTER, 'info');
               } else {
                 const resolvedTargetScope =
                   pushOwnerScope
@@ -217,10 +214,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
                 isColdPush && pushOwnerScope && activeScope && pushOwnerScope !== activeScope,
               );
               if (isHostMismatch) {
-                notify(
-                  'Ignored push notification deny link for a different host — switch back to the originating daemon first.',
-                  'info',
-                );
+                notify(NOT_OF_THIS_COMPUTER, 'info');
               } else {
                 setConfirmDenyApproval({
                   approvalId: parsed.pendingApproval.approvalId,
@@ -313,10 +307,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           || (data.originatingPush && !effectiveTargetScope && activeEnvIdRef.current !== 'default'),
         );
         if (isHostMismatch) {
-          notify(
-            'Ignored push notification action for a different host — switch back to the originating daemon first.',
-            'info',
-          );
+          notify(NOT_OF_THIS_COMPUTER, 'info');
           return;
         }
         applyDeepLinkHash(data.route, {
@@ -355,7 +346,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           const targetClient = ownerClient;
           const targetEnvId = ownerEnvId;
           const sub = data.subscription;
-          void import('../lib/push-client.ts')
+          void loadPart(() => import('../lib/push-client.ts'))
             .then(({ syncPushSubscriptionChange }) =>
               syncPushSubscriptionChange(targetClient, sub, { envId: targetEnvId }),
             )
@@ -417,10 +408,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
       || (!effectiveTargetScope && activeEnvIdRef.current !== 'default'),
     );
     if (isHostMismatch) {
-      notify(
-        'Ignored push notification deny action for a different host — switch back to the originating daemon first.',
-        'info',
-      );
+      notify(NOT_OF_THIS_COMPUTER, 'info');
       return;
     }
     const reqEpoch = hostEpochRef.current;
@@ -428,7 +416,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
       void callWithStepUp('approval.resolve', { approvalId: queued.approvalId, approved: false })
         .then(() => {
           if (hostEpochRef.current === reqEpoch) {
-            notify('Denied approval from notification action', 'info');
+            notify('Denied.', 'info');
           }
         })
         .catch((err) => {

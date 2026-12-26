@@ -2,7 +2,8 @@
 import { closeSync, fstatSync, readFile, readSync } from 'node:fs';
 import { fileText, firstChars } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
-import { openInPlace } from '@goodvibes/sandbox';
+import { openInPlace, wholeCharacters } from '@goodvibes/sandbox';
+import { utf16Of } from './file-content.ts';
 import { readableFileText } from './file-text.ts';
 import { HEAD_BYTES, type FileToShow } from './shown-file.ts';
 import { MAX_READ_OUTPUT_CHARS, textPieces, type LineRange } from './text-lines.ts';
@@ -43,26 +44,12 @@ interface TextRange {
   readonly maxChars: number;
 }
 
-/** Bytes from the middle of a UTF-8 text, without the part of a character they end with. */
-function wholeCharacters(bytes: Buffer): Buffer {
-  let lead = bytes.length - 1;
-  while (lead > bytes.length - 4 && lead > 0 && (bytes[lead]! & 0xc0) === 0x80) lead -= 1;
-  const byte = bytes[lead] ?? 0;
-  const length = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
-  return lead + length > bytes.length ? bytes.subarray(0, lead) : bytes;
-}
-
-type Utf16 = 'utf-16le' | 'utf-16be';
-
-const utf16Of = (head: Buffer): Utf16 | undefined =>
-  (head[0] === 0xff && head[1] === 0xfe ? 'utf-16le' : head[0] === 0xfe && head[1] === 0xff ? 'utf-16be' : undefined);
-
 /** Whether a file that begins like this holds text. */
 function isText(head: Buffer, sizeBytes: number): boolean {
   if (mediaTypeOf(head) !== undefined) return false;
   const encoding = utf16Of(head);
   if (encoding) return !new TextDecoder(encoding).decode(head).includes('\0');
-  return fileText(head.length < sizeBytes ? wholeCharacters(head) : head) !== undefined;
+  return fileText(head.length < sizeBytes ? head.subarray(0, wholeCharacters(head)) : head) !== undefined;
 }
 
 /** Lines of the text in the file at this real path, as many as fit into `maxChars`, at least a part of the first. `undefined` when it holds no text. */

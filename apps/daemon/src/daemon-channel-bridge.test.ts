@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { ChannelManager } from '@goodvibes/mod-channels';
@@ -432,16 +432,16 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
 
       // 5. Failed channel turn sends a failure notice back to chat
       const failReplyDone = waitUntil(() =>
-        sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('Turn failed')),
+        sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('could not finish')),
       );
       await sendSlackWebhook('1700001002.0003', 'FAIL_THIS_TURN');
       await failReplyDone;
-      const failReply = sentChannelReplies.find((r) => r.channelId === slackChId && r.text.includes('Turn failed'))!;
+      const failReply = sentChannelReplies.find((r) => r.channelId === slackChId && r.text.includes('could not finish'))!;
       expect(failReply.text).toContain('Provider outage');
 
       // 6. Cancelled channel turn sends cancellation notice back to chat
       const cancelReplyDone = waitUntil(() =>
-        sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('cancelled')),
+        sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('The agent was stopped')),
       );
       await sendSlackWebhook('1700001003.0004', 'CANCEL_THIS_TURN');
       await cancelTurnStarted;
@@ -540,7 +540,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
           sessionId: sess.id,
           turnId: 'turn_fail_push_1',
           assistantMessageId: 'msg_fail_push_1',
-          error: 'Provider HTTP 500 while calling upstream',
+          error: `Provider HTTP 500 while reading ${homedir()}/notes`,
         },
       }]);
 
@@ -550,8 +550,10 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       expect(failurePushes.map((p) => p.deviceId).sort()).toEqual([adminDevId, readerDevId].sort());
       expect(failurePushes.some((p) => p.deviceId === writeOnlyDevId)).toBe(false);
       for (const fp of failurePushes) {
-        expect(fp.title).toBe('GoodVibes turn failed');
+        expect(fp.title).toBe('The agent could not finish');
         expect(fp.body).toContain('Provider HTTP 500');
+        // Only a device with all rights learns where the owner's files are
+        expect(fp.body.includes(homedir())).toBe(fp.deviceId === adminDevId);
         expect(fp.data).toEqual({
           kind: 'failure',
           sessionId: sess.id,

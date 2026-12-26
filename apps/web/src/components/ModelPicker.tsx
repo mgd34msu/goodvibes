@@ -246,7 +246,7 @@ export function ModelPicker(props: {
     const synthEntry: ProviderCatalogEntry[] = synthModels.length > 0
       ? [{
           id: 'multi',
-          displayName: 'Multi-Provider Synthetic',
+          displayName: 'Several Providers',
           defaultModels: synthModels,
           configured: true,
         }]

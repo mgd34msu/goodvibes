@@ -140,13 +140,13 @@ function isLoopbackHost(rawHost: string): boolean {
 function validatePeerUrl(raw: string, options?: { readonly allowInsecureHttp?: boolean | undefined }): string {
   const trimmed = raw.trim();
   if (trimmed.length > MAX_PEER_URL_LENGTH) {
-    throw new Error(`Peer link URL exceeds maximum length of ${MAX_PEER_URL_LENGTH} characters`);
+    throw new Error(`An address of more than ${MAX_PEER_URL_LENGTH.toLocaleString('en-US')} characters is not possible.`);
   }
   const normalized = assertSafeServiceBaseUrl(trimmed, 'peer link URL');
   const parsed = new URL(normalized);
   if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname) && !options?.allowInsecureHttp) {
     throw new Error(
-      `Remote peer links must use https:// (got http:// for "${parsed.hostname}"). Pass allowInsecureHttp: true to explicitly opt in to plaintext HTTP.`,
+      `With http:// anybody on the way to ${parsed.hostname} can read along. Use https://, or say that you want it without encryption (allowInsecureHttp).`,
     );
   }
   return normalized;
@@ -210,9 +210,9 @@ export class PeerLinkStore {
     readonly allowInsecureHttp?: boolean | undefined;
   }): { readonly link: PeerLinkRecord; readonly bearerToken: string } {
     const label = input.label.trim();
-    if (!label) throw new Error('Peer link label cannot be empty');
+    if (!label) throw new Error('Enter a name for the computer.');
     if (label.length > MAX_PEER_LABEL_LENGTH) {
-      throw new Error(`Peer link label exceeds maximum length of ${MAX_PEER_LABEL_LENGTH} characters`);
+      throw new Error(`The name of a linked computer has at most ${MAX_PEER_LABEL_LENGTH} characters.`);
     }
     const allowInsecureHttp = input.allowInsecureHttp === true;
     const url = validatePeerUrl(input.url, { allowInsecureHttp });
@@ -227,12 +227,12 @@ export class PeerLinkStore {
       'SELECT COUNT(*) AS count FROM mod_peer_links WHERE enabled = 1 AND revoked_at IS NULL',
     ).get();
     if ((activeRow?.count ?? 0) >= MAX_ACTIVE_PEER_LINKS) {
-      throw new Error(`Maximum active peer links (${MAX_ACTIVE_PEER_LINKS}) reached; revoke an unused link first.`);
+      throw new Error(`${MAX_ACTIVE_PEER_LINKS} computers are linked already. Remove one of them first.`);
     }
     this.pruneExcessRevokedRows();
     const totalAfterPrune = this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_peer_links').get()?.count ?? 0;
     if (totalAfterPrune >= MAX_TOTAL_PEER_LINKS) {
-      throw new Error(`Maximum stored peer links (${MAX_TOTAL_PEER_LINKS}) reached.`);
+      throw new Error(`${MAX_TOTAL_PEER_LINKS.toLocaleString('en-US')} linked computers are kept already. Remove one of them first.`);
     }
 
     const id = `peer_${randomUUID().slice(0, 10)}`;
@@ -346,7 +346,7 @@ export class PeerLinkStore {
   }> {
     const link = this.getLinkById(input.linkId);
     if (!link || !link.enabled || link.revokedAt !== undefined) {
-      throw new Error(`Active peer link not found: ${input.linkId}`);
+      throw new Error('This computer is no longer linked.');
     }
     const allowInsecureHttp = link.allowInsecureHttp === true || input.allowInsecureHttp === true;
     const validatedUrl = validatePeerUrl(link.url, { allowInsecureHttp });
@@ -363,7 +363,7 @@ export class PeerLinkStore {
       for (const addr of dest.addresses) {
         if (!isLoopbackHost(addr)) {
           throw new Error(
-            `Blocked plaintext http:// peer link "${dest.url.hostname}" resolving to non-loopback address "${addr}"`,
+            `With http:// anybody on the way to ${dest.url.hostname} can read along. Use https://, or say that you want it without encryption (allowInsecureHttp).`,
           );
         }
       }
@@ -416,13 +416,14 @@ export class PeerLinkStore {
           });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Peer RPC "${method}" redirect rejected: HTTP ${resp.status}`);
+        throw new Error(`The linked computer sends GoodVibes on to another address (HTTP ${resp.status}). Enter the address it really has.`);
       }
       if (!resp.ok) {
         const answer = await readBoundedJsonStrict(resp, 64 * 1024, 'Peer RPC response').catch(() => undefined);
         const said = answer && typeof answer === 'object' && 'message' in answer && typeof answer.message === 'string'
           ? clean(answer.message) : undefined;
-        throw new PeerRpcError(`Peer RPC "${method}" failed: HTTP ${resp.status}${said ? `: ${said}` : ''}`, method, resp.status, said);
+        const why = said ?? (resp.status === 401 ? 'it does not know the token stored here' : `it answered HTTP ${resp.status}`);
+        throw new PeerRpcError(`The linked computer refused this: ${why}`, method, resp.status, said);
       }
       return await readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
     } catch (err) {
@@ -460,7 +461,7 @@ export class PeerLinkStore {
   ): Promise<ForwardHandoffChunksResult> {
     const bearerToken = opts.bearerToken.trim();
     if (!bearerToken) {
-      throw new Error('Peer handoff bearerToken cannot be empty');
+      throw new Error('The token of the linked computer is missing.');
     }
     const initMethod = opts.initMethod?.trim() || 'session.handoff.init';
     const chunkMethod = opts.chunkMethod?.trim() || 'session.handoff.chunk';

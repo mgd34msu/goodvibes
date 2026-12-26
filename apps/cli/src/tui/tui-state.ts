@@ -4,12 +4,15 @@ import {
   backgroundWorkLine,
   elsewhereLine,
   formatRunning,
+  isOfService,
   isStopping,
+  keptOfDeleted,
   stopWaitingLabel,
   suggestedNextMessage,
   waitingLine,
   waitingWork,
   type GoodVibesClient,
+  type KeptOfChat,
   type MailOnServer,
 } from '@goodvibes/client-runtime';
 import type { TypedHost } from '@goodvibes/client-runtime/hosts';
@@ -34,14 +37,16 @@ import {
   type NextMessageSuggestion,
   type PermissionMode,
   type ProgramServerRef,
+  type HooksThatCannotRun,
   type RunningHook,
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import type {
-  CliHostsListResult,
-  CliHostSummary,
-  CliHostSwitchResult,
+import {
+  loadSavedHostProfiles,
+  type CliHostsListResult,
+  type CliHostSummary,
+  type CliHostSwitchResult,
 } from '../cli-hosts.ts';
 import { redactCommandLineForHistory } from '../commands.ts';
 import type {
@@ -304,6 +309,7 @@ export type ActiveWorkspaceModal =
       items: ResourceInspectorItem[];
       /** In the list of hooks. */
       runningHooks?: readonly RunningHook[] | undefined;
+      hooksThatCannotRun?: readonly HooksThatCannotRun[] | undefined;
       query: string;
       /** What the daemon found for a query, best match first, as far as it is read. */
       found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
@@ -717,6 +723,8 @@ export interface TuiSessionState {
   readonly openedFrom: string[];
   /** What was being written in the sessions that were left. */
   readonly drafts: Map<string, ComposerDraft>;
+  /** The service each shown session is on, and what was written there before, with the service that was for. */
+  readonly openedOn: Map<string, { readonly service: string | undefined; readonly found?: { readonly text: string; readonly service: string | undefined } }>;
   /** Every tree in the transcript as last painted, one after the other, for keyboard focus. */
   cachedWorkTree: SelectableRows;
   /** What `blockStarts` gives, once it is known for the transcript as it was laid out last. */
@@ -1068,6 +1076,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     shownNotes: new Set(),
     openedFrom: [],
     drafts: new Map(),
+    openedOn: new Map(),
     cachedWorkTree: { lines: [], blocks: [] },
     blockStarts: undefined,
     drawsAgainIn: undefined,
@@ -1381,6 +1390,12 @@ function withoutSecret(s: TuiSessionState, draft: ComposerDraft): ComposerDraft 
   return hasSecret ? NOTHING_WRITTEN : draft;
 }
 
+/** The service that what is written in a session is for: the one it is open on, once something was changed. */
+function serviceOf(s: TuiSessionState, sessionId: string, text: string): string | undefined {
+  const opened = s.openedOn.get(sessionId);
+  return opened?.found?.text === text ? opened.found.service : opened?.service;
+}
+
 /** What is being written in a session now. */
 const writtenIn = (s: TuiSessionState, sessionId: string): ComposerDraft =>
   (sessionId === s.activeSessionId ? s.composer.getDraft() : s.drafts.get(sessionId)) ?? NOTHING_WRITTEN;
@@ -1400,6 +1415,7 @@ function unsentOf(s: TuiSessionState, sessionId: string, entered: readonly Enter
       const isIn = text !== undefined && withoutImages(draft.text).includes(withoutImages(text.replace(STEER, '')).trim());
       return isIn ? [{ key: message.key, text, before: message.before }] : [];
     }),
+    service: serviceOf(s, sessionId, draft.text),
   };
 }
 
@@ -1413,8 +1429,8 @@ export function keepDraft(s: TuiSessionState, sessionId: string, draft: Composer
     if (isLong) s.live.keep(sessionId, unsent, undefined);
     const stored = isLong ? NOTHING_WRITTEN : unsent.draft;
     const text = draftText(stored);
-    s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: isLong ? [] : messagesIn(unsent) });
-    s.draftImages.save(sessionId, stored, () => s.foldStore.sessionIds());
+    s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: isLong ? [] : messagesIn(unsent), service: unsent.service });
+    s.draftImages.save(sessionId, stored, () => s.foldStore.kept().map((one) => one.sessionId));
     if (!isLong) s.live.keep(sessionId, unsent, text);
   } catch { /* it comes back as it was written down last */ }
 }
@@ -1433,14 +1449,26 @@ export function keepAllUnsent(s: TuiSessionState, before: readonly string[] = []
   return sessionIds;
 }
 
+function noteOpenedOn(s: TuiSessionState, sessionId: string, textIsFor: string | undefined): void {
+  const { text } = unsentOf(s, sessionId, []).draft;
+  s.openedOn.set(sessionId, { service: s.client.getState().serviceId, ...(text ? { found: { text, service: textIsFor } } : {}) });
+}
+
+/** The app went to another service that has the session on screen too. What is in the input came along. */
+export function goOnOnOtherService(s: TuiSessionState): void {
+  const { activeSessionId: sessionId } = s;
+  noteOpenedOn(s, sessionId, serviceOf(s, sessionId, unsentOf(s, sessionId, []).draft.text));
+}
+
 /** Go on where the session on screen was left. */
 export function restoreSessionView(s: TuiSessionState): void {
   const { activeSessionId: sessionId } = s;
-  const { scroll = 0, draft: kept = '', unanswered = [] } = s.foldStore.loadView(sessionId);
+  const { scroll = 0, draft: kept = '', unanswered = [], service: keptFor } = s.foldStore.loadView(sessionId);
   s.compositor.setScrollOffset(scroll);
   const own = s.drafts.get(sessionId);
   const left = own ? undefined : s.live.take(sessionId, kept);
   s.composer.setDraft(own ?? left?.draft ?? s.draftImages.load(sessionId, kept));
+  noteOpenedOn(s, sessionId, left ? left.service : keptFor);
   for (const message of left ? messagesIn(left) : unanswered) rememberUnanswered(s.client, sessionId, message);
   if (!own && !left) s.live.keep(sessionId, unsentOf(s, sessionId, []), kept);
   dropArrivedDrafts(s);
@@ -1459,14 +1487,38 @@ export function dropArrivedDrafts(s: TuiSessionState): void {
   }
 }
 
-/** The session is deleted, and what was written in it goes as well. */
+/** What is kept of deleted sessions goes as well. */
+function forgetKept(s: TuiSessionState, gone: readonly KeptOfChat[]): void {
+  if (gone.length === 0) return;
+  s.foldStore.forget(gone);
+  const left = new Set(s.foldStore.kept().map(({ sessionId }) => sessionId));
+  for (const one of gone) {
+    s.live.forget(one);
+    // What there still is was written in the same session of another service.
+    if (left.has(one.sessionId)) continue;
+    s.drafts.delete(one.sessionId);
+    s.draftImages.forget(one.sessionId);
+  }
+}
+
+const keptOfSessions = (s: TuiSessionState): readonly KeptOfChat[] => [...s.foldStore.kept(), ...s.live.kept()];
+const knowsOtherServices = (s: TuiSessionState): boolean => loadSavedHostProfiles(s.dataDir).length > 0;
+
+/** The service says that this session is deleted. */
 export function forgetDraft(s: TuiSessionState, sessionId: string): void {
-  s.drafts.delete(sessionId);
-  s.live.forget(sessionId);
   try {
-    s.foldStore.saveView(sessionId, {});
-    s.draftImages.save(sessionId, NOTHING_WRITTEN, () => []);
-  } catch { /* the service takes it out as well */ }
+    const { serviceId } = s.client.getState();
+    const hasOthers = knowsOtherServices(s);
+    forgetKept(s, keptOfSessions(s).filter((one) => one.sessionId === sessionId && isOfService(serviceId, one, hasOthers)));
+  } catch { /* the next start tries again */ }
+}
+
+/** Asks for the sessions that were deleted while no app was there to hear of it. */
+export async function forgetDeletedSessions(s: TuiSessionState): Promise<void> {
+  try {
+    const gone = await keptOfDeleted(s.client, keptOfSessions(s), knowsOtherServices(s));
+    if (!s.closed) forgetKept(s, gone.filter(({ sessionId }) => sessionId !== s.activeSessionId));
+  } catch { /* an older service can't say */ }
 }
 
 /** To be called after each frame, and at once when a message is entered or goes out. */

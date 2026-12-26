@@ -70,10 +70,10 @@ export function OwnTurnRow(props: {
             </button>
           ))}
           <div className="gv-msg-actions">
-            <button type="button" className="gv-icon-btn" title="Fork session from here" disabled={branchActionBusy} onClick={() => onForkAt(message)}>
+            <button type="button" className="gv-icon-btn" title="New chat from here" disabled={branchActionBusy} onClick={() => onForkAt(message)}>
               <GitBranch size={13} />
             </button>
-            <button type="button" className="gv-icon-btn" title="Rewind conversation to this point" onClick={() => onRequestRewind(message)}>
+            <button type="button" className="gv-icon-btn" title="Go back to this message" onClick={() => onRequestRewind(message)}>
               <RotateCcw size={13} />
             </button>
           </div>

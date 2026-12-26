@@ -15,7 +15,7 @@ import {
 } from './index.ts';
 import {
   buildControlSnapshot,
-  COLLECT_CONTROLS_CDP_SCRIPT,
+  collectPageScript,
   isCardFieldControl,
   isSensitiveControl,
   keyCanSubmit,
@@ -110,7 +110,7 @@ function buildInteractiveMockDomServer(setupDoc: () => {
         }
         if (msg.method === 'Runtime.evaluate') {
           const expr = String(msg.params?.['expression'] ?? '');
-          if (expr.includes('const MAX_CONTROLS = 160')) {
+          if (expr.includes('MAX_CHARS')) {
             ws.send(JSON.stringify({
               id: msg.id,
               result: {
@@ -1505,7 +1505,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
           return [];
         },
       };
-      const collectedJson = (new Function('document', 'location', `return ${COLLECT_CONTROLS_CDP_SCRIPT}`)(
+      const collectedJson = (new Function('document', 'location', `return ${collectPageScript(1_000_000)}`)(
         deepDoc,
         { href: 'https://spa.example.test/' },
       )) as string;

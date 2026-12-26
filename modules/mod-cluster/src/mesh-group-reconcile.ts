@@ -124,6 +124,8 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     if (this.disposed || this.isGroupTransitionInFlight()) {
       return { authenticated: false, consumed: true };
     }
+    const farewell = this.opts.farewellFor?.(attempt);
+    if (farewell) return farewell;
     if (!this.material || !this.authority) {
       let isMeshAuth = false;
       try {
@@ -147,23 +149,19 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       }
       return { authenticated: false, consumed: isMeshAuth, deferClose: isMeshAuth };
     }
-    if (this.isMemberRevoked(this.nodeId)) {
-      this.rejectedFrames += 1;
-      this.lastRejectionReason = 'Rejected inbound mesh.auth while local node is revoked from the cluster group';
-      return { authenticated: false, consumed: true };
-    }
+    const isRemovedItself = this.isMemberRevoked(this.nodeId);
     let parsed: unknown;
     try {
       parsed = JSON.parse(attempt.raw);
     } catch {
-      return { authenticated: false, consumed: false };
+      return { authenticated: false, consumed: isRemovedItself };
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { authenticated: false, consumed: false };
+      return { authenticated: false, consumed: isRemovedItself };
     }
     const frame = parsed as Record<string, unknown>;
     if (frame.kind !== 'mesh.auth') {
-      return { authenticated: false, consumed: false };
+      return { authenticated: false, consumed: isRemovedItself };
     }
     for (const key of Object.getOwnPropertyNames(frame)) {
       if (!ALLOWED_MESH_AUTH_FRAME_KEYS.has(key)) {
@@ -215,7 +213,22 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     };
     const senderNodeId = frame.nodeId;
     const senderSignature = frame.signature;
+    const buildNoticeRaw = (entries: readonly AuthorityEntry[]): string => {
+      const revocationDelta = buildSignedAuthorityDelta({
+        groupId: this.material!.groupId,
+        senderNodeId: this.nodeId,
+        senderIdentityPrivatePem: this.material!.nodeKeys.identityPrivatePem,
+        entries,
+        issuedAt: this.clock.now(),
+        ...(this.authorityCompactionHorizonMs > 0
+          ? { compactionHorizonMs: this.authorityCompactionHorizonMs }
+          : {}),
+      });
+      return JSON.stringify({ kind: 'authority.signed', delta: revocationDelta });
+    };
     const tryBuildRevokedMemberRejectionNotice = (): InboundAuthDecision | null => {
+      // A machine that was removed itself has no say in who else belongs to the group.
+      if (isRemovedItself) return null;
       // If a genuinely revoked or superseded former member reconnects (proving possession of its revoked
       // Ed25519 key), deliver ONLY the minimal signed revocation tombstone(s) whose key verified its
       // presented signature BEFORE closing so it releases singleton roles immediately and fits within
@@ -230,19 +243,6 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         return pem.length > 0 && verifyWithIdentity(pem, unsignedCanonical, senderSignature);
       });
       if (matchingRevokedSlots.length === 0) return null;
-      const buildNoticeRaw = (entries: readonly AuthorityEntry[]): string => {
-        const revocationDelta = buildSignedAuthorityDelta({
-          groupId: this.material!.groupId,
-          senderNodeId: this.nodeId,
-          senderIdentityPrivatePem: this.material!.nodeKeys.identityPrivatePem,
-          entries,
-          issuedAt: this.clock.now(),
-          ...(this.authorityCompactionHorizonMs > 0
-            ? { compactionHorizonMs: this.authorityCompactionHorizonMs }
-            : {}),
-        });
-        return JSON.stringify({ kind: 'authority.signed', delta: revocationDelta });
-      };
       let noticeRaw = buildNoticeRaw(matchingRevokedSlots);
       if (Buffer.byteLength(noticeRaw, 'utf8') > MAX_WIRE_FRAME_BYTES) {
         const newestProvingSlot = [...matchingRevokedSlots].sort((a, b) => b.revision - a.revision)[0];
@@ -283,6 +283,13 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       }
       this.lastRejectionReason = `Invalid Ed25519 signature on mesh.auth from "${frame.nodeId}"`;
       return { authenticated: false, consumed: true };
+    }
+    if (isRemovedItself) {
+      this.rejectedFrames += 1;
+      this.lastRejectionReason = 'Rejected inbound mesh.auth while local node is revoked from the cluster group';
+      // Whoever still connects may not know it yet.
+      const [newest] = this.tombstonesOf(this.nodeId);
+      return { authenticated: false, consumed: true, ...(newest ? { rejectionNoticeRaw: buildNoticeRaw([newest]), closeAfterNotice: true } : {}) };
     }
     if (this.opts.isDisconnected?.(frame.nodeId)) return { authenticated: false, consumed: true, closeNow: true };
     const ackUnsigned = {

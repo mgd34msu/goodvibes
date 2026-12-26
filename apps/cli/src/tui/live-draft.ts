@@ -1,6 +1,7 @@
 /** Writes down what is not sent yet while it is being written, so that it is there again when the app ended without a chance to keep it. */
 import { readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { isProcessRunning, processName } from '@goodvibes/sandbox';
 import {
   ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAside, writePrivateTextAtomic,
@@ -15,6 +16,8 @@ export interface UnsentText {
   readonly draft: ComposerDraft;
   /** The messages in it that were sent, and nobody here knows whether they arrived. A paste stands in them as its token in the draft. */
   readonly unanswered: readonly UnansweredMessage[];
+  /** The service whose session it was written in, where that is known. */
+  readonly service: string | undefined;
 }
 
 /** A message that was entered and is not known to be in its conversation. */
@@ -128,13 +131,26 @@ export class LiveDrafts {
     this.update(sessionId);
   }
 
+  /** What there is, from this app or another one. */
+  kept(): readonly KeptOfChat[] {
+    return filesIn(this.folder).map((name) => ({ sessionId: decodeURIComponent(name.slice(0, name.lastIndexOf('@'))), service: this.serviceOf(name) }));
+  }
+
   /** The session is gone, and what was written in it as well. */
-  forget(sessionId: string): void {
-    this.sessions.delete(sessionId);
-    this.changed.delete(sessionId);
-    for (const name of [...this.leftIn(sessionId), this.nameOf(sessionId)]) {
+  forget({ sessionId, service }: KeptOfChat): void {
+    const own = this.nameOf(sessionId);
+    for (const name of [...this.leftIn(sessionId), own]) {
+      if (this.serviceOf(name) !== service) continue;
       rmSync(join(this.folder, name), { recursive: true, force: true });
+      if (name !== own) continue;
+      this.sessions.delete(sessionId);
+      this.changed.delete(sessionId);
     }
+  }
+
+  private serviceOf(name: string): string | undefined {
+    const { service } = readJson(join(this.folder, name, TEXT_FILE));
+    return typeof service === 'string' ? service : undefined;
   }
 
   /**
@@ -145,8 +161,10 @@ export class LiveDrafts {
     const left = this.leftIn(sessionId).flatMap((name) => {
       const file = join(this.folder, name, TEXT_FILE);
       const { text, before, unanswered } = readJson(file);
+      // The app ended while it wrote there for the first time.
+      if (typeof text !== 'string') rmSync(join(this.folder, name), { recursive: true, force: true });
       if (typeof text !== 'string' || (kept && kept !== before)) return [];
-      return [{ name, text, unanswered: readUnanswered(unanswered), at: changedAt(file) }];
+      return [{ name, text, unanswered: readUnanswered(unanswered), service: this.serviceOf(name), at: changedAt(file) }];
     }).sort((a, b) => b.at - a.at)[0];
     if (!left) return undefined;
     const folder = join(this.folder, this.nameOf(sessionId));
@@ -162,7 +180,7 @@ export class LiveDrafts {
     for (const file of filesIn(folder)) if (!known.has(file)) rmSync(join(folder, file), { force: true });
     const pastes = new Map(pasteBlocks.map((block) => [block.token, block]));
     this.sessions.set(sessionId, { start: stateOf(kept, []), kept, written: '', pastes, aside: new Map() });
-    return { draft: { text: left.text, cursor: left.text.length, pasteBlocks }, unanswered: left.unanswered };
+    return { draft: { text: left.text, cursor: left.text.length, pasteBlocks }, unanswered: left.unanswered, service: left.service };
   }
 
   private flush(): void {
@@ -185,7 +203,7 @@ export class LiveDrafts {
     } catch { /* it is still in the input */ }
   }
 
-  private write(sessionId: string, { draft: { text, pasteBlocks }, unanswered }: UnsentText): void {
+  private write(sessionId: string, { draft: { text, pasteBlocks }, unanswered, service }: UnsentText): void {
     const own = this.own(sessionId);
     const folder = join(this.folder, this.nameOf(sessionId));
     if (stateOf(text, unanswered) === own.start) {
@@ -206,7 +224,7 @@ export class LiveDrafts {
       own.aside.delete(content);
       rmSync(path, { force: true });
     }
-    const written = JSON.stringify({ text, before: own.kept, unanswered });
+    const written = JSON.stringify({ text, before: own.kept, unanswered, service });
     if (written === own.written) return;
     own.written ??= '';
     const long = this.isEnding ? [] : texts.filter((content) => content.length > AT_ONCE_CHARS && !own.aside.get(content)?.path);

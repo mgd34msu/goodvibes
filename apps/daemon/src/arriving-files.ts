@@ -6,7 +6,7 @@ import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { appendFile, mkdir, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileSizeText, type AttachmentRecord } from '@goodvibes/contracts';
+import { noRoomFor, type AttachmentRecord } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import { freeSpaceIn } from '@goodvibes/sandbox';
@@ -55,9 +55,6 @@ async function hashOf(path: string, sizeBytes: number): Promise<Hash> {
   return hash;
 }
 
-const noRoom = (name: string, sizeBytes: number, free: number): Error =>
-  new Error(`"${name}" has ${fileSizeText(sizeBytes)}, and only ${fileSizeText(free)} are free on the drive with GoodVibes' data.`);
-
 /** Adds a piece to its file. One that is here already, or comes too early, changes nothing: the answer says where to go on. */
 export async function addPiece(dataDir: string, sessionId: string, piece: FilePiece): Promise<ArrivedPart> {
   const { fileId, name, sizeBytes, offset, dataBase64 } = piece;
@@ -77,7 +74,7 @@ export async function addPiece(dataDir: string, sessionId: string, piece: FilePi
     if (offset !== before) return { received: before };
     const { bavail, bsize } = await statfs(dir);
     const free = bavail * bsize;
-    if (sizeBytes - before > free) throw noRoom(name, sizeBytes, free);
+    if (sizeBytes - before > free) throw noRoomFor(name, sizeBytes, free);
     const hash = await hashOf(path, before);
     hashes.delete(path);
     await appendFile(path, bytes, { mode: 0o600 });
@@ -120,7 +117,7 @@ export async function writeLoose(
       sizeBytes += piece.length;
       // One that never ends must not fill the disk: it may only take up as much as it leaves free.
       const free = freeSpaceIn(dir) ?? Infinity;
-      if (sizeBytes > free) throw noRoom(name, sizeBytes, free);
+      if (sizeBytes > free) throw noRoomFor(name, sizeBytes, free);
       hash.update(piece);
       await file.appendFile(piece);
     }

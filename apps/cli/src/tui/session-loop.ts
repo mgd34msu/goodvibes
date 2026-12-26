@@ -9,6 +9,7 @@ import {
   isSignInLink,
   isSwitchOn,
   parseAutonomyLevel,
+  PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
@@ -136,11 +137,12 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
-import { isModuleSwitchOn, MODE_MEANINGS, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { FILES_OVER_SSH, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
+  forgetDeletedSessions,
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
@@ -2587,7 +2589,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: m,
           label: m,
           category: 'Mode',
-          detail: MODE_MEANINGS[m],
+          detail: PERMISSION_MODE_MEANINGS[m],
         })),
       });
       if (tui.closed || tui.hostGen !== hostGen) return;
@@ -3086,6 +3088,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
       resyncActiveSession();
+      void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
     if (st.approvals !== prevState.approvals) noteAsked(tui);
@@ -3330,6 +3333,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
+    void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({
       getLastFrame: () => tui.compositor.getLastFrame(),
@@ -3363,7 +3367,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           let contentToSend = promptText;
           if (tui.deps.sshActive) {
             if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+              errOut(`${FILES_OVER_SSH}\n`);
             }
           } else {
             const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));

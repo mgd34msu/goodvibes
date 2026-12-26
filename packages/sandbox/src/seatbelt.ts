@@ -1,9 +1,11 @@
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
+  browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
@@ -136,8 +138,8 @@ export function buildSeatbeltProfile(
     readonly around?: readonly string[] | undefined;
     /** The file of GoodVibes itself, for a command that it runs as Bun: it can lie in GoodVibes' own folder, which stays closed otherwise. */
     readonly ownProgram?: string | undefined;
-    /** The folder of `gitIdentityFolder`: it lies in there as well. */
-    readonly gitIdentity?: string | undefined;
+    /** The folder of `gitIdentityFolder` and others with settings: they lie in there as well. */
+    readonly settingsFolders?: ReadonlyArray<string | undefined> | undefined;
     /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
     readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable' | 'socket'> | null | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
@@ -169,7 +171,10 @@ export function buildSeatbeltProfile(
     ...homeRoots.map((h) => join(h, '.goodvibes')),
     ...listGoodVibesProductHomes(homeDir),
   ];
-  const relocatedEnvTargets = collectRelocatedSensitiveEnvPaths(realHome || homeDir).map((e) => e.path);
+  const relocatedEnvTargets = [
+    ...collectRelocatedSensitiveEnvPaths(realHome || homeDir),
+    ...otherBrowserFolders(realHome, [realCwd, ...(extra?.extraRwBinds ?? []), ...(extra?.extraRoBinds ?? [])]),
+  ].map((e) => e.path);
   const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
   const nonProductDeniedTargets = [
     ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
@@ -437,6 +442,15 @@ export function buildSeatbeltProfile(
     otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
     otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
   }
+  // A browser may be installed while the command runs. These are many, and the whole profile has to fit on the command line, so
+  // the rules are short.
+  for (const target of browsersToCome(realHome, 'macos').flatMap(macPathVariants)) {
+    if (emittedOtherTargets.has(target) || isProtectedCoverRoot(target, true) || isHomeAncestor(target)) continue;
+    emittedOtherTargets.add(target);
+    const escaped = escapeSbplString(target);
+    otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}"))`);
+    otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}"))`);
+  }
   const emittedWriteOnlyTargets = new Set<string>();
   for (const target of expandDenyTargets(writeOnlyDeniedTargets)) {
     if (emittedProductTargets.has(target) || emittedOtherTargets.has(target) || emittedWriteOnlyTargets.has(target)) continue;
@@ -616,9 +630,9 @@ export function buildSeatbeltProfile(
     ...[...worktreeReadTargets.map(escapeSbplString), ...ownReadable].map((p) =>
       `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`),
     ...ownReadable.map((p) => `(allow file-read* (subpath "${p}"))`),
-    ...(extra?.gitIdentity
-      ? [`(allow file-read* ${macPathVariants(extra.gitIdentity).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
-      : []),
+    ...(extra?.settingsFolders ?? []).flatMap((folder) => (folder
+      ? [`(allow file-read* ${macPathVariants(folder).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
+      : [])),
     ...otherDenyReadRules,
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,

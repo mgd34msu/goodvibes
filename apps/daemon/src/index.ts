@@ -11,5 +11,9 @@ if (['--version', '-v', '-V', 'version'].includes(process.argv[2] ?? '')) {
 const { endProgram } = await import('@goodvibes/sandbox/program-end');
 const { cleanLogOutput } = await import('@goodvibes/redaction');
 cleanLogOutput(endProgram);
+const { resolveGoodVibesV4Home, waitBehindAnother } = await import('./supervised.ts');
+await waitBehindAnother(resolveGoodVibesV4Home());
+const { beginServiceStart } = await import('./service-start.ts');
+const start = await beginServiceStart(resolveGoodVibesV4Home());
 const { runDaemonCli } = await import('./daemon-cli.ts');
-await runDaemonCli();
+await runDaemonCli(start);

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import { copyIndex, folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
@@ -10,6 +10,7 @@ import {
   type VcsContainmentOptions,
 } from './index.ts';
 import { updateIndex } from './sparse-checkout.ts';
+import { commitsItCameWith, findUntouched } from './untouched-submodules.ts';
 
 /** What lies in a submodule of a worktree and nowhere else. */
 export interface SubmoduleWork {
@@ -107,29 +108,6 @@ function submodulesIn(top: string, entries: readonly string[]): string[] {
   });
 }
 
-/**
- * The commits a submodule was put at before anything was made in it. They came with it, also when none of its remote
- * branches has them: a release that only a tag names, or the one commit of a shallow submodule. `onlyThose` says that
- * nothing was made in it at all.
- */
-function commitsItCameWith(gitDir: string): { readonly shas: readonly string[]; readonly onlyThose: boolean } {
-  let log: string;
-  try {
-    log = readFileSync(join(gitDir, 'logs', 'HEAD'), 'utf8');
-  } catch {
-    return { shas: [], onlyThose: false };
-  }
-  const shas = new Set<string>();
-  for (const line of log.split('\n').filter(Boolean)) {
-    const [, sha, doing] = /^[0-9a-f]+ ([0-9a-f]{40,64}) [^\t]*\t(.*)$/.exec(line) ?? [];
-    if (!sha || !doing || !(doing.startsWith('clone: ') || (doing.startsWith('checkout: ') && doing.endsWith(` to ${sha}`)))) {
-      return { shas: [...shas], onlyThose: false };
-    }
-    shas.add(sha);
-  }
-  return { shas: [...shas], onlyThose: shas.size > 0 };
-}
-
 /** How many commits of the submodule at `folder` none of its remotes has, or undefined when that can't be told. `of` says which count. */
 export async function countCommitsOnlyHere(
   folder: string,
@@ -186,8 +164,14 @@ async function inspectOne(folder: string, path: string, c: VcsContainmentOptions
 async function inspectListed(top: string, entries: readonly string[], c: VcsContainmentOptions | undefined, within: string): Promise<SubmoduleWork[]> {
   const found: SubmoduleWork[] = [];
   const paths = submodulesIn(top, entries);
+  const untouched = await findUntouched(top, paths, c ?? {});
+  const inspect = async (path: string): Promise<SubmoduleWork[]> => {
+    const [folder, name, plain] = [join(top, path), `${within}${path}`, untouched.get(path)];
+    if (plain === undefined) return await inspectOne(folder, name, c);
+    return [{ ...NOTHING, path: name, gitDir: plain.gitDir }, ...await inspectListed(folder, plain.submodules, c, `${name}/`)];
+  };
   for (let at = 0; at < paths.length; at += SUBMODULES_AT_A_TIME) {
-    const some = await Promise.all(paths.slice(at, at + SUBMODULES_AT_A_TIME).map((path) => inspectOne(join(top, path), `${within}${path}`, c)));
+    const some = await Promise.all(paths.slice(at, at + SUBMODULES_AT_A_TIME).map(inspect));
     found.push(...some.flat());
   }
   return found;

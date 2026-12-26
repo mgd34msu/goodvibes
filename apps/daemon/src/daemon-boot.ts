@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   METHOD_FIELD,
@@ -59,7 +58,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
-import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import type { BootRollbackCoordinator } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -76,6 +75,7 @@ import { createDaemonExecutionRuntime, isExecutionReservedHttpPath } from './exe
 export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
+import { resolveDefaultRollbackTargets, resolveRuntimeBinaryPath } from './rollback-targets.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
 import { ownPrices } from './usage-history.ts';
 
@@ -101,73 +101,6 @@ export {
 } from './daemon-perf.ts';
 
 export const DAEMON_VERSION: string = GOODVIBES_VERSION;
-
-const POSIX_RUNTIME_SIBLINGS = ['goodvibes-daemon', 'goodvibes', 'goodvibes-agent'] as const;
-const WIN32_RUNTIME_SIBLINGS = ['goodvibes-daemon.exe', 'goodvibes.exe', 'goodvibes-agent.exe'] as const;
-
-function isRegularNonSymlinkFile(filePath: string): boolean {
-  try {
-    const st = lstatSync(filePath);
-    return !st.isSymbolicLink() && st.isFile();
-  } catch {
-    return false;
-  }
-}
-
-function resolveRuntimeBinaryPath(candidatePath: string): string {
-  try {
-    const st = lstatSync(candidatePath);
-    if (st.isSymbolicLink()) {
-      const resolved = realpathSync(candidatePath);
-      if (isRegularNonSymlinkFile(resolved)) {
-        return resolved;
-      }
-    }
-  } catch {
-    // Keep candidatePath unchanged if missing or inaccessible
-  }
-  return candidatePath;
-}
-
-function expandSiblingRuntimeTargets(primaryPath: string): readonly RollbackTargetFile[] {
-  const effectivePrimary = resolveRuntimeBinaryPath(primaryPath);
-  const primaryLabel = basename(effectivePrimary);
-  const targets: RollbackTargetFile[] = [{ label: primaryLabel, path: effectivePrimary }];
-  const lowerPrimary = primaryLabel.toLowerCase();
-  const siblings = lowerPrimary.endsWith('.exe') ? WIN32_RUNTIME_SIBLINGS : POSIX_RUNTIME_SIBLINGS;
-  if (!siblings.some((name) => name === lowerPrimary)) {
-    return targets;
-  }
-  const runtimeDir = dirname(effectivePrimary);
-  for (const siblingName of siblings) {
-    if (siblingName === lowerPrimary) continue;
-    const siblingPath = join(runtimeDir, siblingName);
-    if (isRegularNonSymlinkFile(siblingPath) || isRegularNonSymlinkFile(`${siblingPath}.previous`)) {
-      targets.push({ label: siblingName, path: siblingPath });
-    }
-  }
-  return targets;
-}
-
-export function resolveDefaultRollbackTargets(options: DaemonOptions): readonly RollbackTargetFile[] | undefined {
-  if (options.rollbackTargets !== undefined) return options.rollbackTargets;
-  if (options.autoUpdate?.binaryPath) {
-    return expandSiblingRuntimeTargets(options.autoUpdate.binaryPath);
-  }
-  const execBase = basename(process.execPath).toLowerCase();
-  if (execBase && !execBase.startsWith('bun') && !execBase.startsWith('node')) {
-    return expandSiblingRuntimeTargets(process.execPath);
-  }
-  return undefined;
-}
-
-/** Resolve the canonical GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/v4`). */
-export function resolveGoodVibesV4Home(): string {
-  return process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4');
-}
-
-/** Backwards-compatible alias for `resolveGoodVibesV4Home`. */
-export const resolveGoodVibesNextHome = resolveGoodVibesV4Home;
 
 const MIN_EXPLICIT_DAEMON_TOKEN_LENGTH = 12;
 

@@ -42,6 +42,12 @@ export class DraftImages {
     for (const file of readdirSync(this.folder)) if (file.endsWith('.json') && !files.has(file)) this.remove(file);
   }
 
+  /** For a deleted session. */
+  forget(sessionId: string): void {
+    this.kept.delete(sessionId);
+    this.remove(this.fileOf(sessionId));
+  }
+
   /** A draft as it was left, with the images that are in its text. */
   load(sessionId: string, text: string): ComposerDraft {
     const pasteBlocks = text.search(IMAGE_TOKENS) < 0 ? [] : this.read(sessionId);

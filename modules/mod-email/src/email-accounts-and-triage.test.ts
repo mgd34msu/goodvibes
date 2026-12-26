@@ -5,6 +5,7 @@ import type { ModuleContext } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EmailAccountRegistry } from './accounts.ts';
 import { syncGmail } from './gmail-sync.ts';
+import { inMemory } from './headers-and-attachments.ts';
 import {
   EmailService,
   InboundMailSupervisor,
@@ -67,7 +68,7 @@ describe('mod-email', () => {
       body: 'Here is the updated receipt with a very long line that will safely soft-wrap under seventy-six characters per RFC 2045.',
       inReplyTo: '<orig-1@example.test>',
       references: ['<root@example.test>', '<orig-1@example.test>'],
-      files: [{ filename: 'receipt.txt', contentType: 'text/plain', bytes: Buffer.from('Total $42.00') }],
+      files: [{ filename: 'receipt.txt', contentType: 'text/plain', ...inMemory(Buffer.from('Total $42.00')) }],
     });
     const raw = [...composed.pieces()].join('');
     expect(composed.sizeBytes).toBe(Buffer.byteLength(raw));

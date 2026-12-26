@@ -1,5 +1,20 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, isBranchName, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import {
+  addressNotSaved,
+  cantBe,
+  cantBeRead,
+  defineModule,
+  type GoodVibesModule,
+  hasLineBreak,
+  isBranchName,
+  type ListPage,
+  notEncrypted,
+  notEntered,
+  readListPage,
+  sayMorePages,
+  serviceMoved,
+  serviceRefused,
+} from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -57,12 +72,12 @@ const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(`${envKey} contains invalid control characters`);
+    throw new Error(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(`${envKey} is not configured`);
+  if (!token) throw new Error(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(`${envKey} contains an unresolved secret reference`);
+    throw new Error(cantBeRead(envKey));
   }
   return token;
 }
@@ -70,14 +85,14 @@ function assertResolvedToken(raw: string | undefined, envKey: string): string {
 function assertSlug(raw: string, label: string): string {
   const s = raw.trim();
   if (!SLUG_RE.test(s) || s === '.' || s === '..') {
-    throw new Error(`Invalid Forgejo ${label}: "${raw}"`);
+    throw new Error(cantBe(raw, label, 'Forgejo'));
   }
   return encodeURIComponent(s);
 }
 
 function assertRef(raw: string): string {
   const s = raw.trim();
-  if (!isBranchName(s)) throw new Error(`Invalid git ref: "${raw}"`);
+  if (!isBranchName(s)) throw new Error(cantBe(raw, 'branch', 'Forgejo'));
   return encodeURIComponent(s);
 }
 
@@ -100,10 +115,10 @@ function isSamePage(url: unknown, other: string): boolean {
 
 function validateForgejoBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error('FORGEJO_API_BASE contains invalid control characters');
+    throw new Error(hasLineBreak('FORGEJO_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error('FORGEJO_API_BASE contains an unresolved secret reference');
+    throw new Error(cantBeRead('FORGEJO_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Forgejo API base');
   const parsed = new URL(safe);
@@ -111,7 +126,7 @@ function validateForgejoBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(`Refusing to send Forgejo token over cleartext http:// to public host "${host}"; use https://`);
+      throw new Error(notEncrypted('FORGEJO_TOKEN', host));
     }
   }
   return safe;
@@ -153,32 +168,30 @@ export class ForgejoService {
     const rawVaultToken = this.options?.vaultSecretResolver?.('FORGEJO_TOKEN');
     const rawEnvToken = this.env['FORGEJO_TOKEN'];
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error('FORGEJO_API_BASE contains invalid control characters');
+      throw new Error(hasLineBreak('FORGEJO_API_BASE'));
     }
     if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new Error('FORGEJO_TOKEN contains invalid control characters');
+      throw new Error(hasLineBreak('FORGEJO_TOKEN'));
     }
     const vaultBase = rawVaultBase?.trim();
     const envBase = rawEnvBase?.trim();
     const vaultToken = rawVaultToken?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error('FORGEJO_API_BASE is configured in the vault but could not be resolved (check external secret provider)');
+      throw new Error(cantBeRead('FORGEJO_API_BASE'));
     }
     if (vaultHasToken && !vaultToken) {
-      throw new Error('FORGEJO_TOKEN is configured in the vault but could not be resolved (check external secret provider)');
+      throw new Error(cantBeRead('FORGEJO_TOKEN'));
     }
     const tokenFromVault = Boolean(vaultToken);
     if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error('FORGEJO_API_BASE contains invalid control characters');
+      throw new Error(hasLineBreak('FORGEJO_API_BASE'));
     }
-    if (!vaultBase && !envBase) throw new Error('FORGEJO_API_BASE is not configured');
+    if (!vaultBase && !envBase) throw new Error(notEntered('FORGEJO_API_BASE'));
     if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(
-        'Refusing to send vault-stored FORGEJO_TOKEN to ambient process.env FORGEJO_API_BASE; store FORGEJO_API_BASE in the encrypted vault.',
-      );
+      throw new Error(addressNotSaved('FORGEJO_TOKEN', 'FORGEJO_API_BASE'));
     }
     const rawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
-    if (!rawBase?.trim()) throw new Error('FORGEJO_API_BASE is not configured');
+    if (!rawBase?.trim()) throw new Error(notEntered('FORGEJO_API_BASE'));
     const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'FORGEJO_TOKEN');
     try {
       const dest = await this.resolveDestination(rawBase);
@@ -187,9 +200,7 @@ export class ForgejoService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(
-            `Refusing to send Forgejo token over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-          );
+          throw new Error(notEncrypted('FORGEJO_TOKEN', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -216,11 +227,11 @@ export class ForgejoService {
           });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Forgejo API redirect rejected: HTTP ${resp.status}`);
+        throw new Error(serviceMoved('Forgejo', resp.status));
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Forgejo API failed: HTTP ${resp.status}`);
+        throw new Error(serviceRefused('Forgejo', resp.status));
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
       return readPage ? readPage(json, resp.headers) : json as T;
@@ -236,7 +247,7 @@ export class ForgejoService {
   /** One page of the pull requests, or without a cursor all of them. */
   async pageOfPullRequests(owner: string, repo: string, state: ForgejoListState = 'open', cursor?: string): Promise<ListPage<ForgejoPullRequest>> {
     const o = assertSlug(owner, 'owner');
-    const r = assertSlug(repo, 'repo');
+    const r = assertSlug(repo, 'repository');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo pull request state: "${String(state)}"`);
     }
@@ -275,7 +286,7 @@ export class ForgejoService {
     readonly body?: string | undefined;
   }): Promise<ForgejoPullRequest> {
     const o = assertSlug(input.owner, 'owner');
-    const r = assertSlug(input.repo, 'repo');
+    const r = assertSlug(input.repo, 'repository');
     const raw = await this.request<unknown>(`/api/v1/repos/${o}/${r}/pulls`, {
       method: 'POST',
       body: { title: input.title, head: input.head, base: input.base, ...(input.body !== undefined ? { body: input.body } : {}) },
@@ -295,7 +306,7 @@ export class ForgejoService {
 
   async getCommitChecks(owner: string, repo: string, ref: string): Promise<ForgejoCommitCheck[]> {
     const o = assertSlug(owner, 'owner');
-    const r = assertSlug(repo, 'repo');
+    const r = assertSlug(repo, 'repository');
     const safeRef = assertRef(ref);
     const statuses: Record<string, unknown>[] = [];
     let commit: string | undefined;
@@ -321,7 +332,7 @@ export class ForgejoService {
 
   /** The commit that a branch is at, or a pull request. */
   async newestCommit(owner: string, repo: string, ref: string, prNumber?: number): Promise<string | undefined> {
-    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repo')}`;
+    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`;
     const read = async (path: string): Promise<Record<string, unknown> | undefined> => {
       try {
         const found = await this.request<unknown>(`${repository}/${path}`);
@@ -344,7 +355,7 @@ export class ForgejoService {
   async meaningOfFailedJob(owner: string, repo: string, statusUrl: string | undefined): Promise<FailedJobMeans> {
     const [, runUrl, runId] = /^(.*\/actions\/runs\/(\d+))\/jobs\/\d+\/?$/.exec(statusUrl ?? '') ?? [];
     if (!runUrl || !runId) return 'failure';
-    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repo')}`;
+    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`;
     let run: unknown;
     try {
       run = await this.request<unknown>(`${repository}/actions/runs/${runId}`);
@@ -381,7 +392,7 @@ export class ForgejoService {
   /** One page of the issues, or without a cursor all of them. */
   async pageOfIssues(owner: string, repo: string, state: ForgejoListState = 'open', cursor?: string): Promise<ListPage<ForgejoIssue>> {
     const o = assertSlug(owner, 'owner');
-    const r = assertSlug(repo, 'repo');
+    const r = assertSlug(repo, 'repository');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo issue state: "${String(state)}"`);
     }

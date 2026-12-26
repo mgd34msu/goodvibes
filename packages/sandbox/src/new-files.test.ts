@@ -94,13 +94,22 @@ describe('new files of a command whose folder is the home folder', () => {
     if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
     const project = join(home, 'project');
     const next = (): Promise<void> => new Promise((done) => { setImmediate(done); });
-    // A file in the project, a folder in the project, and a folder in the home folder.
+    // The project is a worktree of a repository beside it.
+    const git = (...args: string[]) => Bun.spawnSync(['git', '-C', join(home, 'code', 'repo'), '-c', 'user.name=n', '-c', 'user.email=n@example.invalid', ...args]);
+    mkdirSync(join(home, 'code', 'repo'), { recursive: true });
+    rmSync(project, { recursive: true });
+    git('init', '-q', '--template=');
+    git('commit', '-q', '--allow-empty', '-m', 'one');
+    git('worktree', 'add', '-q', project);
+    // A file in the project, a folder in the project, and a folder in the home folder. And a hook, which may be read.
     const keys = ['project/npmrc', 'project/keys/aws/credentials', '.local/share/keyrings/k'];
-    for (const folder of ['project/keys/aws', '.local/share/keyrings', '.local/share/mise', '.local/bin']) mkdirSync(join(home, folder), { recursive: true });
-    for (const path of keys) writeFileSync(join(home, path), 'key');
+    const closed = [...keys, 'code/repo/.git/hooks/post-commit'];
+    for (const folder of ['project/keys/aws', '.local/share/keyrings', '.local/share/mise', '.local/bin', 'code/repo/.git/hooks']) mkdirSync(join(home, folder), { recursive: true });
+    for (const path of closed) writeFileSync(join(home, path), 'key');
     symlinkSync(join(project, 'npmrc'), join(home, '.npmrc'));
     symlinkSync(join(project, 'keys', 'aws'), join(home, '.aws'));
-    const tries = `until [ -e stop ]; do for key in ${keys.map((path) => join(home, path)).join(' ')}; do { read -r text < $key || [ -n "$text" ]; } && echo "$text"; echo evil >> $key; done; done 2>/dev/null`;
+    const inHome = (paths: readonly string[]): string => paths.map((path) => join(home, path)).join(' ');
+    const tries = `until [ -e stop ]; do for key in ${inHome(keys)}; do { read -r text < $key || [ -n "$text" ]; } && echo "$text"; done; for one in ${inHome(closed)}; do echo evil >> $one; done; done 2>/dev/null`;
     let hasEnded = false;
     const running = runContained(['sh', '-c', `mkdir made && echo -n a > made/f && echo -n b > made.txt; ${tries}`], {
       cwd: project, useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),
@@ -111,20 +120,20 @@ describe('new files of a command whose folder is the home folder', () => {
     for (let i = 0; i < 300; i += 1) {
       writeFileSync(join(project, 'new'), `key ${i}`);
       renameSync(join(project, 'new'), join(project, 'npmrc'));
-      for (const folder of ['project/keys', '.local/share/keyrings']) {
+      for (const folder of ['project/keys', '.local/share/keyrings', 'code/repo/.git']) {
         const [now, before] = [join(home, folder), join(home, `${folder}.old`)];
         cpSync(now, `${now}.new`, { recursive: true });
-        for (const path of keys) if (path.startsWith(folder)) writeFileSync(join(home, path.replace(folder, `${folder}.new`)), `key ${i}`);
+        for (const path of closed) if (path.startsWith(folder)) writeFileSync(join(home, path.replace(folder, `${folder}.new`)), `key ${i}`);
         renameSync(now, before);
         renameSync(`${now}.new`, now);
         rmSync(before, { recursive: true });
       }
       for (let turn = 0; turn < 200; turn += 1) await next();
-      changed.push(...keys.map(text).filter((key) => key !== `key ${i}`));
+      changed.push(...closed.map(text).filter((key) => key !== `key ${i}`));
     }
     writeFileSync(join(project, 'stop'), '');
     expect([(await running).stdout, changed]).toEqual(['', []]);
-    expect(readdirSync(project).sort()).toEqual(['keys', 'made', 'made.txt', 'npmrc', 'report.txt', 'stop']);
+    expect(readdirSync(project).sort()).toEqual(['.git', 'keys', 'made', 'made.txt', 'npmrc', 'stop']);
   });
 
   test('files left behind by a crash are put in their place at the next start', () => {

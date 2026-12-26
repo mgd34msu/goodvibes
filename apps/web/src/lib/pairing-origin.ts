@@ -98,7 +98,7 @@ export function assessPairingOrigin(raw: string): PairingOriginAssessment {
       posture: 'invalid',
       reachableFromPhone: false,
       supportsSecureMobileApis: false,
-      warning: 'Enter a valid http:// or https:// URL without embedded credentials (e.g. https://my-box.tailnet.ts.net).',
+      warning: 'Enter an address that begins with https:// or http://, without a name and password in it.',
     };
   }
   const normalized = normalizePairingBaseUrl(parsed);
@@ -109,7 +109,7 @@ export function assessPairingOrigin(raw: string): PairingOriginAssessment {
       posture: 'loopback-unreachable',
       reachableFromPhone: false,
       supportsSecureMobileApis: true,
-      warning: `${normalized} is a loopback address and cannot be reached from a phone. Enter your Tailscale HTTPS, Cloudflare Tunnel, or LAN URL before generating a QR code.`,
+      warning: "Another device can't reach this address, since there it means that device itself. Enter the one from Tailscale, Cloudflare Tunnel or your own network.",
     };
   }
   if (parsed.protocol === 'https:') {
@@ -125,6 +125,6 @@ export function assessPairingOrigin(raw: string): PairingOriginAssessment {
     posture: 'lan-http',
     reachableFromPhone: true,
     supportsSecureMobileApis: false,
-    warning: `${normalized} uses plaintext HTTP. Phones on the same LAN can connect, but Web Push, Camera QR scanning, and Wake-Word require HTTPS (e.g. tailscale serve or Cloudflare Tunnel).`,
+    warning: 'This works in your own network. Notifications, the camera and the wake word need an address with https://, such as the one from Tailscale or Cloudflare Tunnel.',
   };
 }

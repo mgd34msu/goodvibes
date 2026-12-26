@@ -24,7 +24,8 @@ import {
   type HostModalEntry,
 } from '../modals/hosts.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
-import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import { HOST_OVER_SSH } from '../setting-switches.ts';
+import { forgetDeletedSessions, goOnOnOtherService, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
@@ -107,7 +108,7 @@ export async function loadHostsForModal(tui: TuiSessionState): Promise<{
   const conn = tui.client.getState().connection;
   const localEntry: HostModalEntry = {
     id: activeRoute?.id ?? 'local',
-    label: activeRoute?.label ?? 'Local Daemon',
+    label: activeRoute?.label ?? 'This computer',
     url: activeHttpUrl,
     wsUrl: activeWsUrl,
     routeTier: activeRoute?.kind ?? inferRouteKindFromUrl(activeWsUrl),
@@ -243,12 +244,15 @@ export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActio
   tui.shownApprovalId = undefined;
   if (res.switchedSessionId) {
     actions.setSessionId(res.switchedSessionId);
+  } else {
+    goOnOnOtherService(tui);
   }
   const label = sanitizeDisplayText(res.host.label);
   const tier = formatRouteTierBadge(res.host.routeTier);
   actions.resyncActiveSession(`Now on ${label} (${tier})`, said);
   actions.followCommits();
   actions.renderNow();
+  void forgetDeletedSessions(tui);
 }
 
 function triggerSwitchToHost(
@@ -258,7 +262,7 @@ function triggerSwitchToHost(
   target: Pick<HostModalEntry, 'id' | 'label' | 'active'>,
 ): void {
   if (tui.deps.sshActive) {
-    wm.statusNotice = failedNotice('Another host cannot be chosen while GoodVibes works over --ssh.');
+    wm.statusNotice = failedNotice(HOST_OVER_SSH);
     actions.renderNow();
     return;
   }

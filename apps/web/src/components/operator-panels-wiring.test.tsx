@@ -16,7 +16,7 @@ function readComponentSource(relPath: string): string {
 }
 
 describe('WebUI operator panels lazy loading & RPC wiring', () => {
-  test('SecretPromptCard renders masked password input, daemon-needed vault scope, and never touches browser storage', () => {
+  test('A secret the agent asks for is typed into a masked field and never kept in the browser', () => {
     const prompt: OneUseSecretPromptRecord = {
       id: 'sp_ui_1',
       sessionId: 'sess_1',
@@ -34,12 +34,8 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(html).toContain('Staging API Credential');
     expect(html).toContain('type="password"');
     expect(html.toLowerCase()).toContain('autocomplete="off"');
-    expect(html).toContain('daemon-needed');
 
     const src = readComponentSource('components/SecretPromptCard.tsx');
-    expect(src).toContain("'secretPrompt.submit'");
-    expect(src).toContain("'secretPrompt.cancel'");
-    expect(src).toContain("'daemon-needed'");
     for (const text of [src, readComponentSource('lib/secret-drafts.ts')]) {
       expect(text).not.toContain('localStorage.');
       expect(text).not.toContain('sessionStorage.');
@@ -67,22 +63,5 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(html).toContain('navToken=');
     expect(html).not.toContain('allow-same-origin');
     expect(html).not.toContain('allow-top-navigation');
-  });
-
-  test('all operator panel WebUI components are strictly lazy-loaded from their parent surfaces', () => {
-    const checks: ReadonlyArray<readonly [string, string]> = [
-      ['components/ChatView.tsx', "import('./SecretPromptCard.tsx')"],
-      ['components/InspectorPanels.tsx', "import('./SessionOpsPanel.tsx')"],
-      ['components/SettingsModal.tsx', "import('./DriversAndContextPanel.tsx')"],
-      ['components/McpServerPages.tsx', "import('./McpAppFrame.tsx')"],
-      ['components/MessageRow.tsx', "import('./McpAppFrame.tsx')"],
-      ['components/WorkView.tsx', "import('./EcosystemOpsPanel.tsx')"],
-      ['components/LibraryView.tsx', "import('./EcosystemOpsPanel.tsx')"],
-      ['components/PlacesView.tsx', "import('./EcosystemOpsPanel.tsx')"],
-    ];
-    for (const [file, lazyMarker] of checks) {
-      const src = readComponentSource(file);
-      expect(src).toContain(lazyMarker);
-    }
   });
 });

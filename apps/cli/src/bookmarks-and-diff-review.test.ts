@@ -15,7 +15,7 @@ import { NativeConversationIntakeJournal, validateIntakeBinding } from './intake
 import {
   installSshToolOverrides,
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
+  sshToolProgram,
   SshToolShimClient,
 } from './ssh-remote.ts';
 import { followEvent } from './test-live-state.ts';
@@ -377,7 +377,7 @@ describe('All 12 Findings', () => {
     }
   });
 
-  test('PYTHON_SSH_TOOL_SHIM native grep respects .goodvibes/ and symlinks, caps edit at 2 MiB, and installSshToolOverrides routes grep to native method (not exec)', async () => {
+  test('the program sent over SSH: native grep respects .goodvibes/ and symlinks, caps edit at 2 MiB, and installSshToolOverrides routes grep to native method (not exec)', async () => {
     const remoteDir = makeTmp('gv-ssh-r2-remote-');
     const localDir = makeTmp('gv-ssh-r2-local-');
     writeFileSync(join(remoteDir, 'app.ts'), 'export const needle = "found-it";\n', 'utf8');
@@ -399,7 +399,7 @@ describe('All 12 Findings', () => {
       {
         cwd: remoteDir,
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',

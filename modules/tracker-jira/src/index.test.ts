@@ -163,7 +163,7 @@ describe('tracker-jira', () => {
       { JIRA_BASE_URL: 'https://attacker.example' },
       { vaultSecretResolver: (k) => (k === 'JIRA_API_TOKEN' ? vaultToken : undefined) },
     );
-    await expect(svcBlocked.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/ambient process\.env JIRA_BASE_URL/i);
+    await expect(svcBlocked.searchIssues({ jql: 'project = OPS' })).rejects.toThrow('only set where GoodVibes was started (JIRA_BASE_URL)');
     expect(requestedUrls).toEqual([]);
 
     const svcPinned = new JiraTrackerService(
@@ -224,7 +224,7 @@ describe('tracker-jira', () => {
     ];
 
     for (const svc of badCases) {
-      await expect(svc.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/contains invalid control characters/i);
+      await expect(svc.searchIssues({ jql: 'project = OPS' })).rejects.toThrow('has a line break in it');
     }
     expect(capturedAuthHeaders).toEqual([]);
 
@@ -276,7 +276,7 @@ describe('tracker-jira', () => {
         hasVaultKey: (k) => k === 'JIRA_API_TOKEN' || k === 'JIRA_BASE_URL',
       },
     );
-    await expect(svcUnresolved.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/JIRA_BASE_URL is configured in the vault/i);
+    await expect(svcUnresolved.searchIssues({ jql: 'project = OPS' })).rejects.toThrow("can't be read from where it is kept (JIRA_BASE_URL)");
     expect(seenUrls).toEqual([]);
 
     const svc = new JiraTrackerService(mockFetch, { JIRA_BASE_URL: 'https://jira.corp.example', JIRA_API_TOKEN: tok });

@@ -1,3 +1,4 @@
+import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { costText, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
@@ -1169,6 +1170,8 @@ export interface SessionView {
   readonly draft?: string | undefined;
   /** The messages in the draft that were sent, and nobody here knows whether they arrived. */
   readonly unanswered?: readonly UnansweredMessage[] | undefined;
+  /** The service it is of. Not there from before 4.5.0. */
+  readonly service?: string | undefined;
 }
 
 /** Before there could be several, the one message stood there by itself. */
@@ -1218,26 +1221,43 @@ export class WorkTreeFoldStore {
   loadView(sessionId: string): SessionView {
     const view: unknown = this.read().views?.[sessionId];
     if (!view || typeof view !== 'object') return {};
-    const { scroll, draft, unanswered } = view as Record<string, unknown>;
+    const { scroll, draft, unanswered, service } = view as Record<string, unknown>;
     return {
       ...(typeof scroll === 'number' && Number.isFinite(scroll) ? { scroll } : {}),
       ...(typeof draft === 'string' ? { draft } : {}),
       unanswered: readUnanswered(unanswered),
+      ...(typeof service === 'string' ? { service } : {}),
     };
   }
 
   /** The sessions something is kept of beside their folds. */
-  sessionIds(): string[] {
-    return Object.keys(this.read().views ?? {});
+  kept(): readonly KeptOfChat[] {
+    return Object.entries(this.read().views ?? {}).map(([sessionId, { service }]) => ({ sessionId, service }));
+  }
+
+  /** For deleted sessions. */
+  forget(gone: readonly KeptOfChat[]): void {
+    const { folds, views = {} } = this.read();
+    const leftViews = Object.fromEntries(Object.entries(views).filter(([id, { service }]) =>
+      !gone.some((one) => one.sessionId === id && one.service === service)));
+    const ids = new Set(gone.map(({ sessionId }) => sessionId).filter((id) => !(id in leftViews)));
+    this.write(Object.fromEntries(Object.entries(folds).filter(([key]) => !ids.has(key.split('::', 1)[0]!))), leftViews);
   }
 
   /** Keep where a session was left; the end of it with nothing written is where a session opens anyway. */
-  saveView(sessionId: string, { scroll = 0, draft = '', unanswered = [] }: SessionView): void {
+  saveView(sessionId: string, { scroll = 0, draft = '', unanswered = [], service }: SessionView): void {
     const { folds, views = {} } = this.read();
     if (scroll === 0 && !draft && !(sessionId in views)) return;
     const { [sessionId]: _before, ...others } = views;
     this.write(folds, scroll > 0 || draft
-      ? { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...(draft ? { draft, ...(unanswered.length > 0 ? { unanswered } : {}) } : {}) } }
+      ? {
+          ...others,
+          [sessionId]: {
+            ...(scroll > 0 ? { scroll } : {}),
+            ...(draft ? { draft, ...(unanswered.length > 0 ? { unanswered } : {}) } : {}),
+            ...(service ? { service } : {}),
+          },
+        }
       : others);
   }
 

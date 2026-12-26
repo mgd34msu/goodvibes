@@ -106,7 +106,7 @@ import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
-import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -878,6 +878,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   });
 
   ctx.registerRpc({
+    method: 'session.gone',
+    riskClass: 'read',
+    description: 'Say which of these sessions were deleted here',
+    inputSchema: z.object({ sessionIds: z.array(z.string().min(1)).max(500) }),
+    handler: async ({ sessionIds }) => ({ deleted: sink.deletedSessions(sessionIds) }),
+  });
+
+  ctx.registerRpc({
     method: 'session.file',
     riskClass: 'read',
     description: 'Fetch the contents of a file in a message that came without them',
@@ -893,8 +901,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const message = sink.getMessage(p.messageId);
       const file = message?.sessionId === p.sessionId ? message.attachments?.find((a) => a.id === p.fileId) : undefined;
       if (file === undefined || (file.dataBase64 === undefined && file.storedAs === undefined)) throw new Error(`This message has no such file: ${p.fileId}`);
-      const piece = file.dataBase64 === undefined ? await readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64: file.dataBase64 };
-      return cleanRpcOutputForPrincipal(piece, requestPrincipalStorage.getStore(), buildExportRedactionContext());
+      // As it is, for everybody: a file with something cut out of its bytes is broken.
+      return file.dataBase64 === undefined ? readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64: file.dataBase64 };
     },
   });
 
@@ -1188,7 +1196,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!session) throw new Error(`Session not found: ${p.sessionId}`);
       if (session.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (pausedFleetSessions.has(p.sessionId)) {
-        throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+        throw new Error(CHAT_IS_PAUSED);
       }
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       await assertSessionTurnDriverAllowed(session, p.content);
@@ -1228,7 +1236,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is closed`);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
         let inPlaceSteerDelivered = false;
@@ -1280,7 +1288,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is closed`);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         // Pass the message itself on fallback because SessionEngine runs `onPreTurn` hooks
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
@@ -1631,7 +1639,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const outside = await outsideProgram(sess);
       if (outside?.canCompact) {
         if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         const focus = p.focus?.trim();
         const content = `/${COMPACT_COMMAND.name}${focus ? ` ${focus}` : ''}`;
@@ -2086,7 +2094,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
         }
         if (!matchedLink) {
-          throw new Error(`Active peer link not found: ${resolvedPeerRef}`);
+          throw new Error(`No linked computer fits "${resolvedPeerRef}".`);
         }
         resolvedLinkId = matchedLink.id;
         peerLabel = matchedLink.label;
@@ -2228,7 +2236,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             body: JSON.stringify({ method: 'session.receiveHandoff', params: bundle }),
           });
           if (!resp.ok) {
-            throw new Error(`Peer RPC "session.receiveHandoff" failed: HTTP ${resp.status}`);
+            throw new Error(`The other computer did not take the chat: it answered HTTP ${resp.status}.`);
           }
           remoteResult = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff response');
         }

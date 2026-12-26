@@ -42,28 +42,28 @@ export const DEFAULT_POWER_POLICY: PowerPolicyConfig = Object.freeze({
 
 /** Honest-split note when lid-switch block is denied by OS/polkit. */
 export const LID_SWITCH_HONEST_SPLIT =
-  'idle sleep blocked; lid-close suspend is controlled by your OS here';
+  'It stays awake when nothing is done on it. Whether it sleeps when the lid is closed is set in its system.';
 
 /** Note when keep-awake is requested but OS refused the inhibitor. */
 export const KEEP_AWAKE_NOT_HELD =
-  'keep-awake is on, but the OS refused the sleep inhibitor, so this host can still sleep; it retries on wake and whenever keep-awake is turned on again';
+  'The system refused to keep this computer awake, so it can still go to sleep. GoodVibes tries again when it wakes up, and when you switch this on again.';
 
 /** Note when the host has no sleep-inhibit support at all. */
 export function keepAwakeUnsupportedNote(platform: string): string {
-  return `keep-awake is on, but this host has no sleep-inhibit support (${platform}), so it can still sleep; nothing will retry until that changes`;
+  return `GoodVibes can't keep this computer awake (${platform}), so it can still go to sleep.`;
 }
 
 /** Note when keep-awake toggle applied in memory but failed to persist. */
 export const KEEP_AWAKE_NOT_SAVED =
-  'keep-awake is applied now but could not be saved, so it reverts to the saved setting when the daemon restarts';
+  'This could not be saved. When GoodVibes starts again, it is as it was before.';
 
 /** Note when a toggle request arrived after manager stop/dispose. */
 export const KEEP_AWAKE_REQUEST_NOT_APPLIED =
-  'the power manager has stopped, so this keep-awake request was not applied';
+  'GoodVibes is stopping, so nothing was changed.';
 
 /** Note when sleep inhibition is paused due to battery power policy. */
 export const BATTERY_POLICY_BLOCK_NOTE =
-  'sleep inhibition paused while running on battery (allowOnBattery is false)';
+  'Paused while this computer runs on battery.';
 
 /** Derive canonical keep-awake condition from view state. */
 export function keepAwakeCondition(
@@ -370,10 +370,10 @@ export function evaluateKeepAwakeDemand(
 
   const keepAwakeReasons: string[] = [];
   if (ownerKeepAwakeEnabled) {
-    keepAwakeReasons.push('owner keep-awake toggle: stay reachable after work finishes');
+    keepAwakeReasons.push('it is set to stay awake');
   }
   if (mode === 'always-while-remote-enabled' && policy.remoteEnabled) {
-    keepAwakeReasons.push('remote access enabled (always-while-remote-enabled policy)');
+    keepAwakeReasons.push('remote access is on');
   }
   for (const lease of leases) {
     keepAwakeReasons.push(lease.reason);

@@ -98,6 +98,7 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
 import type { RunningHooks } from './running-hooks.ts';
+import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
 import type { Updates } from './updates.ts';
@@ -111,6 +112,8 @@ export interface OptInModuleEntry {
 }
 
 export interface DaemonOptions {
+  /** What the program has begun before it loaded the service. */
+  readonly start?: ServiceStart | undefined;
   readonly port?: number | undefined;
   readonly host?: string | undefined;
   readonly dataDir?: string | undefined;
@@ -682,11 +685,11 @@ export interface DaemonContext {
   ) => Promise<McpReconnectResult>;
   /** Deletes the sign-in of a server and connects it again without one. */
   signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
-  /** A request that a call makes: a change of the server waits for it, and unless it `waits: false` it waits for a change that is to come. */
+  /** A request that a call makes: a change of the server waits for it, and it waits for a change that is to come. */
   useMcpServer: <T>(
     id: string,
     work: (client: McpClientEntry['client']) => Promise<T>,
-    options?: { readonly signal?: AbortSignal | undefined; readonly waits?: false | undefined },
+    options?: { readonly signal?: AbortSignal | undefined },
   ) => Promise<T>;
   /** Stops a connection that is not used any more, once its calls have ended. */
   stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;

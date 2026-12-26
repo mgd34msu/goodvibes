@@ -1124,7 +1124,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const delErrMsg = typeof delOverrideBody.error === 'string'
         ? delOverrideBody.error
         : (delOverrideBody.error?.message ?? delOverrideBody.message ?? '');
-      expect(delErrMsg).toMatch(/session\.setOverrides/i);
+      expect(delErrMsg).toContain('What is set for a chat is changed in that chat');
 
       // 11. A-R5 #1: /ws with BOTH Cookie and Sec-WebSocket-Protocol: goodvibes-v4, gv-ticket.<t> negotiates goodvibes-v4 AND consumes ticket
       const browserSessRes = await fetch(`${daemon.url}/api/browser-session`, {

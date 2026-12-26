@@ -24,6 +24,13 @@ export interface AppAccountMenuProps {
   readonly onSignOut: () => void;
 }
 
+const CONNECTION_WORDS: Readonly<Record<ClientRuntimeState['connection'], string>> = {
+  connected: 'Connected',
+  connecting: 'Connecting',
+  reconnecting: 'Connecting again',
+  disconnected: 'Not connected',
+};
+
 export function AppAccountMenu(props: AppAccountMenuProps) {
   const {
     activeProjectName,
@@ -44,7 +51,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
   return (
     <div className="gv-account-menu gv-glass" role="menu" aria-label="Account and appearance">
       <div className="gv-account-menu-head">
-        GoodVibes v4 · {activeProjectName ?? 'Local Workspace'}
+        GoodVibes{activeProjectName ? ` · ${activeProjectName}` : ''}
       </div>
       <button
         type="button"
@@ -121,15 +128,15 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
       <div className="gv-account-status-row">
         <span className={`gv-dot ${connection === 'connected' ? 'done' : 'running'}`} />
         <span>
-          Daemon {connection}
-          {approvalsCount > 0 ? ` · ${approvalsCount} waiting` : ''}
+          {CONNECTION_WORDS[connection]}
+          {approvalsCount > 0 ? ` · ${approvalsCount} waiting for your answer` : ''}
         </span>
       </div>
       {poolEnvironments.length > 1 && (
         <>
           <div className="gv-account-menu-divider" />
           <div className="gv-account-menu-head" style={{ fontSize: 11 }}>
-            Hosts ({poolEnvironments.filter((e) => e.connected).length}/{poolEnvironments.length} live)
+            Computers ({poolEnvironments.filter((e) => e.connected).length} of {poolEnvironments.length} connected)
           </div>
           {poolEnvironments.map((env) => {
             const isCurrent = env.environmentId === activeEnvId;
@@ -151,7 +158,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
                   <span className="gv-truncate">{env.label ?? env.environmentId}</span>
                 </span>
                 <span className="gv-muted" style={{ fontSize: 11 }}>
-                  {isCurrent ? 'active' : env.connection}
+                  {isCurrent ? 'shown here' : env.powerState === 'sleeping' ? 'asleep' : CONNECTION_WORDS[env.connection].toLowerCase()}
                 </span>
               </button>
             );

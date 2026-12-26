@@ -58,11 +58,8 @@ export interface ClusterRouteEntry {
 export interface ClusterRoutesSnapshot {
   readonly nodeId?: string | undefined;
   readonly routes?: readonly ClusterRouteEntry[] | undefined;
-  readonly power?: {
-    readonly awake?: boolean | undefined;
-    readonly state?: string | undefined;
-    readonly sleepPrevented?: boolean | undefined;
-  } | null | undefined;
+  /** Whether GoodVibes keeps the computer it runs on awake; nothing while the module for it is off. */
+  readonly power?: { readonly active: boolean } | null | undefined;
 }
 
 export interface CliHostSummary {
@@ -177,7 +174,7 @@ export function formatHostChromeBadge(host: {
   readonly powerState: EnvironmentPowerState;
   readonly connection?: string | undefined;
 }): string {
-  const safeLabel = sanitizeDisplayText(host.label).trim() || 'Local Daemon';
+  const safeLabel = sanitizeDisplayText(host.label).trim() || 'This computer';
   const tier = formatRouteTierBadge(host.routeTier);
   const power =
     host.connection === 'reconnecting'
@@ -208,12 +205,12 @@ export function validateSavedHostProfile(raw: {
 }): SavedHostProfile {
   const id = raw.id.trim();
   if (!SAFE_HOST_PROFILE_ID_RE.test(id) || id === '.' || id === '..' || id.includes('..')) {
-    throw new Error(`Invalid host profile id "${sanitizeDisplayText(raw.id)}"`);
+    throw new Error(`"${sanitizeDisplayText(raw.id)}" can't be the name of a computer. Use letters, digits, dots, dashes and underscores.`);
   }
   const normalized = normalizeDaemonWsUrl(raw.url);
   if (!normalized) {
     throw new Error(
-      `Invalid host profile URL "${sanitizeDisplayText(raw.url)}": use wss://, https://, or loopback ws:// / http:// without embedded credentials`,
+      `"${sanitizeDisplayText(raw.url)}" can't be used as an address. It begins with https:// or wss:// and has no name or password in it.`,
     );
   }
   let cleanRelayUrl: string | undefined;
@@ -221,7 +218,7 @@ export function validateSavedHostProfile(raw: {
     const normRelay = normalizeDaemonWsUrl(raw.relayUrl);
     if (!normRelay) {
       throw new Error(
-        `Invalid host relay URL "${sanitizeDisplayText(raw.relayUrl)}": use wss://, https://, or loopback without embedded credentials`,
+        `"${sanitizeDisplayText(raw.relayUrl)}" can't be used as the address of a relay. It begins with wss:// and has no name or password in it.`,
       );
     }
     cleanRelayUrl = normRelay.httpBaseUrl;
@@ -231,7 +228,7 @@ export function validateSavedHostProfile(raw: {
     const ref = raw.tokenRef.trim();
     if (!SAFE_HOST_TOKEN_REF_RE.test(ref)) {
       throw new Error(
-        'Refusing to store raw credential in hosts.json: tokenRef must be a vault:... or env:... reference key',
+        'The list of computers keeps no tokens. Say where the token is kept: vault:NAME or env:NAME.',
       );
     }
     cleanTokenRef = ref;
@@ -407,46 +404,17 @@ export function buildClientRouteFromClusterEntry(entry: ClusterRouteEntry): Clie
 }
 
 export function formatClusterPowerSummary(power: ClusterRoutesSnapshot['power']): string | undefined {
-  if (!power || typeof power !== 'object') return undefined;
-  const parts: string[] = [];
-  if (typeof power.state === 'string' && power.state.trim()) {
-    parts.push(power.state.trim());
-  } else if (typeof power.awake === 'boolean') {
-    parts.push(power.awake ? 'awake' : 'sleeping');
-  }
-  if (power.sleepPrevented === true) {
-    parts.push('sleep-prevented');
-  }
-  return parts.length > 0 ? parts.join(', ') : undefined;
+  if (!power) return undefined;
+  return power.active ? 'GoodVibes keeps its computer awake.' : 'Its computer may go to sleep.';
 }
 
 export function formatCliHostList(result: CliHostsListResult): string {
-  const lines: string[] = [];
-  const active = result.hosts.find((h) => h.active);
-  if (active) {
-    lines.push(
-      `Active Host: ${sanitizeDisplayText(active.id)} (${sanitizeDisplayText(active.label)}) — ${sanitizeDisplayText(active.url)} [tier=${active.routeTier}, status=${active.status}, power=${active.powerState}, conn=${sanitizeDisplayText(active.connection)}]`,
-    );
-  }
-  if (result.powerSummary) {
-    lines.push(`Local Power: ${sanitizeDisplayText(result.powerSummary)}`);
-  }
-  if (result.hosts.length === 0) {
-    lines.push('No daemon hosts registered.');
-  } else {
-    lines.push(`Discovered Hosts (${result.hosts.length}, source=${result.source}):`);
-    for (const h of result.hosts) {
-      const marker = h.active ? '▸' : ' ';
-      lines.push(
-        `  ${marker} ${sanitizeDisplayText(h.id).padEnd(18)} ${sanitizeDisplayText(h.label).padEnd(18)} ${sanitizeDisplayText(h.url)}  [status=${h.status}, tier=${h.routeTier}, power=${h.powerState}]`,
-      );
-    }
-  }
-  if (result.source === 'local-only') {
-    lines.push('Note: mod-cluster is not enabled on this daemon; showing local host only (you can still switch via `/hosts <wss://host:port/ws>`).');
-  } else {
-    lines.push('Use /hosts <nodeId|url> to switch the active daemon host.');
-  }
+  const lines = result.hosts.map((h) => {
+    const state = h.active ? h.connection : h.powerState === 'unknown' ? 'not called yet' : h.status;
+    return `  ${h.active ? '▸' : ' '} ${sanitizeDisplayText(h.id).padEnd(18)} ${sanitizeDisplayText(h.label).padEnd(18)} ${sanitizeDisplayText(h.url)}  (${formatRouteTierBadge(h.routeTier)}, ${sanitizeDisplayText(state)})`;
+  });
+  if (result.powerSummary) lines.push(result.powerSummary);
+  lines.push('Go to another one with /hosts and its ID or its address.');
   return `${lines.join('\n')}\n`;
 }
 
@@ -522,7 +490,7 @@ export class CliMultiHostController {
     const initialHttpUrl = normalized?.httpBaseUrl ?? options.initialWsUrl;
     this.activeHostId = options.initialHostId?.trim() || 'local';
     this.initialHostId = this.activeHostId;
-    this.activeHostLabel = options.initialLabel?.trim() || 'Local Daemon';
+    this.activeHostLabel = options.initialLabel?.trim() || 'This computer';
     this.activeHostWsUrl = initialWsUrl;
     this.initialHostWsUrl = initialWsUrl;
 
@@ -1094,13 +1062,13 @@ export class CliMultiHostController {
     if (matchedEnv) {
       if (matchedEnv.powerState === 'sleeping' || matchedEnv.powerState === 'offline') {
         throw new Error(
-          `Host "${sanitizeDisplayText(matchedEnv.environmentId)}" is currently ${matchedEnv.powerState}; wake the node before switching.`,
+          `"${sanitizeDisplayText(matchedEnv.label ?? matchedEnv.environmentId)}" is ${matchedEnv.powerState === 'sleeping' ? 'asleep. Wake it first.' : 'off. Start it first.'}`,
         );
       }
       savedAccess = await this.accessOfSaved(matchedEnv.environmentId);
       const safeRoutes = savedAccess?.routes ?? matchedEnv.routes.filter((r) => normalizeDaemonWsUrl(r.url) !== null);
       if (safeRoutes.length === 0) {
-        throw new Error(`Host "${sanitizeDisplayText(matchedEnv.environmentId)}" has no valid TLS or loopback routes.`);
+        throw new Error(`"${sanitizeDisplayText(matchedEnv.label ?? matchedEnv.environmentId)}" has no address that can be used from here. It needs one with https:// or wss://.`);
       }
       targetEnvId = matchedEnv.environmentId;
       targetLabel = matchedEnv.label ?? matchedEnv.environmentId;
@@ -1108,13 +1076,13 @@ export class CliMultiHostController {
     } else {
       if (isPlaintextRemoteDaemonUrl(target)) {
         throw new Error(
-          `Refusing plaintext non-loopback daemon URL "${sanitizeDisplayText(target)}"; use wss:// or https:// for remote hosts.`,
+          `The way to "${sanitizeDisplayText(target)}" would not be encrypted. Use an address with https:// or wss://.`,
         );
       }
       const normalized = normalizeDaemonWsUrl(target);
       if (!normalized) {
         throw new Error(
-          `Unknown host "${sanitizeDisplayText(target)}". Run /hosts to list discovered cluster hosts or pass a valid wss://, https://, or loopback ws:// / http:// daemon URL.`,
+          `No computer is saved as "${sanitizeDisplayText(target)}". /hosts lists them; an address begins with https:// or wss://.`,
         );
       }
       directUrlTarget = true;

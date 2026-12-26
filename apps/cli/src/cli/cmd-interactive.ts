@@ -53,6 +53,7 @@ import {
 } from '../session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
+import { FILES_OVER_SSH, HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
@@ -184,7 +185,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
   ) => {
     if (parsed.sshTarget) {
-      throw new Error('Refused switching hosts while --ssh is active: remote-only SSH tool overrides are bound to the local isolated daemon.');
+      throw new Error(HOST_OVER_SSH);
     }
     const switched = await hostController.switchHost(target);
     let switchedSessionId: string | undefined;
@@ -538,7 +539,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     let contentToSend = trimmed;
     if (parsed.sshTarget) {
       if (!isProgramCommand && /(?:^|\s)@[A-Za-z0-9._/-]+/.test(trimmed)) {
-        hooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+        hooks.errOut(`${FILES_OVER_SSH}\n`);
       }
     } else if (!isProgramCommand) {
       const expanded = expandAtFileMentions(trimmed, folderHereOf(curSid));

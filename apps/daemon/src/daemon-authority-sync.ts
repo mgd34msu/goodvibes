@@ -274,7 +274,7 @@ export function createDaemonAuthoritySync(deps: {
         }
       }
       // 3. Issue active (non-revoked) devices without being crowded out by historical revoked rows
-      const activeDevices = remote.listDevices(500, { includeRevoked: false });
+      const activeDevices = remote.listDevices({ includeRevoked: false });
       const latestDoc = cluster.group.getAuthorityDocument();
       for (const dev of activeDevices) {
         if (dev.revokedAt !== undefined) continue;

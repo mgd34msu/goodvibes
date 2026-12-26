@@ -560,6 +560,7 @@ abstract class McpClientBase {
   /** Aborted when the server is gone; requests that are no calls end with it. */
   protected life = new AbortController();
   private discoveredToolInfos: readonly McpToolInfo[] = [];
+  private offeredTools: readonly PinnableMcpTool[] = [];
   private toolsChanged = false;
   private isAsking = false;
   private isWaitingForLife = false;
@@ -758,6 +759,11 @@ abstract class McpClientBase {
     return this.discoveredToolInfos;
   }
 
+  /** The tools that are in use, as the server describes them. It isn't asked for that, so it can be busy or gone. */
+  getOfferedTools(): readonly PinnableMcpTool[] {
+    return this.offeredTools;
+  }
+
   private async readList(): Promise<ToolList> {
     this.toolsChanged = false;
     const list = await readToolList(this.config.id, (method, params) => this.request(method, params));
@@ -767,6 +773,7 @@ abstract class McpClientBase {
 
   private buildTools(rawTools: readonly RawMcpTool[]): CoreToolDefinition[] {
     this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
+    this.offeredTools = rawTools.map(toPinnableMcpTool);
     return buildCoreTools(this.config.id, this.riskClass, rawTools, (name, args, ctx) => this.callTool(name, args, ctx));
   }
 
@@ -1108,9 +1115,10 @@ export class McpStdioPluginClient extends McpClientBase {
       if (sandboxedWithBwrap) removeTmpDir();
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
       const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
-      const { id, env } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
+      const { id, env, launcher = [] } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
+      const startedAt = Date.now();
       this.hasRunOut = watchMemory();
-      proc = startIn(cwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
+      proc = startIn(cwd, () => startExpendable(() => Bun.spawn([...launcher, ...wrapped.cmd], {
         cwd,
         env,
         stdin: 'pipe',
@@ -1122,7 +1130,7 @@ export class McpStdioPluginClient extends McpClientBase {
       this.endProgram = async () => {
         try { proc.stdin.end(); } catch { /* ignore */ }
         const left = await endWholeProgram(
-          { id, pid, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          { id, pid, startedAt, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);
@@ -2529,6 +2537,10 @@ export class McpHttpClient extends McpClientBase {
     return this.legacySseDelegate?.getDiscoveredToolInfos() ?? super.getDiscoveredToolInfos();
   }
 
+  override getOfferedTools(): readonly PinnableMcpTool[] {
+    return this.legacySseDelegate?.getOfferedTools() ?? super.getOfferedTools();
+  }
+
   getPinEndpoint(): string {
     return this.legacySseDelegate?.getPinEndpoint() ?? resolveMcpPinEndpoint({ transport: 'http', url: this.config.url });
   }
@@ -2560,7 +2572,6 @@ export class McpHttpClient extends McpClientBase {
     this.standaloneSseAbort = undefined;
     if (this.legacySseDelegate) {
       await this.legacySseDelegate.stop();
-      this.legacySseDelegate = undefined;
       return;
     }
     if (this.mcpSessionId && this.config.url) {

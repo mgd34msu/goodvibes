@@ -1,123 +1,59 @@
-const ALLOWED_ENV_TEMPLATE_NAMES = new Set([
-  '.env.example',
-  '.env.sample',
-  '.env.template',
-  '.env.dist',
-]);
+/** Which files hold passwords and keys, by their names in small letters. A program on another computer goes by the same. */
+export const SENSITIVE_NAMES = {
+  /** These only show what such a file looks like. */
+  templates: ['.env.example', '.env.sample', '.env.template', '.env.dist'],
+  /** All that is in them. */
+  folders: ['.aws', '.ssh', '.gnupg', '.kube'],
+  files: [
+    '.env',
+    '.npmrc',
+    '.netrc',
+    '.pypirc',
+    '.dockercfg',
+    'id_rsa',
+    'id_dsa',
+    'id_ecdsa',
+    'id_ed25519',
+    'credentials.json',
+    'credentials.yaml',
+    'credentials.yml',
+    'secrets.json',
+    'secrets.yaml',
+    'secrets.yml',
+    'auth.json',
+    'kubeconfig',
+  ],
+  /** How such a name begins, and how it ends. */
+  between: [['.env.', ''], ['id_rsa.', ''], ['id_dsa.', ''], ['id_ecdsa.', ''], ['id_ed25519.', ''], ['service-account', '.json']],
+  endings: ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx'],
+} as const;
 
-const SENSITIVE_DIR_SEGMENTS = new Set([
-  '.aws',
-  '.ssh',
-  '.gnupg',
-  '.kube',
-]);
-
-const SENSITIVE_EXACT_BASENAMES = new Set([
-  '.env',
-  '.npmrc',
-  '.netrc',
-  '.pypirc',
-  '.dockercfg',
-  'id_rsa',
-  'id_dsa',
-  'id_ecdsa',
-  'id_ed25519',
-  'credentials.json',
-  'credentials.yaml',
-  'credentials.yml',
-  'secrets.json',
-  'secrets.yaml',
-  'secrets.yml',
-  'auth.json',
-  'kubeconfig',
-]);
-
-const SENSITIVE_EXTENSIONS = new Set([
-  '.pem',
-  '.key',
-  '.p12',
-  '.pfx',
-  '.jks',
-  '.keystore',
-  '.kdbx',
-]);
+const TEMPLATES: ReadonlySet<string> = new Set(SENSITIVE_NAMES.templates);
+const FOLDERS: ReadonlySet<string> = new Set(SENSITIVE_NAMES.folders);
+const FILES: ReadonlySet<string> = new Set(SENSITIVE_NAMES.files);
 
 /**
- * Negative ripgrep `--glob` patterns excluding sensitive credential, key, and secret files
- * from workspace text search so `grep` cannot bypass `PolicyGate` sensitive-file protections.
+ * Patterns that keep ripgrep from opening such files. Those that can't be told from a template by a pattern are only left
+ * out of what it finds.
  */
 export const SENSITIVE_RIPGREP_EXCLUDE_GLOBS: readonly string[] = [
-  '!.env',
-  '!.env.*',
-  '!*.pem',
-  '!*.key',
-  '!*.p12',
-  '!*.pfx',
-  '!*.jks',
-  '!*.keystore',
-  '!*.kdbx',
-  '!id_rsa',
-  '!id_rsa.*',
-  '!id_dsa',
-  '!id_dsa.*',
-  '!id_ecdsa',
-  '!id_ecdsa.*',
-  '!id_ed25519',
-  '!id_ed25519.*',
-  '!credentials.json',
-  '!credentials.yaml',
-  '!credentials.yml',
-  '!secrets.json',
-  '!secrets.yaml',
-  '!secrets.yml',
-  '!service-account*.json',
-  '!.npmrc',
-  '!.netrc',
-  '!.pypirc',
-  '!.dockercfg',
-  '!auth.json',
-  '!kubeconfig',
-  '!.aws/**',
-  '!.ssh/**',
-  '!.gnupg/**',
-  '!.kube/**',
+  ...SENSITIVE_NAMES.files.map((name) => `!${name}`),
+  ...SENSITIVE_NAMES.between.filter(([beginning]) => beginning !== '.env.').map(([beginning, end]) => `!${beginning}*${end}`),
+  ...SENSITIVE_NAMES.endings.map((end) => `!*${end}`),
+  ...SENSITIVE_NAMES.folders.map((folder) => `!${folder}/**`),
 ];
 
 /**
- * Returns `true` when a workspace-relative path targets a sensitive credential/key/secret file
- * that should be excluded from workspace grep and remote code-index embedding by default.
+ * Whether a path from the workspace on is that of a file with passwords or keys, which a search and a code index on
+ * another computer leave out.
  */
 export function isSensitiveWorkspaceFilePath(relPath: string): boolean {
-  const norm = relPath.replaceAll('\\', '/').replace(/^\.\//, '');
-  if (!norm) return false;
-  const segments = norm.split('/').filter(Boolean);
-  if (segments.length === 0) return false;
-
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    const seg = segments[i]!.toLowerCase();
-    if (SENSITIVE_DIR_SEGMENTS.has(seg)) return true;
-  }
-
-  const base = segments[segments.length - 1]!.toLowerCase();
-  if (ALLOWED_ENV_TEMPLATE_NAMES.has(base)) return false;
-  if (SENSITIVE_EXACT_BASENAMES.has(base)) return true;
-  if (base.startsWith('.env.')) return true;
-  if (
-    base.startsWith('id_rsa.')
-    || base.startsWith('id_dsa.')
-    || base.startsWith('id_ecdsa.')
-    || base.startsWith('id_ed25519.')
-  ) {
-    return true;
-  }
-  if (base.startsWith('service-account') && base.endsWith('.json')) {
-    return true;
-  }
-  const dotIdx = base.lastIndexOf('.');
-  if (dotIdx > 0) {
-    const ext = base.slice(dotIdx);
-    if (SENSITIVE_EXTENSIONS.has(ext)) return true;
-  }
-  return false;
+  const names = relPath.toLowerCase().split(/[\\/]/).filter((name) => name !== '' && name !== '.');
+  const name = names.pop();
+  if (name === undefined) return false;
+  if (names.some((folder) => FOLDERS.has(folder))) return true;
+  if (TEMPLATES.has(name)) return false;
+  return FILES.has(name)
+    || SENSITIVE_NAMES.between.some(([beginning, end]) => name.startsWith(beginning) && name.endsWith(end))
+    || SENSITIVE_NAMES.endings.some((end) => name.length > end.length && name.endsWith(end));
 }
-

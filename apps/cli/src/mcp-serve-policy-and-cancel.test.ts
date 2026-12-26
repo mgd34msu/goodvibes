@@ -18,7 +18,7 @@ import {
   runCli,
 } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { parseSshTarget, PYTHON_SSH_TOOL_SHIM, SshToolShimClient } from './ssh-remote.ts';
+import { parseSshTarget, sshToolProgram, SshToolShimClient } from './ssh-remote.ts';
 import { followEvent } from './test-live-state.ts';
 import { stringToLine } from './tui/cell-grid.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
@@ -444,7 +444,7 @@ describe('mcp serve policy and cancel', () => {
         {
           cwd: dir,
           spawnImpl: () =>
-            spawnContainedProcess([pythonBin!, '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+            spawnContainedProcess([pythonBin!, '-u', '-c', sshToolProgram()], {
               cwd: dir,
               sandboxPolicy: 'host',
               stdin: 'pipe',
@@ -904,7 +904,7 @@ describe('mcp serve policy and cancel', () => {
       });
       rmSync(legacySourceDir, { recursive: true, force: true });
       expect(importCode).toBe(1);
-      expect(importErr).toMatch(/import-v3|already owned|lock/i);
+      expect(importErr).toContain('Nothing was imported');
 
       // 2b. `--ssh` MUST NOT crash with HomeLockBusyError when a local daemon holds the home lock;
       //     it falls back to an isolated ephemeral SSH client dataDir seeded read-only with settings/rules!

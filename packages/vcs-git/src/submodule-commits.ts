@@ -16,7 +16,7 @@ const OF_ONE_WORKTREE = /^refs\/(?:bisect|rewritten|worktree)\//;
 const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
 
 /** A file of a repository, each byte as one character. Null when there is none. It throws when it is no such file. */
-function readShortFile(path: string | Buffer): string | null {
+export function readShortFile(path: string | Buffer): string | null {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -48,7 +48,7 @@ const lineOf = (text: string): string => text.replace(/[\r\n]+$/, '');
  * The commit that a repository is at. Null when the folder isn't one, or Git can't open it. Git needs a run of its own
  * for each to tell, so this reads it from the few files where nearly all have it. Undefined when it stands anywhere else.
  */
-function readCommitOf(folder: string | Buffer, hashSize: HashSize): string | null | undefined {
+export function readCommitOf(folder: string | Buffer, hashSize: HashSize): string | null | undefined {
   let gitDir = placeOf(folder, '.git');
   try {
     const st = lstatSync(gitDir, { throwIfNoEntry: false });
@@ -105,7 +105,7 @@ async function findSubmodules(top: string, index: string, hashSize: HashSize): P
     const name = entry.name();
     if (!entry.isLeftOut() || lstatSync(placeOf(top, name), { throwIfNoEntry: false })) submodules.set(name, entry.sha());
   }
-  return { submodules, toMark, isSplit: step.value !== undefined };
+  return { submodules, toMark, isSplit: step.value?.others !== undefined };
 }
 
 /**

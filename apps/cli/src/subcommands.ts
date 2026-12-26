@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
@@ -7,6 +7,7 @@ import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
   pastedSecret,
+  PERMISSION_MODE_MEANINGS,
   scheduleTimeText,
   typedSecret,
   type DeletedKey,
@@ -32,13 +33,14 @@ import {
 } from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
+import { renewedEntry } from './renewed-entry.ts';
+import type { ServiceRequest } from './service-control.ts';
 import { projectToStartIn } from './session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
 import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
-import { MODE_MEANINGS } from './tui/setting-switches.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
@@ -171,7 +173,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
   }
   return [
     '[Unit]',
-    'Description=GoodVibes v4 Local Daemon',
+    'Description=GoodVibes',
     'After=network.target',
     '',
     '[Service]',
@@ -382,6 +384,17 @@ export async function handleServiceSubcommand(
   }
   const serviceFile: ServiceFile = opts?.unitPathOverride === undefined ? await findServiceFile(kind) : { path: opts.unitPathOverride };
   const { path: unitPath } = serviceFile;
+  const say = (print: (text: string) => void) => (line: string): void => print(`${sanitizeDisplayText(line)}\n`);
+  const request: ServiceRequest = { manager: kind, entry: unitPath, dataDir: home, say: say(out), sayWaiting: say(errOut), whileWaiting };
+  /** This part loads the whole service, which takes a while. */
+  const control = async (use: (service: typeof import('./service-control.ts')) => Promise<number>): Promise<number> => {
+    try {
+      return await use(await import('./service-control.ts'));
+    } catch (err) {
+      errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+      return 1;
+    }
+  };
   if (action === 'check') {
     const installed = existsSync(unitPath);
     if (!installed && serviceFile.unread !== undefined) {
@@ -398,17 +411,22 @@ export async function handleServiceSubcommand(
       return 1;
     }
     mkdirSync(dirname(unitPath), { recursive: true, mode: 0o700 });
-    try {
-      const existingSt = lstatSync(unitPath);
-      if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
-        errOut(`Refused writing service file "${unitPath}": target exists as a symlink or non-regular file.\n`);
-        return 1;
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    const existing = lstatSync(unitPath, { throwIfNoEntry: false });
+    if (existing && !existing.isFile()) {
+      errOut(`Refused writing service file "${unitPath}": target exists as a symlink or non-regular file.\n`);
+      return 1;
+    }
+    const before = existing ? unitPath : serviceFile.unread;
+    const fresh = generateServiceConfig(kind, resolvedBin, home);
+    const renewed = before === undefined
+      ? { text: fresh, own: [] }
+      : renewedEntry(kind, readFileSync(before, 'utf8'), { text: fresh, program: resolvedBin, hasDataDir: home !== undefined });
+    if (!renewed) {
+      errOut(`${before} does not say which program it starts, so it was left as it is. To have a new one, run this first: goodvibes service uninstall\n`);
+      return 1;
     }
     removeUnfinishedFiles(dirname(unitPath), 'project');
-    writeFileAtomic(unitPath, generateServiceConfig(kind, resolvedBin, home), { mode: 0o600, ensurePrivateParent: false });
+    writeFileAtomic(unitPath, renewed.text, { mode: 0o600, ensurePrivateParent: false });
     dropUnreadEntry(serviceFile);
     let systemdEnabled = false;
     if (kind === 'systemd' && whichFn('systemctl')) {
@@ -424,7 +442,9 @@ export async function handleServiceSubcommand(
       }
     }
     out(`Installed ${kind} service at ${unitPath}${systemdEnabled ? ' (enabled goodvibes-daemon.service)' : ''}\n`);
-    return 0;
+    if (renewed.own.length > 0) out(`What you have written into it stays: ${sanitizeDisplayText(renewed.own.join(', '))}\n`);
+    if (kind === 'launchd' ? !Bun.which('launchctl') : !systemdEnabled) return 0;
+    return control((service) => service.handOverAfterInstall(request));
   }
   if (action === 'uninstall') {
     const confirmed = await confirmDestructiveCliAction({
@@ -451,35 +471,17 @@ export async function handleServiceSubcommand(
     return 0;
   }
   if (action === 'status' || action === 'start' || action === 'stop' || action === 'restart') {
-    if (kind === 'systemd') {
-      if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
-      if (action !== 'status' && moveUnreadEntry(serviceFile)) {
-        await run(['systemctl', '--user', 'daemon-reload']);
-        await run(['systemctl', '--user', 'enable', SYSTEMD_UNIT]);
-      }
-      const job = run(['systemctl', '--user', action, SYSTEMD_UNIT]);
-      // A start, too, waits for the end of one that is still ending.
-      const res = await (action === 'status' ? job : whileWaiting(job));
-      if (res.stdout) out(res.stdout);
-      if (res.stderr) errOut(res.stderr);
-      return res.exitCode;
+    if (kind === 'launchd' && !Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }
+    if (kind === 'systemd' && action !== 'status' && moveUnreadEntry(serviceFile)) {
+      await run(['systemctl', '--user', 'daemon-reload']);
+      await run(['systemctl', '--user', 'enable', SYSTEMD_UNIT]);
     }
-    if (!Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }
-    if (action === 'status') {
-      const res = await run(['launchctl', 'list', LAUNCHD_LABEL]);
-      if (res.stdout) out(res.stdout);
-      if (res.stderr) errOut(res.stderr);
-      return res.exitCode;
-    }
-    const { startWithLaunchd, stopWithLaunchd } = await import('./launchd.ts');
-    try {
-      if (action !== 'start') await whileWaiting(stopWithLaunchd(unitPath));
-      if (action !== 'stop') await startWithLaunchd(unitPath);
-      return 0;
-    } catch (err) {
-      errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
-      return 1;
-    }
+    const exitCode = await control((service) => service.controlService(action, request));
+    // It has the last lines of the log, too.
+    if (action !== 'status' || !existsSync(unitPath)) return exitCode;
+    const { stdout, stderr } = await run(kind === 'systemd' ? ['systemctl', '--user', '--no-pager', 'status', SYSTEMD_UNIT] : ['launchctl', 'list', LAUNCHD_LABEL]);
+    out(`\n${stdout || stderr}`);
+    return exitCode;
   }
   errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|refresh|uninstall)\n`);
   return 2;
@@ -681,10 +683,10 @@ export async function handleExtendedSubcommand(input: {
           const pickedMode = await invokeSetupPicker({
             title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
             items: [
-              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: MODE_MEANINGS['jev-decides'] },
-              { id: 'ask', label: 'ask', category: 'Mode', detail: MODE_MEANINGS.ask },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: MODE_MEANINGS['just-vibes'] },
-              { id: 'plan', label: 'plan', category: 'Mode', detail: MODE_MEANINGS.plan },
+              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['jev-decides'] },
+              { id: 'ask', label: 'ask', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.ask },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['just-vibes'] },
+              { id: 'plan', label: 'plan', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.plan },
             ],
             out,
             accessible: effectiveAccessible,
@@ -1439,7 +1441,16 @@ export async function handleExtendedSubcommand(input: {
       }
       await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list');
       const { runSshHostCommand } = await import('./ssh-host-command.ts');
-      return runSshHostCommand({ client, hostId: subArgs[1], command: subArgs.slice(2).join(' '), isJson: output !== 'text', streams: input.streams, out, errOut });
+      return runSshHostCommand({
+        client,
+        hostId: subArgs[1],
+        command: subArgs.slice(2).join(' '),
+        isJson: output !== 'text',
+        streams: input.streams,
+        out,
+        errOut,
+        confirm: isTty ? (prompt) => confirmDestructiveCliAction({ isTty, stdin, out, errOut, prompt }) : undefined,
+      });
     }
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);

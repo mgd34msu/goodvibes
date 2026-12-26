@@ -20,11 +20,13 @@ import {
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
+  START_AGAIN,
   startArgs,
   startDaemon,
   stripInheritedSupervisorEnv,
   type DaemonOptions,
   type RunningDaemon,
+  type ServiceStart,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { EventSink, homeHolder, HomeLockBusyError, type HomeOwnerClaim } from '@goodvibes/kernel';
@@ -455,7 +457,7 @@ export function validatePolicyLists(
       : `${idPrefix}_${neverRunPatterns.length}`;
     const label = typeof rec['label'] === 'string' && rec['label'].trim().length > 0
       ? rec['label']
-      : `owner never-run rule "${rec['pattern']}"`;
+      : `your never-run rule "${rec['pattern']}"`;
     neverRunPatterns.push({ id, pattern: rec['pattern'], label });
   }
 
@@ -759,6 +761,8 @@ export async function handleDaemonOrWebCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
   readonly dataDir: string;
+  /** The start this program has begun already. It has the data folder then, and no other service runs. */
+  readonly start?: ServiceStart | undefined;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly out: (s: string) => void;
   readonly webDistDirResolver?: ((opts?: ResolveCliWebDistDirOptions) => string | undefined) | undefined;
@@ -778,7 +782,7 @@ export async function handleDaemonOrWebCommand(input: {
       try { launchDetachedCommand([opener, cleanUrl], { cwd }); } catch { /* best effort */ }
     }
   };
-  if (parsed.command === 'web' && !parsed.standalone && !isStartCheck()) {
+  if (parsed.command === 'web' && !parsed.standalone && !isStartCheck() && !input.start) {
     const existing = await runningService(dataDir);
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
@@ -821,7 +825,7 @@ export async function handleDaemonOrWebCommand(input: {
         if (isSupervisedFn()) {
           // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
           restartHandoverRequested = true;
-          exitCode = 75;
+          exitCode = START_AGAIN;
           resolveRunWait?.();
           return { ok: true };
         }
@@ -842,7 +846,7 @@ export async function handleDaemonOrWebCommand(input: {
         console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
         if (stopStarted) {
           restartHandoverRequested = true;
-          exitCode = 75;
+          exitCode = START_AGAIN;
           resolveRunWait?.();
         }
       },
@@ -855,6 +859,7 @@ export async function handleDaemonOrWebCommand(input: {
         host: parsed.hostname ?? '127.0.0.1',
         port: parsed.port ?? (parsed.standalone ? 0 : 4878),
         dataDir: effectiveDataDir,
+        start: input.start,
         ...(parsed.standalone ? { writeDiscoveryFile: false } : { checkout: ownCheckout() }),
         checkStartOnly: isStartCheck(),
         ...(resolvedWebDistDir ? { webDistDir: resolvedWebDistDir } : {}),
@@ -865,8 +870,10 @@ export async function handleDaemonOrWebCommand(input: {
       if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
         console.error(`[goodvibes-daemon] ${startErr.message}`);
         relaunchWhenUnwatched();
-        return 75;
+        return START_AGAIN;
       }
+      // Another one was faster. The next start waits for it.
+      if (isHomeLockBusyError(startErr) && isSupervisedFn()) return START_AGAIN;
       throw startErr;
     }
     const activeRunning = running;
@@ -1365,7 +1372,7 @@ export function spawnDetachedSharedDaemon(
   });
   child.once('exit', (code) => {
     exited = true;
-    wantsRestart = code === 75;
+    wantsRestart = code === START_AGAIN;
   });
   child.once('error', () => { exited = true; });
   child.unref();

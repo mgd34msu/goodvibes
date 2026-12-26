@@ -21,7 +21,7 @@ import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands, executeWriteQuit, type SlashCommandContext } from './commands.ts';
 import { NativeConversationIntakeJournal, validateIntakeBinding } from './intake-journal.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
-import { installSshToolOverrides, parseSshTarget, PYTHON_SSH_TOOL_SHIM, sanitizeRemoteEnv, SshToolShimClient } from './ssh-remote.ts';
+import { installSshToolOverrides, parseSshTarget, PYTHON_SSH_TOOL_SHIM, sanitizeRemoteEnv, sshToolProgram, SshToolShimClient } from './ssh-remote.ts';
 import { handleExtendedSubcommand, handleServiceSubcommand } from './subcommands.ts';
 import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
 
@@ -155,7 +155,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
     await map.get('mcp')!.run(['import'], sshCtx);
     await executeWriteQuit(sshCtx);
     expect(rpcCalls).toEqual([]);
-    expect(outputs.every((o) => /Refused/i.test(o))).toBe(true);
+    expect(outputs.filter((o) => !o.includes('--ssh'))).toEqual([]);
 
     // M9: bare /rollback without <checkpointId> refuses and does NOT restore cp-1
     outputs.length = 0;
@@ -167,7 +167,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
     // L7: /hosts <target> without ctx.switchHost refuses cleanly
     outputs.length = 0;
     await map.get('hosts')!.run(['wss://peer.example:4878/ws'], localCtx);
-    expect(outputs[0]).toMatch(/requires an interactive CLI\/TUI multi-host controller/i);
+    expect(outputs[0]).toContain('To go to another host');
   });
 
   test('M10: repinMcpServerOffline respects exclusive mcp-tool-pins.json.lock file', () => {
@@ -212,7 +212,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
         {
           cwd: dir,
           spawnImpl: () => {
-            const p = Bun.spawn(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+            const p = Bun.spawn(['python3', '-u', '-c', sshToolProgram()], {
               cwd: dir,
               stdin: 'pipe',
               stdout: 'pipe',

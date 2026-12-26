@@ -25,6 +25,11 @@ export class LostAnswerError extends Error {
   }
 }
 
+/** The service has begun to start and says what it is doing. */
+export class StillStartingError extends Error {
+  override readonly name = 'StillStartingError';
+}
+
 /** The code of what GoodVibes answers while it stops. */
 export const STOPPING_CODE = 'SERVICE_UNAVAILABLE';
 

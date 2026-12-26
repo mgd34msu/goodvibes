@@ -49,7 +49,7 @@ export function SignedOutGate(props: SignedOutGateProps) {
           <div className="gv-hero-gem"><Spark size={28} /></div>
           <h2 className="gv-greeting-title">Signed out of GoodVibes</h2>
           <p className="gv-muted">
-            Your browser session has been revoked and local workspace state has been cleared. Reconnect with a bearer token or pairing code above.
+            What this browser kept of your chats is gone from it. To come back, connect above with a token or a pairing code.
           </p>
         </div>
       </main>

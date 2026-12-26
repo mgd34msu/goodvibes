@@ -257,7 +257,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.tab}|${permMode}|${keyOf(wm.rules)}|${keyOf(wm.neverRun)}|${keyOf(wm.exposures)}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
     }
     case 'inspector':
-      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.emptyMessage}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.runningHooks ? keyOf(wm.runningHooks) : ''}|${wm.hooksThatCannotRun ? keyOf(wm.hooksThatCannotRun) : ''}|${wm.emptyMessage}|${wm.statusNotice ?? ''}`;
     case 'settings': {
       const lvl = getCurrentAutonomyLevel(s);
       const st = s.client.getState();
@@ -309,7 +309,7 @@ function formatActiveHostChrome(s: TuiSessionState): string {
   }
   const route = s.client.getActiveRoute?.();
   return formatHostChromeBadge({
-    label: route?.label || route?.id || 'Local Daemon',
+    label: route?.label || route?.id || 'This computer',
     routeTier: route?.kind ?? (route?.url ? inferRouteKindFromUrl(route.url) : 'loopback'),
     powerState: st.connection === 'connected' ? 'online' : 'offline',
     connection: st.connection,

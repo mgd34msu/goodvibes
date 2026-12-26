@@ -845,7 +845,7 @@ export function handleInspectorModalKey(
     const hostGen = tui.hostGen;
     if (wm.resourceKind === 'schedules') {
       openSchedule(tui, actions, wm, focused.id);
-    } else if (wm.resourceKind === 'hooks') {
+    } else if (wm.resourceKind === 'hooks' && !focused.isNote) {
       openHook(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'channels') {
       openChannel(tui, actions, wm, focused.id);
@@ -943,7 +943,7 @@ export function handleInspectorModalKey(
       return;
     }
     const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);
-    if (!deletableKinds.has(wm.resourceKind)) return;
+    if (!deletableKinds.has(wm.resourceKind) || focused.isNote) return;
     const opKey = `insp:del:${wm.resourceKind}:${focused.id}`;
     if (isModalInFlight(wm, opKey)) return;
     if (!checkOrArmModalConfirm(tui, wm, opKey)) {

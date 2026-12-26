@@ -49,8 +49,11 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  isDiskFull,
+  keepBrowserFoldersIn,
   markWhatIsStarted,
   removeUnfinishedFiles,
+  sessionFolder,
   setTrustedFolderCheck,
   shortenCrashFile,
   StandInFolders,
@@ -95,9 +98,6 @@ import {
   createSubscriptionFlowTracker,
   DAEMON_VERSION,
   isExecutionReservedHttpPath,
-  resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
-  resolveGoodVibesV4Home,
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
@@ -138,7 +138,6 @@ import {
   registerCoreAndBuiltinModules,
   runningOptInModules,
 } from './daemon-module-loader.ts';
-import { isDaemonSupervised } from './daemon-cli.ts';
 import {
   cleanupFailedStartup,
   createDaemonStopper,
@@ -147,6 +146,8 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
+import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
+import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -170,11 +171,14 @@ import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
+import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
-import { completeServiceEntry, leaveServiceEntryToVersionBefore } from './service-entry.ts';
+import { completeServiceEntry } from './service-entry.ts';
+import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
+import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
 import { forgetDrafts } from './unsent-drafts.ts';
@@ -189,23 +193,25 @@ export {
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
   resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
   resolveGoodVibesV4Home,
 };
 export type { DaemonOptions, OptInModuleEntry, RunningDaemon };
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<RunningDaemon> {
   try {
-    return await start(options, true);
+    return await start(options, true, options.start?.isNoted === true);
   } catch (err) {
     if (!(err instanceof ModuleStartError)) throw err;
     console.warn(`[goodvibes-daemon] ${err.message}. The version before cannot be brought back; continuing without the module`);
-    return start(options, false);
+    return start(options, false, true);
   }
 }
 
-/** With `mayGoBack`, a module that ran before an update and does not start brings the version before back. */
-async function start(options: DaemonOptions, mayGoBack: boolean): Promise<RunningDaemon> {
+/**
+ * With `mayGoBack`, a module that ran before an update and does not start brings the version before back. `isNoted` says
+ * that `lifecycle.json` counts this start already.
+ */
+async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolean): Promise<RunningDaemon> {
   const token = options.token !== undefined
     ? validateExplicitDaemonToken(options.token)
     : randomBytes(24).toString('hex');
@@ -257,6 +263,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     throw new Error(postCreateCustodyRefusal);
   }
   markWhatIsStarted(dataDir);
+  keepBrowserFoldersIn(join(dataDir, 'browser-folders', 'list'));
   shortenCrashFile();
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
@@ -265,14 +272,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
+  let serviceId: string | undefined;
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
+    options.start?.handOver();
     if (!options.checkStartOnly) {
       clearBackupLeftovers(dataDir);
       // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
       removeUnfinishedFiles(dataDir);
       rmSync(discoveryPath, { force: true });
       cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+      serviceId = readServiceId(dataDir);
     }
   }
   bootTimer.endPhase('lockMs');
@@ -315,9 +325,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   };
 
   let bootRollbackRef: BootRollbackCoordinator | undefined;
-  let bootAttemptRecorded = false;
+  /** A trial start and one that keeps nothing never bring the version before back. */
+  const isCounted = dbPath !== ':memory:' && !options.checkStartOnly;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (err instanceof BootRollbackTriggeredError || err instanceof ModuleStartError || err instanceof NoRoomForCopyError) return true;
+    if (err instanceof BootRollbackTriggeredError || err instanceof NoRoomForCopyError || isDiskFull(err)) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -344,6 +355,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       currentVersion: DAEMON_VERSION,
       targets: resolveDefaultRollbackTargets(options),
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
+      isStartNoted: isNoted,
       runningModules: () => runningModules(),
     });
     bootRollbackRef = bootRollback;
@@ -357,42 +369,30 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     };
     let keptDatabases: KeptDatabases | undefined;
     if (dbPath !== ':memory:') {
-      const otherVersion = options.checkStartOnly ? undefined : bootRollback.finishCutOffInstallation();
-      if (otherVersion !== undefined) throw new BootRollbackTriggeredError(otherVersion);
-      const noted = options.checkStartOnly ? undefined : bootRollback.notedUndo();
-      if (!options.checkStartOnly) {
-        const undone = await checkout?.goBackFromFailure(dataDir, bootRollback).catch((err) => {
-          console.warn(`[goodvibes-daemon] Could not look whether the last update has to be undone; continuing startup: ${err instanceof Error ? err.message : String(err)}`);
-          return undefined;
-        });
-        if (undone) throw new BootRollbackTriggeredError(undone.receipt.message);
-      }
-      // Check BEFORE opening SQLite whether prior rapid crashes already require rollback (restoring
-      // binaries AND matching pre-migration DB snapshot) without yet counting this start attempt.
-      let bootAttempt: ReturnType<BootRollbackCoordinator['checkAndApplyRollbackOnly']> | undefined;
-      try {
-        bootAttempt = bootRollback.checkAndApplyRollbackOnly();
-      } catch (rollbackErr) {
-        if (rollbackErr instanceof BootRollbackTriggeredError) throw rollbackErr;
-        // Handle unexpected rollback filesystem errors (e.g. EACCES/EROFS) gracefully so boot is never persistently denied
-        console.warn(
-          `[goodvibes-daemon] Boot rollback check encountered a non-fatal error; continuing startup: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-        );
-      }
-      if (bootAttempt?.rolledBack) {
-        throw new BootRollbackTriggeredError(bootAttempt.receipt.message);
-      }
-      if (noted) {
-        console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing with this one`);
-        mayGoBack = false;
-        try {
-          bootRollback.dropNotedUndo();
-        } catch {
-          // The next start tries once more
+      if (isCounted) {
+        const noted = bootRollback.notedUndo();
+        const gone = await goBack(dataDir, bootRollback, checkout);
+        if (gone !== undefined) throw new BootRollbackTriggeredError(gone);
+        if (noted) {
+          console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing with this one`);
+          mayGoBack = false;
+          try {
+            bootRollback.dropNotedUndo();
+          } catch {
+            // The next start tries once more
+          }
         }
+        if (!isNoted) {
+          try {
+            bootRollback.recordBootAttempt();
+            isNoted = true;
+          } catch (attemptErr) {
+            console.warn(`[goodvibes-daemon] The start could not be noted: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}`);
+          }
+        }
+        // A trial start may be undone, so it leaves them alone.
+        keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       }
-      // A trial start may be undone, so it leaves them alone.
-      if (!options.checkStartOnly) keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
       // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
       try {
@@ -430,11 +430,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath, { dataDir });
+    const sink = new EventSink(dbPath, { dataDir, serviceId });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {
-      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId);
+      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
     });
     runDaemonMigrations(sink);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
@@ -617,7 +617,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       });
     });
 
-    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {
@@ -1840,19 +1840,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     bootTimer.endPhase('listenMs');
     cleanupRefs.server = server;
     preview.setDaemonServedPort(server.port ?? requestedPort);
-
-    // Record the crash-rollback start attempt ONLY AFTER the HTTP/WS listener binds successfully so
-    // unrelated startup failures such as port conflicts (EADDRINUSE) never trigger binary rollback.
-    if (dbPath !== ':memory:' && !options.checkStartOnly) {
-      try {
-        bootRollback.recordBootAttempt();
-        bootAttemptRecorded = true;
-      } catch (attemptErr) {
-        console.warn(
-          `[goodvibes-daemon] Failed to record boot attempt marker: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}`,
-        );
-      }
-    }
+    if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     if (
       managedPolicy?.limits?.allowRemoteAccess !== false
@@ -1934,6 +1922,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       void sink.mendTexts().then((hasMended) => {
         if (hasMended) hub.startAllOver();
       });
+      void sink.fillSearchIndex();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
@@ -1949,7 +1938,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 
     // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)
     // so an update that boots and crashes seconds later retains its failed-start record and triggers rollback.
-    if (dbPath !== ':memory:' && !options.checkStartOnly) {
+    if (isCounted) {
+      options.start?.isUp();
+      // Also when that can't be written down.
+      unrefTimer(setTimeout(() => options.start?.end(), bootRollback.getStabilityWindowMs()));
       bootRollback.scheduleHealthyBootCommit(undefined, () => {
         void checkout?.settle(dataDir).catch(() => {});
         // Until now the version before could have come back, and it still needed these.
@@ -2016,6 +2008,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         } catch {
           // Best-effort marker update during graceful shutdown
         }
+        options.start?.end();
       }
       await rawStopDaemon();
       // The copy of the database is gone now, so there is no way back from it for a checkout either.
@@ -2063,6 +2056,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           return undefined;
         })
       : undefined;
+    // Without a way back it starts once more without the module, which is still the same start.
+    if (isCounted && bootRollbackRef && (goesBack !== undefined || !(startupErr instanceof ModuleStartError))) {
+      const hasFailed = goesBack === undefined && !isNonRollbackStartupError(startupErr);
+      try {
+        if (hasFailed && !isNoted) bootRollbackRef.recordBootAttempt();
+        if (hasFailed) bootRollbackRef.noteStartFailed();
+        else if (isNoted) bootRollbackRef.dropStart();
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] How this start ended could not be noted: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     await cleanupFailedStartup({
       live,
       daemonShutdownAbort,
@@ -2070,29 +2074,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       subscriptionFlows,
       clockNow,
     });
-    if (startupErr instanceof BootRollbackTriggeredError && isDaemonSupervised()) {
-      await leaveServiceEntryToVersionBefore().catch((err: unknown) => {
-        console.warn(`[goodvibes-daemon] The entry of the service could not be made as it was before: ${err instanceof Error ? err.message : String(err)}`);
-      });
-    }
+    if (startupErr instanceof BootRollbackTriggeredError) await leaveEntryToVersionBefore();
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
-    if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
-      try {
-        bootRollbackRef.recordBootAttempt();
-      } catch {
-        // Best-effort failure tracking
-      }
-    }
     throw startupErr;
   }
 }
 
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { KEEPS_COPY } from './start-notice.ts';
+export { completeSearchPath } from './daemon-cli.ts';
 export {
-  completeSearchPath,
   INHERITED_SUPERVISOR_ENV_KEYS,
-  isDaemonSupervised,
   isStartCheck,
   ownCheckout,
   relaunchWhenUnwatched,
@@ -2101,5 +2093,7 @@ export {
   stripInheritedSupervisorEnv,
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
-} from './daemon-cli.ts';
+} from './relaunch.ts';
+export type { ServiceStart } from './service-start.ts';
+export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 export { startArgs } from './whole-checkout.ts';

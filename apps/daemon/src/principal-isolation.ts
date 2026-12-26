@@ -16,7 +16,7 @@ import {
 import type { FleetReadFilterOptions } from '@goodvibes/fleet';
 import type { EventSink } from '@goodvibes/kernel';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
-import { cleanAgentRun, cleanMessage, cleanValue } from './clean-messages.ts';
+import { cleanAgentRun, cleanShownMessage, cleanValue, cleanWithFiles } from './clean-messages.ts';
 import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
 
 export type ResolvedAuthSource = 'token' | 'continuation' | 'cloudflare-jwt' | 'share-link' | 'oidc';
@@ -838,12 +838,17 @@ export function sanitizeEventEnvelopeForPrincipal(
     return envelope;
   }
   const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
-  if (sanitizedEvent.type === 'message.upserted') {
-    const message = cleanMessage(sanitizedEvent.message, effectiveCtx);
-    return { ...envelope, event: { ...sanitizedEvent, message } };
-  }
-
   switch (sanitizedEvent.type) {
+    case 'message.upserted':
+      return { ...envelope, event: { ...sanitizedEvent, message: cleanShownMessage(sanitizedEvent.message, effectiveCtx) } };
+    case 'turn.delta':
+    case 'turn.thinking_delta':
+      // What it says depends on the pieces around it: see `CleanedReplies`.
+      return { ...envelope, event: { ...sanitizedEvent, delta: '' } };
+    case 'turn.tool_result':
+      return { ...envelope, event: cleanWithFiles(sanitizedEvent, effectiveCtx) };
+    case 'queue.enqueued':
+      return { ...envelope, event: { ...sanitizedEvent, item: cleanWithFiles(sanitizedEvent.item, effectiveCtx) } };
     case 'approval.requested':
     case 'approval.resolved':
     case 'pty.output':
@@ -984,8 +989,8 @@ export function sanitizeSessionDetailForPrincipal(
     ...(suggestion ? { suggestion: cleanValue(suggestion, ctx) } : {}),
     ...(activity ? { activity: cleanValue(activity, ctx) } : {}),
     session: cleanValue(stripPaths ? stripSessionHostPaths(session) : session, ctx),
-    messages: messages.map((m) => cleanMessage(m, ctx)),
-    queued: queued.map((q) => cleanValue(q, ctx)),
+    messages: messages.map((m) => cleanShownMessage(m, ctx)),
+    queued: queued.map((q) => cleanWithFiles(q, ctx)),
     checkpoints: checkpoints.map((cp) => {
       const { repoPath: _rp, ...restCp } = cp;
       return cleanValue(stripPaths ? restCp : cp, ctx);

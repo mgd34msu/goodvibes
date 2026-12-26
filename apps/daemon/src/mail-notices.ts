@@ -53,7 +53,7 @@ export class MailNotices implements MessageTaker {
   async take(mail: ExpectedMail): Promise<boolean> {
     const isTold = await this.push({
       title: `Expected email arrived: ${mail.content}`,
-      body: firstChars(`From ${mail.sender}`, 180),
+      body: `From ${mail.sender}`,
       data: { kind: 'email-triage', ...(mail.notice ? { emailId: mail.notice.emailId, accountId: mail.notice.accountId } : {}) },
       requiredAnyScopes: ['admin'],
     }) > 0;

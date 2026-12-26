@@ -429,6 +429,7 @@ export interface PluginRuntimeStatus {
   readonly version: string;
   readonly trustTier: PluginTrustTier;
   readonly state: PluginRuntimeState;
+  /** Why it is not active. Of an active one, why its hooks that run a command do not run. */
   readonly reason?: string | undefined;
   readonly tools: readonly string[];
   readonly commands: readonly string[];

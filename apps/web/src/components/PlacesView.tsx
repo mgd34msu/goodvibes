@@ -63,7 +63,7 @@ export interface PasskeyCredentialView {
 interface ChannelDlqItemView {
   readonly id: string;
   readonly channelId: string;
-  readonly maskedTarget: string;
+  readonly originalTarget: string;
   readonly text: string;
   readonly errorReason: string;
   readonly status: string;
@@ -327,6 +327,7 @@ export function PlacesView(props: {
   const [channels, setChannels] = useState<MessagingChannel[]>([]);
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
+  const channelName = (id: string): string => channels.find((channel) => channel.id === id)?.label ?? id;
   const channelReadingRef = useRef({ last: 0, shown: 0 });
   /** Answers `false` when a later reading of the channels is shown already. */
   const showChannels = (profiles: MessagingChannel[], reading: number): boolean => {
@@ -1755,7 +1756,7 @@ export function PlacesView(props: {
                   telegramReviews.slice(0, 15).map((rev) => (
                     <div key={rev.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
                       <div style={{ minWidth: 0 }}>
-                        <strong>{rev.sender}</strong> · <code>{rev.channelId}</code>
+                        <strong>{rev.sender}</strong> · {channelName(rev.channelId)}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{rev.content.slice(0, 160)}</div>
                       </div>
                       <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
@@ -1788,19 +1789,18 @@ export function PlacesView(props: {
               </div>
               <div className="gv-card" data-testid="channel-dlq-panel">
                 <div className="gv-row-between">
-                  <strong>Failed Channel Deliveries (DLQ: {channelDlq.length})</strong>
+                  <strong>Messages That Did Not Arrive ({channelDlq.length})</strong>
                   <button type="button" className="gv-btn" onClick={() => void loadTab('channels')}>Refresh</button>
                 </div>
                 {channelDlq.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>No failed channel deliveries queued for replay.</div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>Every message arrived.</div>
                 ) : (
                   channelDlq.slice(0, 10).map((item) => (
                     <div key={item.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
                       <div style={{ minWidth: 0 }}>
-                        <strong><code>{item.channelId}</code></strong> · <span className="gv-muted">{item.maskedTarget}</span>
-                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>
-                          {item.errorReason} — {item.text.slice(0, 120)}
-                        </div>
+                        <strong>{channelName(item.channelId)}</strong> · <span className="gv-muted">{item.originalTarget}</span>
+                        <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{item.errorReason}</div>
+                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{item.text.slice(0, 120)}</div>
                       </div>
                       <button
                         type="button"
@@ -1809,25 +1809,27 @@ export function PlacesView(props: {
                           const reqClient = client;
                           if (!reqClient) return;
                           const reqHostGen = hostGenRef.current;
-                          try {
-                            await callWithStepUp('channels.dlq.replay', { id: item.id });
+                          const sendAgain = async (params: Readonly<Record<string, unknown>>): Promise<void> => {
+                            const { delivered, error } = await callWithStepUp<{ readonly delivered: boolean; readonly error?: string }>('channels.dlq.replay', { id: item.id, ...params });
                             if (!isCurrentHost(reqClient, reqHostGen)) return;
                             await loadTab('channels');
-                            if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Replayed dead-letter message ${item.id}`, 'success');
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            if (delivered) onNotify(`Sent to ${channelName(item.channelId)}`, 'success');
+                            else onNotify(error ?? `${channelName(item.channelId)} did not take the message.`, 'error');
+                          };
+                          try {
+                            await sendAgain({});
                           } catch (err) {
                             if (!isCurrentHost(reqClient, reqHostGen)) return;
                             if (err instanceof Error && /toCurrent:\s*true/i.test(err.message)) {
                               setConfirmAction({
-                                title: 'Channel Destination Changed',
-                                message: `Channel "${item.channelId}" target changed since this delivery failed. Replay to the current channel target instead?`,
-                                confirmLabel: 'Replay to Current Target',
+                                title: 'Send to the New Address',
+                                message: `The channel "${channelName(item.channelId)}" has another address since this message was written.`,
+                                confirmLabel: 'Send There',
                                 danger: true,
                                 run: async () => {
                                   try {
-                                    await callWithStepUp('channels.dlq.replay', { id: item.id, toCurrent: true });
-                                    if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                    await loadTab('channels');
-                                    if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Replayed ${item.id} to current target`, 'success');
+                                    await sendAgain({ toCurrent: true });
                                   } catch (replayErr) {
                                     if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(replayErr);
                                   }
@@ -1839,7 +1841,7 @@ export function PlacesView(props: {
                           }
                         }}
                       >
-                        Replay
+                        Send Again
                       </button>
                     </div>
                   ))

@@ -5226,7 +5226,7 @@ describe('origin and transport security', () => {
       expect(win2.ok).toBe(true);
       expect(win2.result?.state).toBe('pending_approval');
 
-      // Budget is reserved ($80 + $15 = $95); opening a $30 window MUST fail spend-cap check
+      // $80 + $15 = $95 is held back, so $30 more goes over the card's $100. Below, the same purchase opens once $80 are free
       const overCap = await callRpc(daemon.url, daemon.token, 'payments.windows.open', {
         sessionId: payS2.id,
         profileId,
@@ -5237,7 +5237,7 @@ describe('origin and transport security', () => {
         currency: 'USD',
       });
       expect(overCap.ok).toBe(false);
-      expect(overCap.message ?? '').toMatch(/spend limit|budget|cap|reserved/i);
+      expect(overCap.message ?? '').toMatch(/\blimit\b/i);
 
       // Owner reply without windowId is ambiguous while both sessions have pending windows
       const ambigReply = await callRpc<{ handled: boolean; reason: string }>(daemon.url, daemon.token, 'payments.windows.reply', {

@@ -166,6 +166,8 @@ export interface SessionLifecycleHooks {
     readonly callDetail?: string;
     readonly rawCommand?: string;
     readonly toolCwd?: string;
+    /** What the tool was called with, as far as it is known. */
+    readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     readonly startedAt?: number;
   }) => Promise<PostHookOutcome | void> | PostHookOutcome | void) | undefined;
 }
@@ -297,6 +299,7 @@ export class SessionEngine {
       readonly callDetail?: string | undefined;
       readonly rawCommand?: string | undefined;
       readonly toolCwd?: string | undefined;
+      readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
       readonly startedAt: number;
       /** The call as last shown, and the full paths it deletes. */
       readonly shown?: ToolActivitySummary | undefined;
@@ -1254,6 +1257,7 @@ export class SessionEngine {
       callDetail: tool.detail ?? prev?.callDetail,
       ...(prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
       ...(prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+      rawInput: prev?.rawInput,
       startedAt: tool.startedAt ?? prev?.startedAt ?? Date.now(),
       shown: tool,
       ...(prev?.deletes !== undefined ? { deletes: prev.deletes } : {}),
@@ -1337,6 +1341,7 @@ export class SessionEngine {
         ...(meta?.callDetail !== undefined ? { callDetail: meta.callDetail } : {}),
         ...(meta?.rawCommand !== undefined ? { rawCommand: meta.rawCommand } : {}),
         ...(meta?.toolCwd !== undefined ? { toolCwd: meta.toolCwd } : {}),
+        rawInput: meta.rawInput,
         ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
       });
       return outcome && typeof outcome === 'object' && typeof outcome.additionalContext === 'string' && outcome.additionalContext.trim()
@@ -1716,6 +1721,7 @@ export class SessionEngine {
         ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
         ...(rawCmd !== undefined ? { rawCommand: rawCmd } : prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
         ...(rawCwd !== undefined ? { toolCwd: rawCwd } : prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+        rawInput: effectiveRawInput ?? prev?.rawInput,
         startedAt: prev?.startedAt ?? Date.now(),
         ...(prev?.shown !== undefined ? { shown: prev.shown } : {}),
       });
@@ -2018,6 +2024,7 @@ export class SessionEngine {
       ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
       ...(rawCommand !== undefined ? { rawCommand } : {}),
       ...(toolCwd !== undefined ? { toolCwd } : {}),
+      rawInput: prev?.rawInput,
       startedAt: prev?.startedAt ?? Date.now(),
     });
     if (this.activeToolMeta.size > 1_000) {

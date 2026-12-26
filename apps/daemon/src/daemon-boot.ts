@@ -910,7 +910,7 @@ export function createDaemonDrivers(deps: {
           strategy: hctx.strategy,
           trigger: hctx.trigger,
           messageCount: hctx.messageCount,
-        });
+        }, compactSignal);
         return { allow: pluginRes.allowed, ...(pluginRes.reason ? { reason: pluginRes.reason } : {}) };
       },
       onPostCompact: async (hctx) => {
@@ -947,7 +947,7 @@ export function createDaemonDrivers(deps: {
           messagesBefore: hctx.messagesBefore,
           messagesAfter: hctx.messagesAfter,
           ...(hctx.snapshotId ? { snapshotId: hctx.snapshotId } : {}),
-        }).catch(() => {});
+        }, compactSignal).catch(() => {});
       },
     });
     const requireOsContainmentFn = () => policy.requiresOsContainment();
@@ -1273,6 +1273,7 @@ export function createDaemonFleetCoordinator(deps: {
             cwd: resolveSessionCwd(targetSessionId),
             prompt: message,
           });
+          assertNotStopped();
           if (!hookRes.allowed) {
             throw new Error(hookRes.reason ?? 'Steer blocked by pre-turn hook');
           }

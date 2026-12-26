@@ -22,6 +22,7 @@ import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
+import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -706,11 +707,12 @@ export function handleInspectorModalKey(
     void searchMemories(tui, actions, wm);
     return;
   }
-  if (selected?.isNew && (nav === 'choose' || ev.name === 'return')) {
-    openSchedule(tui, actions, wm);
+  if ((selected?.isNew || selected?.isRunning) && (nav === 'choose' || ev.name === 'return')) {
+    if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
+    else openSchedule(tui, actions, wm);
     return;
   }
-  const focused = selected?.isSearch || selected?.isNew ? undefined : selected;
+  const focused = selected?.isSearch || selected?.isNew || selected?.isRunning ? undefined : selected;
   if (wm.readFrom === undefined) forgetShownLoss(wm);
   if (focused && wm.readFrom !== undefined) {
     if (handleOpenItemKey(tui, wm, focused, wm.readFrom, ev, nav)) {
@@ -828,6 +830,8 @@ export function handleInspectorModalKey(
     const hostGen = tui.hostGen;
     if (wm.resourceKind === 'schedules') {
       openSchedule(tui, actions, wm, focused.id);
+    } else if (wm.resourceKind === 'hooks') {
+      openHook(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'channels') {
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {

@@ -78,6 +78,7 @@ import {
   registerPluginAdminRpcs,
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
+import { registerRunningHooksRpcs } from './running-hooks.ts';
 import { projectFolderFor } from './work-project.ts';
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
@@ -1108,6 +1109,7 @@ export function registerProviderRpcs(
   });
 
   registerPluginAdminRpcs(ctx, daemon);
+  registerRunningHooksRpcs(ctx, daemon.runningHooks);
 
   ctx.registerRpc({
     method: 'plugins.invokeCommand',

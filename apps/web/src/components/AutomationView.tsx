@@ -24,6 +24,7 @@ import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
+import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
@@ -222,17 +223,6 @@ export function AutomationView(props: {
   const [ciRepo, setCiRepo] = useState('');
   const [ciRef, setCiRef] = useState('main');
 
-  // Hooks
-  const [hooks, setHooks] = useState<Array<{ id: string; name: string; stage: string; toolPattern: string; action: string; message: string; runner?: string; command?: string; url?: string }>>([]);
-  const [hkName, setHkName] = useState('');
-  const [hkStage, setHkStage] = useState<'pre-tool' | 'post-tool' | 'pre-turn' | 'post-turn'>('pre-tool');
-  const [hkPattern, setHkPattern] = useState('*');
-  const [hkAction, setHkAction] = useState<'allow' | 'deny' | 'warn' | 'ask'>('warn');
-  const [hkRunner, setHkRunner] = useState<'pattern' | 'command' | 'http'>('pattern');
-  const [hkCommand, setHkCommand] = useState('');
-  const [hkUrl, setHkUrl] = useState('');
-  const [hkMsg, setHkMsg] = useState('');
-
   // GitLab
   const [glPath, setGlPath] = useState('');
   const glMrs = useForgeList<MergeRequestRow>(iidOf, client);
@@ -332,7 +322,6 @@ export function AutomationView(props: {
       setWatcherChanges([]);
       setCiTargets([]);
       setCiChecks({});
-      setHooks([]);
     }
   }, [client]);
 
@@ -382,10 +371,6 @@ export function AutomationView(props: {
         const res = await reqClient.call<{ targets: typeof ciTargets }>('ci.watch.list', { includeRetired: true });
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCiTargets(res.targets ?? []);
-      } else if (targetTab === 'hooks') {
-        const res = await reqClient.call<{ rules?: typeof hooks }>('hooks.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setHooks(res.rules ?? []);
       } else if (targetTab === 'gitlab') {
         if (glPath.trim()) {
           await showForgeList('gitlab', glMrs, async (from, cursor) => {
@@ -476,6 +461,9 @@ export function AutomationView(props: {
           </button>
         ))}
       </div>
+
+      {/* Also while the hooks are off: those of plugins run then too. */}
+      {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
       {disabledMod ? (
         <div className="gv-card">
@@ -1252,109 +1240,12 @@ export function AutomationView(props: {
           )}
 
           {tab === 'hooks' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Register Lifecycle Hook</strong>
-                <input className="gv-input" placeholder="Hook name" value={hkName} onChange={(e) => setHkName(e.target.value)} />
-                <div className="gv-row">
-                  <select aria-label="Hook stage" className="gv-select" value={hkStage} onChange={(e) => setHkStage(e.target.value as typeof hkStage)}>
-                    <option value="pre-tool">pre-tool</option>
-                    <option value="post-tool">post-tool</option>
-                    <option value="pre-turn">pre-turn</option>
-                    <option value="post-turn">post-turn</option>
-                  </select>
-                  <select aria-label="Hook action" className="gv-select" value={hkAction} onChange={(e) => setHkAction(e.target.value as typeof hkAction)}>
-                    <option value="warn">warn</option>
-                    <option value="deny">deny</option>
-                    <option value="allow">allow</option>
-                    <option value="ask">ask</option>
-                  </select>
-                  <select aria-label="Hook runner type" className="gv-select" value={hkRunner} onChange={(e) => setHkRunner(e.target.value as typeof hkRunner)}>
-                    <option value="pattern">Rule (pattern)</option>
-                    <option value="command">Command</option>
-                    <option value="http">HTTP</option>
-                  </select>
-                </div>
-                <input className="gv-input" placeholder="Tool pattern (* or exec)" value={hkPattern} onChange={(e) => setHkPattern(e.target.value)} />
-                {hkRunner === 'command' && (
-                  <input
-                    className="gv-input gv-mono"
-                    aria-label="Hook runner command"
-                    placeholder="Shell command to execute (e.g. ./scripts/check-hook.sh)"
-                    value={hkCommand}
-                    onChange={(e) => setHkCommand(e.target.value)}
-                  />
-                )}
-                {hkRunner === 'http' && (
-                  <input
-                    className="gv-input gv-mono"
-                    aria-label="Hook runner HTTP URL"
-                    placeholder="Webhook URL (https://hooks.example.com/policy)"
-                    value={hkUrl}
-                    onChange={(e) => setHkUrl(e.target.value)}
-                  />
-                )}
-                <input className="gv-input" placeholder="Hook message" value={hkMsg} onChange={(e) => setHkMsg(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={
-                    !hkName.trim()
-                    || !hkPattern.trim()
-                    || !hkMsg.trim()
-                    || (hkRunner === 'command' && !hkCommand.trim())
-                    || (hkRunner === 'http' && !hkUrl.trim())
-                  }
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('hooks.register', {
-                      name: hkName.trim(),
-                      stage: hkStage,
-                      toolPattern: hkPattern.trim(),
-                      action: hkAction,
-                      message: hkMsg.trim(),
-                      runner: hkRunner,
-                      ...(hkRunner === 'command' ? { command: hkCommand.trim() } : {}),
-                      ...(hkRunner === 'http' ? { url: hkUrl.trim() } : {}),
-                    }),
-                    async () => {
-                      setHkName(''); setHkMsg(''); setHkCommand(''); setHkUrl('');
-                      await loadTab();
-                      onNotify('Registered lifecycle hook', 'success');
-                    },
-                  )}
-                >
-                  Register Hook
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Lifecycle Hooks ({hooks.length})</strong>
-                {hooks.map((h) => (
-                  <div key={h.id} className="gv-row-between">
-                    <div>
-                      <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
-                      {h.runner && <span className="gv-pill" style={{ marginLeft: 4 }}>{h.runner}</span>}
-                      <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
-                    </div>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Remove hook ${h.name}`}
-                      onClick={() => setConfirmAction({
-                        title: h.action === 'deny' ? 'Remove Security Deny Hook?' : 'Remove Lifecycle Hook?',
-                        message: h.action === 'deny'
-                          ? `Permanently remove active "${h.stage}" DENY security hook "${h.name}" matching "${h.toolPattern}"? Tools previously blocked by this rule will no longer be denied.`
-                          : `Permanently remove "${h.stage}" lifecycle hook "${h.name}" (${h.action} on "${h.toolPattern}")?`,
-                        confirmLabel: 'Remove Hook',
-                        danger: true,
-                        run: () => runGuardedMutation((c) => c.call('hooks.remove', { id: h.id }), () => loadTab()),
-                      })}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <HooksPanel
+              client={client}
+              isConnected={state.connection === 'connected'}
+              onNotify={onNotify}
+              onModuleOff={() => setDisabledMod(AUTO_MOD.hooks)}
+            />
           )}
 
           {tab === 'gitlab' && (

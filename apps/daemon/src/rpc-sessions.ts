@@ -1158,6 +1158,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           cwd: resolveSessionCwd(p.sessionId),
           prompt: p.content,
         });
+        assertNotStopped();
         if (!preSteerHook.allowed) {
           throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
         }
@@ -1609,7 +1610,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         strategy: 'manual',
         trigger: 'manual',
         messageCount: stored.length,
-      });
+      }, daemon.daemonShutdownAbort.signal);
       if (!pluginPreCompact.allowed) {
         throw new Error(
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
@@ -1793,7 +1794,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           messagesBefore: sourceMsgs.length,
           messagesAfter: compacted.length,
           ...(snapshotId ? { snapshotId } : {}),
-        }).catch(() => {});
+        }, daemon.daemonShutdownAbort.signal).catch(() => {});
       }
       return {
         ok: true,

@@ -32,6 +32,10 @@
       "types": "./src/key-hold.ts",
       "default": "./src/key-hold.ts"
     },
+    "./lent-devices": {
+      "types": "./src/lent-devices.ts",
+      "default": "./src/lent-devices.ts"
+    },
     "./long-json": {
       "types": "./src/long-json.ts",
       "default": "./src/long-json.ts"

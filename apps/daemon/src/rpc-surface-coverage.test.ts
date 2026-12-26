@@ -538,18 +538,12 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(peerList.message ?? '').toMatch(/Peer link/i);
 
       // 4. phone.result happy path on phoneA: wakes awaiting phone.dispatch & hands the output on as it is
-      const reportA = await callRpc<{
-        readonly ok: boolean;
-        readonly resolved: boolean;
-        readonly result: { readonly commandId: string; readonly ok: boolean; readonly output?: { readonly text?: string } };
-      }>(daemon.url, phoneA.bearerToken, 'phone.result', {
+      const reportA = await callRpc(daemon.url, phoneA.bearerToken, 'phone.result', {
         commandId: cmdAId,
         ok: true,
         output: { text: `copied ${secretMarker}` },
       });
       expect(reportA.ok).toBe(true);
-      expect(reportA.result?.resolved).toBe(true);
-      expect(reportA.result?.result.output?.text).toBe(`copied ${secretMarker}`);
 
       const awaitedRes = await awaitDispatchP;
       expect(awaitedRes.ok).toBe(true);
@@ -571,24 +565,19 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         ok: true,
       });
       expect(unknownReport.ok).toBe(false);
-      expect(unknownReport.message ?? '').toMatch(/Unknown phone command/i);
+      expect(unknownReport.message ?? '').toMatch(/no longer waits for this answer/);
 
       // Schema validation on phone.result
       expect((await callRpc(daemon.url, daemon.token, 'phone.result', { commandId: '', ok: true })).ok).toBe(false);
       expect((await callRpc(daemon.url, daemon.token, 'phone.result', { commandId: cmdBId })).ok).toBe(false);
 
       // 6. phone.result failure path on phoneB: records failed status and redacts secret in error
-      const reportB = await callRpc<{
-        readonly ok: boolean;
-        readonly result: { readonly ok: boolean; readonly error?: string };
-      }>(daemon.url, phoneB.bearerToken, 'phone.result', {
+      const reportB = await callRpc(daemon.url, phoneB.bearerToken, 'phone.result', {
         commandId: cmdBId,
         ok: false,
         error: 'camera denied',
       });
       expect(reportB.ok).toBe(true);
-      expect(reportB.result?.result.ok).toBe(false);
-      expect(reportB.result?.result.error).toBe('camera denied');
 
       // 7. Advance deterministic clock past cmdExpireId TTL (500ms) -> phone.commands.list prunes to 'expired'
       fakeNow += 2_000;
@@ -608,7 +597,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         { status: 'failed' },
       );
       expect(failedList.ok).toBe(true);
-      expect(failedList.result?.commands.map((c) => c.commandId)).toEqual([cmdBId]);
+      expect(failedList.result?.commands.map((c) => [c.commandId, c.error])).toEqual([[cmdBId, 'camera denied']]);
 
       const expiredList = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
         daemon.url,

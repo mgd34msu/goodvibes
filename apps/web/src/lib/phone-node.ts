@@ -1,4 +1,5 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { DeviceAbility, LentDevice, WhyNotDone } from '@goodvibes/contracts';
 import { matchesCurrentSwScope } from './desktop-bridge.ts';
 import {
   getPushOwnerScope,
@@ -12,7 +13,7 @@ import {
 } from './safe-browser.ts';
 import { isPasskeyMissing, unwrapStepUpRawClient } from './step-up-rpc.ts';
 
-export type DeviceCapabilityId = 'camera' | 'screen' | 'location' | 'clipboard' | 'notify';
+export type DeviceCapabilityId = DeviceAbility;
 export type DeviceGrantDecision = 'ask' | 'allow' | 'deny';
 export type ExecutedWorkStatus = 'completed' | 'failed';
 
@@ -22,6 +23,8 @@ export interface PhoneNodeIdentity {
   readonly nodeId: string;
   readonly label: string;
   readonly hostScope?: string | undefined;
+  /** GoodVibes has it in its list of lent devices. In version 4.4.0 and before there was none. */
+  readonly isListed?: boolean | undefined;
 }
 
 export interface PhoneNodeActivity {
@@ -85,6 +88,16 @@ export interface PhoneNodeWorkOutcome {
   readonly error?: string | undefined;
   /** This device did it or tried to. False when it was not allowed, or its time was over. */
   readonly wasTried?: boolean | undefined;
+  /** Why the agent gets nothing of this device. That is no answer, so it needs no passkey. */
+  readonly why?: WhyNotDone | undefined;
+}
+
+/** What the agent asks for and the person decides about on this page. */
+export interface DeviceQuestion {
+  readonly workId: string;
+  readonly capability: DeviceCapabilityId;
+  /** The notification it wants to show. */
+  readonly notification?: string | undefined;
 }
 
 export type PhoneNodeDispatchEventType = 'phone.command' | 'node.dispatch';
@@ -106,7 +119,7 @@ export interface UnsentPhoneAnswer {
   };
 }
 
-const WANTED_FROM_PHONE: Readonly<Record<DeviceCapabilityId, string>> = {
+const WANTED_FROM_DEVICE: Readonly<Record<DeviceCapabilityId, string>> = {
   camera: 'for a picture from its camera',
   screen: 'for a picture of its screen',
   location: 'for its location',
@@ -121,14 +134,40 @@ const NOT_POSSIBLE: Readonly<Record<DeviceCapabilityId, string>> = {
   clipboard: "This browser doesn't let GoodVibes read what was copied.",
   notify: "This browser can't show notifications.",
 };
+const NOT_SHARED = 'The screen was not shared.';
+const NO_CAMERA = 'This device has no camera.';
+const CAMERA_IN_USE = 'The camera could not be started. Another app may be using it.';
+const NO_LOCATION = 'This device could not find out where it is.';
 const NO_PICTURE = "This browser can't make a picture of what the camera or the screen shows.";
+const TOO_LARGE = 'The picture is too large to be sent.';
 const LEFT = 'The device was no longer connected before this could be done.';
 const DONE_BEFORE = 'This was done already before the page was loaded again, and not a second time.';
 export const TOO_LATE = 'This came too late and was not done.';
 export const NOT_ALLOWED = 'This is not allowed on this device.';
 const NOT_CONFIRMED = 'This was not allowed on the device when it asked.';
 
-export const askedOfPhone = (capability: DeviceCapabilityId): string => `The agent asked this phone ${WANTED_FROM_PHONE[capability]}.`;
+const NOT_WAITED_FOR = 'The agent no longer waited for it.';
+
+export const askedOfDevice = (capability: DeviceCapabilityId): string => `The agent asked this device ${WANTED_FROM_DEVICE[capability]}.`;
+
+const nameOf = (err: unknown): unknown => (err && typeof err === 'object' ? Reflect.get(err, 'name') : undefined);
+
+/** Some browsers show the picker for the screen and what was copied only right after a press on the page. */
+function needsPress(capability: DeviceCapabilityId, err: unknown): boolean {
+  const name = nameOf(err);
+  if (capability === 'screen') return name === 'InvalidStateError' || name === 'InvalidAccessError';
+  return capability === 'clipboard' && name === 'NotAllowedError';
+}
+
+/** What went wrong on this device, and why the agent gets nothing where that is already all there is to say. */
+function problemOf(capability: DeviceCapabilityId, err: unknown): { readonly error: string; readonly why?: WhyNotDone | undefined } {
+  const name = nameOf(err);
+  if (name === 'NotAllowedError') return capability === 'screen' ? { error: NOT_SHARED, why: 'notAllowed' } : { error: NOT_POSSIBLE[capability], why: 'notPossible' };
+  if (capability === 'camera' && name === 'NotFoundError') return { error: NO_CAMERA };
+  if (capability === 'camera' && name === 'NotReadableError') return { error: CAMERA_IN_USE };
+  const error = err instanceof Error ? err.message : String(err);
+  return { error, why: error === NOT_POSSIBLE[capability] ? 'notPossible' : undefined };
+}
 
 export interface PhoneNodeDispatchCommand {
   readonly eventType: PhoneNodeDispatchEventType;
@@ -185,7 +224,8 @@ const DEFAULT_CAPTURE_MAX_HEIGHT = 1280;
 const DEFAULT_CAPTURE_MAX_BYTES = 512 * 1024; // 512 KiB
 const DEFAULT_CAMERA_QUALITY = 0.82;
 const DEFAULT_SCREEN_QUALITY = 0.9;
-const DEFAULT_VIDEO_READY_TIMEOUT_MS = 5_000;
+/** A camera that is covered or switched off by the device never gives a picture. One that starts slowly is done long before. */
+const DEFAULT_VIDEO_READY_TIMEOUT_MS = 30_000;
 const MAX_RETAINED_RESULT_STRING_CHARS = 4_096;
 
 export const DEFAULT_DEVICE_GRANTS: DeviceGrants = {
@@ -225,6 +265,7 @@ function parseIdentityJson(raw: string | null, expectedScope: string | null): Ph
       nodeId: parsed.nodeId.trim(),
       label: typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim() : 'Phone',
       ...(storedScope ? { hostScope: storedScope } : expectedScope ? { hostScope: expectedScope } : {}),
+      ...(parsed.isListed === true ? { isListed: true } : {}),
     };
   } catch {
     return null;
@@ -258,6 +299,7 @@ export function savePhoneNodeIdentity(
       nodeId: identity.nodeId,
       label: identity.label,
       ...(scope ? { hostScope: scope } : {}),
+      ...(identity.isListed ? { isListed: true } : {}),
     }),
   );
 }
@@ -516,7 +558,7 @@ async function renderBoundedFrame(
       width,
       height,
       mimeType: preferredMime,
-      captureUnavailableReason: 'Canvas/OffscreenCanvas rendering is unavailable in this environment.',
+      captureUnavailableReason: NO_PICTURE,
     };
   }
   const ctx = canvas.getContext('2d');
@@ -525,7 +567,7 @@ async function renderBoundedFrame(
       width,
       height,
       mimeType: preferredMime,
-      captureUnavailableReason: '2D canvas rendering context is unavailable.',
+      captureUnavailableReason: NO_PICTURE,
     };
   }
 
@@ -536,7 +578,7 @@ async function renderBoundedFrame(
       width,
       height,
       mimeType: preferredMime,
-      captureUnavailableReason: 'Canvas image serialization (toDataURL/convertToBlob) is unavailable.',
+      captureUnavailableReason: NO_PICTURE,
     };
   }
 
@@ -551,17 +593,17 @@ async function renderBoundedFrame(
         if (encoded.byteLength <= maxBytes) break;
       }
     }
-    if (encoded.byteLength > maxBytes && width > 64 && height > 64) {
+    while (encoded.byteLength > maxBytes && width > 64 && height > 64) {
       width = Math.max(32, Math.round(width * 0.5));
       height = Math.max(32, Math.round(height * 0.5));
       canvas.width = width;
       canvas.height = height;
       const scaledCtx = canvas.getContext('2d');
-      if (scaledCtx) {
-        scaledCtx.drawImage(source, 0, 0, width, height);
-        const scaled = await encodeCanvasToDataUrl(canvas, fallbackMime, 0.5);
-        if (scaled) encoded = scaled;
-      }
+      if (!scaledCtx) break;
+      scaledCtx.drawImage(source, 0, 0, width, height);
+      const scaled = await encodeCanvasToDataUrl(canvas, fallbackMime, 0.5);
+      if (!scaled) break;
+      encoded = scaled;
     }
   }
 
@@ -570,7 +612,7 @@ async function renderBoundedFrame(
       width,
       height,
       mimeType: encoded.mimeType,
-      captureUnavailableReason: `Captured frame (${encoded.byteLength} bytes) exceeded maxBytes budget (${maxBytes}).`,
+      captureUnavailableReason: TOO_LARGE,
     };
   }
 
@@ -734,8 +776,8 @@ export function createBrowserCapabilityBindings(): PhoneNodeCapabilityBindings {
             longitude: pos.coords.longitude,
             accuracy: pos.coords.accuracy,
           }),
-          (err) => reject(new Error(err.message || NOT_POSSIBLE.location)),
-          { timeout: 10_000, maximumAge: 30_000 },
+          (err) => reject(new Error(err.code === 1 ? NOT_POSSIBLE.location : NO_LOCATION)),
+          { maximumAge: 30_000 },
         );
       });
     },
@@ -769,10 +811,11 @@ export function createBrowserCapabilityBindings(): PhoneNodeCapabilityBindings {
         : 'GoodVibes';
       const body = typeof params?.body === 'string' ? params.body : undefined;
       const tag = typeof params?.tag === 'string' ? params.tag : undefined;
-      new Notification(title, {
-        ...(body !== undefined ? { body } : {}),
-        ...(tag !== undefined ? { tag } : {}),
-      });
+      const shown = { ...(body !== undefined ? { body } : {}), ...(tag !== undefined ? { tag } : {}) };
+      // On Android a page can't show one itself.
+      const worker = await navigator.serviceWorker?.getRegistration?.();
+      if (worker?.active) await worker.showNotification(title, shown);
+      else new Notification(title, shown);
       return {
         delivered: true,
         title,
@@ -888,6 +931,15 @@ interface ExecutedWork {
   readonly result?: unknown;
   readonly error?: string | undefined;
   readonly wasTried?: boolean | undefined;
+  readonly why?: WhyNotDone | undefined;
+}
+
+/** The request the agent has given up, when an event says that. */
+function givenUpBy(envelope: unknown): string | undefined {
+  const { event = envelope }: { readonly event?: unknown } = envelope && typeof envelope === 'object' ? envelope : {};
+  if (!event || typeof event !== 'object' || Reflect.get(event, 'type') !== 'phone.command.over') return undefined;
+  const id: unknown = Reflect.get(event, 'commandId');
+  return typeof id === 'string' ? id : undefined;
 }
 
 const resultKey = (workId: string): string => `phone_cmd_res_${workId}`;
@@ -900,6 +952,14 @@ const resultKey = (workId: string): string => `phone_cmd_res_${workId}`;
 export class PhoneNodeExecutor {
   private readonly executed = new Map<string, ExecutedWork>();
   private readonly unsent = new Map<string, UnsentPhoneAnswer>();
+  /** Answers GoodVibes has not got yet, whole. They are sent again as soon as it is there. */
+  private readonly undelivered = new Map<string, UnsentPhoneAnswer>();
+  private readonly questions = new Map<string, DeviceQuestion & { readonly decide: (isAllowed: boolean) => void }>();
+  private readonly atWork = new Set<string>();
+  /** The agent gave these up while this device was at work on them. */
+  private readonly givenUp = new Set<string>();
+  /** Looks what is asked of this device, over the connection that is there now. */
+  private lookAgain: (() => void) | undefined;
   private readonly activity: PhoneNodeActivity[] = [];
   private readonly listeners = new Set<() => void>();
   private readonly hostScope: string | null;
@@ -970,9 +1030,12 @@ export class PhoneNodeExecutor {
     return this.executed.size;
   }
 
+  /** Forgets what was asked here, with the answers that are not sent yet. */
   clearExecutedMarkers(): void {
     this.executed.clear();
     this.persistMarkers([]);
+    this.undelivered.clear();
+    this.unsent.clear();
     this.notifyListeners();
   }
 
@@ -1016,22 +1079,77 @@ export class PhoneNodeExecutor {
   /** Asks for the passkey. The answer stays here when the person closes that question. */
   async sendAnswer(client: PhoneNodeDispatchClient, workId: string): Promise<void> {
     const answer = this.unsent.get(workId);
-    if (!answer) return;
-    await client.call(answer.method, answer.result, resultKey(workId));
-    this.unsent.delete(workId);
-    this.notifyListeners();
+    if (!answer || this.atWork.has(workId)) return;
+    this.atWork.add(workId);
+    try {
+      await client.call(answer.method, answer.result, resultKey(workId));
+      this.unsent.delete(workId);
+    } finally {
+      this.atWork.delete(workId);
+      if (this.givenUp.delete(workId)) this.unsent.delete(workId);
+      this.notifyListeners();
+    }
   }
 
-  /** Tells the agent that it doesn't get the answer. Where even that needs the passkey, it hears from the service that none came. */
+  /** Tells the agent that it doesn't get the answer. */
   async dropAnswer(client: PhoneNodeDispatchClient, workId: string): Promise<void> {
     const answer = this.unsent.get(workId);
     if (!answer) return;
-    const error = "The person at the phone didn't send the answer.";
+    const error = 'You did not send the answer.';
     this.unsent.delete(workId);
-    this.recordExecuted(workId, { status: 'failed', error, wasTried: false });
-    this.recordActivity({ at: this.nowFn(), workId, capability: answer.capability, ok: false, detail: 'You did not send the answer.' });
-    const { commandId, deviceId } = answer.result;
-    await unwrapStepUpRawClient(client).call(answer.method, { commandId, ok: false, error, deviceId }, resultKey(workId)).catch(() => {});
+    this.recordExecuted(workId, { status: 'failed', error, wasTried: false, why: 'notSent' });
+    this.recordActivity({ at: this.nowFn(), workId, capability: answer.capability, ok: false, detail: error });
+    // When this doesn't get through, the agent hears it as soon as this device is connected again.
+    await this.decline(unwrapStepUpRawClient(client), answer.result, 'notSent').catch(() => {});
+  }
+
+  /** What the person has to decide now, the oldest first. */
+  getQuestions(): readonly DeviceQuestion[] {
+    return [...this.questions.values()];
+  }
+
+  /** Asks on this page. False also when the agent gives it up or the connection is gone meanwhile. */
+  askOnPage({ workId, capability, params }: Pick<PhoneNodeDispatchCommand, 'workId' | 'capability' | 'params'>): Promise<boolean> {
+    const { title, body } = (capability === 'notify' && extractNotifyParams(params)) || {};
+    return new Promise((resolve) => {
+      this.questions.set(workId, {
+        workId,
+        capability,
+        notification: [title, body].filter(Boolean).join(': ') || undefined,
+        decide: (isAllowed) => {
+          this.questions.delete(workId);
+          resolve(isAllowed);
+          this.notifyListeners();
+        },
+      });
+      this.notifyListeners();
+    });
+  }
+
+  decide(workId: string, isAllowed: boolean): void {
+    this.questions.get(workId)?.decide(isAllowed);
+  }
+
+  private async decline(
+    quiet: PhoneNodeDispatchClient,
+    { commandId, deviceId }: Pick<UnsentPhoneAnswer['result'], 'commandId' | 'deviceId'>,
+    why: WhyNotDone,
+  ): Promise<void> {
+    await quiet.call('phone.decline', { commandId, deviceId, why }, resultKey(commandId));
+  }
+
+  /** The agent waits for this no longer: it has the answer, also from another page of this device, or gave it up. */
+  private giveUp(workId: string): void {
+    this.undelivered.delete(workId);
+    if (this.atWork.has(workId)) {
+      this.givenUp.add(workId);
+      this.decide(workId, false);
+      return;
+    }
+    const unsent = this.unsent.get(workId);
+    if (!unsent) return;
+    this.unsent.delete(workId);
+    this.recordActivity({ at: this.nowFn(), workId, capability: unsent.capability, ok: false, detail: NOT_WAITED_FOR });
   }
 
   /** The agent doesn't wait for these any more. */
@@ -1049,6 +1167,7 @@ export class PhoneNodeExecutor {
     const retainedEntry: ExecutedWork = {
       status: record.status,
       wasTried: record.wasTried,
+      why: record.why,
       ...(retainedResult !== undefined ? { result: retainedResult } : {}),
       ...(record.error !== undefined ? { error: record.error } : {}),
     };
@@ -1072,14 +1191,16 @@ export class PhoneNodeExecutor {
       readonly isCancelled?: (() => boolean) | undefined;
     },
   ): Promise<PhoneNodeWorkOutcome> {
-    if (options?.isCancelled?.()) {
-      return {
-        workId: item.workId,
-        status: 'failed',
-        deduplicated: false,
-        error: LEFT,
-      };
-    }
+    const { workId, capability } = item;
+    const hasLeft = (): boolean => options?.isCancelled?.() === true;
+    const left: PhoneNodeWorkOutcome = { workId, status: 'failed', deduplicated: false, error: LEFT };
+    const notDone = (error: string, { why, wasTried }: { readonly why?: WhyNotDone | undefined; readonly wasTried?: boolean } = {}): PhoneNodeWorkOutcome => {
+      this.recordExecuted(workId, { status: 'failed', error, wasTried, why });
+      this.recordActivity({ at: this.nowFn(), workId, capability, ok: false, detail: error });
+      return { workId, status: 'failed', deduplicated: false, error, wasTried, why };
+    };
+    const isTooLate = (): boolean => item.expiresAtMs !== undefined && this.nowFn() >= item.expiresAtMs;
+    if (hasLeft()) return left;
 
     const existing = this.executed.get(item.workId);
     if (existing) {
@@ -1091,6 +1212,8 @@ export class PhoneNodeExecutor {
         status: existing.status,
         deduplicated: true,
         wasTried: existing.wasTried,
+        // After the page was loaded again only that it was dealt with is known.
+        why: existing.why ?? (existing.result === undefined && existing.error === undefined ? 'gone' : undefined),
         ...(existing.result !== undefined ? { result: existing.result } : {}),
         ...(existing.error
           ? { error: existing.error }
@@ -1100,108 +1223,60 @@ export class PhoneNodeExecutor {
       };
     }
 
-    if (item.expiresAtMs !== undefined && this.nowFn() >= item.expiresAtMs) {
-      const error = TOO_LATE;
-      this.recordExecuted(item.workId, { status: 'failed', error });
-      this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
-      return { workId: item.workId, status: 'failed', deduplicated: false, error };
-    }
+    if (isTooLate()) return notDone(TOO_LATE);
+    const grant = this.grants[capability];
+    if (grant === 'deny') return notDone(NOT_ALLOWED, { why: 'never' });
 
-    const grant = this.grants[item.capability];
-    if (grant === 'deny') {
-      const error = NOT_ALLOWED;
-      this.recordExecuted(item.workId, { status: 'failed', error });
-      this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
-      return { workId: item.workId, status: 'failed', deduplicated: false, error };
+    /** The outcome when it doesn't go on after that. */
+    const ask = async (): Promise<PhoneNodeWorkOutcome | undefined> => {
+      const isAllowed = confirmAsk ? await confirmAsk(capability) : false;
+      if (hasLeft()) return left;
+      if (!isAllowed) return notDone(NOT_CONFIRMED, { why: 'notAllowed' });
+      if (isTooLate()) return notDone(TOO_LATE);
+      return this.grants[capability] === 'deny' ? notDone(NOT_ALLOWED, { why: 'never' }) : undefined;
+    };
+    const isAsked = grant === 'ask' || options?.forceAsk === true;
+    if (isAsked) {
+      const refused = await ask();
+      if (refused) return refused;
     }
+    if (hasLeft()) return left;
 
-    if (grant === 'ask' || options?.forceAsk === true) {
-      const approved = confirmAsk ? await confirmAsk(item.capability) : false;
-      if (options?.isCancelled?.()) {
-        return {
-          workId: item.workId,
-          status: 'failed',
-          deduplicated: false,
-          error: LEFT,
-        };
-      }
-      if (!approved) {
-        const error = NOT_CONFIRMED;
-        this.recordExecuted(item.workId, { status: 'failed', error });
-        this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
-        return { workId: item.workId, status: 'failed', deduplicated: false, error };
-      }
-      if (item.expiresAtMs !== undefined && this.nowFn() >= item.expiresAtMs) {
-        const error = TOO_LATE;
-        this.recordExecuted(item.workId, { status: 'failed', error });
-        this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
-        return { workId: item.workId, status: 'failed', deduplicated: false, error };
-      }
-      if (this.grants[item.capability] === 'deny') {
-        const error = NOT_ALLOWED;
-        this.recordExecuted(item.workId, { status: 'failed', error });
-        this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
-        return { workId: item.workId, status: 'failed', deduplicated: false, error };
-      }
-    }
-
-    if (options?.isCancelled?.()) {
-      return {
-        workId: item.workId,
-        status: 'failed',
-        deduplicated: false,
-        error: LEFT,
-      };
-    }
-
+    let result: unknown;
     try {
-      let result: unknown;
-      if (item.capability === 'clipboard') {
-        if (!this.bindings.readClipboard) throw new Error(NOT_POSSIBLE.clipboard);
-        result = await this.bindings.readClipboard();
-      } else if (item.capability === 'location') {
-        if (!this.bindings.getLocation) throw new Error(NOT_POSSIBLE.location);
-        result = await this.bindings.getLocation();
-      } else if (item.capability === 'camera') {
-        if (!this.bindings.captureCamera) throw new Error(NOT_POSSIBLE.camera);
-        result = await this.bindings.captureCamera(extractMediaCaptureOptions(item.params));
-      } else if (item.capability === 'screen') {
-        if (!this.bindings.captureScreen) throw new Error(NOT_POSSIBLE.screen);
-        result = await this.bindings.captureScreen(extractMediaCaptureOptions(item.params));
-      } else if (item.capability === 'notify') {
-        if (!this.bindings.sendNotification) throw new Error(NOT_POSSIBLE.notify);
-        result = await this.bindings.sendNotification(extractNotifyParams(item.params));
-      } else {
-        throw new Error(`This device doesn't know what "${String(item.capability)}" is.`);
+      try {
+        result = await this.run(item);
+      } catch (err) {
+        if (isAsked || !confirmAsk || !needsPress(capability, err)) throw err;
+        const refused = await ask();
+        if (refused) return refused;
+        result = await this.run(item);
       }
-      this.recordExecuted(item.workId, { status: 'completed', result, wasTried: true });
-      this.recordActivity({
-        at: this.nowFn(),
-        workId: item.workId,
-        capability: item.capability,
-        ok: true,
-        detail: 'Done.',
-      });
-      return { workId: item.workId, status: 'completed', deduplicated: false, result, wasTried: true };
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      this.recordExecuted(item.workId, { status: 'failed', error, wasTried: true });
-      this.recordActivity({
-        at: this.nowFn(),
-        workId: item.workId,
-        capability: item.capability,
-        ok: false,
-        detail: error,
-      });
-      return { workId: item.workId, status: 'failed', deduplicated: false, error, wasTried: true };
+      const { error, why } = problemOf(capability, err);
+      return notDone(error, { why, wasTried: true });
     }
+    this.recordExecuted(workId, { status: 'completed', result, wasTried: true });
+    this.recordActivity({ at: this.nowFn(), workId, capability, ok: true, detail: 'Done.' });
+    return { workId, status: 'completed', deduplicated: false, result, wasTried: true };
+  }
+
+  private async run({ capability, params }: PhoneNodeWorkItem): Promise<unknown> {
+    const { readClipboard, getLocation, captureCamera, captureScreen, sendNotification } = this.bindings;
+    switch (capability) {
+      case 'clipboard': if (readClipboard) return readClipboard(); break;
+      case 'location': if (getLocation) return getLocation(); break;
+      case 'camera': if (captureCamera) return captureCamera(extractMediaCaptureOptions(params)); break;
+      case 'screen': if (captureScreen) return captureScreen(extractMediaCaptureOptions(params)); break;
+      case 'notify': if (sendNotification) return sendNotification(extractNotifyParams(params)); break;
+    }
+    throw new Error(NOT_POSSIBLE[capability]);
   }
 
   private dispatchRawCommand(
     client: PhoneNodeDispatchClient,
     rawEnvelope: unknown,
     opts: Omit<AttachDaemonDispatchOptions, 'executor'> | undefined,
-    inFlight: Set<string>,
     isDetached: () => boolean,
   ): Promise<boolean> {
     if (isDetached()) return Promise.resolve(false);
@@ -1229,27 +1304,19 @@ export class PhoneNodeExecutor {
       }
     }
 
-    if (inFlight.has(parsed.workId) || this.unsent.has(parsed.workId)) {
+    const { workId } = parsed;
+    if (this.atWork.has(workId) || this.unsent.has(workId)) {
       return Promise.resolve(false);
     }
     const quiet = unwrapStepUpRawClient(client);
+    const about = { commandId: workId, deviceId: localNodeId } as const;
 
     const rpcMethod: PhoneNodeResultRpcMethod = opts?.resultRpcMethod
       ?? (parsed.eventType === 'node.dispatch' ? 'device.commandResult' : 'phone.commandResult');
 
     if (!isDeviceCapabilityId(parsed.rawCapability)) {
-      const error = `This device doesn't know what "${String(parsed.rawCapability)}" is.`;
-      inFlight.add(parsed.workId);
-      return quiet.call(
-        rpcMethod,
-        { commandId: parsed.workId, ok: false, error, deviceId: localNodeId },
-        resultKey(parsed.workId),
-      ).then(
-        () => true,
-        () => false,
-      ).finally(() => {
-        inFlight.delete(parsed.workId);
-      });
+      this.atWork.add(workId);
+      return this.decline(quiet, about, 'unknown').then(() => true, () => false).finally(() => this.atWork.delete(workId));
     }
 
     const command: PhoneNodeDispatchCommand = {
@@ -1261,61 +1328,70 @@ export class PhoneNodeExecutor {
       ...(parsed.expiresAtMs !== undefined ? { expiresAtMs: parsed.expiresAtMs } : {}),
     };
 
-    inFlight.add(command.workId);
+    this.atWork.add(workId);
     return (async (): Promise<boolean> => {
       let isAllowedByPress = false;
+      const isOver = (): boolean => isDetached() || this.givenUp.has(workId);
       try {
-        const outcome = await this.executeWork(
-          {
-            workId: command.workId,
-            capability: command.capability,
-            ...(command.params ? { params: command.params } : {}),
-            ...(command.expiresAtMs !== undefined ? { expiresAtMs: command.expiresAtMs } : {}),
-          },
-          opts?.confirmAsk ? async (cap) => {
-            isAllowedByPress = await opts.confirmAsk!(cap, command);
-            return isAllowedByPress;
-          } : undefined,
-          {
-            ...(opts?.requireConsentOnDispatch ? { forceAsk: true } : {}),
-            isCancelled: isDetached,
-          },
-        );
-        if (isDetached()) {
-          return false;
-        }
-        try {
-          opts?.onOutcome?.(outcome, command);
-        } catch {
-          // Observer error never blocks RPC result reporting
-        }
-        if (isDetached()) {
-          return false;
-        }
-        const isDone = outcome.status === 'completed';
-        const result: UnsentPhoneAnswer['result'] = {
-          commandId: outcome.workId,
-          ok: isDone,
-          ...(outcome.result !== undefined ? { output: outcome.result } : {}),
-          ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-          deviceId: localNodeId,
-        };
-        // Browsers let nobody share the screen without a press.
-        const wasPressed = isAllowedByPress || (command.capability === 'screen' && isDone && !outcome.deduplicated);
-        try {
-          await (wasPressed ? client : quiet).call(rpcMethod, result, resultKey(outcome.workId));
-        } catch (err) {
-          if (!outcome.wasTried || !isPasskeyMissing(err)) throw err;
-          this.unsent.set(command.workId, {
-            workId: command.workId,
+        let answer = this.undelivered.get(workId);
+        let wasPressed = false;
+        if (!answer) {
+          const outcome = await this.executeWork(
+            {
+              workId,
+              capability: command.capability,
+              ...(command.params ? { params: command.params } : {}),
+              ...(command.expiresAtMs !== undefined ? { expiresAtMs: command.expiresAtMs } : {}),
+            },
+            opts?.confirmAsk ? async (cap) => {
+              isAllowedByPress = await opts.confirmAsk!(cap, command);
+              return isAllowedByPress;
+            } : undefined,
+            {
+              ...(opts?.requireConsentOnDispatch ? { forceAsk: true } : {}),
+              isCancelled: isOver,
+            },
+          );
+          const isDone = outcome.status === 'completed';
+          answer = {
+            workId,
             capability: command.capability,
             expiresAtMs: command.expiresAtMs,
             method: rpcMethod,
-            result,
-          });
+            result: {
+              commandId: workId,
+              ok: isDone,
+              ...(outcome.result !== undefined ? { output: outcome.result } : {}),
+              ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+              deviceId: localNodeId,
+            },
+          };
+          if (this.givenUp.has(workId)) return false;
+          if (outcome.wasTried && outcome.why === undefined) this.undelivered.set(workId, answer);
+          if (isDetached()) return false;
+          try {
+            opts?.onOutcome?.(outcome, command);
+          } catch {
+            // Observer error never blocks RPC result reporting
+          }
+          if (isDetached()) return false;
+          if (outcome.why !== undefined) {
+            await this.decline(quiet, about, outcome.why);
+            return true;
+          }
+          // Browsers let nobody share the screen without a press.
+          wasPressed = isAllowedByPress || (command.capability === 'screen' && isDone && !outcome.deduplicated);
+        }
+        try {
+          await (wasPressed ? client : quiet).call(rpcMethod, answer.result, resultKey(workId));
+        } catch (err) {
+          if (!this.undelivered.has(workId) || !isPasskeyMissing(err)) throw err;
+          this.undelivered.delete(workId);
+          this.unsent.set(workId, answer);
           this.notifyListeners();
           return false;
         }
+        this.undelivered.delete(workId);
         return true;
       } catch (err) {
         const errorObj = err instanceof Error ? err : new Error(String(err));
@@ -1326,7 +1402,10 @@ export class PhoneNodeExecutor {
         }
         return false;
       } finally {
-        inFlight.delete(command.workId);
+        this.atWork.delete(workId);
+        this.givenUp.delete(workId);
+        // The connection it was asked over is gone. The one that is there now takes it on.
+        if (isDetached()) this.lookAgain?.();
       }
     })();
   }
@@ -1338,7 +1417,6 @@ export class PhoneNodeExecutor {
   async drainPendingCommands(
     client: PhoneNodeDispatchClient,
     opts?: Omit<AttachDaemonDispatchOptions, 'executor'>,
-    inFlight: Set<string> = new Set<string>(),
     isDetached: () => boolean = () => false,
   ): Promise<number> {
     if (isDetached()) return 0;
@@ -1350,18 +1428,19 @@ export class PhoneNodeExecutor {
     const explicit = opts?.nodeId?.trim() || opts?.deviceId?.trim();
     const localNodeId = explicit || loadPhoneNodeIdentity(attachedScope)?.nodeId;
     if (!localNodeId) return 0;
+    const known = [...this.unsent.keys(), ...this.undelivered.keys(), ...this.questions.keys()];
     const res = await client.call<{ readonly commands?: readonly unknown[] }>(
       'phone.pendingCommands',
       { deviceId: localNodeId },
     );
     const commands = Array.isArray(res?.commands) ? res.commands : [];
-    let dispatched = 0;
-    for (const rawCmd of commands) {
-      if (isDetached()) break;
-      const handled = await this.dispatchRawCommand(client, rawCmd, opts, inFlight, isDetached);
-      if (handled) dispatched += 1;
+    if (Array.isArray(res?.commands)) {
+      const wanted = new Set(commands.map((command) => parseDispatchEnvelope(command)?.workId));
+      for (const workId of known) if (!wanted.has(workId)) this.giveUp(workId);
     }
-    return dispatched;
+    // Each may wait for the person, so none of them holds up the others.
+    const handled = await Promise.all(commands.map((command) => this.dispatchRawCommand(client, command, opts, isDetached)));
+    return handled.filter(Boolean).length;
   }
 
   /**
@@ -1375,16 +1454,18 @@ export class PhoneNodeExecutor {
     opts?: Omit<AttachDaemonDispatchOptions, 'executor'>,
   ): () => void {
     let detached = false;
-    const inFlight = new Set<string>();
     const isDetached = (): boolean => detached;
 
     const triggerDrain = (): void => {
       if (detached) return;
-      void this.drainPendingCommands(client, opts, inFlight, isDetached).catch(() => {});
+      void this.drainPendingCommands(client, opts, isDetached).catch(() => {});
     };
+    this.lookAgain = triggerDrain;
 
     const unsubscribe = client.subscribeEvents((rawEnvelope) => {
-      void this.dispatchRawCommand(client, rawEnvelope, opts, inFlight, isDetached);
+      const givenUp = givenUpBy(rawEnvelope);
+      if (givenUp === undefined) void this.dispatchRawCommand(client, rawEnvelope, opts, isDetached);
+      else this.giveUp(givenUp);
     });
 
     if (opts?.drainOnAttach !== false) {
@@ -1492,12 +1573,74 @@ export class PhoneNodeExecutor {
     return () => {
       if (detached) return;
       detached = true;
+      if (this.lookAgain === triggerDrain) this.lookAgain = undefined;
+      for (const workId of this.questions.keys()) this.decide(workId, false);
       unsubscribe();
       for (const cleanup of cleanups) {
         try { cleanup(); } catch { /* ignore */ }
       }
     };
   }
+}
+
+/** The page hears by this that the device it is open on was lent to the agent or taken back. */
+export const LENDING_CHANGED = 'goodvibes:phone-node-changed';
+
+type KeptWithoutScope = { readonly allowLegacyDefault?: boolean | undefined };
+
+/** The lent device this page is open on, as GoodVibes has it in its list. */
+export const lentDeviceOf = ({ nodeId, label }: PhoneNodeIdentity, grants: DeviceGrants): LentDevice => ({
+  deviceId: nodeId, name: label, never: DEVICE_CAPABILITIES.filter((ability) => grants[ability] === 'deny'),
+});
+
+/** Nothing of the lending stays in this browser. */
+export function endLendingHere(client: GoodVibesClient | null, executor: PhoneNodeExecutor, kept: KeptWithoutScope): void {
+  executor.clearExecutedMarkers();
+  executor.resetGrants(kept);
+  clearPhoneNodeIdentity(client, kept);
+  window.dispatchEvent(new CustomEvent(LENDING_CHANGED));
+}
+
+async function matchLentList(client: GoodVibesClient, executor: PhoneNodeExecutor, kept: KeptWithoutScope, onTakenBack: () => void): Promise<void> {
+  if (!loadPhoneNodeIdentity(client, kept)) return;
+  const quiet = unwrapStepUpRawClient(client);
+  const { devices, deviceId } = await quiet.call<{ readonly devices: readonly LentDevice[]; readonly deviceId?: string }>('phone.lent', {});
+  const lent = loadPhoneNodeIdentity(client, kept);
+  if (!lent) return;
+  const isListed = devices.some((device) => device.deviceId === lent.nodeId);
+  if (lent.isListed && !isListed) {
+    endLendingHere(client, executor, kept);
+    onTakenBack();
+    return;
+  }
+  const now = { ...lent, nodeId: isListed ? lent.nodeId : deviceId ?? lent.nodeId, isListed: true };
+  await quiet.call('phone.lend', lentDeviceOf(now, executor.getGrants()));
+  const { nodeId, label } = loadPhoneNodeIdentity(client, kept) ?? {};
+  // Changed on the page meanwhile, which told it itself.
+  if (nodeId !== lent.nodeId || label !== lent.label) return;
+  savePhoneNodeIdentity(now, client);
+  if (now.nodeId !== lent.nodeId) window.dispatchEvent(new CustomEvent(LENDING_CHANGED));
+}
+
+/**
+ * Keeps this browser and GoodVibes' list of lent devices together while they are connected. A device lent in an earlier
+ * version puts itself on the list, and one that was taken back somewhere else stops here too.
+ */
+export function followLentList(client: GoodVibesClient, executor: PhoneNodeExecutor, kept: KeptWithoutScope, onTakenBack: () => void): () => void {
+  let isOver = false;
+  let last = Promise.resolve();
+  const match = (): void => {
+    // What fails now, for the lack of a connection, is done with the next one.
+    last = last.then(() => (isOver ? undefined : matchLentList(client, executor, kept, onTakenBack))).catch(() => {});
+  };
+  match();
+  const off = client.subscribeEvents(({ event }) => {
+    if (event.type === 'list.updated' && event.list === 'devices') match();
+  });
+  return () => {
+    isOver = true;
+    off();
+  };
 }
 
 const sharedPhoneNodeExecutors = new Map<string, PhoneNodeExecutor>();

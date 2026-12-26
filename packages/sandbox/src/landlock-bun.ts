@@ -46,7 +46,7 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, shared, names] = [(1 << 13) - 1];
+let [every, shared, names, takenAt] = [(1 << 13) - 1];
 const [rules, held, outer, pools] = [[], [], [], []];
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
@@ -62,6 +62,7 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   else if (kind === "above") outer.push([value, ""]);
   else if (kind === "instead") outer.at(-1)[1] = value;
   else if (kind === "names") names = value;
+  else if (kind === "taken") takenAt = value;
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0);
   else if (kind === "set") env.set(value.slice(0, value.indexOf("=")), value.slice(value.indexOf("=") + 1));
@@ -360,7 +361,7 @@ const lookWhere = () => { folderAt = new Map([...known.values()].map((f) => [rea
 const isNew = ({ second, part }) => second === 0n || second > began[0] || second === began[0] && part >= began[1];
 // A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
 // and is looked after as well.
-const adopt = (path) => {
+const adopt = (path, isChanged = false) => {
   let above = path ?? "";
   for (let cut; (cut = above.lastIndexOf("/")) > 0;) {
     const top = above;
@@ -370,7 +371,9 @@ const adopt = (path) => {
     if (!f.isNew) {
       const name = top.slice(cut + 1);
       const its = f.never.has(name) ? null : idOf(top);
-      if (!its || given.has(its.id) || !isNew(its) || !isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) return;
+      if (!its || given.has(its.id)) return;
+      if (!isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) { if (isChanged) tellTaken(f, name); return; }
+      if (!isNew(its)) return;
     }
     lookAfter(openExactly(path), { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true });
     return folderAt.get(path);
@@ -403,7 +406,7 @@ const placeIn = (folder, path) => {
   const [above, name] = cutPath(folder, path) ?? [];
   const dir = above === undefined ? null : openFolder(above);
   const s = dir ? stat(dir) : null;
-  const f = s ? known.get(folderKey(s)) ?? adopt(readlink(dir)) : undefined;
+  const f = s ? known.get(folderKey(s)) ?? adopt(readlink(dir), true) : undefined;
   return f ? { f, name, dir, closed: f.never.get(name) } : null;
 };
 const placeOf = (folder, at) => { const path = textAt(at); return path === null ? null : placeIn(folder, path); };
@@ -436,6 +439,25 @@ const isOwn = ({ f, name, dir }) => {
   // Another command of the session may have made it.
   if (f.own.get(name) !== id) readNames();
   return f.own.get(name) === id;
+};
+
+// Whether there is something of that name already.
+const isThere = (found) => {
+  if (!lstat(found.dir + "/" + found.name)) return false;
+  if (!isOwn(found)) tellTaken(found.f, found.name);
+  return true;
+};
+// Another session or program has something of that name. The kernel doesn't say more than "Permission denied", so GoodVibes
+// says it with what the command has said.
+const toldTaken = new Set();
+const tellTaken = (f, name) => {
+  if (!f.own || takenAt === undefined || toldTaken.has(name) || toldTaken.size > 20) return;
+  toldTaken.add(name);
+  // Everybody shares these, and the project can lie in there too.
+  if (/^\.[\w-]+-unix$/.test(name) || mayWrite(f.path + "/" + name)) return;
+  const out = call("open", takenAt, 0o2002101, 0o600);
+  const line = Buffer.from(written(name) + "\n", "latin1");
+  if (out >= 0) { call("write", out, line, line.length); call("close", out); }
 };
 
 // Gives a folder or a pipe from the store its name. 17 if there is one of that name, and undefined if there is nothing to
@@ -577,14 +599,17 @@ const placeOfOpen = (open, isChanged) => {
   const real = readlink("/proc/self/fd/" + open) ?? "";
   const cut = real.lastIndexOf("/");
   const above = real.slice(0, Math.max(cut, 0));
-  const f = folderAt.get(above) ?? adopt(above);
+  const f = folderAt.get(above) ?? adopt(above, isChanged);
   const name = real.slice(cut + 1);
   // Everything in some of them can be read anyway.
   if (!f || f.never.has(name) || !isChanged && !f.isUnread && !f.own) return null;
   // A deleted one has another path than the one it had.
   const found = { f, name, dir: "/proc/self/fd/" + f.open };
   const id = idOf(open)?.id;
-  return id !== undefined && idOf(found.dir + "/" + name)?.id === id && isOwn(found) ? found : null;
+  if (id === undefined || idOf(found.dir + "/" + name)?.id !== id) return null;
+  if (isOwn(found)) return found;
+  if (isChanged) tellTaken(f, name);
+  return null;
 };
 
 // What the command has made there has no rights of its own, and neither has what another one has made since it began. And
@@ -604,7 +629,7 @@ const openHere = (id, folder, at, flags) => {
     const f = folders.has(which) ? { isUnread: true } : known.get(which) ?? adopt(readlink(path));
     if (!f?.isUnread && !f?.own) return;
     path = folders.get(which) || path;
-  } else if (!s.isFile || !placeOfOpen(open, flags & 3)) return;
+  } else if (!s.isFile || !placeOfOpen(open, Boolean(flags & 3))) return;
   const shown = call("openat", -100, path, flags & ~(n.nofollow | 0o100) | 0x80000, 0);
   return shown < 0 ? error : handOver(id, shown, flags);
 };
@@ -621,7 +646,7 @@ const createFile = (id, folder, at, flags, mode) => {
     if (!found) break;
     if (found.closed) return;
     const path = found.dir + "/" + found.name;
-    if (lstat(path)) {
+    if (flags & 0o200 ? isThere(found) : lstat(path)) {
       if (flags & 0o200) return 17;
       break;
     }
@@ -718,7 +743,7 @@ const makeFolder = (folder, at, mode) => {
   if (!found || found.closed === true) return;
   const { f, name, dir, closed } = found;
   const [path, umask] = [dir + "/" + name, umaskOf()];
-  if (lstat(path)) return 17;
+  if (isThere(found)) return 17;
   const next = closed ? held.find((one) => one.path === f.path + "/" + name) : undefined;
   if (closed && !next) return;
   const taken = closed ? undefined : take("d", mode & 0o7777 & ~umask, found);
@@ -737,7 +762,7 @@ const remove = (folder, at, flags) => {
   if (!found) return;
   const isIts = isOwn(found);
   if (isIts === undefined) return 2;
-  if (!isIts) return;
+  if (!isIts) return tellTaken(found.f, found.name);
   const path = found.dir + "/" + found.name;
   if (!(flags & 0x200)) {
     const aside = putAside(path);
@@ -767,6 +792,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   }
   const [isIts, isItsTo] = [isOwn(from), isOwn(to)];
   if (isIts === undefined) return 2;
+  if (isItsTo === false) tellTaken(to.f, to.name);
   if (!isIts || isItsTo === false) return;
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
@@ -802,7 +828,7 @@ const makeLink = (folder, at, toFolder, toAt, flags) => {
   const isIts = isOwn(from);
   if (isIts === undefined) return 2;
   if (!isIts || flags & 0x400 && lstat(path)?.isLink) return;
-  if (lstat(pathTo)) return 17;
+  if (isThere(to)) return 17;
   if (!claim(to.f, to.name, idOf(path)?.id)) return 5;
   return does("link", path, pathTo) ? 0 : error;
 };
@@ -811,6 +837,7 @@ const makePointer = (textIsAt, folder, at) => {
   const found = allowed(folder, at);
   const text = found ? textAt(textIsAt) : null;
   if (text === null) return;
+  if (isThere(found)) return 17;
   const path = found.dir + "/" + found.name;
   if (!does("symlink", text, path)) return error;
   if (found.f.own) claim(found.f, found.name, idOf(path)?.id);
@@ -823,7 +850,7 @@ const makeNode = (folder, at, whole) => {
   const found = letter ? allowed(folder, at) : null;
   if (!found) return;
   const path = found.dir + "/" + found.name;
-  if (lstat(path)) return 17;
+  if (isThere(found)) return 17;
   const mode = whole & 0o7777 & ~umaskOf();
   const taken = letter === "p" ? take(letter, mode, found) : undefined;
   if (taken !== undefined) return taken;
@@ -853,7 +880,7 @@ const atSocket = (isBind, number, at, length) => {
   const found = placeIn(0xffffff9cn, path);
   if (!found || found.closed) return;
   const { f, name, dir } = found;
-  if (lstat(dir + "/" + name)) return 98;
+  if (isThere(found)) return 98;
   const seen = readlink(dir) + "/" + name;
   if (seen.length > 107) return;
   const whose = call("pidfd_open", Number(/^Tgid:\s*(\d+)/m.exec(readText("/proc/" + asker + "/status") ?? "")?.[1] ?? 0), 0);

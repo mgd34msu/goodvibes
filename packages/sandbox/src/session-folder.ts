@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, type Dirent } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
 import { chmod, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Mount } from './mounts.ts';
@@ -52,11 +52,13 @@ export function shareSessionFolder(sessionId: string, agentSessionId: string, da
 /**
  * What the commands of a session have in the real `/tmp`, under Landlock: nothing can take its place there. `names` is the
  * list of what they have made in it. `pool` and `poolInTmp` are where the helper for Landlock keeps what they make next.
- * `above` is for `showWay`.
+ * `taken` is for one command: the names it wanted to use there and couldn't, because something of another session or
+ * program has them. `above` is for `showWay`.
  */
 export interface SharedTmp {
   readonly path: string;
   readonly names: string;
+  readonly taken: string;
   readonly pool: string;
   readonly poolInTmp: string | null;
   readonly above: string;
@@ -65,15 +67,33 @@ export interface SharedTmp {
 const TMP = '/tmp';
 const NS = 1_000_000_000n;
 
+/** A name from one of the helper's lists. */
+const unescaped = (name: string): string => name.replace(/\\(.)/g, (_, char: string) => (char === 'n' ? '\n' : char));
+
 const diskOf = (path: string): number | null => statSync(path, { throwIfNoEntry: false })?.dev ?? null;
 
 export const sharedTmp = (folder: string): SharedTmp => ({
   path: TMP,
   names: join(folder, 'tmp-names'),
+  taken: join(folder, `taken-${randomUUID()}`),
   pool: join(folder, 'new'),
   poolInTmp: diskOf(folder) === diskOf(TMP) ? null : join(TMP, `.goodvibes-${process.getuid?.() ?? 0}`),
   above: join(folder, 'above'),
 });
+
+/** What to say with the output of a command that wanted to use names in `/tmp` which something else has. */
+export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
+  let text: string;
+  try {
+    text = readFileSync(taken, 'utf8');
+    unlinkSync(taken);
+  } catch {
+    return [];
+  }
+  const names = text.split('\n').filter(Boolean).map((name) => join(path, unescaped(name)));
+  const [is, it] = names.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
+  return [`${names.join(', ')} ${is} to another session or program, so this command could not use ${it}. $TMPDIR is a folder of this session's own, and other names in ${path} work too.`];
+}
 
 /**
  * For a project that lies in a closed folder: makes folders in `above` that look like the ones on the way to it, with nothing
@@ -120,7 +140,7 @@ async function removeFromTmp(folder: string): Promise<void> {
   for (const line of new Set(lines)) {
     const [, id, name] = /^(\S+) (.+)$/.exec(line) ?? [];
     if (!id || !name) continue;
-    const path = join(TMP, name.replace(/\\(.)/g, (_, char: string) => (char === 'n' ? '\n' : char)));
+    const path = join(TMP, unescaped(name));
     const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (st && dirname(path) === TMP && `${st.ino}.${st.birthtimeNs / NS}.${st.birthtimeNs % NS}` === id) await removeWithContents(path);
   }

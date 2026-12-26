@@ -18,7 +18,8 @@ import { callsForLandlock } from './mounts.ts';
  *   as a whole either, so it is opened for the command when that wants to list it. `later`: a folder that is missing and will
  *   hold something closed. It can be made, and is `held` then.
  * - `shared`: a folder that belongs to nobody. What the commands of the session have made there is theirs, by the number
- *   and the time of birth of each thing, as `names` lists them. Everything else is closed.
+ *   and the time of birth of each thing, as `names` lists them. Everything else is closed. Names that the command wanted
+ *   to use and that are taken are written to `taken`.
  *
  * Every other call goes on as if nobody had looked, and Landlock decides. So nothing closed depends on this process.
  *
@@ -39,7 +40,7 @@ export const PERL_LANDLOCK = String.raw`
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = split / /, $_, 2;
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
@@ -51,6 +52,7 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'above') { push @above, [$value, ''] }
   elsif ($kind eq 'instead') { $above[-1][1] = $value }
   elsif ($kind eq 'names') { $names = $value }
+  elsif ($kind eq 'taken') { $taken = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') { $rights |= 1 << 13 if $value >= 2; $rights |= 1 << 14 if $value >= 3 }
   elsif ($kind eq 'set') { my ($name, $text) = split /=/, $value, 2; $ENV{$name} = $text }
@@ -458,7 +460,7 @@ sub is_new {
 # A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
 # and is looked after as well.
 sub adopt {
-  my ($path) = @_;
+  my ($path, $changes) = @_;
   my $above = $path;
   while ((my $cut = rindex $above, '/') > 0) {
     my $top = $above;
@@ -468,7 +470,9 @@ sub adopt {
       my $name = substr $top, $cut + 1;
       return if $f->{never}{$name};
       my $id = id_of($top) // return;
-      return if $given{$id} || !is_new($id) || !is_own($f, $name, "/proc/self/fd/$f->{open}");
+      return if $given{$id};
+      if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name) if $changes; return }
+      return if !is_new($id);
     }
     look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
     return $folder_at{$path};
@@ -512,7 +516,7 @@ sub place_in {
   push @opened, $dir;
   $dir = "/proc/self/fd/$dir";
   my @s = stat $dir or return;
-  my $f = $known{"$s[0] $s[1]"} || adopt(readlink($dir) // '') && $known{"$s[0] $s[1]"} or return;
+  my $f = $known{"$s[0] $s[1]"} || adopt(readlink($dir) // '', 1) && $known{"$s[0] $s[1]"} or return;
   return ($f, $name, $dir, $f->{never}{$name});
 }
 sub allowed { my ($f, $name, $dir, $is_closed) = place_of(@_); return $f && !$is_closed ? ($f, $name, $dir) : () }
@@ -555,6 +559,26 @@ sub is_own {
   # Another command of the session may have made it.
   read_names() if ($f->{own}{$name} // '') ne $id;
   return ($f->{own}{$name} // '') eq $id ? 1 : 0;
+}
+
+# Whether there is something of that name already.
+sub is_there {
+  my ($f, $name, $dir) = @_;
+  lstat "$dir/$name" or return 0;
+  tell_taken($f, $name) unless is_own($f, $name, $dir);
+  return 1;
+}
+# Another session or program has something of that name. The kernel doesn't say more than "Permission denied", so GoodVibes
+# says it with what the command has said.
+my %told_taken;
+sub tell_taken {
+  my ($f, $name) = @_;
+  return if !$f->{own} || !defined $taken || $told_taken{$name}++ || keys %told_taken > 20;
+  # Everybody shares these, and the project can lie in there too.
+  return if $name =~ /\A\.[\w-]+-unix\z/ || may_write("$f->{path}/$name");
+  $name =~ s/([\\\n])/$1 eq "\n" ? '\\n' : '\\\\'/ge;
+  open my $out, '>>', $taken or return;
+  print $out "$name\n";
 }
 
 # Gives a folder or a pipe from the store its name. 17 if there is one of that name, and nothing if there is nothing to take.
@@ -695,15 +719,17 @@ sub place_of_open {
   my $real = readlink("/proc/self/fd/$open") // return;
   my $cut = rindex $real, '/';
   my $above = substr $real, 0, $cut;
-  my $f = $folder_at{$above} || adopt($above) or return;
+  my $f = $folder_at{$above} || adopt($above, $changes) or return;
   my $name = substr $real, $cut + 1;
   # Everything in some of them can be read anyway.
   return if $f->{never}{$name} || !$changes && !$f->{unread} && !$f->{own};
   # A deleted one has another path than the one it had.
   my $dir = "/proc/self/fd/$f->{open}";
   my $is = id_of($open) // return;
-  return if $is ne (id_of("$dir/$name") // '') || !is_own($f, $name, $dir);
-  return ($f, $name, $dir);
+  return if $is ne (id_of("$dir/$name") // '');
+  return ($f, $name, $dir) if is_own($f, $name, $dir);
+  tell_taken($f, $name) if $changes;
+  return;
 }
 
 # What the command has made there has no rights of its own, and neither has what another one has made since it began. And
@@ -747,7 +773,7 @@ sub make_file {
     my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or last;
     return if $is_closed;
     my $path = "$dir/$name";
-    if (lstat $path) { return 17 if $flags & 0200; last }
+    if ($flags & 0200 ? is_there($f, $name, $dir) : lstat $path) { return 17 if $flags & 0200; last }
     my $was = umask umask_of();
     my $open = syscall($n{openat}, -100, $path, $flags | 0200 | $n{nofollow} | 0x80000, ($mode || 0) + 0);
     my $error = $open < 0 ? $! + 0 : 0;
@@ -860,7 +886,7 @@ sub make_folder {
   my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or return;
   return if ($is_closed || 0) == 1;
   my ($path, $umask, $error, $next) = ("$dir/$name", umask_of());
-  return 17 if lstat $path;
+  return 17 if is_there($f, $name, $dir);
   if ($is_closed) { ($next) = grep { $_->{path} eq "$f->{path}/$name" } @held; return unless $next }
   else { $error = take('d', $mode & 07777 & ~$umask, $f, $name, $dir) }
   return $error if defined $error;
@@ -887,7 +913,7 @@ sub remove {
   my ($f, $name, $dir) = allowed($folder, $at) or return;
   my $is_own = is_own($f, $name, $dir);
   return 2 unless defined $is_own;
-  return unless $is_own;
+  if (!$is_own) { tell_taken($f, $name); return }
   my $path = "$dir/$name";
   my @s = lstat $path;
   if ($flags & 0x200) {
@@ -925,6 +951,7 @@ sub move {
   }
   my ($is_own, $is_own_to) = (is_own($f, $from, $dir), is_own($g, $to, $to_dir));
   return 2 unless defined $is_own;
+  tell_taken($g, $to) if defined $is_own_to && !$is_own_to;
   return if !$is_own || defined $is_own_to && !$is_own_to;
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
   claim($g, $to, id_of($path)) or return 5 if $g->{own};
@@ -962,7 +989,7 @@ sub make_link {
   my $is_own = is_own($f, $from, $dir);
   return 2 unless defined $is_own;
   return if !$is_own || $flags & 0x400 && -l $path;
-  return 17 if lstat $path_to;
+  return 17 if is_there($g, $to, $to_dir);
   claim($g, $to, id_of($path)) or return 5;
   return link($path, $path_to) ? 0 : $! + 0;
 }
@@ -972,6 +999,7 @@ sub make_pointer {
   my ($f, $name, $dir) = allowed($folder, $at) or return;
   my $text = path_at($text_at);
   return unless defined $text;
+  return 17 if is_there($f, $name, $dir);
   my $path = "$dir/$name";
   symlink $text, $path or return $! + 0;
   claim($f, $name, id_of($path)) if $f->{own};
@@ -984,7 +1012,7 @@ sub make_node {
   my $letter = $kind == 0010000 ? 'p' : $kind == 0 || $kind == 0100000 ? 'f' : return;
   my ($f, $name, $dir) = allowed($folder, $at) or return;
   my $path = "$dir/$name";
-  return 17 if lstat $path;
+  return 17 if is_there($f, $name, $dir);
   $mode &= 07777 & ~umask_of();
   my $error = $letter eq 'p' ? take($letter, $mode, $f, $name, $dir) : undef;
   return $error if defined $error;
@@ -1019,7 +1047,7 @@ sub at_socket {
   }
   my ($f, $name, $dir) = place_in(0xffffff9c, $path) or return;
   return if $f->{never}{$name};
-  return 98 if lstat "$dir/$name";
+  return 98 if is_there($f, $name, $dir);
   my $seen = readlink($dir) . "/$name";
   return if length $seen > 107;
   open my $status, '<', "/proc/$asker/status" or return;
@@ -1046,7 +1074,7 @@ sub at_socket {
  * command's temporary files go.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'never' | 'later' | 'shared' | 'names' | 'pool' | 'brief' | 'set' | 'first' | 'tmpdir',
+  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'first' | 'tmpdir',
   value: string,
 ];
 

@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { removeTreeSync } from './fs-safety.ts';
@@ -709,6 +709,33 @@ export function assertNotForbiddenSystemCwd(
     }
   }
   return realNorm;
+}
+
+/** For a path that was a real one when it was checked. */
+export const leadsElsewhere = (path: string): Error =>
+  Object.assign(new Error(`"${path}" leads somewhere else by now: there is a link in its way that was not there before`), { code: 'ELOOP' });
+
+/** When the folder to start a program in is missing, the system only says that something is, and names the program. */
+export function assertIsFolder(path: string): void {
+  let st: Stats | undefined;
+  try {
+    st = statSync(path);
+  } catch (err) {
+    const code = err instanceof Error && 'code' in err ? err.code : '';
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return;
+  }
+  if (st?.isDirectory()) return;
+  throw new Error(st ? `"${path}" isn't a folder, so nothing can be started in it.` : `The folder "${path}" isn't there, so nothing can be started in it.`);
+}
+
+/** Starts a program in a folder that may have been deleted since it was looked at. */
+export function startIn<T>(folder: string, start: () => T): T {
+  try {
+    return start();
+  } catch (err) {
+    assertIsFolder(folder);
+    throw err;
+  }
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   buildSanitizedEnv,
   type ContainmentResourceLimits,
   type SandboxBackend,
+  startIn,
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
 import {
@@ -625,6 +626,7 @@ export class PtyManager {
     // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock/windows-appcontainer/windows-job) is available.
     const wrapped = wrapContainedCommand(command, {
       cwd,
+      isCheckedCwd: true,
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
       isolateNetwork,
@@ -668,7 +670,7 @@ export class PtyManager {
       const wrappedPipe = wrapPipeFallbackWithSetsid(spawnArgv, wrapped.sandboxedWithBwrap);
       const startPipe = () => {
         try {
-          return Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+          return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
         } catch (err) {
           wrapped.release?.();
           throw err;

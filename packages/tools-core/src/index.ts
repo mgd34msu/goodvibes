@@ -33,6 +33,7 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  startIn,
   temporaryPath,
   thoseInPlace,
   TO_READ,
@@ -2473,6 +2474,7 @@ export function createBuiltinCoreTools(options?: {
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
+          isCheckedCwd: true,
           useBubblewrap: containment.useSandbox,
           ...(bgBinds.extraRwBinds.length > 0 ? { extraRwBinds: bgBinds.extraRwBinds } : {}),
           ...(bgBinds.extraRoBinds.length > 0 ? { extraRoBinds: bgBinds.extraRoBinds } : {}),
@@ -2485,14 +2487,14 @@ export function createBuiltinCoreTools(options?: {
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
-        proc = Bun.spawn([...wrapped.cmd], {
+        proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
           detached: true,
-        });
+        }));
       } catch (err) {
         release?.();
         if (err instanceof ContainmentUnavailableError) {

@@ -243,19 +243,23 @@ sub wait_for_command {
   close $tell_done;
   syscall($n{close}, $changes);
   my ($ended, $which, $number) = (syscall($n{signalfd4}, -1, $signals, 8, 0x80000), "\0" x 128);
-  my ($poll, $command) = (pack('l s s l s s', $ended, 1, 0, fileno $done, 1, 0), 0);
+  my ($poll, $command, $early) = (pack('l s s l s s', $ended, 1, 0, fileno $done, 1, 0), 0, 0);
   while (1) {
     next if syscall($n{ppoll}, $poll, 2, 0, 0, 0) <= 0;
     my (undef, undef, $signal, undef, undef, $has_said) = unpack 'l s s l s s', $poll;
+    # First, since it can have come before the command was there.
+    if ($signal && syscall($n{read}, $ended, $which, 128) == 128) {
+      # What the terminal or GoodVibes sends to the whole group, the command gets by itself, once it is there.
+      my ($kind, undef, $from, $sender) = unpack 'L l l L', $which;
+      if ($kind == 17) {}
+      elsif (!$command) { $early = $kind }
+      elsif ($from <= 0 && $sender != getppid) { kill $kind, $command }
+    }
     if ($has_said) {
       (sysread($done, $number, 4) || 0) == 4 or syscall($n{exit_group}, 126);
       syscall($n{exit_group}, unpack 'l', $number) if $command;
       $command = unpack 'l', $number;
-    }
-    if ($signal && syscall($n{read}, $ended, $which, 128) == 128) {
-      # What the terminal or GoodVibes sends to the whole group, the command gets by itself.
-      my ($kind, undef, $from, $sender) = unpack 'L l l L', $which;
-      kill $kind, $command if $command && $kind != 17 && $from <= 0 && $sender != getppid;
+      kill $early, $command if $early;
     }
   }
 }

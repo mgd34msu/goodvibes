@@ -14,8 +14,10 @@ import {
   runningHookText,
   takesTime,
   type HookDraft,
+  type HooksThatCannotRun,
   type ListedHook,
   type RunningHook,
+  type RunningHooksAnswer,
 } from '@goodvibes/contracts/hook-runs';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
@@ -23,15 +25,19 @@ import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
-/** The hooks that run right now, those of plugins too, each with a way to stop it. Nothing while there is none. */
+/** The hooks that run right now, those of plugins too, each with a way to stop it, and those of plugins that can't run. Nothing while there is none. */
 export function RunningHooks({ client, isConnected, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly onNotify: Notify;
 }) {
   const [hooks, setHooks] = useState<readonly RunningHook[]>([]);
+  const [cannotRun, setCannotRun] = useState<readonly HooksThatCannotRun[]>([]);
   const [now, setNow] = useState(Date.now);
-  const { run } = useClientCalls(client, onNotify, () => setHooks([]));
+  const { run } = useClientCalls(client, onNotify, () => {
+    setHooks([]);
+    setCannotRun([]);
+  });
   const { readings, read, note } = useReadings(client);
   const show = (next: readonly RunningHook[]): void => {
     setNow(Date.now());
@@ -45,6 +51,7 @@ export function RunningHooks({ client, isConnected, onNotify }: {
         show(next);
         note('running');
       },
+      onCannotRun: setCannotRun,
       onProblem: (err) => note('running', err),
     });
   }, [client, isConnected]);
@@ -60,26 +67,43 @@ export function RunningHooks({ client, isConnected, onNotify }: {
     <ReadingLine
       reading={reading}
       what="The hooks that run now"
-      onLoad={() => void read<{ readonly hooks: readonly RunningHook[] }>('running', 'hooks.running', {}, (answer) => show(answer.hooks), { isByPerson: true })}
+      onLoad={() => void read<RunningHooksAnswer>('running', 'hooks.running', {}, (answer) => {
+        show(answer.hooks);
+        setCannotRun(answer.cannotRun ?? []);
+      }, { isByPerson: true })}
     />
   );
-  if (!isAnyRunning) return line;
   return (
-    <div className="gv-card">
-      <strong>Running now ({hooks.length})</strong>
-      {line}
-      {hooks.map((hook) => (
-        <div key={hook.id} className="gv-row-between">
-          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            <strong>{hook.name}</strong>
-            <div className="gv-muted" style={{ fontSize: 12 }}>{runningHookText(hook, now)}</div>
-          </div>
-          <button type="button" className="gv-btn" aria-label={`Stop hook ${hook.name}`} onClick={() => void run((c) => c.call('hooks.stop', { id: hook.id }))}>
-            Stop
-          </button>
+    <>
+      {!isAnyRunning ? line : (
+        <div className="gv-card">
+          <strong>Running now ({hooks.length})</strong>
+          {line}
+          {hooks.map((hook) => (
+            <div key={hook.id} className="gv-row-between">
+              <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                <strong>{hook.name}</strong>
+                <div className="gv-muted" style={{ fontSize: 12 }}>{runningHookText(hook, now)}</div>
+              </div>
+              <button type="button" className="gv-btn" aria-label={`Stop hook ${hook.name}`} onClick={() => void run((c) => c.call('hooks.stop', { id: hook.id }))}>
+                Stop
+              </button>
+            </div>
+          ))}
         </div>
-      ))}
-    </div>
+      )}
+      {cannotRun.length > 0 && (
+        <div className="gv-card">
+          <strong>Hooks of plugins that do not run</strong>
+          {cannotRun.map(({ name, why }) => (
+            <div key={name} style={{ overflowWrap: 'anywhere' }}>
+              <strong>{name}</strong>
+              <div className="gv-muted" style={{ fontSize: 12 }}>{why}</div>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 

@@ -28,6 +28,7 @@ import { finishSwaps } from './bundle-swap.ts';
 import { listInstalledBundles, validateBundleManifest, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
+import { whyHookCommandsDoNotRun } from './hook-commands.ts';
 import { UNLOADED } from './not-running.ts';
 import type {
   ActivePluginRecord,
@@ -418,11 +419,24 @@ export class PluginRuntimeHost {
    * Structured per-bundle runtime status sorted deterministically by name.
    */
   getStatus(): readonly PluginRuntimeStatus[] {
+    const withCommands = this.withHookCommands();
+    const why = this.callbacks.runHookCommand || withCommands.size === 0 ? undefined : whyHookCommandsDoNotRun();
     const combined: PluginRuntimeStatus[] = [
       ...this.statuses.values(),
       ...this.bundleLoader.getStatuses().map(mapBundleStatusToPluginStatus),
-    ];
+    ].map((status) => (
+      why !== undefined && status.state === 'active' && withCommands.has(`${status.kind}:${status.id}`) ? { ...status, reason: why } : status
+    ));
     return combined.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** What has a hook that runs a command, each by its kind and name. */
+  private withHookCommands(): ReadonlySet<string> {
+    const hasOne = ({ hooks }: { readonly hooks: readonly { readonly type: string }[] }): boolean => hooks.some(({ type }) => type === 'command');
+    return new Set([
+      ...[...this.activePlugins.values()].filter(hasOne).map(({ id }) => `plugin:${id}`),
+      ...this.bundleLoader.listHookPackBundles().filter(hasOne).map(({ id }) => `hook-pack:${id}`),
+    ]);
   }
 
   listTools(): readonly PluginRuntimeToolRegistration[] {

@@ -424,6 +424,8 @@ export interface ResourceInspectorItem {
   readonly hook?: ListedHook | undefined;
   /** Not an entry, but a hook that runs right now. */
   readonly isRunning?: boolean | undefined;
+  /** Not an entry, but something to read. */
+  readonly isNote?: boolean | undefined;
   readonly detailLines: readonly string[];
 }
 
@@ -533,10 +535,10 @@ const idOf = ({ project = '', id }: ResourceInspectorItem): string => `${project
 export function buildResourceInspectorModal(input: ResourceInspectorView): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const filtered = input.shown ?? filterInspectorItems(input.items, input.query);
-  const entries = filtered.filter((item) => !item.isSearch && !item.isNew && !item.isRunning).length;
+  const entries = filtered.filter((item) => !item.isSearch && !item.isNew && !item.isRunning && !item.isNote).length;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
-  if (focused && input.readFrom !== undefined) return buildOpenItem(focused, input, input.readFrom);
+  if (focused && input.readFrom !== undefined) return buildOpenItem(focused, focused.isNote ? { ...input, primaryHint: undefined, deleteHint: undefined } : input, input.readFrom);
 
   const rows: KitRow[] = filtered.map((item, idx) => ({
     mark: item.status === 'ok' ? '●' : item.status === 'warn' ? '!' : item.status === 'off' ? '○' : '·',
@@ -552,7 +554,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
 
   const hints: KitHint[] = [
     ['↑↓', 'move'],
-    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : focused?.isNew || focused?.isRunning ? [['⏎', 'choose'] as KitHint] : [
+    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : focused?.isNew || focused?.isRunning ? [['⏎', 'choose'] as KitHint] : focused?.isNote ? [['⏎', 'open'] as KitHint] : [
       ...(input.primaryHint ? [['⏎', input.primaryHint] as KitHint] : []),
       ...(focused ? [[input.primaryHint ? '→' : '⏎', 'open'] as KitHint] : []),
       ...(input.deleteHint ? [['ctrl+d', input.deleteHint] as KitHint] : []),

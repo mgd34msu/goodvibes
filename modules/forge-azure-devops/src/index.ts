@@ -3,10 +3,12 @@ import { z } from 'zod';
 import {
   cantBe,
   cantBeRead,
+  chatsOf,
   defineModule,
   type EnteredKeys,
   type GoodVibesModule,
   hasLineBreak,
+  hasToLookLike,
   KEEPS_NO_KEYS,
   type ListPage,
   nameRepository,
@@ -101,6 +103,7 @@ function validateAzureDevOpsBaseUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('AZURE_DEVOPS_API_BASE'));
   }
+  if (!URL.canParse(raw.trim())) throw new SignInNeededError(hasToLookLike('AZURE_DEVOPS_API_BASE'));
   const safe = assertSafeServiceBaseUrl(raw, 'Azure DevOps API base');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
@@ -441,33 +444,11 @@ export function createAzureDevOpsForgeModule(
       ],
     },
     setup(ctx) {
-      const isVerifiedSession = (sid: string): boolean => Boolean(options?.isKnownSession?.(sid));
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Azure DevOps credentials.`,
-          );
-        }
-        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'your Azure DevOps account');
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
-        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
+        if (options?.isKnownSession?.(sid) === false) return;
         options?.exposure?.record(sid, 'azure-devops', origin);
         options?.taintLedger?.recordRead(sid, 'azure-devops', origin, text);
       };
@@ -485,7 +466,7 @@ export function createAzureDevOpsForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('azdo.prs.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
@@ -512,7 +493,7 @@ export function createAzureDevOpsForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('azdo.prs.create', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.createPullRequest(p);
         },
       });
@@ -530,7 +511,7 @@ export function createAzureDevOpsForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('azdo.workItems.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: workItems, nextCursor } = await service.until(call?.signal).pageOfWorkItems(p.organization, p.project, p);
           if (workItems.length > 0) {
             const summary = workItems
@@ -552,7 +533,7 @@ export function createAzureDevOpsForgeModule(
           sharedSecretHeader: z.string().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('azdo.webhooks.verify');
+          chats.ofCall();
           return { valid: service.verifyWebhook(p) };
         },
       });
@@ -564,11 +545,11 @@ export function createAzureDevOpsForgeModule(
         inputSchema: z.object({
           pat: z.string().min(1).max(4_096).optional(),
           webhookSecret: z.string().min(1).max(4_096).optional(),
-          apiBase: z.string().url().optional(),
+          apiBase: z.string().min(1).max(2_048).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('azdo.configure', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.configure(p);
         },
       });
@@ -586,33 +567,14 @@ export function createAzureDevOpsForgeModule(
         }),
         activityLabel: (i) => labelOf('PRs', i),
         execute: async (i, toolCtx) => {
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused azdo_prs: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused azdo_prs: non-owner / peer-exposed session cannot access owner Azure DevOps credentials.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused azdo_prs: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const p = i as { organization?: string; project?: string; repository?: string; status?: AzureDevOpsPullRequestStatus; cursor?: string };
           const { organization, project, repository } = await nameRepository('azure-devops', p, ['organization', 'project', 'repository'], toolCtx.cwd, options?.findRepository);
           const page = await service.until(toolCtx.signal).pageOfPullRequests(organization, project, repository, p.status ?? 'active', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.pullRequestId} [${x.status}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
-          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:${organization.trim()}/${project.trim()}/${repository.trim()}`, output);
+          recordRead(chat.sessionId, `azdo:${organization.trim()}/${project.trim()}/${repository.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
       });
@@ -630,33 +592,14 @@ export function createAzureDevOpsForgeModule(
         }),
         activityLabel: (i) => labelOf('work items', i),
         execute: async (i, toolCtx) => {
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused azdo_work_items: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused azdo_work_items: non-owner / peer-exposed session cannot access owner Azure DevOps credentials.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused azdo_work_items: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const p = i as { organization?: string; project?: string; top?: number; state?: string; cursor?: string };
           const { organization, project } = await nameRepository('azure-devops', p, ['organization', 'project'], toolCtx.cwd, options?.findRepository);
           const page = await service.until(toolCtx.signal).pageOfWorkItems(organization, project, { ...p, top: p.top ?? 50 });
           const items = page.items;
           const output = (items.map((w) => `- #${w.id} [${w.workItemType}/${w.state}] ${w.title}`).join('\n') || '(no work items)') + sayMorePages(page);
-          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:wit:${organization.trim()}/${project.trim()}`, output);
+          recordRead(chat.sessionId, `azdo:wit:${organization.trim()}/${project.trim()}`, output);
           return { output, detail: `${items.length} work items` };
         },
       });

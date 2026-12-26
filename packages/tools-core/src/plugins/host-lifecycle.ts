@@ -33,7 +33,9 @@ import {
   ALL_REFUSED_BY_POLICY,
   filesNotRead,
   FOLDER_ELSEWHERE,
+  isSomethingElse,
   notTrusted,
+  oldOneRuns,
   REFUSED_BY_POLICY,
   UNLOADED,
 } from './not-running.ts';
@@ -93,7 +95,7 @@ import {
   readBundleManifestFromSnapshot,
   resolvePluginEntryFileFromSnapshot,
 } from './status-mappers.ts';
-import { leftOutLines, pageWithStyleSheet } from './style-sheets.ts';
+import { leftOutLines } from './style-sheets.ts';
 import {
   capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
@@ -122,7 +124,7 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly runtimeVersion?: string | undefined;
   readonly fallbackPluginKv: Map<string, Map<string, { readonly json: string; readonly bytes: number }>>;
   readonly statuses: Map<string, PluginRuntimeStatus>;
-  /** Unloaded before they had come up. */
+  /** Unloaded by the owner, as `kind:id`; they are not loaded. */
   readonly unwanted: Set<string>;
   /** Ends the loading of the plugin that is being loaded now. */
   readonly beingLoaded: Map<string, AbortController>;
@@ -350,29 +352,20 @@ function findChannelOwner(
   return undefined;
 }
 
-function findPanelOwner(
-  activePlugins: ReadonlyMap<string, ActivePluginRecord>,
-  panelId: string,
-  excludePluginId: string,
-): string | undefined {
-  const lowerPanelId = panelId.toLowerCase();
-  for (const [id, active] of activePlugins.entries()) {
-    if (id === excludePluginId || !isLiveActive(active)) continue;
-    if (active.panels.some((p) => p.id.toLowerCase() === lowerPanelId)) return id;
-  }
-  return undefined;
-}
-
+/** `isMeant` gets `kind:id`: of the installed ones, only these are loaded. */
 export async function performPluginReload(
   ctx: PluginHostLifecycleContext,
+  isMeant: (key: string) => boolean = () => true,
 ): Promise<readonly PluginRuntimeStatus[]> {
   if (ctx.isDisposed()) {
     throw new Error('PluginRuntimeHost has been disposed.');
   }
 
-  const installed = listInstalledBundles(ctx.ecosystemDir).filter(
-    (receipt): receipt is InstalledBundleReceipt => receipt.kind === 'plugin',
-  );
+  const all = listInstalledBundles(ctx.ecosystemDir);
+  for (const key of ctx.unwanted) {
+    if (!all.some(({ kind, id }) => key === `${kind}:${id}`)) ctx.unwanted.delete(key);
+  }
+  const installed = all.filter((receipt) => receipt.kind === 'plugin');
   const installedIds = new Set(installed.map((r) => r.id));
 
   // 1. Managed policy kill switch: quarantine all plugins & non-plugin bundles and load zero
@@ -436,7 +429,6 @@ export async function performPluginReload(
     );
   };
 
-  ctx.unwanted.clear();
   const oneAfterTheOther = function* (): Generator<InstalledBundleReceipt> {
     for (const receipt of installed) {
       const wasLoading = ctx.statuses.get(receipt.id)?.state === 'loading';
@@ -445,9 +437,29 @@ export async function performPluginReload(
     }
   };
 
+  const isStopped = (receipt: InstalledBundleReceipt): boolean => {
+    if (!ctx.unwanted.has(`plugin:${receipt.id}`)) return false;
+    // One that still runs is ended by the unload itself.
+    if (ctx.activePlugins.has(receipt.id)) return true;
+    const known = ctx.statuses.get(receipt.id);
+    ctx.statuses.set(
+      receipt.id,
+      buildInactivePluginStatus({
+        id: receipt.id,
+        displayName: known?.displayName ?? receipt.name,
+        version: known?.version ?? receipt.version,
+        trustTier: trustStore.getTrust(receipt.id, 'plugin')?.tier ?? 'untrusted',
+        state: 'disabled',
+        reason: UNLOADED,
+      }),
+    );
+    return true;
+  };
+
   for (const receipt of oneAfterTheOther()) {
     if (ctx.isDisposed()) break;
-    if (ctx.unwanted.has(receipt.id)) continue;
+    if (!isMeant(`plugin:${receipt.id}`)) continue;
+    if (isStopped(receipt)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
@@ -488,7 +500,7 @@ export async function performPluginReload(
       setQuarantinedReceipt(
         receipt,
         manifestRead.ok
-          ? `Bundle manifest id "${manifestRead.manifest.id}" does not match installed receipt "${receipt.id}".`
+          ? isSomethingElse(manifestRead.manifest)
           : manifestRead.reason,
       );
       continue;
@@ -588,6 +600,10 @@ export async function performPluginReload(
       await deactivateAndUnloadPlugin(ctx, manifest.id);
       if (ctx.isDisposed()) break;
     }
+    // While the one before it ended, a stop found nothing to end. Nothing waits from here until it can be ended.
+    if (isStopped(receipt)) continue;
+    const end = new AbortController();
+    ctx.beingLoaded.set(manifest.id, end);
 
     // Stage new sandboxed instance BEFORE touching any prior working instance (unless downgraded)
     const guard = createBundleCapabilityGuard(manifest.id, plan.activeCapabilities);
@@ -625,9 +641,9 @@ export async function performPluginReload(
         }),
       );
     }
-    const end = new AbortController();
-    ctx.beingLoaded.set(manifest.id, end);
     let newInstance: SandboxedPluginInstance | undefined;
+    let endedBecause: string | undefined;
+    const endedMeanwhile = (): Error => new Error(endedBecause ?? 'It ended while it was starting.');
     try {
       const bridgedToolMap = new WeakMap<BridgedPluginTool, PluginRuntimeToolRegistration>();
       const bridgedCommandMap = new WeakMap<BridgedPluginCommand, PluginRuntimeCommandRegistration>();
@@ -1396,10 +1412,6 @@ export async function performPluginReload(
             if (seenPanelIds.has(lowerPanelKey)) {
               throw new Error(`Plugin "${manifest.id}" registered duplicate panel "${panel.id}".`);
             }
-            const panelOwner = findPanelOwner(ctx.activePlugins, panel.id, manifest.id);
-            if (panelOwner) {
-              throw new Error(`Panel "${panel.id}" is already registered by plugin "${panelOwner}".`);
-            }
             seenPanelIds.add(lowerPanelKey);
             const reg: PluginRuntimePanelRegistration = {
               pluginId: manifest.id,
@@ -1421,10 +1433,8 @@ export async function performPluginReload(
                 }
                 guard.enforce('runtime', 'register.panel');
                 const rendered = await panel.renderStructured(width, height);
-                const page = rendered.structured?.uiHtml;
                 const css = newInstance?.css;
-                if (css === undefined || page === undefined || page.trim().length === 0) return rendered;
-                return { ...rendered, structured: { ...rendered.structured, uiHtml: pageWithStyleSheet(page, css) } };
+                return css !== undefined && rendered.structured?.uiHtml?.trim() ? { ...rendered, styleSheet: css } : rendered;
               },
               ...(panel.onAction
                 ? {
@@ -1576,18 +1586,19 @@ export async function performPluginReload(
             },
           },
           onQuarantined: (reason) => {
+            endedBecause = reason;
             ctx.handlePluginQuarantined(manifest.id, unloadState, reason);
           },
         },
       });
 
-      if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded) {
+      if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded || end.signal.aborted) {
         unloadState.unloaded = true;
         releasePluginEventReservations(ctx, manifest.id);
         newInstance.dispose();
         newInstance = undefined;
         if (ctx.isDisposed()) break;
-        throw new Error(`Plugin "${manifest.id}" was quarantined or disposed during activation.`);
+        throw endedMeanwhile();
       }
       for (const line of leftOutLines(newInstance.leftOut)) ctx.callbacks.log?.(manifest.id, 'warn', line);
 
@@ -1618,10 +1629,6 @@ export async function performPluginReload(
           const owner = findChannelOwner(ctx.activePlugins, ch.id, ch.webhookPath, manifest.id);
           if (owner) throw new Error(`Channel "${ch.id}" (path "${ch.webhookPath}") is already registered by plugin "${owner}".`);
         }
-        for (const panel of stagedPanels) {
-          const owner = findPanelOwner(ctx.activePlugins, panel.id, manifest.id);
-          if (owner) throw new Error(`Panel "${panel.id}" is already registered by plugin "${owner}".`);
-        }
       };
 
       verifyStagedOwnership();
@@ -1633,13 +1640,13 @@ export async function performPluginReload(
         await deactivateAndUnloadPlugin(ctx, manifest.id);
       }
 
-      if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded) {
+      if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded || end.signal.aborted) {
         unloadState.unloaded = true;
         releasePluginEventReservations(ctx, manifest.id);
         newInstance.dispose();
         newInstance = undefined;
         if (ctx.isDisposed()) break;
-        throw new Error(`Plugin "${manifest.id}" was quarantined or disposed during activation.`);
+        throw endedMeanwhile();
       }
 
       // Synchronous post-await re-verification with zero awaits before commit.
@@ -1756,14 +1763,14 @@ export async function performPluginReload(
         releasePluginEventReservations(ctx, manifest.id);
       }
       if (ctx.isDisposed()) break;
-      if (ctx.unwanted.has(manifest.id)) continue;
+      if (ctx.unwanted.has(`plugin:${manifest.id}`)) continue;
       const errMsg = err instanceof Error ? err.message : String(err);
       if (prior && !downgraded && ctx.activePlugins.has(manifest.id)) {
         ctx.statuses.set(
           manifest.id,
           buildActivePluginStatus(prior, {
             state: 'error',
-            reason: `Reload failed (previous version preserved): ${errMsg}`,
+            reason: oldOneRuns(errMsg),
           }),
         );
       } else {
@@ -1788,7 +1795,7 @@ export async function performPluginReload(
   if (ctx.isDisposed()) {
     return ctx.getStatus();
   }
-  await ctx.bundleLoader.reload();
+  await ctx.bundleLoader.reload(isMeant);
 
   return ctx.getStatus();
 }

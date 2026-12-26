@@ -11,7 +11,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Command | Description |
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running). When one of your [hosts](web-desktop-and-remote.md#other-computers-hosts) is the default, it opens there instead, and on this computer while that one can't be reached |
-| `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
+| `goodvibes --agent` | Opens with the pane that shows your agents and what they do (`goodvibes-agent` does the same) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
 | `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
 | `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser). When GoodVibes already runs, this uses the running one at its own address |
@@ -39,7 +39,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (without your home folder, user name and profile), or resume persisted WAL SQLite sessions |
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
-| `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
+| `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server. `oauth` takes `--client-id <ID>` and `--client-secret` for a sign-in service that doesn't let apps register by themselves |
 | `goodvibes mcp <add\|change> <id> [options] <url \| command...>` | Add an MCP server or change one: `--key[=<key>]` with `--header <name>`, `--no-key`, `--secret <NAME[=value]>`, `--env <NAME=value>`, `--unset <NAME>`, `--stdin`, `--sse`, `--all-projects`, `--this-project`. Options stand before the command of a local program; a key or secret without its value is asked for |
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 37 opt-in modules |
@@ -97,7 +97,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session. One that isn't on this computer is looked for on the default host |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |
 | `--standalone` | Run against an isolated ephemeral in-process daemon (ideal for CI and scripts) |
-| `--agent` | Open the integrated Agent/Autonomy & Fleet cockpit pane on startup |
+| `--agent` | Open with the pane that shows your agents and what they do |
 | `--no-alt-screen`, `--inline` | Run interactive mode in an inline scrolling REPL instead of alternate-screen TUI |
 | `--accessible` | Run interactive mode in screen-reader / accessible TTY mode (implies `--inline` and `--no-color`) |
 | `--ssh <destination>` | Attach interactive TUI session tools to a remote SSH host (`native` driver only; remote-only isolation enforced) |
@@ -110,7 +110,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--source <dir>` / `--archive-v3` | Specify custom v3 source directory or archive loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` (`goodvibes import-v3`) |
 | `--all`, `-a` / `--wide`, `-w` / `--flat` / `--sort <status\|label\|kind>` | Output layout and sorting flags for `goodvibes ps` / `fleet` |
 | `--strict` | Fail with non-zero exit on warnings (`goodvibes doctor --strict`) |
-| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set` / `goodvibes mcp add` and `change`) |
+| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set` / `goodvibes mcp add`, `change` and `oauth`) |
 | `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `secrets reset`, `auth delete`, `plugin bundles install`) |
 | `--quiet`, `-q` / `--verbose` | Reduce or increase diagnostic output |
 | `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs (mutually exclusive; cannot be combined with a replacement prompt) |
@@ -121,7 +121,8 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 ```sh
 goodvibes plugin status [--json]
-goodvibes plugin reload [--json]
+goodvibes plugin reload [<id>] [--json]
+goodvibes plugin unload <id> [--json]
 goodvibes plugin panel [<panelId> [actionId]] [--json]
 goodvibes plugin bundles browse <index-url-or-file>
 goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]

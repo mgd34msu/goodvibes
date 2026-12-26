@@ -1,7 +1,7 @@
 import { extname } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
 import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
 import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type CodeRange, type NamedScopes } from './code-scopes.ts';
 
@@ -1407,12 +1407,10 @@ export async function computeSingleEdit(
 
   // 3. Regex mode with numeric `$1`/`$2` capture substitution (linear-time Thompson NFA via SafeRegex)
   if (mode === 'regex') {
-    const maxInputChars = Math.max(content.length + 1, 50_000);
     const regexOpts = {
       ignoreCase: !caseSensitive,
       multiline,
       dotAll: multiline,
-      maxInputChars,
       label: 'edit regex pattern',
     };
     let re: SafeRegex;
@@ -1423,9 +1421,11 @@ export async function computeSingleEdit(
     }
     const spans: EditMatchSpan[] = [];
     let offset = 0;
+    const pace = new Pace();
     while (offset <= content.length) {
-      const m = re.execWithIndex(content, offset);
+      const m = await doInSteps(re.execSteps(content, offset));
       if (!m) break;
+      if (pace.isDue()) await pace.rest();
       const matchStart = m.index;
       const matchEnd = m.endIndex;
       if (matchEnd <= matchStart) {

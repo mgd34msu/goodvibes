@@ -1,5 +1,6 @@
 import {
   MESH_EXECUTION_CHUNK_KIND,
+  MESH_EXECUTION_MAX_REASSEMBLED_BYTES,
   MeshFrameChunkAssembler,
   sendMeshExecutionFrame,
   type MemoryDeltaFrame,
@@ -243,6 +244,22 @@ export function validateReplicatedMemoryTombstonePayload(raw: unknown): Replicat
   };
 }
 
+/** The memories for each message. A machine takes none that is longer than a certain size. */
+function inMessages(entries: readonly Record<string, unknown>[]): readonly (readonly Record<string, unknown>[])[] {
+  const messages: Record<string, unknown>[][] = [[]];
+  let bytes = 0;
+  for (const entry of entries) {
+    const size = Buffer.byteLength(JSON.stringify(entry));
+    if (bytes > 0 && bytes + size > MESH_EXECUTION_MAX_REASSEMBLED_BYTES / 4) {
+      messages.push([]);
+      bytes = 0;
+    }
+    messages.at(-1)!.push(entry);
+    bytes += size;
+  }
+  return messages;
+}
+
 export class MemoryReplicationBridge {
   private readonly store: ReplicableMemoryStorePort;
   private readonly localNodeId: string;
@@ -278,7 +295,7 @@ export class MemoryReplicationBridge {
   }
 
   /**
-   * Build and publish a `memory.delta` frame (automatically chunked if > `MAX_ENVELOPE_BYTES`)
+   * Build and publish `memory.delta` frames (automatically chunked if > `MAX_ENVELOPE_BYTES`)
    * after stripping any entry that violates scope or raw-secret invariants.
    */
   publishDelta(
@@ -344,26 +361,30 @@ export class MemoryReplicationBridge {
       };
     }
 
-    const frame: MemoryDeltaFrame = {
-      kind: 'memory.delta',
-      originNodeId: this.localNodeId,
-      lamportRev: batch.maxLamportRev,
-      entries: safeEntries,
-      tombstones: safeTombstones,
-      sentAt: this.nowFn(),
-    };
-
-    const sendRes = sendMeshExecutionFrame(group, frame, options?.targetPeer ?? '*', {
-      forceChunk: options?.forceChunk,
-    });
+    let [chunked, envelopesSent] = [false, 0];
+    for (const [i, entries] of inMessages(safeEntries).entries()) {
+      const frame: MemoryDeltaFrame = {
+        kind: 'memory.delta',
+        originNodeId: this.localNodeId,
+        lamportRev: batch.maxLamportRev,
+        entries,
+        tombstones: i === 0 ? safeTombstones : [],
+        sentAt: this.nowFn(),
+      };
+      const sendRes = sendMeshExecutionFrame(group, frame, options?.targetPeer ?? '*', {
+        forceChunk: options?.forceChunk,
+      });
+      chunked ||= sendRes.chunked;
+      envelopesSent += sendRes.envelopesSent;
+    }
     this.lastPublishedLamportRev = Math.max(this.lastPublishedLamportRev, batch.maxLamportRev);
     this.publishedEntries += safeEntries.length;
     this.publishedTombstones += safeTombstones.length;
 
     return {
       sent: true,
-      chunked: sendRes.chunked,
-      envelopesSent: sendRes.envelopesSent,
+      chunked,
+      envelopesSent,
       exportedEntries: safeEntries.length,
       exportedTombstones: safeTombstones.length,
       rejectedOutbound,

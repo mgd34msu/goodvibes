@@ -1,4 +1,4 @@
-import { secretEndText, secretPromptIn } from '@goodvibes/client-runtime';
+import { secretEndText, secretPromptIn, whyNotDone } from '@goodvibes/client-runtime';
 import { pastedSecret, type OneUseSecretPromptRecord, type SessionEvent } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
@@ -100,7 +100,7 @@ function answerSecretPrompt(
     actions.renderNow();
   }, (err: unknown) => {
     field.submitting = false;
-    const problem = `${notDone}: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+    const problem = sanitizeDisplayText(whyNotDone(notDone, err));
     if (secretFieldsOf(tui).entered === field) field.problem = problem;
     else actions.setTransientStatus(problem, 5_000);
     actions.renderNow();
@@ -216,7 +216,7 @@ export function handleTuiSecretPromptInput(
   }
 
   if (ev.name === 'escape' || (ev.ctrl && ev.name.toLowerCase() === 'c')) {
-    answerSecretPrompt(tui, actions, current, 'secretPrompt.cancel', {}, 'Cancelled secret prompt', "The request for the secret wasn't cancelled");
+    answerSecretPrompt(tui, actions, current, 'secretPrompt.cancel', {}, "The agent doesn't get", "The request for the secret wasn't cancelled");
     return true;
   }
 
@@ -257,7 +257,7 @@ export function handleTuiSessionControlEvent(
 ): boolean {
   if (event.type === 'secret_prompt.requested') {
     if (event.prompt.status === 'pending' && secretPromptIn([event.prompt], tui.activeSessionId)) {
-      appendTextToTranscript(tui, `[Secret wanted] ${sanitizeDisplayText(event.prompt.label)}`);
+      appendTextToTranscript(tui, `Secret wanted: ${sanitizeDisplayText(event.prompt.label)}`);
     }
     actions.renderNow();
     return true;
@@ -279,8 +279,12 @@ export function handleTuiSessionControlEvent(
 
   if (event.type === 'turn.suspended') {
     if (event.sessionId === tui.activeSessionId) {
-      const sigHint = event.signalName ? ` (waiting for signal "${sanitizeDisplayText(event.signalName)}")` : '';
-      showNote(tui, `[Turn suspended] ${sanitizeDisplayText(event.reason)}${sigHint}`, false, noteId);
+      const { reason, signalName, wakeAt } = event;
+      const goesOn = [
+        ...(signalName ? [` It goes on with the signal "${sanitizeDisplayText(signalName)}".`] : []),
+        ...(wakeAt ? [` It goes on by itself at ${new Date(wakeAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.`] : []),
+      ].join('');
+      showNote(tui, `This chat waits: ${sanitizeDisplayText(reason).replace(/\.$/, '')}.${goesOn}`, false, noteId);
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -289,9 +293,7 @@ export function handleTuiSessionControlEvent(
 
   if (event.type === 'turn.resumed') {
     if (event.sessionId === tui.activeSessionId) {
-      const sanitizedBy = event.resumedBy ? sanitizeDisplayText(event.resumedBy) : '';
-      const by = sanitizedBy ? ` (${sanitizedBy})` : '';
-      showNote(tui, `[Turn resumed${by}]`, false, noteId);
+      showNote(tui, 'This chat goes on.', false, noteId);
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -300,7 +302,7 @@ export function handleTuiSessionControlEvent(
 
   if (event.type === 'signal.delivered') {
     if (event.sessionId === tui.activeSessionId) {
-      showNote(tui, `[Signal delivered] ${sanitizeDisplayText(event.signalName)}`, false, noteId);
+      showNote(tui, `The signal "${sanitizeDisplayText(event.signalName)}" came.`, false, noteId);
       actions.renderNow();
     }
     return true;

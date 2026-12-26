@@ -1,8 +1,9 @@
 /** Files that are named with `@` in a message: their names while they are typed, and what of them goes to the agent. */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { mentionOf, mentionsIn, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { amountText, assertWithinWorkspace, newLinesIn, shownParts, startSizeOf } from '@goodvibes/sandbox';
+import { mentionsIn, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ProjectFiles } from '@goodvibes/daemon';
+import { amountText, assertWithinWorkspace, newLinesIn, resolvePathThroughSymlinks, shownParts, startSizeOf } from '@goodvibes/sandbox';
 import { isOnThisComputer } from './session-folder.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { FILES_OVER_SSH } from './tui/setting-switches.ts';
@@ -13,45 +14,38 @@ const SHOWN_TOGETHER = 400 * 1024;
 /** Up to here nobody has to be asked what the model takes. */
 const ALWAYS_FITS = 64 * 1024;
 
+/** Control characters, and the ones that turn the direction of a text, must not reach the terminal. */
 export const UNSAFE_COMPLETION_CHARS_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
-const UNSAFE_COMPLETION_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g;
 
-let lastNames: { readonly key: string; readonly names: string[] } | undefined;
+export interface FilePage {
+  /** Paths from the folder; those of folders end with a slash. */
+  readonly files: readonly string[];
+  /** Missing from a service up to 4.4.0, as are the two after it. */
+  readonly total?: number | undefined;
+  /** Where the next page begins. */
+  readonly next?: number | undefined;
+  /** The files are still being looked through. Asked with `wait`, the answer comes when that is done. */
+  readonly isListing?: boolean | undefined;
+}
 
-/**
- * The names in `cwd` that go on from what is typed, so that they can stand in its place. Control characters and the ones
- * that turn the direction of a text never reach the terminal: names with them are left out, or lose them.
- */
-export function completeAtFileCandidates(
-  partial: string,
-  cwd: string,
-  options?: { readonly rejectUnsafe?: boolean | undefined },
-): string[] {
-  const rejectUnsafe = options?.rejectUnsafe ?? true;
-  const typed = partial.replace(/^"/, '');
-  const nameAt = typed.lastIndexOf('/') + 1;
-  const [above, begun] = [typed.slice(0, nameAt), typed.slice(nameAt)];
-  try {
-    const folder = above ? assertWithinWorkspace(cwd, above) : cwd;
-    const key = JSON.stringify([folder, statSync(folder).mtimeMs, partial, rejectUnsafe]);
-    if (lastNames?.key === key) return lastNames.names;
-    const names = readdirSync(folder, { withFileTypes: true })
-      .filter(({ name }) => name.startsWith(begun) && name !== 'node_modules' && (begun.startsWith('.') || !name.startsWith('.')))
-      .filter(({ name }) => !rejectUnsafe || !UNSAFE_COMPLETION_CHARS_RE.test(name))
-      .sort((a, b) => (a.name < b.name ? -1 : 1))
-      .flatMap((entry) => {
-        const name = stripAllAnsi(entry.name).replace(UNSAFE_COMPLETION_CHARS_GLOBAL_RE, '');
-        const path = stripAllAnsi(`${above}${name}`).replace(UNSAFE_COMPLETION_CHARS_GLOBAL_RE, '');
-        if (!name) return [];
-        const isQuoted = typed !== partial || mentionOf(path) !== path;
-        // The quote of a folder is still open, for what is in it.
-        return [entry.isDirectory() ? `${isQuoted ? '"' : ''}${path}/` : isQuoted ? `"${path}"` : path];
-      });
-    lastNames = { key, names };
-    return names;
-  } catch {
-    return [];
-  }
+type FilesWanted = { readonly query: string; readonly limit: number; readonly offset?: number | undefined; readonly wait?: boolean | undefined };
+
+let ownList: Promise<ProjectFiles> | undefined;
+/** For a service on another computer, which doesn't have the files of this one. */
+const listHere = (): Promise<ProjectFiles> => ownList ??= import('@goodvibes/daemon').then((service) => new service.ProjectFiles({}));
+
+/** Finds files of a folder on this computer by a part of their path. */
+export async function findFilesHere(
+  client: GoodVibesClient,
+  folder: string,
+  { query, limit, offset = 0, wait = false }: FilesWanted,
+  signal: AbortSignal,
+): Promise<FilePage> {
+  const wanted = { query, limit, offset, wait };
+  const page = isOnThisComputer(client)
+    ? await client.call<FilePage>('workspace.files', { cwd: folder, ...wanted }, { signal })
+    : await (await listHere()).find(resolvePathThroughSymlinks(folder), wanted, signal);
+  return { ...page, files: page.files.filter((path) => !UNSAFE_COMPLETION_CHARS_RE.test(path)) };
 }
 
 const FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);

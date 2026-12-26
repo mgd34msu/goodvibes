@@ -577,13 +577,14 @@ describe('Subscription OAuth hygiene and createSecretBackedEnv Proxy traps', () 
         registration: { clientId: 'cid-2', tokenEndpointAuthMethod: 'none', redirectUris: ['http://127.0.0.1:4878/cb'] },
         createdAt: Date.now(),
       });
-      (daemonStub.sink as unknown as { db: { query: (sql: string) => { run: () => { changes: number } } } }).db = {
-        query: () => ({ run: () => ({ changes: 0 }) }),
-      };
+      Object.assign(daemonStub.sink, {
+        db: { query: () => ({ run: () => ({ changes: 0 }) }), transaction: (work: () => void) => work },
+      });
+      daemonStub.removedMcpServersWithCalls = () => [];
       await invoke('mcp.servers.remove', { id: 'srv1' });
       expect(pendingFlows.has('state-for-srv1')).toBe(false);
       expect(pendingFlows.has('state-for-srv2')).toBe(true);
-      await expect(invoke('mcp.oauthComplete', { state: 'state-for-srv1', code: 'auth-code' })).rejects.toThrow(/invalid or expired/i);
+      await expect(invoke('mcp.oauthComplete', { state: 'state-for-srv1', code: 'auth-code' })).rejects.toThrow('This sign-in is over. Start it again.');
     } finally {
       secrets.dispose();
     }
@@ -839,7 +840,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
         reconnect: true,
       });
       expect(mismatchRepin.ok).toBe(false);
-      expect(rpcErrorMessage(mismatchRepin)).toMatch(/does not match configured server endpoint/i);
+      expect(rpcErrorMessage(mismatchRepin)).toMatch(/Nothing was changed/);
 
       const failedRepin = await callRpc(daemon.url, daemon.token, 'mcp.repin', {
         id: 'srv-rb',
@@ -869,7 +870,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
         sessionId: 'nonexistent-forged-session',
       });
       expect(forgedBookmark.ok).toBe(false);
-      expect(rpcErrorMessage(forgedBookmark)).toMatch(/unknown or closed sessionId/i);
+      expect(rpcErrorMessage(forgedBookmark)).toMatch(/closed or no longer exists/);
 
       // 6. D4-H6: Non-admin paired device (`session:read`) blocked from restricted SSE & WS domains and filtered on replay
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
@@ -1148,7 +1149,7 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
         redirectUri: 'http://127.0.0.1:4321/cb',
       });
       expect(badOauthMismatch.ok).toBe(false);
-      expect(rpcErrorMessage(badOauthMismatch)).toMatch(/does not match configured server URL/i);
+      expect(rpcErrorMessage(badOauthMismatch)).toMatch(/is saved with another address/);
 
       const badOauthStdio = await callRpc(daemon.url, daemon.token, 'mcp.oauthStart', {
         id: 'srv-stdio',
@@ -1156,7 +1157,7 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
         redirectUri: 'http://127.0.0.1:4321/cb',
       });
       expect(badOauthStdio.ok).toBe(false);
-      expect(rpcErrorMessage(badOauthStdio)).toMatch(/non-HTTP transport/i);
+      expect(rpcErrorMessage(badOauthStdio)).toMatch(/is a local program/);
 
       // M17: reconnect: false with mismatched endpoint must reject and preserve expected_digest
       const badRepinNoReconnect = await callRpc(daemon.url, daemon.token, 'mcp.repin', {
@@ -1166,7 +1167,7 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
         reconnect: false,
       });
       expect(badRepinNoReconnect.ok).toBe(false);
-      expect(rpcErrorMessage(badRepinNoReconnect)).toMatch(/does not match configured server endpoint/i);
+      expect(rpcErrorMessage(badRepinNoReconnect)).toMatch(/Nothing was changed/);
       const digestRow = daemon.sink.db
         .query<{ expected_digest: string | null }, [string]>('SELECT expected_digest FROM mcp_servers WHERE id = ?')
         .get('srv-http');

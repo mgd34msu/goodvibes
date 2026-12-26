@@ -1,4 +1,4 @@
-import { nameOfProgram } from '@goodvibes/client-runtime';
+import { nameOfProgram, whyNotDone } from '@goodvibes/client-runtime';
 import {
   acpSelection,
   AUTONOMY_LEVELS,
@@ -40,6 +40,7 @@ import {
   setModalInFlight,
   nextModalEntrySeq,
   isLatestModalEntrySeq,
+  tellFailure,
   tellOutcome,
 } from './loaders.ts';
 
@@ -74,7 +75,7 @@ export function activateSettingsEntry(
   if (entry.kind === 'action') {
     const target = entry.id.slice('open:'.length) as WorkspaceModalKind;
     void actions.openWorkspaceModal(target).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
     return;
   }
@@ -119,7 +120,7 @@ export function activateSettingsEntry(
         if (rawIdx >= 0) wm.entries[rawIdx] = entry;
         if (entry.id === 'toggle:showThinking') setReplyDetails(tui, prevShowThinking, tui.showUsage);
         if (entry.id === 'toggle:showUsage') setReplyDetails(tui, tui.showThinking, prevShowUsage);
-        tellOutcome(tui, actions, wm, failedNotice, `${entry.label} could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+        tellFailure(tui, actions, wm, `${entry.label} could not be changed`, err);
       });
     actions.renderNow();
     return;
@@ -173,7 +174,7 @@ export function activateSettingsEntry(
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
           actions.syncSpinner();
-          tellOutcome(tui, actions, wm, failedNotice, `The autonomy level could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, 'The autonomy level could not be changed', err);
         });
       actions.renderNow();
       return;
@@ -200,7 +201,7 @@ export function activateSettingsEntry(
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
           actions.setThemeId(prevThemeId);
-          tellOutcome(tui, actions, wm, failedNotice, `The theme could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, 'The theme could not be changed', err);
         });
     } else if (entry.id === 'cycle:driver') {
       const targetSessionId = wm.sessionId ?? tui.activeSessionId;
@@ -213,7 +214,7 @@ export function activateSettingsEntry(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          tellOutcome(tui, actions, wm, failedNotice, `This chat could not be switched to ${nameOfProgram(nextChoice as DriverId)}: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, `This chat could not be switched to ${nameOfProgram(nextChoice as DriverId)}`, err);
         });
     } else if (entry.settingKey) {
       const parsedVal =
@@ -228,7 +229,7 @@ export function activateSettingsEntry(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          tellOutcome(tui, actions, wm, failedNotice, `${entry.label} could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, `${entry.label} could not be changed`, err);
         });
     }
     actions.renderNow();
@@ -250,17 +251,17 @@ export function toggleModuleEntry(
   const nextEnabled = !picked.enabled;
   const rawIdx = wm.modules.findIndex((m) => m.id === picked.id);
   if (rawIdx >= 0) wm.modules[rawIdx] = { ...picked, enabled: nextEnabled, bootError: undefined };
-  wm.statusNotice = `Switching ${picked.id} ${nextEnabled ? 'on' : 'off'}…`;
+  wm.statusNotice = `Turning ${picked.name} ${nextEnabled ? 'on' : 'off'}…`;
   actions.renderNow();
   void tui.client.call('modules.setEnabled', { moduleId: picked.id, enabled: nextEnabled })
     .then(() => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
-      tellOutcome(tui, actions, wm, doneNotice, `Switched ${picked.id} ${nextEnabled ? 'on' : 'off'}`);
+      tellOutcome(tui, actions, wm, doneNotice, `${picked.name} is ${nextEnabled ? 'on' : 'off'}`);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
       if (rawIdx >= 0) wm.modules[rawIdx] = picked;
-      tellOutcome(tui, actions, wm, failedNotice, `${picked.id} could not be switched ${nextEnabled ? 'on' : 'off'}: ${err instanceof Error ? err.message : String(err)}`);
+      tellFailure(tui, actions, wm, `${picked.name} could not be turned ${nextEnabled ? 'on' : 'off'}`, err);
     });
 }
 
@@ -510,7 +511,7 @@ export function handleSessionsModalKey(
   if (ev.ctrl && ev.name === 'n') {
     actions.closeModal(null);
     void actions.executeSlashLine('/new').catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`The new chat could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('The new chat could not be opened', err));
     });
     return;
   }
@@ -943,7 +944,7 @@ export function handleOnboardingModalKey(
         wm.topicIndex = firstFail.task.topicIdx;
         wm.selectedIndex = firstFail.task.fieldIdx;
       }
-      actions.setTransientStatus(`${failures.length === 1 ? 'One change was' : `${failures.length} changes were`} not saved: ${firstFail.error}`);
+      actions.setTransientStatus(whyNotDone(`${failures.length === 1 ? 'One change was' : `${failures.length} changes were`} not saved`, firstFail.error));
       actions.renderNow();
     }).finally(() => {
       setModalInFlight(wm, 'setup:save', false);

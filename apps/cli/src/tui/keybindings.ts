@@ -1,4 +1,4 @@
-import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
+import { readPrivateJson, writePrivateJsonAtomic } from '../private-state-file.ts';
 import { segmentGraphemes } from './width.ts';
 import {
   buildTuiShortcutSections,
@@ -115,11 +115,6 @@ export function formatKeyCombo(combo: KeyCombo): string {
   return combo.leader ? `Leader ${chord}` : chord;
 }
 
-interface KeybindingsFileShape {
-  readonly version: 1;
-  readonly overrides: Record<string, readonly string[]>;
-}
-
 const DEFAULT_NAV_ACTIONS: readonly KeyActionSpec[] = [
   { id: 'nav.next-field', label: 'Next field', defaultBindings: ['tab'] },
   { id: 'nav.choose', label: 'Choose / Confirm', defaultBindings: ['enter'] },
@@ -162,6 +157,7 @@ export const DEFAULT_GLOBAL_KEY_CONTEXT: KeyContext = {
 export class KeybindingsManager {
   private readonly contexts = new Map<string, KeyContext>();
   private readonly overrides = new Map<string, readonly string[]>();
+  private readonly notTaken: string[] = [];
   /** What `combosOf` has worked out. Emptied whenever a context or a binding changes. */
   private readonly combos = new Map<string, readonly string[]>();
   private leaderPending = false;
@@ -171,7 +167,7 @@ export class KeybindingsManager {
     for (const ctx of MODAL_KEY_CONTEXTS) {
       this.registerContext(ctx);
     }
-    if (filePath) this.load();
+    if (filePath) this.load(filePath);
   }
 
   getRegisteredContextIds(): readonly string[] {
@@ -191,22 +187,32 @@ export class KeybindingsManager {
     this.combos.clear();
   }
 
-  load(): void {
-    if (!this.filePath) return;
-    const raw = readRegularPrivateFile(this.filePath);
-    if (raw === null) return;
-    try {
-      const parsed = JSON.parse(raw) as KeybindingsFileShape;
-      if (parsed && parsed.version === 1 && parsed.overrides && typeof parsed.overrides === 'object') {
-        this.overrides.clear();
-        this.combos.clear();
-        for (const [k, v] of Object.entries(parsed.overrides)) {
-          if (Array.isArray(v) && v.every((s) => typeof s === 'string')) {
-            this.overrides.set(k, [...v]);
-          }
-        }
-      }
-    } catch { /* ignore corrupt overrides */ }
+  /** Takes the keys of the user's own file. What can't be used of it is among the `problems`. */
+  private load(filePath: string): void {
+    const { value = {}, problem } = readPrivateJson(filePath, (file) => {
+      const { version, overrides } = (file ?? {}) as { readonly version?: unknown; readonly overrides?: unknown };
+      return version === 1 && overrides !== null && typeof overrides === 'object' ? overrides as Record<string, unknown> : undefined;
+    });
+    if (problem !== undefined) this.notTaken.push(`${filePath} can't be read, so every action has its usual key: ${problem}.`);
+    const fixed = new Set(MODAL_KEY_CONTEXTS.flatMap(({ actions }) => actions.map(({ id }) => id)));
+    for (const [id, given] of Object.entries(value)) {
+      const keys = (Array.isArray(given) ? given : [given]).map(String);
+      const bad = keys.find((key) => parseKeyText(key) === null);
+      if (fixed.has(id)) this.notTaken.push(`keybindings.json can't change "${id}": inside a screen the keys stay as they are.`);
+      else if (bad !== undefined) this.notTaken.push(`keybindings.json gives "${id}" the key "${bad}", which is none.`);
+      else this.overrides.set(id, keys);
+    }
+  }
+
+  /** What is said of the user's own keys: what can't be used of them, and which ones do two things. */
+  problems(): readonly string[] {
+    const known = new Set([...this.contexts.values()].flatMap(({ actions }) => actions.map(({ id }) => id)));
+    const unknown = [...this.overrides.keys()].filter((id) => !known.has(id));
+    return [
+      ...this.notTaken,
+      ...unknown.map((id) => `keybindings.json has a key for "${id}", which is no action.`),
+      ...this.getConflicts().map(({ sentence }) => sentence),
+    ];
   }
 
   save(): void {
@@ -330,6 +336,10 @@ export class KeybindingsManager {
     return matched.slice(4) as NavigationAction;
   }
 
+  private labelOf(actionId: string): string {
+    return [...this.contexts.values()].flatMap(({ actions }) => actions).find(({ id }) => id === actionId)?.label ?? actionId;
+  }
+
   /** Detect overlapping keybindings within global or same-context/same-scope catalogs. */
   getConflicts(): readonly KeyConflict[] {
     const byBucket = new Map<string, { readonly combo: KeyCombo; readonly actions: string[] }>();
@@ -353,11 +363,13 @@ export class KeybindingsManager {
     for (const entry of byBucket.values()) {
       if (entry.actions.length > 1) {
         const label = formatKeyCombo(entry.combo);
+        const [winner, ...others] = entry.actions;
+        const named = (ids: readonly string[]): string => ids.map((id) => `"${this.labelOf(id)}"`).join(' and ');
         conflicts.push({
           comboLabel: label,
           actions: entry.actions,
-          winner: entry.actions[0]!,
-          sentence: `${label} is bound to ${entry.actions.join(', ')} (${entry.actions[0]} wins).`,
+          winner: winner!,
+          sentence: `${label} does ${named([winner!])}, but is also the key of ${named(others)}.`,
         });
       }
     }

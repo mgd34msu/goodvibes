@@ -21,7 +21,13 @@ interface WorkflowRun {
   readonly startedAt: number;
   readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly PendingApproval[] | undefined;
-  readonly results?: ReadonlyArray<{ readonly stepId: string; readonly status: string; readonly error?: string | undefined }> | undefined;
+  readonly results?: ReadonlyArray<{
+    readonly stepId: string;
+    readonly status: string;
+    readonly error?: string | undefined;
+    /** The other machine it runs on, or why it runs here although it was meant for one. */
+    readonly where?: string | undefined;
+  }> | undefined;
   /** What a workflow that is no longer in the list was called. */
   readonly deletedWorkflow?: Pick<ListedWorkflow, 'name' | 'steps'> | undefined;
 }
@@ -81,19 +87,22 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, l
           <div key={r.runId} className="gv-card" data-row={r.runId} style={{ padding: 8, gap: 6, fontSize: 12 }}>
             <div className="gv-row-between">
               <span style={{ minWidth: 0 }}>
-                <strong>{workflow?.name ?? r.workflowId}</strong>{r.deletedWorkflow && ' (deleted)'} · {new Date(r.startedAt).toLocaleString()} <span className="gv-muted">({r.runId.slice(0, 12)})</span>
+                <strong>{workflow?.name ?? r.workflowId}</strong>{r.deletedWorkflow && ' (deleted)'} · {new Date(r.startedAt).toLocaleString()}
               </span>
               <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                 <span className={`gv-pill ${r.status === 'waiting_approval' || r.waitsOn ? 'gv-pill-warn' : ''}`}>
                   {r.status === 'running' ? r.waitsOn ?? r.status : [r.status === 'waiting_approval' ? 'waits for you' : r.status, r.waitsOn].filter(Boolean).join(' · ')}
                 </span>
                 {CAN_BE_CANCELLED.has(r.status) && (
-                  <button type="button" className="gv-btn gv-btn-danger" disabled={isBusy} onClick={() => void act('workflows.cancel', { runId: r.runId }, `Cancelled workflow run ${r.runId}`)}>
+                  <button type="button" className="gv-btn gv-btn-danger" disabled={isBusy} onClick={() => void act('workflows.cancel', { runId: r.runId }, `Cancelled "${workflow?.name ?? r.workflowId}"`)}>
                     Cancel
                   </button>
                 )}
               </div>
             </div>
+            {(r.results ?? []).filter((step) => step.where).map((step) => (
+              <div key={step.stepId} className="gv-muted">{stepName(step.stepId)}: {step.where}</div>
+            ))}
             {(r.results ?? []).filter((step) => step.status === 'failed' && step.error).map((step) => (
               <div key={step.stepId}>
                 <strong>{stepName(step.stepId)}</strong> failed

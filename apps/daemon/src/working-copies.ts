@@ -52,12 +52,48 @@ async function inFolder<T>(way: readonly string[], work: (folder: HeldFolder) =>
   }
 }
 
+const workingCopiesPath = (dataDir: string, sessionId: string): string => join(cacheFolder(), ...wayOf(dataDir, sessionId));
+
+const inJson = (text: string): string => JSON.stringify(text).slice(1, -1);
+
+/**
+ * What the model of a chat was told names the copies its commands had on the computer it came from. Puts the folder here
+ * in the place of the one there, in a line of JSON. `sessionHere` gives a session by the id it had there. `nameHere` hears
+ * of each copy that is named, by the first characters of its hash, and gives the name of the file, if it is here.
+ */
+export function moveCopyPaths(
+  dataDir: string,
+  line: string,
+  sessionHere: (idThere: string) => string | undefined,
+  nameHere: (sessionId: string, hash: string) => string | undefined,
+): string {
+  let moved = '';
+  let upTo = 0;
+  for (const { 0: { length }, 1: folder, index } of line.matchAll(/\/goodvibes\/files\/[0-9a-f]{8}\/([\w%-]{1,400})\//g)) {
+    const sessionId = sessionHere(folder!.replaceAll('%2E', '.'));
+    if (sessionId === undefined) continue;
+    const before = line.slice(Math.max(upTo, index - 4096), index);
+    const inQuotes = before.slice(Math.max(...['"', "'", '`'].map((quote) => before.lastIndexOf(quote))) + 1);
+    const isQuoted = inQuotes !== before && inQuotes.startsWith('/');
+    const start = isQuoted ? inQuotes : /(?:~|\$\w+|\$\{\w+\})?\/[^\s"'`\\]*$/.exec(/[^\s"'`\\]*$/.exec(before)![0])?.[0] ?? '';
+    moved += `${line.slice(upTo, index - start.length)}${inJson(workingCopiesPath(dataDir, sessionId))}/`;
+    upTo = index + length;
+    // A copy that was changed there had a number. The one here is as the file was.
+    const [copy, hash, name = ''] = /^([0-9a-f]{16})(?:_\d+)?-([^"'`\\]*)/.exec(line.slice(upTo, upTo + 600)) ?? [];
+    if (copy === undefined || hash === undefined) continue;
+    const known = nameHere(sessionId, hash);
+    const isOther = known !== undefined && isQuoted && !name.startsWith(known);
+    moved += `${hash}-${isOther ? inJson(known) : ''}`;
+    upTo += copy.length - (isOther ? 0 : name.length);
+  }
+  return upTo === 0 ? line : moved + line.slice(upTo);
+}
+
 /** The folder with the copies of a session, made if it is not there. Undefined where that isn't possible. */
 export function workingCopiesDir(dataDir: string, sessionId: string): string | undefined {
-  const way = wayOf(dataDir, sessionId);
   try {
-    holdFolder(way).close();
-    return join(cacheFolder(), ...way);
+    holdFolder(wayOf(dataDir, sessionId)).close();
+    return workingCopiesPath(dataDir, sessionId);
   } catch {
     return undefined;
   }

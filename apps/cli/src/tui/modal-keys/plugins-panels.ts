@@ -3,6 +3,8 @@ import {
   loadedRowsOf,
   PANEL_TABLE_ROWS,
   panelWithRows,
+  pluginLoadAction,
+  pluginStateSentence,
   programCommandSummary,
   type PanelRowsAnswer,
   type PanelRowsRequest,
@@ -10,6 +12,7 @@ import {
 } from '@goodvibes/contracts';
 import {
   extractPluginPanelsFromList,
+  loadedPluginText,
   summarizePluginsReloadResponse,
   type RenderedPluginPanelData,
 } from '../../plugin-command.ts';
@@ -102,6 +105,7 @@ function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefin
       state,
       trustTier,
       ...(reason ? { reason } : {}),
+      ...(rec['olderRuns'] === true ? { olderRuns: true } : {}),
       toolCount: toolCounts.get(id) ?? 0,
       commandCount: cmdCounts.get(id) ?? 0,
       panelCount: panelCounts.get(id) ?? 0,
@@ -125,6 +129,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
         readonly kind: string;
         readonly effectiveTrustTier: string;
         readonly runtimeState?: string;
+        readonly runtimeReason?: string;
       }>;
     }>('plugins.bundles.list', {})
     .catch(() => null);
@@ -134,6 +139,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
     kind: b.kind,
     trustTier: b.effectiveTrustTier,
     quarantined: b.runtimeState !== undefined ? b.runtimeState === 'quarantined' : b.effectiveTrustTier === 'untrusted',
+    reason: b.runtimeReason,
   }));
 }
 
@@ -459,9 +465,9 @@ function setTrust(tui: TuiSessionState, actions: TuiSessionActions, wm: Extract<
       if (tui.activeWorkspaceModal !== wm) return;
       const now = (Array.isArray(res?.plugins) ? res.plugins : [])
         .find((p) => p.id === pluginId && (p.kind ?? 'plugin') === kind);
-      wm.statusNotice = tier !== 'untrusted' && now !== undefined && now.state !== 'active'
-        ? failedNotice(`${done}, but it does not run: ${sanitizeDisplayText(now.reason ?? now.state)}`)
-        : doneNotice(done);
+      if (tier === 'untrusted' || !now || (now.state === 'active' && !now.reason)) wm.statusNotice = doneNotice(done);
+      else if (now.state === 'active') wm.statusNotice = failedNotice(sanitizeDisplayText(`${done}. ${now.reason}`));
+      else wm.statusNotice = failedNotice(`${done}, but it does not run: ${sanitizeDisplayText(now.reason ?? now.state)}`);
       await refreshActivePluginModal(tui, actions);
     })
     .catch((err) => {
@@ -507,6 +513,33 @@ export function handlePluginsModalKey(
   followSelectedLog(tui, actions, wm);
 }
 
+/** Loads one that was stopped. */
+function loadPlugin(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
+  { id, kind = 'plugin' }: PluginModalEntry,
+): void {
+  const { hostGen } = tui;
+  const isGone = (): boolean => tui.closed || tui.hostGen !== hostGen;
+  wm.statusNotice = `Loading "${sanitizeDisplayText(id)}"…`;
+  void tui.client
+    .call<Record<string, unknown>>('plugins.reload', { id: `${kind}:${id}` })
+    .then(async (res) => {
+      if (isGone()) return;
+      await actions.refreshPluginCommands?.();
+      if (isGone() || tui.activeWorkspaceModal !== wm) return;
+      const { isWhole, text } = loadedPluginText(res, `${kind}:${id}`, id);
+      wm.statusNotice = isWhole ? doneNotice(text) : failedNotice(text);
+      await refreshActivePluginModal(tui, actions);
+    })
+    .catch((err) => {
+      if (isGone() || tui.activeWorkspaceModal !== wm) return;
+      wm.statusNotice = sanitizeDisplayText(failure(err, 'Loading failed'));
+      actions.renderNow();
+    });
+}
+
 function handlePluginListKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -533,12 +566,12 @@ function handlePluginListKey(
       wm.statusNotice = `Stopping "${sanitizeDisplayText(pending.pluginId)}"…`;
       actions.renderNow();
       void tui.client
-        .call<Record<string, unknown>>('plugins.unload', { id: pending.pluginId })
+        .call<Record<string, unknown>>('plugins.unload', { id: `${pending.pluginKind ?? 'plugin'}:${pending.pluginId}` })
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           await actions.refreshPluginCommands?.();
           if (tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`Stopped "${sanitizeDisplayText(pending.pluginId)}". Ctrl+R loads it again.`);
+            wm.statusNotice = doneNotice(`Stopped "${sanitizeDisplayText(pending.pluginId)}". Ctrl+D loads it again.`);
             await refreshActivePluginModal(tui, actions);
           }
         })
@@ -614,10 +647,16 @@ function handlePluginListKey(
     return;
   }
   if (ev.ctrl && ev.name === 'd') {
-    if (focused?.entryKind === 'plugin') {
-      wm.confirmAction = { kind: 'unload', pluginId: focused.plugin.id };
-    } else {
+    const plugin = focused?.entryKind === 'plugin' ? focused.plugin : undefined;
+    const action = plugin && pluginLoadAction(plugin);
+    if (!plugin) {
       wm.statusNotice = 'Select a plugin first. A bundle by itself does not run.';
+    } else if (action === 'load') {
+      loadPlugin(tui, actions, wm, plugin);
+    } else if (action === 'stop') {
+      wm.confirmAction = { kind: 'unload', pluginId: plugin.id, pluginKind: plugin.kind };
+    } else {
+      wm.statusNotice = sanitizeDisplayText(pluginStateSentence(plugin.name || plugin.id, plugin.state, plugin.reason));
     }
     actions.renderNow();
     return;
@@ -901,18 +940,10 @@ export function handlePluginDaemonEvent(
 ): boolean {
   const pluginChanged = parsePluginChangedEvent(rawEvent);
   if (pluginChanged) {
-    if (pluginChanged.action === 'unloaded') {
-      if (pluginChanged.pluginId) {
-        const prefix = `${pluginChanged.pluginId}:`;
-        for (const k of [...tui.pluginStatusItems.keys()]) {
-          if (k.startsWith(prefix)) tui.pluginStatusItems.delete(k);
-        }
-        for (const k of [...tui.pluginWidgets.keys()]) {
-          if (k.startsWith(prefix)) tui.pluginWidgets.delete(k);
-        }
-      } else {
-        tui.pluginStatusItems.clear();
-        tui.pluginWidgets.clear();
+    if (pluginChanged.hasEnded) {
+      const prefix = `${pluginChanged.pluginId}:`;
+      for (const slots of [tui.pluginStatusItems, tui.pluginWidgets]) {
+        for (const key of slots.keys()) if (key.startsWith(prefix)) slots.delete(key);
       }
     }
     void actions.refreshPluginCommands?.();

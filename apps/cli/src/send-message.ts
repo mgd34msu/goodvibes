@@ -25,8 +25,8 @@ export interface MessageHooks {
   readonly onQueued?: (() => void) | undefined;
   /** Asked when its turn has come. Then it does not go out, because one before it couldn't and both are being written again. */
   readonly isTakenBack?: (() => boolean) | undefined;
-  /** It goes out now. What is noted here is there also when the app ends before the answer. */
-  readonly onBegun?: ((message: UnansweredMessage) => void) | undefined;
+  /** It goes out once this has ended. What is noted here is there also when the app ends before the answer. */
+  readonly onBegun?: ((message: UnansweredMessage) => Promise<void>) | undefined;
   readonly onSent?: ((messageId: string) => void) | undefined;
   /** The message waits for a connection. What is entered after it does not. */
   readonly onWaiting?: (() => void) | undefined;
@@ -175,7 +175,7 @@ async function send(
     text,
     before: there && [...there.filter(({ content }) => readSentPrompt(content).text === text).map(({ id }) => id), ...outbox.notShown],
   };
-  onBegun?.(sent);
+  await onBegun?.(sent);
   try {
     const { messageId } = await client.call<{ readonly messageId: string }>(method, message, {
       idempotencyKey: sent.key,

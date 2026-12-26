@@ -27,6 +27,8 @@ export interface LineTerminal {
   write(text: string): void;
   /** What the user types, kept out of the history. Nothing when they cancel, or once `signal` is aborted. */
   ask(question: string, options: { readonly isHidden?: boolean | undefined; readonly signal: AbortSignal }): Promise<string | undefined>;
+  /** Asks until it gets yes or no; Enter alone is no. Any other line goes to the chat. */
+  askYesNo(question: string, signal: AbortSignal): Promise<boolean | undefined>;
   choose(title: string, choices: ReadonlyArray<{ readonly id: string; readonly label: string; readonly detail?: string | undefined }>): Promise<string | undefined>;
   /** Ctrl+C aborts the signal `work` gets. */
   untilStopped(work: (stopped: AbortSignal) => Promise<void>): Promise<void>;
@@ -121,8 +123,8 @@ class StepQuestions {
     if (step.kind === 'form') return this.fill(step.fields);
     if (step.kind !== 'page') return undefined;
     if (step.needsConsent) {
-      const typed = await this.terminal.ask('Open this page? (y/n)', { signal: this.signal });
-      return typed === undefined ? undefined : { kind: 'consent', agrees: /^y(?:es)?$/i.test(typed.trim()) };
+      const agrees = await this.terminal.askYesNo('Open this page? (y/n)', this.signal);
+      return agrees === undefined ? undefined : { kind: 'consent', agrees };
     }
     const text = await this.insist(step.bringsBack === 'code' ? 'Code from the page' : ADDRESS_QUESTION);
     return text === undefined ? undefined : { kind: 'text', text };

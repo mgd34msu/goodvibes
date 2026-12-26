@@ -2,7 +2,9 @@ import { z } from 'zod';
 import {
   cantBe,
   cantBeRead,
+  chatsOf,
   defineModule,
+  firstChars,
   type GoodVibesModule,
   hasLineBreak,
   type ListPage,
@@ -269,12 +271,28 @@ export class JiraTrackerService {
     };
   }
 
-  async transitionIssue(input: { readonly issueKey: string; readonly transitionId: string }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
+  /** The number of the step that is called like this or leads to a status called like this. */
+  private async transitionTo(path: string, asked: string): Promise<string> {
+    const answer = await this.request<unknown>(path);
+    const steps = (isRecord(answer) && Array.isArray(answer['transitions']) ? answer['transitions'].filter(isRecord) : []).map((step) => ({
+      id: String(step['id'] ?? ''),
+      names: [step['name'], isRecord(step['to']) ? step['to']['name'] : undefined].map((name) => String(name ?? '').trim()),
+    }));
+    const wanted = asked.trim().toLowerCase();
+    const step = steps.find(({ names }) => names.some((name) => name.toLowerCase() === wanted));
+    if (step) return step.id;
+    const there = [...new Set(steps.map(({ names: [name, status] }) => status || name))].join(', ');
+    throw new Error(`This issue can't go to "${firstChars(asked.trim(), 120)}" at Jira now. It can go to: ${there || 'nothing'}.`);
+  }
+
+  /** `transitionId` is the number of a step in the issue's workflow, and `to` the name of it or of the status it leads to. */
+  async transitionIssue(input: { readonly issueKey: string; readonly transitionId?: string | undefined; readonly to?: string | undefined }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
     const issueKey = input.issueKey.trim().toUpperCase();
     if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(cantBe(input.issueKey, 'key of an issue', 'Jira'));
-    const transitionId = input.transitionId.trim();
-    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(input.transitionId, 'number of a step', 'Jira'));
-    await this.request(`/rest/api/${await this.isOwnServer() ? 2 : 3}/issue/${encodeURIComponent(issueKey)}/transitions`, {
+    const path = `/rest/api/${await this.isOwnServer() ? 2 : 3}/issue/${encodeURIComponent(issueKey)}/transitions`;
+    const transitionId = input.transitionId?.trim() ?? await this.transitionTo(path, input.to ?? '');
+    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(transitionId, 'number of a step', 'Jira'));
+    await this.request(path, {
       method: 'POST',
       body: { transition: { id: transitionId } },
     });
@@ -306,34 +324,11 @@ export function createJiraTrackerModule(
       capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
     },
     setup(ctx) {
-      const isVerifiedSession = (sid: string): boolean =>
-        Boolean(options?.isKnownSession?.(sid));
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Jira credentials.`,
-          );
-        }
-        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'your Jira account');
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
-        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
+        if (options?.isKnownSession?.(sid) === false) return;
         options?.exposure?.record(sid, 'jira', origin);
         options?.taintLedger?.recordRead(sid, 'jira', origin, text);
       };
@@ -348,7 +343,7 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('jira.issues.search', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p);
           if (issues.length > 0) {
             const summary = issues
@@ -371,21 +366,22 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('jira.issues.create', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.createIssue(p);
         },
       });
       ctx.registerRpc({
         method: 'jira.issues.transition',
         riskClass: 'network',
-        description: 'Transition a Jira issue to a new workflow state',
+        description: 'Transition a Jira issue to a new workflow state: transitionId, or the name of the step or the status as to',
         inputSchema: z.object({
           issueKey: z.string().trim().min(1).max(32),
-          transitionId: z.string().trim().min(1).max(10),
+          transitionId: z.string().trim().min(1).max(10).optional(),
+          to: z.string().trim().min(1).max(255).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
-        }),
+        }).refine(({ transitionId, to }) => (transitionId ?? to) !== undefined, 'Name the status the issue goes to.'),
         handler: async (p) => {
-          assertOwnerSession('jira.issues.transition', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.transitionIssue(p);
         },
       });
@@ -400,34 +396,13 @@ export function createJiraTrackerModule(
         }),
         activityLabel: () => 'Searching Jira issues',
         execute: async (i, toolCtx) => {
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused jira_issues: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused jira_issues: non-owner / peer-exposed session cannot access owner Jira credentials.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused jira_issues: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const p = i as { jql: string; maxResults?: number; cursor?: string };
           const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)') + sayMorePages(page);
-          if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `jira:${p.jql.trim().slice(0, 80)}`, output);
-          }
+          recordRead(chat.sessionId, `jira:${p.jql.trim().slice(0, 80)}`, output);
           return { output, detail: `${issues.length} issues` };
         },
       });

@@ -49,6 +49,7 @@ import {
   type ClientRelayOptions,
   type RelayTunnelConnection,
 } from './relay-client.ts';
+import { applyFirstDetail, applyReply, askForReply, isAboutMessagesOf, withTextsHere, type LackingReply } from './replies-here.ts';
 import {
   DEFAULT_RESUME_REPLACEMENT_AFTER_MS,
   DEFAULT_ROUTE_ENVIRONMENT,
@@ -64,12 +65,11 @@ import {
   type ResumeProbeResult,
 } from './routes.ts';
 import {
-  GoodVibesRpcError,
   parseStructuredRpcError,
   serializeStepUpAssertion,
   type GoodVibesRpcCallOptions,
 } from './rpc-error.ts';
-import { postRpc, type SendRequest } from './rpc-post.ts';
+import { postRpc, resultIn, type SendRequest } from './rpc-post.ts';
 import {
   applyEnvelope,
   applyOlderMessages,
@@ -81,6 +81,7 @@ import {
   type ClientRuntimeState,
 } from './state-reducer.ts';
 import { shareHeaders } from './share-sign-in.ts';
+import { isWithCookie, relaySignIn, type SignInToEnd } from './sign-out.ts';
 import { seekSocket } from './socket-seek.ts';
 import {
   areRoutesEquivalent,
@@ -111,6 +112,12 @@ const LARGEST_PART_CHARS = 16 * 1024 * 1024;
 /** What comes in pieces, many of them a second. */
 const PIECES: ReadonlySet<string | undefined> = new Set(['turn.delta', 'turn.thinking_delta', 'turn.delta_ack', 'turn.tool_progress', 'pty.output']);
 
+/** A session that is loaded for the first time, with the events that have come of it since. */
+interface FirstLoad {
+  readonly sessionId: string;
+  readonly events: EventEnvelope[];
+}
+
 /** What a route needs is loaded as soon as the route is known. When that fails, the connection over it says so. */
 function prepareFor(routes: readonly ClientRoute[]): void {
   if (routes.some(({ kind }) => kind === 'relay')) void loadRelayTunnel().catch(() => undefined);
@@ -138,6 +145,9 @@ export class GoodVibesClient {
   private readonly loadsAgain = new Map<string, { readonly cursor: number; readonly load: Promise<SessionDetailSnapshot> }>();
   private readonly olderLoads = new Map<string, Promise<boolean>>();
   private readonly openedSessions = new Set<string>();
+  private readonly firstLoads = new Set<FirstLoad>();
+  /** The replies that are asked for right now, because they are not here as the service has them. */
+  private readonly repliesAsked = new Set<string>();
   private readonly lateFiles = new LateFiles(
     async ({ id, sessionId }, file, signal) => {
       const params = { sessionId, messageId: id, fileId: file.id };
@@ -146,10 +156,14 @@ export class GoodVibesClient {
     },
     (sessionId) => this.setState(this.withFiles(this.transport.state, sessionId)),
   );
-  private readonly waitingCalls = new Map<string, { readonly call: WaitingCall; readonly stop: () => void }>();
+  private readonly waitingCalls = new Map<string, { readonly call: WaitingCall; readonly stop: () => string | undefined }>();
   private readonly callLine: CallLine = {
     connection: () => this.currentConnection(),
     isInOrder: () => this.transport.ws !== null,
+    larger: () => {
+      const { ws, larger, relayTunnel } = this.transport;
+      return ws ? larger?.() : relayTunnel?.largerMessages;
+    },
     traffic: () => {
       const { ws, relayTunnel, lastHeardAt } = this.transport;
       return ws ? `${lastHeardAt} ${ws.bufferedAmount}` : `${relayTunnel?.lastReceivedAt} ${relayTunnel?.bufferedAmount}`;
@@ -245,6 +259,7 @@ export class GoodVibesClient {
       heartbeatTimer: null,
       relayCheckTimer: null,
       lastHeardAt: 0,
+      larger: null,
       snapshotResyncInFlight: false,
       openResolve: null,
       openReject: null,
@@ -555,7 +570,9 @@ export class GoodVibesClient {
     }
   }
 
-  private setState(next: ClientRuntimeState, immediate = false): void {
+  private setState(state: ClientRuntimeState, immediate = false): void {
+    // The service that answers next is not the one that was ending.
+    const next = state.endsAfter !== undefined && state.connection !== 'connected' ? { ...state, endsAfter: undefined } : state;
     if (next.connection !== this.transport.state.connection) this.options.onBeforeNews?.();
     this.transport.state = next;
     const mode = this.options.stateFlushMode ?? 'sync';
@@ -823,7 +840,11 @@ export class GoodVibesClient {
         }
         if (this.cameOverTheOther(frame.envelope)) break;
         const isDuplicateDurable = frame.envelope.seq > 0 && frame.envelope.seq <= t.state.cursor;
-        const ev = frame.envelope.event;
+        if (!isDuplicateDurable) {
+          for (const { sessionId, events } of this.firstLoads) if (isAboutMessagesOf(sessionId, frame.envelope)) events.push(frame.envelope);
+        }
+        const { envelope, lacking } = withTextsHere(t.state, frame.envelope);
+        const ev = envelope.event;
         const trackPtyInState = this.options.trackPtyOutputInState === true;
 
         if (ev.type === 'pty.output') {
@@ -860,7 +881,7 @@ export class GoodVibesClient {
           : undefined;
         const eventState = applyEnvelope(
           t.state,
-          frame.envelope,
+          envelope,
           trackPtyInState ? { trackPtyOutputInState: true } : undefined,
         );
         const nextState = ev.type === 'message.upserted'
@@ -870,11 +891,13 @@ export class GoodVibesClient {
           this.setState(nextState);
         }
         if (!isDuplicateDurable && !t.closed && !t.disposed) {
-          if (ev.type === 'session.updated') {
+          if (lacking) {
+            void this.loadReply(lacking);
+          } else if (ev.type === 'session.updated') {
             // Also when a load runs already, which may have begun before the switch
             if (ev.branchSwitched && this.openedSessions.has(ev.session.id)) this.loadAgain(ev.session.id);
           } else if (
-            (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
+            (ev.type === 'turn.delta_ack' || ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta' || ev.type === 'session.rewound')
             && nextState.needsResync
             && nextState.resyncSessionIds?.includes(ev.sessionId)
             && !this.loadsAgain.has(ev.sessionId)
@@ -892,7 +915,7 @@ export class GoodVibesClient {
           }
         }
         if (!isDuplicateDurable) {
-          const emitEnv = this.deduplicateDeltaForSubscribers(frame.envelope);
+          const emitEnv = this.deduplicateDeltaForSubscribers(envelope);
           if (emitEnv) {
             this.dispatchEventToListeners(emitEnv);
           }
@@ -970,9 +993,17 @@ export class GoodVibesClient {
     return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.isRepeatable ?? callOptions.idempotencyKey !== undefined);
   }
 
-  /** Stops a call that takes long (`state.waitingCalls`), or the waiting for it when the service can't stop it. */
-  stopCall(callId: string): void {
-    this.waitingCalls.get(callId)?.stop();
+  /**
+   * Stops a call that takes long (`state.waitingCalls`), or the waiting for it when the service can't stop it. When only
+   * the waiting ended, it gives what to say of the work: the screen that made the call can be closed by now.
+   */
+  stopCall(callId: string): string | undefined {
+    return this.waitingCalls.get(callId)?.stop();
+  }
+
+  /** The same for several calls that are shown as one. */
+  stopCalls(callIds: readonly string[]): string | undefined {
+    return callIds.map((callId) => this.stopCall(callId)).find((said) => said !== undefined);
   }
 
   private async callUntilAnswered<TResult>(
@@ -1127,25 +1158,7 @@ export class GoodVibesClient {
       if (useRelayTransport) t.relayCalls.add(posted);
       const res = await posted.finally(() => { t.relayCalls.delete(posted); });
       this.options.onBeforeNews?.();
-      const rawText = res.text;
-      let body: Record<string, unknown> | null = null;
-      if (rawText.trim()) {
-        try {
-          const parsed = JSON.parse(rawText) as unknown;
-          body = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : null;
-        } catch {
-          body = null;
-        }
-      }
-      if (!res.ok || body?.['ok'] === false) {
-        throw parseStructuredRpcError(body, res.status, rawText);
-      }
-      if (!body) {
-        throw new GoodVibesRpcError(`Invalid non-JSON RPC response (${res.status})`, { status: res.status });
-      }
-      return body['result'];
+      return resultIn(res);
     }
     const requestId = `req_${this.reqCounter++}`;
     return new Promise((resolve, reject) => {
@@ -1258,20 +1271,49 @@ export class GoodVibesClient {
     return { ...rest, messages: [...(getOwn(this.transport.state.messagesBySession, sessionId) ?? detail.messages)] };
   }
 
+  /** Puts a reply right that is not here as the service has it. */
+  private async loadReply(lacking: LackingReply): Promise<void> {
+    const { sessionId, messageId } = lacking;
+    if (this.repliesAsked.has(messageId)) return;
+    this.repliesAsked.add(messageId);
+    const t = this.transport;
+    const epoch = this.sourceEpoch;
+    const isOver = (): boolean => t.closed || this.sourceEpoch !== epoch;
+    try {
+      for (let next: ClientRuntimeState | undefined; !next;) {
+        const reply = await askForReply(t.state, lacking, (params) => this.callUntilAnswered('session.reply', { ...params, ...this.filesAlong() }));
+        if (isOver()) return;
+        next = applyReply(t.state, reply);
+        if (next) this.setState(this.withFiles(next, sessionId));
+      }
+    } catch {
+      if (!isOver()) this.loadAgain(sessionId);
+    } finally {
+      this.repliesAsked.delete(messageId);
+    }
+  }
+
   private async loadNewestPart(sessionId: string): Promise<SessionDetailSnapshot> {
     const t = this.transport;
     const epoch = this.sourceEpoch;
     this.openedSessions.add(sessionId);
+    const isLoaded = (): boolean => getOwn(t.state.loadedSessions, sessionId) === true;
+    const firstLoad: FirstLoad | undefined = isLoaded() ? undefined : { sessionId, events: [] };
+    if (firstLoad) this.firstLoads.add(firstLoad);
     const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
       'session.detail',
       { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, ...this.filesAlong() },
-    );
+    ).finally(() => { if (firstLoad) this.firstLoads.delete(firstLoad); });
     if (t.closed || this.sourceEpoch !== epoch) return detail;
-    const nextState = this.withFiles(applySessionDetail(t.state, detail), detail.session.id);
+    const loaded = firstLoad && !isLoaded()
+      ? applyFirstDetail(t.state, detail, firstLoad.events)
+      : { state: applySessionDetail(t.state, detail), lacking: [] };
+    const nextState = this.withFiles(loaded.state, detail.session.id);
     if (nextState === t.state) {
       return detail;
     }
     this.setState(nextState);
+    for (const reply of loaded.lacking) void this.loadReply(reply);
     const mergedMessages = getOwn(nextState.messagesBySession, detail.session.id) ?? [];
     for (const m of mergedMessages) {
       if (m.deliveryState === 'streaming') {
@@ -1645,14 +1687,28 @@ export class GoodVibesClient {
     this.deliveredDeltaLen.clear();
     this.deliveredThinkingLen.clear();
     this.loadsAgain.clear();
+    this.repliesAsked.clear();
   }
 
-  async logout(): Promise<void> {
+  private signInToEnd(): SignInToEnd | undefined {
     const t = this.transport;
-    const wasRelay = t.activeTransport === 'relay'
-      || (t.ws === null && t.sseAbort === null && t.activeRoute?.kind === 'relay');
-    const logoutBase = wasRelay ? '' : this.resolveCurrentHttpBaseUrl();
-    const logoutToken = wasRelay ? undefined : this.getTokenForRoute(t.activeRoute);
+    if (t.disposed) return undefined;
+    const route = t.activeRoute ?? t.routeSelector.getRoutes(this.environmentId)[0] ?? null;
+    const token = this.getTokenForRoute(route);
+    try {
+      if (route?.kind === 'relay') return token ? relaySignIn(token, resolveRelayDialOptions(t, route)) : undefined;
+      const base = route ? deriveHttpBaseUrl(route.url, route.httpBaseUrl) : this.resolveCurrentHttpBaseUrl();
+      return base && (token || isWithCookie({ base })) ? { base, token, headers: shareHeaders(this.options, base) } : undefined;
+    } catch {
+      // Without a usable address it was never signed in
+      return undefined;
+    }
+  }
+
+  /** Disconnects and wipes what this client holds, at once. Answers what it was signed in with, which `endSignIn` ends in the service. */
+  logout(): SignInToEnd | undefined {
+    const t = this.transport;
+    const signIn = this.signInToEnd();
     this.authToken = undefined;
     t.relayOptions = undefined;
     this.boundEndpointKeys = new Set();
@@ -1662,23 +1718,7 @@ export class GoodVibesClient {
     t.reconnectAttempt = 0;
     t.hasOpenedWsOnce = false;
     this.setState(createInitialClientState(), true);
-    if (wasRelay || !logoutBase || t.disposed) {
-      return;
-    }
-    const fetchFn = resolveFetchImpl(this.options.fetchImpl);
-    try {
-      const headers: Record<string, string> = shareHeaders(this.options, logoutBase);
-      if (logoutToken) headers['Authorization'] = `Bearer ${logoutToken}`;
-      const res = await fetchFn(`${logoutBase}/api/logout`, {
-        method: 'POST',
-        headers,
-        ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
-        signal: AbortSignal.timeout(3_000),
-      });
-      await res.body?.cancel().catch(() => {});
-    } catch {
-      // Best-effort server logout after immediate local disconnect and state wipe
-    }
+    return signIn;
   }
 
   disconnect(): void {

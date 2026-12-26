@@ -10,7 +10,6 @@ import {
   computeEd25519SpkiFingerprint,
   fetchAndVerifyBundle,
   installVerifiedBundle,
-  MAX_PANEL_UI_HTML_BYTES,
   normalizePanelRenderOutput,
   parseMarketplaceIndex,
   PluginRuntimeHost,
@@ -353,7 +352,7 @@ describe('Declarative Plugin UI widgets, pageSlot metadata & size bounds', () =>
         })),
       },
       tabs: Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, label: `Tab ${i}` })),
-      uiHtml: '<div>' + 'x'.repeat(MAX_PANEL_UI_HTML_BYTES + 8_192) + '</div>',
+      uiHtml: `<div>${'x'.repeat(200_000)}</div>`,
     });
 
     expect(large.structured?.metrics?.length).toBe(50);
@@ -365,7 +364,7 @@ describe('Declarative Plugin UI widgets, pageSlot metadata & size bounds', () =>
     expect(large.structured?.progress?.map((p) => p.label)).toEqual(Array.from({ length: 30 }, (_, i) => `P${i}`));
     expect(large.structured?.form?.fields.length).toBe(40);
     expect(large.structured?.tabs?.length).toBe(30);
-    expect(Buffer.byteLength(large.structured?.uiHtml ?? '', 'utf8')).toBeLessThanOrEqual(MAX_PANEL_UI_HTML_BYTES);
+    expect(large.structured?.uiHtml).toBe(`<div>${'x'.repeat(200_000)}</div>`);
 
     // Invalid slot inside sandboxed registerPanel must fail activation
     const work = makeTmpDir('gv-p3-badslot-');

@@ -21,7 +21,6 @@ import {
   type ProgramConversation,
   type ProgramModel,
   type ProjectRecord,
-  type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import {
@@ -31,14 +30,18 @@ import {
   ProgramSignInNeededError,
   sanitizeDriverErrorText,
   SharedQuestion,
+  type AddedMessages,
+  type AddedMessagesQuestion,
   type StoredConversation,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { mapLimit } from '@goodvibes/judgment';
 import { UNNAMED_SESSION } from '@goodvibes/kernel';
 import { Pace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { removeAttachmentFiles } from './attachment-files.ts';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { keepLargeFiles, removeUnheldFiles } from './seen-files.ts';
 import { discoverProjectSkills } from './work-project.ts';
 
 const PAGE_ROWS = 50;
@@ -350,14 +353,14 @@ export class ProgramConversations {
     });
 
     const sessionId = randomUUID();
-    const { messages, outputs } = await asMessages(sessionId, driverId, read);
-    const toolOutputs = await mapLimit(outputs, 8, async ({ text, ...call }) => ({ ...call, body: await Bun.zstdCompress(text) }));
     const { conversations } = idleDriverSessions;
     const key = programKey(driverId, acpAgentId);
-    if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
-    for (const unfinished of conversations.claimedForNone(key, picked.id)) await this.clearImport(unfinished);
     let isNewProject: boolean;
     try {
+      const { messages, outputs } = await asMessages(this.daemon.dataDir, sessionId, driverId, read);
+      const toolOutputs = await mapLimit(outputs, 8, async ({ text, ...call }) => ({ ...call, body: await Bun.zstdCompress(text) }));
+      if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
+      for (const unfinished of conversations.claimedForNone(key, picked.id)) await this.clearImport(unfinished);
       // From here on until the session is added, a claim for a session that is not there tells what has to be cleared.
       await sink.storeAhead(sessionId, messages, toolOutputs, () => conversations.claim(sessionId, key, picked.id));
       if (live.daemonStopped) throw new Error('GoodVibes is stopping.');
@@ -382,19 +385,17 @@ export class ProgramConversations {
         updatedAt: messages.at(-1)?.updatedAt ?? startedAt,
       };
       const note = this.whatIsMissing(program, read, unusable);
-      sink.importSession(
-        {
-          ...(isNewProject ? { project } : {}),
-          session,
-          ...(note ? { note: { id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt } satisfies SessionNote } : {}),
-        },
+      sink.importSessions(
+        { ...(isNewProject ? { project } : {}), sessions: [{ session }] },
         () => {
+          if (note) sink.storeNote({ id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt });
           conversations.takeOver(sessionId, key, {
             place: programAccounts.conversationPlace(program),
             cwd: project.path,
             nativeId: picked.id,
             title,
             lastMessageId: messages.at(-1)?.id,
+            known: read.end,
           });
           if (acpAgentId) sink.setSetting(`session.overrides.${sessionId}`, { acpAgentId });
         },
@@ -409,10 +410,18 @@ export class ProgramConversations {
     return sessionId;
   }
 
-  /** Takes away the messages stored for a session that was never added, and lets go of its conversation. */
+  /** Takes away the messages and files stored for a session that was never added, and lets go of its conversation. */
   private async clearImport(sessionId: string): Promise<void> {
-    await this.daemon.sink.clearImport(sessionId);
-    this.daemon.idleDriverSessions.conversations.unclaim(sessionId);
+    const { sink, dataDir, idleDriverSessions } = this.daemon;
+    await sink.clearImport(sessionId);
+    idleDriverSessions.conversations.unclaim(sessionId);
+    await removeAttachmentFiles(dataDir, sessionId).then(() => removeUnheldFiles(dataDir));
+  }
+
+  /** What the user has added to a conversation of GoodVibes in the program itself. */
+  async readAdded(program: Program, question: AddedMessagesQuestion): Promise<AddedMessages | undefined> {
+    this.daemon.assertDriverAllowedByManagedPolicy(program.driverId);
+    return this.ask(program, question.cwd, async (conversations) => conversations.readAdded?.(question));
   }
 
   private projectAt(folder: string): ProjectRecord | undefined {
@@ -469,7 +478,7 @@ async function withMissingFolders(rows: readonly ListedConversation[]): Promise<
   return rows.map((row) => (row.sessionId === undefined && gone.has(row.cwd) ? { ...row, isFolderGone: true } : row));
 }
 
-async function asMessages(sessionId: string, driverId: ConversationSource['driverId'], read: StoredConversation): Promise<{
+async function asMessages(dataDir: string, sessionId: string, driverId: ConversationSource['driverId'], read: StoredConversation): Promise<{
   readonly messages: readonly MessageRecord[];
   readonly outputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly text: string }>;
 }> {
@@ -481,7 +490,7 @@ async function asMessages(sessionId: string, driverId: ConversationSource['drive
     const { role, content, deliveryState } = said;
     const times = { createdAt: said.startedAt, updatedAt: said.endedAt };
     if (role === 'user') {
-      const attachments = said.attachments.length > 0 ? { attachments: [...said.attachments] } : {};
+      const attachments = said.attachments.length > 0 ? { attachments: keepLargeFiles(dataDir, sessionId, said.attachments) } : {};
       messages.push({ id: randomUUID(), sessionId, role, content, deliveryState, ...attachments, ...times });
       continue;
     }

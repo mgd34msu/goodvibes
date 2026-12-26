@@ -3,6 +3,7 @@ import type {
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
+  McpNotKept,
   McpServerSignIn,
   ModuleManifest,
   OptionValue,
@@ -30,6 +31,7 @@ import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-c
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { ContractEngine } from '@goodvibes/mod-contracts';
+import type { FileOpenings } from '@goodvibes/mod-email';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { KnowledgeGraphStore, TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
@@ -92,6 +94,8 @@ import type { NextMessages } from './next-message.ts';
 import type { OwnTurns } from './own-turns.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
+import type { ProgramAdditions } from './program-additions.ts';
+import type { ProgramConversations } from './program-conversations.ts';
 import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
@@ -345,6 +349,8 @@ export interface McpClientEntry {
   readonly project?: string | undefined;
 }
 
+export type RemovedMcpServer = Pick<McpConnectConfig, 'id' | 'transport' | 'command' | 'url' | 'project'>;
+
 export interface McpConnectConfig {
   readonly id: string;
   readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
@@ -378,8 +384,6 @@ export interface McpConnectConfig {
   /** Ends the start of its new connection. One that runs goes on as it was. */
   readonly stop?: AbortSignal | undefined;
 }
-
-export type McpNotKept = 'headers' | 'variables' | 'sign-in';
 
 export interface McpConnectResult {
   readonly id: string;
@@ -443,6 +447,8 @@ export interface DaemonLiveServices {
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   /** The dictations that are kept, while the voice module is on. */
   recordings: Recordings | null;
+  /** Which files of mails are open on which device, while the email module is on. */
+  mailFiles: FileOpenings | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
@@ -484,6 +490,10 @@ export interface SpawnDelegatedSessionResult {
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
   readonly hostNodeId?: string | undefined;
+  /** What the machine it works on is called. */
+  readonly hostName?: string | undefined;
+  /** Why it runs here although it was meant for another machine. */
+  readonly whyHere?: string | undefined;
   readonly remoteSessionId?: string | undefined;
   readonly fencingToken?: number | undefined;
 }
@@ -549,6 +559,8 @@ export interface DaemonContext {
   readonly cutOffWork: CutOffWork;
   readonly sharedChats: SharedChats;
   readonly ownTurns: OwnTurns;
+  readonly programConversations: ProgramConversations;
+  readonly programAdditions: ProgramAdditions;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;
@@ -631,6 +643,8 @@ export interface DaemonContext {
     readonly prompt: string;
     readonly reason?: string | undefined;
   }>;
+  /** Aborted when the running reply of this session is stopped or paused. */
+  readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
   readonly syncClusterDevices: () => void;
@@ -692,8 +706,13 @@ export interface DaemonContext {
     work: (client: McpClientEntry['client']) => Promise<T>,
     options?: { readonly signal?: AbortSignal | undefined },
   ) => Promise<T>;
-  /** Stops a connection that is not used any more, once its calls have ended. */
-  stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
+  /**
+   * Stops a connection that is not used any more, once its calls have ended. It doesn't wait for them. `removed` is the
+   * server it was for, when that goes with it.
+   */
+  stopMcpClient: (client: McpClientEntry['client'], removed?: RemovedMcpServer) => Promise<void>;
+  /** The servers that were removed while calls ran at them, until those have ended. Another server may have such a name by now. */
+  removedMcpServersWithCalls: () => readonly RemovedMcpServer[];
   /** Why a program of the server is still there after it was stopped; nothing when none is. */
   whyMcpProgramIsLeft: (id: string) => string | undefined;
   cancelMcpReconnect: (id: string) => void;

@@ -7,7 +7,6 @@ const SLUG_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HOSTNAME_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const UNDERSCORE_DNS_LABEL_RE = /^_[a-z0-9](?:[a-z0-9_-]{0,60}[a-z0-9])?$/;
 const NUMERIC_TLD_RE = /^\d+$/;
-const DNS_NAME_WITH_OPTIONAL_WILDCARD_RE = /^[A-Za-z0-9_.*-]{1,253}$/;
 const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
 const PLACEHOLDER_TLDS = new Set(['example', 'invalid', 'test', 'localhost', 'local', 'internal', 'lan', 'home']);
 const PLACEHOLDER_DOMAINS = new Set(['example.com', 'example.org', 'example.net']);
@@ -54,80 +53,46 @@ export function normalizeHostname(raw: string | undefined | null): string {
  * - rejects IPv4/IPv6 literals and restricted/loopback/local/metadata hosts via `@goodvibes/sandbox`
  * - enforces RFC 1123 labels (`[a-z0-9-]`, max 63 chars/label, max 253 total, at least 2 labels)
  */
-export function assertValidHostname(raw: string, label = 'hostname'): string {
+export function assertValidHostname(raw: string): string {
+  return checkedName(raw, (part) => HOSTNAME_LABEL_RE.test(part));
+}
+
+function checkedName(raw: string, isLabel: (part: string) => boolean): string {
   const trimmed = cleanString(raw);
-  if (!trimmed) {
-    throw new CloudflareControlPlaneError(`Invalid ${label}: value is empty`, 'CLOUDFLARE_INVALID_HOSTNAME', 400);
-  }
-  if (trimmed.includes('*')) {
-    throw new CloudflareControlPlaneError(
-      `Invalid ${label}: wildcards are not permitted ("${redactLocalText(trimmed)}")`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  if (/[/:?#@\s\\]/.test(trimmed) || trimmed.includes('..')) {
-    throw new CloudflareControlPlaneError(
-      `Invalid ${label}: "${redactLocalText(trimmed)}"`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
+  if (!trimmed) throw noName('Enter a name on the internet, such as goodvibes.example.com.');
+  if (trimmed.includes('*')) throw noName(`"${redactLocalText(trimmed)}" has a * in it. One name is needed here, such as goodvibes.example.com.`);
   const normalized = normalizeHostname(trimmed);
-  if (normalized.length === 0 || normalized.length > 253) {
+  if (IP_LITERAL_RE.test(normalized) || (normalized && isRestrictedHost(normalized))) {
     throw new CloudflareControlPlaneError(
-      `Invalid ${label}: length out of bounds`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  if (IP_LITERAL_RE.test(normalized) || isRestrictedHost(normalized)) {
-    throw new CloudflareControlPlaneError(
-      `Invalid ${label}: restricted or IP host "${redactLocalText(normalized)}" is not allowed`,
+      `Cloudflare can't lead to "${redactLocalText(normalized)}": it is an address, or a name that only your own network knows.`,
       'CLOUDFLARE_RESTRICTED_HOSTNAME',
       400,
     );
   }
   const labels = normalized.split('.');
-  if (labels.length < 2) {
-    throw new CloudflareControlPlaneError(
-      `Invalid ${label}: must be a fully qualified domain name ("${redactLocalText(normalized)}")`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  for (const part of labels) {
-    if (!HOSTNAME_LABEL_RE.test(part)) {
-      throw new CloudflareControlPlaneError(
-        `Invalid ${label}: malformed DNS label "${redactLocalText(part)}"`,
-        'CLOUDFLARE_INVALID_HOSTNAME',
-        400,
-      );
-    }
-  }
-  const tld = labels[labels.length - 1]!;
-  if (NUMERIC_TLD_RE.test(tld)) {
-    throw new CloudflareControlPlaneError(
-      `Invalid ${label}: top-level domain cannot be all-numeric ("${redactLocalText(normalized)}")`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
+  const last = labels.pop();
+  const isName = normalized.length <= 253
+    && labels.length > 0
+    && labels.every(isLabel)
+    && last !== undefined
+    && HOSTNAME_LABEL_RE.test(last)
+    && !NUMERIC_TLD_RE.test(last);
+  if (!isName) throw noName(`"${redactLocalText(trimmed)}" is not a name on the internet. It looks like goodvibes.example.com.`);
   return normalized;
 }
+
+const noName = (text: string): CloudflareControlPlaneError => new CloudflareControlPlaneError(text, 'CLOUDFLARE_INVALID_HOSTNAME', 400);
 
 /**
  * Validate a Cloudflare Tunnel ingress rule hostname.
  * Accepts either a standard FQDN (`assertValidHostname`) or a valid single-leading-wildcard
  * ingress pattern (`*.example.com`) so pre-existing wildcard rules on reused tunnels can be preserved.
  */
-export function assertValidTunnelIngressHostname(raw: string, label = 'tunnel ingress hostname'): string {
+export function assertValidTunnelIngressHostname(raw: string): string {
   const trimmed = cleanString(raw);
-  if (trimmed.startsWith('*.') && !trimmed.slice(2).includes('*')) {
-    const suffix = assertValidHostname(trimmed.slice(2), label);
-    return `*.${suffix}`;
-  }
-  return assertValidHostname(trimmed, label);
+  return trimmed.startsWith('*.') && !trimmed.slice(2).includes('*')
+    ? `*.${assertValidHostname(trimmed.slice(2))}`
+    : assertValidHostname(trimmed);
 }
 
 /**
@@ -136,64 +101,7 @@ export function assertValidTunnelIngressHostname(raw: string, label = 'tunnel in
  * - permits RFC 8552 underscore-prefixed non-TLD labels (e.g. `_acme-challenge.example.com`, `_dmarc.example.com`)
  */
 export function assertValidDnsRecordName(raw: string): string {
-  const trimmed = cleanString(raw);
-  if (
-    !DNS_NAME_WITH_OPTIONAL_WILDCARD_RE.test(trimmed)
-    || trimmed.startsWith('-')
-    || trimmed.endsWith('-')
-    || trimmed.includes('..')
-    || trimmed.includes('*')
-    || /[/:?#@\s\\]/.test(trimmed)
-  ) {
-    throw new CloudflareControlPlaneError(
-      `Invalid DNS hostname: "${redactLocalText(trimmed)}"`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  const normalized = normalizeHostname(trimmed);
-  if (normalized.length === 0 || normalized.length > 253) {
-    throw new CloudflareControlPlaneError(
-      'Invalid DNS hostname: length out of bounds',
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  if (IP_LITERAL_RE.test(normalized) || isRestrictedHost(normalized)) {
-    throw new CloudflareControlPlaneError(
-      `Invalid DNS hostname: restricted or IP host "${redactLocalText(normalized)}" is not allowed`,
-      'CLOUDFLARE_RESTRICTED_HOSTNAME',
-      400,
-    );
-  }
-  const labels = normalized.split('.');
-  if (labels.length < 2) {
-    throw new CloudflareControlPlaneError(
-      `Invalid DNS hostname: must be a fully qualified domain name ("${redactLocalText(normalized)}")`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  const tld = labels[labels.length - 1]!;
-  if (!HOSTNAME_LABEL_RE.test(tld) || NUMERIC_TLD_RE.test(tld)) {
-    throw new CloudflareControlPlaneError(
-      `Invalid DNS hostname: invalid top-level domain "${redactLocalText(tld)}"`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  for (let i = 0; i < labels.length - 1; i += 1) {
-    const part = labels[i]!;
-    const valid = part.startsWith('_') ? UNDERSCORE_DNS_LABEL_RE.test(part) : HOSTNAME_LABEL_RE.test(part);
-    if (!valid) {
-      throw new CloudflareControlPlaneError(
-        `Invalid DNS hostname: malformed DNS label "${redactLocalText(part)}"`,
-        'CLOUDFLARE_INVALID_HOSTNAME',
-        400,
-      );
-    }
-  }
-  return normalized;
+  return checkedName(raw, (part) => (part.startsWith('_') ? UNDERSCORE_DNS_LABEL_RE : HOSTNAME_LABEL_RE).test(part));
 }
 
 /**
@@ -245,7 +153,7 @@ export function assertValidAccessTeamDomain(raw: string): string {
     candidate = `${candidate}${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}`;
   }
 
-  const normalized = assertValidHostname(candidate, 'Cloudflare Access team domain');
+  const normalized = assertValidHostname(candidate);
   if (!normalized.endsWith(CLOUDFLARE_ACCESS_DOMAIN_SUFFIX)) {
     throw new CloudflareControlPlaneError(
       `Cloudflare Access team domain must end with "${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}" (got "${redactLocalText(normalized)}")`,
@@ -322,20 +230,8 @@ export function normalizeProvisionHostnames(input: {
   let workerHostname = normalizeHostname(input.workerHostname);
   const zoneName = normalizeHostname(input.zoneName);
 
-  if (daemonHostname && daemonHostname.includes('*')) {
-    throw new CloudflareControlPlaneError(
-      `Wildcard daemonHostname "${redactLocalText(daemonHostname)}" is not allowed`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
-  if (workerHostname && workerHostname.includes('*')) {
-    throw new CloudflareControlPlaneError(
-      `Wildcard workerHostname "${redactLocalText(workerHostname)}" is not allowed`,
-      'CLOUDFLARE_INVALID_HOSTNAME',
-      400,
-    );
-  }
+  if (daemonHostname.includes('*')) assertValidHostname(daemonHostname);
+  if (workerHostname.includes('*')) assertValidHostname(workerHostname);
 
   if (zoneName && input.needsDaemonHostname) {
     const derivedDaemon = deriveZoneHostname('daemon', zoneName);
@@ -363,7 +259,7 @@ export function normalizeProvisionHostnames(input: {
       input.steps.push({
         name: 'daemon-hostname',
         status: 'warning',
-        message: `Configured daemonHostname ${daemonHostname} does not belong to selected zone ${zoneName}; Tunnel, DNS, and Access hostname automation for the daemon will be skipped.`,
+        message: `${daemonHostname} is not a name in ${zoneName}, so nothing was set up for it.`,
       });
       daemonHostname = '';
     }
@@ -383,7 +279,7 @@ export function normalizeProvisionHostnames(input: {
       input.steps.push({
         name: 'worker-hostname',
         status: 'warning',
-        message: `Configured workerHostname ${workerHostname} does not belong to selected zone ${zoneName}; Worker DNS automation will be skipped.`,
+        message: `${workerHostname} is not a name in ${zoneName}, so the Worker got no name of its own.`,
       });
       workerHostname = '';
     }
@@ -393,7 +289,7 @@ export function normalizeProvisionHostnames(input: {
     input.steps.push({
       name: 'daemon-hostname',
       status: 'warning',
-      message: `Configured daemonHostname ${daemonHostname} is a placeholder or local name; Cloudflare daemon hostname automation will be skipped until a real zone hostname is configured.`,
+      message: `${daemonHostname} is only an example or a name in your own network, so nothing was set up for it. Enter a name in your own domain.`,
     });
     daemonHostname = '';
   }
@@ -401,16 +297,16 @@ export function normalizeProvisionHostnames(input: {
     input.steps.push({
       name: 'worker-hostname',
       status: 'warning',
-      message: `Configured workerHostname ${workerHostname} is a placeholder; Worker DNS automation will be skipped until a real zone hostname is configured.`,
+      message: `${workerHostname} is only an example, so the Worker got no name of its own. Enter a name in your own domain.`,
     });
     workerHostname = '';
   }
 
   if (daemonHostname) {
-    daemonHostname = assertValidHostname(daemonHostname, 'daemonHostname');
+    daemonHostname = assertValidHostname(daemonHostname);
   }
   if (workerHostname) {
-    workerHostname = assertValidHostname(workerHostname, 'workerHostname');
+    workerHostname = assertValidHostname(workerHostname);
   }
 
   return { daemonHostname, workerHostname };

@@ -26,6 +26,12 @@ export interface McpForm {
   readonly variables?: readonly McpVariableDraft[] | undefined;
 }
 
+/** How GoodVibes reaches a server, as a person says it. */
+export const MCP_KINDS: Readonly<Record<McpForm['transport'], string>> = {
+  stdio: 'a program GoodVibes starts', http: 'a server at an address', sse: 'a server at an address (SSE)',
+};
+export const mcpTargetLabel = (transport: McpForm['transport']): string => (transport === 'stdio' ? 'Command' : 'Address');
+
 /** A field of the form; a number is the variable at that place. */
 export type McpFormField = 'name' | 'scope' | 'transport' | 'target' | 'key' | 'key-header' | number;
 
@@ -109,7 +115,7 @@ const mask = (text: string): string => '•'.repeat(Math.min(28, text.length));
 export function mcpFieldText(form: McpForm, field: McpFormField): { readonly label: string; readonly text: string; readonly whenEmpty: string } {
   const key = form.key ?? NO_KEY;
   if (field === 'name') return { label: 'Name', text: form.name, whenEmpty: '(required)' };
-  if (field === 'target') return { label: 'Command / URL', text: form.target, whenEmpty: '(required)' };
+  if (field === 'target') return { label: mcpTargetLabel(form.transport), text: form.target, whenEmpty: '(required)' };
   if (field === 'key') {
     return { label: 'Key', text: mask(key.value), whenEmpty: key.isRemoved ? '(removed)' : key.saved ? '(saved)' : '(only if it needs one)' };
   }

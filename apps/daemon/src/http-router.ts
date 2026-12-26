@@ -428,8 +428,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           );
           return renderMcpOAuthCallbackHtml({
             status: 400,
-            heading: 'MCP authorization failed',
-            body: `The authorization server returned an error (${detail}). Close this tab and retry sign-in in GoodVibes.`,
+            heading: 'You are not signed in',
+            body: `The page you signed in on refused it (${detail}). Close this tab and try again in GoodVibes.`,
           });
         }
 
@@ -438,8 +438,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         if (!rawCode || !rawState) {
           return renderMcpOAuthCallbackHtml({
             status: 400,
-            heading: 'Incomplete MCP OAuth callback',
-            body: 'Missing required authorization code or state parameter. Close this tab and restart sign-in from GoodVibes.',
+            heading: 'You are not signed in',
+            body: 'The page you signed in on did not send everything that is needed. Close this tab and start the sign-in again in GoodVibes.',
           });
         }
 
@@ -447,8 +447,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         if (!matched) {
           return renderMcpOAuthCallbackHtml({
             status: 400,
-            heading: 'Invalid or expired MCP OAuth state',
-            body: 'This MCP sign-in request is unknown, already used, or expired. Close this tab and start a new sign-in from GoodVibes.',
+            heading: 'This sign-in is over',
+            body: 'It was already used, it took too long, or GoodVibes does not know it. Close this tab and start the sign-in again in GoodVibes.',
           });
         }
 
@@ -473,8 +473,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           const status = rpcRes.status >= 400 && rpcRes.status < 600 ? rpcRes.status : 502;
           return renderMcpOAuthCallbackHtml({
             status,
-            heading: 'MCP authorization could not be completed',
-            body: `Token exchange failed: ${safeErr}. Close this tab and retry sign-in from GoodVibes.`,
+            heading: 'You are not signed in',
+            body: `${/[.!?]$/.test(safeErr) ? safeErr : `${safeErr}.`} Close this tab and try again in GoodVibes.`,
           });
         }
 
@@ -486,8 +486,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           : matched.flow.serverId;
         return renderMcpOAuthCallbackHtml({
           status: 200,
-          heading: 'MCP server authorized',
-          body: `Successfully authorized MCP server "${serverId}". You can close this window and return to GoodVibes.`,
+          heading: 'You are signed in',
+          body: `GoodVibes can use the MCP server "${serverId}" now. You can close this tab.`,
         });
       })();
     }
@@ -647,6 +647,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             data: opts.data,
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
+          endWhenIdle: () => srv.timeout(req, IDLE_SECONDS),
         };
         const response = await handleHttpRequest(req, httpCtx);
         if (!response) return response;

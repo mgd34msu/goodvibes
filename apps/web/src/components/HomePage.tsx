@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import {
   connectHome, HOME_ACTION_HELP, HOME_TOKEN_HELP, homeAccessProblem, homeActionProblem, homeDevices, homeHeading, loadHomeRooms, loadHomeStates,
-  nextHomeReading, NO_HOME_ACCESS, NO_HOME_ACTION, runHomeAction, switchHomeDevice, withNewStates,
+  nextHomeReading, NO_HOME_ACCESS, NO_HOME_ACTION, runHomeAction, switchHomeDevice, whyNotDone, withNewStates,
   type GoodVibesClient, type HomeAccess, type HomeDevice, type HomeRooms, type HomeStates,
 } from '@goodvibes/client-runtime';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -155,7 +155,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
         <ReadingLine reading={readings['devices']} what="The devices" onLoad={() => void readDevices({ isByPerson: true })} />
         {!isConfigured && <div className="gv-muted" style={SMALL}>GoodVibes doesn't know yet where Home Assistant is.</div>}
         {isConfigured && isRead(readings['devices']) && states.length === 0 && <div className="gv-muted" style={SMALL}>Home Assistant knows no devices.</div>}
-        {isConfigured && states.length > 0 && roomsProblem && <Problem text={`Shown without their rooms: ${roomsProblem.replace(/\.$/, '')}`} />}
+        {isConfigured && states.length > 0 && roomsProblem && <Problem text={whyNotDone('Shown without their rooms', roomsProblem).replace(/\.$/, '')} />}
         {states.length > 0 && (
           <input
             className="gv-input"

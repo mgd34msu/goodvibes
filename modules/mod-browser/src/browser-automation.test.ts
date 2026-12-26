@@ -3638,7 +3638,7 @@ exec tail -f /dev/null
 
     const staticPage = await staticCtrl.open('https://vendor.example.test/deal', 'sess-r15-owner');
     // 1. Cross-session snapshot MUST fail closed; same-session snapshot records exposure + taint
-    expect(() => staticCtrl.snapshot(staticPage.pageId, 'sess-r15-reader-snap')).toThrow(/another session/i);
+    expect(() => staticCtrl.snapshot(staticPage.pageId, 'sess-r15-reader-snap')).toThrow(/opened in another chat/);
     exposure.clear('sess-r15-owner');
     taintLedger.clear('sess-r15-owner');
     staticCtrl.snapshot(staticPage.pageId, 'sess-r15-owner');
@@ -3648,11 +3648,11 @@ exec tail -f /dev/null
     // 2. browser_snapshot tool enforces cross-session AND unowned-page ownership, and forwards toolCtx?.sessionId on owned pages
     await expect(
       tools.get('browser_snapshot')!({ pageId: staticPage.pageId }, { sessionId: 'sess-r15-tool-reader' }),
-    ).rejects.toThrow(/another session/i);
+    ).rejects.toThrow(/opened in another chat/);
     const unownedStaticPage = await staticCtrl.open('https://vendor.example.test/deal');
     await expect(
       tools.get('browser_snapshot')!({ pageId: unownedStaticPage.pageId }, { sessionId: 'sess-r15-tool-reader' }),
-    ).rejects.toThrow(/unowned operator page/i);
+    ).rejects.toThrow(/not opened in a chat/);
     const ownedToolPage = await staticCtrl.open('https://vendor.example.test/deal', 'sess-r15-tool-reader');
     exposure.clear('sess-r15-tool-reader');
     taintLedger.clear('sess-r15-tool-reader');
@@ -3663,10 +3663,10 @@ exec tail -f /dev/null
     // 3. browser.snapshot & browser.snapshotControls RPC enforce ownership and record exposure/taint for owning sessionId
     await expect(
       rpcs.get('browser.snapshot')!({ pageId: staticPage.pageId, sessionId: 'sess-r15-rpc-snap' }),
-    ).rejects.toThrow(/another session/i);
+    ).rejects.toThrow(/opened in another chat/);
     await expect(
       rpcs.get('browser.snapshotControls')!({ pageId: staticPage.pageId, sessionId: 'sess-r15-rpc-ctrl' }),
-    ).rejects.toThrow(/another session/i);
+    ).rejects.toThrow(/opened in another chat/);
     exposure.clear('sess-r15-owner');
     taintLedger.clear('sess-r15-owner');
     await rpcs.get('browser.snapshot')!({ pageId: staticPage.pageId, sessionId: 'sess-r15-owner' });
@@ -3798,13 +3798,13 @@ exec tail -f /dev/null
           expression: 'document.body.innerText',
           sessionId: 'sess-cdp-eval-reader',
         }),
-      ).rejects.toThrow(/another session/i);
+      ).rejects.toThrow(/opened in another chat/);
       await expect(
         cdpRpcs.get('browser.snapshotControls')!({
           pageId: cdpPage.pageId,
           sessionId: 'sess-cdp-ctrl-reader',
         }),
-      ).rejects.toThrow(/another session/i);
+      ).rejects.toThrow(/opened in another chat/);
 
       cdpExposure.clear('sess-cdp-owner');
       cdpTaint.clear('sess-cdp-owner');
@@ -3846,8 +3846,8 @@ exec tail -f /dev/null
         [{ fieldName: 'secret', selector: '#swap-input', value: 'very-sensitive-token-val' }],
         'sess-cdp-owner',
       );
-      expect(() => cdpCtrl.snapshot(cdpPage.pageId, 'sess-cdp-secret-snap')).toThrow(/another session/i);
-      await expect(cdpCtrl.snapshotControls(cdpPage.pageId, 'sess-cdp-secret-ctrl')).rejects.toThrow(/another session/i);
+      expect(() => cdpCtrl.snapshot(cdpPage.pageId, 'sess-cdp-secret-snap')).toThrow(/opened in another chat/);
+      await expect(cdpCtrl.snapshotControls(cdpPage.pageId, 'sess-cdp-secret-ctrl')).rejects.toThrow(/opened in another chat/);
 
       cdpExposure.clear('sess-cdp-owner');
       cdpTaint.clear('sess-cdp-owner');
@@ -5007,13 +5007,13 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       // --- P2-3: browser.screenshot and browser.cookies RPCs refuse cross-session callers and mark owning session exposed & tainted ---
       await expect(
         rpcs.get('browser.screenshot')!({ pageId: page.pageId, sessionId: 'clean-s' }),
-      ).rejects.toThrow(/another session/i);
+      ).rejects.toThrow(/opened in another chat/);
       expect(exposure.isExposed('clean-s')).toBe(false);
       expect(taintLedger.getSources('clean-s').length).toBe(0);
 
       await expect(
         rpcs.get('browser.cookies')!({ pageId: page.pageId, sessionId: 'clean-s2' }),
-      ).rejects.toThrow(/another session/i);
+      ).rejects.toThrow(/opened in another chat/);
       expect(exposure.isExposed('clean-s2')).toBe(false);
       expect(taintLedger.getSources('clean-s2').length).toBe(0);
 
@@ -5516,7 +5516,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(deniedSnap.isError).toBe(true);
-      expect(deniedSnap.output).toBe('Refused browser_snapshot: non-owner / peer-exposed session cannot read private owner data.');
+      expect(deniedSnap.output).toBe("This chat is led by messages from a channel, so it can't use the browser.");
       expect(deniedSnap.output).not.toContain('Owner Private Dashboard');
 
       const deniedHist = await histTool.execute(
@@ -5524,7 +5524,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(deniedHist.isError).toBe(true);
-      expect(deniedHist.output).toBe('Refused browser_history_read: non-owner / peer-exposed session cannot read private owner data.');
+      expect(deniedHist.output).toBe(deniedSnap.output);
       expect(deniedHist.output).not.toContain('Owner Private Bank Statement');
 
       // Positive control: owner session succeeds on both tools
@@ -5665,26 +5665,26 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       const nonOwnerCtx = { cwd: '.', workspaceRoot: '.', sessionId: 'sess-non-owner' };
       const deniedOpen = await tools.get('browser_open')!.execute({ url: 'https://login.example.test/auth' }, nonOwnerCtx);
       expect(deniedOpen.isError).toBe(true);
-      expect(deniedOpen.output).toMatch(/Refused browser_open/);
+      expect(deniedOpen.output).toMatch(/led by messages from a channel/);
 
       const deniedAct = await tools.get('browser_act')!.execute({ pageId: pageA.pageId, ref: 'e1', action: 'click' }, nonOwnerCtx);
       expect(deniedAct.isError).toBe(true);
-      expect(deniedAct.output).toMatch(/Refused browser_act/);
+      expect(deniedAct.output).toMatch(/led by messages from a channel/);
 
       const deniedClick = await tools.get('browser_click')!.execute({ pageId: pageA.pageId, selector: '#go' }, nonOwnerCtx);
       expect(deniedClick.isError).toBe(true);
-      expect(deniedClick.output).toMatch(/Refused browser_click/);
+      expect(deniedClick.output).toMatch(/led by messages from a channel/);
 
       const deniedType = await tools.get('browser_type')!.execute({ pageId: pageA.pageId, selector: '#inp', text: 'hi' }, nonOwnerCtx);
       expect(deniedType.isError).toBe(true);
-      expect(deniedType.output).toMatch(/Refused browser_type/);
+      expect(deniedType.output).toMatch(/led by messages from a channel/);
 
       // P2-3: Owner session B (different session) MUST fail closed on Session A's pageId across snapshot/act/click/type
       const ownerBCtx = { cwd: '.', workspaceRoot: '.', sessionId: 'sess-owner-b' };
-      await expect(tools.get('browser_snapshot')!.execute({ pageId: pageA.pageId }, ownerBCtx)).rejects.toThrow(/another session/i);
-      await expect(tools.get('browser_act')!.execute({ pageId: pageA.pageId, ref: 'e1', action: 'click' }, ownerBCtx)).rejects.toThrow(/another session/i);
-      await expect(tools.get('browser_click')!.execute({ pageId: pageA.pageId, selector: '#go' }, ownerBCtx)).rejects.toThrow(/another session/i);
-      await expect(tools.get('browser_type')!.execute({ pageId: pageA.pageId, selector: '#inp', text: 'hi' }, ownerBCtx)).rejects.toThrow(/another session/i);
+      await expect(tools.get('browser_snapshot')!.execute({ pageId: pageA.pageId }, ownerBCtx)).rejects.toThrow(/opened in another chat/);
+      await expect(tools.get('browser_act')!.execute({ pageId: pageA.pageId, ref: 'e1', action: 'click' }, ownerBCtx)).rejects.toThrow(/opened in another chat/);
+      await expect(tools.get('browser_click')!.execute({ pageId: pageA.pageId, selector: '#go' }, ownerBCtx)).rejects.toThrow(/opened in another chat/);
+      await expect(tools.get('browser_type')!.execute({ pageId: pageA.pageId, selector: '#inp', text: 'hi' }, ownerBCtx)).rejects.toThrow(/opened in another chat/);
 
       // Positive control: Session A can snapshot its own page
       const ownerACtx = { cwd: '.', workspaceRoot: '.', sessionId: 'sess-owner-a' };
@@ -5822,8 +5822,8 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
 
       // P1-2 & P2-3: Session B MUST be refused on BOTH Session A's page AND unowned operator page across every RPC + fillSecretBatch + submitApprovedCheckoutRef
       for (const [targetPageId, expectedRe] of [
-        [pageA.pageId, /another session/i],
-        [unownedPage.pageId, /unowned operator page/i],
+        [pageA.pageId, /opened in another chat/],
+        [unownedPage.pageId, /not opened in a chat/],
       ] as const) {
         await expect(rpcs.get('browser.snapshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
         await expect(rpcs.get('browser.snapshotControls')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
@@ -5978,8 +5978,8 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
 
       // P1-1 (part 2): browser.assessSafety, browser.remediateFailure, browser.secretFill enforce sessionId ownership
       for (const [targetPageId, expectedRe] of [
-        [pageA.pageId, /another session/i],
-        [unownedPage.pageId, /unowned operator page/i],
+        [pageA.pageId, /opened in another chat/],
+        [unownedPage.pageId, /not opened in a chat/],
       ] as const) {
         await expect(
           rpcs.get('browser.assessSafety')!({ pageId: targetPageId, sessionId: 'sess_owner_B' }),
@@ -6022,7 +6022,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         ['browser.close', { pageId: pageA.pageId, sessionId: 'sess_peer_r31' }],
       ];
       for (const [method, params] of nonOwnerCalls) {
-        await expect(rpcs.get(method)!(params)).rejects.toThrow(/non-owner/i);
+        await expect(rpcs.get(method)!(params)).rejects.toThrow(/led by messages from a channel/);
       }
 
       // P2-3: validateExpectedSite rejects bare multi-part public suffixes AND shared multi-tenant hosting suffixes
@@ -6295,7 +6295,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       expect(pubRpc.textExcerpt).toBe('[REDACTED_LIVE_SECRET_PAGE]');
 
       // P1-1: Internal observeCheckoutSnapshot enforces session ownership and returns scrubbed checkout text
-      await expect(ctrl.observeCheckoutSnapshot(page.pageId, 'sess-other')).rejects.toThrow(/another session/i);
+      await expect(ctrl.observeCheckoutSnapshot(page.pageId, 'sess-other')).rejects.toThrow(/opened in another chat/);
       const internalObs = await ctrl.observeCheckoutSnapshot(page.pageId, 'sess-r32-owner');
       expect(internalObs.textExcerpt).toContain('Order Total: $55.00');
     } finally {

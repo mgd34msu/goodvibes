@@ -73,20 +73,20 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
     && (opSecret !== null || extractVaultSecretKey(config.apiTokenRef) === CLOUDFLARE_OPERATIONAL_TOKEN_KEY)
   ) {
     warnings.push(
-      `Cloudflare operational token (${opRecord.tokenId}) expired on ${opRecord.expiresOn}; mint a new operational token or configure a fallback API token.`,
+      `GoodVibes' key for Cloudflare ran out on ${opRecord.expiresOn}. Make a new one.`,
     );
   }
   if (config.enabled && !configured.apiToken) {
-    warnings.push('Cloudflare is enabled but no API token is configured.');
+    warnings.push('Cloudflare is switched on, but GoodVibes has no key for it.');
   }
   if (configured.tunnel && connectorStatus.state !== 'connected') {
-    warnings.push(`Cloudflare Tunnel connector is ${connectorStatus.state}: ${connectorStatus.detail}`);
+    warnings.push(`The tunnel is not open. ${connectorStatus.detail}`);
   }
   const statusActiveHost = normalizeHostname(record?.tunnel?.hostname || config.daemonHostname || '');
   const statusAccessHost = normalizeHostname(record?.access?.hostname || '');
   if (record?.access?.appId && statusActiveHost && statusAccessHost && statusAccessHost !== statusActiveHost) {
     warnings.push(
-      `Cloudflare Access application (${record.access.appId}) protects ${statusAccessHost}, which does not match active daemon hostname ${statusActiveHost}.`,
+      `Cloudflare asks for a sign-in at ${statusAccessHost}, but not at ${statusActiveHost}, which leads to GoodVibes.`,
     );
   }
 
@@ -198,13 +198,13 @@ export async function verifyOperation(
         workerHealth = {
           ok: false,
           status: resp.status,
-          error: `Cloudflare Worker health check refused HTTP ${resp.status} redirect`,
+          error: `The Worker sends to another address (HTTP ${resp.status}) instead of answering.`,
         };
       } else {
         await readBoundedTextStrict(resp, 64 * 1024, 'Cloudflare Worker health');
         workerHealth = resp.ok
           ? { ok: true, status: resp.status }
-          : { ok: false, status: resp.status, error: `Cloudflare Worker health check failed: HTTP ${resp.status}` };
+          : { ok: false, status: resp.status, error: `The Worker answered with an error (HTTP ${resp.status}).` };
       }
     } catch (err) {
       if (resp) {
@@ -280,8 +280,8 @@ export async function startConnectorOperation(
   if (accessConfiguredOrAttempted && (!accessAppReady || accessHostnameMismatch)) {
     throw new CloudflareControlPlaneError(
       accessHostnameMismatch
-        ? `Cannot start cloudflared connector: Zero Trust Access protects "${accessHostname || 'unknown'}" which does not match active daemon hostname "${activeDaemonHostname}".`
-        : 'Cannot start cloudflared connector: Zero Trust Access is configured/requested but no Access application is active.',
+        ? `The tunnel was not opened: Cloudflare asks for a sign-in at ${accessHostname || 'another name'}, but not at ${activeDaemonHostname}, which leads to GoodVibes.`
+        : 'The tunnel was not opened: Cloudflare asks for no sign-in yet. Set it up again.',
       'CLOUDFLARE_ACCESS_NOT_READY',
       409,
     );
@@ -297,7 +297,7 @@ export async function startConnectorOperation(
   }
   if (!tunnelId || !token) {
     throw new CloudflareControlPlaneError(
-      'Cannot start cloudflared connector: tunnelId and vault tunnel token are required.',
+      'There is no tunnel yet, or its key is not saved here. Set up Cloudflare first.',
       'CLOUDFLARE_TUNNEL_NOT_CONFIGURED',
       400,
     );

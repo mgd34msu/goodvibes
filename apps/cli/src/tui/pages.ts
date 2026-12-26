@@ -3,6 +3,7 @@
  * a row may open another page or a line to type in, and Esc goes back the way that was taken.
  */
 import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failure, saysAway } from './modals/notice.ts';
@@ -338,6 +339,19 @@ export function pressOnPage<Page, Visit>(
   return true;
 }
 
+/** What a screen of pages can show that changes in the service, each with the count the client keeps of its changes. */
+const CHANGES = {
+  mail: ({ mailChanges }: ClientRuntimeState) => mailChanges,
+  calendar: ({ calendarChanges }: ClientRuntimeState) => calendarChanges,
+  dates: ({ occasionChanges }: ClientRuntimeState) => occasionChanges,
+  machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
+  devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
+  board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
+  proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
+};
+export type ChangeKind = keyof typeof CHANGES;
+const CHANGE_KINDS = Object.keys(CHANGES) as ChangeKind[];
+
 /** A screen of pages as one object, which is all the terminal has to know of it. */
 export interface PagesModal {
   readonly kind: 'pages';
@@ -351,19 +365,17 @@ export interface PagesModal {
   /** Esc: out of what is typed in, then a page back. */
   escape(): void;
   /** Something of this kind has changed in the service; without a kind it may be anything, after the service was away. */
-  onChanges(kind?: 'mail' | 'calendar' | 'dates'): void;
+  onChanges(kind?: ChangeKind): void;
   /** Takes back that the service can't be reached. */
   forgetAway(): void;
 }
-
-const CHANGES = [['mail', 'mailChanges'], ['calendar', 'calendarChanges'], ['dates', 'occasionChanges']] as const;
 
 /** Tells the pages that are open what has changed in the service. After it was away that may be anything. */
 export function tellPages(tui: TuiSessionState, wasAway: boolean, now: ClientRuntimeState, before: ClientRuntimeState): void {
   const open = tui.activeWorkspaceModal;
   if (open?.kind !== 'pages') return;
   if (wasAway) open.onChanges();
-  else for (const [kind, changes] of CHANGES) if (now[changes] !== before[changes]) open.onChanges(kind);
+  else for (const kind of CHANGE_KINDS) if (CHANGES[kind](now) !== CHANGES[kind](before)) open.onChanges(kind);
 }
 
 /** Whether nothing else takes the notice back once the connection is there again. What could not be loaded says so until it is. */
@@ -375,6 +387,9 @@ export function forgetAway(open: TuiSessionState['activeWorkspaceModal']): void 
   else if (open && 'statusNotice' in open && isLeftOver(open.statusNotice)) open.statusNotice = undefined;
 }
 
+/** More than fits into a row of the widest window. */
+const ROW_CHARS = 200;
+
 /** Something that is filled in on a page. */
 export interface Field {
   readonly id: string;
@@ -384,6 +399,8 @@ export interface Field {
   /** What stands there while it is empty. */
   readonly whenEmpty?: string | undefined;
   readonly isSecret?: boolean | undefined;
+  /** It may have several lines. */
+  readonly isLong?: boolean | undefined;
 }
 
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
@@ -405,29 +422,30 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     return false;
   }
 
-  onChanges(_kind?: 'mail' | 'calendar' | 'dates'): void {}
+  onChanges(_kind?: ChangeKind): void {}
 
   forgetAway(): void {
     if (isLeftOver(this.screen.statusNotice)) this.screen.statusNotice = undefined;
   }
 
   /** The row for something that is filled in. */
-  field({ id, label, value, help, whenEmpty = 'missing', isSecret = false }: Field, save: (text: string) => void): Row<unknown> {
+  field({ id, label, value, help, whenEmpty = 'missing', isSecret = false, isLong = false }: Field, save: (text: string) => void): Row<unknown> {
+    const editor = {
+      label,
+      help,
+      isHidden: isSecret,
+      before: value,
+      save: (_: unknown, text: string): void => {
+        this.screen.editor = undefined;
+        save(isLong ? text : text.trim());
+        this.renderNow();
+      },
+    };
     return {
       id,
       label,
-      detail: value === '' ? whenEmpty : isSecret ? 'filled in' : value,
-      run: () => this.edit({
-        label,
-        help,
-        isHidden: isSecret,
-        before: value,
-        save: (_, text) => {
-          this.screen.editor = undefined;
-          save(text.trim());
-          this.renderNow();
-        },
-      }),
+      detail: value.trim() === '' ? whenEmpty : isSecret ? 'filled in' : isLong ? firstChars(value.trim(), ROW_CHARS).replace(/\s+/g, ' ') : value,
+      run: () => (isLong ? this.write(editor) : this.edit(editor)),
     };
   }
 

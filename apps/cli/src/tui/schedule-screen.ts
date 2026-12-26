@@ -1,6 +1,7 @@
 /** A schedule as pages of the terminal app, opened from the list of schedules: its switch, what it does and its history, or the form for a new one. */
 import {
   CRON_HELP,
+  daysText,
   EMPTY_SCHEDULE,
   EVERY_UNITS,
   firstChars,
@@ -10,6 +11,7 @@ import {
   SCHEDULE_NODE_PREFIX,
   scheduleRunText,
   SCHEDULES_AND_WATCHERS,
+  WEEKDAYS,
   type FleetNodeRecord,
   type ListedScheduleRun,
   type ScheduleDraft,
@@ -24,7 +26,7 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 type SchedulePage =
   | { readonly at: 'schedule' | 'prompt' | 'history' | 'delete' }
   | { readonly at: 'run'; readonly run: ListedScheduleRun }
-  | { readonly at: 'new' | 'project' | 'when' | 'unit' | 'zone' };
+  | { readonly at: 'new' | 'project' | 'when' | 'days' | 'unit' | 'zone' };
 
 type Actions = Pick<TuiSessionActions, 'renderNow'>;
 type Schedule = ScheduleList['schedules'][number];
@@ -33,6 +35,7 @@ type View = PagesView<unknown>;
 
 const WHEN_TEXTS: Readonly<Record<ScheduleDraft['when'], string>> = {
   once: 'Once, at a date and time',
+  days: 'At a time on days of the week',
   every: 'Every so many minutes, hours or days',
   cron: 'By a cron line',
 };
@@ -165,6 +168,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
       case 'new': return this.formView();
       case 'project': return this.projectView();
       case 'when': return this.choiceView('When it runs', WHEN_TEXTS, this.draft.when, (when) => ({ when }));
+      case 'days': return this.daysView();
       case 'unit': return this.choiceView('Minutes, hours or days', { minutes: 'Minutes', hours: 'Hours', days: 'Days' }, this.draft.everyUnit, (everyUnit) => ({ everyUnit }));
       case 'zone': return this.zoneView();
     }
@@ -232,7 +236,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   private formView(): View {
     const { draft } = this;
     const project = this.projects.find(({ id }) => id === draft.projectId);
-    const line = (part: 'name' | 'onceAt' | 'everyCount' | 'cron', label: string, help?: string): Row => ({
+    const line = (part: 'name' | 'onceAt' | 'dayTime' | 'everyCount' | 'cron', label: string, help?: string): Row => ({
       id: part,
       label,
       detail: draft[part] || 'missing',
@@ -268,6 +272,12 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
         },
         { id: 'when', label: 'When', detail: WHEN_TEXTS[draft.when], run: () => this.open({ at: 'when' }, Object.keys(WHEN_TEXTS).indexOf(draft.when)) },
         ...(draft.when === 'once' ? [line('onceAt', 'Date and time', 'Such as 2030-12-31 09:00, on the clock of the time zone below.')] : []),
+        ...(draft.when === 'days'
+          ? [
+              { id: 'days', label: 'Days', detail: draft.days.length > 0 ? daysText(draft.days) : 'missing', run: () => this.open({ at: 'days' }) },
+              line('dayTime', 'Time', 'Such as 09:00, on the clock of the time zone below.'),
+            ]
+          : []),
         ...(draft.when === 'every'
           ? [
               line('everyCount', 'How many', 'It runs for the first time when this time has gone by.'),
@@ -296,6 +306,23 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
           this.change(partOf(choice));
         },
       })),
+    };
+  }
+
+  private daysView(): View {
+    const { days } = this.draft;
+    return {
+      title: 'Days it runs on',
+      lines: [],
+      rows: WEEKDAYS.map(({ day, name }) => {
+        const isOn = days.includes(day);
+        return {
+          id: name,
+          label: name,
+          ...(isOn ? { right: '✓' } : {}),
+          run: () => this.change({ days: isOn ? days.filter((other) => other !== day) : [...days, day] }),
+        };
+      }),
     };
   }
 

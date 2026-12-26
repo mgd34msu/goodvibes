@@ -7,12 +7,27 @@ export interface ArrivedMessage {
   readonly id: string;
   readonly sender: string;
   readonly content: string;
+  /** Gets the text of a message that this machine has only seen in the chat; undefined when it has none. */
+  readonly read?: (() => Promise<string | undefined>) | undefined;
   /** Written in a Telegram group. */
   readonly isGroup?: boolean | undefined;
   /** The user wrote it to the bot alone, so it can be the answer to a question about a purchase. */
   readonly isDirect?: boolean | undefined;
   /** When it was written, as the chat service puts it, where the message can only be found again by that. */
   readonly writtenAt?: string | undefined;
+  /**
+   * Between which times it came to every machine that listens to the chat; missing when the chat service gave it to this
+   * one alone. `fetched`: between these a machine with an earlier version has fetched it itself, or maybe has; one that
+   * was started anew meanwhile, from `since` on.
+   */
+  readonly cameAt?: {
+    readonly from: number;
+    readonly to: number;
+    readonly fetched?: 'yes' | 'maybe' | undefined;
+    readonly since?: number | undefined;
+  } | undefined;
+  /** Another run of GoodVibes has written in the chat since. */
+  readonly isSeen?: boolean | undefined;
   /** The session here that the listener was started for. The other machines don't get to know it. */
   readonly sessionId?: string | undefined;
 }
@@ -20,6 +35,19 @@ export interface ArrivedMessage {
 export interface AnsweringMachine {
   readonly name: string;
   readonly nodeId: string;
+}
+
+/** What stands in a chat: a message of the user, or a reply of GoodVibes on a machine that can't be asked. */
+export interface SaidAround {
+  readonly id: string;
+  readonly isReply: boolean;
+  /** Between these times, by the clock of the chat service. */
+  readonly from: number;
+  readonly to: number;
+  /** When a machine with an earlier version has fetched it, see `cameAt`. */
+  readonly fetched?: { readonly from: number; readonly to: number; readonly since: number } | undefined;
+  /** It waits at the service, so such a machine may have fetched it at any time until now. */
+  readonly isWaiting?: boolean | undefined;
 }
 
 /** Answers, on this machine, what arrives in the places it has set up. */
@@ -35,6 +63,18 @@ export interface MessageTaker {
    * when that one answers.
    */
   claimAtService?(message: ArrivedMessage, me: AnsweringMachine): Promise<boolean>;
+  /** What the chat service has kept from shortly before that message on, in its order. */
+  saidAround?(message: ArrivedMessage): Promise<readonly SaidAround[]>;
+  /** Settles when it is clear which messages at its accounts a machine with an earlier version has fetched. */
+  whenClear?(): Promise<void>;
+  /** Whether what was written while nothing listened here may still arrive. */
+  isCatchingUp?(): boolean;
+  /** When those messages came that have arrived here, and are settled as soon as the ones before them are. */
+  cameBefore?(): readonly NonNullable<ArrivedMessage['cameAt']>[];
+  /** Such a machine takes over in a moment. */
+  handsOver?(): void;
+  /** After it took over: settles when everything is taken here that it has fetched and left before that. */
+  whenHandedOver?(): Promise<void>;
   /**
    * Answers it here; false when that is not possible, so that another machine can. With `isLast`, no other machine
    * could: the chat is told why, and the message is settled.
@@ -42,7 +82,13 @@ export interface MessageTaker {
   take(message: ArrivedMessage, isLast?: boolean): Promise<boolean>;
   /** Whether it has been answered before, here or on another machine. */
   isTaken(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
-  noteTaken(message: Pick<ArrivedMessage, 'place' | 'id'>): void;
+  /** `isByEarlier`: a machine with an earlier version answers it. */
+  noteTaken(message: Pick<ArrivedMessage, 'place' | 'id'>, isByEarlier?: boolean): void;
+  isByEarlier?(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
+  /** Whether it was left out here, because another run of GoodVibes has seen it. Then another machine may still answer it. */
+  isLeftOut?(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
+  /** Whether it was taken here by the version before the update, which may have ended before it was answered. */
+  isOnlyNoted?(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
   /** Whether a purchase here waits for the user's answer. */
   isReplyAwaited?(): boolean;
   /**
@@ -55,8 +101,10 @@ export interface MessageTaker {
 export interface MessageSharing {
   /** Whether another machine takes messages from this place too. */
   isShared(place: string): boolean;
-  /** Whether one of those machines has an earlier version, which can't be asked what it has answered. */
-  isSharedWithEarlier(place: string): boolean;
+  /** How many of the user's machines have an earlier version, which can't be asked what it has answered. */
+  countEarlier(): number;
+  /** Until when such a machine may have led, and so have answered what it fetched. */
+  earlierLedUntil(): number;
   /** Settles which machine answers the message. True once it is answered, here or there. */
   settle(message: ArrivedMessage): Promise<boolean>;
   /** Whether one of the linked machines has taken this message, or has written it itself. */

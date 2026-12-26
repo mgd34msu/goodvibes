@@ -17,6 +17,10 @@ import {
  * parser-differential and mXSS bypasses for `<base>` and `<meta http-equiv=...>`.
  */
 
+/**
+ * What a page may come to that is made while GoodVibes runs. It is read from end to end several times before it is shown,
+ * by the service and by the app, and one without an end would hold up both.
+ */
 export const MAX_SANDBOXED_HTML_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_STRIP_PASSES = 8;
 const SAFE_REVOKE_TOKEN_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -47,11 +51,13 @@ export interface HardenSandboxedSrcDocOptions {
   readonly maxBytes?: number | undefined;
   readonly maxStripPasses?: number | undefined;
   readonly navigationRevokeToken?: string | undefined;
+  /** Comes before the page's own styles, and doesn't count towards its size. */
+  readonly styleSheet?: string | undefined;
 }
 
 export class SandboxedHtmlTooLargeError extends Error {
-  constructor(byteLength: number, maxBytes: number) {
-    super(`Sandboxed HTML exceeds safety cap (${byteLength} > ${maxBytes} bytes)`);
+  constructor(readonly byteLength: number, maxBytes: number) {
+    super(`The page is too large: more than ${maxBytes / 1024 / 1024} MB.`);
     this.name = 'SandboxedHtmlTooLargeError';
   }
 }
@@ -322,6 +328,24 @@ function prependElementToHead(
   }
 }
 
+/**
+ * Keeps a place for a style sheet in the head, behind the first `at` things there. Returns the comment that marks it, which
+ * no page can know. The sheet comes in when all else has been looked at: reading it as part of the page takes long.
+ */
+function keepPlaceForStyleSheet(head: DefaultTreeAdapterTypes.Element, at: number): string {
+  const mark = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  const comment = defaultTreeAdapter.createCommentNode(mark);
+  const next = head.childNodes[at];
+  if (next) defaultTreeAdapter.insertBefore(head, comment, next);
+  else defaultTreeAdapter.appendChild(head, comment);
+  return `<!--${mark}-->`;
+}
+
+/** Nothing in the sheet can end the element it is in. */
+function putInStyleSheet(html: string, place: string, styleSheet: string): string {
+  return html.replace(place, () => `<style>${styleSheet.replace(/<\/(?=style)/gi, '<\\/')}</style>`);
+}
+
 function buildNavRevokeBootstrapScriptBody(token: string): string {
   const tokJson = JSON.stringify(token);
   return (
@@ -525,6 +549,8 @@ export function stripDangerousSandboxedHtml(
   options?: {
     readonly maxBytes?: number | undefined;
     readonly maxStripPasses?: number | undefined;
+    /** Comes before the page's own styles, and doesn't count towards its size. */
+    readonly styleSheet?: string | undefined;
   },
 ): string {
   const safeDoc = stripUntrustedHtmlToSafeDoc(rawHtml, {
@@ -532,9 +558,11 @@ export function stripDangerousSandboxedHtml(
     maxBytes: options?.maxBytes,
     maxStripPasses: options?.maxStripPasses,
   });
+  const styleSheet = options?.styleSheet;
+  const place = styleSheet === undefined ? '' : keepPlaceForStyleSheet(findOrCreateHeadElement(safeDoc), 0);
   const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
   assertSafeFinalHtml(finalHtml, { expectCspMeta: false });
-  return finalHtml;
+  return styleSheet === undefined ? finalHtml : putInStyleSheet(finalHtml, place, styleSheet);
 }
 
 /**
@@ -620,6 +648,8 @@ export function hardenSandboxedSrcDocHtml(
   ]);
   prependElementToHead(head, cspMetaEl);
 
+  const styleSheet = options?.styleSheet;
+  const place = styleSheet === undefined ? '' : keepPlaceForStyleSheet(head, bootstrapBody === undefined ? 1 : 2);
   const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
   assertSafeFinalHtml(finalHtml, {
     expectCspMeta: true,
@@ -627,7 +657,7 @@ export function hardenSandboxedSrcDocHtml(
     expectBootstrapScriptFirst: bootstrapBody !== undefined,
     expectedBootstrapScriptBody: bootstrapBody,
   });
-  return finalHtml;
+  return styleSheet === undefined ? finalHtml : putInStyleSheet(finalHtml, place, styleSheet);
 }
 
 export interface SandboxedHtmlInspection {

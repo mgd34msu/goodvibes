@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  chatsOf,
   defineModule,
   firstChars,
   foldedSearchTerms,
@@ -76,12 +77,15 @@ function holdsTerms(bookmark: BookmarkRecord, terms: readonly string[]): boolean
 export class BookmarkStore {
   /** Called when a bookmark comes or goes. */
   onListChanged: (() => void) | undefined;
+  /** Which chats may use the bookmarks. */
+  readonly chats: ReturnType<typeof chatsOf>;
 
   constructor(
     private readonly db: Database,
-    private readonly options?: BookmarkStoreOptions,
+    options?: BookmarkStoreOptions,
   ) {
     this.db.exec(MOD_BOOKMARKS_DDL);
+    this.chats = chatsOf({ ...options, isKnownSession: options?.isKnownSession ?? ((id) => this.isKnownInDb(id)) }, 'your bookmarks');
   }
 
   private hasSessionsTable(): boolean {
@@ -95,48 +99,15 @@ export class BookmarkStore {
     }
   }
 
-  hasSessionVerifier(): boolean {
-    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-  }
-
-  isVerifiedSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
-    }
-    if (this.hasSessionsTable()) {
-      try {
-        const row = this.db.query<{ status: string }, [string]>(
-          'SELECT status FROM sessions WHERE id = ?',
-        ).get(sessionId);
-        return row !== null && row.status !== 'closed';
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
-  private assertWritable(sessionId?: string): void {
-    const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-    if (sessionId !== undefined && !normalized) {
-      throw new Error('sessionId cannot be empty or whitespace-only.');
-    }
-    const callerSessionId = this.options?.resolveCallerSessionId?.()?.trim() || undefined;
-    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-      throw new Error(`Refused bookmark write: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
-    }
-    const effectiveSessionId = normalized ?? callerSessionId;
-    if (effectiveSessionId) {
-      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
-        throw new Error(`Refused bookmark write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
-      }
-      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused bookmark write: unknown or closed sessionId "${effectiveSessionId}".`);
-      }
-      return;
-    }
-    if (this.options?.isNonOwnerSession?.('')) {
-      throw new Error('Refused bookmark write without sessionId: non-owner / fail-closed session policy active.');
+  private isKnownInDb(sessionId: string): boolean {
+    if (!this.hasSessionsTable()) return true;
+    try {
+      const row = this.db.query<{ status: string }, [string]>(
+        'SELECT status FROM sessions WHERE id = ?',
+      ).get(sessionId);
+      return row !== null && row.status !== 'closed';
+    } catch {
+      return false;
     }
   }
 
@@ -147,7 +118,7 @@ export class BookmarkStore {
     readonly tags?: readonly string[] | undefined;
     readonly sessionId?: string | undefined;
   }): BookmarkRecord {
-    this.assertWritable(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const id = `bm_${randomUUID().slice(0, 10)}`;
     const url = linkToKeep(input.url);
     const title = input.title.trim();
@@ -217,7 +188,7 @@ export class BookmarkStore {
   }
 
   delete(id: string, sessionId?: string): boolean {
-    this.assertWritable(sessionId);
+    this.chats.ofCall(sessionId);
     const isDeleted = this.db.query('DELETE FROM mod_bookmarks WHERE id = ?').run(id).changes > 0;
     if (isDeleted) this.onListChanged?.();
     return isDeleted;
@@ -273,35 +244,7 @@ export function createBookmarksModule(
         }
         return activeStore;
       };
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const trimmed = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !trimmed) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && trimmed !== undefined && trimmed !== callerSessionId) {
-          throw new Error(`Refused ${method}: sessionId "${trimmed}" does not match caller session "${callerSessionId}".`);
-        }
-        const effectiveSessionId = trimmed ?? callerSessionId;
-        if (effectiveSessionId) {
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            throw new Error(
-              `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId}" cannot access private owner bookmarks.`,
-            );
-          }
-          const active = assertActive();
-          if (active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-            throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-          }
-          return effectiveSessionId;
-        }
-        if (options?.isNonOwnerSession?.('')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "(unattributed)" cannot access private owner bookmarks.`,
-          );
-        }
-        return undefined;
-      };
+      const { chats } = activeStore;
       ctx.registerRpc({
         method: 'bookmarks.save',
         riskClass: 'admin',
@@ -314,7 +257,7 @@ export function createBookmarksModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('bookmarks.save', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return assertActive().save({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
@@ -328,7 +271,7 @@ export function createBookmarksModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
-          assertOwnerSession('bookmarks.list', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return assertActive().page('', p?.limit ?? 100, p?.offset);
         },
       });
@@ -343,7 +286,7 @@ export function createBookmarksModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('bookmarks.search', p.sessionId);
+          chats.ofCall(p.sessionId);
           return assertActive().page(p.query, p.limit ?? 50, p.offset);
         },
       });
@@ -356,7 +299,7 @@ export function createBookmarksModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('bookmarks.delete', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return { deleted: assertActive().delete(p.id, sessionId) };
         },
       });
@@ -373,26 +316,10 @@ export function createBookmarksModule(
         activityLabel: (i) => firstChars(`Saving bookmark: ${(i as { title?: string }).title ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const st = assertActive();
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused bookmarks_save: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused bookmarks_save: non-owner / peer-exposed session cannot modify private owner bookmarks.',
-              isError: true,
-            };
-          }
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
           const input = i as { url: string; title: string; notes?: string; tags?: string[] };
-          const saved = st.save({
-            ...input,
-            ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
-          });
+          const saved = st.save({ ...input, sessionId: from.sessionId });
           return { output: `Saved bookmark ${saved.id}: ${saved.title} (${saved.url})`, detail: saved.id };
         },
       });
@@ -404,27 +331,8 @@ export function createBookmarksModule(
         activityLabel: (i) => firstChars(`Searching bookmarks: ${(i as { query?: string }).query ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const st = assertActive();
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused bookmarks_search: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused bookmarks_search: non-owner / peer-exposed session cannot read private owner bookmarks.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && st.hasSessionVerifier() && !st.isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused bookmarks_search: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const found = st.search((i as { query: string }).query, 20);
           return { output: found.map((b) => `- ${b.title}: ${b.url}`).join('\n') || '(no bookmarks)', detail: `${found.length} bookmarks` };
         },

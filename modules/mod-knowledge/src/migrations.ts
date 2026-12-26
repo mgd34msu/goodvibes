@@ -102,6 +102,25 @@ function findAliasesByTheirName(db: Database): void {
   }
 }
 
+/** An entry had one vector, made from the first 2,000 characters of its text. One with several pieces gets its vectors anew. */
+const MOD_KNOWLEDGE_V6_PIECES_SQL = `
+  CREATE TABLE mod_knowledge_vectors_by_piece (
+    node_id TEXT NOT NULL REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
+    piece INTEGER NOT NULL,
+    embedding BLOB NOT NULL,
+    space_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, piece)
+  );
+  INSERT INTO mod_knowledge_vectors_by_piece (node_id, piece, embedding, space_id, revision, updated_at)
+    SELECT v.node_id, 0, v.embedding, v.space_id, v.revision, v.updated_at
+    FROM mod_knowledge_vectors v JOIN mod_knowledge_nodes k ON k.id = v.node_id
+    WHERE LENGTH(CAST(k.body AS BLOB)) <= 800;
+  DROP TABLE mod_knowledge_vectors;
+  ALTER TABLE mod_knowledge_vectors_by_piece RENAME TO mod_knowledge_vectors;
+`;
+
 export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -148,5 +167,13 @@ export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
     name: 'mod_knowledge_v5_own_device_writers_again',
     checksumSource: MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL,
     up: giveOwnersTheirNotes,
+  },
+  {
+    version: 6,
+    name: 'mod_knowledge_v6_vectors_of_pieces',
+    checksumSource: MOD_KNOWLEDGE_V6_PIECES_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_KNOWLEDGE_V6_PIECES_SQL);
+    },
   },
 ];

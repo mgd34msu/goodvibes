@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { firstChars, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
+import { shortTitle, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 
@@ -146,13 +146,9 @@ function deriveProposalMetadata(
     .slice(0, MAX_PROPOSAL_NAME_CHARS) || `curated-skill-${randomUUID().slice(0, 6)}`;
 
   const firstSummaryLine = lines.find((l) => !l.startsWith('#') && !l.startsWith('```')) ?? headingLine ?? 'From a conversation';
-  const description = firstChars(suggestedDescription?.trim() || firstSummaryLine, MAX_PROPOSAL_DESC_CHARS);
-  const body = [
-    `# ${rawName}`,
-    '',
-    content.trim(),
-  ].join('\n');
-  return { name: rawName, description, body };
+  const description = shortTitle(suggestedDescription?.trim() || firstSummaryLine, MAX_PROPOSAL_DESC_CHARS);
+  const text = content.trim();
+  return { name: rawName, description, body: /^#{1,3}\s+\S/.test(text) ? text : `# ${rawName}\n\n${text}` };
 }
 
 export class SkillAutoCurator {

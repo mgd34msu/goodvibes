@@ -4,8 +4,9 @@ import { HOST_OF_WINDOW, isDesktopShell } from '../lib/desktop-bridge.ts';
 import { forgetAllDrafts } from '../lib/kept-drafts.ts';
 import { forgetKeptForms } from '../lib/kept-form.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
-import { forgetAllRelayPairings } from '../lib/relay-pairings.ts';
+import { forgetAllRelayPairings, tellOtherTabs } from '../lib/relay-pairings.ts';
 import { safeRemoveSessionStorage, safeSetSessionStorage } from '../lib/safe-browser.ts';
+import { endSignIns } from '../lib/sign-out.ts';
 import { clearCachedStepUpWsTickets } from '../lib/step-up-rpc.ts';
 import { forgetAllUnsentMails } from '../lib/unsent-mail.ts';
 
@@ -15,15 +16,17 @@ export interface SignOutResetHooks {
   readonly detachClient: () => GoodVibesClient | null;
   readonly detachPoolClients?: (() => readonly GoodVibesClient[]) | undefined;
   readonly resetUiState: () => void;
-  readonly onLogoutDone?: (() => void) | undefined;
+  /** That one ends the cookie. By the time this tab hears of it, the browser can have a new one. */
+  readonly isToldByOtherTab?: boolean | undefined;
+  /** Nothing is left here of what this browser was signed in with. */
+  readonly onSignedOut?: (() => void) | undefined;
+  /** A service could not be told yet. It is told as soon as it answers. */
+  readonly onNotReached?: (() => void) | undefined;
 }
 
 /**
- * Shared sign-out wipe routine used by `App.tsx`: detaches the active client
- * subscription before `logout()` (preventing `disconnect()` from re-hydrating
- * stale state), revokes ALL active & standby pooled environments best-effort,
- * resets projected UI state, removes auth/failure storage, and ALWAYS invokes
- * `onLogoutDone` (disposing the pool) even if `prevClient` is null or `logout()` rejects.
+ * Wipes what this browser holds and ends its sign-ins in the service: that of the client on the screen and those of the other
+ * connections of the page. The client is detached before its `logout()`, whose last state would come back on the screen.
  */
 export function performSignOutReset(hooks: SignOutResetHooks): void {
   const prevClient = hooks.detachClient();
@@ -43,45 +46,10 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   forgetBegunCommits();
   forgetKeptForms();
   forgetAllRelayPairings();
+  if (!hooks.isToldByOtherTab) tellOtherTabs();
 
-  const clientsToLogout: GoodVibesClient[] = [];
-  const seen = new Set<GoodVibesClient>();
-  if (prevClient) {
-    seen.add(prevClient);
-    clientsToLogout.push(prevClient);
-  }
-  for (const c of extraClients) {
-    if (c && !seen.has(c)) {
-      seen.add(c);
-      clientsToLogout.push(c);
-    }
-  }
-
-  if (clientsToLogout.length === 0) {
-    hooks.onLogoutDone?.();
-    return;
-  }
-
-  const startLogout = (client: GoodVibesClient): Promise<void> => {
-    try {
-      return client.logout();
-    } catch (err) {
-      return Promise.reject(err);
-    }
-  };
-
-  if (clientsToLogout.length === 1) {
-    void startLogout(clientsToLogout[0]!)
-      .finally(() => {
-        hooks.onLogoutDone?.();
-      })
-      .catch(() => {
-        // Best-effort server logout; swallow rejection to avoid unhandled rejections
-      });
-    return;
-  }
-
-  void Promise.allSettled(clientsToLogout.map(startLogout)).finally(() => {
-    hooks.onLogoutDone?.();
-  });
+  const clients = new Set([...(prevClient ? [prevClient] : []), ...extraClients]);
+  const signIns = [...clients].flatMap((client) => client.logout() ?? []);
+  endSignIns(signIns, { withCookie: !hooks.isToldByOtherTab, onNotReached: hooks.onNotReached });
+  hooks.onSignedOut?.();
 }

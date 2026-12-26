@@ -27,12 +27,15 @@ import {
   LAUNCHD_LABEL,
   lifeOfService,
   moveUnreadEntry,
+  onceEach,
   SYSTEMD_UNIT,
   systemdCommand,
   systemdVariable,
+  usualDataDir,
   watchEndOfService,
   type ServiceFile,
 } from '../../daemon/src/service-entry.ts';
+import { LinesTogether, takeTerminalLine } from './cli/pasted-lines.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { renewedEntry } from './renewed-entry.ts';
@@ -47,6 +50,7 @@ import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
 import { deleteLastCodePoint } from './tui/width.ts';
+import { isYes, isYesNo, NEEDS_YES_NO } from './yes-no.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 const TERMINAL_WORKFLOW_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -212,20 +216,35 @@ export async function confirmDestructiveCliAction(opts: {
   if (opts.yes) return true;
   if (opts.isTty && (opts.output ?? 'text') === 'text') {
     const inputStream = opts.stdin ?? process.stdin;
-    opts.out(`${opts.prompt} [y/N]: `);
+    const question = `${opts.prompt} [y/N]: `;
+    opts.out(question);
     const ans = await new Promise<string>((resolveAns) => {
+      const askAgain = (): void => opts.out(`${NEEDS_YES_NO}\n${question}`);
+      // Lines that are pasted together answer nothing, also when one of them is a y.
+      const linesTogether = new LinesTogether(inputStream, () => {
+        linesTogether.drop();
+        takeTerminalLine(inputStream);
+        opts.out('\n');
+        askAgain();
+      });
       const rl = createInterface({ input: inputStream, terminal: false });
       let done = false;
       const finish = (val: string): void => {
         if (done) return;
         done = true;
+        linesTogether.end();
         try { rl.close(); } catch { /* ignore */ }
         resolveAns(val);
       };
-      rl.once('line', (line) => finish(line));
+      rl.on('line', (line) => {
+        const typed = done ? undefined : linesTogether.take(line);
+        if (typed === undefined) return;
+        if (isYesNo(typed)) finish(typed);
+        else askAgain();
+      });
       rl.once('close', () => finish(''));
     });
-    if (/^(y|yes)$/i.test(ans.trim())) return true;
+    if (isYes(ans)) return true;
     opts.out('Cancelled.\n');
     return false;
   }
@@ -362,7 +381,7 @@ export async function handleServiceSubcommand(
   const ownHome = process.env['GOODVIBES_HOME']?.trim();
   const home = ownHome ? resolve(cwd, ownHome) : undefined;
   /** For what ends when the service has ended, and that has stored everything first. */
-  const whileWaiting = async <T>(job: Promise<T>): Promise<T> => {
+  const whileWaiting = async <T>(job: Promise<T>, dataDir: string): Promise<T> => {
     let isDone = false;
     const done = job.then(() => { isDone = true; }, () => { isDone = true; });
     const doneOrLater = async (): Promise<void> => {
@@ -371,9 +390,13 @@ export async function handleServiceSubcommand(
       clearTimeout(timer);
     };
     await doneOrLater();
-    if (!isDone) errOut('Waiting until GoodVibes has stored everything and ended…\n');
+    if (isDone) return job;
+    const { claimIn } = await import('@goodvibes/kernel/home-lock');
+    const sayOnce = onceEach((line) => errOut(`${sanitizeDisplayText(line)}\n`));
     const watch = watchEndOfService((line) => errOut(`${line}\n`));
     for (; !isDone; await doneOrLater()) {
+      const claim = claimIn(dataDir);
+      sayOnce(claim?.service === 'ending' && claim.why !== undefined ? claim.why : 'Waiting until GoodVibes has stored everything and ended…');
       if (kind === 'systemd') await watch();
     }
     return job;
@@ -460,10 +483,10 @@ export async function handleServiceSubcommand(
     });
     if (!confirmed) return 2;
     if (kind === 'systemd' && Bun.which('systemctl')) {
-      await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])).catch(() => {});
+      await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT]), home ?? usualDataDir()).catch(() => {});
     } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
       const { stopWithLaunchd } = await import('./launchd.ts');
-      await whileWaiting(stopWithLaunchd(unitPath)).catch((err: unknown) => {
+      await whileWaiting(stopWithLaunchd(unitPath), home ?? usualDataDir()).catch((err: unknown) => {
         errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
       });
     }
@@ -1241,7 +1264,7 @@ export async function handleExtendedSubcommand(input: {
       );
     }
     const res = await ensureModuleRpc<{
-      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean; problem?: string }>;
     }>(client, 'mod-skills', 'skills.list', { project: cwd }, { autoEnable: false });
     if (output === 'json' || output === 'stream-json') {
       printVal(res);
@@ -1255,6 +1278,7 @@ export async function handleExtendedSubcommand(input: {
           const en = s.enabled === false ? 'disabled' : 'enabled';
           const where = s.project ? 'this project' : 'all projects';
           out(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
+          if (s.problem) out(`    ${sanitizeDisplayText(s.problem)}\n`);
         }
       }
     }

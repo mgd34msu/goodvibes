@@ -263,6 +263,7 @@
       "name": "@goodvibes/mod-cluster",
       "version": "4.4.0",
       "dependencies": {
+        "@goodvibes/client-runtime": "workspace:*",
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -295,7 +296,6 @@
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
-        "entities": "^9.0.0",
         "zod": "^3.24.2",
       },
     },
@@ -401,6 +401,7 @@
       "name": "@goodvibes/mod-peer-links",
       "version": "4.4.0",
       "dependencies": {
+        "@goodvibes/client-runtime": "workspace:*",
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -571,6 +572,7 @@
         "@goodvibes/sandbox": "workspace:*",
         "@hyzyla/pdfium": "3.0.1",
         "@jsquash/avif": "2.1.1",
+        "entities": "^9.0.0",
         "libheif-js": "1.23.7",
         "utif2": "4.1.0",
       },

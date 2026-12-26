@@ -19,6 +19,7 @@ import {
   SharedQuestion,
   SignInFlows,
   spawnExternalProgram,
+  type AddedMessagesQuestion,
   type AgentDriver,
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
@@ -33,6 +34,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { hasGoneOn } from './added-turns.ts';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
@@ -334,6 +336,10 @@ export class CodexAgentDriver implements AgentDriver {
     return new CodexStoredConversations(server, end);
   }
 
+  mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
+    return hasGoneOn(this.folder, left.sessionId, known);
+  }
+
   async probeStatus(): Promise<DriverStatusRecord> {
     const binaryPath = this.installedBinary();
     // Codex can keep a sign-in elsewhere than in its file, so a missing file says nothing.
@@ -366,6 +372,7 @@ export class CodexAgentDriver implements AgentDriver {
       sessionOpts,
       level,
       isNonOwner,
+      home: this.folder,
       // A turn from a channel keeps the strictest settings, whatever the level.
       permissions: codexPermissionsForLevel(isNonOwner ? 'low' : level, {
         writableRoots: [...marked.rwRoots, ...(workingCopiesDir ? [workingCopiesDir] : [])],

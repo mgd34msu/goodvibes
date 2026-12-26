@@ -132,8 +132,8 @@ export async function disableOperation(
           name: 'delete-dns-record',
           status: 'warning',
           message: hasUsersRules
-            ? `Left DNS record ${entry.name} in place because your tunnel has rules of your own for it.`
-            : `Left DNS record ${entry.name} in place because it could not be checked whether your tunnel has rules of your own for it: ${usersRulesUnknown}`,
+            ? `The DNS record ${entry.name} stays, because you use that name in your tunnel for something else, too.`
+            : `The DNS record ${entry.name} stays, because it could not be read whether you use that name in your tunnel for something else: ${usersRulesUnknown}`,
           resourceId: entry.id,
         });
         continue;
@@ -143,7 +143,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-dns-record',
           status: 'warning',
-          message: `Skipped deleting adopted DNS record ${entry.name} because it was pre-existing and not created by GoodVibes.`,
+          message: `The DNS record ${entry.name} stays, as GoodVibes did not make it.`,
           resourceId: entry.id,
         });
         continue;
@@ -165,7 +165,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-dns-record',
           status: 'warning',
-          message: `Failed to delete DNS record ${entry.name}: ${await formatDisableErr(err)}`,
+          message: `The DNS record ${entry.name} could not be deleted: ${await formatDisableErr(err)}`,
           resourceId: entry.id,
         });
       }
@@ -282,7 +282,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'warning',
-              message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from adopted Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+              message: `${[...hostsToStrip].join(', ')} could not be taken out of your tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
               resourceId: tunnelId,
             });
           }
@@ -293,7 +293,7 @@ export async function disableOperation(
       steps.push({
         name: 'delete-tunnel',
         status: 'warning',
-        message: `Skipped deleting adopted Zero Trust Tunnel ${tunnelId} because it was pre-existing and not created by GoodVibes.`,
+        message: `The tunnel ${tunnelId} stays, as GoodVibes did not make it.`,
         resourceId: tunnelId,
       });
     } else {
@@ -315,7 +315,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'warning',
-              message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from Zero Trust Tunnel ${tunnelId} prior to deletion: ${await formatDisableErr(err)}`,
+              message: `${[...hostsToStrip].join(', ')} could not be taken out of the tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
               resourceId: tunnelId,
             });
           }
@@ -346,7 +346,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-tunnel',
           status: 'warning',
-          message: `Failed to delete Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+          message: `The tunnel ${tunnelId} could not be deleted: ${await formatDisableErr(err)}`,
           resourceId: tunnelId,
         });
       }
@@ -372,7 +372,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-retired-tunnel-ingress',
               status: 'warning',
-              message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from retired Zero Trust Tunnel ${retiredTid} prior to deletion: ${await formatDisableErr(err)}`,
+              message: `${[...hostsToStrip].join(', ')} could not be taken out of the earlier tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
               resourceId: retiredTid,
             });
           }
@@ -396,7 +396,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-retired-tunnel',
           status: 'warning',
-          message: `Failed to delete retired Zero Trust Tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
+          message: `The earlier tunnel ${retiredTid} could not be deleted: ${await formatDisableErr(err)}`,
           resourceId: retiredTid,
         });
       }
@@ -449,14 +449,14 @@ export async function disableOperation(
 
   const accessWithholdReason = (): string => {
     const reasons: string[] = [];
-    if (dnsStillPresent) reasons.push('one or more DNS records could not be deleted');
+    if (dnsStillPresent) reasons.push('its DNS record is still there');
     if (tunnelIngressStillLive) {
       reasons.push(
         hostsWithUsersRules.size > 0
-          ? `your tunnel still has rules of your own for ${[...hostsWithUsersRules].join(', ')}`
+          ? `you use ${[...hostsWithUsersRules].join(', ')} in your tunnel for something else, too`
           : input.deleteTunnel
-            ? 'Zero Trust Tunnel ingress removal or tunnel deletion did not succeed'
-            : 'Zero Trust Tunnel remains active (deleteTunnel was not requested)',
+            ? 'the tunnel could not be deleted'
+            : 'the tunnel stays',
       );
     }
     return reasons.join(' and ');
@@ -468,14 +468,14 @@ export async function disableOperation(
         steps.push({
           name: 'delete-access-app',
           status: 'warning',
-          message: `Skipped deleting adopted Access application ${accessAppId} because it was pre-existing and not created by GoodVibes.`,
+          message: `The sign-in at Cloudflare (Access application ${accessAppId}) stays, as GoodVibes did not make it.`,
           resourceId: accessAppId,
         });
       } else if (dnsStillPresent || tunnelIngressStillLive) {
         steps.push({
           name: 'delete-access-app',
           status: 'warning',
-          message: `Withheld deleting Access application ${accessAppId} because ${accessWithholdReason()}.`,
+          message: `The sign-in at Cloudflare (Access application ${accessAppId}) stays, so that GoodVibes is not open to everybody: ${accessWithholdReason()}.`,
           resourceId: accessAppId,
         });
       } else {
@@ -496,7 +496,7 @@ export async function disableOperation(
           steps.push({
             name: 'delete-access-app',
             status: 'warning',
-            message: `Failed to delete Access application ${accessAppId}: ${await formatDisableErr(err)}`,
+            message: `The sign-in at Cloudflare (Access application ${accessAppId}) could not be deleted: ${await formatDisableErr(err)}`,
             resourceId: accessAppId,
           });
         }
@@ -508,11 +508,11 @@ export async function disableOperation(
         const reason =
           dnsStillPresent || tunnelIngressStillLive
             ? accessWithholdReason()
-            : 'removal of its hostname from the adopted Zero Trust Tunnel ingress could not be verified';
+            : 'it is not sure that its name was taken out of your tunnel';
         steps.push({
           name: 'delete-retired-access-app',
           status: 'warning',
-          message: `Withheld deleting retired Access application ${retiredId} because ${reason}.`,
+          message: `An earlier sign-in at Cloudflare (Access application ${retiredId}) stays, so that GoodVibes is not open to everybody: ${reason}.`,
           resourceId: retiredId,
         });
       } else {
@@ -533,7 +533,7 @@ export async function disableOperation(
           steps.push({
             name: 'delete-retired-access-app',
             status: 'warning',
-            message: `Failed to delete retired Access application ${retiredId}: ${await formatDisableErr(err)}`,
+            message: `An earlier sign-in at Cloudflare (Access application ${retiredId}) could not be deleted: ${await formatDisableErr(err)}`,
             resourceId: retiredId,
           });
         }
@@ -544,7 +544,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-access-service-token',
           status: 'warning',
-          message: `Skipped deleting adopted Access service token ${accessServiceTokenId} because it was pre-existing and not created by GoodVibes.`,
+          message: `The service token ${accessServiceTokenId} stays, as GoodVibes did not make it.`,
           resourceId: accessServiceTokenId,
         });
       } else {
@@ -565,7 +565,7 @@ export async function disableOperation(
           steps.push({
             name: 'delete-access-service-token',
             status: 'warning',
-            message: `Failed to delete Access service token ${accessServiceTokenId}: ${await formatDisableErr(err)}`,
+            message: `The service token ${accessServiceTokenId} could not be deleted: ${await formatDisableErr(err)}`,
             resourceId: accessServiceTokenId,
           });
         }
@@ -589,7 +589,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-retired-access-service-token',
           status: 'warning',
-          message: `Failed to delete retired Access service token ${retiredStId}: ${await formatDisableErr(err)}`,
+          message: `The earlier service token ${retiredStId} could not be deleted: ${await formatDisableErr(err)}`,
           resourceId: retiredStId,
         });
       }
@@ -642,7 +642,7 @@ export async function disableOperation(
       steps.push({
         name: 'delete-secrets-store',
         status: 'warning',
-        message: `Skipped deleting adopted Cloudflare Secrets Store ${sameAccountProvisioned?.secretsStore?.storeName || storeId} (${storeId}) because it was pre-existing and not created by GoodVibes.`,
+        message: `The Secrets Store ${sameAccountProvisioned?.secretsStore?.storeName || storeId} stays, as GoodVibes did not make it.`,
         resourceId: storeId,
       });
     } else {
@@ -668,7 +668,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-secrets-store',
           status: 'warning',
-          message: `Failed to delete Secrets Store ${storeId}: ${await formatDisableErr(err)}`,
+          message: `The Secrets Store ${storeId} could not be deleted: ${await formatDisableErr(err)}`,
           resourceId: storeId,
         });
       }
@@ -681,7 +681,7 @@ export async function disableOperation(
       steps.push({
         name: 'delete-r2-bucket',
         status: 'warning',
-        message: `Skipped deleting adopted R2 bucket ${bucketName} because it was pre-existing and not created by GoodVibes.`,
+        message: `The R2 bucket ${bucketName} stays, as GoodVibes did not make it.`,
         resourceId: bucketName,
       });
     } else {
@@ -706,7 +706,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-r2-bucket',
           status: 'warning',
-          message: `Failed to delete R2 bucket ${bucketName}: ${await formatDisableErr(err)}`,
+          message: `The R2 bucket ${bucketName} could not be deleted: ${await formatDisableErr(err)}`,
           resourceId: bucketName,
         });
       }
@@ -724,7 +724,7 @@ export async function disableOperation(
       steps.push({
         name: 'delete-kv-namespace',
         status: 'warning',
-        message: `Skipped deleting adopted KV namespace ${nsId} because it was pre-existing and not created by GoodVibes.`,
+        message: `The KV namespace ${nsId} stays, as GoodVibes did not make it.`,
         resourceId: nsId,
       });
     } else {
@@ -750,7 +750,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-kv-namespace',
           status: 'warning',
-          message: `Failed to delete KV namespace ${nsId}: ${await formatDisableErr(err)}`,
+          message: `The KV namespace ${nsId} could not be deleted: ${await formatDisableErr(err)}`,
           resourceId: nsId,
         });
       }
@@ -766,7 +766,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-queue',
           status: 'warning',
-          message: `Skipped deleting adopted Queue ${qInfo.queueName} because it was pre-existing and not created by GoodVibes.`,
+          message: `The queue ${qInfo.queueName} stays, as GoodVibes did not make it.`,
           resourceId: qInfo.queueId,
         });
       } else {
@@ -787,7 +787,7 @@ export async function disableOperation(
           steps.push({
             name: 'delete-queue',
             status: 'warning',
-            message: `Failed to delete Queue ${qInfo.queueName}: ${await formatDisableErr(err)}`,
+            message: `The queue ${qInfo.queueName} could not be deleted: ${await formatDisableErr(err)}`,
             resourceId: qInfo.queueId,
           });
         }
@@ -798,7 +798,7 @@ export async function disableOperation(
         steps.push({
           name: 'delete-dead-letter-queue',
           status: 'warning',
-          message: `Skipped deleting adopted dead-letter Queue ${qInfo.deadLetterQueueName} because it was pre-existing and not created by GoodVibes.`,
+          message: `The queue ${qInfo.deadLetterQueueName} stays, as GoodVibes did not make it.`,
           resourceId: qInfo.deadLetterQueueId,
         });
       } else {
@@ -819,7 +819,7 @@ export async function disableOperation(
           steps.push({
             name: 'delete-dead-letter-queue',
             status: 'warning',
-            message: `Failed to delete dead-letter Queue ${qInfo.deadLetterQueueName}: ${await formatDisableErr(err)}`,
+            message: `The queue ${qInfo.deadLetterQueueName} could not be deleted: ${await formatDisableErr(err)}`,
             resourceId: qInfo.deadLetterQueueId,
           });
         }
@@ -854,7 +854,7 @@ export async function disableOperation(
       steps.push({
         name: 'disable-worker',
         status: 'warning',
-        message: `Skipped modifying adopted Worker ${workerName} because it was pre-existing and not created by GoodVibes.`,
+        message: `The Worker ${workerName} stays as it is, as GoodVibes did not make it.`,
         resourceId: workerName,
       });
     } else {
@@ -867,7 +867,7 @@ export async function disableOperation(
           steps.push({
             name: 'disable-worker-cron',
             status: 'warning',
-            message: `Failed to clear cron schedules for ${workerName}: ${await formatDisableErr(err)}`,
+            message: `The Worker ${workerName} still runs at its times: ${await formatDisableErr(err)}`,
           });
         }
       }
@@ -880,7 +880,7 @@ export async function disableOperation(
           steps.push({
             name: 'disable-worker-subdomain',
             status: 'warning',
-            message: `Failed to disable workers.dev subdomain for ${workerName}: ${await formatDisableErr(err)}`,
+            message: `The Worker ${workerName} can still be reached at workers.dev: ${await formatDisableErr(err)}`,
           });
         }
       }
@@ -892,7 +892,7 @@ export async function disableOperation(
           steps.push({
             name: 'delete-worker-secret',
             status: 'warning',
-            message: `Failed to delete worker secret for ${workerName}: ${await formatDisableErr(err)}`,
+            message: `The key in the Worker ${workerName} could not be deleted: ${await formatDisableErr(err)}`,
           });
         }
       }
@@ -930,7 +930,7 @@ export async function disableOperation(
         steps.push({
           name: 'revoke-operational-token',
           status: 'warning',
-          message: `Failed to revoke operational token ${opRecord.tokenId}: ${await formatDisableErr(err)}`,
+          message: `GoodVibes' own key (${opRecord.tokenId}) could not be deleted at Cloudflare: ${await formatDisableErr(err)}`,
           resourceId: opRecord.tokenId,
         });
       }
@@ -943,7 +943,7 @@ export async function disableOperation(
       steps.push({
         name: 'clear-vault-secrets',
         status: 'warning',
-        message: 'Secret vault does not support deletion; Cloudflare secrets were not cleared.',
+        message: 'The saved keys for Cloudflare could not be deleted here.',
       });
     } else {
       const keysToClear = new Set<string>(CLOUDFLARE_VAULT_SECRET_KEYS);
@@ -977,7 +977,7 @@ export async function disableOperation(
         message:
           failedKeys.length === 0
             ? 'Cleared Cloudflare secrets from vault.'
-            : `Cleared Cloudflare secrets from vault except: ${failedKeys.join(', ')}.`,
+            : `These saved keys for Cloudflare could not be deleted here: ${failedKeys.join(', ')}.`,
       });
     }
   }

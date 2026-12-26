@@ -101,7 +101,7 @@ describe('mod-peer-links', () => {
     }
   });
 
-  test('forwardHandoffChunks forwards init -> chunks -> commit over DNS-pinned HTTPS, enforces allowInsecureHttp, and never leaks bearer tokens', async () => {
+  test('forwardRpc calls a linked computer over DNS-pinned HTTPS, enforces allowInsecureHttp, and never leaks bearer tokens', async () => {
     const db = new Database(':memory:');
     try {
       const store = new PeerLinkStore(db);
@@ -120,56 +120,43 @@ describe('mod-peer-links', () => {
         readonly body: { readonly method: string; readonly params: unknown };
       }> = [];
 
-      const res = await store.forwardHandoffChunks(
-        link.id,
-        { handoffId: 'ho_1', totalChunks: 2 },
-        [{ index: 0, data: 'chunk-0' }, { index: 1, data: 'chunk-1' }],
-        { handoffId: 'ho_1', digest: 'abc123' },
-        {
-          bearerToken,
-          dnsLookupFn: async () => [{ address: '100.64.10.5' }],
-          requestFn: async (targetUrl, addresses, init) => {
-            const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown };
-            calls.push({
-              url: targetUrl.toString(),
-              addresses,
-              authHeader: init?.headers?.['authorization'] ?? '',
-              body: parsedBody,
-            });
-            return Response.json({ ok: true, step: parsedBody.method });
-          },
+      const res = await store.forwardRpc({
+        linkId: link.id,
+        method: 'session.list',
+        params: { limit: 5 },
+        bearerToken,
+        dnsLookupFn: async () => [{ address: '100.64.10.5' }],
+        requestFn: async (targetUrl, addresses, init) => {
+          const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown };
+          calls.push({
+            url: targetUrl.toString(),
+            addresses,
+            authHeader: new Headers(init?.headers).get('authorization') ?? '',
+            body: parsedBody,
+          });
+          return Response.json({ ok: true, result: { sessions: [] } });
         },
-      );
+      });
 
-      expect(res.chunksForwarded).toBe(2);
-      expect(calls.length).toBe(4);
-      expect(calls.map((c) => c.body.method)).toEqual([
-        'session.handoff.init',
-        'session.handoff.chunk',
-        'session.handoff.chunk',
-        'session.handoff.commit',
-      ]);
+      expect(res).toEqual({ ok: true, result: { sessions: [] } });
+      expect(calls.length).toBe(1);
+      expect(calls[0]?.body).toMatchObject({ method: 'session.list', params: { limit: 5 } });
       expect(calls[0]?.url).toBe('https://build.tail.example:4410/gv/api/rpc');
       expect(calls[0]?.addresses).toEqual(['100.64.10.5']);
       expect(calls[0]?.authHeader).toBe(`Bearer ${bearerToken}`);
-      expect(res.chunkResponses.length).toBe(2);
 
       // Error echoing bearer token MUST scrub the token before throwing
       let caughtError = '';
       try {
-        await store.forwardHandoffChunks(
-          link.id,
-          { handoffId: 'ho_2' },
-          [{ index: 0 }],
-          { handoffId: 'ho_2' },
-          {
-            bearerToken,
-            dnsLookupFn: async () => [{ address: '100.64.10.5' }],
-            requestFn: async () => {
-              throw new Error(`transport failed with Authorization: Bearer ${bearerToken}`);
-            },
+        await store.forwardRpc({
+          linkId: link.id,
+          method: 'session.list',
+          bearerToken,
+          dnsLookupFn: async () => [{ address: '100.64.10.5' }],
+          requestFn: async () => {
+            throw new Error(`transport failed with Authorization: Bearer ${bearerToken}`);
           },
-        );
+        });
       } catch (err) {
         caughtError = err instanceof Error ? err.message : String(err);
       }
@@ -177,7 +164,7 @@ describe('mod-peer-links', () => {
       expect(caughtError).not.toContain(bearerToken);
 
       // Plaintext http:// resolving to non-loopback is blocked unless allowInsecureHttp is set
-      const { link: loopbackLink, bearerToken: loopTok } = store.createLink({
+      const { link: loopbackLink } = store.createLink({
         label: 'local-peer',
         url: 'http://localhost:4410',
         linkOrigin: 'local',
@@ -188,40 +175,17 @@ describe('mod-peer-links', () => {
       db.query(
         'UPDATE mod_peer_links SET url = ? WHERE id = ?',
       ).run('http://lan.example:4410', loopbackLink.id);
-      await expect(
-        store.forwardHandoffChunks(
-          loopbackLink.id,
-          { handoffId: 'ho_3' },
-          [],
-          { handoffId: 'ho_3' },
-          {
-            bearerToken: loopTok,
-            dnsLookupFn: async () => [{ address: '192.168.1.50' }],
-            requestFn: async () => Response.json({ ok: true }),
-          },
-        ),
-      ).rejects.toThrow(/https:\/\//i);
+      const lan = { linkId: loopbackLink.id, dnsLookupFn: async () => [{ address: '192.168.1.50' }] };
+      await expect(store.placeOf(lan)).rejects.toThrow(/https:\/\//i);
 
       // Explicit allowInsecureHttp permits the call
-      const allowedHttp = await store.forwardHandoffChunks(
-        loopbackLink.id,
-        { handoffId: 'ho_4' },
-        [],
-        { handoffId: 'ho_4' },
-        {
-          bearerToken: loopTok,
-          allowInsecureHttp: true,
-          dnsLookupFn: async () => [{ address: '192.168.1.50' }],
-          requestFn: async () => Response.json({ ok: true }),
-        },
-      );
-      expect(allowedHttp.chunksForwarded).toBe(0);
+      const { url, addresses } = await store.placeOf({ ...lan, allowInsecureHttp: true });
+      expect(url.href).toBe('http://lan.example:4410/');
+      expect(addresses).toEqual(['192.168.1.50']);
 
       // Revoked link fails closed
       store.revokeLink(link.id);
-      await expect(
-        store.forwardHandoffChunks(link.id, {}, [], {}, { bearerToken }),
-      ).rejects.toThrow(/no longer linked/);
+      await expect(store.placeOf({ linkId: link.id })).rejects.toThrow(/no longer linked/);
     } finally {
       db.close();
     }

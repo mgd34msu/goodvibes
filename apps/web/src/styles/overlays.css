@@ -204,6 +204,7 @@
   right: 16px;
   bottom: 16px;
   z-index: 1200;
+  max-width: calc(100vw - 32px);
 }
 
 .gv-toast-stack,
@@ -331,6 +332,7 @@
 .gv-model-picker-steps {
   display: grid;
   grid-template-columns: 230px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 300px;
   max-height: 460px;

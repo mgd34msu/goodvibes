@@ -28,8 +28,15 @@ export const WorkflowStepPlacementSchema = z.object({
 export interface WorkflowRemoteNodeAssignment {
   readonly nodeId: string;
   readonly fencingToken: number;
+  /** What the user calls that node. */
+  readonly name?: string | undefined;
   /** The id the project of the run has on that node. */
   readonly projectId?: string | undefined;
+}
+
+export interface NoNodeForStep {
+  /** As the beginning of a sentence. */
+  readonly whyNone: string;
 }
 
 export interface WorkflowPlacedStepDescriptor {
@@ -39,7 +46,10 @@ export interface WorkflowPlacedStepDescriptor {
 }
 
 export interface WorkflowRemoteStepExecutor<TStep = WorkflowPlacedStepDescriptor, TContext = unknown> {
-  /** The node for a step, or null when none can take it. Throws when the step may not be done anywhere. */
+  /**
+   * The node for a step, or why none can take it; null when it was meant for this machine all along. Throws when the
+   * step may not be done anywhere.
+   */
   selectNode(input: {
     readonly runId: string;
     readonly stepId: string;
@@ -50,7 +60,7 @@ export interface WorkflowRemoteStepExecutor<TStep = WorkflowPlacedStepDescriptor
     readonly mayRunHere: boolean;
     readonly signal?: AbortSignal | undefined;
     readonly context: TContext;
-  }): Promise<WorkflowRemoteNodeAssignment | null> | WorkflowRemoteNodeAssignment | null;
+  }): Promise<WorkflowRemoteNodeAssignment | NoNodeForStep | null> | WorkflowRemoteNodeAssignment | NoNodeForStep | null;
   executeRemoteStep(input: {
     readonly runId: string;
     readonly step: TStep;
@@ -136,6 +146,8 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
   readonly onAssigned?: ((assignment: {
     readonly executedOnNodeId?: string | undefined;
     readonly fencingToken?: number | undefined;
+    /** The other machine, or why it is done here although it was meant for one. */
+    readonly where?: string | undefined;
   }) => void) | undefined;
   readonly initialMinFencingToken?: number | undefined;
   /** The node this step was given to before a restart, with its token. */
@@ -185,6 +197,7 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
   const excludedNodes: string[] = [];
   let minFencingToken = Math.max(1, Math.floor(input.initialMinFencingToken ?? 1));
   let lastDisconnectErr: unknown = null;
+  let whyNone: string | undefined;
 
   for (let hop = 0; hop < MAX_REMOTE_FAILOVER_HOPS; hop += 1) {
     if (input.signal?.aborted) {
@@ -202,7 +215,8 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
       context: input.context,
     });
 
-    if (!assignment) {
+    if (!assignment || 'whyNone' in assignment) {
+      whyNone = assignment?.whyNone;
       break;
     }
 
@@ -210,6 +224,7 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
     input.onAssigned?.({
       executedOnNodeId: assignment.nodeId,
       fencingToken: effectiveToken,
+      where: assignment.name && `on ${assignment.name}`,
     });
 
     try {
@@ -254,8 +269,10 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
     }
   }
 
+  // A machine that was lost says more than that there is no other one.
+  const why = lastDisconnectErr instanceof Error ? lastDisconnectErr.message : whyNone;
   if (allowLocalFallback) {
-    input.onAssigned?.({ executedOnNodeId: undefined, fencingToken: undefined });
+    input.onAssigned?.({ executedOnNodeId: undefined, fencingToken: undefined, where: why && `${why.replace(/\.$/, '')}, so it runs here.` });
     const output = await input.localExecute();
     return { output, failedOverFromNodes: [...excludedNodes] };
   }
@@ -263,7 +280,5 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
   if (lastDisconnectErr instanceof Error) {
     throw lastDisconnectErr;
   }
-  throw new Error(
-    `Workflow step "${input.step.id}" could not be placed on any eligible remote worker (affinity="${affinity}")`,
-  );
+  throw new Error(why ? `${why}.` : `No other machine can take the step "${input.step.name}".`);
 }

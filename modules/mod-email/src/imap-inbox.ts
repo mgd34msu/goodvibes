@@ -1,9 +1,9 @@
 /** Mails from the inbox of an IMAP server: those that came in since the last time, and those further down. */
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
+import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { redactKnownValues } from '@goodvibes/redaction';
-import { isImapBufferLimitError, sanitizeInboundHeader, UNRESOLVED_MAIL_SECRET_REF_RE } from './headers-and-attachments.ts';
-import { stripHtmlToText } from './html-text.ts';
+import { assertSignInIsRead, sanitizeInboundHeader } from './headers-and-attachments.ts';
 import { parseImapFetchItems, parseImapSelectMetadata, quoteImapString, type ImapSelectMetadata } from './imap-protocol.ts';
 import {
   fetchWholeText,
@@ -26,6 +26,7 @@ import {
   connectPinnedMailSocket,
   createLineSocketReader,
   resolveSafeMailDestination,
+  TooLongAnswerError,
   type ImapResponseChunk,
 } from './pinned-transport.ts';
 import { attachmentsInImapMail } from './received-attachments.ts';
@@ -65,9 +66,7 @@ async function inboxOpener(mailbox: ImapMailbox): Promise<() => Promise<Inbox>> 
   const { host, addresses } = !mailbox.socketFactory || mailbox.dnsLookupFn
     ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn)
     : { host: mailbox.host.trim(), addresses: [] as readonly string[] };
-  if (UNRESOLVED_MAIL_SECRET_REF_RE.test(user.trim()) || UNRESOLVED_MAIL_SECRET_REF_RE.test(pass.trim())) {
-    throw new Error('Refused IMAP fetch: credentials contain an unresolved secret reference');
-  }
+  assertSignInIsRead(user, pass);
   const port = Math.max(1, Math.min(65535, Math.floor(mailbox.port || 993)));
   return async () => {
     const sock: net.Socket | tls.TLSSocket = mailbox.socketFactory
@@ -222,7 +221,7 @@ class MailReader {
       } catch (err) {
         if (signal?.aborted) throw err;
         // An answer beyond the limits ends the connection; the other mails are kept with what came for them.
-        this.isOverLimit = isImapBufferLimitError(err);
+        this.isOverLimit = err instanceof TooLongAnswerError;
         return io.isClosed() && !this.isOverLimit ? notSent : undefined;
       }
     };
@@ -326,7 +325,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
           continue;
         }
         disconnect();
-        if (signal?.aborted || !isImapBufferLimitError(err)) throw err;
+        if (signal?.aborted || !(err instanceof TooLongAnswerError)) throw err;
         beyondLimits += 1;
         if (mail.uid !== undefined) {
           messages.push(unsentMail(first, user, mail, '[This mail could not be read: what the mail server says about its headers and parts is too large.]', false));
@@ -355,7 +354,7 @@ async function fetchMails(
   try {
     records = await fetchRecords(inbox.io, 'A3', `${wanted.all} ${mailItems(true)}`, mailbox.pass);
   } catch (err) {
-    if (mailbox.signal?.aborted || !(isImapBufferLimitError(err) || (err instanceof RefusedError && wanted.each.length > 1))) throw err;
+    if (mailbox.signal?.aborted || !(err instanceof TooLongAnswerError || (err instanceof RefusedError && wanted.each.length > 1))) throw err;
     inbox.end();
     return fetchOneByOne(open, inbox, wanted, mailbox, err);
   }

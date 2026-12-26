@@ -2,7 +2,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { pipeline, type Readable } from 'node:stream';
-import { createGunzip } from 'node:zlib';
+import { createGunzip, type Gunzip } from 'node:zlib';
 import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo } from './connection-checks.ts';
@@ -602,6 +602,8 @@ export interface PinnedRequestInit {
   readonly isOpenEnded?: boolean | undefined;
   /** Asks for a compressed answer, which a slow line carries several times as fast, and unpacks it. */
   readonly isPacked?: boolean | undefined;
+  /** For many requests one after the other: they go over one connection, which a line with a long way needs time to open. */
+  readonly keepsConnection?: boolean | undefined;
 }
 
 /** No answer came, or not all of it. The sentence is for the person; whatever decides goes by `code`. */
@@ -727,7 +729,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
       path,
       method: init?.method ?? 'GET',
       headers,
-      agent: false,
+      ...(init?.keepsConnection ? {} : { agent: false }),
       lookup,
       ...(isHttps ? { servername: IP_LITERAL_RE.test(hostname) ? undefined : hostname } : {}),
     };
@@ -753,8 +755,10 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
           return;
         }
         let content: Readable = res;
+        let unpacker: Gunzip | undefined;
         if (init?.isPacked && /^(?:x-)?gzip$/i.test(respHeaders.get('content-encoding') ?? '')) {
-          content = pipeline(res, createGunzip(), () => { /* the stream below hears of it */ });
+          unpacker = createGunzip();
+          content = pipeline(res, unpacker, () => { /* the stream below hears of it */ });
           respHeaders.delete('content-encoding');
           respHeaders.delete('content-length');
         }
@@ -802,6 +806,8 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
               streamClosed = true;
               if (init?.signal?.aborted) controller.error(makeAbortError());
               else if (content === res) controller.error(inWords(err, targetUrl));
+              // An answer without content, as to HEAD, says all the same how the content would be packed.
+              else if (res.complete && unpacker?.bytesWritten === 0) controller.close();
               else controller.error('code' in err && String(err.code).startsWith('Z_')
                 ? new Error(`${targetUrl.hostname} sent a compressed answer that is damaged`, { cause: err })
                 : new NoAnswerError(targetUrl, 'ECONNRESET', err));
@@ -886,53 +892,60 @@ export async function pinnedHttpRequestAnyAddress(
   throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);
 }
 
+interface SafePublicOptions {
+  readonly signal: AbortSignal;
+  readonly headers?: Record<string, string> | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly requireHttps?: boolean | undefined;
+  readonly isOpenEnded?: boolean | undefined;
+  readonly isPacked?: boolean | undefined;
+  /**
+   * Hears of each address that answers, before anything is made of the answer. From then on an error can hold words of a
+   * server, as in the address that it leads to.
+   */
+  readonly onAnswer?: ((url: string) => void) | undefined;
+}
+
+/** As many as browsers follow. */
+const MOST_REDIRECTS = 20;
+
 /**
- * Perform an SSRF-safe HTTP fetch with fail-closed DNS IP verification, IP-pinned sockets
- * (when using the real transport), manual redirect re-validation, cross-origin credential stripping,
- * redirect loop detection (max 5 hops), and bounded body reading.
+ * Perform an SSRF-safe HTTP request with fail-closed DNS IP verification, IP-pinned sockets
+ * (when using the real transport), manual redirect re-validation, cross-origin credential stripping
+ * and redirect loop detection. The body is not read yet, and `url` is where it comes from in the end.
  */
-export async function fetchSafePublicText(
-  rawUrl: string,
-  options?: {
-    readonly signal?: AbortSignal | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly headers?: Record<string, string> | undefined;
-    readonly fetchImpl?: typeof fetch | undefined;
-    readonly dnsLookupFn?: DnsLookupFn | undefined;
-    readonly requireHttps?: boolean | undefined;
-    readonly isOpenEnded?: boolean | undefined;
-  },
-): Promise<{ readonly status: number; readonly ok: boolean; readonly finalUrl: string; readonly text: string; readonly truncated: boolean }> {
-  const fetchFn = options?.fetchImpl ?? fetch;
-  const maxBytes = options?.maxBytes ?? 256 * 1024;
+export async function openSafePublic(rawUrl: string, options: SafePublicOptions): Promise<{ readonly url: string; readonly response: Response }> {
+  const { signal } = options;
+  const fetchFn = options.fetchImpl ?? fetch;
   const usePinnedRealSocket = fetchFn === fetch;
 
   const resolveDest = async (target: string): Promise<ResolvedDestination> => {
-    if (options?.dnsLookupFn) {
+    if (options.dnsLookupFn) {
       return resolveSafePublicDestination(target, options.dnsLookupFn, { requireHttps: options.requireHttps });
     }
     if (!usePinnedRealSocket) {
-      const parsed = options?.requireHttps ? assertSafePublicHttpsUrl(target) : assertSafePublicHttpUrl(target);
+      const parsed = options.requireHttps ? assertSafePublicHttpsUrl(target) : assertSafePublicHttpUrl(target);
       return { url: parsed, addresses: [] };
     }
-    return resolveSafePublicDestination(target, undefined, { requireHttps: options?.requireHttps });
+    return resolveSafePublicDestination(target, undefined, { requireHttps: options.requireHttps });
   };
 
-  const signal = options?.signal ?? AbortSignal.timeout(15_000);
   const lookUp = (target: string): Promise<ResolvedDestination> => withinLimit(resolveDest(target), signal);
   let current = await lookUp(rawUrl);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
-  let activeHeaders: Record<string, string> = { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}`, ...(options?.headers ?? {}) };
+  let activeHeaders: Record<string, string> = { ...(options.isPacked ? {} : { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` }), ...options.headers };
 
-  for (let hop = 0; hop <= 5; hop += 1) {
+  for (let hop = 0; hop <= MOST_REDIRECTS; hop += 1) {
     const { url, addresses } = current;
     const resp = usePinnedRealSocket && addresses.length > 0
       ? await pinnedHttpRequestAnyAddress(url, addresses, {
           method: 'GET',
           headers: activeHeaders,
           signal,
-          isOpenEnded: options?.isOpenEnded,
+          isOpenEnded: options.isOpenEnded,
+          isPacked: options.isPacked,
         })
       : await fetchFn(url.toString(), {
           method: 'GET',
@@ -940,13 +953,12 @@ export async function fetchSafePublicText(
           headers: activeHeaders,
           signal,
         });
+    options.onAnswer?.(url.toString());
 
     if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {
       const location = resp.headers.get('location');
       await resp.body?.cancel().catch(() => {});
-      if (!location) {
-        return { status: resp.status, ok: false, finalUrl: current.url.toString(), text: '', truncated: false };
-      }
+      if (!location) return { url: url.toString(), response: new Response(null, { status: resp.status, headers: resp.headers }) };
       const next = await lookUp(new URL(location, url).toString());
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
@@ -960,16 +972,9 @@ export async function fetchSafePublicText(
       continue;
     }
 
-    const body = await readBoundedTextStream(resp, maxBytes);
-    return {
-      status: resp.status,
-      ok: resp.ok,
-      finalUrl: url.toString(),
-      text: body.text,
-      truncated: body.truncated,
-    };
+    return { url: url.toString(), response: resp };
   }
-  throw new Error('Too many HTTP redirects (max 5)');
+  throw new Error(`Too many HTTP redirects (max ${MOST_REDIRECTS})`);
 }
 
 export type PinnedHttpsFetchImpl = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;

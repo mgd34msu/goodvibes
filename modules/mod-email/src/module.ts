@@ -1,7 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import {
-  defineModule, fileSizeText, firstChars, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type FoundFile, type GoodVibesModule, type OpenedFile,
+  chatsOf, defineModule, fileSizeText, firstChars, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece,
+  type FoundFile, type GoodVibesModule, type OpenedFile,
 } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
@@ -11,9 +12,9 @@ import type {
 } from './accounts.ts';
 import type { NamedFile } from './added-files.ts';
 import { attachmentView } from './attachment-view.ts';
+import { FileOpenings, OF_AN_OPENING } from './file-openings.ts';
 import {
   EMAIL_FOLDERS,
-  normalizeEmailSessionId,
   type EmailFolder,
   type EmailSenderFn,
   type EmailTransportOptions,
@@ -52,6 +53,7 @@ export function createEmailModule(
   };
   const fileInMail = (id: string): FoundFile | undefined => (MAIL_FILE_ID.test(id) ? getService().fileInMail(id) : undefined);
   const tellAccounts = (): void => transport?.onAccounts?.(getService().accounts.listAccounts());
+  const openings = new FileOpenings(transport?.device ?? (() => 'owner'), (id, others) => getService().filesOfSameMail(id, others));
   return defineModule({
     manifest: {
       id: 'mod-email',
@@ -62,7 +64,7 @@ export function createEmailModule(
       capabilities: [
         'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.files.add',
         'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone',
-        'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture',
+        'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.attachments.close',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
         'email.expectations.add', 'email.expectations.list', 'email.expectations.remove', 'email.diagnoseRefusal', 'email.styleProfile',
       ],
@@ -83,48 +85,8 @@ export function createEmailModule(
       ]);
       disposed = false;
       tellAccounts();
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        if (sessionId !== undefined && sessionId.trim().length === 0) {
-          throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
-        }
-        const normalized = normalizeEmailSessionId(sessionId);
-        const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        // Fail closed: ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
-        if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot access private owner email.`,
-          );
-        }
-        if (effectiveSessionId && getService().hasSessionVerifier() && !getService().isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
-      /** The session a tool runs in, or why it does not run there. */
-      const toolSession = (
-        tool: string,
-        toolCtx: { readonly sessionId?: string } | undefined,
-        what = 'read private owner data',
-      ): { readonly sessionId?: string | undefined; readonly refused?: { readonly output: string; readonly isError: true } } => {
-        const refused = (why: string) => ({ refused: { output: `Refused ${tool}: ${why}`, isError: true as const } });
-        const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
-        const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
-        if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-          return refused(`sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`);
-        }
-        const sessionId = toolSessionId ?? callerSessionId;
-        if (transport?.isNonOwnerSession?.(sessionId ?? '')) return refused(`non-owner / peer-exposed session cannot ${what}.`);
-        if (sessionId && getService().hasSessionVerifier() && !getService().isVerifiedSession(sessionId)) {
-          return refused(`unknown or closed sessionId "${sessionId}".`);
-        }
-        return { sessionId };
-      };
+      transport?.onOpenings?.(openings);
+      const chats = chatsOf({ ...transport, isKnownSession: (id) => getService().isVerifiedSession(id) }, 'your email');
       ctx.registerRpc({
         method: 'email.ingest',
         riskClass: 'admin',
@@ -136,7 +98,7 @@ export function createEmailModule(
           body: z.string(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.ingest');
+          chats.ofCall();
           return getService().ingestInbound(p);
         },
       });
@@ -146,7 +108,7 @@ export function createEmailModule(
         description: 'Fetch new mail for every connected email account and for the mailbox set up in the settings',
         inputSchema: z.object({ limit: z.number().int().min(1).max(25).optional() }).optional(),
         handler: async (p, call) => {
-          assertOwnerSession('email.sync');
+          chats.ofCall();
           return getService().syncAll(p?.limit ?? 10, call?.signal);
         },
       });
@@ -163,7 +125,7 @@ export function createEmailModule(
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('email.list', p?.sessionId);
+          const sessionId = chats.ofCall(p?.sessionId);
           return { ...getService().page({ ...p, limit: p?.limit ?? 50, sessionId }), missing: getService().older.missingIn({ ...p }) };
         },
       });
@@ -177,7 +139,7 @@ export function createEmailModule(
           retry: z.boolean().optional(),
         }).optional(),
         handler: async (p, call) => {
-          assertOwnerSession('email.older');
+          chats.ofCall();
           return { fetched: await getService().older.fetchNext({ ...p }, { retry: p?.retry, signal: call?.signal }) };
         },
       });
@@ -187,7 +149,7 @@ export function createEmailModule(
         description: 'Read a single email (taints reading session on inbound mail); with complete, what its mail server has not sent yet is asked for first',
         inputSchema: z.object({ id: z.string().min(1), complete: z.boolean().optional(), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p, call) => {
-          const sessionId = assertOwnerSession('email.read', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           if (p.complete) await getService().completeMail(p.id, call?.signal);
           return getService().read(p.id, sessionId);
         },
@@ -214,7 +176,7 @@ export function createEmailModule(
           draftId: z.string().trim().min(1).optional(),
         }),
         handler: async (p, call) => {
-          assertOwnerSession('email.send');
+          chats.ofCall();
           return getService().send(p, { signal: call?.signal, onLastStep: call?.goesThrough });
         },
       });
@@ -234,7 +196,7 @@ export function createEmailModule(
           accountId: z.string().trim().min(1).optional(),
         }),
         handler: async ({ dataBase64, accountId, ...piece }) => {
-          assertOwnerSession('email.files.add');
+          chats.ofCall();
           const svc = getService();
           if (dataBase64 !== undefined) return svc.addFilePiece({ ...piece, bytes: Buffer.from(dataBase64, 'base64') }, accountId);
           svc.addedFiles.drop([piece.fileId]);
@@ -256,8 +218,9 @@ export function createEmailModule(
           return query ? `Searching ${folder ?? 'all'} emails for "${firstChars(query, 120)}"` : `Listing ${folder ?? 'all'} emails`;
         },
         execute: async (input, toolCtx) => {
-          const { sessionId, refused } = toolSession('email_list', toolCtx);
-          if (refused) return refused;
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
+          const { sessionId } = from;
           const { offset = 0, limit = 20, ...wanted } = input as { folder?: EmailFolder; query?: string; limit?: number; offset?: number };
           const { messages, total, hasOlder, problems } = await getService().wholePage({ ...wanted, offset, limit, previewChars: 0, sessionId }, toolCtx?.signal);
           const notAsked = problems.map(({ mailbox, error }) => (
@@ -295,8 +258,9 @@ export function createEmailModule(
         }),
         activityLabel: (input) => `Reading email ${(input as { id?: string }).id ?? ''}`,
         execute: async (input, toolCtx) => {
-          const { sessionId, refused } = toolSession('email_read', toolCtx);
-          if (refused) return refused;
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
+          const { sessionId } = from;
           const svc = getService();
           const p = input as { id: string; offset?: number };
           if (!p.offset) await svc.completeMail(p.id, toolCtx?.signal);
@@ -328,11 +292,12 @@ export function createEmailModule(
         }),
         activityLabel: () => 'Opening an email attachment',
         execute: async (input, toolCtx) => {
-          const { sessionId, refused } = toolSession('email_open_attachment', toolCtx);
-          if (refused) return refused;
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
+          const { sessionId } = from;
           const { id, offset = 0 } = input as { id: string; offset?: number };
           const file = await getService().openAttachment(id, sessionId, toolCtx?.signal);
-          return { ...(await attachmentView(file, offset, transport?.officeText)), detail: file.filename };
+          return { ...(await attachmentView(file, offset, transport?.officeText, toolCtx?.signal)), detail: file.filename };
         },
       });
       ctx.registerTool?.({
@@ -346,8 +311,9 @@ export function createEmailModule(
         }),
         activityLabel: (input) => `Saving an email attachment as ${(input as { path?: string }).path ?? ''}`,
         execute: async (input, toolCtx) => {
-          const { sessionId, refused } = toolSession('email_save_attachment', toolCtx);
-          if (refused) return refused;
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
+          const { sessionId } = from;
           if (!toolCtx?.saveFile) return { output: 'Files cannot be saved from here.', isError: true };
           const { id, path } = input as { id: string; path: string };
           const { filename, bytes } = await getService().openAttachment(id, sessionId, toolCtx.signal);
@@ -382,8 +348,8 @@ export function createEmailModule(
           return `Sending email to ${to}${from ? ` from ${from}` : ''}${named.length > 0 ? ` with ${named.join(', ')}` : ''}`;
         },
         execute: async (input, toolCtx) => {
-          const { refused } = toolSession('email_send', toolCtx, 'send email on behalf of the owner');
-          if (refused) return refused;
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const svc = getService();
           const { from, files: paths = [], ...mail } = input as {
             to: string; subject: string; body: string; from?: string; repliesTo?: string; files?: readonly string[];
@@ -418,7 +384,7 @@ export function createEmailModule(
         description: 'Read all messages in an email thread ordered chronologically',
         inputSchema: z.object({ threadId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('email.thread.get', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return { messages: getService().getThread(p.threadId, sessionId) };
         },
       });
@@ -441,7 +407,7 @@ export function createEmailModule(
           syncRemote: z.boolean().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.drafts.save');
+          chats.ofCall();
           return getService().saveDraftAndSync(p);
         },
       });
@@ -454,7 +420,7 @@ export function createEmailModule(
           accountId: z.string().min(1).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.drafts.sync');
+          chats.ofCall();
           return getService().syncDraftToImap(p.draftId, p.accountId);
         },
       });
@@ -464,7 +430,7 @@ export function createEmailModule(
         description: 'Delete an email draft, in Gmail as well when it came from there (stillIn says when that failed; it is tried again with the next syncs)',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('email.drafts.delete');
+          chats.ofCall();
           return getService().discardDraft(p.id);
         },
       });
@@ -474,7 +440,7 @@ export function createEmailModule(
         description: 'Wait until Gmail was asked to delete a draft that was sent or deleted here; stillIn says when it still has it',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('email.drafts.gone');
+          chats.ofCall();
           return getService().leftOfDraft(p.id);
         },
       });
@@ -484,7 +450,7 @@ export function createEmailModule(
         description: 'List attachments associated with an email (records untrusted exposure for inbound emails)',
         inputSchema: z.object({ emailId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('email.attachments.list', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return { attachments: getService().listEmailAttachments(p.emailId, sessionId) };
         },
       });
@@ -496,30 +462,42 @@ export function createEmailModule(
           attachmentId: z.string().min(1),
           offset: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
+          ...OF_AN_OPENING,
         }),
         handler: async (p, call) => {
-          const sessionId = assertOwnerSession('email.attachments.get', p.sessionId);
-          return getService().getAttachment(p.attachmentId, sessionId, p.offset, call?.signal);
+          const sessionId = chats.ofCall(p.sessionId);
+          const piece = await getService().getAttachment(p.attachmentId, sessionId, p.offset, call?.signal);
+          return { ...piece, ...openings.given(p, { next: piece.nextOffset }) };
         },
       });
       ctx.registerRpc({
         method: 'email.attachments.pdf',
         riskClass: 'admin',
         description: 'Say how large the pages of a PDF attached to an email are, or draw one of them, or fetch the words on some with their places',
-        inputSchema: z.object({ attachmentId: z.string().min(1), ...PDF_QUESTION }),
+        inputSchema: z.object({ attachmentId: z.string().min(1), ...PDF_QUESTION, ...OF_AN_OPENING }),
         handler: async (p) => {
-          assertOwnerSession('email.attachments.pdf');
-          return getService().aboutPdf(p.attachmentId, p);
+          chats.ofCall();
+          return { ...await getService().aboutPdf(p.attachmentId, p), ...openings.given(p) };
         },
       });
       ctx.registerRpc({
         method: 'email.attachments.picture',
         riskClass: 'admin',
         description: 'Fetch one page of a picture attached to an email as PNG or JPEG, for clients that cannot show its kind',
-        inputSchema: z.object({ attachmentId: z.string().min(1), page: z.number().int().positive().optional() }),
+        inputSchema: z.object({ attachmentId: z.string().min(1), page: z.number().int().positive().optional(), ...OF_AN_OPENING }),
         handler: async (p) => {
-          assertOwnerSession('email.attachments.picture');
-          return getService().pictureToShow(p.attachmentId, p.page ?? 1);
+          chats.ofCall();
+          return { ...await getService().pictureToShow(p.attachmentId, p.page ?? 1), ...openings.given(p) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.attachments.close',
+        riskClass: 'admin',
+        description: 'End an opening of email attachments, by the name that came with its first answer: what is asked for next needs the passkey again where one is needed',
+        inputSchema: z.object({ opening: z.string().min(1) }),
+        handler: async (p) => {
+          chats.ofCall();
+          return { closed: openings.close(p.opening) };
         },
       });
       ctx.registerRpc({
@@ -548,7 +526,7 @@ export function createEmailModule(
           }).optional(),
         }),
         handler: async (p): Promise<EmailAccountRecord> => {
-          assertOwnerSession('email.accounts.register');
+          chats.ofCall();
           const account = getService().accounts.registerAccount({
             ...p,
             provider: p.provider as EmailAccountProvider,
@@ -566,7 +544,7 @@ export function createEmailModule(
         description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          assertOwnerSession('email.accounts.list');
+          chats.ofCall();
           const service = getService();
           const withProblem = <T extends object>(mailbox: T, id: string): T & { readonly problem?: string } => {
             const problem = service.problemOf(id);
@@ -585,7 +563,7 @@ export function createEmailModule(
         description: 'Remove an email account and its encrypted credentials',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('email.accounts.remove');
+          chats.ofCall();
           const removed = getService().removeAccount(p.id);
           tellAccounts();
           getService().mailsChanged();
@@ -598,7 +576,7 @@ export function createEmailModule(
         description: 'Sync inbox delta for a registered multi-account email provider (Gmail historyId / MS Graph / IMAP)',
         inputSchema: z.object({ accountId: z.string().min(1), limit: z.number().int().min(1).max(50).optional() }),
         handler: async (p, call) => {
-          assertOwnerSession('email.accounts.sync');
+          chats.ofCall();
           return getService().syncAccount(p.accountId, p.limit ?? 20, call?.signal);
         },
       });
@@ -613,7 +591,7 @@ export function createEmailModule(
           ttlMs: z.number().int().positive().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.expectations.add');
+          chats.ofCall();
           const expectation = getService().supervisor.addExpectation(p);
           getService().mailsChanged();
           return expectation;
@@ -625,7 +603,7 @@ export function createEmailModule(
         description: 'List inbound email triage expectations',
         inputSchema: z.object({ includeMatched: z.boolean().optional() }).optional(),
         handler: async (p) => {
-          assertOwnerSession('email.expectations.list');
+          chats.ofCall();
           return { expectations: getService().supervisor.listExpectations(p?.includeMatched ?? false) };
         },
       });
@@ -635,7 +613,7 @@ export function createEmailModule(
         description: 'Stop waiting for a mail, or take one that has arrived or did not come off the list',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async ({ id }) => {
-          assertOwnerSession('email.expectations.remove');
+          chats.ofCall();
           const removed = getService().supervisor.removeExpectation(id);
           if (removed) getService().mailsChanged();
           return { removed };
@@ -647,7 +625,7 @@ export function createEmailModule(
         description: 'Diagnose an IMAP/SMTP server refusal line',
         inputSchema: z.object({ responseLine: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('email.diagnoseRefusal');
+          chats.ofCall();
           return getService().diagnoseImapRefusal(p.responseLine);
         },
       });
@@ -657,7 +635,7 @@ export function createEmailModule(
         description: 'Classify the owner preferred email reply register from recent sent messages',
         inputSchema: z.object({ sampleLimit: z.number().int().min(1).max(20).optional() }).optional(),
         handler: async (p) => {
-          assertOwnerSession('email.styleProfile');
+          chats.ofCall();
           return getService().classifyStyleProfile(p?.sampleLimit ?? 5);
         },
       });
@@ -666,6 +644,7 @@ export function createEmailModule(
       disposed = true;
       service?.dispose();
       service = null;
+      openings.forget(() => true);
       transport?.onAccounts?.([]);
     },
   });

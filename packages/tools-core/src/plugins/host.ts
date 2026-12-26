@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   BundleActivationLoader,
+  unusableConditions,
   type ActivatedHookPackBundle,
   type ActivatedPolicyPackBundle,
   type ActivatedSkillBundle,
@@ -29,7 +30,7 @@ import { listInstalledBundles, validateBundleManifest, type InstalledBundleRecei
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
 import { whyHookCommandsDoNotRun } from './hook-commands.ts';
-import { UNLOADED } from './not-running.ts';
+import { isNamed, UNLOADED } from './not-running.ts';
 import type {
   ActivePluginRecord,
   PluginCommandInvokeContext,
@@ -48,6 +49,7 @@ import type {
   PluginRuntimeHostOptions,
   PluginRuntimePanelRegistration,
   PluginRuntimeProviderRegistration,
+  PluginRuntimeState,
   PluginRuntimeStatus,
   PluginRuntimeToolRegistration,
   PluginRuntimeVirtualModelRegistration,
@@ -67,6 +69,8 @@ import {
   type PluginTrustTier,
 } from './trust.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
+
+const pluginIdOf = (key: string): string | undefined => (key.startsWith('plugin:') ? key.slice('plugin:'.length) : undefined);
 
 export class PluginRuntimeHost {
   private readonly ecosystemDir: string;
@@ -91,6 +95,7 @@ export class PluginRuntimeHost {
   private readonly statuses = new Map<string, PluginRuntimeStatus>();
   /** Of the plugins that a start loads. */
   private readonly capabilitiesToCome = new Map<string, readonly PluginCapability[]>();
+  /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
   private readonly unwanted = new Set<string>();
   private readonly beingLoaded = new Map<string, AbortController>();
   private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
@@ -127,6 +132,7 @@ export class PluginRuntimeHost {
       trustStorePath: options.trustStorePath,
       allowThirdPartyPlugins: this.allowThirdPartyPlugins,
       allowUnverifiedTrusted: this.allowUnverifiedTrusted,
+      unwanted: this.unwanted,
       ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
       ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
       callbacks: {
@@ -201,7 +207,7 @@ export class PluginRuntimeHost {
         ...(this.devHotReloadDebounceMs !== undefined ? { debounceMs: this.devHotReloadDebounceMs } : {}),
         onTriggerReload: async (changedPluginIds) => {
           if (this.disposed) return;
-          const statuses = await this.reload();
+          const statuses = await this.reload(changedPluginIds);
           if (this.disposed) return;
           try {
             this.callbacks.onHotReloaded?.(changedPluginIds, statuses);
@@ -266,6 +272,15 @@ export class PluginRuntimeHost {
         reason,
       }),
     );
+    this.tellEnded([pluginId]);
+  }
+
+  /** Tells which of these plugins, which ran, don't run any more. */
+  private tellEnded(pluginIds: readonly string[]): void {
+    for (const id of pluginIds) {
+      if (this.disposed || this.activePlugins.has(id)) continue;
+      try { this.callbacks.onPluginEnded?.(id); } catch { /* best-effort */ }
+    }
   }
 
   /** Number of currently live QuickJS WASM plugin VMs. */
@@ -292,7 +307,7 @@ export class PluginRuntimeHost {
     await this.bundleLoader.reload();
     const trust = new PluginTrustStore(this.trustStorePath);
     for (const receipt of listInstalledBundles(this.ecosystemDir)) {
-      if (receipt.kind !== 'plugin' || this.statuses.has(receipt.id)) continue;
+      if (receipt.kind !== 'plugin' || this.statuses.has(receipt.id) || this.unwanted.has(`plugin:${receipt.id}`)) continue;
       const trustTier = trust.getTrust(receipt.id, 'plugin')?.tier ?? 'untrusted';
       this.capabilitiesToCome.set(receipt.id, this.capabilitiesOf(receipt, trustTier));
       this.statuses.set(
@@ -331,20 +346,38 @@ export class PluginRuntimeHost {
    * Load all eligible installed plugin and non-plugin bundles.
    */
   async loadAll(): Promise<readonly PluginRuntimeStatus[]> {
-    return this.reload();
+    return this.reload([]);
   }
 
-  /** Unloads at once what has not come up yet, one plugin or all, instead of after everything that is being loaded. */
-  endLoad(pluginId?: string): readonly string[] {
-    const id = pluginId?.startsWith('plugin:') ? pluginId.slice('plugin:'.length) : pluginId;
-    const ended = [...this.statuses.values()].filter((status) => status.state === 'loading' && (id === undefined || status.id === id));
-    for (const status of ended) {
-      this.unwanted.add(status.id);
-      this.statuses.set(status.id, { ...status, state: 'disabled', reason: UNLOADED });
-      this.beingLoaded.get(status.id)?.abort();
-      this.callbacks.onPluginUnloaded?.(status.id);
+  /** What was unloaded may run again with the next reload: all of it, or these. */
+  want(wanted: 'all' | readonly string[]): void {
+    for (const key of this.unwanted) {
+      if (wanted === 'all' || wanted.some((id) => isNamed(key, id))) this.unwanted.delete(key);
     }
-    return ended.map((status) => status.id);
+  }
+
+  /** One of them, or all, is to run no more: its loading ends, also before it has begun. Gives which ones, as `kind:id`. */
+  private unwant(id?: string): readonly string[] {
+    if (this.disposed) return [];
+    const states = new Map<string, PluginRuntimeState | undefined>();
+    for (const { kind, id: own } of listInstalledBundles(this.ecosystemDir)) states.set(`${kind}:${own}`, undefined);
+    for (const { kind = 'plugin', id: own, state } of this.getStatus()) states.set(`${kind}:${own}`, state);
+    const ended: string[] = [];
+    for (const [key, state] of states) {
+      if (id !== undefined && !isNamed(key, id)) continue;
+      // One that is blocked doesn't run, and says why.
+      if (state === 'quarantined' || state === 'disabled') continue;
+      this.unwanted.add(key);
+      ended.push(key);
+      const pluginId = pluginIdOf(key);
+      if (pluginId === undefined) continue;
+      this.beingLoaded.get(pluginId)?.abort();
+      const status = this.statuses.get(pluginId);
+      if (!status || this.activePlugins.has(pluginId)) continue;
+      this.statuses.set(pluginId, { ...status, state: 'disabled', reason: UNLOADED });
+      this.callbacks.onPluginUnloaded?.(pluginId);
+    }
+    return ended;
   }
 
   /**
@@ -352,10 +385,15 @@ export class PluginRuntimeHost {
    * - Unloads removed, revoked, or tampered bundles immediately.
    * - Loads new or changed trusted/limited plugins in fresh QuickJS sandboxes.
    * - Preserves prior working instances if a reloaded bundle fails to parse or evaluate.
+   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at.
    */
-  async reload(): Promise<readonly PluginRuntimeStatus[]> {
+  async reload(wanted: 'all' | readonly string[] = 'all', only?: string): Promise<readonly PluginRuntimeStatus[]> {
+    this.want(wanted);
+    const isMeant = (key: string): boolean => only === undefined || isNamed(key, only);
     const run = this.pendingOp.then(async () => {
-      const statuses = await performPluginReload(this.internalCtx);
+      const ran = [...this.activePlugins.keys()];
+      const statuses = await performPluginReload(this.internalCtx, isMeant);
+      this.tellEnded(ran);
       this.hotReloadWatcher?.syncWatches();
       return statuses;
     });
@@ -372,71 +410,64 @@ export class PluginRuntimeHost {
    * plugin, removes it from active maps, and marks its status `'disabled'`.
    */
   async unloadPlugin(pluginId: string): Promise<boolean> {
-    const run = this.pendingOp.then(() => performUnloadPlugin(this.internalCtx, pluginId));
-    this.pendingOp = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+    return (await this.unload(pluginId)).length > 0;
   }
 
-  /**
-   * Atomically unload ALL active plugins and non-plugin bundles behind `pendingOp` so
-   * concurrent `reload()` / `loadAll()` calls complete before teardown and cannot race
-   * or leave newly activated bundles running.
-   */
+  /** The same for all of them. */
   async unloadAll(): Promise<readonly string[]> {
-    const run = this.pendingOp.then(async (): Promise<readonly string[]> => {
-      if (this.disposed) return [];
-      const unloaded: string[] = [];
-      for (const activeId of [...this.activePlugins.keys()]) {
-        if (this.disposed) break;
-        const ok = await performUnloadPlugin(this.internalCtx, `plugin:${activeId}`);
-        if (ok) unloaded.push(activeId);
-      }
-      if (!this.disposed) {
-        const bundleIds = [
-          ...this.bundleLoader.listSkillBundles().map((b) => `skill:${b.id}`),
-          ...this.bundleLoader.listHookPackBundles().map((b) => `hook-pack:${b.id}`),
-          ...this.bundleLoader.listPolicyPackBundles().map((b) => `policy-pack:${b.id}`),
-        ];
-        for (const qualified of bundleIds) {
-          if (this.disposed) break;
-          const ok = await this.bundleLoader.unloadBundle(qualified);
-          if (ok) unloaded.push(qualified);
-        }
-      }
-      return unloaded;
+    return (await this.unload()).map((key) => pluginIdOf(key) ?? key);
+  }
+
+  /** Unloads one, or all. What was still to be loaded isn't loaded any more. Gives what this ended, as `kind:id`. */
+  async unload(id?: string): Promise<readonly string[]> {
+    const ended = this.unwant(id);
+    const running = ended.filter((key) => {
+      const pluginId = pluginIdOf(key);
+      return pluginId === undefined || this.activePlugins.has(pluginId);
     });
-    this.pendingOp = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+    // One whose files have changed is being loaded anew beside itself: that has to be over first.
+    const isBeingReplaced = running.some((key) => this.beingLoaded.has(pluginIdOf(key) ?? ''));
+    const run = (isBeingReplaced ? this.pendingOp : Promise.resolve()).then(async () => {
+      for (const key of running) {
+        await performUnloadPlugin(this.internalCtx, key);
+        const pluginId = pluginIdOf(key);
+        if (pluginId !== undefined) this.tellEnded([pluginId]);
+      }
+    });
+    // What is loaded after this waits for it.
+    this.pendingOp = Promise.allSettled([this.pendingOp, run]).then(() => undefined);
+    await run;
+    return ended;
   }
 
   /**
    * Structured per-bundle runtime status sorted deterministically by name.
    */
   getStatus(): readonly PluginRuntimeStatus[] {
-    const withCommands = this.withHookCommands();
-    const why = this.callbacks.runHookCommand || withCommands.size === 0 ? undefined : whyHookCommandsDoNotRun();
+    const troubles = this.troublesWithHooks();
     const combined: PluginRuntimeStatus[] = [
       ...this.statuses.values(),
       ...this.bundleLoader.getStatuses().map(mapBundleStatusToPluginStatus),
-    ].map((status) => (
-      why !== undefined && status.state === 'active' && withCommands.has(`${status.kind}:${status.id}`) ? { ...status, reason: why } : status
-    ));
+    ].map((status) => {
+      const reason = status.state === 'active' ? troubles.get(`${status.kind}:${status.id}`) : undefined;
+      return reason === undefined ? status : { ...status, reason };
+    });
     return combined.sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  /** What has a hook that runs a command, each by its kind and name. */
-  private withHookCommands(): ReadonlySet<string> {
-    const hasOne = ({ hooks }: { readonly hooks: readonly { readonly type: string }[] }): boolean => hooks.some(({ type }) => type === 'command');
-    return new Set([
-      ...[...this.activePlugins.values()].filter(hasOne).map(({ id }) => `plugin:${id}`),
-      ...this.bundleLoader.listHookPackBundles().filter(hasOne).map(({ id }) => `hook-pack:${id}`),
-    ]);
+  /** What of the hooks of those that run doesn't work, each by its kind and name. */
+  private troublesWithHooks(): ReadonlyMap<string, string> {
+    const withHooks = [
+      ...[...this.activePlugins.values()].map(({ id, hooks }) => ({ key: `plugin:${id}`, hooks, hasCommand: hooks.some(({ type }) => type === 'command') })),
+      ...this.bundleLoader.listHookPackBundles().map(({ id, hooks }) => ({ key: `hook-pack:${id}`, hooks, hasCommand: hooks.some(({ type }) => type === 'command') })),
+    ];
+    const why = this.callbacks.runHookCommand || !withHooks.some(({ hasCommand }) => hasCommand) ? undefined : whyHookCommandsDoNotRun();
+    const troubles = new Map<string, string>();
+    for (const { key, hooks, hasCommand } of withHooks) {
+      const said = [...(why !== undefined && hasCommand ? [why] : []), ...unusableConditions(hooks)];
+      if (said.length > 0) troubles.set(key, said.join(' '));
+    }
+    return troubles;
   }
 
   listTools(): readonly PluginRuntimeToolRegistration[] {
@@ -518,7 +549,7 @@ export class PluginRuntimeHost {
 
   /**
    * Dispatch an interactive panel action to the panel's bridged QuickJS `onAction(actionId, payload)`
-   * handler using 3-tier selector precedence (`pluginId:panelId` -> `panelId` -> case-insensitive).
+   * handler with the panel named as `panelNamed` says.
    */
   async invokePanelAction(
     panelId: string,

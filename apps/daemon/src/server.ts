@@ -178,6 +178,8 @@ import { oidcSecretPlace } from './oidc-routes.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
+import { ProgramAdditions } from './program-additions.ts';
+import { ProgramConversations } from './program-conversations.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
@@ -342,6 +344,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     recordings: null,
+    mailFiles: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -842,6 +845,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
       shareSignIns: {
         restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
         forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
@@ -1021,6 +1025,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       onPluginSettled: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
+      },
+      onPluginEnded: (pluginId) => {
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
       },
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
@@ -1275,6 +1282,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
+    if (nativeDriver) {
+      nativeDriver.modelCatalog.onChanged = () => {
+        if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
+      };
+    }
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,
@@ -1596,6 +1608,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
 
     const started = Promise.withResolvers<void>();
+    let programConversations: ProgramConversations | undefined;
+    let programAdditions: ProgramAdditions | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1641,6 +1655,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cutOffWork,
       sharedChats,
       ownTurns,
+      get programConversations() {
+        return (programConversations ??= new ProgramConversations(daemonCtx));
+      },
+      get programAdditions() {
+        return (programAdditions ??= new ProgramAdditions(daemonCtx));
+      },
       nextMessages,
       modelChoices,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
@@ -1700,6 +1720,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       updateTierModels,
       runPreSessionHooks,
       runPreTurnHooksForSteer,
+      getActiveTurnSignal: (sid) => getActiveTurnSignalRef(sid),
       syncClusterSetting: authoritySync.syncClusterSetting,
       syncClusterNeverRunRules: authoritySync.syncClusterNeverRunRules,
       syncClusterDevices: authoritySync.syncClusterDevices,
@@ -1727,7 +1748,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
-      stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
+      stopMcpClient: async (client, removed) => mcpManager.stopMcpClient(client, removed),
+      removedMcpServersWithCalls: () => mcpManager.removedMcpServersWithCalls(),
       whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
@@ -1968,8 +1990,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       // for the plugins and MCP servers.
       started.resolve();
       channelReplies.start();
-      void engine.startOutboxDrain();
       cutOffWork.continueAfterStart(cutOffTurns);
+      void engine.startOutboxDrain();
       for (const s of sink.listSessions()) {
         if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && (engine.isCutOffByPause(s.id) || sink.listQueued(s.id).length > 0)) {
           engine.drainSessionQueue(s.id);
@@ -2068,6 +2090,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeDriverSessions,
       idleDriverSessions,
       channelReplies,
+      handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
       nativeDriver,
       claudeDriver,
       drivers,
@@ -2168,7 +2191,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
-export { completeSearchPath } from './daemon-cli.ts';
+export { setUpAsInTerminal } from './daemon-cli.ts';
+export { ProjectFiles, type FoundFiles } from './project-files.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,

@@ -173,7 +173,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     actions: [
       { id: 'plugins.log', label: 'Open the log of the selected plugin', defaultBindings: ['enter'] },
       { id: 'plugins.reload', label: 'Reload all plugins', defaultBindings: ['ctrl+r'] },
-      { id: 'plugins.unload', label: 'Unload selected plugin', defaultBindings: ['ctrl+d'] },
+      { id: 'plugins.unload', label: 'Stop the selected plugin, or load it again', defaultBindings: ['ctrl+d'] },
       { id: 'plugins.trust', label: 'Set how far the selected plugin is trusted', defaultBindings: ['ctrl+t'] },
       { id: 'plugins.open-panels', label: 'Open the pages of plugins', defaultBindings: ['ctrl+p'] },
       { id: 'plugins.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
@@ -387,6 +387,10 @@ function formatActionFirst(kb: KeybindingsManager, actionId: string, fallback: s
   const raw = kb.getBindings(actionId)[0];
   return raw ? formatLeaderDisplay(raw, leaderPrefix) : fallback;
 }
+
+/** The key of an action as it is set now. */
+export const keyOfAction = (kb: KeybindingsManager, actionId: string, fallback: string): string =>
+  formatActionFirst(kb, actionId, fallback, getLeaderPrefixLabel(kb));
 
 function extractLeaderSuffix(kb: KeybindingsManager, actionId: string, fallback: string, leaderPrefix: string): string {
   const raw = kb.getBindings(actionId)[0];

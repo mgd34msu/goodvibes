@@ -27,7 +27,6 @@ import {
   RELAY_CODE_HEADER,
   RELAY_FRAME_OVERHEAD_BYTES,
   RELAY_PROTOCOL_VERSION,
-  RELAY_READ_REPORT_BYTES,
   TunnelFragmentJoiner,
   decodeTunnelMessage,
   encodeTunnelMessage,
@@ -41,6 +40,7 @@ import {
   type RelayControlFrame,
   type RelayTunnelMessage,
 } from './protocol.ts';
+import { ReadReports, type LargerMessages } from './read-reports.ts';
 
 function unrefTimer(timer: unknown): void {
   if (
@@ -271,12 +271,15 @@ export class RelayTunnelSession {
   private readonly clientLabel: string;
   private nextPingSeq = 1;
   private receivedAt = 0;
-  private readTotal = 0;
-  private readTotalReported = 0;
-  private readReportsWanted = false;
+  private pieces = 0;
+  private readonly readReports = new ReadReports((total) => {
+    if (!this.closed) void this.sendTunnelMessage('read', { kind: 'read', id: 'read', total }).catch(() => {});
+  });
   private maxMessageBytes = DEFAULT_MAX_RELAY_MESSAGE_BYTES;
   private pipeId: string | null = null;
   private closed = false;
+  /** Why it was closed. */
+  private closedBy: Error | null = null;
   private pendingRecvCount = 0;
   private pendingRecvBytes = 0;
   private recvQueue: Promise<void> = Promise.resolve();
@@ -368,7 +371,7 @@ export class RelayTunnelSession {
         .then(async () => {
           const isHandshake = this.channel === null;
           await this.handleBinary(bytes);
-          if (!isHandshake) this.countRead(frameBytes);
+          if (!isHandshake) this.readReports.count(relayFrameCharge(frameBytes));
         })
         .catch((err) => {
           this.failAndClose(err instanceof Error ? err : new Error(String(err)), 1002, 'tunnel-error');
@@ -380,16 +383,11 @@ export class RelayTunnelSession {
     });
 
     socket.onClose((_code, reason) => {
-      this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`));
+      const end = (): void => this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`));
+      // What came in before is still read, and given to whoever asked for it: the last answer says why the line was closed.
+      if (this.pendingRecvCount > 0) void this.recvQueue.then(() => setTimeout(end, 0));
+      else end();
     });
-  }
-
-  /** Tells the service every now and then how much has been read here, once it has asked for it. */
-  private countRead(frameBytes: number): void {
-    this.readTotal += relayFrameCharge(frameBytes);
-    if (!this.readReportsWanted || this.readTotal - this.readTotalReported < RELAY_READ_REPORT_BYTES) return;
-    this.readTotalReported = this.readTotal;
-    void this.sendTunnelMessage('read', { kind: 'read', id: 'read', total: this.readTotal }).catch(() => {});
   }
 
   private maxIncomingBinaryFrameBytes(): number {
@@ -423,6 +421,10 @@ export class RelayTunnelSession {
   /** When the relay last sent anything, a piece of a larger message included. */
   get lastReceivedAt(): number {
     return this.receivedAt;
+  }
+
+  get largerMessages(): LargerMessages {
+    return { pieces: this.pieces, isUnfinished: this.joiner.pendingCount() > 0 };
   }
 
   /** Bytes that have not left this device yet, 0 when the socket does not tell. */
@@ -553,6 +555,7 @@ export class RelayTunnelSession {
       headers,
       ...(input.body ? { bodyBase64: base64UrlEncode(input.body) } : {}),
       readReports: true,
+      tellsSoon: true,
     };
 
     const promise = new Promise<RelayTunnelResponse>((resolve, reject) => {
@@ -915,7 +918,7 @@ export class RelayTunnelSession {
         this.failAndClose(e, 1011, 'send-failed');
         throw e;
       }
-    });
+    }).catch((err: unknown) => { throw this.closedBy ?? err; });
     this.sendQueue = task.catch(() => {});
     return task;
   }
@@ -1079,8 +1082,9 @@ export class RelayTunnelSession {
       this.failAndClose(new Error('Malformed decrypted tunnel message'), 1002, 'bad-tunnel-frame');
       return;
     }
-    if (msg.readReports) this.readReportsWanted = true;
+    if (msg.readReports) this.readReports.want();
 
+    if (msg.kind === 'fragment') this.pieces += 1;
     const joined = this.joiner.feed(msg);
     if (joined.state === 'pending') return;
     if (joined.state === 'error') {
@@ -1191,9 +1195,11 @@ export class RelayTunnelSession {
   private teardown(err: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.closedBy = err;
     this.pendingRecvCount = 0;
     this.pendingRecvBytes = 0;
     this.clearHandshakeTimer();
+    this.readReports.stop();
     if (this.pendingHandshake?.mode === 'x25519') {
       this.pendingHandshake.pending.ephemeralRawPrivateKey.fill(0);
     }

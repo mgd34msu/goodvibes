@@ -201,7 +201,7 @@ describe('Claude Code post-approval updatedInput re-validation', () => {
 
     const byId = getControlResponseMap(responses);
     expect(byId.get('r_nonowner_write')?.['behavior']).toBe('deny');
-    expect(String(byId.get('r_nonowner_write')?.['message'] ?? '')).toMatch(/non-owner|read-only/i);
+    expect(String(byId.get('r_nonowner_write')?.['message'] ?? '')).toMatch(/led by messages from a channel, so it can only read/);
     expect(byId.get('r_nonowner_write')?.['updatedInput']).toBeUndefined();
     expect(byId.get('r_nonowner_exec')?.['behavior']).toBe('deny');
     expect(byId.get('r_nonowner_exec')?.['updatedInput']).toBeUndefined();

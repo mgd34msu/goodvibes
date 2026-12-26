@@ -15,6 +15,7 @@ import {
 import {
   backgroundWorkLabel,
   doneOrAborted,
+  idsOfTurns,
   isCompactCommand,
   isFullAccessLevel,
   readTaskList,
@@ -23,6 +24,9 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   watchReply,
+  withAdded,
+  type AddedMessages,
+  type AddedTurn,
   type DriverBackgroundWork,
   type DriverChoice,
   type DriverCommand,
@@ -36,12 +40,15 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverTypedMessage,
+  type KnownPosition,
 } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { readAddedV2 } from './added-messages.ts';
 import { openCodeCommandOf } from './commands.ts';
 import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
 import { openCodeFormCard } from './form-card.ts';
 import type { OpenCodeHelperSessions } from './helper-sessions.ts';
+import { positionOf } from './message-pages.ts';
 import { cutReplyError, readAnswer, silentError } from './missed.ts';
 import type { OpenCodeChoices } from './model-options.ts';
 import { isCopyNotice, isMarked, markOf, typedMessage, writtenInV2 } from './own-messages.ts';
@@ -77,7 +84,6 @@ import {
   pieceKey,
   readInbox,
   readNewestMessage,
-  readNewestOfUser,
   readOpenV2Requests,
   readRunningShells,
   readShell,
@@ -369,6 +375,8 @@ interface Turn {
   ownItem?: string | undefined;
   /** How much of each piece of text and thinking has come. */
   readonly streamed: Map<string, number>;
+  /** The piece of text that `content` ends with. */
+  lastText?: string;
   content: string;
   usage?: DriverTurnUsage;
   stopping?: Promise<void>;
@@ -453,6 +461,11 @@ class OpenCodeV2Conversation implements DriverSession {
   private ownReply: OwnReply | undefined;
   /** The user wants to see nothing of what OpenCode does now. */
   private isSkipping = false;
+  /** How far GoodVibes has the conversation; what came after that it has only in part. */
+  private known: KnownPosition | undefined;
+  /** The messages this server has told of, and whether those are all of GoodVibes' own since `known`. */
+  private readonly heard = new Set<string>();
+  private knowsReplies: boolean;
 
   constructor(private readonly input: OpenCodeV2SessionInput) {
     const { sessionOpts, reopened } = input;
@@ -465,6 +478,8 @@ class OpenCodeV2Conversation implements DriverSession {
     this.model = sessionOpts.model;
     this.modelInSession = reopened ? undefined : JSON.stringify(modelReference(sessionOpts.model));
     this.rewindPoints = reopened ? (sessionOpts.resumeTurns ?? []).map((turn) => ({ ...turn, completedBefore: 0 })) : [];
+    this.known = reopened ? sessionOpts.resumeKnown : { at: 0 };
+    this.knowsReplies = !reopened;
     input.serverExited.addEventListener('abort', () => { this.onServerExit(); }, { once: true });
   }
 
@@ -473,7 +488,32 @@ class OpenCodeV2Conversation implements DriverSession {
   }
 
   resumeState(): DriverResumeState {
-    return { sessionId: this.ownId, turns: this.rewindPoints };
+    return { sessionId: this.ownId, turns: this.rewindPoints, known: this.known };
+  }
+
+  async readAdded(signal: AbortSignal): Promise<AddedMessages | undefined> {
+    const { known } = this;
+    // A server the user runs tells of it itself.
+    if (this.input.isShared || !known || !this.isAlive() || this.turn || this.ownReply || this.isAtWork) return undefined;
+    const ofTurns = idsOfTurns(this.rewindPoints);
+    const { newest, ...added } = await readAddedV2({
+      server: this.server,
+      conversationId: this.ownId,
+      sessionId: this.sessionId,
+      cwd: this.input.sessionOpts.cwd,
+      known,
+      isKnown: (id) => this.heard.has(id) || ofTurns.has(id),
+      knowsReplies: this.knowsReplies,
+      signal: AbortSignal.any([signal, this.input.serverExited, this.closing.signal]),
+    });
+    if (newest && !this.turn && !this.isAtWork) this.goOnFrom(newest);
+    return added;
+  }
+
+  noteAdded(turns: readonly AddedTurn[], position: KnownPosition): void {
+    this.rewindPoints = withAdded(this.rewindPoints, turns, (turn, next) => ({ ...turn, completedBefore: next?.completedBefore ?? this.completedTurns }));
+    this.known = position;
+    this.knowsReplies = true;
   }
 
   // --- A turn ------------------------------------------------------------------------------------
@@ -712,20 +752,8 @@ class OpenCodeV2Conversation implements DriverSession {
     // Nothing takes a message that still waits now, and the next message is not to bring it along.
     const isUnread = turn.messageId !== undefined && turn.queued.has(turn.messageId);
     if (isUnread) await this.takeBack(turn, turn.over.signal);
-    else await this.showWrittenElsewhere(turn);
     if (turn.stopping || this.isAtWork) return;
     this.settle(turn, isUnread && end === 'done' ? new Error('OpenCode did not begin to answer.') : end);
-  }
-
-  /** Shows what the user wrote during the reply in another OpenCode program, which tells only itself of it. */
-  private async showWrittenElsewhere(turn: Turn): Promise<void> {
-    if (this.input.isShared) return;
-    const messages = await readNewestOfUser(this.server, this.ownId, turn.over.signal).catch(() => []);
-    const since = messages.slice(0, Math.max(0, messages.findIndex(({ id }) => id === turn.messageId)));
-    for (const message of since.reverse()) {
-      const typed = this.hasMark(message) ? undefined : typedMessage(String(message['id']), writtenInV2(message));
-      if (typed && this.turn === turn && !turn.shown.has(typed.id)) this.showTyped(turn, typed);
-    }
   }
 
   private settle(turn: Turn, end: TurnEnd): void {
@@ -917,7 +945,10 @@ class OpenCodeV2Conversation implements DriverSession {
     }
     this.completedTurns = first.completedBefore;
     const newest = await readNewestMessage(this.server, this.ownId, this.input.serverExited).catch(() => undefined);
-    if (newest) this.goOnFrom(newest);
+    if (newest) {
+      this.goOnFrom(newest);
+      this.known = positionOf(newest);
+    }
     return true;
   }
 
@@ -1387,6 +1418,7 @@ class OpenCodeV2Conversation implements DriverSession {
     if (type === 'session.inbox.enqueued') return;
     const begun = type === 'session.inbox.delivered' ? data['inboxID'] : type === 'session.step.started' ? data['assistantMessageID'] : undefined;
     if (typeof begun === 'string' && begun !== this.newest) {
+      this.heard.add(begun);
       this.newest = begun;
       this.told.clear();
     }
@@ -1464,9 +1496,15 @@ class OpenCodeV2Conversation implements DriverSession {
         this.addUsage(turn, data);
         return;
       case 'session.text.delta':
-      case 'session.text.ended':
-        this.addText(turn, newText(turn, 'text', data));
+      case 'session.text.ended': {
+        const text = newText(turn, 'text', data);
+        if (!text) return;
+        // It can answer twice, as it does after its own reminder of the plan mode. Without this, both would run together.
+        const message = `${String(data['assistantMessageID'])} ${String(data['ordinal'])}`;
+        this.addText(turn, turn.content && message !== turn.lastText ? `\n\n${text}` : text);
+        turn.lastText = message;
         return;
+      }
       case 'session.reasoning.delta':
       case 'session.reasoning.ended': {
         const thought = newText(turn, 'thinking', data);

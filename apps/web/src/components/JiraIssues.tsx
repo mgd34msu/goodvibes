@@ -4,14 +4,13 @@ import { filledIn, type AccessField, type GoodVibesClient } from '@goodvibes/cli
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
 import { useReadingByItself, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
 import { AS_TYPED } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
-import { SignInForm } from './SignInForm.tsx';
+import { SignInDetails } from './SignInDetails.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
 interface JiraIssue {
@@ -62,8 +61,6 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   /** What is shown; `presses` counts how often the person asked. */
   const [asked, setAsked] = useState({ jql: MINE, presses: 0 });
   const answered = useRef(0);
-  const [isSignInOpen, setSignInOpen] = useState<boolean>();
-  const { act, isBusy } = useAct(client, onNotify);
   const { tellError } = useClientCalls(client, onNotify);
   const [isSending, send] = useSending(`${hostId}:jira`, onNotify);
   const suggestions = useId();
@@ -97,7 +94,6 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const title = typed['title'] ?? '';
   const isReady = project.trim() !== '' && title.trim() !== '';
   const isSignInNeeded = issues.reading?.code === 'SIGN_IN_NEEDED';
-  const isSigningIn = isSignInOpen ?? isSignInNeeded;
   const create = (): void => {
     if (!client || !isReady) return;
     const isOut = takenOut({ title });
@@ -124,7 +120,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
             className="gv-input"
             style={{ flex: 1, minWidth: 0 }}
             aria-label="Search for issues on Jira"
-            placeholder="Words, a key such as ENG-12, or JQL"
+            placeholder="Words, ENG-12 or JQL"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
           />
@@ -176,28 +172,15 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
             <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>{isSending ? 'Creating…' : 'Create Issue'}</button>
           </div>
         </form>
-        <details open={isSigningIn}>
-          <summary
-            onClick={(event) => {
-              event.preventDefault();
-              setSignInOpen(!isSigningIn);
-            }}
-          >
-            Sign-in
-          </summary>
-          <div style={{ marginTop: 8 }}>
-            <SignInForm
-              fields={SIGN_IN}
-              isBusy={isBusy}
-              onSave={(entered) => act(async () => {
-                await client?.call('secrets.setAll', { secrets: signInOf(entered) });
-                setSignInOpen(undefined);
-                void load({ isByPerson: true, isChanged: true });
-                return 'Saved the sign-in for Jira.';
-              })}
-            />
-          </div>
-        </details>
+        <SignInDetails
+          client={client}
+          service="Jira"
+          fields={SIGN_IN}
+          isNeeded={isSignInNeeded}
+          toSave={signInOf}
+          onSaved={() => void load({ isByPerson: true, isChanged: true })}
+          onNotify={onNotify}
+        />
       </div>
     </div>
   );

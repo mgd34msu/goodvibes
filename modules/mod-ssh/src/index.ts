@@ -4,7 +4,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
+import { chatsOf, defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
 import type { SshHost, SshHostKey, SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {
   assertNotGoodVibesProductHome,
@@ -229,6 +229,8 @@ export class SshService {
   readonly commands: SshCommands;
   private readonly keys: HostKeys;
   private readonly isDefaultRunner: boolean;
+  /** Which chats may use the hosts. */
+  readonly chats: ReturnType<typeof chatsOf>;
 
   constructor(
     private readonly db: Database,
@@ -236,6 +238,7 @@ export class SshService {
     private readonly options?: SshServiceOptions,
   ) {
     this.isDefaultRunner = runner === undefined;
+    this.chats = chatsOf({ ...options, isKnownSession: (id) => this.isKnown(id) }, 'your SSH hosts');
     this.keys = new HostKeys(runner, options?.homeDir);
     this.commands = new SshCommands(
       runner,
@@ -261,7 +264,7 @@ export class SshService {
     }
   }
 
-  hasSessionsTable(): boolean {
+  private hasSessionsTable(): boolean {
     try {
       const row = this.db.query<{ name: string }, []>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
@@ -272,54 +275,17 @@ export class SshService {
     }
   }
 
-  hasSessionVerifier(): boolean {
-    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-  }
-
-  isVerifiedSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
+  private isKnown(sessionId: string): boolean {
+    if (this.options?.isKnownSession) return this.options.isKnownSession(sessionId);
+    if (!this.hasSessionsTable()) return true;
+    try {
+      const row = this.db.query<{ status: string }, [string]>(
+        'SELECT status FROM sessions WHERE id = ?',
+      ).get(sessionId);
+      return row !== null && row.status !== 'closed';
+    } catch {
+      return false;
     }
-    if (this.hasSessionsTable()) {
-      try {
-        const row = this.db.query<{ status: string }, [string]>(
-          'SELECT status FROM sessions WHERE id = ?',
-        ).get(sessionId);
-        return row !== null && row.status !== 'closed';
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
-  private assertAllowed(method: string, sessionId?: string): string | undefined {
-    const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-    if (sessionId !== undefined && !normalized) {
-      throw new Error('sessionId cannot be empty or whitespace-only.');
-    }
-    const callerSessionId = this.options?.resolveCallerSessionId?.()?.trim() || undefined;
-    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-      throw new Error(
-        `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-      );
-    }
-    const effectiveSessionId = normalized ?? callerSessionId;
-    if (effectiveSessionId) {
-      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
-        throw new Error(`Refused ${method}: non-owner session "${effectiveSessionId}" cannot perform SSH operation.`);
-      }
-      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-      }
-      return effectiveSessionId;
-    }
-    if (this.options?.isNonOwnerSession?.('')) {
-      throw new Error(
-        `Refused ${method}: non-owner / peer-exposed session "(unattributed)" cannot perform SSH operation.`,
-      );
-    }
-    return undefined;
   }
 
   /** Ends the commands that still run. */
@@ -339,7 +305,7 @@ export class SshService {
     readonly sessionId?: string | undefined;
   }): SshHostProfile {
     this.assertNotDisposed();
-    this.assertAllowed('ssh.hosts.upsert', input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const id = input.id?.trim() || `ssh_${randomUUID().slice(0, 10)}`;
     const label = input.label.trim();
     if (!label) throw new Error('SSH host label cannot be empty');
@@ -392,7 +358,7 @@ export class SshService {
 
   deleteHost(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
-    this.assertAllowed('ssh.hosts.delete', sessionId);
+    this.chats.ofCall(sessionId);
     return this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
   }
 
@@ -413,7 +379,7 @@ export class SshService {
 
   /** What a conversation has read of an output. */
   remember(id: string, text: string, sessionId: string | undefined): void {
-    if (!sessionId || !text || (this.hasSessionVerifier() && !this.isVerifiedSession(sessionId))) return;
+    if (!sessionId || !text || !this.isKnown(sessionId)) return;
     const origin = this.commands.originOf(id);
     this.options?.exposure?.record(sessionId, 'ssh', origin);
     this.options?.taintLedger?.recordRead(sessionId, 'ssh', origin, text);
@@ -422,14 +388,14 @@ export class SshService {
   /** The key a host shows, when it is not one that is known for it. Fails when the host can't be reached. */
   async unknownKeyOf(hostId: string, signal?: AbortSignal): Promise<SshHostKey | undefined> {
     this.assertNotDisposed();
-    this.assertAllowed('ssh.hosts.check');
+    this.chats.ofCall();
     return this.keys.check(await this.targetOf(hostId), signal);
   }
 
   /** From now on a host is known by this key, which the person has seen. */
   async trustKey(hostId: string, { name, key }: Pick<SshHostKey, 'name' | 'key'>): Promise<void> {
     this.assertNotDisposed();
-    this.assertAllowed('ssh.hosts.trust');
+    this.chats.ofCall();
     const host = this.hostKnownAs(hostId);
     if (name !== host.knownAs) throw new Error(`The address of ${host.host} has changed since it showed this key.`);
     await this.keys.trust(host, key);
@@ -439,7 +405,7 @@ export class SshService {
   /** Forgets the keys that are known for a host, which is a new one then. */
   async forgetKeys(hostId: string): Promise<void> {
     this.assertNotDisposed();
-    this.assertAllowed('ssh.hosts.forgetKey');
+    this.chats.ofCall();
     const host = this.hostKnownAs(hostId);
     await this.keys.forget(host);
     this.commands.updateHostKeys(host.knownAs, (key) => ({ ...key, known: [] }));
@@ -459,7 +425,7 @@ export class SshService {
   /** Starts a command, which runs until it is done or stopped. */
   async start(input: SshCommandInput, shownOfEach?: number): Promise<SshRun> {
     this.assertNotDisposed();
-    const sessionId = this.assertAllowed('ssh.exec', input.sessionId);
+    const sessionId = this.chats.ofCall(input.sessionId);
     if (/[\0]/.test(input.command) || !input.command.trim()) {
       throw new Error('SSH command cannot be empty or contain NUL bytes');
     }
@@ -560,29 +526,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         }
         return activeService;
       };
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access private owner SSH hosts.`,
-          );
-        }
-        const active = assertActive();
-        if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const { chats } = activeService;
       ctx.registerRpc({
         method: 'ssh.hosts.upsert',
         riskClass: 'admin',
@@ -597,7 +541,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('ssh.hosts.upsert', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return assertActive().upsertHost({ ...p, ...(sid !== undefined ? { sessionId: sid } : {}) });
         },
       });
@@ -607,7 +551,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'List configured SSH host profiles',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          assertOwnerSession('ssh.hosts.list', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return { hosts: assertActive().listHosts() };
         },
       });
@@ -617,7 +561,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'Remove an SSH host profile',
         inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).max(256).optional() }),
         handler: async (p) => {
-          const sid = assertOwnerSession('ssh.hosts.delete', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return { deleted: assertActive().deleteHost(p.id, sid) };
         },
       });
@@ -627,7 +571,6 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'Connect to an SSH host and see whether it shows a key that is known for it. Gives back the key when it is not',
         inputSchema: z.object({ hostId: z.string().min(1) }),
         handler: async ({ hostId }, call): Promise<{ readonly hostKey?: SshHostKey }> => {
-          assertOwnerSession('ssh.hosts.check');
           const hostKey = await assertActive().unknownKeyOf(hostId, call?.signal);
           return hostKey ? { hostKey } : {};
         },
@@ -638,7 +581,6 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'Trust the key that ssh.hosts.check or a command has shown for an SSH host, when none is known for it',
         inputSchema: z.object({ hostId: z.string().min(1), name: z.string().min(1).max(300), key: z.string().min(1).max(20_000).regex(/^\S+ \S+$/) }),
         handler: async ({ hostId, ...shown }): Promise<{ readonly trusted: true }> => {
-          assertOwnerSession('ssh.hosts.trust');
           await assertActive().trustKey(hostId, shown);
           return { trusted: true };
         },
@@ -649,7 +591,6 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'Forget the key that is known for an SSH host, for one that was set up anew',
         inputSchema: z.object({ hostId: z.string().min(1) }),
         handler: async ({ hostId }): Promise<{ readonly forgotten: true }> => {
-          assertOwnerSession('ssh.hosts.forgetKey');
           await assertActive().forgetKeys(hostId);
           return { forgotten: true };
         },
@@ -666,17 +607,17 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           wait: z.boolean().optional(),
         }),
         handler: async ({ wait = true, ...p }, call): Promise<SshExecResult | { readonly run: SshRun }> => {
-          const sessionId = assertOwnerSession('ssh.exec', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           const active = assertActive();
           return wait ? active.exec({ ...p, sessionId }, call?.signal) : { run: await active.start({ ...p, sessionId }) };
         },
       });
       const runSchema = z.object({ runId: z.string().min(1).max(64), sessionId: z.string().trim().min(1).max(256).optional() });
       /** The command, if the conversation that asks may know of it: only of its own. Without a conversation it is the person. */
-      const runFor = (method: string, { runId, sessionId }: z.infer<typeof runSchema>): SshRun => {
-        const caller = assertOwnerSession(method, sessionId);
+      const runFor = ({ runId, sessionId }: z.infer<typeof runSchema>): SshRun => {
+        const caller = chats.ofCall(sessionId);
         const run = assertActive().commands.get(runId);
-        if (caller !== undefined && run.sessionId !== caller) throw new Error(`Refused ${method}: ${runId} belongs to another conversation.`);
+        if (caller !== undefined && run.sessionId !== caller) throw new Error(`${runId} was started in another chat.`);
         return run;
       };
       ctx.registerRpc({
@@ -685,7 +626,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'List the commands on SSH hosts that run or have ended since GoodVibes started',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p): Promise<{ readonly runs: readonly SshRun[] }> => {
-          const caller = assertOwnerSession('ssh.runs', p?.sessionId);
+          const caller = chats.ofCall(p?.sessionId);
           return { runs: assertActive().commands.list(caller) };
         },
       });
@@ -695,11 +636,10 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'Read what a command on an SSH host has written, from a byte on or the last bytes, and wait up to waitMs for more',
         inputSchema: runSchema.extend({ from: z.number().int().optional(), waitMs: z.number().int().min(0).max(LONGEST_WAIT_MS).optional() }),
         handler: async ({ from = 0, waitMs = 0, ...p }, call): Promise<SshRunOutput> => {
-          const { id } = runFor('ssh.output', p);
-          const active = assertActive();
-          const part = await active.commands.read(id, from, waitMs, call?.signal);
-          const reader = assertOwnerSession('ssh.output', p.sessionId);
-          if (reader) active.remember(id, Buffer.concat(part.pieces.map(({ base64 }) => Buffer.from(base64, 'base64'))).toString('utf8'), reader);
+          const { id } = runFor(p);
+          const part = await assertActive().commands.read(id, from, waitMs, call?.signal);
+          const reader = chats.ofCall(p.sessionId);
+          if (reader) assertActive().remember(id, Buffer.concat(part.pieces.map(({ base64 }) => Buffer.from(base64, 'base64'))).toString('utf8'), reader);
           return part;
         },
       });
@@ -708,7 +648,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         riskClass: 'exec',
         description: 'End a command on an SSH host with everything it has started there',
         inputSchema: runSchema,
-        handler: async (p): Promise<{ readonly run: SshRun }> => ({ run: await assertActive().commands.stop(runFor('ssh.stop', p).id) }),
+        handler: async (p): Promise<{ readonly run: SshRun }> => ({ run: await assertActive().commands.stop(runFor(p).id) }),
       });
       ctx.registerRpc({
         method: 'ssh.forget',
@@ -716,7 +656,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'Take a command that has ended out of the list, with its output',
         inputSchema: runSchema,
         handler: async (p): Promise<{ readonly forgotten: true }> => {
-          assertActive().commands.forget(runFor('ssh.forget', p).id);
+          assertActive().commands.forget(runFor(p).id);
           return { forgotten: true };
         },
       });
@@ -749,7 +689,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           };
           const failed = (output: string) => ({ output, isError: true });
           try {
-            const sessionId = assertOwnerSession('ssh_exec', toolCtx?.sessionId);
+            const sessionId = chats.ofCall(toolCtx?.sessionId);
             const active = assertActive();
             const { commands } = active;
             if (action === 'list') {
@@ -758,7 +698,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
             }
             if (action === 'output' || action === 'stop') {
               if (!id) return failed(`"${action}" needs the id of the command.`);
-              const run = runFor('ssh_exec', { runId: id, sessionId });
+              const run = runFor({ runId: id, sessionId });
               const now = action === 'stop' ? await commands.stop(run.id) : run;
               const text = await commands.textOf(run.id);
               active.remember(run.id, text, sessionId);
@@ -789,27 +729,8 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         activityLabel: () => 'Listing SSH hosts',
         execute: async (_input, toolCtx) => {
           const active = assertActive();
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused ssh_hosts: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused ssh_hosts: non-owner / peer-exposed session cannot inspect owner SSH hosts.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused ssh_hosts: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const hosts = active.listHosts();
           return { output: hosts.map((h) => `- ${h.id}: ${h.username}@${h.host}:${h.port} (${h.label})`).join('\n') || '(no SSH hosts)', detail: `${hosts.length} hosts` };
         },

@@ -6,11 +6,14 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./chat-handover": "./src/chat-handover.ts",
     "./deleted-chats": "./src/deleted-chats.ts",
     "./hosts": "./src/hosts.ts",
     "./large-files": "./src/large-files.ts",
     "./mail-files": "./src/mail-files.ts",
+    "./other-service": "./src/other-service.ts",
     "./sandbox-html": "./src/sandbox-html.ts",
+    "./turn-failure": "./src/turn-failure.ts",
     "./usage-history": "./src/usage-history.ts"
   },
   "dependencies": {

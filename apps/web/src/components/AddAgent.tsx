@@ -1,6 +1,6 @@
 /** Adding an ACP agent, from the public list or by its command. */
 import { useEffect, useState, type FormEvent } from 'react';
-import { addPublicAgent, addTypedAgent, loadPublicAgents, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { addPublicAgent, addTypedAgent, loadPublicAgents, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PublicAgent } from '@goodvibes/contracts/programs';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -30,7 +30,7 @@ export function AddAgent(props: {
     let isCurrent = true;
     loadPublicAgents(programCallOf(client)).then(
       (read) => { if (isCurrent) setAgents(read); },
-      (err: unknown) => { if (isCurrent) setProblem(`The public list cannot be read. ${errMsg(err)}`); },
+      (err: unknown) => { if (isCurrent) setProblem(whyNotDone('The public list could not be read', errMsg(err))); },
     );
     return () => { isCurrent = false; };
   }, [client]);

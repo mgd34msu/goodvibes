@@ -701,7 +701,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         await flushMicrotasks();
       });
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('safety cap');
+      expect(rootEl.textContent).toContain('The page is too large: more than 2 MB.');
       await act(async () => { root.unmount(); });
     } finally {
       globalThis.fetch = prevFetch;
@@ -770,7 +770,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
-      root.render(<EcosystemOpsPanel client={client} state={CONNECTED} initialSection="proposals" onNotify={() => {}} />);
+      root.render(<EcosystemOpsPanel client={client} state={CONNECTED} isOnlySkills onNotify={() => {}} />);
       await flushMicrotasks();
     });
     expect(rootEl.textContent.split('text from outside')).toHaveLength(2);
@@ -802,7 +802,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     const client = createStepUpAwareClientProxy(raw, () => new Promise((answer) => { questions.push(answer); }));
     const root = createRoot(toDomContainer(rootEl));
     const show = (connection: 'connected' | 'reconnecting', skillProposalChanges: number): Promise<void> => act(async () => {
-      root.render(<EcosystemOpsPanel client={client} state={{ ...CONNECTED, connection, skillProposalChanges }} initialSection="proposals" onNotify={() => {}} />);
+      root.render(<EcosystemOpsPanel client={client} state={{ ...CONNECTED, connection, skillProposalChanges }} isOnlySkills onNotify={() => {}} />);
       await flushMicrotasks();
     });
     const answer = (assertion: string | undefined): Promise<void> => act(async () => {
@@ -942,7 +942,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       await flushMicrotasks();
     });
     await act(async () => {
-      clickElement(rootEl.querySelector('[data-plugin-verify="p1"]')!);
+      clickElement(rootEl.querySelector('[data-plugin-verify="plugin:p1"]')!);
       await flushMicrotasks();
     });
     expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
@@ -963,7 +963,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       },
     });
     await act(async () => {
-      root.render(<EcosystemOpsPanel client={ecoClient} state={CONNECTED} initialSection="proposals" onNotify={() => {}} />);
+      root.render(<EcosystemOpsPanel client={ecoClient} state={CONNECTED} isOnlySkills onNotify={() => {}} />);
       await flushMicrotasks();
     });
     await act(async () => {

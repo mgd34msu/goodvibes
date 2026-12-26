@@ -181,7 +181,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     const { screen } = this;
     this.load(this.read().then(() => {
       if (this.isOver()) return;
-      const at = this.accounts.findIndex(({ driverId }) => driverId === screen.wanted);
+      const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === screen.wanted || (acpAgentId ?? driverId) === screen.wanted);
       if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) screen.selectedIndex = at;
       screen.wanted = undefined;
       this.readStatuses();

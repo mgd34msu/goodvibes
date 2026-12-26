@@ -285,6 +285,10 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     '  --sse                      The address speaks SSE instead of Streamable HTTP',
     '  --all-projects | --this-project   Who gets its tools; a new server is for this project',
     '',
+    'goodvibes mcp oauth <id> [options]',
+    '  --client-id <ID>           Of an app you registered yourself, when the sign-in service does not let apps register',
+    '  --client-secret            Its secret, if it has one. You are asked for it, or give it with --stdin',
+    '',
     'Examples:',
     '  goodvibes mcp add tickets https://mcp.example.com/mcp --key',
     '  goodvibes mcp add db --secret DB_PASSWORD --env DB_NAME=shop npx -y some-mcp-server',
@@ -347,7 +351,7 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
     '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
     '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]',
-    '  goodvibes plugin status | reload | panel [<panelId> [actionId]] [--json]',
+    '  goodvibes plugin status | reload [<id>] | unload <id> | panel [<panelId> [actionId]] [--json]',
   ].join('\n'),
 };
 
@@ -365,7 +369,10 @@ const OWN_FLAGS: Readonly<Record<string, Readonly<Record<string, 'value' | 'swit
   pair: { '--origin': 'value' },
   'mcp add': MCP_SERVER_FLAGS,
   'mcp change': MCP_SERVER_FLAGS,
-  'mcp oauth': { '--allow-http': 'switch', '--allow-private-host': 'switch', '--code': 'value', '--state': 'value', '--iss': 'value' },
+  'mcp oauth': {
+    '--allow-http': 'switch', '--allow-private-host': 'switch', '--client-id': 'value', '--client-secret': 'switch',
+    '--code': 'value', '--state': 'value', '--iss': 'value',
+  },
 };
 
 export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {

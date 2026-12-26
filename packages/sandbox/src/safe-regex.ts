@@ -12,7 +12,6 @@ const MAX_PATTERN_LENGTH = 256;
 const MAX_GROUP_DEPTH = 24;
 const MAX_CAPTURE_GROUPS = 20;
 const MAX_NFA_STATES = 512;
-export const DEFAULT_SAFE_REGEX_MAX_INPUT_CHARS = 50_000;
 /** Also with as many states as a pattern can have, going through so many characters takes only a few milliseconds. */
 const CHARS_PER_STEP = 1_024;
 
@@ -389,7 +388,7 @@ function compileAstToNfa(root: AstNode, label: string): Inst[] {
 
   const emit = (inst: Inst): number => {
     if (prog.length >= MAX_NFA_STATES) {
-      throw new Error(`${label} rejected: exceeds maximum linear NFA complexity budget (${MAX_NFA_STATES} states)`);
+      throw new Error(`${label} is too complicated`);
     }
     prog.push(inst);
     return prog.length - 1;
@@ -398,7 +397,7 @@ function compileAstToNfa(root: AstNode, label: string): Inst[] {
   const compileNode = (node: AstNode): void => {
     compileSteps += 1;
     if (compileSteps > MAX_COMPILE_STEPS) {
-      throw new Error(`${label} rejected: exceeds maximum compilation complexity budget`);
+      throw new Error(`${label} is too complicated`);
     }
     switch (node.kind) {
       case 'empty':
@@ -442,7 +441,7 @@ function compileAstToNfa(root: AstNode, label: string): Inst[] {
       }
       case 'repeat': {
         if (node.min > MAX_NFA_STATES || (node.max !== null && node.max > MAX_NFA_STATES)) {
-          throw new Error(`${label} rejected: quantifier count exceeds maximum NFA budget (${MAX_NFA_STATES})`);
+          throw new Error(`${label} can't repeat something more than ${MAX_NFA_STATES} times`);
         }
         if (node.min === 0 && node.max === 0) return;
         // Emit `min` mandatory copies, short-circuiting immediately if body emits 0 instructions
@@ -550,7 +549,6 @@ export class SafeRegex {
   readonly source: string;
   readonly flags: string;
   readonly stateCount: number;
-  readonly maxInputChars: number;
   private readonly prog: readonly Inst[];
   private readonly slotCount: number;
   private readonly multiline: boolean;
@@ -560,7 +558,7 @@ export class SafeRegex {
     flags: string,
     prog: readonly Inst[],
     groupCount: number,
-    options?: { readonly multiline?: boolean | undefined; readonly maxInputChars?: number | undefined },
+    options?: { readonly multiline?: boolean | undefined },
   ) {
     this.source = source;
     this.flags = flags;
@@ -568,11 +566,6 @@ export class SafeRegex {
     this.stateCount = prog.length;
     this.slotCount = (groupCount + 1) * 2;
     this.multiline = options?.multiline ?? false;
-    this.maxInputChars = options?.maxInputChars ?? DEFAULT_SAFE_REGEX_MAX_INPUT_CHARS;
-  }
-
-  private boundInput(input: string): string {
-    return input.length > this.maxInputChars ? input.slice(0, this.maxInputChars) : input;
   }
 
   /** Fast O(N * S) boolean match without allocating capture arrays. */
@@ -581,8 +574,7 @@ export class SafeRegex {
   }
 
   /** The same in steps, for a long text. */
-  *testSteps(rawInput: string): Generator<void, boolean> {
-    const input = this.boundInput(rawInput);
+  *testSteps(input: string): Generator<void, boolean> {
     const prog = this.prog;
     const nStates = prog.length;
     const visited = new Int32Array(nStates);
@@ -654,8 +646,7 @@ export class SafeRegex {
   }
 
   /** The same in steps, for a long text. */
-  *execSteps(rawInput: string, fromIndex = 0): Generator<void, SafeRegexMatch | null> {
-    const input = this.boundInput(rawInput);
+  *execSteps(input: string, fromIndex = 0): Generator<void, SafeRegexMatch | null> {
     const startPos = Math.max(0, Math.floor(fromIndex));
     if (startPos > input.length) return null;
     const prog = this.prog;
@@ -753,15 +744,24 @@ export class SafeRegex {
   }
 }
 
+export interface SafeRegexOptions {
+  readonly ignoreCase?: boolean | undefined;
+  readonly multiline?: boolean | undefined;
+  readonly dotAll?: boolean | undefined;
+}
+
+/** The same without an error: of a pattern that can't be used it gives why, such as "it is too complicated". */
+export function safeRegexOrWhy(pattern: string, options?: SafeRegexOptions): SafeRegex | string {
+  try {
+    return compileSafeRegex(pattern, { ...options, label: 'it' });
+  } catch (err) {
+    return (err instanceof Error ? err.message : String(err)).replace(/^it: /, '');
+  }
+}
+
 export function compileSafeRegex(
   pattern: string,
-  options?: {
-    readonly ignoreCase?: boolean | undefined;
-    readonly multiline?: boolean | undefined;
-    readonly dotAll?: boolean | undefined;
-    readonly maxInputChars?: number | undefined;
-    readonly label?: string | undefined;
-  },
+  options?: SafeRegexOptions & { readonly label?: string | undefined },
 ): SafeRegex {
   const label = options?.label ?? 'Safe regex';
   if (!pattern || pattern.length > MAX_PATTERN_LENGTH) {
@@ -774,8 +774,5 @@ export function compileSafeRegex(
   const ast = parser.parse();
   const prog = compileAstToNfa(ast, label);
   const flags = `${ignoreCase ? 'i' : ''}${multiline ? 'm' : ''}${dotAll ? 's' : ''}`;
-  return new SafeRegex(pattern, flags, prog, parser.groupCount, {
-    multiline,
-    maxInputChars: options?.maxInputChars,
-  });
+  return new SafeRegex(pattern, flags, prog, parser.groupCount, { multiline });
 }

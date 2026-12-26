@@ -368,10 +368,6 @@ export class McpUpstreamGateway {
     if (candidate.serverName !== serverName) {
       return { ok: false, reason: 'Gateway token is not bound to this MCP server' };
     }
-    if (!this.daemon.mcpClients.has(serverName)) {
-      this.revokeByServer(serverName);
-      return { ok: false, reason: 'MCP server is no longer connected' };
-    }
     if (candidate.secretEpoch !== this.getEffectiveSecretEpoch(serverName)) {
       this.deleteRecord(candidate);
       return { ok: false, reason: 'Gateway token invalidated by secret rotation' };
@@ -412,23 +408,18 @@ export class McpUpstreamGateway {
     return count;
   }
 
-  revokeByServer(serverName: string, keepsAccess?: (sessionId: string) => boolean): number {
-    let count = 0;
-    for (const rec of [...this.tokensByKey.values()]) {
-      if (rec.serverName === serverName && !keepsAccess?.(rec.sessionId)) {
-        this.deleteRecord(rec);
-        count += 1;
-      }
-    }
-    return count;
-  }
-
   bumpSecretEpoch(serverName?: string, keepsAccess?: (sessionId: string) => boolean): number {
     if (serverName) {
       this.serverSecretEpochs.set(serverName, (this.serverSecretEpochs.get(serverName) ?? 0) + 1);
-      const count = this.revokeByServer(serverName, keepsAccess);
-      for (const rec of this.tokensByKey.values()) {
-        if (rec.serverName === serverName) rec.secretEpoch = this.getEffectiveSecretEpoch(serverName);
+      let count = 0;
+      for (const rec of [...this.tokensByKey.values()]) {
+        if (rec.serverName !== serverName) continue;
+        if (keepsAccess?.(rec.sessionId)) {
+          rec.secretEpoch = this.getEffectiveSecretEpoch(serverName);
+        } else {
+          this.deleteRecord(rec);
+          count += 1;
+        }
       }
       return count;
     }
@@ -498,9 +489,17 @@ export class McpUpstreamGateway {
     };
   }
 
-  private async untilServerRuns(serverName: string, signal: AbortSignal): Promise<void> {
-    const entry = this.daemon.mcpClients.get(serverName);
-    if (!entry || entry.client.endedBecause !== undefined) await this.daemon.whenMcpServerRunsAgain(serverName, signal);
+  /** The server a token is for, for a call once it runs. Without it, or in a session of another project, the error says why. */
+  private async serverOf({ serverName, sessionId }: GatewayTokenRecord, isForCall: boolean, signal: AbortSignal): Promise<McpClientEntry> {
+    const { mcpClients, sink } = this.daemon;
+    // Programs give up a server they cannot connect to soon. So a server that is busy or starts again keeps nobody from connecting.
+    if (isForCall || !mcpClients.has(serverName)) await this.daemon.useMcpServer(serverName, async () => {}, { signal });
+    const entry = mcpClients.get(serverName);
+    if (!entry) throw new Error(`The MCP server "${serverName}" is not connected any more.`);
+    if (entry.project !== undefined && entry.project !== projectFolderOf(sink, sessionId)) {
+      throw new Error(`The MCP server "${serverName}" is only for the project ${entry.project}.`);
+    }
+    return entry;
   }
 
   private async handleGatewayJsonRpc(
@@ -510,10 +509,13 @@ export class McpUpstreamGateway {
   ): Promise<Response> {
     const id = rpcReq.id ?? null;
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
-    // Programs give up a server they cannot connect to soon. So a server that is busy or starts again keeps nobody from connecting.
-    if (method === 'tools/call' || method === 'resources/read') await this.untilServerRuns(record.serverName, signal);
-    const entry = this.daemon.mcpClients.get(record.serverName);
-    if (!entry) return jsonRpcError(id, -32000, `The MCP server "${record.serverName}" is not connected any more.`);
+    if (method === 'notifications/initialized') {
+      return new Response(null, { status: 202 });
+    }
+    if (method === 'ping') {
+      return jsonRpcResult(id, {});
+    }
+    const { client, toolNames } = await this.serverOf(record, method === 'tools/call' || method === 'resources/read', signal);
 
     if (method === 'initialize') {
       return jsonRpcResult(id, {
@@ -522,17 +524,11 @@ export class McpUpstreamGateway {
         serverInfo: { name: `goodvibes-mcp-gateway:${record.serverName}`, version: this.daemon.version },
       });
     }
-    if (method === 'notifications/initialized') {
-      return new Response(null, { status: 202 });
-    }
-    if (method === 'ping') {
-      return jsonRpcResult(id, {});
-    }
     if (method === 'tools/list') {
-      const offered = new Set(entry.toolNames
+      const offered = new Set(toolNames
         .filter((name) => !this.daemon.tools.get(name)?.isForPagesOnly)
         .map((name) => readToolNameSuffix(name, record.serverName)));
-      const safeTools = entry.client.getOfferedTools().filter((tool) => offered.has(tool.name)).map((t) => ({
+      const safeTools = client.getOfferedTools().filter((tool) => offered.has(tool.name)).map((t) => ({
         name: t.name,
         ...(t.title ? { title: t.title } : {}),
         ...(t.description ? { description: t.description } : {}),
@@ -560,7 +556,7 @@ export class McpUpstreamGateway {
         return jsonRpcError(id, -32602, err instanceof Error ? err.message : String(err));
       }
 
-      const registeredName = entry.toolNames.find(
+      const registeredName = toolNames.find(
         (n) => n === requestedName || readToolNameSuffix(n, record.serverName) === requestedName,
       );
       const tool = registeredName ? this.daemon.tools.get(registeredName) : undefined;
@@ -649,7 +645,7 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {
         content: [
           { type: 'text', text: res.ok ? res.output : toolFailureText(requestedName, res) },
-          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file)),
+          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file, signal)),
         ],
         isError: !res.ok,
       });
@@ -912,7 +908,8 @@ export class McpUpstreamGateway {
     }
     const rpcResp = asked.method === 'tools/call'
       ? await this.calls.run(program, asked, req, parsed.suffix === '', (ctx) => this.handleGatewayJsonRpc(rechecked.record, asked, ctx))
-      : await this.handleGatewayJsonRpc(rechecked.record, asked, { signal: req.signal });
+      : await this.handleGatewayJsonRpc(rechecked.record, asked, { signal: req.signal })
+        .catch((err: unknown) => jsonRpcError(asked.id ?? null, -32000, err instanceof Error ? err.message : String(err)));
     if (parsed.suffix === '/messages') {
       const streamId = helpers.url.searchParams.get('sessionId')?.trim();
       if (streamId) {
@@ -982,11 +979,12 @@ export class McpUpstreamGateway {
         ),
       );
     }
-    await this.untilServerRuns(serverName, req.signal);
-    if (!this.daemon.mcpClients.has(serverName)) {
+    try {
+      await this.daemon.useMcpServer(serverName, async () => {}, { signal: req.signal });
+    } catch (err) {
       return helpers.withCors(
         Response.json(
-          { ok: false, code: 'NOT_FOUND', message: `MCP server "${serverName}" is not connected` },
+          { ok: false, code: 'NOT_FOUND', message: err instanceof Error ? err.message : String(err) },
           { status: 404 },
         ),
       );

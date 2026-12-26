@@ -368,7 +368,7 @@ export function assertPrincipalCanControlNode(
   if (isNonOwnerUserPrincipalFilter(readFilter)) {
     const hasExplicitScope = readFilter.sessionId !== undefined || readFilter.allowedSessionIds !== undefined;
     if (!hasExplicitScope || !target.sessionId) {
-      throw new Error('Forbidden: non-owner user principal may only control fleet nodes within allowed sessions');
+      throw new Error('Forbidden: this sign-in can only control what runs in its chats');
     }
   }
   if (readFilter.sessionId !== undefined && target.sessionId !== readFilter.sessionId) {

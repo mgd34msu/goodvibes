@@ -6,6 +6,7 @@ import {
   connectionKeyLine,
   connectionStateLine,
   isMcpServerConnected,
+  isMcpServerLeaving,
   isSigningIn,
   isSignInOver,
   KEEPS_CONVERSATIONS,
@@ -45,6 +46,7 @@ import {
   drawList,
   drawTabs,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -57,10 +59,13 @@ import {
   type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
-import { canRemoveMcpField, isMcpSecret, isRemovedMcpField, mcpFieldText, mcpFormFields, type McpForm } from '../mcp-form.ts';
+import {
+  canRemoveMcpField, isMcpSecret, isRemovedMcpField, MCP_KINDS, mcpFieldText, mcpFormFields, mcpTargetLabel, type McpForm,
+} from '../mcp-form.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
-import { safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
+import { sanitizeModalInput } from './layout.ts';
+import { dayOrTime } from './mail.ts';
 import { failedNotice, NOT_LOADED, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
@@ -138,7 +143,7 @@ export function buildMcpWorkspaceModal(input: {
       crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
       hints: [
         ['tab', 'next field'],
-        ['←→', typeof current === 'number' ? (isMcpSecret(f, current) ? 'show value' : 'make secret') : 'cycle'],
+        ['←→', typeof current === 'number' ? (isMcpSecret(f, current) ? 'show value' : 'make secret') : 'other value'],
         ...(canRemoveMcpField(f, current) ? [['ctrl+d', isRemovedMcpField(f, current) ? 'keep' : 'remove']] satisfies KitHint[] : []),
         ['⏎', 'save'], ['esc', 'back'],
       ],
@@ -166,7 +171,7 @@ export function buildMcpWorkspaceModal(input: {
       const selected = at === f.focusedField;
       const place = { selected, hitId: `mcp-field:${at}` };
       if (field === 'scope') return { label: 'Used in', right: `◀ ${mcpProjectText(f)} ▶`, ...place };
-      if (field === 'transport') return { label: 'Transport', right: `◀ ${f.transport} ▶`, ...place };
+      if (field === 'transport') return { label: 'Kind', right: `◀ ${MCP_KINDS[f.transport]} ▶`, ...place };
       const { label, text, whenEmpty } = mcpFieldText(f, field);
       return { label: sanitizeModalInput(label), right: formatEditable(text, whenEmpty, selected), ...place };
     });
@@ -220,8 +225,9 @@ export function buildMcpWorkspaceModal(input: {
   const isElsewhere = focused !== undefined && isSigningIn(focused) && focused.signIn?.isElsewhere === true;
   const isFocusedConnected = focused !== undefined && isMcpServerConnected(focused);
   const isFocusedStarting = focused?.isStarting === true && !isFocusedConnected;
+  const isLeaving = focused !== undefined && isMcpServerLeaving(focused);
   /** Its last start failed, and nothing is wanted of the user. */
-  const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isForSignIn && !isForKey;
+  const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isLeaving && !isForSignIn && !isForKey;
   const whatToPress = isForSignIn
     ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
@@ -230,29 +236,31 @@ export function buildMcpWorkspaceModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Servers',
     hints: [
-      ...(isElsewhere || isFocusedStarting
+      ...(isElsewhere || isFocusedStarting || isLeaving
         ? []
         : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : isDown ? 'try again' : 'reconnect']] satisfies KitHint[]),
       ...(signInLine && !isForSignIn && !isForKey ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
-      ['ctrl+n', 'add'], ['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
+      ['ctrl+n', 'add'],
+      ...(isLeaving ? [] : [['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'remove']] satisfies KitHint[]),
+      ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Filter MCP servers by id or target', `${filtered.length} server${filtered.length === 1 ? '' : 's'}`);
+  searchRow(frame, frame.top, input.query, 'Search by name, command or address',`${filtered.length} server${filtered.length === 1 ? '' : 's'}`);
 
   const bodyTop = frame.top + 2;
   const markOf = (s: McpWorkspaceServerEntry): { readonly mark: string; readonly markFg: TuiThemeTokens['text'] } => {
     if (mcpServerNeedLabel(s) !== undefined) return { mark: '◐', markFg: tokens.warning };
     if (isMcpServerConnected(s)) return { mark: '●', markFg: tokens.success };
-    return s.isStarting || s.nextRetryAt !== undefined ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
+    return s.isStarting || s.nextRetryAt !== undefined || isMcpServerLeaving(s) ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
   };
   const nothing = input.servers.length > 0
     ? `Nothing matches "${sanitizeModalInput(input.query)}".`
-    : input.problem ? 'Press Ctrl+R to read them again.' : 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.';
+    : input.problem ? 'Press Ctrl+R to read them again.' : 'None is added yet. Press Ctrl+N to add one, or Ctrl+O to add those in .mcp.json.';
   const notices = [...(input.problem ? [failedNotice(input.problem)] : []), ...(input.statusNotice ? [input.statusNotice] : [])];
   const rows: KitRow[] = filtered.length === 0
     ? [{ label: nothing, muted: true }]
@@ -261,7 +269,7 @@ export function buildMcpWorkspaceModal(input: {
         return {
           ...markOf(s),
           label: s.id,
-          desc: `${s.transport} · ${mcpProjectText(s)}`,
+          desc: `${s.transport === 'stdio' ? 'program' : 'address'} · ${mcpProjectText(s)}`,
           right: !isUsable
             ? mcpServerStateLabel(s)
             : `${toolCountText(s.toolCount)}${s.changedTools?.length ? `, ${s.changedTools.length} new` : ''}`,
@@ -289,7 +297,7 @@ export function buildMcpWorkspaceModal(input: {
       ...(focused
         ? [
             { text: focused.id, style: { fg: tokens.text, bold: true } },
-            { text: `${focused.transport} · ${mcpServerStateLabel(focused)}`, style: { fg: markOf(focused).markFg } },
+            { text: `${mcpServerStateLabel(focused)} · ${MCP_KINDS[focused.transport]}`, style: { fg: markOf(focused).markFg } },
             ...(signInLine
               ? [
                   { text: '' },
@@ -309,8 +317,8 @@ export function buildMcpWorkspaceModal(input: {
               : []),
             { text: '' },
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
-            { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
-            { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
+            { text: `${mcpTargetLabel(focused.transport)}: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
+            { text: `Tools: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
             ...(focused.key && !isForKey ? [{ text: `Key: saved, sent in ${sanitizeModalInput(focused.key.header ?? 'Authorization')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.variables ? [{ text: `Variables: ${focused.variables.map(({ name }) => sanitizeModalInput(name)).join(', ')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.changedTools
@@ -332,28 +340,22 @@ export function buildMcpWorkspaceModal(input: {
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.confirmRemoveId && curTop <= frame.bottom) {
-      const confirmBanner = `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`;
-      frame.canvas.put(frame.l, curTop, clipText(confirmBanner, innerW), { fg: tokens.error, bold: true });
-      curTop += 1;
-    }
-    for (const { text, style } of notices.map((notice) => noticeLine(notice, tokens))) {
-      if (curTop > frame.bottom) break;
-      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
-      curTop += 1;
-    }
-    const say = (text: string, fg: TuiThemeTokens['text']): void => {
+    const say = ({ text, style }: InsetLine): void => {
       // Two rows stay for the list.
       const room = Math.max(1, frame.bottom - curTop - 1);
-      for (const line of wrapLines(sanitizeModalInput(text), innerW).slice(0, room)) {
+      for (const line of firstLines(text, innerW, room)) {
         if (curTop > frame.bottom) break;
-        frame.canvas.put(frame.l, curTop, clipText(line, innerW), { fg });
+        frame.canvas.put(frame.l, curTop, line, style);
         curTop += 1;
       }
     };
-    if (focused && signInLine) say(`${focused.id}: ${signInLine}`, signInFg);
-    if (focused && nextLine) say(`${focused.id}: ${nextLine}`, tokens.brand);
-    if (focused && lastError) say(`✕ ${focused.id}: ${redactLocalText(lastError)}`, tokens.error);
+    if (input.confirmRemoveId) {
+      say({ text: `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`, style: { fg: tokens.error, bold: true } });
+    }
+    for (const notice of notices) say(noticeLine(notice, tokens));
+    if (focused && signInLine) say({ text: sanitizeModalInput(`${focused.id}: ${signInLine}`), style: { fg: signInFg } });
+    if (focused && nextLine) say({ text: `${focused.id}: ${nextLine}`, style: { fg: tokens.brand } });
+    if (focused && lastError) say({ text: sanitizeModalInput(`✕ ${focused.id}: ${redactLocalText(lastError)}`), style: { fg: tokens.error } });
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }
@@ -564,7 +566,7 @@ function programSignInHints(view: ProgramSignInView): KitHint[] {
     case 'code':
       return [['ctrl+y', 'copy code'], ['esc', 'cancel']];
     case 'form':
-      return [['⏎', 'next'], ['esc', 'cancel']];
+      return [['⏎', 'next'], ...(step.toCopy ? [['ctrl+y', `copy ${step.toCopy.what}`] as const] : []), ['esc', 'cancel']];
     default:
       return [['esc', 'cancel']];
   }
@@ -1120,7 +1122,7 @@ export function buildPermissionsModal(input: {
             markFg: tokens.warning,
             label: e.origin,
             desc: e.surface,
-            right: safeIsoTime(e.at),
+            right: dayOrTime(e.at),
             selected: idx === clamped,
             hitId: `perm:${idx}`,
           }));
@@ -1219,7 +1221,7 @@ export function buildPermissionsModal(input: {
       if (e) {
         lines.push(
           { text: e.origin, style: { fg: tokens.warning, bold: true } },
-          { text: `${e.surface}, ${safeIsoTimestamp(e.at)}`, style: { fg: tokens.textMuted } },
+          { text: `${e.surface}, ${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`, style: { fg: tokens.textMuted } },
           { text: '' },
           { text: 'Press c to empty this list. The chat itself does not change.', style: { fg: tokens.textFaint } },
         );

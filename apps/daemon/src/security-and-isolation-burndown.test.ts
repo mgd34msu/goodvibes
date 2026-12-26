@@ -789,10 +789,8 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
         },
         body: uploadBuf,
       });
+      expect(await uploadRes.json()).toMatchObject({ ok: true, sessionId: expect.any(String) });
       expect(uploadRes.status).toBe(200);
-      const uploadJson = (await uploadRes.json()) as { ok: boolean; sessionId?: string };
-      expect(uploadJson.ok).toBe(true);
-      expect(uploadJson.sessionId).toBeTruthy();
 
       // 3. secretPrompt.cancel with idempotencyKey writes zero rows to idempotency_cache
       const cancelRes = await rpcPost(

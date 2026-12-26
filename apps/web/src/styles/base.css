@@ -1,6 +1,7 @@
 /* Base reset, materials, buttons, inputs, segmented controls (v3 design system) */
 
 * { box-sizing: border-box; }
+button, input, select, textarea { font-family: inherit; }
 
 html, body, #root {
   margin: 0;
@@ -62,6 +63,8 @@ html, body, #root {
 .gv-row { display: flex; align-items: center; gap: 8px; }
 .gv-row-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .gv-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+/* Beside a long text the buttons keep their width. On a phone the row wraps instead. */
+@media (min-width: 481px) { .gv-row-between > .gv-row > .gv-btn { white-space: nowrap; } }
 .gv-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gv-muted { color: var(--text-3); }
 .gv-mono { font-family: var(--font-mono); }
@@ -83,6 +86,8 @@ html, body, #root {
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   line-height: 20px;
+  /* Never narrower than its longest word, also in a list where text breaks anywhere */
+  overflow-wrap: break-word;
   cursor: pointer;
   transition: background var(--motion-fast) ease-out, border-color var(--motion-fast) ease-out, color var(--motion-fast) ease-out;
 }

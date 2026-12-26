@@ -11,6 +11,10 @@ export type ActingChat =
   | { readonly sessionId: string | undefined; readonly refusal?: undefined }
   | { readonly refusal: string };
 
+export const ledFromChannel = (what: string): string => `This chat is led by messages from a channel, so it can't use ${what}.`;
+/** For what such a chat can do in part. */
+export const ledSoOnly = (can: string): string => `This chat is led by messages from a channel, so it can only ${can}.`;
+
 /** The chat something is done for, or why it is not done. `what` is what the chat wants to use, such as "your channels". */
 export function actingChat(named: string | undefined, checks: ChatChecks, what: string): ActingChat {
   const given = named?.trim();
@@ -18,11 +22,34 @@ export function actingChat(named: string | undefined, checks: ChatChecks, what: 
   const caller = checks.caller?.trim() || undefined;
   if (caller && given && given !== caller) return { refusal: 'A chat can only act in its own name.' };
   const sessionId = given ?? caller;
-  if (checks.isLedFromChannel?.(sessionId ?? '')) {
-    return { refusal: `This chat is led by messages from a channel, so it can't use ${what}.` };
-  }
+  if (checks.isLedFromChannel?.(sessionId ?? '')) return { refusal: ledFromChannel(what) };
   if (sessionId && checks.isKnown && !checks.isKnown(sessionId)) {
     return { refusal: 'This chat is closed or no longer exists.' };
   }
   return { sessionId };
+}
+
+/** What the service hands a module to tell the chats apart. */
+export interface ModuleChats {
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+}
+
+/** Which chat acts in a module that uses `what`: a tool answers with the refusal, a call fails with it. */
+export function chatsOf(chats: ModuleChats | undefined, what: string): {
+  readonly ofTool: (sessionId: string | undefined) => ActingChat;
+  readonly ofCall: (sessionId?: string) => string | undefined;
+} {
+  const acting = (sessionId: string | undefined): ActingChat => actingChat(sessionId, {
+    caller: chats?.resolveCallerSessionId?.(), isLedFromChannel: chats?.isNonOwnerSession, isKnown: chats?.isKnownSession,
+  }, what);
+  return {
+    ofTool: (sessionId) => acting(sessionId?.trim() || undefined),
+    ofCall: (sessionId) => {
+      const chat = acting(sessionId);
+      if (chat.refusal !== undefined) throw new Error(chat.refusal);
+      return chat.sessionId;
+    },
+  };
 }

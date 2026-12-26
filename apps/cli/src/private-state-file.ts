@@ -9,31 +9,27 @@ import {
   openSync,
   readFileSync,
   renameSync,
-  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { dirname } from 'node:path';
+
+/** Whether a folder is there. Refuses a symlink, and what is no folder. */
+export function isPrivateStateDir(dirPath: string, label: string): boolean {
+  const dirSt = lstatSync(dirPath, { throwIfNoEntry: false });
+  // A symlink isn't followed here, so it is no folder either.
+  if (dirSt && !dirSt.isDirectory()) throw new Error(`Refusing symlink or non-directory ${label} dir at ${dirPath}`);
+  return dirSt !== undefined;
+}
 
 /**
  * Ensure `dirPath` exists as a private (`0700`) real directory, refusing symlinks or
  * non-directories both before and after `mkdirSync`.
  */
 export function ensurePrivateStateDir(dirPath: string, label: string): void {
-  try {
-    const dirSt = lstatSync(dirPath);
-    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-      throw new Error(`Refusing symlink or non-directory ${label} dir at ${dirPath}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
+  isPrivateStateDir(dirPath, label);
   mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  const postDirSt = lstatSync(dirPath);
-  if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory()) {
-    throw new Error(`Refusing symlink or non-directory ${label} dir at ${dirPath}`);
-  }
+  isPrivateStateDir(dirPath, label);
 }
 
 /**
@@ -58,29 +54,22 @@ export function assertNotSymlinkOrDir(filePath: string, label?: string): void {
  */
 export function readRegularPrivateFile(filePath: string): string | null {
   try {
-    const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink() || !lst.isFile()) {
-      return null;
-    }
+    return textOf(filePath) ?? null;
   } catch {
     return null;
   }
+}
 
-  const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
-  let fd: number;
+/** `undefined` when there is no such file. Throws when it can't be read. */
+function textOf(filePath: string): string | undefined {
+  const st = lstatSync(filePath, { throwIfNoEntry: false });
+  if (!st) return undefined;
+  if (st.isSymbolicLink()) throw new Error('it is only a link to another file');
+  if (!st.isFile()) throw new Error('it is not a file');
+  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
   try {
-    fd = openSync(filePath, openFlags);
-  } catch {
-    return null;
-  }
-
-  try {
-    if (!fstatSync(fd).isFile()) {
-      return null;
-    }
+    if (!fstatSync(fd).isFile()) throw new Error('it is not a file');
     return readFileSync(fd, 'utf8');
-  } catch {
-    return null;
   } finally {
     try {
       closeSync(fd);
@@ -90,38 +79,38 @@ export function readRegularPrivateFile(filePath: string): string | null {
   }
 }
 
-const unfinishedPath = (filePath: string): string => `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+export interface PrivateJson<T> {
+  /** Not there when there is no such file either. */
+  readonly value?: T | undefined;
+  /** Why it can't be read. */
+  readonly problem?: string | undefined;
+}
 
-const PART_CHARS = 1024 * 1024;
-
-/**
- * Writes a long text while other work goes on, under the name of an unfinished file in the same folder. Whoever has a use
- * for it gives it its own name. In one piece, 20 MB hold up the window for 0.2 s on a busy disk.
- */
-export async function writePrivateTextAside(filePath: string, text: string, label: string, onPart = (_part: string): void => {}): Promise<string> {
-  ensurePrivateStateDir(dirname(filePath), label);
-  const tmpPath = unfinishedPath(filePath);
+/** What a private JSON file holds. `take` gives nothing for what was not written by GoodVibes. */
+export function readPrivateJson<T>(filePath: string, take: (value: unknown) => T | undefined): PrivateJson<T> {
   try {
-    // Bun's `createWriteStream` leaves out what a full disk didn't take, without an error.
-    const file = await open(tmpPath, 'wx', 0o600);
-    try {
-      for (let from = 0, to = 0; from < text.length; from = to) {
-        to = from + PART_CHARS;
-        // A character of two halves stays whole.
-        if (/[\ud800-\udbff]/.test(text.charAt(to - 1))) to += 1;
-        const part = text.slice(from, to);
-        onPart(part);
-        await file.appendFile(part);
-      }
-    } finally {
-      await file.close();
-    }
-    return tmpPath;
+    const text = textOf(filePath);
+    if (text === undefined) return {};
+    const value = take(JSON.parse(text));
+    return value === undefined ? { problem: 'it is not in the form that GoodVibes writes' } : { value };
   } catch (err) {
-    rmSync(tmpPath, { force: true });
-    throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    return { problem: err instanceof SyntaxError ? `it is not valid JSON (${reason})` : reason };
   }
 }
+
+/** The name under which a file that can't be read is kept when a new one takes its place. A backup holds it too. */
+export const putAsideName = (filePath: string): string => `${filePath}.corrupt.${Date.now()}`;
+
+/** What is said where the contents of such a file should be, when it can't be read. `take` as in `readPrivateJson`. */
+export function whyNotReadable(filePath: string, take: (value: unknown) => unknown): string | undefined {
+  const { problem } = readPrivateJson(filePath, take);
+  if (problem === undefined) return undefined;
+  const isFile = lstatSync(filePath, { throwIfNoEntry: false })?.isFile() ?? false;
+  return `${filePath} can't be read: ${problem}.${isFile ? ' What is saved next begins a new file, and this one is kept beside it.' : ''}`;
+}
+
+const unfinishedPath = (filePath: string): string => `${filePath}.tmp.${process.pid}.${randomUUID()}`;
 
 /**
  * Atomically write UTF-8 text to a private (`0600`) state file after refusing symlinked
@@ -155,4 +144,11 @@ export function writePrivateTextAtomic(filePath: string, content: string, label:
  */
 export function writePrivateJsonAtomic(filePath: string, serialized: string, label: string): void {
   writePrivateTextAtomic(filePath, serialized, label);
+}
+
+/** The same for a file that others may have changed by hand: what can't be read of it isn't lost. `take` as in `readPrivateJson`. */
+export function replacePrivateJson(filePath: string, serialized: string, label: string, take: (value: unknown) => unknown): void {
+  assertNotSymlinkOrDir(filePath, label);
+  if (readPrivateJson(filePath, take).problem !== undefined) renameSync(filePath, putAsideName(filePath));
+  writePrivateJsonAtomic(filePath, serialized, label);
 }

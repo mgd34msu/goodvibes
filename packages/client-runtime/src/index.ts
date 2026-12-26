@@ -3,6 +3,7 @@ export * from './relay-client.ts';
 export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
+export * from './model-lists.ts';
 export * from './model-options.ts';
 export * from './board.ts';
 export * from './program-state.ts';
@@ -12,8 +13,12 @@ export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './channels.ts';
 export * from './sign-in-fields.ts';
+export * from './stored-keys.ts';
+export * from './speech-services.ts';
 export * from './forges.ts';
 export * from './machine-group.ts';
+export * from './linked-computers.ts';
+export * from './remote-access.ts';
 export * from './purchases.ts';
 export * from './plugin-log.ts';
 export * from './running-hooks.ts';
@@ -28,7 +33,6 @@ export * from './commits.ts';
 export * from './call-times.ts';
 export * from './contract-change.ts';
 export * from './conversation-list.ts';
-export * from './chat-handover.ts';
 export * from './chat-search.ts';
 export * from './deleted-chats.ts';
 export * from './approval-choices.ts';
@@ -42,6 +46,7 @@ export * from './older-mail.ts';
 export * from './mail-writing.ts';
 export * from './occasions.ts';
 export * from './home-assistant.ts';
+export { endSignIn, isPairingToken, isWithCookie, type SignInToEnd } from './sign-out.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
 export * from './mentions.ts';
@@ -91,5 +96,7 @@ export type {
   GoodVibesClientOptions,
   GoodVibesResumeOptions,
 } from './ws-framing.ts';
+
+export { charsRead } from './socket-reads.ts';
 
 export { GoodVibesClient } from './client.ts';

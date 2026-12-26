@@ -485,14 +485,16 @@ export function PersonalView(props: {
                   <input className="gv-input" placeholder="Last 4 digits" maxLength={4} value={payLast4} onChange={(e) => setPayLast4(e.target.value.replace(/\D/g, '').slice(0, 4))} />
                 </div>
                 <CardExpiryFields cardName="the new card" value={payExpiry} onChange={setPayExpiry} />
-                <input className="gv-input" type="number" min={1} placeholder="Spend limit USD" value={payLimit} onChange={(e) => setPayLimit(e.target.value)} />
+                <Field label="Spending limit in dollars">
+                  <input className="gv-input" type="number" min={1} value={payLimit} onChange={(e) => setPayLimit(e.target.value)} />
+                </Field>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!payLabel.trim() || payLast4.length !== 4 || !isCurrentExpiry(payExpiry) || !payLimitValid}
                   onClick={() => {
                     if (!payLimitValid) {
-                      onNotify('Spend limit must be a positive USD amount', 'error');
+                      onNotify('The spending limit has to be more than 0', 'error');
                       return;
                     }
                     void runGuardedMutation(
@@ -508,7 +510,7 @@ export function PersonalView(props: {
                         setPayLast4(emptied(payLast4));
                         setPayExpiry((now) => (now === payExpiry ? NO_EXPIRY : now));
                         await loadTab();
-                        onNotify('Registered the card. Now store its number and CVV.', 'success');
+                        onNotify('Added the card. Now store its number and CVV.', 'success');
                       },
                     );
                   }}
@@ -610,7 +612,7 @@ export function PersonalView(props: {
                   </>
                 )}
               </div>
-              <div className="gv-card">
+              <div className="gv-card gv-first-on-phone">
                 <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                 <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
                 {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
@@ -788,14 +790,14 @@ export function PersonalView(props: {
                 </form>
 
                 <div className="gv-section-label">Shipping Addresses{countOf(addresses.length)}</div>
-                <div className="gv-row-wrap">
-                  <input className="gv-input" placeholder="Name, such as Home" value={addrLabel} onChange={(e) => setAddrLabel(e.target.value)} />
-                  <input className="gv-input" placeholder="Who receives it" value={addrRecipient} onChange={(e) => setAddrRecipient(e.target.value)} />
-                  <input className="gv-input" placeholder="Street" value={addrStreet} onChange={(e) => setAddrStreet(e.target.value)} />
-                  <input className="gv-input" placeholder="City" value={addrCity} onChange={(e) => setAddrCity(e.target.value)} />
-                  <input className="gv-input" placeholder="State or region" value={addrRegion} onChange={(e) => setAddrRegion(e.target.value)} />
-                  <input className="gv-input" placeholder="Postal code" value={addrPostal} onChange={(e) => setAddrPostal(e.target.value)} />
-                  <input className="gv-input" placeholder="Country" value={addrCountry} onChange={(e) => setAddrCountry(e.target.value)} />
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>
+                  <Field label="Name"><input className="gv-input" placeholder="Such as Home" value={addrLabel} onChange={(e) => setAddrLabel(e.target.value)} /></Field>
+                  <Field label="Who receives it"><input className="gv-input" value={addrRecipient} onChange={(e) => setAddrRecipient(e.target.value)} /></Field>
+                  <Field label="Street"><input className="gv-input" value={addrStreet} onChange={(e) => setAddrStreet(e.target.value)} /></Field>
+                  <Field label="City"><input className="gv-input" value={addrCity} onChange={(e) => setAddrCity(e.target.value)} /></Field>
+                  <Field label="State or region"><input className="gv-input" value={addrRegion} onChange={(e) => setAddrRegion(e.target.value)} /></Field>
+                  <Field label="Postal code"><input className="gv-input" value={addrPostal} onChange={(e) => setAddrPostal(e.target.value)} /></Field>
+                  <Field label="Country"><input className="gv-input" value={addrCountry} onChange={(e) => setAddrCountry(e.target.value)} /></Field>
                 </div>
                 <button
                   type="button"
@@ -833,10 +835,12 @@ export function PersonalView(props: {
 
                 <div className="gv-section-label">Limits for Shops{countOf(standingRules.length)}</div>
                 <div className="gv-muted" style={{ fontSize: 12 }}>At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card's limit counts.</div>
-                <div className="gv-row-wrap">
-                  <input className="gv-input" style={{ flex: '1 1 250px', minWidth: 0 }} aria-label="Address of the shop" placeholder="Shop, such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
-                  <input className="gv-input" type="number" min={1} style={{ width: 90 }} placeholder="Max $" value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} />
-                  <select className="gv-select" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
+                <div className="gv-row-wrap" style={{ alignItems: 'flex-end' }}>
+                  <div style={{ flex: '1 1 250px', minWidth: 0 }}>
+                    <Field label="Address of the shop"><input className="gv-input" placeholder="Such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} /></Field>
+                  </div>
+                  <Field label="Most in dollars"><input className="gv-input" type="number" min={1} style={{ width: 120 }} value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} /></Field>
+                  <select className="gv-select" aria-label="Card" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
                     <option value="">Choose the card…</option>
                     {cards.map((c) => <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>)}
                   </select>
@@ -869,7 +873,7 @@ export function PersonalView(props: {
                 </div>
                 {standingRules.map((r) => (
                   <div key={r.id} className="gv-muted" style={{ fontSize: 12 }}>
-                    <code>{r.merchantPattern}</code> — max ${r.maxAmountUsd.toFixed(2)}
+                    <code>{r.merchantPattern}</code>: up to ${r.maxAmountUsd.toFixed(2)}
                   </div>
                 ))}
               </div>

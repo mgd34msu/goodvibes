@@ -17,7 +17,7 @@ import { isCodexLimitError, type CodexAccountLimits } from './usage-limits.ts';
 
 const needsSignIn = (error: Fields | undefined): boolean => error?.['codexErrorInfo'] === 'unauthorized';
 
-/** Between what Codex says in two turns for a goal. */
+/** Between two messages of Codex, also of two turns for a goal. */
 const SEPARATOR = '\n\n';
 
 /** With its reply, stopped by the user, or with an error. */
@@ -47,6 +47,8 @@ export class CodexTurn {
   /** How much of that is from earlier turns for the goal. */
   private earlierLength = 0;
   private isSeparatorDue = false;
+  /** Codex can write several messages in one turn. */
+  private lastMessage: unknown;
   private usage: DriverTurnUsage | undefined;
   /** The last error Codex does not get over by itself; the end of the turn can say less. */
   private lastError: { readonly reason: string | undefined; readonly isLimit: boolean; readonly needsSignIn: boolean } | undefined;
@@ -86,7 +88,7 @@ export class CodexTurn {
     for (const item of items) {
       if (item['status'] !== 'inProgress' && this.open.has(String(item['id']))) this.onItemEnd(item);
     }
-    const stored = items.map(({ type, text }) => (type === 'agentMessage' && typeof text === 'string' ? text : '')).join('');
+    const stored = items.flatMap(({ type, text }) => (type === 'agentMessage' && typeof text === 'string' && text ? [text] : [])).join(SEPARATOR);
     const said = this.content.slice(this.earlierLength && this.earlierLength + SEPARATOR.length);
     if (stored.startsWith(said)) this.say(stored.slice(said.length));
   }
@@ -133,9 +135,14 @@ export class CodexTurn {
 
   note(method: string, params: Fields): void {
     switch (method) {
-      case 'item/agentMessage/delta':
-        if (typeof params['delta'] === 'string') this.say(params['delta']);
+      case 'item/agentMessage/delta': {
+        const { delta, itemId } = params;
+        if (typeof delta !== 'string' || !delta) return;
+        if (itemId !== this.lastMessage) this.isSeparatorDue = this.content !== '';
+        this.lastMessage = itemId;
+        this.say(delta);
         return;
+      }
       case 'item/started':
         this.onItemStart(record(params['item']) ?? params);
         return;

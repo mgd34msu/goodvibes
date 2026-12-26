@@ -10,6 +10,9 @@ export interface ModelCatalog {
   list(): Promise<readonly ModelCard[]>;
 }
 
+const NO_LIST = "The decision model's server answered with something else than a list of its models.";
+const TOO_LATE = "The decision model's server did not send its list of models in time. Try again in a moment.";
+
 function isTimeoutReason(reason: unknown): boolean {
   return (reason instanceof DOMException && reason.name === 'TimeoutError')
     || (reason instanceof JudgmentError && reason.kind === 'unavailable' && reason.reason === 'deadline-missed');
@@ -77,27 +80,27 @@ export function createModelCatalog(input: JudgmentConfig): ModelCatalog {
           const rec = result as Record<string, unknown>;
           if (Object.hasOwn(rec, 'data') && Array.isArray(rec['data'])) {
             return rec['data'].map((entry: unknown) =>
-              projectModelCard(entry, 'id', 'the decision endpoint returned an invalid model catalog'));
+              projectModelCard(entry, 'id', NO_LIST));
           }
           if (Object.hasOwn(rec, 'models') && Array.isArray(rec['models'])) {
             return rec['models'].map((entry: unknown) =>
-              projectModelCard(entry, 'name', 'the decision endpoint returned an invalid model catalog'));
+              projectModelCard(entry, 'name', NO_LIST));
           }
         }
-        throw new JudgmentError('invalid-response', 'the decision endpoint returned an invalid model catalog', {
+        throw new JudgmentError('invalid-response', NO_LIST, {
           reason: 'malformed-response',
         });
       } catch (error) {
         if (config.signal?.aborted) {
           if (isTimeoutReason(config.signal.reason)) {
-            throw new JudgmentError('unavailable', 'the model catalog request did not finish within the caller deadline', {
+            throw new JudgmentError('unavailable', TOO_LATE, {
               reason: 'deadline-missed',
             });
           }
           throw new JudgmentError('aborted', 'the judgment call was cancelled');
         }
         if (timeoutController.signal.aborted && !(error instanceof APIError) && !(error instanceof JudgmentError)) {
-          throw new JudgmentError('unavailable', `the decision endpoint did not answer within ${timeoutMs} ms`, {
+          throw new JudgmentError('unavailable', TOO_LATE, {
             reason: 'endpoint-timeout',
           });
         }

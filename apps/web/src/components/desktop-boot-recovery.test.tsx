@@ -468,7 +468,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
           ...waiting,
         };
       }
-      if (cmd === 'restart_local_daemon') {
+      if (cmd === 'start_local_daemon' || cmd === 'restart_local_daemon') {
         if (!restartShouldSucceed) {
           return {
             ok: false,
@@ -537,10 +537,11 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
       });
       expect(invoked).toContain('get_daemon_boot_diagnostics');
 
-      // Failed restart updates log tail and error without reconnecting
-      const restartBtn = findButtonByText(doc.body, 'Restart the Service');
+      // A failed start updates log tail and error without reconnecting
+      expect(doc.body.textContent).not.toContain('Restart the Service');
+      const startBtn = findButtonByText(doc.body, 'Start the Service');
       await act(async () => {
-        restartBtn.click();
+        startBtn.click();
         await flushMicrotasks();
       });
       expect(doc.body.textContent).toContain('Port 4878 busy');

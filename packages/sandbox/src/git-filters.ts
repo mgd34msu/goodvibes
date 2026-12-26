@@ -8,6 +8,7 @@ import {
   hasNetworkIsolationBackend,
 } from './backends.ts';
 import { explainHookName } from './git-identity.ts';
+import { makeRelay, relayed, relayProgram, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
@@ -46,6 +47,8 @@ export interface GitFilterInput {
   readonly env: Readonly<Record<string, string>>;
   /** Git as a whole runs in the sandbox, where the user's own Git settings are out of sight. */
   readonly contained: boolean;
+  /** Git runs in a sandbox and what it starts doesn't, see `makeRelay`: the folder with the user's filters, and the one with the hooks. */
+  readonly relay?: Pick<RelayPlaces, 'own' | 'hooks'> | undefined;
 }
 
 export interface GitFilterPlan {
@@ -60,6 +63,8 @@ export interface GitFilterPlan {
   readonly closeNetwork: boolean;
   /** When Git as a whole runs in the sandbox: what the filters need there, see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
+  /** What starts the filters and the hooks, if there are any and the sandbox of Git isn't theirs. Its `env` is in `env`. */
+  readonly relay?: GitRelay | undefined;
   /** To be told once Git runs. */
   readonly begun: (pid: number) => void;
   /** Call it once Git has ended, and also when it could not be started: it clears up after the sandboxes of the filters. */
@@ -278,6 +283,31 @@ function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): s
 
 /** Works out how Git has to be started so that files pass through the filters they are meant to pass through. */
 export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPlan> {
+  const { relay } = input;
+  const { plan, folder } = await planFilters(input);
+  const own = filterUse(input.args) ? relay?.own : undefined;
+  if (!relay || (folder === undefined && own === undefined && relay.hooks === undefined)) return plan;
+  let place = folder;
+  const finish = (): void => {
+    if (place !== folder) place?.remove();
+    plan.finish();
+  };
+  try {
+    place ??= await PrivateFolder.make('git-filters');
+    const made = makeRelay(join(place.path, 'relay'), { own, filters: place.path, hooks: relay.hooks }, plan.flags);
+    const begun = (pid: number): void => {
+      place?.begun(pid);
+      plan.begun(pid);
+    };
+    const explain = (stderr: string): string => plan.explain(own === undefined ? stderr : withOwnPrograms(stderr, own));
+    return { ...plan, env: { ...plan.env, ...made.env }, relay: made, begun, finish, explain };
+  } catch (err) {
+    finish();
+    throw err;
+  }
+}
+
+async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitFilterPlan; readonly folder?: PrivateFolder | undefined }> {
   const use = filterUse(input.args);
   const { cwd, env, contained } = input;
   const { gitDir } = input.layout;
@@ -286,10 +316,10 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, begun: () => {}, finish: () => {},
     explain: (stderr) => explainHookName(stderr, input.layout.worktreeRoot ?? cwd),
   };
-  if (!use || !worktree || !gitDir || (input.exactFiles && (contained || !input.repoLfsPrograms))) return none;
+  if (!use || !worktree || !gitDir || (input.exactFiles && (contained || !input.repoLfsPrograms))) return { plan: none };
   const commonDir = input.layout.commonDir ?? gitDir;
   if (input.repoFilters.length === 0 && !input.repoLfsPrograms && !contained && !(await hasSystemFilters(cwd, env))) {
-    return none;
+    return { plan: none };
   }
 
   let flags: string[] = [...input.safetyFlags];
@@ -309,6 +339,21 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   let ownFolder: PrivateFolder | undefined;
   let sessionFolder: string | undefined;
   await untilSandboxIsKnown();
+  /** What a script is started with, for the settings of Git, which hands on all of them together as one variable: a sandbox is too long for that. */
+  const inFile = async (key: 'clean' | 'smudge' | 'process', script: string): Promise<string> => {
+    ownFolder ??= await PrivateFolder.make('git-filters');
+    const name = `f${files += 1}`;
+    const file = join(ownFolder.path, name);
+    try {
+      writeFileSync(file, script, { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      ownFolder.remove();
+      throw err;
+    }
+    if (input.relay) return relayed(name, key === 'process');
+    const line = `/bin/sh ${quote(file)}`;
+    return key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`;
+  };
   const isolateNetwork = hasNetworkIsolationBackend();
   for (const def of await readFilterDefinitions(cwd, env, [])) {
     const usesLfs = /\blfs\b/.test(`${def.clean ?? ''} ${def.smudge ?? ''} ${def.process ?? ''}`);
@@ -319,7 +364,11 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       if (!def.scopes.has('system') && !input.repoFilters.includes(def.name)) continue; // Git reads these itself.
       takeOut(def.name);
       active = true;
-      for (const key of FILTER_KEYS) if (def[key] !== undefined) set(def.name, key, def[key]);
+      for (const key of FILTER_KEYS) {
+        const value = def[key];
+        if (value === undefined) continue;
+        set(def.name, key, input.relay && key !== 'required' && value.trim() ? await inFile(key, relayProgram(value, key === 'process')) : value);
+      }
       continue;
     }
     takeOut(def.name);
@@ -348,11 +397,7 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
             const { script, release, keepFor } = sandboxedScript(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
             if (release) releases.push(release);
             if (keepFor) keeps.push(keepFor);
-            // Git hands on all settings together as one variable, and what starts a sandbox is too long for several of them.
-            const file = join(ownFolder.path, `filter-${files += 1}`);
-            writeFileSync(file, script, { mode: 0o600, flag: 'wx' });
-            const line = `/bin/sh ${quote(file)}`;
-            started = key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`;
+            started = await inFile(key, script);
           }
         } catch (err) {
           reasons.set(def.name, err instanceof ContainmentUnavailableError
@@ -364,8 +409,8 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     }
     set(def.name, 'required', strict ? 'true' : 'false');
   }
-  if (!active) return none;
-  return {
+  if (!active) return { plan: none };
+  const plan: GitFilterPlan = {
     active,
     flags,
     env: { LANGUAGE: 'C' },
@@ -385,4 +430,5 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     },
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };
+  return { plan, folder: ownFolder };
 }

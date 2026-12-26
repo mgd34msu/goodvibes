@@ -1,11 +1,13 @@
 /** Keeps the images pasted into messages that were not sent yet, for when the app starts again. */
-import { existsSync, readdirSync, unlinkSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AttachmentRecordSchema } from '@goodvibes/contracts';
-import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
+import { privateFile, remove, type Steps } from '../files-beside.ts';
+import { readRegularPrivateFile } from '../private-state-file.ts';
 import type { ComposerDraft, PasteBlock } from './composer.ts';
 
-const IMAGE_TOKENS = /\[Image #\d+\] ?/g;
+/** Also of other files, which a message has that is sent again. */
+const IMAGE_TOKENS = /\[(?:Image|File) #\d+\] ?/g;
 
 /** `text` without the places of its pasted images, or of those that `isGone` names. */
 export const withoutImages = (text: string, isGone: (token: string) => boolean = () => true): string =>
@@ -28,24 +30,28 @@ export class DraftImages {
   constructor(private readonly folder: string) {}
 
   /** Keeps the images of a draft. `sessionIds` are the sessions with a draft; what is kept of others goes. */
-  save(sessionId: string, draft: ComposerDraft, sessionIds: () => readonly string[]): void {
+  *save(sessionId: string, draft: ComposerDraft, sessionIds: () => readonly string[]): Steps {
     const images = imagesIn(draft);
     const before = this.kept.get(sessionId);
     if (before && before.length === images.length && before.every((block, i) => block === images[i])) return;
-    this.kept.set(sessionId, images);
+    this.kept.delete(sessionId);
+    const own = join(this.folder, this.fileOf(sessionId));
     if (images.length === 0) {
-      this.remove(this.fileOf(sessionId));
-      return;
+      yield* remove(own);
+    } else {
+      yield* privateFile(own, JSON.stringify(images), 'unsent images');
+      // Another window notes its draft first, and then its images.
+      const all = readdirSync(this.folder);
+      const files = new Set(sessionIds().map((id) => this.fileOf(id)));
+      for (const file of all) if (file.endsWith('.json') && !files.has(file)) yield* remove(join(this.folder, file));
     }
-    writePrivateJsonAtomic(join(this.folder, this.fileOf(sessionId)), JSON.stringify(images), 'unsent images');
-    const files = new Set(sessionIds().map((id) => this.fileOf(id)));
-    for (const file of readdirSync(this.folder)) if (file.endsWith('.json') && !files.has(file)) this.remove(file);
+    this.kept.set(sessionId, images);
   }
 
   /** For a deleted session. */
-  forget(sessionId: string): void {
+  forget(sessionId: string): Steps {
     this.kept.delete(sessionId);
-    this.remove(this.fileOf(sessionId));
+    return remove(join(this.folder, this.fileOf(sessionId)));
   }
 
   /** A draft as it was left, with the images that are in its text. */
@@ -64,11 +70,6 @@ export class DraftImages {
     } catch {
       return [];
     }
-  }
-
-  private remove(file: string): void {
-    const path = join(this.folder, file);
-    if (existsSync(path)) unlinkSync(path);
   }
 
   private fileOf(sessionId: string): string {

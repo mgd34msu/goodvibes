@@ -283,7 +283,7 @@ describe('mod-skills', () => {
       } catch (err) {
         userinfoErr = err instanceof Error ? err.message : String(err);
       }
-      expect(userinfoErr).toMatch(/embedded URL credentials/i);
+      expect(userinfoErr).toMatch(/has a name or a password in it/);
       expect(userinfoErr).not.toContain('bundlepass99');
       expect(userinfoErr).not.toContain(synthApiKey);
 
@@ -461,12 +461,12 @@ describe('mod-skills', () => {
 
       const deniedList = await listTool({}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' });
       expect(deniedList.isError).toBe(true);
-      expect(deniedList.output).toMatch(/Refused skills_list/);
+      expect(deniedList.output).toMatch(/led by messages from a channel/);
       expect(deniedList.output).not.toContain('owner-private-playbook');
 
       const deniedRead = await readTool({ id: skill.id }, { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' });
       expect(deniedRead.isError).toBe(true);
-      expect(deniedRead.output).toMatch(/Refused skills_read/);
+      expect(deniedRead.output).toMatch(/led by messages from a channel/);
       expect(deniedRead.output).not.toContain('OWNER_PRIVATE_PLAYBOOK_BODY_R29');
 
       // Positive control: owner session succeeds
@@ -762,21 +762,21 @@ describe('mod-skills', () => {
           sha256: 'deadbeef',
           sourceUrl: 'javascript:alert(1)',
         }),
-      ).rejects.toThrow(/unsupported URL scheme/i);
+      ).rejects.toThrow(/has to begin with https/);
       await expect(
         rpcs.get('skills.bundles.record')!({
           name: 'bad-file',
           sha256: 'deadbeef',
           sourceUrl: 'file:///etc/passwd',
         }),
-      ).rejects.toThrow(/unsupported URL scheme/i);
+      ).rejects.toThrow(/has to begin with https/);
       await expect(
         rpcs.get('skills.bundles.record')!({
           name: 'bad-userinfo',
           sha256: 'deadbeef',
           sourceUrl: userinfoBundleUrl.toString(),
         }),
-      ).rejects.toThrow(/embedded URL credentials/i);
+      ).rejects.toThrow(/has a name or a password in it/);
 
       const good = (await rpcs.get('skills.bundles.record')!({
         name: 'good-bundle',

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
+import { chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, ledFromChannel, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -38,6 +38,8 @@ export interface HomeAssistantTaintLedgerPort {
 export interface HomeAssistantSecretStorePort {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
+  /** Also of one whose value can't be read from where it is kept. */
+  has?(key: string): boolean;
   setAll(changes: SecretChanges): void;
 }
 
@@ -64,7 +66,10 @@ const NO_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address wi
 
 const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
 
-const NOT_LOOKED_UP = 'The token for Home Assistant points to an entry in a password manager, and that entry could not be read.';
+const NOT_LOOKED_UP = {
+  token: 'The token for Home Assistant points to an entry in a password manager, and that entry could not be read.',
+  url: 'The address of Home Assistant points to an entry in a password manager, and that entry could not be read.',
+};
 
 /** Nobody entered where Home Assistant is, or the token for it. */
 class NotConfiguredError extends Error {
@@ -310,6 +315,11 @@ const RESERVED_HA_CORE_EVENTS = new Set([
 ]);
 
 function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHostname?: boolean | undefined }): string {
+  const typed = URL.canParse(raw.trim()) ? new URL(raw.trim()) : undefined;
+  if (!typed || !/^https?:$/.test(typed.protocol) || typed.search || typed.hash) {
+    throw new Error('That is no address of Home Assistant. Write it like http://homeassistant.local:8123.');
+  }
+  if (typed.username || typed.password) throw new Error("The address of Home Assistant can't have a user name or password in it.");
   const safe = assertSafeServiceBaseUrl(raw, 'Home Assistant URL');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
@@ -336,7 +346,7 @@ function validateHaToken(raw: string): string {
 function validateResolvedHaToken(raw: string): string {
   const trimmed = validateHaToken(raw);
   if (UNRESOLVED_TOKEN_REF_RE.test(trimmed)) {
-    throw new Error(NOT_LOOKED_UP);
+    throw new Error(NOT_LOOKED_UP.token);
   }
   return trimmed;
 }
@@ -361,6 +371,17 @@ async function refusalOf(resp: Response): Promise<Error> {
   return new Error(resp.status === 401
     ? 'Home Assistant does not accept the access token. Enter a new one.'
     : `Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
+}
+
+/** Home Assistant has a page for every address below that of a dashboard, so it answers there with a web page instead of refusing. */
+async function assertIsNoPage(resp: Response, { origin, pathname }: URL): Promise<void> {
+  const isPage = resp.ok && /^text\/html\b/i.test(resp.headers.get('content-type') ?? '');
+  const isBelowPage = pathname !== '/' && (isPage || resp.status === 405);
+  if (!isPage && !isBelowPage) return;
+  await resp.body?.cancel().catch(() => {});
+  throw new Error(isBelowPage
+    ? `The address of Home Assistant leads to one of its pages. Enter ${origin} instead.`
+    : `A web page answered at ${origin}, not Home Assistant. Check the address.`);
 }
 
 /** What the rooms template gives: each room's name with the entity_ids in it. */
@@ -523,7 +544,7 @@ export class HomeAssistantClient {
       || ((domain === 'homeassistant' || INDIRECT_HA_ENTITY_DOMAINS.has(domain)) && (service === 'reload' || service.startsWith('reload_')))
     ) {
       throw new Error(
-        `Refused dangerous Home Assistant service "${key}": actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked`,
+        `GoodVibes doesn't use "${key}" of Home Assistant: actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked.`,
       );
     }
     const isPhysicalSecurityCall =
@@ -533,7 +554,7 @@ export class HomeAssistantClient {
       || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data));
     if (isPhysicalSecurityCall && ownerConfirmedPhysicalSecurity !== true) {
       throw new Error(
-        `Refused Home Assistant physical-security/indirect-actuation service "${key}": requires explicit owner confirmation or allowlist entry`,
+        `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once you confirm it.`,
       );
     }
   }
@@ -543,7 +564,7 @@ export class HomeAssistantClient {
     if (allowed?.includes(eventType)) return;
     if (RESERVED_HA_CORE_EVENTS.has(eventType) || eventType.startsWith('homeassistant_')) {
       throw new Error(
-        `Refused reserved Home Assistant core bus event "${eventType}": internal event injection is blocked unless explicitly allowlisted`,
+        `"${eventType}" is an event that only Home Assistant itself may send.`,
       );
     }
   }
@@ -578,7 +599,7 @@ export class HomeAssistantClient {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
     const unresolvedRe = kind === 'token' ? UNRESOLVED_TOKEN_REF_RE : UNRESOLVED_URL_REF_RE;
-    const errMsg = kind === 'token' ? NOT_LOOKED_UP : 'The address of Home Assistant points to an entry in a password manager, and that entry could not be read.';
+    const errMsg = NOT_LOOKED_UP[kind];
     // Never dereference internal vault URIs (secret://, goodvibes://) or env:/file: references.
     if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) {
       throw new Error(errMsg);
@@ -609,6 +630,7 @@ export class HomeAssistantClient {
     }
     const rawSync = this.options?.secretStore?.get(key)?.trim();
     if (rawSync) return this.resolveExternalRefAsync(rawSync, kind);
+    if (this.options?.secretStore?.has?.(key)) throw new Error(NOT_LOOKED_UP[kind]);
     return undefined;
   }
 
@@ -774,6 +796,7 @@ export class HomeAssistantClient {
         const to = location ? URL.parse(location, targetUrl.href) : null;
         throw new Error(`The address of Home Assistant leads on to ${to ? firstChars(to.origin + to.pathname, MAX_ADDRESS_CHARS) : 'another one'} (HTTP ${resp.status}). It is not followed, for the access token would go there too. Enter the address it has now.`);
       }
+      await assertIsNoPage(resp, dest.url);
       return resp;
     }
     const resp = await send((within) => this.fetchImpl(targetUrl.toString(), {
@@ -784,6 +807,7 @@ export class HomeAssistantClient {
       ...(init.body !== undefined ? { body: init.body } : {}),
     }));
     this.assertRequestActive(signal, gen);
+    await assertIsNoPage(resp, dest.url);
     return resp;
   }
 
@@ -1095,39 +1119,11 @@ export function createHomeAssistantModule(
       const gen = generation;
       getClient(gen);
       const activeClient = (): HomeAssistantClient => getClient(gen);
-      const hasSessionVerifier = (): boolean =>
-        options?.isKnownSession !== undefined || activeClient().hasSessionsTable();
-      const isVerifiedSession = (sid: string): boolean => {
-        if (options?.isKnownSession) {
-          return Boolean(options.isKnownSession(sid));
-        }
-        if (activeClient().hasSessionsTable()) {
-          return activeClient().isKnownSessionInDb(sid);
-        }
-        return false;
-      };
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access private owner Home Assistant.`,
-          );
-        }
-        if (effectiveSessionId && hasSessionVerifier() && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const YOUR_HOME = 'your Home Assistant';
+      const chats = chatsOf({
+        ...options,
+        isKnownSession: options?.isKnownSession ?? ((id) => !activeClient().hasSessionsTable() || activeClient().isKnownSessionInDb(id)),
+      }, YOUR_HOME);
       ctx.registerRpc({
         method: 'ha.configure',
         riskClass: 'admin',
@@ -1138,7 +1134,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('ha.configure', p.sessionId);
+          chats.ofCall(p.sessionId);
           activeClient().configure(p.baseUrl, p.token);
           return { ok: true };
         },
@@ -1149,7 +1145,7 @@ export function createHomeAssistantModule(
         description: 'List Home Assistant entity states, and tell whether its address and token were entered at all',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.states', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           try {
             return { states: await activeClient().listStates(sid), isConfigured: true };
           } catch (err) {
@@ -1164,7 +1160,7 @@ export function createHomeAssistantModule(
         description: 'Tell which room each Home Assistant entity is in, which takes the token of an administrator there',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.rooms', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           return { rooms: Object.fromEntries(await activeClient().listRooms(sid)) };
         },
       });
@@ -1174,7 +1170,7 @@ export function createHomeAssistantModule(
         description: 'Fetch a single Home Assistant entity state by entity_id',
         inputSchema: z.object({ entityId: z.string().min(1).max(128), sessionId: z.string().trim().min(1).max(256).optional() }),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.getState', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return { state: await activeClient().getState(p.entityId, sid) };
         },
       });
@@ -1184,7 +1180,7 @@ export function createHomeAssistantModule(
         description: 'List available Home Assistant domains and services',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.listServices', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           return { services: await activeClient().listServices(sid) };
         },
       });
@@ -1201,7 +1197,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('ha.callService', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return {
             result: await activeClient().callService(
               p.domain,
@@ -1227,7 +1223,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.fireEvent', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return { result: await activeClient().fireEvent(p.eventType, p.eventData ?? {}, sid) };
         },
       });
@@ -1243,10 +1239,7 @@ export function createHomeAssistantModule(
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return {
-              output: 'Refused ha_list_states: non-owner / peer-exposed session cannot access owner Home Assistant.',
-              isError: true,
-            };
+            return { output: ledFromChannel(YOUR_HOME), isError: true };
           }
           const [states, rooms] = await Promise.all([
             active.listStates(toolCtx.sessionId),
@@ -1273,10 +1266,7 @@ export function createHomeAssistantModule(
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return {
-              output: 'Refused ha_call_service: non-owner / peer-exposed session cannot control owner Home Assistant.',
-              isError: true,
-            };
+            return { output: ledFromChannel(YOUR_HOME), isError: true };
           }
           const p = i as { domain: string; service: string; data?: Record<string, unknown>; returnResponse?: boolean };
           // LLM tool calls can never self-confirm physical-security actuation; only explicit allowlist or owner RPC can.

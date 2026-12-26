@@ -5,7 +5,7 @@ import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
-import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { callsForLandlock, LANDLOCK_HAS_SOCKETS, PERL } from './mounts.ts';
 import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
@@ -45,7 +45,7 @@ export const PERL_LANDLOCK = String.raw`# ${HELPER}
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $scope, $has_right, $start) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = split / /, $_, 2;
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
@@ -61,6 +61,8 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'names') { $names = $value }
   elsif ($kind eq 'taken') { $taken = $value }
   elsif ($kind eq 'databases') { $databases = $value }
+  elsif ($kind eq 'cover') { $cover = $value }
+  elsif ($kind eq 'covered') { $covered{$value} = 1 }
   elsif ($kind eq 'cwd') { $start = $value }
   elsif ($kind eq 'tmux') { $ENV{TMUX_TMPDIR} = $tmux = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
@@ -163,6 +165,8 @@ $SIG{IO} = 'IGNORE';
     $elsewhere = join '|', 'dev/(?:null|u?random|zero|tty)\z', map { "$_/" } grep { $all !~ m{\n/(?:$_)(?:/|\n)} } qw(usr etc lib lib64 bin sbin opt nix sys);
     $elsewhere = qr{\A/(?:$elsewhere)};
     $all = join '|', map { quotemeta((split m{/}, $_)[-1] // '') } split /\n/, $all;
+    # And what Git calls the settings of the person.
+    $all .= '|\.gitconfig|git/config' if %covered;
     $folder_name = qr{(?:\A|/)(?:\.|\.\.|$all)/*\z};
     syswrite $said, 'x';
   }
@@ -619,6 +623,7 @@ sub copy_of {
 sub settings_at {
   my ($open, $changes) = @_;
   my $real = readlink("/proc/self/fd/$open") // return;
+  return $cover if !$changes && $covered{$real};
   my $f = $real =~ s{/config\z}{} && $folder_at{$real};
   return unless $f && $f->{copy} && ($changes || $f->{copy}{is_used});
   return (copy_of($f))[1] . '/config';
@@ -1405,10 +1410,11 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * name of the command's own, or nothing. `project`: the one that is `held` lies in the project, so that the command can change
  * its permissions. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
  * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
- * that can be connected to all the same, also when they come later.
+ * that can be connected to all the same, also when they come later. `covered`: a closed file with the person's settings for
+ * Git. A program that reads it gets `cover` instead.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'cwd' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
+  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
   value: string,
 ];
 
@@ -1437,7 +1443,6 @@ export function onlySearches(argv: readonly string[]): boolean {
   return !MAKES_SOMETHING.test(plain) && plain.split(/\|\|?|&&?|[;\n]/).every((part) => part.trim() === '' || SEARCHES.test(part));
 }
 
-const PERL = '/usr/bin/perl';
 /** Linux takes no single argument of 128 KiB or more. */
 const PART_BYTES = 100 * 1024;
 

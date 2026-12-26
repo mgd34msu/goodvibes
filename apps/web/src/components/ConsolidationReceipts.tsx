@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { Check, Sparkles, Trash2, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { reachOfMemory } from '../lib/memory-words.ts';
 import { countOf, isRead, useListReading, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -10,6 +11,7 @@ import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
 const TEXT_CHARS = 400;
+const KINDS = { duplicate: 'the same twice', contradiction: 'do not agree', stale: 'old or unused' } as const;
 
 interface Memory {
   readonly title: string;
@@ -115,7 +117,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
     <div className="gv-card" style={{ padding: 8 }}>
       <div className="gv-row-between">
         <strong>{of}: {memory.title}</strong>
-        <span className="gv-pill">{memory.scope}</span>
+        <span className="gv-pill">{reachOfMemory(memory.scope)}</span>
       </div>
       <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={memory.content} chars={TEXT_CHARS} /></div>
     </div>
@@ -138,7 +140,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
               <div key={proposal.id} className="gv-dest-stack" style={{ fontSize: 12, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
                 <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                   <span style={{ minWidth: 0 }}>
-                    <span className="gv-pill">{proposal.kind}</span> {proposal.summary}
+                    <span className="gv-pill">{KINDS[proposal.kind]}</span> {proposal.summary}
                   </span>
                   <div className="gv-row">
                     {proposal.secondaryId && (
@@ -180,7 +182,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
           {receipts.items.map((receipt) => (
             <div key={receipt.id} className="gv-row-between" style={{ flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
               <span>
-                <strong>{receipt.scope}</strong> · looked through {receipt.scanned} · merged {receipt.merged} · archived {receipt.archived} · {receipt.proposalsCreated} to decide
+                {receipt.scope !== 'all' && <>{reachOfMemory(receipt.scope)} · </>}looked through {receipt.scanned} · merged {receipt.merged} · archived {receipt.archived} · {receipt.proposalsCreated} to decide
                 {receipt.compared !== undefined && ` · ${comparedText(receipt)}`}
               </span>
               <span className="gv-muted">{new Date(receipt.createdAt).toLocaleString()}</span>

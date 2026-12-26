@@ -22,51 +22,39 @@ export function machineName(svc: ClusterService, nodeId: string): string {
     ?? nodeId;
 }
 
-interface Asked {
-  readonly answer?: unknown;
-  /** It is linked, but has not answered in time. */
-  readonly isSilent?: boolean;
-}
-
 interface Question {
   readonly nodeId: string;
-  readonly settle: (asked: Asked) => void;
-  /** That machine has said that it has the question. */
-  isHeard: boolean;
-  /** Something has come from it meanwhile. */
+  readonly settle: (answer?: unknown) => void;
+  /** Something has come from that machine since the question was sent. */
   isThere: boolean;
 }
 
-/** How often a machine that is there may leave out that it has a question, before it counts as one that knows no such. */
-const MAX_UNHEARD = 2;
-
 export class MeshAsker {
   private readonly asked = new Map<string, Question>();
+  private readonly answering = new Set<string>();
 
   constructor(private readonly mesh: MeshSender, private readonly askKind: string, private readonly answerKind: string) {}
 
   /** What the machine answers; undefined when it says nothing in time. */
-  async ask(nodeId: string, about: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown> {
-    return (await this.askOnce(nodeId, about, signal)).answer;
+  ask(nodeId: string, about: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown> {
+    return this.put(nodeId, about, signal, (question) => question.settle());
   }
 
   /**
-   * The same for something that takes the machine as long as it takes: no answer only when its link is lost, or when it
-   * runs an earlier version, which does not know the question (`isUnknown`).
+   * The same for something that takes the machine as long as it takes, also when it is busy: no answer only when its link
+   * is lost, or when it does not know such a question.
    */
-  async askPatiently(nodeId: string, about: Readonly<Record<string, unknown>>): Promise<{ readonly answer?: unknown; readonly isUnknown?: true }> {
-    for (let unheard = 0; unheard < MAX_UNHEARD;) {
-      const { answer, isSilent, question } = await this.askOnce(nodeId, about);
-      if (!isSilent) return { answer };
-      if (question?.isHeard) unheard = 0;
-      else if (question?.isThere) unheard += 1;
-    }
-    return { isUnknown: true };
-  }
-
-  /** Says at once that a question has come: its answer may take long. */
-  hear(nodeId: string, askId: string): void {
-    this.answer(nodeId, askId, { isHeard: true });
+  askPatiently(
+    nodeId: string,
+    about: Readonly<Record<string, unknown>>,
+    { signal, knowsIt }: { readonly signal?: AbortSignal | undefined; readonly knowsIt: () => boolean },
+  ): Promise<unknown> {
+    return this.put(nodeId, about, signal, (question, send) => {
+      if (!question.isThere) return;
+      if (!knowsIt()) return question.settle();
+      question.isThere = false;
+      send();
+    });
   }
 
   answer(nodeId: string, askId: string, answer: Readonly<Record<string, unknown>>): void {
@@ -77,6 +65,18 @@ export class MeshAsker {
     }
   }
 
+  /** The same for an answer that may take long: the question may come again until then. */
+  async answerWith(nodeId: string, askId: string, find: () => Promise<Readonly<Record<string, unknown>>>): Promise<void> {
+    const key = `${nodeId}\0${askId}`;
+    if (this.answering.has(key)) return;
+    this.answering.add(key);
+    try {
+      this.answer(nodeId, askId, await find());
+    } finally {
+      this.answering.delete(key);
+    }
+  }
+
   /** Something has come from these machines, or on the way from them. */
   heardOf(isMeant: (nodeId: string) => boolean): void {
     for (const question of this.asked.values()) if (isMeant(question.nodeId)) question.isThere = true;
@@ -84,43 +84,52 @@ export class MeshAsker {
 
   receive(env: MeshEnvelope): void {
     if (env.kind !== this.answerKind || !env.payload || typeof env.payload !== 'object') return;
-    const { askId, isHeard } = env.payload as { readonly askId?: unknown; readonly isHeard?: unknown };
+    const { askId } = env.payload as { readonly askId?: unknown };
     const question = typeof askId === 'string' ? this.asked.get(askId) : undefined;
-    if (question?.nodeId !== env.senderId) return;
-    if (isHeard === true) question.isHeard = true;
-    else question.settle({ answer: env.payload });
+    if (question?.nodeId === env.senderId) question.settle(env.payload);
   }
 
   /** That machine will not answer any more. */
   lost(nodeId: string): void {
-    for (const asked of [...this.asked.values()]) if (asked.nodeId === nodeId) asked.settle({});
+    for (const asked of [...this.asked.values()]) if (asked.nodeId === nodeId) asked.settle();
   }
 
   dispose(): void {
-    for (const asked of [...this.asked.values()]) asked.settle({});
+    for (const asked of [...this.asked.values()]) asked.settle();
   }
 
-  private askOnce(nodeId: string, about: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<Asked & { readonly question?: Question }> {
-    if (signal?.aborted) return Promise.resolve({});
+  private put(
+    nodeId: string,
+    about: Readonly<Record<string, unknown>>,
+    signal: AbortSignal | undefined,
+    noAnswerYet: (question: Question, send: () => void) => void,
+  ): Promise<unknown> {
+    if (signal?.aborted) return Promise.resolve(undefined);
     const askId = randomUUID();
     return new Promise((resolve) => {
-      const settle = (asked: Asked): void => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', giveUp);
-        this.asked.delete(askId);
-        resolve({ ...asked, question });
+      const giveUp = (): void => question.settle();
+      const question: Question = {
+        nodeId,
+        settle: (answer) => {
+          clearInterval(timer);
+          signal?.removeEventListener('abort', giveUp);
+          this.asked.delete(askId);
+          resolve(answer);
+        },
+        isThere: false,
       };
-      const question: Question = { nodeId, settle, isHeard: false, isThere: false };
-      const giveUp = (): void => settle({});
-      const timer = setTimeout(() => settle({ isSilent: true }), ANSWER_MS);
+      const send = (): void => {
+        try {
+          this.mesh.sendEnvelope(this.askKind, { ...about, askId }, nodeId);
+        } catch {
+          giveUp();
+        }
+      };
+      const timer = setInterval(() => noAnswerYet(question, send), ANSWER_MS);
       unrefTimer(timer);
       signal?.addEventListener('abort', giveUp, { once: true });
       this.asked.set(askId, question);
-      try {
-        this.mesh.sendEnvelope(this.askKind, { ...about, askId }, nodeId);
-      } catch {
-        giveUp();
-      }
+      send();
     });
   }
 }

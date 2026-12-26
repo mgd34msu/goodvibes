@@ -116,6 +116,7 @@ export function withAccount(plain: AgentDriver, { accounts, create }: AccountDri
       : {}),
     ...(plain.recordFolders ? { recordFolders: () => asSetNow().recordFolders!() } : {}),
     ...(plain.openConversations ? { openConversations: async (options) => (await asSet(options)).openConversations!(options) } : {}),
+    ...(plain.mayHaveAdded ? { mayHaveAdded: async (question) => (await asSet(question)).mayHaveAdded!(question) } : {}),
     ...(plain.signInMethods
       ? {
           signInMethods: async (account?: ProgramAccount) => unlessUnavailable(

@@ -5,9 +5,9 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, begunMention, completeMention, scopeText, unofferedApprovalText } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
-import { setSessionModel } from '../program-models.ts';
+import { programOf, setSessionModel } from '../program-models.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
@@ -20,6 +20,7 @@ import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './composi
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
+import { insertMention, moveInFiles, pickFile } from './file-search.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -46,8 +47,9 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
 } from './modals.ts';
-import type { FullTable } from './cell-grid.ts';
+import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
+import { shownContextUse } from './context-use.ts';
 import { searchMessages, shownSessions } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
@@ -176,21 +178,65 @@ async function showSession(tui: TuiSessionState, actions: TuiSessionActions, ses
   actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
 }
 
+/** Do what a row under the failed reply says. */
+function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
+  tui.workTreeFocus.leaveFocus();
+  tui.onePress.spend();
+  if (way === 'retry') {
+    // The rows go at once, so that nothing is tried twice.
+    tui.retriedReply = replyId;
+    void actions.executeSlashLine('/retry').catch((err) => {
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('The message could not be sent again', err));
+    }).finally(() => {
+      if (tui.retriedReply === replyId) tui.retriedReply = undefined;
+      if (!tui.closed) actions.renderNow();
+    });
+    return;
+  }
+  const open = (...what: Parameters<typeof actions.openWorkspaceModal>): void => {
+    void actions.openWorkspaceModal(...what).catch((err) => {
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
+    });
+  };
+  const session = getActiveSession(tui);
+  const program = programOf(session);
+  const programName = program?.acpAgentId ?? program?.driverId;
+  const model = session.model ?? shownContextUse(tui)?.model;
+  const provider = model?.includes('/') ? model.split('/', 1)[0] : undefined;
+  if (way === 'model') open('model');
+  else if (way === 'permissions') open('permissions');
+  else if (way === 'sign-in' && program) open('providers', { initialQuery: programName, initialTab: 'subscriptions', signInTo: program });
+  else if (way === 'sign-in') open('providers', { initialQuery: provider, autoConfigure: true });
+  else if (program) open('program-accounts', { initialQuery: programName });
+  else open('providers', { initialQuery: provider, opensConnection: true });
+}
+
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
 function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
   const named = (blk: PaintedWorkTreeBlock): string =>
     (blk.table ? 'the whole table' : blk.code ? 'all of the code' : `"${blk.rawContent.split('\n')[0] ?? ''}"`);
+  /** A full disk, for example, is said and ends nothing. */
+  const onDisk = (what: string, write: () => void): void => {
+    try {
+      write();
+    } catch (err) {
+      actions.setTransientStatus(`${what} could not be saved: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
   if (action.bookmarkBlock) {
     const blk = action.bookmarkBlock;
-    const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
-    if (res.bookmarked) withBlockText(tui, blk, (text) => { tui.bookmarks.saveToFile(text, 'txt', blk.id); });
-    actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
+    onDisk('The bookmark', () => {
+      const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
+      actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
+      if (!res.bookmarked) return;
+      withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', blk.id); }));
+    });
   } else if (action.saveBlock) {
     const blk = action.saveBlock;
-    withBlockText(tui, blk, (text) => {
+    withBlockText(tui, blk, (text) => onDisk('It', () => {
       const outPath = tui.bookmarks.saveToFile(text, blk.table ? 'md' : 'txt');
       actions.setTransientStatus(`Saved ${named(blk)} to ${outPath}`);
-    });
+    }));
   } else if (action.copyBlock) {
     const blk = action.copyBlock;
     withBlockText(tui, blk, (text) => {
@@ -202,6 +248,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     void showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
+  } else if (action.takeWay) {
+    takeWay(tui, actions, action.takeWay);
   } else if (action.openProcessId) {
     actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else if (action.openServer) {
@@ -243,6 +291,9 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   } else if (block.table && shown?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
     runTreeAction(tui, actions, { handled: true, openTable: block.table });
+  } else if (block.offers) {
+    const { from, to } = textColumns(shown ?? []);
+    if (col >= from && col < to) runTreeAction(tui, actions, { handled: true, takeWay: block.offers });
   } else if (block.code || (block.moreRow !== undefined && treeRowAt(tui, historyRow) === block.moreRow)) {
     // These rows say what they do, so the first click does it.
     runTreeAction(tui, actions, tui.workTreeFocus.toggleRest(block));
@@ -521,7 +572,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
                       })
                       .catch((err) => {
                         if (tui.closed || tui.hostGen !== hostGen) return;
-                        actions.setTransientStatus(`The model stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+                        actions.setTransientStatus(whyNotDone('The model stays as it was', err));
                       });
                   }
                 } else {
@@ -709,7 +760,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const sel = Number.isFinite(idx) ? activeSlash?.items[idx] : undefined;
         if (sel) {
           if (sel.command.startsWith('@')) {
-            tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
+            insertMention(tui, sel.command.slice(1));
             actions.renderNow();
           } else if (PARAMETERIZED_SLASH_COMMANDS.has(sel.command)) {
             tui.composer.setValue(`/${sel.command} `);
@@ -802,7 +853,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             actions.setTransientStatus(key === 'n' ? 'Denied' : approvedText(res?.scope));
           }).catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus(`Your answer didn't arrive: ${err instanceof Error ? err.message : String(err)}`);
+            actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
           }).finally(() => {
             if (tui.hostGen === hostGen) {
               tui.resolvingApprovalIds.delete(pendingApproval.id);
@@ -822,7 +873,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       if (fHit) {
         const safeOpenModal = (kind: Parameters<typeof actions.openWorkspaceModal>[0]): void => {
           void actions.openWorkspaceModal(kind).catch((err) => {
-            if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
           });
         };
         if (fHit.id === 'autonomy') safeOpenModal('autonomy');
@@ -832,7 +883,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         else if (fHit.id === 'model') safeOpenModal('model');
         else if (fHit.id === 'palette') {
           void actions.openCommandPalette().catch((err) => {
-            if (!tui.closed) actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed) actions.setTransientStatus(whyNotDone("That didn't work", err));
           });
         }
         else if (fHit.id === 'fleet') { tui.fleetPaneOpen = !tui.fleetPaneOpen; actions.renderNow(); }
@@ -1233,7 +1284,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     const waiting = shownWaiting(tui)?.stops;
     if (waiting?.key.key === 'esc') {
-      waiting.run();
+      const said = waiting.run();
+      if (said) actions.setTransientStatus(said);
       return;
     }
     const suggestion = offeredNextMessage(tui);
@@ -1274,11 +1326,11 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     return;
   }
   if (resolvedAction === 'palette.open') {
-    void actions.openCommandPalette().catch((err) => actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`));
+    void actions.openCommandPalette().catch((err) => actions.setTransientStatus(whyNotDone("That didn't work", err)));
     return;
   }
   if (resolvedAction === 'history.search') {
-    void actions.openHistorySearch().catch((err) => actions.setTransientStatus(`What you wrote before could not be read: ${err instanceof Error ? err.message : String(err)}`));
+    void actions.openHistorySearch().catch((err) => actions.setTransientStatus(whyNotDone('What you wrote before could not be read', err)));
     return;
   }
   if (resolvedAction === 'transcript.search') {
@@ -1297,7 +1349,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   }
   const safeOpenWorkspace = (kind: Parameters<typeof actions.openWorkspaceModal>[0]): void => {
     void actions.openWorkspaceModal(kind).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
   };
   if (resolvedAction === 'modal.models') { safeOpenWorkspace('model'); return; }
@@ -1308,7 +1360,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (resolvedAction === 'modal.setup') { safeOpenWorkspace('setup'); return; }
   if (resolvedAction === 'blocks.actions' && tui.composer.isEmpty()) {
     void actions.openBlockActionsModal().catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone("That didn't work", err));
     });
     return;
   }
@@ -1472,7 +1524,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       actions.setTransientStatus(exactChar === 'n' ? 'Denied' : approvedText(res?.scope));
     }).catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      actions.setTransientStatus(`Your answer didn't arrive: ${err instanceof Error ? err.message : String(err)}`);
+      actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
     }).finally(() => {
       if (tui.hostGen === hostGen) {
         tui.resolvingApprovalIds.delete(pendingApproval.id);
@@ -1505,7 +1557,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
 
   // Live floating slash-command autocomplete navigation (Up/Down/Tab/Enter)
   const activeSlash = getActiveSlashCompletions(tui);
-  if (activeSlash && activeSlash.items.length > 0) {
+  const isOfFiles = activeSlash?.items[0]?.command.startsWith('@') === true;
+  if (isOfFiles && (ev.name === 'up' || ev.name === 'down')) {
+    moveInFiles(tui, ev.name === 'up' ? -1 : 1, actions);
+    return;
+  }
+  if (!isBurstBatch && (ev.name === 'tab' || (ev.name === 'return' && !ev.shift && !ev.alt)) && pickFile(tui, ev.name, actions)) return;
+  if (activeSlash && activeSlash.items.length > 0 && !isOfFiles) {
     if (ev.name === 'up') {
       tui.slashCompletionIndex = (activeSlash.selectedIndex - 1 + activeSlash.items.length) % activeSlash.items.length;
       tui.slashSelectionMoved = true;
@@ -1521,12 +1579,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (ev.name === 'tab') {
       const sel = activeSlash.items[activeSlash.selectedIndex];
       if (sel) {
-        if (sel.command.startsWith('@')) {
-          tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
-        } else {
-          const suffix = PARAMETERIZED_SLASH_COMMANDS.has(sel.command) ? ' ' : '';
-          tui.composer.setValue(`/${sel.command}${suffix}`);
-        }
+        const suffix = PARAMETERIZED_SLASH_COMMANDS.has(sel.command) ? ' ' : '';
+        tui.composer.setValue(`/${sel.command}${suffix}`);
         actions.renderNow();
       }
       return;
@@ -1534,23 +1588,6 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (ev.name === 'return' && !ev.shift && !ev.alt) {
       const typed = tui.composer.getDisplayText().trim();
       const sel = activeSlash.items[activeSlash.selectedIndex];
-      if (sel && sel.command.startsWith('@')) {
-        const curText = tui.composer.getDisplayText();
-        const typedName = begunMention(curText) ?? '';
-        const userExplicitlyPicked = activeSlash.selectedIndex > 0 || tui.slashSelectionMoved;
-        if (
-          !userExplicitlyPicked
-          && typedName.length > 0
-          && !typedName.endsWith('/')
-          && activeSlash.items.some((it) => it.command === `@${typedName}`)
-        ) {
-          actions.submitComposer();
-          return;
-        }
-        tui.composer.setValue(completeMention(curText, sel.command.slice(1)));
-        actions.renderNow();
-        return;
-      }
       const typedName = typed.startsWith('/') ? typed.slice(1).toLowerCase() : '';
       const exactBuiltin = typedName.length > 0 && tui.slashMap.has(typedName);
       const exactPlugin = typedName.length > 0
@@ -1674,7 +1711,7 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
-      actions.resyncActiveSession('This chat went back to an earlier message');
+      actions.resyncActiveSession(tui.retriedReply ? undefined : 'This chat went back to an earlier message');
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -1716,7 +1753,7 @@ export function handleDaemonEvent(
         actions.renderNow();
       }
     }
-    forgetDraft(tui, deletedId);
+    void forgetDraft(tui, deletedId);
     return;
   }
 

@@ -305,14 +305,14 @@ describe('forge-bitbucket', () => {
       { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_clean' },
     );
     expect(prsMismatch.isError).toBe(true);
-    expect(prsMismatch.output).toContain('does not match caller session');
+    expect(prsMismatch.output).toContain('only act in its own name');
 
     const issuesMismatch = await issuesTool.execute(
       { workspace: 'acme', repoSlug: 'app' },
       { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_clean' },
     );
     expect(issuesMismatch.isError).toBe(true);
-    expect(issuesMismatch.output).toContain('does not match caller session');
+    expect(issuesMismatch.output).toContain('only act in its own name');
 
     // Unknown session rejected by isKnownSession
     callerSession = undefined;
@@ -321,13 +321,13 @@ describe('forge-bitbucket', () => {
       { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_unknown' },
     );
     expect(prsUnknown.isError).toBe(true);
-    expect(prsUnknown.output).toContain('unknown or closed');
+    expect(prsUnknown.output).toContain('closed or no longer exists');
 
     const issuesUnknown = await issuesTool.execute(
       { workspace: 'acme', repoSlug: 'app' },
       { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_unknown' },
     );
     expect(issuesUnknown.isError).toBe(true);
-    expect(issuesUnknown.output).toContain('unknown or closed');
+    expect(issuesUnknown.output).toContain('closed or no longer exists');
   });
 });

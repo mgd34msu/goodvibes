@@ -39,15 +39,13 @@ import { useServiceStart } from '../lib/service-start.ts';
 import { isSharePage } from '../lib/share-page.ts';
 import { isUpdating } from '../lib/update-watch.ts';
 import { useChatSearch } from '../lib/use-chat-search.ts';
+import { encodeWebAuthnStepUpAssertion, mintStepUpChallenge, whyPasskey } from '../lib/step-up-answer.ts';
 import {
-  encodeWebAuthnStepUpAssertion,
   extractStepUpPrompt,
   isStepUpRequiredError,
-  mintStepUpChallenge,
   parseStepUpChallenge,
   PASSKEY_NOT_USED,
   resolveStepUpRpcBinding,
-  whyPasskey,
   type StepUpChallengeData,
   type StepUpChallengePrompt,
   type StepUpRpcClient,
@@ -1168,14 +1166,15 @@ export function ConnectionGate(props: {
               )}
             </div>
             <div className="gv-row" style={{ gap: 6 }}>
-              {!bootDiagnostics?.daemonAlive && (
-                <button type="button" className="gv-btn" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('start_local_daemon')}>
+              {bootDiagnostics?.daemonAlive ? (
+                <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('restart_local_daemon')}>
+                  <Play size={13} /> {restartingDaemon ? 'Restarting…' : 'Restart the Service'}
+                </button>
+              ) : (
+                <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('start_local_daemon')}>
                   <Play size={13} /> {startingDaemon ? 'Starting…' : 'Start the Service'}
                 </button>
               )}
-              <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('restart_local_daemon')}>
-                <Play size={13} /> {restartingDaemon ? 'Restarting…' : 'Restart the Service'}
-              </button>
             </div>
           </div>
           {recoveryError && <div role="alert" style={{ fontSize: 12 }}><strong>Last error:</strong> {recoveryError}</div>}

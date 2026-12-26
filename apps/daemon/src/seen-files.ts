@@ -7,14 +7,16 @@
 import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { copyFile, link, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { MAX_ATTACHMENT_BASE64_CHARS, type AttachmentRecord } from '@goodvibes/contracts';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import type { ReadImage } from '@goodvibes/tools-core';
 import { attachmentFilesDir } from './attachment-files.ts';
 
-const PREFIX = 'seen-';
+/** Before the hash, in the folder of a conversation. */
+export const SEEN_PREFIX = 'seen-';
 
 const contentsDir = (dataDir: string): string => join(dataDir, 'attachments', 'seen');
-const ownPath = (dataDir: string, sessionId: string, hash: string): string => join(attachmentFilesDir(dataDir, sessionId), `${PREFIX}${hash}`);
+const ownPath = (dataDir: string, sessionId: string, hash: string): string => join(attachmentFilesDir(dataDir, sessionId), `${SEEN_PREFIX}${hash}`);
 
 /** The hashes of what is in memory, as a summary keeps the whole conversation anew. */
 const hashes = new WeakMap<ReadImage, string>();
@@ -45,6 +47,15 @@ export function keepSeenFile(dataDir: string, sessionId: string, file: ReadImage
     console.error(`[goodvibes-daemon] A picture or PDF of session ${sessionId} could not be kept: ${err instanceof Error ? err.message : String(err)}`);
   }
   return hash;
+}
+
+/** Attachments as they stand in a message. */
+export function keepLargeFiles(dataDir: string, sessionId: string, attachments: readonly AttachmentRecord[]): AttachmentRecord[] {
+  return attachments.map((attachment) => {
+    const { dataBase64, ...about } = attachment;
+    if (dataBase64 === undefined || dataBase64.length <= MAX_ATTACHMENT_BASE64_CHARS) return attachment;
+    return { ...about, storedAs: keepSeenFile(dataDir, sessionId, { mimeType: about.mimeType, dataBase64 }) };
+  });
 }
 
 function write(dataDir: string, own: string, hash: string, bytes: Uint8Array): void {
@@ -81,6 +92,15 @@ export function heldFilePath(dataDir: string, sessionId: string, hash: string): 
   return isThere(own) || linked(join(contentsDir(dataDir), hash), own) ? own : undefined;
 }
 
+/** The conversation holds this content no longer. `removeUnheldFiles` takes away what nobody else holds. */
+export function letGoOfFile(dataDir: string, sessionId: string, hash: string): void {
+  try {
+    unlinkSync(ownPath(dataDir, sessionId, hash));
+  } catch {
+    // It is gone already.
+  }
+}
+
 /** The content in Base64, unless it is gone. */
 export function readSeenFile(dataDir: string, sessionId: string, hash: string): string | undefined {
   try {
@@ -90,23 +110,33 @@ export function readSeenFile(dataDir: string, sessionId: string, hash: string): 
   }
 }
 
+async function handOn(from: string, own: string): Promise<void> {
+  await link(from, own).catch(async () => {
+    // The other one can have begun its next reply and hold it by itself already.
+    if (isThere(own)) return;
+    // Not every drive has links.
+    await copyFile(from, unfinishedPath(own));
+    await rename(unfinishedPath(own), own);
+  });
+}
+
+/** Gives a session a file that another one has; false when that one doesn't have it either. */
+export async function handOnFile(dataDir: string, fromSessionId: string, toSessionId: string, hash: string): Promise<boolean> {
+  if (heldFilePath(dataDir, toSessionId, hash) !== undefined) return true;
+  const from = seenFilePath(dataDir, fromSessionId, hash);
+  if (from === undefined) return false;
+  await handOn(from, ownPath(dataDir, toSessionId, hash));
+  return true;
+}
+
 /** Gives a copy of a session what the session has. */
 export async function linkSeenFiles(dataDir: string, fromSessionId: string, toSessionId: string): Promise<void> {
   try {
     const from = attachmentFilesDir(dataDir, fromSessionId);
-    const names = (await readdir(from)).filter((name) => name.startsWith(PREFIX));
+    const names = (await readdir(from)).filter((name) => name.startsWith(SEEN_PREFIX));
     if (names.length === 0) return;
     const to = attachmentFilesDir(dataDir, toSessionId);
-    await Promise.all(names.map(async (name) => {
-      const own = join(to, name);
-      await link(join(from, name), own).catch(async () => {
-        // The copy can have begun its next reply and hold it by itself already.
-        if (isThere(own)) return;
-        // Not every drive has links.
-        await copyFile(join(from, name), unfinishedPath(own));
-        await rename(unfinishedPath(own), own);
-      });
-    }));
+    await Promise.all(names.map((name) => handOn(join(from, name), join(to, name))));
   } catch (err) {
     console.error(`[goodvibes-daemon] The pictures and PDFs of session ${fromSessionId} could not all be kept for its copy ${toSessionId}: ${err instanceof Error ? err.message : String(err)}`);
   }

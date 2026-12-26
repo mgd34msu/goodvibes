@@ -9,7 +9,7 @@ GoodVibes v4.4.0 is an autonomous coding agent and personal assistant that runs 
 
 Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced WAL SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` / Landlock on Linux, Seatbelt on macOS).
 
-Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
+Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Linked Computers, or Cluster Mesh, or check in from Telegram, Slack, Discord, WhatsApp, or Matrix.
 
 Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), your own proxies and model servers, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings and sign-in.
 
@@ -69,14 +69,14 @@ One install ships unified surfaces backed by the same local daemon, settings, me
 | --- | --- |
 | **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 73 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
 | **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding WAL SQLite sessions, versioned migrations, WAL read worker, OS-keychain-backed encrypted secrets, unified MCP Gateway, multi-user OIDC/SSO & shared rooms, Thread Handoff v2, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE Noise-NK relay, Cloudflare Zero Trust, and Cluster Mesh. ([guide](docs/architecture.md)) |
-| **Web UI** | Shared React browser app served at `http://localhost:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, Phone Node, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
+| **Web UI** | Shared React browser app served at `http://localhost:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
 | **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
 
 Inside the TUI:
 - `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 54 built-in providers
 - `/model` — provider-first picker with live `models.dev` refresh, separated search (`providers`, `several providers`, `models`), and persisted default selection
 - `/settings` — configure Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System
-- `Ctrl+K` — Command Palette · `Shift+Tab` — cycle Autonomy · `Ctrl+O` — Fleet & Agents pane · `/hosts` — switch daemon hosts
+- `Ctrl+K` — the menu with every action · `Shift+Tab` — cycle Autonomy · `Ctrl+O` — Fleet & Agents pane · `/hosts` — switch daemon hosts
 
 ---
 
@@ -102,7 +102,7 @@ goodvibes import-v3
 goodvibes import-v3 --archive-v3
 ```
 
-You can also run the import (with the optional v3 archive toggle) under **Settings → Migration** in the Web UI or Desktop app.
+You can also run the import (with the optional v3 archive toggle) under **Settings → Import and desktop app** in the Web UI or Desktop app.
 
 - **Read-only by default & idempotent:** `goodvibes import-v3` never modifies v3 files and uses `INSERT OR IGNORE`, so it is safe to re-run. Passing `--archive-v3` moves loose legacy v3 files into `~/.goodvibes/v3/` while leaving `v4/` and all other versioned directories untouched.
 - **What transfers:** Settings, registered workspaces, companion chat & CLI sessions, memories & knowledge graphs, calendar events, permission rules, owner profile, skills, templates, bookmarks, schedules, workflows, occasions, watchers, notes, and channel profiles (16 store categories).
@@ -143,7 +143,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 ### Runs Everywhere You Work
 
 - **37 opt-in modules, MCP & QuickJS plugins:** Lazily loaded `ModuleContext` extensions with live enable/disable toggles (`/modules`), out-of-process MCP servers and unified MCP Gateway over stdio/HTTP/SSE with OAuth 2.1, SHA-256 tool schema pinning, and elicitation, plus Ed25519-signed capability bundles and virtual `@goodvibes/plugin-sdk` running inside QuickJS-WASM (`goodvibes plugin`).
-- **Chat, mobile & remote access:** Pair your phone via QR (`goodvibes pair`) with WebAuthn passkey step-up and durable Phone Node commands, connect over LAN, Tailscale, Cloudflare Zero Trust, or zero-knowledge E2EE Noise-NK relay (`goodvibes relay serve`), or chat via Telegram, Slack, Discord, Signal, WhatsApp, and Matrix.
+- **Chat, mobile & remote access:** Pair your phone via QR (`goodvibes pair`) with WebAuthn passkey step-up, let the agent ask it for a picture or its location, connect over LAN, Tailscale, Cloudflare Zero Trust, or zero-knowledge E2EE Noise-NK relay (`goodvibes relay serve`), or chat via Telegram, Slack, Discord, WhatsApp, and Matrix.
 - **Editors & scripts:** Run as an ACP agent in editors (`goodvibes acp`) or an MCP server (`goodvibes mcp serve`), or script headless runs with `goodvibes run "..." --output json` and deterministic [exit codes](docs/exit-codes.md).
 - **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`), manage multiple hosts concurrently (`MultiEnvironmentConnectionPool` / `/hosts`), or link daemons into a cryptographically authenticated Cluster Mesh.
 
@@ -164,7 +164,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 | [docs/terminal-app.md](docs/terminal-app.md) | Interactive TUI guide, workspace modals, keyboard shortcuts, Work Tree, and themes |
 | [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, your own proxies and model servers, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
 | [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, System One / Jev decision batteries, bounded shell AST walker, `never-run` rails, and exposure taint |
-| [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | Web UI loopback auto-connect, Tauri Desktop app, Multi-Host Pool, QR pairing, Noise-NK E2EE relay, WebAuthn step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node |
+| [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | Web UI loopback auto-connect, Tauri Desktop app, Multi-Host Pool, QR pairing, Noise-NK E2EE relay, WebAuthn step-up, Cloudflare Zero Trust, Tailscale, Linked Computers, and Cluster Mesh |
 | [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 37 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
 | [docs/cli-flags.md](docs/cli-flags.md) | Complete CLI subcommands, headless `goodvibes run`, and flag reference |
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |

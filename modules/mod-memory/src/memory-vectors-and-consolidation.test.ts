@@ -1036,7 +1036,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_no_proj' },
       );
       expect(noProjRes.isError).toBe(true);
-      expect(noProjRes.output).toContain('Non-owner session cannot search owner memories without a scoped project.');
+      expect(noProjRes.output).toBe('This chat is led by messages from a channel, so it can only search the memories of its project, and it has no project.');
       expect(noProjRes.output).not.toContain(globalMem.id);
       expect(noProjRes.output).not.toContain(projAMem.id);
 
@@ -1489,7 +1489,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const hitsSingleSwitch = await searchPromise;
       expect(hitsSingleSwitch).toEqual([]);
 
-      // 3. hybridSearch racing double switch (A -> B -> C): skips vector scoring cleanly without cross-space match
+      // 3. hybridSearch racing double switch (A -> B -> C): asks the provider that is in use in the end
       let enterA2!: () => void;
       const enteredA2 = new Promise<void>((r) => { enterA2 = r; });
       let relA2!: () => void;
@@ -1545,7 +1545,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       relB2();
 
       const hitsDoubleSwitch = await doubleSearchP;
-      expect(hitsDoubleSwitch).toEqual([]);
+      expect(hitsDoubleSwitch.map(({ record }) => record.id)).toEqual([rec.id]);
     } finally {
       db.close();
     }

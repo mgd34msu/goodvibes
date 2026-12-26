@@ -161,35 +161,41 @@ export function wrapLines(text: string, width: number): string[] {
     const rest = para.slice(rawLead.length);
     const words = rest.split(/\s+/);
     let line = lead;
+    let used = lead.length;
     let hasWordOnLine = false;
+    const breakLine = (): void => {
+      out.push(line);
+      line = '';
+      used = 0;
+    };
     for (const word of words) {
       if (!word) continue;
-      if (!hasWordOnLine) {
-        const prefixW = getDisplayWidth(line);
-        const avail = Math.max(1, width - prefixW);
-        if (getDisplayWidth(word) <= avail) {
-          line += word;
-          hasWordOnLine = true;
-        } else if (prefixW > 0 && getDisplayWidth(word) <= width) {
-          out.push(line);
-          line = word;
-          hasWordOnLine = true;
-        } else {
-          out.push(`${line}${truncateDisplay(word, avail)}`);
-          line = '';
-          hasWordOnLine = false;
-        }
-      } else if (getDisplayWidth(line) + 1 + getDisplayWidth(word) <= width) {
-        line += ` ${word}`;
+      const wide = getDisplayWidth(word);
+      const gap = hasWordOnLine ? 1 : 0;
+      if (used + gap + wide <= width) {
+        line += `${' '.repeat(gap)}${word}`;
+        used += gap + wide;
       } else {
-        out.push(line);
-        line = getDisplayWidth(word) <= width ? word : truncateDisplay(word, width);
-        hasWordOnLine = true;
+        if (hasWordOnLine || (used > 0 && wide <= width)) breakLine();
+        // A path or an address that is wider than a line goes on in the next one, so that it can be read whole.
+        for (const cluster of wide <= width ? [word] : segmentGraphemes(word)) {
+          const columns = wide <= width ? wide : graphemeDisplayWidth(cluster);
+          if (used > 0 && used + columns > width) breakLine();
+          line += cluster;
+          used += columns;
+        }
       }
+      hasWordOnLine = true;
     }
     if (hasWordOnLine) out.push(line);
   }
   return out.length > 0 ? out : [''];
+}
+
+/** As much of a text as `count` lines hold; the last one says when it goes on. */
+export function firstLines(text: string, width: number, count: number): string[] {
+  const lines = wrapLines(text, width);
+  return lines.length <= count ? lines : lines.slice(0, count).map((line, at) => (at === count - 1 ? `${clipText(line, width - 1)}…` : line));
 }
 
 export function scrollCountText(above: number, below: number): string {
@@ -910,6 +916,7 @@ export function buildComposerPopupLayer(opts: {
   readonly anchorY: number; // row directly above composer top cap
   readonly maxRows?: number | undefined;
   readonly title?: string | undefined;
+  readonly count: string;
   readonly hint?: string | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
   readonly isLight?: boolean | undefined;
@@ -940,8 +947,8 @@ export function buildComposerPopupLayer(opts: {
   if (showHeader && opts.title) {
     let hx = canvas.gradFg(3, 1, '✦', t.brand, t.brandEnd);
     hx = canvas.put(hx + 1, 1, opts.title, { fg: t.accent, bold: true });
-    canvas.put(hx + 2, 1, `${opts.rows.length}`, { fg: t.textFaint });
-    if (opts.hint) {
+    hx = canvas.put(hx + 2, 1, opts.count, { fg: t.textFaint });
+    if (opts.hint && hx + 2 + getDisplayWidth(opts.hint) <= w - 3) {
       canvas.right(w - 3, 1, opts.hint, { fg: t.textFaint });
     }
   }

@@ -11,6 +11,11 @@ export interface MeshEnvelope {
   readonly payload: unknown;
 }
 
+/** Sends something to one of the other machines; throws when that can't be done. */
+export interface MeshSender {
+  sendEnvelope(kind: string, payload: unknown, nodeId: string): unknown;
+}
+
 export function machineName(svc: ClusterService, nodeId: string): string {
   return svc.coordinator.listNodes().find((n) => n.id === nodeId)?.label
     ?? svc.group.listMembers().find((m) => m.nodeId === nodeId)?.label
@@ -38,7 +43,7 @@ const MAX_UNHEARD = 2;
 export class MeshAsker {
   private readonly asked = new Map<string, Question>();
 
-  constructor(private readonly svc: ClusterService, private readonly askKind: string, private readonly answerKind: string) {}
+  constructor(private readonly mesh: MeshSender, private readonly askKind: string, private readonly answerKind: string) {}
 
   /** What the machine answers; undefined when it says nothing in time. */
   async ask(nodeId: string, about: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown> {
@@ -66,14 +71,18 @@ export class MeshAsker {
 
   answer(nodeId: string, askId: string, answer: Readonly<Record<string, unknown>>): void {
     try {
-      this.svc.group.sendEnvelope(this.answerKind, { ...answer, askId }, nodeId);
+      this.mesh.sendEnvelope(this.answerKind, { ...answer, askId }, nodeId);
     } catch {
       // It can't be reached any more, and goes on without an answer.
     }
   }
 
+  /** Something has come from these machines, or on the way from them. */
+  heardOf(isMeant: (nodeId: string) => boolean): void {
+    for (const question of this.asked.values()) if (isMeant(question.nodeId)) question.isThere = true;
+  }
+
   receive(env: MeshEnvelope): void {
-    for (const question of this.asked.values()) if (question.nodeId === env.senderId) question.isThere = true;
     if (env.kind !== this.answerKind || !env.payload || typeof env.payload !== 'object') return;
     const { askId, isHeard } = env.payload as { readonly askId?: unknown; readonly isHeard?: unknown };
     const question = typeof askId === 'string' ? this.asked.get(askId) : undefined;
@@ -108,7 +117,7 @@ export class MeshAsker {
       signal?.addEventListener('abort', giveUp, { once: true });
       this.asked.set(askId, question);
       try {
-        this.svc.group.sendEnvelope(this.askKind, { ...about, askId }, nodeId);
+        this.mesh.sendEnvelope(this.askKind, { ...about, askId }, nodeId);
       } catch {
         giveUp();
       }

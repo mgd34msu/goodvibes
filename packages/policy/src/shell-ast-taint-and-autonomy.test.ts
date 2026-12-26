@@ -757,7 +757,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       expect(autonomyEsc.action).toBe('deny');
 
       // Dynamic opaque eval/pipe fails closed when owner never-run rules exist
-      expect(gate.checkNeverRun('bash -c "$DYNAMIC_CMD"', ws)).toContain('opaque dynamic');
+      expect(gate.checkNeverRun('bash -c "$DYNAMIC_CMD"', ws)).toContain('only known when it runs');
       expect(gate.checkNeverRun('echo "drop database prod" | sh', ws)).toContain('no database drops');
 
       // cd / pushd tracking + send recipient extraction

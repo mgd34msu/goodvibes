@@ -100,6 +100,7 @@ export async function discoverOpenAiModels(
   const dest = await resolveSafeServiceDestination(baseUrl, 'local runtime baseUrl', {
     dnsLookupFn: options.dnsLookupFn,
     allowUnresolvedDns: !usePinnedRealSocket && !options.dnsLookupFn,
+    signal: options.signal,
   });
   const safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
   const timeoutMs = Math.max(250, Math.min(15_000, options.timeoutMs ?? 2_500));

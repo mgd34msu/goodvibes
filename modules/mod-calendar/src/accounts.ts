@@ -826,7 +826,7 @@ export class CalendarAccountRegistry {
     const parsed = init.requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
     const shouldResolve = this.fetchImpl === fetch || this.dnsLookupFn !== undefined;
     const dest = shouldResolve
-      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: init.requireHttps })
+      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: init.requireHttps, signal: init.signal })
       : { url: parsed, addresses: [] as readonly string[] };
     this.assertNotDisposed();
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {

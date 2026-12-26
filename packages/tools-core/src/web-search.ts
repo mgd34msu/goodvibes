@@ -117,7 +117,7 @@ function keyed(
     ask: async ({ signal, fetchImpl, dnsLookupFn }) => send(
       fetchImpl !== fetch && !dnsLookupFn
         ? { url: assertSafePublicHttpsUrl(url), addresses: [] }
-        : await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true }),
+        : await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true, signal }),
       request, signal, fetchImpl,
     ),
     read: (written) => read(answerIn(name, written)),
@@ -206,6 +206,7 @@ function searxng(address: string, query: string, limit: number): SearchService {
         allowQuery: true,
         preserveTrailingSlash: true,
         ...(dnsLookupFn ? { dnsLookupFn } : isReal ? {} : { dnsLookupFn: async () => [], allowUnresolvedDns: true }),
+        signal,
       });
       const target = new URL(url);
       const path = target.pathname.replace(/\/+$/, '');

@@ -126,7 +126,7 @@ export async function appendDraftViaImap(config: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mailbox: string; readonly appended: boolean }> {
   const resolved = !config.socketFactory || config.dnsLookupFn
-    ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn)
+    ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn, config.signal)
     : { host: config.host.trim(), addresses: [] as readonly string[] };
   assertSignInIsRead(config.user, config.pass);
   const host = resolved.host;

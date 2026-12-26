@@ -179,12 +179,12 @@ export class DiscordGatewayClient {
     return parsed.toString();
   }
 
-  private async validateResolvedGatewayWsUrl(rawBase: string): Promise<string> {
+  private async validateResolvedGatewayWsUrl(rawBase: string, signal: AbortSignal): Promise<string> {
     const formatted = this.formatGatewayWsUrl(rawBase);
     if (!this.options.webSocketFactory || this.options.dnsLookupFn !== undefined) {
       const parsed = new URL(formatted);
       const httpsEquivalent = `https://${parsed.host}${parsed.pathname}${parsed.search}`;
-      await assertSafePublicHttpsUrlResolved(httpsEquivalent, this.options.dnsLookupFn);
+      await assertSafePublicHttpsUrlResolved(httpsEquivalent, this.options.dnsLookupFn, { signal });
     }
     return formatted;
   }
@@ -194,13 +194,13 @@ export class DiscordGatewayClient {
     if (!botToken || isUnresolvedSecretValue(botToken)) {
       throw new Error('The saved token for Discord is not one (DISCORD_BOT_TOKEN).');
     }
-    if (this.resumeGatewayUrl) return this.validateResolvedGatewayWsUrl(this.resumeGatewayUrl);
-    const fetchImpl = this.options.fetchImpl ?? fetch;
-    const gatewayApiUrl = 'https://discord.com/api/v10/gateway/bot';
-    const headers = { authorization: `Bot ${botToken}` };
     try { this.bootstrapAbort?.abort(); } catch { /* ignore */ }
     const ac = new AbortController();
     this.bootstrapAbort = ac;
+    if (this.resumeGatewayUrl) return this.validateResolvedGatewayWsUrl(this.resumeGatewayUrl, ac.signal);
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    const gatewayApiUrl = 'https://discord.com/api/v10/gateway/bot';
+    const headers = { authorization: `Bot ${botToken}` };
     const timer = setTimeout(() => {
       try { ac.abort(new Error('Discord did not answer within 15 seconds.')); } catch { /* ignore */ }
     }, 15_000);
@@ -208,8 +208,7 @@ export class DiscordGatewayClient {
     try {
       let resp: Response;
       if (fetchImpl === fetch) {
-        const dest = await resolveSafePublicDestination(gatewayApiUrl, this.options.dnsLookupFn, { requireHttps: true });
-        if (ac.signal.aborted) throw new Error('Discord gateway/bot aborted');
+        const dest = await resolveSafePublicDestination(gatewayApiUrl, this.options.dnsLookupFn, { requireHttps: true, signal: ac.signal });
         resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal: ac.signal });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
@@ -232,6 +231,7 @@ export class DiscordGatewayClient {
         : {};
       const wsUrl = await this.validateResolvedGatewayWsUrl(
         typeof data.url === 'string' && data.url ? data.url : 'wss://gateway.discord.gg',
+        ac.signal,
       );
       if (ac.signal.aborted) throw new Error('Discord gateway/bot aborted');
       return wsUrl;

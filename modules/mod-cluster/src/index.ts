@@ -304,7 +304,7 @@ export class ClusterCoordinator {
       const resolved = await resolveSafeServiceDestination(
         node.endpoint,
         `cluster node "${node.label}" endpoint`,
-        dnsLookupFn ? { dnsLookupFn } : undefined,
+        { ...(dnsLookupFn ? { dnsLookupFn } : {}), signal: input.signal },
       );
       if (resolved.url.protocol === 'http:') {
         const isPrivateTarget = resolved.addresses.length > 0

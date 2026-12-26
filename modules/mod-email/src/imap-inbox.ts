@@ -64,7 +64,7 @@ function ask(io: Reader, tag: string, command: string, pass: string): Promise<An
 async function inboxOpener(mailbox: ImapMailbox): Promise<() => Promise<Inbox>> {
   const { user, pass, signal } = mailbox;
   const { host, addresses } = !mailbox.socketFactory || mailbox.dnsLookupFn
-    ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn)
+    ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn, signal)
     : { host: mailbox.host.trim(), addresses: [] as readonly string[] };
   assertSignInIsRead(user, pass);
   const port = Math.max(1, Math.min(65535, Math.floor(mailbox.port || 993)));

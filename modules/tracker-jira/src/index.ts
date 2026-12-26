@@ -109,6 +109,7 @@ export class JiraTrackerService {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
       return resolveSafeServiceDestination(safeBase, 'Jira base URL', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+        signal: this.options?.stop,
       });
     }
     return { url: new URL(safeBase), addresses: [] };

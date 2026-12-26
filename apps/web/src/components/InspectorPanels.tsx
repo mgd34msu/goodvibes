@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { describeLeftAlone, elsewhereLine, fleetNodeStatus, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, elsewhereLine, fleetNodeStatus, type ClientRuntimeState, type GoodVibesClient, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
@@ -2254,16 +2254,16 @@ export function InspectorPanels(props: {
           const reqHostGen = panelHostGenRef.current;
           try {
             const res = pending.checkpoint.sessionId
-              ? await reqClient.call<{ leftAlone?: readonly string[] }>('session.restoreCheckpoint', {
+              ? await reqClient.call<RestoreAnswer>('session.restoreCheckpoint', {
                   sessionId: pending.checkpoint.sessionId,
                   checkpointId: pending.checkpoint.id,
                 })
-              : await reqClient.call<{ leftAlone?: readonly string[] }>('git.checkpoint.restore', { cwd: pending.cwd, checkpoint: pending.checkpoint });
+              : await reqClient.call<RestoreAnswer>('git.checkpoint.restore', { cwd: pending.cwd, checkpoint: pending.checkpoint });
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             onNotify(
-              [`Restored checkpoint ${pending.checkpoint.commitSha.slice(0, 8)}`, describeLeftAlone(res?.leftAlone)].filter(Boolean).join('. '),
+              [`Restored checkpoint ${pending.checkpoint.commitSha.slice(0, 8)}`, describeLeftAlone(res)].filter(Boolean).join('. '),
               'success',
             );
           } catch (err) {

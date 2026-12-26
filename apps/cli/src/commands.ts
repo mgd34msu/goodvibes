@@ -13,6 +13,7 @@ import {
   versionLine,
   type GoodVibesClient,
   type ProgramRpcCall,
+  type RestoreAnswer,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
@@ -86,7 +87,6 @@ import {
   formatMultiRepoCheckpointList,
   formatUndoSummary,
   runTreeSlashCommand,
-  type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
@@ -573,8 +573,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           workspaceRestored?: boolean;
           restoredGroupId?: string;
           restoredRepos?: readonly string[];
-          leftAlone?: readonly string[];
-        }>('session.rewind', {
+        } & RestoreAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
@@ -614,7 +613,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || turn.prompt;
-        const rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
+        const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
@@ -1343,7 +1342,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
+          const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
           ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
@@ -1373,7 +1372,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
+        const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
         ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),

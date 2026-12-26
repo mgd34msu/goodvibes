@@ -447,6 +447,41 @@ describe('vcs-git', () => {
     }
   });
 
+  test('going back to a checkpoint and undoing that never deletes files that were ignored when it was made', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-ignored-'));
+    const git = (...args: string[]) => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const put = (path: string, text: string): void => { mkdirSync(join(dir, path, '..'), { recursive: true }); writeFileSync(join(dir, path), text); };
+    const files = ['.gitignore', 'made.txt', 'data.sqlite', 'node_modules/x.js', 'local.key', '.venv/lib.py'];
+    const there = (): string[] => files.filter((path) => existsSync(join(dir, path)));
+    try {
+      await git('init', '-b', 'main');
+      await git('config', 'user.email', 'test@goodvibes.local');
+      await git('config', 'user.name', 'GoodVibes Test');
+      put('a.txt', 'a\n');
+      await git('add', '-A');
+      await git('commit', '-m', 'init');
+
+      put('.git/info/exclude', '*.key\n');
+      for (const path of ['local.key', '.venv/lib.py']) put(path, 'mine\n');
+      put('.venv/.gitignore', '*\n');
+      const first = await createHiddenCheckpoint({ cwd: dir, sessionId: 's-ignored', turnNumber: 1 });
+      put('.gitignore', 'node_modules/\ndata.sqlite\n');
+      for (const path of ['node_modules/x.js', 'data.sqlite', 'made.txt', 'local.key', '.venv/lib.py']) put(path, 'changed\n');
+      put('.git/info/exclude', '');
+      rmSync(join(dir, '.venv/.gitignore'));
+
+      const back = await restoreHiddenCheckpoint({ cwd: dir, checkpoint: first });
+      expect(there()).toEqual(['data.sqlite', 'node_modules/x.js', 'local.key', '.venv/lib.py']);
+      expect(back.notRemoved).toEqual(['.venv', 'local.key']);
+      const undone = await restoreHiddenCheckpoint({ cwd: dir, checkpoint: back.safetyCheckpoint! });
+      expect(there()).toEqual(files);
+      expect(undone.notRemoved).toEqual(['data.sqlite', 'node_modules']);
+      for (const path of files.slice(1)) expect(readFileSync(join(dir, path), 'utf8')).toBe('changed\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('applyValidatedSingleHunk rejects untrimmed patch header paths and HFS/NTFS .git path aliases', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-hunk-trim-'));
     try {

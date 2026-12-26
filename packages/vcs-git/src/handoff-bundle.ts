@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { isReadable } from './checkpoint-notes.ts';
 import {
   addIgnoredFiles,
   CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
@@ -278,16 +279,6 @@ interface CommittedWorktree {
   readonly headSha: string | undefined;
   readonly files: StoredFiles;
   readonly staged: StoredFiles | undefined;
-}
-
-/** False only for a file that is there and can't be read. */
-function isReadable(path: string): boolean {
-  try {
-    if (lstatSync(path).isFile()) accessSync(path, constants.R_OK);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ENOENT';
-  }
 }
 
 const quoted = (names: readonly string[]): string => names.map((name) => `"${name}"`).join(', ');

@@ -24,6 +24,7 @@ import { linksInOwnHome } from './own-home.ts';
 import {
   assertIsFolder,
   assertNotForbiddenSystemCwd,
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
@@ -42,7 +43,6 @@ import {
   pathEntryLstat as readPathEntry,
   remembered,
   resolveRealOrParent as readRealPath,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
@@ -242,8 +242,9 @@ export function wrapContainedCommand(
     const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
     const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
+    const closedHomeSubpaths = realHome ? closedInHome(realHome) : [];
     const deniedHomeTargets = [
-      ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+      ...closedHomeSubpaths.map((s) => join(realHome, s)),
       ...productHomes,
       ...relocatedEnvEntries.map((e) => e.path),
     ];
@@ -758,7 +759,7 @@ export function wrapContainedCommand(
       };
       if (realHome) {
         const hasLibrary = pathEntryLstat(join(realHome, 'Library')) !== null;
-        for (const subpath of SEATBELT_DENIED_HOME_SUBPATHS) {
+        for (const subpath of closedHomeSubpaths) {
           // Only macOS has this folder. Without it, every command would see an empty one.
           if (sessionFolder && !hasLibrary && subpath.startsWith('Library/')) continue;
           addSpec({

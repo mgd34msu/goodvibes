@@ -158,12 +158,12 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
   const previewRoutes = createPreviewRouteHandlers(daemon, state);
   const webhookRoutes = createWebhookRouteHandlers(daemon);
 
-  const serveWebDistStatic = (
+  const serveWebDistStatic = async (
     req: Request,
     httpCtx: HttpRequestContext,
     url: URL,
     isRelayedContext: boolean,
-  ): Response | null => {
+  ): Promise<Response | null> => {
     if (!options.webDistDir || !existsSync(options.webDistDir)) {
       return null;
     }
@@ -226,7 +226,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       return new Response('Forbidden', { status: 403 });
     }
     /** Whether the page may sign in as the user by itself. Never one that was opened with a link to a chat. */
-    const maySignInByItself = (): boolean => {
+    const maySignInByItself = async (): Promise<boolean> => {
       if (req.method !== 'GET' || url.searchParams.has('share')) return false;
       const hostHeader = req.headers.get('host');
       const hostIsLoopback = hostHeader !== null && isLoopbackHostName(parseHostHeaderHostname(hostHeader));
@@ -238,11 +238,11 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
         : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
       // An open page asks again after a restart, to sign in without being loaded anew.
-      return hostIsLoopback && (isDocNav || isOwnPageFetch(req.headers)) && canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext);
+      return hostIsLoopback && (isDocNav || isOwnPageFetch(req.headers)) && await canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext);
     };
-    const servePage = (filePath: string): Response => {
+    const servePage = async (filePath: string): Promise<Response> => {
       const page = withSlashScript(readFileSync(filePath, 'utf8'));
-      const isSignedIn = maySignInByItself();
+      const isSignedIn = await maySignInByItself();
       const html = isSignedIn ? injectLocalBootstrapMeta(page, state.localSessionBootstrapToken) : page;
       return new Response(req.method === 'HEAD' ? null : html, {
         headers: {
@@ -625,11 +625,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     ) {
       return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
     }
-    const staticResp = serveWebDistStatic(req, httpCtx, url, isRelayedContext);
-    if (staticResp) {
-      return staticResp;
-    }
-    return new Response('Not Found', { status: 404 });
+    return serveWebDistStatic(req, httpCtx, url, isRelayedContext)
+      .then((page) => page ?? new Response('Not Found', { status: 404 }));
   };
 
   const createBunServer = (): ReturnType<typeof Bun.serve<WsData>> =>

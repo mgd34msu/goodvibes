@@ -1585,7 +1585,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      activeTriggerSlotSessions: provenance.activeTriggerSlotSessions,
       getInMemoryTurnInjectionHistory: () => inMemoryTurnInjectionHistory,
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
@@ -1598,9 +1597,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isTriggerOrigin: provenance.isTriggerOrigin,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      tryAcquireTriggerSlotForSession: provenance.tryAcquireTriggerSlotForSession,
-      registerTransferredTriggerSlot: provenance.registerTransferredTriggerSlot,
-      releaseTriggerSlotForSession: provenance.releaseTriggerSlotForSession,
+      whenTriggerReplyEnded: provenance.whenTriggerReplyEnded,
+      triggerReplyEnded: provenance.triggerReplyEnded,
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
@@ -1697,7 +1695,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      activeTriggerSlotSessions: provenance.activeTriggerSlotSessions,
       codeIndexStores,
       codeIndexSchedulers,
       optInMap,
@@ -1738,8 +1735,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      tryAcquireTriggerSlotForSession: provenance.tryAcquireTriggerSlotForSession,
-      releaseTriggerSlotForSession: provenance.releaseTriggerSlotForSession,
       resolveTargetProject,
       resolveSessionCwd,
       screenUntrustedContent: channelBridge.screenUntrustedContent,
@@ -1871,7 +1866,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       subscribeSetting,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      clearTriggerSlots: provenance.clearTriggerSlots,
     });
 
     await registerCoreAndBuiltinModules({

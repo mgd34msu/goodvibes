@@ -589,7 +589,6 @@ export interface DaemonContext {
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
-  readonly activeTriggerSlotSessions: Set<string>;
   readonly codeIndexStores: Map<string, CodeIndexStore>;
   readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
   readonly optInMap: Map<string, OptInModuleEntry>;
@@ -651,8 +650,6 @@ export interface DaemonContext {
   readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;
-  readonly tryAcquireTriggerSlotForSession: (sessionId: string) => boolean;
-  readonly releaseTriggerSlotForSession: (sessionId: string) => void;
   readonly resolveTargetProject: (
     explicitProjectId: string | undefined,
     contextLabel: string,

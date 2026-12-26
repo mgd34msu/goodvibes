@@ -180,7 +180,11 @@ export class SharedMessages implements MessageSharing {
   }
 
   receive(env: MeshEnvelope): void {
-    if (this.isStarted && !this.told.has(env.senderId)) this.tell(env.senderId);
+    if (this.isStarted && !this.told.has(env.senderId)) {
+      this.tell(env.senderId);
+      // It may have gone back to a version that knows nothing of this.
+      if (this.knownPlaces().has(env.senderId)) void this.ask(env.senderId, () => ({ what: 'state' }));
+    }
     this.asker?.receive(env);
     if (env.kind === PLACES_KIND) {
       const places = PlacesSchema.safeParse(env.payload).data;
@@ -198,6 +202,7 @@ export class SharedMessages implements MessageSharing {
       const ask = AskSchema.safeParse(env.payload).data;
       const { asker } = this;
       if (!askId) return;
+      asker?.hear(env.senderId, askId);
       void (ask ? this.answerTo(env.senderId, ask) : Promise.resolve({ has: false })).catch((): Answer => ({ has: false }))
         .then((answer) => asker?.answer(env.senderId, askId, answer));
     }
@@ -387,7 +392,13 @@ export class SharedMessages implements MessageSharing {
     for (;;) {
       const { svc, asker } = this;
       if (!svc || !asker) return undefined;
-      const answer = AnswerSchema.safeParse(await asker.askPatiently(nodeId, about())).data;
+      const asked = await asker.askPatiently(nodeId, about());
+      if (asked.isUnknown) {
+        // GoodVibes there went back to a version that answers its chats without asking. It tells its places anew once it is updated.
+        this.forgetPlaces(nodeId);
+        return undefined;
+      }
+      const answer = AnswerSchema.safeParse(asked.answer).data;
       if (answer || !svc.mayPeerConnect(nodeId)) return answer;
       await this.lookFor(svc, nodeId);
       if (!this.isLinked(svc, nodeId)) return undefined;
@@ -476,6 +487,11 @@ export class SharedMessages implements MessageSharing {
     known.set(nodeId, places);
     for (const id of known.keys()) if (!this.isMember(id)) known.delete(id);
     this.getDaemon().sink.setSetting(PLACES_SETTING, Object.fromEntries(known));
+  }
+
+  private forgetPlaces(nodeId: string): void {
+    const known = this.knownPlaces();
+    if (known.delete(nodeId)) this.getDaemon().sink.setSetting(PLACES_SETTING, Object.fromEntries(known));
   }
 
   /** Until all modules have started, the places here are not all known. */

@@ -1608,7 +1608,7 @@ export function createDefaultOptInCatalog(deps: {
                     bearerToken: z.string().min(1).max(4096).optional(),
                     allowInsecureHttp: z.boolean().optional(),
                   }),
-                  handler: async (input) => {
+                  handler: async (input, call) => {
                     const p = input as {
                       readonly linkId: string;
                       readonly method: string;
@@ -1629,7 +1629,7 @@ export function createDefaultOptInCatalog(deps: {
                         );
                       }
                     }
-                    const innerHandler = reg.handler as (args: unknown) => Promise<unknown>;
+                    const innerHandler = reg.handler as (args: unknown, given: typeof call) => Promise<unknown>;
                     try {
                       return await innerHandler({
                         linkId: p.linkId,
@@ -1637,7 +1637,7 @@ export function createDefaultOptInCatalog(deps: {
                         ...(p.params !== undefined ? { params: p.params } : {}),
                         bearerToken: resolvedToken,
                         ...(p.allowInsecureHttp !== undefined ? { allowInsecureHttp: p.allowInsecureHttp } : {}),
-                      });
+                      }, call);
                     } catch (err) {
                       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [resolvedToken]));
                     }

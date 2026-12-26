@@ -20,6 +20,12 @@ export interface ListedSchedule {
   readonly lastRunAt?: number | undefined;
   /** When a one-time or interval schedule that is on starts next. */
   readonly nextRunAt?: number | undefined;
+  readonly enabled?: boolean | undefined;
+}
+
+/** A one-time schedule that ran, or whose time passed while it was off or nothing could start: it can't be turned on any more. */
+export function isScheduleOver({ kind, enabled, lastRunAt, runAt }: ListedSchedule, now = Date.now()): boolean {
+  return kind === 'at' && enabled === false && (lastRunAt !== undefined || (runAt !== undefined && runAt <= now));
 }
 
 /** What `schedules.list` answers. */
@@ -60,7 +66,7 @@ export function scheduleTimeText(schedule: ListedSchedule, defaultTimeZone?: str
   const timeText = (at: number, timeStyle: 'short' | 'medium' = 'short'): string => new Date(at).toLocaleString(undefined, { dateStyle: 'short', timeStyle });
   if (schedule.kind === 'at') {
     if (schedule.lastRunAt !== undefined) return `once, ran ${timeText(schedule.lastRunAt)}`;
-    return schedule.runAt === undefined ? 'no time set' : `once, ${timeText(schedule.runAt)}`;
+    return schedule.runAt === undefined ? 'no time set' : `once, ${timeText(schedule.runAt)}${isScheduleOver(schedule) ? ', did not run' : ''}`;
   }
   if (schedule.kind === 'every') {
     if (schedule.intervalMs === undefined || !(schedule.intervalMs > 0)) return 'no interval set';

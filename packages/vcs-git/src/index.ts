@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -29,19 +29,17 @@ import {
   type RepositoryFilters,
 } from './hardening.ts';
 import { compareReadable, countLines, readDiffWithin, type LineCount } from './comparisons.ts';
-import { takeLastIndex } from './checkpoint-index.ts';
-import { findFilesToKeep, nameTogether, readCheckpoint } from './checkpoint-notes.ts';
-import { createHiddenCheckpoint, listIgnoredTrackedFiles } from './checkpoints.ts';
-import { hashSizeOf, listTree, putFilesBack } from './exact-files.ts';
+import { createHiddenCheckpoint } from './checkpoints.ts';
 import {
-  copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, isSafeName, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
-  nameText, onNames, placeOf, readGit, textName,
+  copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
+  nameText, onNames, readGit, textName,
 } from './file-names.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
-import { createFolderLookup, createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
+import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
+import { removeEmptyFolders, restoreHiddenCheckpoint } from './restore.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
-import { addToIndex, canBeSparse, keepLeftOutFiles } from './sparse-checkout.ts';
-import { describeSubmoduleWork, filesHiddenFromStatus, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
+import { addToIndex, keepLeftOutFiles } from './sparse-checkout.ts';
+import { describeSubmoduleWork, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
 import { whenAllEnded } from './when-all-ended.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError };
@@ -52,6 +50,7 @@ export * from './checkpoints.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
+export { restoreHiddenCheckpoint } from './restore.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;
@@ -100,6 +99,8 @@ export interface RollbackSyncResult {
    * example. A folder stands for all that is in it.
    */
   readonly notRemoved?: readonly string[] | undefined;
+  /** What was neither removed nor written over since it can't be read, so that what is saved before the restore does not hold it. */
+  readonly unreadable?: readonly string[] | undefined;
 }
 
 /** Gets what is saved before a restore. It is called before any file changes, and when it throws none does. */
@@ -1974,23 +1975,6 @@ export async function pruneOrphanManagedWorktrees(
   };
 }
 
-function isProtectedEnvFile(relPath: string): boolean {
-  const base = relPath.split('/').at(-1) ?? relPath;
-  return base === '.env' || base.startsWith('.env.');
-}
-
-/** Removes the folders that a file was in and that are empty now. The folder at `top`, and `below` in it, stay. The name is one as `listGit` gives them. */
-function removeEmptyFolders(top: string, name: string, below = ''): void {
-  for (let at = name.lastIndexOf('/'); at > below.length; at = name.lastIndexOf('/', at - 1)) {
-    try {
-      // One that has something in it stays.
-      rmdirSync(placeOf(top, name.slice(0, at)));
-    } catch {
-      return;
-    }
-  }
-}
-
 function isSafeRepoRelativePath(absRoot: string, relPath: string): string | null {
   if (!relPath || relPath.includes('\0') || isAbsolute(relPath)) return null;
   const full = resolve(absRoot, relPath);
@@ -2030,257 +2014,6 @@ export async function listUntrackedRepositories(cwd: string, c: VcsContainmentOp
     if (name.endsWith('/')) found.push(name.replace(/\/+$/, ''));
   });
   return found;
-}
-
-/**
- * Restore a hidden checkpoint synchronized with the driver conversation rollback.
- * Takes a pre-restore safety checkpoint (reversible rewind), restores the target tree
- * through an isolated temporary index so the user's real `.git/index` is NEVER clobbered,
- * and removes both tracked/staged and untracked files added after the checkpoint.
- */
-const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
-
-export async function restoreHiddenCheckpoint(input: {
-  readonly cwd: string;
-  readonly checkpoint: CheckpointRecord;
-  readonly rollbackDriver?: (() => Promise<boolean>) | undefined;
-  readonly cleanUntracked?: boolean | undefined;
-  readonly skipSafetyCheckpoint?: boolean | undefined;
-  readonly keepSafetyCheckpoints?: KeepSafetyCheckpoints | undefined;
-} & VcsContainmentOptions): Promise<RollbackSyncResult> {
-  const c = pickContainment(input);
-  const safeCwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
-  if (!COMMIT_SHA_RE.test(input.checkpoint.commitSha)) {
-    throw new Error(`Invalid checkpoint commitSha: "${input.checkpoint.commitSha}"`);
-  }
-
-  // 1. Validate repository, checkpoint commit, subdirectory prefix, and untruncated file listings
-  //    BEFORE invoking irreversible driver rollback or mutating the working tree.
-  const [commitVerifyRes, prefixRes] = await Promise.all([
-    git(safeCwd, ['rev-parse', '--verify', `${input.checkpoint.commitSha}^{commit}`], c),
-    git(safeCwd, ['rev-parse', '--show-prefix'], c),
-  ]);
-  if (!commitVerifyRes.ok) {
-    throw new Error(`Checkpoint commit "${input.checkpoint.commitSha}" not found: ${commitVerifyRes.stderr || commitVerifyRes.stdout}`);
-  }
-  if (!prefixRes.ok) {
-    throw new Error(`Checkpoint restore failed to inspect repository prefix: ${prefixRes.stderr || prefixRes.stdout}`);
-  }
-  // Names are as `listGit` gives them, and from the top of the repository. Only what is below the open folder goes back.
-  const top = discoverRepoLayout(safeCwd).worktreeRoot ?? safeCwd;
-  const below = textName(prefixRes.stdout.replace(/\/?\r?\n$/, ''));
-  const within = below ? ['--', nameText(below)] : [];
-  const target = await readCheckpoint(top, commitVerifyRes.stdout.trim(), c);
-  const targetFiles = await listTree(top, target.commit, c, below);
-  const targetGitlinkSet = new Set<string>();
-  for (const [name, content] of targetFiles) {
-    if (!isSafeName(name)) throw new Error(`Checkpoint restore refused unsafe target path: "${nameText(name)}"`);
-    if (content.startsWith('160000 ')) targetGitlinkSet.add(name);
-  }
-
-  const beforeFiles = new Set<string>();
-  const trackedGitlinkSet = new Set<string>();
-  const hidden: string[] = [];
-  const isSparse = canBeSparse(top);
-  await listGit(top, ['--literal-pathspecs', 'ls-files', '-v', '--stage', '-z', ...within], c, (entry) => {
-    const name = entry.slice(entry.indexOf('\t') + 1);
-    beforeFiles.add(name);
-    if (entry.startsWith('160000 ', 2)) trackedGitlinkSet.add(name);
-    if (isSparse && !entry.startsWith('H ')) hidden.push(entry);
-  });
-  // Files that a sparse checkout leaves out stay out. One that was changed there when it was saved comes back.
-  const staysOut = new Set([...filesHiddenFromStatus(top, hidden).leftOut].flatMap(([name, content]) => (targetFiles.get(name) === content ? [name] : [])));
-
-  if (input.cleanUntracked !== false) {
-    await listGit(top, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', ...within], c, (name) => {
-      // Preserve sensitive untracked .env / .env.* files
-      if (!isProtectedEnvFile(name)) beforeFiles.add(name);
-    });
-  }
-
-  // Repositories and linked worktrees inside the project are not part of it: checkpoints do not hold their
-  // contents, so a rewind neither deletes nor writes anything in them. The exception is a file the project itself
-  // has committed there (a repository made inside a tracked folder), which checkpoints do hold.
-  const nested = createNestedRepositoryLookup(top);
-  const leftAlone = new Set<string>();
-  const ignoredFiles = await listIgnoredTrackedFiles(top, c);
-  const isInNested = (name: string): boolean => nested.around(name) !== undefined;
-  const committed: ReadonlyMap<string, string> = (ignoredFiles.length > 0 || [...beforeFiles].some(isInNested) || [...targetFiles.keys()].some(isInNested))
-    && (await git(top, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok
-    ? await listTree(top, 'HEAD', c)
-    : new Map();
-  // An ignored file is left alone, also when it is staged.
-  const ignoredStaged = new Set(ignoredFiles.filter((name) => !committed.has(name)));
-  const shared = new Set<string | undefined>();
-  for (const name of committed.keys()) shared.add(nested.around(name));
-  const belongsToNested = (name: string): boolean => {
-    const repository = nested.around(name);
-    if (repository === undefined || committed.has(name)) return false;
-    leftAlone.add(shared.has(repository) ? name : repository);
-    return true;
-  };
-  const holdsRepositories = (folder: string): boolean => {
-    const own = nested.at(folder);
-    const found = own !== undefined ? [own] : findRepositoriesBelow(top, folder);
-    for (const repository of found) leftAlone.add(repository);
-    return found.length > 0;
-  };
-  /** As the open folder has it. */
-  const forCaller = (name: string): string => nameText(below ? name.slice(below.length + 1) : name);
-
-  const tmpDir = createTempCheckpointIndexDir(safeCwd);
-  try {
-    // 2. Capture pre-restore safety checkpoint FIRST so every rewind is reversible ("restore-the-restore")
-    //    and a file restore that fails partway can be undone.
-    const safetyCheckpoint = input.skipSafetyCheckpoint
-      ? undefined
-      : {
-          ...(await createHiddenCheckpoint({
-            ...c,
-            cwd: safeCwd,
-            sessionId: input.checkpoint.sessionId,
-            turnNumber: 0,
-            label: `Pre-restore safety checkpoint before ${input.checkpoint.id}`,
-            beforeRestoring: input.checkpoint.commitSha,
-          })),
-          repoPath: safeCwd,
-        };
-    if (safetyCheckpoint) input.keepSafetyCheckpoints?.([safetyCheckpoint]);
-
-    // What is there now and not in the checkpoint: files made since then, and files it could not hold.
-    const added: string[] = [];
-    const isFolder = createFolderLookup(top);
-    for (const entry of beforeFiles) {
-      if (trackedGitlinkSet.has(entry)) holdsRepositories(entry);
-      if (targetFiles.has(entry) || ignoredStaged.has(entry)) continue;
-      // Git lists a repository or worktree inside the project as one entry (`name/`).
-      const name = entry.replace(/\/+$/, '');
-      if (!isSafeName(name) || belongsToNested(name) || !isFolder(folderOf(name))) continue;
-      const st = look(placeOf(top, name));
-      if (!st) continue;
-      if (!st.isDirectory()) {
-        added.push(name);
-      } else if (!trackedGitlinkSet.has(entry)) {
-        // A folder that has taken the place of a tracked file can hold ignored files; the others in it are listed on their own.
-        holdsRepositories(name);
-      }
-      // The folder of a submodule stays as well: a checkpoint holds which commit it is at, nothing of what is in there.
-    }
-    const contents = new Set<string>();
-    if (added.length > 0) for (const content of targetFiles.values()) contents.add(content.slice(content.indexOf(' ') + 1));
-    const toKeep = await findFilesToKeep({ top, checkpoint: target, files: added, repositories: [...targetGitlinkSet], contents, tmpDir }, c);
-
-    // 3-5. Mutate the working tree atomically: if deleting post-checkpoint files, clearing
-    //      collisions, or writing target files throws partway through, immediately restore
-    //      the pre-restore safety checkpoint taken above so files are never left half-restored.
-    const removedFiles: string[] = [];
-    try {
-      // 3. Remove post-checkpoint files NOT in targetFiles before any is written, so directory-vs-file
-      //    replacements never fail halfway with EISDIR/ENOTDIR.
-      for (const name of added) {
-        if (toKeep.has(name)) continue;
-        rmSync(placeOf(top, name), { force: true });
-        removedFiles.push(name);
-        removeEmptyFolders(top, name, below);
-      }
-
-      // 4. Clear any remaining file-vs-directory collisions on target paths (e.g. gitignored files inside a
-      //    directory where target expects a regular file, or a file/symlink where target expects a directory).
-      const toPutBack = new Map<string, string>();
-      const folders = new Map<string, boolean>([['', true]]);
-      /** Whether there is a folder at this place. A file or link that is there goes. */
-      const makeWayFor = (folder: string): boolean => {
-        let is = folders.get(folder);
-        if (is === undefined) {
-          is = false;
-          if (makeWayFor(folderOf(folder))) {
-            const st = look(placeOf(top, folder));
-            if (st?.isDirectory()) is = true;
-            else if (st) rmSync(placeOf(top, folder), { force: true });
-          }
-          folders.set(folder, is);
-        }
-        return is;
-      };
-      const pace = new Pace();
-      for (const [name, content] of targetFiles) {
-        if (belongsToNested(name)) continue;
-        const place = placeOf(top, name);
-        const st = makeWayFor(folderOf(name)) ? look(place) : undefined;
-        if (targetGitlinkSet.has(name)) {
-          // Preserve initialized submodule working trees; only clear non-directory/symlink collisions.
-          if (st && !st.isDirectory()) rmSync(place, { force: true });
-          if (!staysOut.has(name)) mkdirSync(place, { recursive: true });
-          continue;
-        }
-        if (st?.isDirectory()) {
-          if (holdsRepositories(name)) continue;
-          removeTreeSync(place);
-        }
-        if (!staysOut.has(name)) toPutBack.set(name, content);
-        if (pace.isDue()) await pace.rest();
-      }
-
-      // 5. Write the files that are not as they were, without the user's real `.git/index` (staged hunks/files).
-      //    From the safety checkpoint it is known how the files are now.
-      const hashSize = hashSizeOf(target.commit);
-      const last = await takeLastIndex(top, tmpDir, c);
-      await putFilesBack({ top, tmpDir, hashSize, containment: c }, { commit: target.commit, files: toPutBack, own: target.notes?.own, last });
-    } catch (restoreErr) {
-      if (!safetyCheckpoint) {
-        throw restoreErr;
-      }
-      const causeMessage = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
-      try {
-        await restoreHiddenCheckpoint({
-          ...c,
-          cwd: safeCwd,
-          checkpoint: safetyCheckpoint,
-          cleanUntracked: input.cleanUntracked,
-          skipSafetyCheckpoint: true,
-        });
-      } catch (rbErr) {
-        const rollbackError = rbErr instanceof Error ? rbErr.message : String(rbErr);
-        throw new SingleRepoRestoreRollbackError({
-          checkpointId: input.checkpoint.id,
-          repoPath: safeCwd,
-          causeMessage,
-          rolledBack: false,
-          rollbackError,
-          safetyCheckpoint,
-        });
-      }
-      throw new SingleRepoRestoreRollbackError({
-        checkpointId: input.checkpoint.id,
-        repoPath: safeCwd,
-        causeMessage,
-        rolledBack: true,
-        safetyCheckpoint,
-      });
-    }
-
-    // 6. Ask the driver to rewind its own conversation ONLY AFTER the files are back. A driver that
-    //    cannot (`false` or an error) keeps the restore: the caller then starts it again with the
-    //    conversation kept up to the checkpoint.
-    const driverRolledBack = input.rollbackDriver ? await input.rollbackDriver().catch(() => false) : false;
-
-    // One that stood in the way of a file of the checkpoint is gone. What is saved before a restore holds it.
-    const notRemoved = nameTogether(
-      added.filter((name) => toKeep.has(name) && look(placeOf(top, name))?.isDirectory() === false),
-      [...targetFiles.keys(), ...removedFiles],
-    );
-    return {
-      checkpointId: input.checkpoint.id,
-      restoredCommitSha: input.checkpoint.commitSha,
-      driverRolledBack,
-      ...(safetyCheckpoint ? { safetyCheckpointId: safetyCheckpoint.id, safetyCheckpoint } : {}),
-      ...(leftAlone.size > 0 ? { leftAlone: [...leftAlone].map(forCaller).sort() } : {}),
-      ...(notRemoved.length > 0 ? { notRemoved: notRemoved.map(forCaller) } : {}),
-      removedFiles: removedFiles.map(forCaller),
-    };
-  } finally {
-    removeTreeSync(tmpDir);
-  }
 }
 
 export async function stageFiles(cwd: string, paths: readonly string[], containment?: VcsContainmentOptions): Promise<void> {

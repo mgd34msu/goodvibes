@@ -1,15 +1,17 @@
 import { createHash } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync, type Stats } from 'node:fs';
+import { accessSync, chmodSync, constants, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Pace } from '@goodvibes/sandbox';
 import { z } from 'zod';
-import { beginIndex } from './checkpoint-index.ts';
-import { hashObjects, listTree, type OwnBytes } from './exact-files.ts';
-import { findNameBytes, listAllGit, placeOf, readGit } from './file-names.ts';
+import { hashObjects, OwnBytesSchema, type OwnBytes } from './exact-files.ts';
+import { findNameBytes, folderOf, listAllGit, listGit, look, placeOf, readGit } from './file-names.ts';
 import { readFileSettings, type FileSettings } from './file-settings.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
-import { isRepositoryDir } from './nested-repositories.ts';
+import { entriesOf, isRepositoryDir } from './nested-repositories.ts';
+import { addToIndex } from './sparse-checkout.ts';
+import { findInTree, FOLDER, SUBMODULE } from './tree-files.ts';
 import { whenAllEnded } from './when-all-ended.ts';
 
 const NotesSchema = z.object({
@@ -17,7 +19,7 @@ const NotesSchema = z.object({
   ignoreFiles: z.array(z.tuple([z.string(), z.string()])),
   notHeld: z.array(z.string()),
   notThere: z.array(z.string()),
-  own: z.object({ raw: z.string(), lfs: z.array(z.string()) }),
+  own: OwnBytesSchema,
 });
 
 /**
@@ -100,14 +102,36 @@ const canHaveChangedSince = (sources: readonly string[], time: number): boolean 
   }
 });
 
-/** False only for a file that is there and can't be read. */
+/** False only for a file or folder that is there and can't be read. */
 export function isReadable(path: string | Buffer): boolean {
   try {
-    if (lstatSync(path).isFile()) accessSync(path, constants.R_OK);
+    const st = lstatSync(path);
+    if (!st.isSymbolicLink()) accessSync(path, st.isDirectory() ? constants.R_OK | constants.X_OK : constants.R_OK);
     return true;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+    // With ENOTDIR there is a file where its folder was.
+    return ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '');
   }
+}
+
+/** Gives the owner the right to read a file, or a folder and what is in it. Returns whether that was missing anywhere and is there now. */
+export function makeReadable(path: string | Buffer): boolean {
+  const st = look(path);
+  if (!st || (!st.isFile() && !st.isDirectory())) return false;
+  let isNew = false;
+  const isMissing = st.isDirectory() ? (st.mode & 0o700) !== 0o700 : (st.mode & 0o400) === 0;
+  if (isMissing) {
+    try {
+      chmodSync(path, (st.mode & 0o7777) | (st.isDirectory() ? 0o700 : 0o600));
+      isNew = true;
+    } catch {
+      // It belongs to somebody else.
+    }
+  }
+  if (st.isDirectory() && !isRepositoryDir(path)) {
+    for (const { name } of entriesOf(path)) isNew = makeReadable(placeOf(path, name)) || isNew;
+  }
+  return isNew;
 }
 
 /**
@@ -219,6 +243,16 @@ export function foldersOf(path: string): readonly string[] {
   return folders;
 }
 
+/** All folders that these files lie in. */
+export function foldersOfAll(files: Iterable<string>): readonly string[] {
+  const folders = new Set<string>();
+  for (const path of files) {
+    // With a folder, the ones around it are known.
+    for (let folder = folderOf(path); folder !== '' && !folders.has(folder); folder = folderOf(folder)) folders.add(folder);
+  }
+  return [...folders];
+}
+
 /** Which of these files the ignore rules at the commit of a checkpoint pass over. */
 async function findIgnored(
   top: string,
@@ -235,15 +269,13 @@ async function findIgnored(
   writeFileSync(join(rules, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = false\n');
   writeFileSync(join(rules, '.git', 'info', 'exclude'), ignored, 'latin1');
 
-  const inUse = new Set(['.gitignore', ...files.flatMap((path) => foldersOf(path).map((folder) => `${folder}/.gitignore`))]);
-  const index: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'rules-index') }, extraRwBinds: [tmpDir], exactFiles: true };
-  await beginIndex(top, commit, undefined, join(tmpDir, 'rules-index'), index);
+  const inUse = new Set(['.gitignore', ...foldersOfAll(files).map((folder) => `${folder}/.gitignore`)]);
   // Git takes no notice of links here.
-  const stored = (await listAllGit(top, ['ls-files', '--stage', '-z', '--', ':(top,glob)**/.gitignore'], index))
-    .flatMap((entry) => (entry.startsWith('100') ? [entry.slice(entry.indexOf('\t') + 1)] : []))
-    .filter((path) => inUse.has(path));
+  const stored = [...await findInTree(top, commit, inUse, c)].filter(([, content]) => content.startsWith('100'));
   if (stored.length > 0) {
-    await readGit(top, ['checkout-index', '--ignore-skip-worktree-bits', `--prefix=${rules}/`, '-z', '--stdin'], { ...index, input: Buffer.from(stored.join('\0'), 'latin1') });
+    const index: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'rules-index') }, extraRwBinds: [tmpDir], exactFiles: true };
+    await addToIndex(top, stored, index);
+    await readGit(top, ['checkout-index', '-a', `--prefix=${rules}/`], index);
   }
   for (const [path, lines] of ignoreFiles) {
     if (!inUse.has(path)) continue;
@@ -252,48 +284,76 @@ async function findIgnored(
   }
 
   const ignoresCase = await execHardenedGit(top, ['config', '--type=bool', '--get', 'core.ignoreCase'], c);
-  const found: Buffer[] = [];
-  const res = await execHardenedGit(rules, [
-    '-c', `core.ignoreCase=${ignoresCase.stdout.trim() === 'true'}`, '-c', 'core.excludesFile=/dev/null',
-    'check-ignore', '--no-index', '-z', '--stdin',
-    // This command knows no `--literal-pathspecs`, and a name can begin like a pattern.
-  ], { ...c, input: Buffer.from(files.map((path) => `./${path}`).join('\0'), 'latin1'), onOutput: (piece) => found.push(Buffer.from(piece)) });
-  // With 1 it says that no file is ignored.
-  if (res.exitCode > 1) throw new Error(`Git could not apply the ignore rules of the checkpoint: ${res.stderr.trim()}`);
-  return new Set(Buffer.concat(found).toString('latin1').split('\0').filter(Boolean).map((path) => path.slice(2)));
+  return askIgnored(rules, ['-c', `core.ignoreCase=${ignoresCase.stdout.trim() === 'true'}`, '-c', 'core.excludesFile=/dev/null'], files, c);
 }
 
-/** Of files that have not changed since `time`: those whose contents are not in the checkpoint under any name. */
+/** Which of these files the ignore rules of now pass over. None that lies behind a link: Git ends at such a name. */
+export async function findIgnoredNow(top: string, files: readonly string[], c: VcsContainmentOptions): Promise<ReadonlySet<string>> {
+  const known = new Map<string, boolean>([['', false]]);
+  const isBehindLink = (folder: string): boolean => {
+    let is = known.get(folder);
+    if (is === undefined) {
+      is = isBehindLink(folderOf(folder)) || look(placeOf(top, folder))?.isSymbolicLink() === true;
+      known.set(folder, is);
+    }
+    return is;
+  };
+  const inProject = files.filter((path) => !isBehindLink(folderOf(path)));
+  return inProject.length === 0 ? new Set() : askIgnored(top, [], inProject, c);
+}
+
+async function askIgnored(cwd: string, settings: readonly string[], files: readonly string[], c: VcsContainmentOptions): Promise<ReadonlySet<string>> {
+  const found = new Set<string>();
+  let rest = '';
+  // This command knows no `--literal-pathspecs`, and a name can begin like a pattern.
+  const input = Buffer.from(files.map((path) => `./${path}`).join('\0'), 'latin1');
+  const res = await execHardenedGit(cwd, [...settings, 'check-ignore', '--no-index', '-z', '--stdin'], {
+    ...c,
+    input,
+    onOutput: (piece) => {
+      const paths = (rest + Buffer.from(piece).toString('latin1')).split('\0');
+      rest = paths.pop()!;
+      for (const path of paths) found.add(path.slice(2));
+    },
+  });
+  // With 1 it says that no file is ignored.
+  if (res.exitCode > 1) throw new Error(`Git could not apply the ignore rules: ${res.stderr.trim()}`);
+  return found;
+}
+
+/** Of files that have not changed since the checkpoint: those whose contents are not in there under any name. */
 async function findUnchangedSince(
   top: string,
-  time: number,
-  contents: ReadonlySet<string>,
+  { commit, madeAt }: StoredCheckpoint,
   files: readonly string[],
   options: GitExecOptions,
 ): Promise<readonly string[]> {
-  const found: string[] = [];
+  const contents = new Map<string, string>();
   const toRead: string[] = [];
+  const pace = new Pace();
   for (const path of files) {
     const place = placeOf(top, path);
     try {
       const st = lstatSync(place);
-      if (st.ctimeMs >= time) continue;
+      if (st.ctimeMs >= madeAt) continue;
       if (st.isFile()) {
         toRead.push(path);
       } else if (st.isSymbolicLink()) {
         const target = readlinkSync(place, 'buffer');
-        const hash = createHash([...contents][0]?.length === 64 ? 'sha256' : 'sha1');
-        if (!contents.has(hash.update(`blob ${target.length}\0`).update(target).digest('hex'))) found.push(path);
+        contents.set(path, createHash(commit.length === 64 ? 'sha256' : 'sha1').update(`blob ${target.length}\0`).update(target).digest('hex'));
       }
     } catch {
       // Deleted just now.
     }
+    if (pace.isDue()) await pace.rest();
   }
-  if (toRead.length > 0) {
-    // What can't be read can't be said to be in there.
-    (await hashObjects(top, [], toRead, options)).forEach((sha, i) => { if (sha === undefined || !contents.has(sha)) found.push(toRead[i]!); });
-  }
-  return found;
+  if (toRead.length > 0) (await hashObjects(top, [], toRead, options)).forEach((sha, i) => { if (sha !== undefined) contents.set(toRead[i]!, sha); });
+  if (toRead.length === 0 && contents.size === 0) return [];
+
+  const others = new Set(contents.values());
+  await listGit(top, ['ls-tree', '-r', '-z', '--full-tree', commit], options, (entry) => others.delete(entry.slice(0, entry.indexOf('\t')).split(' ')[2]!));
+  // What can't be read can't be said to be in there.
+  return [...toRead.filter((path) => !contents.has(path)), ...[...contents].flatMap(([path, sha]) => (others.has(sha) ? [path] : []))];
 }
 
 /**
@@ -306,18 +366,17 @@ export async function findFilesToKeep(input: {
   readonly top: string;
   readonly checkpoint: StoredCheckpoint;
   readonly files: readonly string[];
-  /** Where the checkpoint has another repository. */
-  readonly repositories: readonly string[];
-  /** The contents of the checkpoint's files, as Git names them. */
-  readonly contents: ReadonlySet<string>;
   readonly tmpDir: string;
 }, c: VcsContainmentOptions): Promise<ReadonlySet<string>> {
-  const { top, tmpDir, checkpoint: { commit, madeAt, parent, notes } } = input;
+  const { top, tmpDir, checkpoint } = input;
+  const { commit, madeAt, parent, notes } = checkpoint;
   if (input.files.length === 0) return new Set();
 
   const notThere = new Set(notes?.notThere);
   const files = input.files.filter((path) => !notThere.has(path));
-  const notHeld = new Set([...input.repositories, ...(notes?.notHeld ?? [])]);
+  const folders = await findInTree(top, commit, foldersOfAll(files), c);
+  const notHeld = new Set([...folders].flatMap(([folder, content]) => (content.startsWith(SUBMODULE) ? [folder] : [])));
+  for (const path of notes?.notHeld ?? []) notHeld.add(path);
   const stays = new Set(files.filter((path) => notHeld.has(path) || foldersOf(path).some((folder) => notHeld.has(folder))));
   const others = files.filter((path) => !stays.has(path));
   if (others.length === 0) return stays;
@@ -327,20 +386,17 @@ export async function findFilesToKeep(input: {
     ? others
     : [
         ...await findIgnored(top, commit, rules, others, tmpDir, c),
-        ...await findUnchangedSince(top, madeAt, input.contents, others, { ...c, exactFiles: true }),
+        ...await findUnchangedSince(top, checkpoint, others, { ...c, exactFiles: true }),
       ];
   if (canBeIgnored.length === 0) return stays;
 
   // What was committed is in a checkpoint also when it was ignored, unless it had been deleted.
-  const committed = parent === undefined ? undefined : await listTree(top, parent, c);
-  for (const path of canBeIgnored) if (!committed?.has(path)) stays.add(path);
+  const committed = await findInTree(top, parent ?? '', canBeIgnored, c);
+  for (const path of canBeIgnored) if (committed.get(path)?.startsWith(FOLDER) ?? true) stays.add(path);
   return stays;
 }
 
-/** Names whole folders instead of all the files in them where nothing else is in there that a restore knows of. */
-export function nameTogether(files: readonly string[], others: Iterable<string>): readonly string[] {
-  if (files.length === 0) return [];
-  const shared = new Set<string>();
-  for (const path of others) for (const folder of foldersOf(path)) shared.add(folder);
+/** Names whole folders instead of all the files in them where nothing else is in there that a restore knows of: such folders are `shared`. */
+export function nameTogether(files: readonly string[], shared: ReadonlySet<string>): readonly string[] {
   return [...new Set(files.map((path) => foldersOf(path).find((folder) => !shared.has(folder)) ?? path))].sort();
 }

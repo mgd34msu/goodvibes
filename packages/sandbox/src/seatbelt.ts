@@ -112,6 +112,8 @@ export function buildSeatbeltProfile(
     readonly writableInRo?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
     /** The worktrees of the repositories that the command may write to. What can be closed of them, is. */
     readonly worktrees?: readonly KnownWorktree[] | undefined;
+    /** Folders in which GoodVibes puts something right after the command, so nothing in there may be locked. */
+    readonly neverLocked?: readonly string[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
     /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
     readonly programFolders?: readonly string[] | undefined;
@@ -607,6 +609,12 @@ export function buildSeatbeltProfile(
     ...ownWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...extraRoDenyWriteRules,
     ...worktreeRules(extra?.worktrees ?? []),
+    // What is locked (`chflags uchg`), or has an entry in its access list that says so, not even its owner can delete.
+    // Older systems have no name of its own for the second.
+    ...variantsOf(extra?.neverLocked ?? []).flatMap((p) => [
+      `(deny file-write-flags (subpath "${p}"))`,
+      `(when (defined? 'file-write-acl) (deny file-write-acl (subpath "${p}")))`,
+    ]),
     ...otherDenyWriteRules,
     ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',

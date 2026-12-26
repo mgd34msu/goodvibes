@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { openFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
+import { openForOwner, OWNER } from './rights.ts';
 
 /**
  * The folder of one session that its commands see as `/tmp`. It lies on disk beside GoodVibes' data and lasts as long as
@@ -47,17 +48,28 @@ function linkedTo(link: string): string | null {
   }
 }
 
-/** Makes the folder of a session if it isn't there yet. Undefined where that isn't possible. */
+/** Whether it is a folder that can be used. A command can have closed the one it sees as `/tmp`. */
+const isOpen = (path: string): boolean => {
+  try {
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    return st?.isDirectory() === true && (st.mode & OWNER) === OWNER;
+  } catch {
+    return false;
+  }
+};
+
+/** Makes the folder of a session if it isn't there yet, and opens it if a command has closed it. Undefined where that isn't possible. */
 export function sessionFolder(sessionId: string, dataDir?: string): string | undefined {
   if (!sessionId) return undefined;
   try {
     const all = allSessions(dataDir);
     const link = join(all, nameOf(sessionId));
-    if (PARTS.every((part) => existsSync(join(link, part)))) return realpathSync(link);
+    if (PARTS.every((part) => isOpen(join(link, part)))) return realpathSync(link);
     mkdirSync(all, { recursive: true, mode: 0o700 });
     let name = linkedTo(link);
     if (name === null) symlinkSync(name = newFolder(all), link);
     const folder = join(all, name);
+    openForOwner(folder, OWNER);
     for (const part of PARTS) {
       mkdirSync(join(folder, part), { recursive: true, mode: 0o700 });
       // Programs expect `/tmp` to look like this. Nobody else gets through the folder above it.

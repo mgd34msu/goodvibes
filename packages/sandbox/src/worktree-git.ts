@@ -1,7 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
-import { removeTreeSync } from './fs-safety.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
 
@@ -322,15 +321,4 @@ export function gitAccessFor(options: {
     }
   }
   return { folders: [...folders.values()], around: [...around] };
-}
-
-/** Takes away what a command has put where nothing may be: no mount can keep it from being made. */
-export function removePlanted(folders: readonly GitFolder[]): void {
-  for (const path of folders.flatMap((git) => (git.writable ? git.missing : []))) {
-    try {
-      removeTreeSync(path);
-    } catch {
-      // It is missing, as it should be.
-    }
-  }
 }

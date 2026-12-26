@@ -178,7 +178,7 @@ import { sendViaSmtp } from './smtp.ts';
 
 /** So much of a file goes into one answer; as a multiple of three it leaves pieces that fit together as base64 too. */
 const FILE_PIECE_BYTES = 24 * 1024 * 1024;
-/** The file opened last stays in memory this long, for its next piece or for saving it after a look. */
+/** An opened file stays in memory this long, for its next piece or for saving it after a look. */
 const KEEP_OPENED_MS = 2 * 60_000;
 /** A mail server that is being repaired says no for a while; a mail it refused is asked for a few times, so far apart. */
 const ASK_REFUSED_AGAIN_MS = 60 * 60_000;
@@ -224,7 +224,10 @@ export class EmailService {
   /** By account, until when the stored mails are left alone that its mail server refused. */
   private readonly refusedMailsWaitUntil = new Map<string, number>();
   private readonly openingFiles = new Map<string, SingleFlightEntry<Buffer>>();
-  private openedFile: { readonly id: string; readonly bytes: Buffer; readonly timer: ReturnType<typeof setTimeout> } | undefined;
+  /** Every file that is being sent in pieces, and of those sent whole the last one, by attachment. */
+  private readonly openedFiles = new Map<string, {
+    readonly bytes: Buffer; readonly isSentWhole: boolean; readonly timer: ReturnType<typeof setTimeout>;
+  }>();
   private autoSyncCursor = 0;
   private disposed = false;
 
@@ -419,8 +422,7 @@ export class EmailService {
     this.disposed = true;
     this.disposeController.abort(new Error('EmailService disposed'));
     this.supervisor.stop();
-    clearTimeout(this.openedFile?.timer);
-    this.openedFile = undefined;
+    for (const id of this.openedFiles.keys()) this.forgetOpened(id);
   }
 
   private isUnresolvedSecretRef(value: string | undefined): boolean {
@@ -817,10 +819,10 @@ export class EmailService {
     return bytes;
   }
 
-  /** The file itself: as it is stored here, or fetched from the mail account the moment somebody opens it. */
-  private async attachmentBytes(row: AttachmentRow, signal?: AbortSignal): Promise<Buffer> {
+  /** The file itself: as it is stored here, or fetched from the mail account to be sent on up to `end`. */
+  private async attachmentBytes(row: AttachmentRow, end: number, signal?: AbortSignal): Promise<Buffer> {
     if (!row.remotePlace) return Buffer.from(row.contentBase64, 'base64');
-    let bytes = this.openedFile?.id === row.id ? this.openedFile.bytes : undefined;
+    let bytes = this.openedFiles.get(row.id)?.bytes;
     if (!bytes) {
       const place = JSON.parse(row.remotePlace) as AttachmentPlace;
       bytes = await runSingleFlight(
@@ -833,11 +835,20 @@ export class EmailService {
       // The size in the list came from the mail account, which counts some files larger than they are.
       if (bytes.length !== row.sizeBytes) this.db.query('UPDATE mod_email_attachments SET size_bytes = ? WHERE id = ?').run(bytes.length, row.id);
     }
-    clearTimeout(this.openedFile?.timer);
-    const timer = setTimeout(() => { this.openedFile = undefined; }, KEEP_OPENED_MS);
-    unrefTimer(timer);
-    this.openedFile = { id: row.id, bytes, timer };
+    this.keepOpened(row.id, bytes, end >= bytes.length);
     return bytes;
+  }
+
+  private keepOpened(id: string, bytes: Buffer, isSentWhole: boolean): void {
+    for (const [other, file] of this.openedFiles) if (other === id || (isSentWhole && file.isSentWhole)) this.forgetOpened(other);
+    const timer = setTimeout(() => this.forgetOpened(id), KEEP_OPENED_MS);
+    unrefTimer(timer);
+    this.openedFiles.set(id, { bytes, isSentWhole, timer });
+  }
+
+  private forgetOpened(id: string): void {
+    clearTimeout(this.openedFiles.get(id)?.timer);
+    this.openedFiles.delete(id);
   }
 
   /** Opening a file from a mail marks the session as externally exposed, with as much of the file as can be compared. */
@@ -862,10 +873,10 @@ export class EmailService {
   /** An attachment with its file; a very large one comes in pieces, each from its `offset` on. */
   async getAttachment(attachmentId: string, sessionId?: string, offset = 0): Promise<AttachmentPiece> {
     const row = this.attachmentRow(attachmentId);
-    const bytes = await this.attachmentBytes(row);
+    const end = offset + FILE_PIECE_BYTES;
+    const bytes = await this.attachmentBytes(row, end);
     this.recordOpened(sessionId, row, bytes);
     const { id, emailId, filename, contentType, createdAt } = row;
-    const end = offset + FILE_PIECE_BYTES;
     return {
       id, emailId, filename, contentType, createdAt,
       sizeBytes: bytes.length,
@@ -877,7 +888,7 @@ export class EmailService {
   /** The same for a session that works with the file itself. */
   async openAttachment(attachmentId: string, sessionId?: string, signal?: AbortSignal): Promise<ListedAttachment & { readonly bytes: Buffer }> {
     const row = this.attachmentRow(attachmentId);
-    const bytes = await this.attachmentBytes(row, signal);
+    const bytes = await this.attachmentBytes(row, Infinity, signal);
     this.recordOpened(sessionId, row, bytes);
     const { id, emailId, filename, contentType, createdAt } = row;
     return { id, emailId, filename, contentType, createdAt, sizeBytes: bytes.length, bytes };

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!--
+  The page that a plugin's panel, an app of an MCP server and a relayed preview are shown in. A page that the web app
+  writes into a frame takes over the web app's own rule, which allows no script in the page. This one is loaded, so it
+  has a rule of its own: scripts may run, and nothing is loaded from anywhere. The web app sends it the page once.
+  The name ends in .htm because the desktop app puts the web app's rule on every file that ends in .html.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+<title>GoodVibes</title>
+<script>
+(function () {
+  // Only for a page that is kept apart from the web app and its data.
+  var apart = self.origin === 'null';
+  if (parent === self) return;
+  if (apart) {
+    addEventListener('message', function take(event) {
+      if (event.source !== parent || !event.data || typeof event.data.framePage !== 'string') return;
+      removeEventListener('message', take);
+      var port = event.ports[0];
+      var tell = port.postMessage.bind(port);
+      document.open();
+      // Some browsers report a load for a link to a mark in the page too, so the web app is told when the page is left.
+      addEventListener('pagehide', function () { tell('left'); }, true);
+      document.write(event.data.framePage);
+      document.close();
+    });
+  }
+  addEventListener('load', function () {
+    setTimeout(function () { parent.postMessage({ framePageReady: true }, '*'); });
+  });
+})();
+</script>
+</head>
+<body></body>
+</html>

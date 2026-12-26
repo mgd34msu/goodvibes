@@ -14,6 +14,7 @@ import {
   setContextEdits,
   withMessageIds,
   type EventSink,
+  type ModelMessage,
   type ModelMessagesPart,
 } from '@goodvibes/kernel';
 import { doInSteps } from '@goodvibes/sandbox';
@@ -374,17 +375,18 @@ export const MovedPartSchema = z.object({
 });
 export type MovedPart = z.infer<typeof MovedPartSchema>;
 
-/** One part after the other of what the model was given in these turns. The thinking stays here: it is signed, which may count for the account here only. */
+/** `kept` as it is stored. The thinking stays here: it is signed, which may count for the account here only. */
+export const partToMove = (turnId: string, summaryId: string | undefined, kept: readonly ModelMessage[]): MovedPart => ({
+  turnId,
+  ...(summaryId === undefined ? {} : { summaryId }),
+  messages: (kept as readonly KeptMessage[]).map(({ thinkingBlocks: _signed, ...message }) => MovedMessageSchema.parse(message)),
+});
+
+/** One part after the other of what the model was given in these turns. */
 export function* partsToMove(sink: EventSink, sessionId: string, turnIds: ReadonlySet<string | undefined>): Generator<MovedPart> {
   for (const [turnId, parts] of listModelMessageParts(sink.db, sessionId)) {
     if (!turnIds.has(turnId)) continue;
-    for (const part of parts) {
-      yield {
-        turnId,
-        ...(part.summaryId === undefined ? {} : { summaryId: part.summaryId }),
-        messages: readPart(sink, { sessionId, turnId }, part).map(({ thinkingBlocks: _signed, ...message }) => MovedMessageSchema.parse(message)),
-      };
-    }
+    for (const part of parts) yield partToMove(turnId, part.summaryId, readPart(sink, { sessionId, turnId }, part));
   }
 }
 

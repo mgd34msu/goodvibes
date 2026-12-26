@@ -23,6 +23,7 @@ import {
   chooseProgramModel,
   createInitialClientState,
   elsewhereLine,
+  GoodVibesRpcError,
   isStopping,
   newIdempotencyKey,
   secretPromptIn,
@@ -87,7 +88,7 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { endSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
@@ -349,6 +350,9 @@ export function ChatView(props: {
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
   const isSending = draft.sending !== undefined && draft.sending.client === client;
   const onTheWay = isSending ? draft.onTheWay : undefined;
+  useEffect(() => {
+    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
+  }, [activeSessionId, isLoading, messages, queued]);
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -1051,11 +1055,20 @@ export function ChatView(props: {
         ? await (await import('../lib/large-files.ts')).sendFilesOf(reqClient, sid, sending)
         : sending.files;
       if (!files) return;
-      await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
-        sessionId: sid,
-        content: raw || `Attached ${files.map((file) => file.name).join(', ')}`,
-        ...(files.length > 0 ? { attachments: files } : {}),
-      }, { idempotencyKey: newIdempotencyKey() });
+      const content = raw || `Attached ${files.map((file) => file.name).join(', ')}`;
+      const there = sid !== activeSessionId ? { messages: [], queued: [] } : isLoading ? undefined : { messages, queued };
+      try {
+        await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
+          sessionId: sid,
+          content,
+          ...(files.length > 0 ? { attachments: files } : {}),
+        }, { idempotencyKey: there ? keyOfSending(sid, content, sending, there) : newIdempotencyKey() });
+        forgetUnanswered(sid);
+      } catch (err) {
+        const isRefused = isStepUpCancelledError(err) || (err instanceof GoodVibesRpcError && err.code !== undefined);
+        if (isRefused) forgetUnanswered(sid);
+        throw err;
+      }
       done = 'message';
       if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
     } catch (err) {

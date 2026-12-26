@@ -424,7 +424,7 @@ export function SettingsModal(props: {
 
   useEffect(() => {
     if (!open || state.connection !== 'connected' || !activeSessionId) return;
-    void read<{ exposures: Exposure[] }>(exposuresOf(activeSessionId),'exposure.list', { sessionId: activeSessionId }, (r) => {
+    void read<{ exposures: Exposure[] }>(exposuresOf(activeSessionId), 'exposure.list', { sessionId: activeSessionId }, (r) => {
       setSessionExposuresBySession((prev) => ({ ...prev, [activeSessionId]: r.exposures }));
     });
   }, [open, client, state.connection, activeSessionId]);

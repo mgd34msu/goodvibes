@@ -436,15 +436,3 @@ export function resolveSafeTrashMailbox(specialUse: SpecialUseMailboxes): string
   }
   return specialUse.trash;
 }
-
-/**
- * Detect RFC 2177 IDLE untagged mailbox change notifications (`* N EXISTS`, `* N RECENT`, `* N EXPUNGE`).
- */
-export function parseImapIdleNotice(line: string): { readonly kind: 'exists' | 'recent' | 'expunge'; readonly count: number } | null {
-  const m = /^\*\s+(\d+)\s+(EXISTS|RECENT|EXPUNGE)\b/i.exec(line.trim());
-  if (!m) return null;
-  return {
-    kind: m[2]!.toLowerCase() as 'exists' | 'recent' | 'expunge',
-    count: Number.parseInt(m[1]!, 10),
-  };
-}

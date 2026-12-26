@@ -27,7 +27,7 @@ export const answered = <T>(
 /** Stands in a list that could not be loaded; the notice line says why. */
 export const NOT_LOADED = 'Not loaded.';
 
-export const isFailure =(notice: string | undefined): boolean => notice?.startsWith(FAILED) ?? false;
+export const isFailure = (notice: string | undefined): boolean => notice?.startsWith(FAILED) ?? false;
 
 /** How every screen shows its notice line. */
 export function noticeLine(notice: string, tokens: TuiThemeTokens): { readonly text: string; readonly style: { readonly fg: string; readonly bold: true } } {

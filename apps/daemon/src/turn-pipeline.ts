@@ -1690,7 +1690,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ? ownTurns.checkpoint(ctx.session.id, ctx.turnId)
             : daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal }));
         } catch {
-          // Non-fatal if git repo is empty or unavailable
+          // The reply comes without one too. What can't be saved in Git stands in the chat already.
         }
 
         // Run turn recall BEFORE evaluating overrides or starting the driver session so

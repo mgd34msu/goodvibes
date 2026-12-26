@@ -1,18 +1,17 @@
-import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Dirent } from 'node:fs';
+import { freemem, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
+import { fileStamp, isSettled, readSubmodulePaths, type HashSize } from './index-file.ts';
 
-const MAX_GIT_CONFIG_BYTES = 512 * 1024;
+/** A path fits into this, and nothing else stands in these files. */
 const MAX_GITFILE_BYTES = 8 * 1024;
 const MAX_HEAD_PROBE_BYTES = 255;
-const MAX_GIT_INDEX_BYTES = 64 * 1024 * 1024;
-const MAX_INCLUDE_DEPTH = 8;
-const MAX_INCLUDE_FILES = 128;
+/** To read the settings takes so many times their size. */
+const CONFIG_MEMORY = 16;
+/** Git itself follows no more than these. */
+const MAX_INCLUDE_DEPTH = 10;
 const MAX_SYMLINK_HOPS = 40;
-const MAX_SUBMODULE_SCAN_DEPTH = 16;
-const MAX_SUBMODULE_SCAN_DIRS = 512;
-const MAX_SUBMODULE_NEST_DEPTH = 4;
 const SKIP_MODULE_INTERNAL_DIRS: ReadonlySet<string> = new Set([
   'objects',
   'refs',
@@ -168,6 +167,8 @@ export interface BuildHardenedGitEnvOptions {
    * is always stripped.
    */
   readonly allowGitIndexFile?: boolean | undefined;
+  /** For a run that reaches a remote over HTTPS. */
+  readonly allowHttpsProtocol?: boolean | undefined;
 }
 
 /**
@@ -193,7 +194,7 @@ export function buildHardenedGitEnv(
   out['GIT_TERMINAL_PROMPT'] = '0';
   out['GIT_CONFIG_NOSYSTEM'] = '1';
   out['GIT_ASKPASS'] = 'true';
-  out['GIT_ALLOW_PROTOCOL'] = '';
+  out['GIT_ALLOW_PROTOCOL'] = options?.allowHttpsProtocol === true ? 'https' : '';
   out['GIT_NO_LAZY_FETCH'] = '1';
   // Some of what Git says is read here, and all of it stands between texts in English.
   out['LANGUAGE'] = 'C';
@@ -205,6 +206,11 @@ interface ParsedConfigEntry {
   readonly subsection: string | undefined;
   readonly key: string;
   readonly value: string;
+}
+
+/** Settings of any size are read, as long as there is the memory for it. */
+function readConfigFile(filePath: string, label: string): string | null {
+  return readBoundedRegularTextFile(filePath, Math.floor(freemem() / CONFIG_MEMORY), label, true);
 }
 
 function readBoundedRegularTextFile(
@@ -531,21 +537,13 @@ function resolveGitCommonDir(gitDir: string): string | null {
   return commonDir;
 }
 
-interface ModuleScanBudget {
-  visitedDirs: number;
-  commondirDepth: number;
+/** Which Git folders a look at the submodules is in, and which it has been through, so that none is entered twice. */
+interface ModuleScan {
   readonly activeGitDirs: Set<string>;
   readonly completedModulesRoots: Set<string>;
 }
 
-function createModuleScanBudget(): ModuleScanBudget {
-  return {
-    visitedDirs: 0,
-    commondirDepth: 0,
-    activeGitDirs: new Set<string>(),
-    completedModulesRoots: new Set<string>(),
-  };
-}
+const beginModuleScan = (): ModuleScan => ({ activeGitDirs: new Set(), completedModulesRoots: new Set() });
 
 function canonicalizeDirForCycleCheck(dirPath: string): string {
   try {
@@ -558,7 +556,7 @@ function canonicalizeDirForCycleCheck(dirPath: string): string {
 function collectModulesDirConfigFiles(
   gitDir: string,
   out: Set<string>,
-  budget: ModuleScanBudget,
+  scan: ModuleScan,
 ): void {
   const modulesRoot = join(gitDir, 'modules');
   let rootSt: ReturnType<typeof lstatSync>;
@@ -578,88 +576,72 @@ function collectModulesDirConfigFiles(
   }
 
   const realModulesRoot = canonicalizeDirForCycleCheck(modulesRoot);
-  if (budget.completedModulesRoots.has(realModulesRoot)) {
+  if (scan.completedModulesRoots.has(realModulesRoot)) {
     return;
   }
 
-  const walk = (dir: string, depth: number): void => {
-    if (depth > MAX_SUBMODULE_SCAN_DEPTH) {
-      throw new GitHardeningError(
-        `Submodule modules directory nesting exceeded limit (${MAX_SUBMODULE_SCAN_DEPTH}) at "${dir}"`,
-      );
-    }
-    budget.visitedDirs += 1;
-    if (budget.visitedDirs > MAX_SUBMODULE_SCAN_DIRS) {
-      throw new GitHardeningError(
-        `Submodule modules directory scan exceeded limit (${MAX_SUBMODULE_SCAN_DIRS}) at "${modulesRoot}"`,
-      );
-    }
-    let names: string[];
+  const walk = (dir: string): void => {
+    let entries: Dirent[];
     try {
-      names = readdirSync(dir);
+      entries = readdirSync(dir, { withFileTypes: true });
     } catch (err) {
       throw new GitHardeningError(
         `Failed to read submodule modules directory "${dir}": ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    for (const name of names) {
+    for (const entry of entries) {
+      const { name } = entry;
       const full = join(dir, name);
-      let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(full);
-      } catch (err) {
-        throw new GitHardeningError(
-          `Failed to inspect submodule modules entry "${full}": ${err instanceof Error ? err.message : String(err)}`,
-        );
+      let kind: Pick<Dirent, 'isSymbolicLink' | 'isFile' | 'isDirectory'> = entry;
+      if (!entry.isSymbolicLink() && !entry.isFile() && !entry.isDirectory()) {
+        // Not every file system says in the list of a folder what each entry is.
+        try {
+          kind = lstatSync(full);
+        } catch (err) {
+          throw new GitHardeningError(
+            `Failed to inspect submodule modules entry "${full}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
-      if (st.isSymbolicLink()) {
+      if (kind.isSymbolicLink()) {
         throw new GitHardeningError(`Refusing symlink inside submodule modules directory at "${full}"`);
       }
-      if (name === 'commondir' && st.isFile()) {
-        collectGitDirConfigFiles(dir, out, out, budget);
-      } else if ((name === 'config' || name === 'config.worktree') && st.isFile()) {
+      if (name === 'commondir' && kind.isFile()) {
+        collectGitDirConfigFiles(dir, out, out, scan);
+      } else if ((name === 'config' || name === 'config.worktree') && kind.isFile()) {
         out.add(full);
-      } else if (st.isDirectory() && !SKIP_MODULE_INTERNAL_DIRS.has(name)) {
-        walk(full, depth + 1);
+      } else if (kind.isDirectory() && !SKIP_MODULE_INTERNAL_DIRS.has(name)) {
+        walk(full);
       }
     }
   };
 
-  walk(modulesRoot, 0);
-  budget.completedModulesRoots.add(realModulesRoot);
+  walk(modulesRoot);
+  scan.completedModulesRoots.add(realModulesRoot);
 }
 
 function collectGitDirConfigFiles(
   gitDir: string,
   out: Set<string>,
-  outModuleConfigs?: Set<string>,
-  scanBudget?: ModuleScanBudget,
+  outModuleConfigs: Set<string> = out,
+  scan: ModuleScan = beginModuleScan(),
 ): void {
-  const budget = scanBudget ?? createModuleScanBudget();
   const realGitDir = canonicalizeDirForCycleCheck(gitDir);
-  if (budget.activeGitDirs.has(realGitDir)) {
+  if (scan.activeGitDirs.has(realGitDir)) {
     throw new GitHardeningError(`Cyclic git commondir reference detected at "${realGitDir}"`);
   }
-  if (budget.commondirDepth > MAX_SUBMODULE_SCAN_DEPTH) {
-    throw new GitHardeningError(
-      `Git commondir nesting exceeded limit (${MAX_SUBMODULE_SCAN_DEPTH}) at "${realGitDir}"`,
-    );
-  }
-  const moduleOut = outModuleConfigs ?? out;
   out.add(join(gitDir, 'config'));
   out.add(join(gitDir, 'config.worktree'));
 
-  budget.activeGitDirs.add(realGitDir);
-  budget.commondirDepth += 1;
+  scan.activeGitDirs.add(realGitDir);
   try {
     const commonDir = resolveGitCommonDir(gitDir);
     if (commonDir !== null) {
-      collectGitDirConfigFiles(commonDir, out, moduleOut, budget);
+      collectGitDirConfigFiles(commonDir, out, outModuleConfigs, scan);
     }
-    collectModulesDirConfigFiles(gitDir, moduleOut, budget);
+    collectModulesDirConfigFiles(gitDir, outModuleConfigs, scan);
   } finally {
-    budget.commondirDepth -= 1;
-    budget.activeGitDirs.delete(realGitDir);
+    scan.activeGitDirs.delete(realGitDir);
   }
 }
 
@@ -747,7 +729,7 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   }
   const collected = new Set<string>();
   const submoduleCollected = new Set<string>();
-  const scanBudget = createModuleScanBudget();
+  const scan = beginModuleScan();
   let cur = startDir;
   let bareGitDir: string | undefined;
 
@@ -771,7 +753,7 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
         // Always inspect commondir + config files on `.git/` directories, and only terminate
         // the upward walk when `.git/` is a genuine Git directory (preventing empty/decoy `.git/`
         // subdirectories from masking an enclosing parent repository's `.git/config`).
-        collectGitDirConfigFiles(dotGit, collected, submoduleCollected, scanBudget);
+        collectGitDirConfigFiles(dotGit, collected, submoduleCollected, scan);
         if (isValidGitDirectory(dotGit)) {
           const commonDir = resolveGitCommonDir(dotGit) ?? undefined;
           return {
@@ -797,7 +779,7 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
         }
         assertExistingRealDir(gitDir, 'gitdir target');
         const commonDir = resolveGitCommonDir(gitDir) ?? undefined;
-        collectGitDirConfigFiles(gitDir, collected, submoduleCollected, scanBudget);
+        collectGitDirConfigFiles(gitDir, collected, submoduleCollected, scan);
         return {
           configFiles: [...collected],
           submoduleConfigFiles: [...submoduleCollected],
@@ -812,7 +794,7 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
 
     const bareCheck = inspectGitDirectoryStructure(cur);
     if (bareCheck.hasRepoMarkers) {
-      collectGitDirConfigFiles(cur, collected, submoduleCollected, scanBudget);
+      collectGitDirConfigFiles(cur, collected, submoduleCollected, scan);
       // Do NOT stop early on bare-looking directories without `.git`: keep walking upward so
       // any enclosing ancestor `.git/config` is also inspected and neutralized even if C Git
       // rejects this bare candidate and climbs to an enclosing parent repository.
@@ -835,86 +817,20 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   };
 }
 
-function extractGitlinkPathsFromIndex(indexPath: string, hashSize: 20 | 32): readonly string[] {
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(indexPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
+function gitlinksIn(indexPath: string, hashSize: HashSize): readonly string[] {
+  switch (inspectGitDirEntry(indexPath)) {
+    case 'missing':
       return [];
-    }
-    throw new GitHardeningError(
-      `Failed to inspect git index at "${indexPath}": ${err instanceof Error ? err.message : String(err)}`,
-    );
+    case 'file':
+      break;
+    default:
+      throw new GitHardeningError(`Refusing non-regular git index at "${indexPath}"`);
   }
-  if (st.isSymbolicLink() || !st.isFile()) {
-    throw new GitHardeningError(`Refusing non-regular git index at "${indexPath}"`);
-  }
-  if (st.size < 12) {
-    return [];
-  }
-  if (st.size > MAX_GIT_INDEX_BYTES) {
-    throw new GitHardeningError(
-      `Git index at "${indexPath}" exceeds maximum safe size (${st.size} > ${MAX_GIT_INDEX_BYTES} bytes)`,
-    );
-  }
-  let buf: Buffer;
   try {
-    buf = readFileSync(indexPath);
+    return readSubmodulePaths(indexPath, hashSize);
   } catch (err) {
-    throw new GitHardeningError(
-      `Failed to read git index at "${indexPath}": ${err instanceof Error ? err.message : String(err)}`,
-    );
+    throw new GitHardeningError(`Failed to read git index at "${indexPath}": ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (buf.length < 12 || buf[0] !== 0x44 || buf[1] !== 0x49 || buf[2] !== 0x52 || buf[3] !== 0x43) {
-    return [];
-  }
-  const version = buf.readUInt32BE(4);
-  if (version !== 2 && version !== 3 && version !== 4) {
-    return [];
-  }
-  const count = buf.readUInt32BE(8);
-  let offset = 12;
-  let prevPath = '';
-  const gitlinks: string[] = [];
-  for (let i = 0; i < count; i += 1) {
-    if (offset + 42 + hashSize > buf.length) break;
-    const mode = buf.readUInt32BE(offset + 24);
-    const flags = buf.readUInt16BE(offset + 40 + hashSize);
-    let pos = offset + 42 + hashSize;
-    if (version >= 3 && (flags & 0x4000) !== 0) {
-      pos += 2;
-      if (pos > buf.length) break;
-    }
-    let entryPath: string;
-    if (version === 4) {
-      if (pos >= buf.length) break;
-      let c = buf[pos++]!;
-      let strip = c & 0x7f;
-      while ((c & 0x80) !== 0) {
-        if (pos >= buf.length) break;
-        c = buf[pos++]!;
-        strip = ((strip + 1) << 7) | (c & 0x7f);
-      }
-      const nul = buf.indexOf(0, pos);
-      if (nul < 0) break;
-      const suffix = buf.subarray(pos, nul).toString('utf8');
-      entryPath = prevPath.slice(0, Math.max(0, prevPath.length - strip)) + suffix;
-      prevPath = entryPath;
-      offset = nul + 1;
-    } else {
-      const nul = buf.indexOf(0, pos);
-      if (nul < 0) break;
-      entryPath = buf.subarray(pos, nul).toString('utf8');
-      const rawLen = nul - offset;
-      offset += (rawLen + 8) & ~7;
-    }
-    if (mode === 0o160000 && entryPath) {
-      gitlinks.push(entryPath);
-    }
-  }
-  return gitlinks;
 }
 
 function assertSafeSubmoduleRelPath(rawPath: string, sourceLabel: string): string {
@@ -935,20 +851,20 @@ function assertSafeSubmoduleRelPath(rawPath: string, sourceLabel: string): strin
   return rawPath;
 }
 
+/**
+ * What a submodule can say for itself against the flags for all of them. Only those that do get flags of their own: a
+ * command line has no room for thousands.
+ */
+const OWN_SUBMODULE_SETTINGS: ReadonlySet<string> = new Set(['ignore', 'update', 'fetchrecursesubmodules']);
+
 function collectWorktreeSubmodules(
   worktreeRoot: string,
   gitDir: string,
   outConfigs: Set<string>,
   outSubmoduleNames: Set<string>,
-  hashSize: 20 | 32,
-  nestDepth: number,
+  hashSize: HashSize,
   visitedWorktrees: Set<string>,
 ): void {
-  if (nestDepth > MAX_SUBMODULE_NEST_DEPTH) {
-    throw new GitHardeningError(
-      `Submodule nesting exceeded limit (${MAX_SUBMODULE_NEST_DEPTH}) at "${worktreeRoot}"`,
-    );
-  }
   let realWorktree = resolve(worktreeRoot);
   try {
     realWorktree = realpathSync(realWorktree);
@@ -960,17 +876,14 @@ function collectWorktreeSubmodules(
 
   const candidatePaths = new Set<string>();
   const gitmodulesPath = join(realWorktree, '.gitmodules');
-  const gitmodulesContent = readBoundedRegularTextFile(
-    gitmodulesPath,
-    MAX_GIT_CONFIG_BYTES,
-    '.gitmodules',
-    true,
-  );
+  const gitmodulesContent = readConfigFile(gitmodulesPath, '.gitmodules');
   if (gitmodulesContent !== null) {
     const entries = parseGitConfigStrict(gitmodulesContent, gitmodulesPath);
     for (const entry of entries) {
       if (entry.section === 'submodule' && entry.subsection !== undefined) {
-        outSubmoduleNames.add(assertNeutralizableSubsection(entry.subsection, 'submodule', gitmodulesPath));
+        if (OWN_SUBMODULE_SETTINGS.has(entry.key)) {
+          outSubmoduleNames.add(assertNeutralizableSubsection(entry.subsection, 'submodule', gitmodulesPath));
+        }
         if (entry.key === 'path' && entry.value.trim().length > 0) {
           candidatePaths.add(assertSafeSubmoduleRelPath(entry.value.trim(), gitmodulesPath));
         }
@@ -978,7 +891,7 @@ function collectWorktreeSubmodules(
     }
   }
 
-  for (const gitlinkPath of extractGitlinkPathsFromIndex(join(gitDir, 'index'), hashSize)) {
+  for (const gitlinkPath of gitlinksIn(join(gitDir, 'index'), hashSize)) {
     candidatePaths.add(assertSafeSubmoduleRelPath(gitlinkPath, join(gitDir, 'index')));
   }
 
@@ -1013,7 +926,6 @@ function collectWorktreeSubmodules(
         outConfigs,
         outSubmoduleNames,
         hashSize,
-        nestDepth + 1,
         visitedWorktrees,
       );
     } else if (subSt.isFile()) {
@@ -1037,7 +949,6 @@ function collectWorktreeSubmodules(
         outConfigs,
         outSubmoduleNames,
         hashSize,
-        nestDepth + 1,
         visitedWorktrees,
       );
     } else {
@@ -1438,6 +1349,33 @@ interface InspectConfigOptions {
   readonly opened?: OpenedRepository | undefined;
 }
 
+/** What the check needs of a settings file. Which remote branch belongs to a branch isn't, and that can be nearly all of it. */
+function readConfig(file: string): readonly ParsedConfigEntry[] | null {
+  const content = readConfigFile(file, 'git config');
+  return content === null
+    ? null
+    : parseGitConfigStrict(content, file).filter(({ section, key }) => section !== 'branch' || key === 'mergeoptions');
+}
+
+const knownConfigs = new Map<string, { readonly stamp: string; readonly entries: readonly ParsedConfigEntry[] }>();
+
+/**
+ * The settings of the repository itself, which are read for each run of Git. They are read again only when the file has
+ * changed. Commands in the sandbox can't write there, unlike to those of a repository inside the project.
+ */
+function readOwnConfig(file: string): readonly ParsedConfigEntry[] | null {
+  const now = Date.now();
+  const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!st) return null;
+  const stamp = fileStamp(st);
+  const known = knownConfigs.get(file);
+  if (known?.stamp === stamp) return known.entries;
+  const entries = readConfig(file);
+  if (entries !== null && isSettled(st, now)) knownConfigs.set(file, { stamp, entries });
+  else knownConfigs.delete(file);
+  return entries;
+}
+
 function inspectConfigFileRecursive(
   filePath: string,
   depth: number,
@@ -1450,17 +1388,13 @@ function inspectConfigFileRecursive(
   if (depth > MAX_INCLUDE_DEPTH) {
     throw new GitHardeningError(`Git config include depth exceeded limit (${MAX_INCLUDE_DEPTH}) at "${normalized}"`);
   }
-  if (visited.size >= MAX_INCLUDE_FILES) {
-    throw new GitHardeningError(`Git config include file count exceeded limit (${MAX_INCLUDE_FILES})`);
-  }
 
-  const content = readBoundedRegularTextFile(normalized, MAX_GIT_CONFIG_BYTES, 'git config', true);
-  if (content === null) {
+  const entries = depth === 0 && options?.opened !== undefined ? readOwnConfig(normalized) : readConfig(normalized);
+  if (entries === null) {
     return;
   }
   visited.add(normalized);
 
-  const entries = parseGitConfigStrict(content, normalized);
   for (const entry of entries) {
     if (entry.section === 'core' && entry.subsection === undefined && (entry.key === 'protecthfs' || entry.key === 'protectntfs')) {
       const trimmedVal = entry.value.trim();
@@ -1523,13 +1457,14 @@ function inspectConfigFileRecursive(
         findings.branchMergeOptions.add(assertNeutralizableSubsection(entry.subsection, 'branch', normalized));
       }
     } else if (entry.section === 'submodule' && entry.subsection !== undefined) {
-      const sub = assertNeutralizableSubsection(entry.subsection, 'submodule', normalized);
       if (entry.key === 'gitdir' && entry.value.trim().length > 0) {
         throw new GitHardeningError(
-          `Refusing repo-local submodule gitdir override "submodule.${sub}.gitdir" in "${normalized}"`,
+          `Refusing repo-local submodule gitdir override "submodule.${entry.subsection}.gitdir" in "${normalized}"`,
         );
       }
-      findings.submodules.add(sub);
+      if (OWN_SUBMODULE_SETTINGS.has(entry.key)) {
+        findings.submodules.add(assertNeutralizableSubsection(entry.subsection, 'submodule', normalized));
+      }
     } else if (entry.section === 'extensions' && entry.subsection === undefined && entry.key === 'objectformat') {
       if (entry.value.trim().toLowerCase() === 'sha256') {
         findings.objectFormatSha256 = true;
@@ -1661,6 +1596,12 @@ export interface RepositoryFilters {
   readonly repoLfsPrograms: boolean;
 }
 
+export interface BuildHardenedGitArgsOptions {
+  /** For a run that reaches a remote over HTTPS. */
+  readonly allowHttpsProtocol?: boolean | undefined;
+  readonly onRepository?: ((found: RepositoryFilters) => void) | undefined;
+}
+
 /**
  * Build hardened git argv that neutralizes hooks (both `core.hooksPath` and Git 2.55+
  * `hook.<name>.{event,command,enabled}`, the repository's and the person's own), fsmonitor, SSH/ext
@@ -1671,14 +1612,18 @@ export interface RepositoryFilters {
  * or `merge.<name>.driver` entries discovered in `.git/config` (GHSA-7x36-8jrh-v4pw).
  *
  * Fails closed (`GitHardeningError`) if repo-local `.git/config` (or its includes / gitdir
- * pointers) is unreadable, symlinked, non-regular, oversized, or malformed.
+ * pointers) is unreadable, symlinked, non-regular, larger than the memory there is, or malformed.
  */
 export function buildHardenedGitArgs(
   repoRoot: string | undefined,
   args: readonly string[],
-  onRepository?: (found: RepositoryFilters) => void,
+  { allowHttpsProtocol = false, onRepository }: BuildHardenedGitArgsOptions = {},
 ): string[] {
-  const hardenedFlags: string[] = [...STATIC_HARDENED_GIT_FLAGS, ...withoutPersonalHooks()];
+  const hardenedFlags: string[] = [
+    ...STATIC_HARDENED_GIT_FLAGS,
+    ...withoutPersonalHooks(),
+    ...(allowHttpsProtocol ? ['-c', 'protocol.https.allow=always'] : []),
+  ];
 
   if (repoRoot !== undefined) {
     const layout = discoverRepoLayout(repoRoot);
@@ -1740,14 +1685,13 @@ export function buildHardenedGitArgs(
 
     if (layout.worktreeRoot !== undefined && layout.gitDir !== undefined) {
       const subConfigs = new Set<string>();
-      const hashSize: 20 | 32 = findings.objectFormatSha256 ? 32 : 20;
+      const hashSize: HashSize = findings.objectFormatSha256 ? 32 : 20;
       collectWorktreeSubmodules(
         layout.worktreeRoot,
         layout.gitDir,
         subConfigs,
         findings.submodules,
         hashSize,
-        0,
         new Set<string>(),
       );
       for (const cfg of subConfigs) {

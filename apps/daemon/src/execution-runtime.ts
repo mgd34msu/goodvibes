@@ -44,7 +44,7 @@ import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
 import { mcpServersOfValue } from './mcp-manager.ts';
-import { keepInSession } from './safety-checkpoints.ts';
+import { keepInSession, sayWithoutCheckpoint } from './safety-checkpoints.ts';
 
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
@@ -385,7 +385,8 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         .filter((r) => r.readOnly !== true)
         .map((r) => ({ dir: r.worktreePath ?? r.path, projectId: r.projectId })),
     ];
-    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs, signal });
+    const onFailed = (dir: string, error: unknown): void => sayWithoutCheckpoint(daemon, { sessionId, dir, error, signal });
+    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs, signal }, onFailed);
     const gitRepos = folders.map((folder) => {
       const projectId = candidates.find((c) => c.dir === folder.dir)?.projectId;
       return { cwd: folder.path, ...(projectId ? { projectId } : {}) };
@@ -403,7 +404,11 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         turnId,
         requireOsContainment: requireOs,
         signal,
+      }).catch((err: unknown) => {
+        onFailed(single.cwd, err);
+        return undefined;
       });
+      if (!cp) return [];
       if (!daemon.live.daemonStopped && !daemon.sink.isClosed() && !signal.aborted && daemon.sink.getSession(sessionId)) {
         daemon.sink.recordCheckpoint({
           ...cp,
@@ -422,6 +427,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       repos: gitRepos,
       requireOsContainment: requireOs,
       signal,
+      onFailed,
     });
     if (!daemon.live.daemonStopped && !daemon.sink.isClosed() && !signal.aborted && daemon.sink.getSession(sessionId)) {
       for (const cp of group.checkpoints) {

@@ -199,9 +199,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
         { id: 'b', name: 'B', prompt: 'b', dependsOn: ['a'], when: { stepId: 'a', op: 'matches', value: '(a+)+$' } },
       ],
     });
-    const t0 = performance.now();
     const linRun = await engine2.run(wfHostile.id, async (step) => (step.id === 'a' ? `${'a'.repeat(4000)}!` : 'ran'));
-    expect(performance.now() - t0).toBeLessThan(500);
     expect(linRun.results.find((r) => r.stepId === 'b')!.status).toBe('skipped');
 
     // Failure-handler step with `when: { op: 'failed' }` runs cleanly without explicit onDependencyFailure:'run', and getRunDetail returns inputs

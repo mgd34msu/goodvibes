@@ -16,7 +16,9 @@ import {
   type ContractAttemptState,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
+import { conversationTotal } from '@goodvibes/client-runtime/usage-history';
 import { refreshList, type DriverId, type ListPage } from '@goodvibes/contracts';
+import type { ConversationUsage } from '@goodvibes/contracts/usage';
 import { showItems } from './modal-keys/inspector-items.ts';
 import {
   inspectorRefreshTicketMap, loadResourceInspector, readContractItems, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
@@ -35,6 +37,8 @@ export interface ContractChangeScreen {
   readonly contractId: string;
   contract?: ChangeableContract | undefined;
   attempts: readonly ContractAttemptState[];
+  /** What the attempts used, by session, and the state they were in when that was asked for. */
+  readonly used: Map<string, { readonly state: string; text?: string | undefined }>;
   /** As the contract was when the draft was made: what is changed elsewhere in the meantime stays. */
   before?: ChangeableContract | undefined;
   draft: CriterionDraft[];
@@ -82,7 +86,7 @@ function rowsOf(screen: ContractChangeScreen): PageRow[] {
       id: `attempt:${attempt.id}`,
       label: `${attempt.label} (${nameOfProgram(attempt.driverId)})`,
       detail: attempt.summary.replace(/\s+/g, ' ').trim(),
-      right: attemptState(attempt),
+      right: [screen.used.get(attempt.sessionId ?? '')?.text, attemptState(attempt)].filter(Boolean).join(' · '),
     })),
   ];
   if (!contract || !before || unchangeableReason(contract)) return moreRows;
@@ -149,7 +153,7 @@ export function openContractChange(
   const left = leftUnsaved.get(tui.client)?.get(contractId);
   if (left) left.list = list;
   const screen: ContractChangeScreen = left ?? {
-    kind: 'contract-change', list, contractId, attempts: [], draft: [], candidates: 2, drivers: [], isLaunching: false,
+    kind: 'contract-change', list, contractId, attempts: [], used: new Map(), draft: [], candidates: 2, drivers: [], isLaunching: false,
     selectedIndex: 0, isLeaving: false, isSaving: false,
   };
   tui.activeWorkspaceModal = screen;
@@ -162,6 +166,24 @@ function showFreshCriteria(screen: ContractChangeScreen): void {
   if (!screen.contract || screen.editor || screen.isSaving || hasChanges(screen)) return;
   screen.before = screen.contract;
   screen.draft = draftOfCriteria(screen.contract);
+}
+
+/** Asks what the attempts used, and again for one that has come further since. */
+function loadUsed(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
+  const isShown = whileShown(tui, screen);
+  for (const attempt of screen.attempts) {
+    const { sessionId } = attempt;
+    const state = attemptState(attempt);
+    if (!sessionId || screen.used.get(sessionId)?.state === state) continue;
+    const used: { readonly state: string; text?: string | undefined } = { state, text: screen.used.get(sessionId)?.text };
+    screen.used.set(sessionId, used);
+    void tui.client.call<ConversationUsage>('usage.conversation', { sessionId }).then((usage) => {
+      used.text = conversationTotal(usage)?.both;
+      if (isShown()) actions.renderNow();
+    }).catch(() => {
+      // Without an answer there is nothing to show here; the usage screen tells what is wrong.
+    });
+  }
 }
 
 const newestLoad = new WeakMap<ContractChangeScreen, symbol>();
@@ -196,6 +218,7 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       showFreshCriteria(screen);
       const at = rowsOf(screen).findIndex(({ id }) => id === selected);
       if (at >= 0) screen.selectedIndex = at;
+      loadUsed(tui, actions, screen);
       if (isShown()) actions.renderNow();
       return true;
     },

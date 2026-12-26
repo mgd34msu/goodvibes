@@ -6,11 +6,12 @@ import { endProgram } from '@goodvibes/sandbox';
 import { SecretStoreUnreadableError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
-import { isStartCheck, ownCheckout, relaunchDaemonDetached, relaunchWhenUnwatched } from './relaunch.ts';
+import { isStartCheck, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
 import { startWhenThereIsRoom } from './room-to-start.ts';
 import type { RunningDaemon } from './server.ts';
 import type { ServiceStart } from './service-start.ts';
 import { adoptUmaskOfShell } from './shell-umask.ts';
+import { relaunchUntilItRuns } from './start-watched.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home, START_AGAIN } from './supervised.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
@@ -110,13 +111,11 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
           if (daemon) {
             await daemon.stop();
           }
-          const relaunched = relaunchDaemonDetached();
-          if (!relaunched.ok) {
-            return { ok: false, reason: relaunched.reason ?? 'Failed to relaunch updated daemon binary' };
-          }
+          const { ok, reason = 'Failed to relaunch updated daemon binary', whenItRuns } = relaunchUntilItRuns(resolveGoodVibesV4Home());
+          if (!ok) return { ok, reason };
           process.exitCode = 0;
-          setTimeout(() => endProgram(0), 50);
-          return { ok: true };
+          void whenItRuns?.finally(() => endProgram(0));
+          return { ok };
         },
         onIncompleteHandover: (reason, stopStarted) => {
           console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);

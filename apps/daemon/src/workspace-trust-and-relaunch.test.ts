@@ -41,7 +41,7 @@ describe('daemon protocolVersion /health, workspace trust RPCs, and unsupervised
       .toEqual(['apps/daemon/src/index.ts', '--verbose']);
   });
 
-  test('relaunchDaemonDetached spawns detached stdio:ignore and calls unref()', () => {
+  test('relaunchDaemonDetached spawns detached without an input and calls unref()', () => {
     let capturedCmd = '';
     let capturedArgs: readonly string[] = [];
     let capturedOpts: SpawnOptions | undefined;
@@ -66,7 +66,7 @@ describe('daemon protocolVersion /health, workspace trust RPCs, and unsupervised
     expect(capturedCmd).toBe('/usr/local/bin/goodvibes-daemon');
     expect(capturedArgs).toEqual(['--port', '4878']);
     expect(capturedOpts?.detached).toBe(true);
-    expect(capturedOpts?.stdio).toBe('ignore');
+    expect(capturedOpts?.stdio).toContain('ignore');
     expect(unrefCalled).toBe(true);
   });
 

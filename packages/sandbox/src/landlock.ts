@@ -14,7 +14,6 @@ import {
   browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
-  collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
   FolderSet,
@@ -29,10 +28,10 @@ import {
   leadsElsewhere,
   listGoodVibesProductHomes,
   remembered,
-  resolveRealOrParent,
-  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
+  rememberedRealPaths,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
+import { runLaterPlaces } from './run-later.ts';
 import { showWay, type SharedTmp } from './session-folder.ts';
 
 /** Linux takes no single argument of 128 KiB or more. */
@@ -256,22 +255,19 @@ export function buildLandlockWrappedCommand(
   const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'Landlock working directory');
   if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
   const rawHome = options.homeDir ?? (process.env['HOME']?.trim() || homedir());
+  const resolveRealOrParent = rememberedRealPaths();
   const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
   const productHomes = listGoodVibesProductHomes(realHome);
   const relocatedEnvEntries = [
     ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
     ...otherBrowserFolders(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
   ];
-  const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
+  const runLater = runLaterPlaces(realHome, 'linux');
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
     ...(realHome ? closedInHome(realHome).map((s) => join(realHome, s)) : []),
     ...productHomes,
     ...relocatedEnvEntries.map((e) => e.path),
-  ];
-  const writeOnlyDeniedTargets = [
-    ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
-    ...relocatedWriteDeniedEntries.map((e) => e.path),
   ];
   const expandLandlockTargets = (targets: readonly string[]): string[] =>
     targets.flatMap((d) => {
@@ -292,7 +288,7 @@ export function buildLandlockWrappedCommand(
     });
   const expandedProductHomes = expandLandlockTargets(productHomes);
   const expandedDenied = expandLandlockTargets(deniedTargets);
-  const expandedWriteDenied = [...expandedDenied, ...expandLandlockTargets(writeOnlyDeniedTargets)];
+  const expandedWriteDenied = [...expandedDenied, ...expandLandlockTargets(runLater.map(({ path }) => path))];
   const isWorktreeExemptProductHome = (d: string, target: string, isV4Wt: boolean): boolean =>
     isV4Wt
     && expandedProductHomes.some((ph) => isPathEqual(d, ph))
@@ -486,8 +482,11 @@ export function buildLandlockWrappedCommand(
     || safeExtraRoPaths.some((ro) => isPathAtOrInside(realCwd, ro));
   // Keep existing write-only-denied toolchain/config paths readable in Landlock while strictly excluded from rwSet
   // and refusing forbidden system roots (`/proc`, `/sys`, `/run`, `/dev/shm`, `/tmp`, `/var/tmp`, foreign homes).
-  for (const roToolchain of writeOnlyDeniedTargets) {
-    if (!existsSync(roToolchain)) continue;
+  // The others only where the command can read what lies around them.
+  const attached = (options.extraRwBinds ?? []).filter((path) => path.trim() !== '').map((path) => resolveRealOrParent(path));
+  const shown = [realCwd, ...attached, ...(options.ownFolders ?? [])];
+  for (const { path: roToolchain, isOfTools } of runLater) {
+    if (!existsSync(roToolchain) || !(isOfTools || shown.some((folder) => isPathAtOrInside(roToolchain, folder)))) continue;
     try {
       const realRoToolchain = resolveRealOrParent(roToolchain);
       if (isSafeLandlockExtra(roToolchain, false) && isSafeLandlockExtra(realRoToolchain, false)) {
@@ -648,6 +647,13 @@ export function buildLandlockWrappedCommand(
     }
   }
 
+  const openIn = (roots: readonly string[]): void => {
+    for (const folder of runLater.flatMap(({ open }) => open).map((path) => resolveRealOrParent(path))) {
+      if (roots.some((root) => isPathStrictlyInside(folder, root)) && !overlapsDenied(folder) && !readOnly.holds(folder) && !readOnly.hasOneIn(folder)) rwSet.add(folder);
+    }
+  };
+  openIn(cwdIsReadOnly ? attached : [realCwd, ...attached]);
+
   if (options.ownHome) rwSet.add(options.ownHome);
   if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
@@ -682,6 +688,7 @@ export function buildLandlockWrappedCommand(
   for (const folder of options.ownFolders ?? []) {
     const readable = new Set(roSet);
     grantRwExcludingSubtrees(folder, false);
+    openIn([folder]);
     grantRo(folder, false);
     for (const path of rwSet) if (!readable.has(path)) roSet.delete(path);
   }

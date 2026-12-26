@@ -332,7 +332,7 @@ export function createDaemonChannelBridge(deps: {
       const summary = screenedSummary.held
         ? `[CI failure summary quarantined by security screening: ${screenedSummary.holdReason ?? 'protected-input'}]`
         : screenedSummary.text;
-      const contract = target.contractId ? live.contractsEngine?.getContractDetail(target.contractId)?.contract : undefined;
+      const contract = target.contractId ? live.contractsEngine?.getContract(target.contractId) ?? undefined : undefined;
       // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
       // are never interpolated outside the untrusted CI log fence.
       const failingChecks = project && !screenedSummary.held && contract?.status !== 'cancelled' ? await screenCheckNames(target) : undefined;

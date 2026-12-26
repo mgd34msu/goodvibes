@@ -29,7 +29,6 @@ import {
   StaleVerificationError,
   type BufferedPostTurn,
   type ContractAttemptRecord,
-  type ContractDetailRecord,
   type ContractPostTurnInput,
   type ContractProofRecord,
   type ContractVerificationSnapshot,
@@ -40,6 +39,7 @@ import {
   type PickWinnerResult,
   type VerifyAttemptOptions,
   type VerifyAttemptResult,
+  type WorkContractRecord,
 } from './types.ts';
 
 const ANOTHER_PICKED = 'Stopped, because another attempt was picked.';
@@ -51,7 +51,8 @@ export interface ContractVerificationHost {
   readonly inFlightWinnerPicks: Set<string>;
   readonly pendingPostTurns: Map<string, BufferedPostTurn>;
   getGeneration(): number;
-  getContractDetail(contractId: string): ContractDetailRecord | null;
+  getContract(contractId: string): WorkContractRecord | null;
+  allAttempts(contractId: string): readonly ContractAttemptRecord[];
   getAttempt(attemptId: string): ContractAttemptRecord | null;
   getAttemptBySession(sessionId: string): ContractAttemptRecord | null;
   updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean;
@@ -335,23 +336,23 @@ export function verifyAttemptImpl(
   attemptId: string, opts?: VerifyAttemptOptions): VerifyAttemptResult {
     const attempt = host.getAttempt(attemptId);
     if (!attempt) throw new Error(`Contract attempt not found: ${attemptId}`);
-    const detail = host.getContractDetail(attempt.contractId);
-    if (!detail) throw new Error(`Contract not found: ${attempt.contractId}`);
-    if (detail.contract.status === 'cancelled') {
+    const contract = host.getContract(attempt.contractId);
+    if (!contract) throw new Error(`Contract not found: ${attempt.contractId}`);
+    if (contract.status === 'cancelled') {
       throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
     }
-    if (detail.contract.status === 'completed') {
+    if (contract.status === 'completed') {
       throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
     }
-    if (isPastFixing(detail.contract, attempt)) {
+    if (isPastFixing(contract, attempt)) {
       throw new Error(
-        `Contract "${attempt.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds})`,
+        `Contract "${attempt.contractId}" has exhausted its fix-round budget (${contract.fixRounds}/${contract.maxFixRounds})`,
       );
     }
 
     const explicitFailed = opts?.status === 'failed';
     const explicitPaths = opts?.touchedPaths && opts.touchedPaths.length > 0 ? opts.touchedPaths : undefined;
-    const contractPaths = detail.contract.expectedArtifacts.length > 0 ? detail.contract.expectedArtifacts : undefined;
+    const contractPaths = contract.expectedArtifacts.length > 0 ? contract.expectedArtifacts : undefined;
     const digestKeys = opts?.expectedDigests ? Object.keys(opts.expectedDigests) : [];
     if ((opts?.touchedPaths?.length ?? 0) > MAX_PROOF_PATHS || digestKeys.length > MAX_PROOF_PATHS) {
       throw new Error(`Artifact verification input exceeds maximum allowed count (${MAX_PROOF_PATHS})`);
@@ -408,12 +409,12 @@ export function verifyAttemptImpl(
     const evidenceSummary = opts?.evidence?.trim() || undefined;
 
     if (opts?.workspaceRoot !== undefined && (!pathsToVerify || pathsToVerify.length === 0)) {
-      host.resolveAuthoritativeWorkspaceRoot(detail.contract.projectId, attempt, opts.workspaceRoot);
+      host.resolveAuthoritativeWorkspaceRoot(contract.projectId, attempt, opts.workspaceRoot);
     }
 
     if (pathsToVerify && (pathsToVerify.length > 0 || committedChanges)) {
       const workspaceRoot = host.resolveAuthoritativeWorkspaceRoot(
-        detail.contract.projectId,
+        contract.projectId,
         attempt,
         opts?.workspaceRoot,
       );
@@ -568,9 +569,9 @@ export async function onPostTurnImpl(
       return null;
     }
 
-    const detail = host.getContractDetail(attempt.contractId);
-    if (!detail || isTerminalContractStatus(detail.contract.status)) return null;
-    if (isPastFixing(detail.contract, attempt)) return null;
+    const contract = host.getContract(attempt.contractId);
+    if (!contract || isTerminalContractStatus(contract.status)) return null;
+    if (isPastFixing(contract, attempt)) return null;
 
     if (input.status === 'paused') {
       host.bumpAttemptEpoch(attempt.id);
@@ -607,7 +608,7 @@ export async function onPostTurnImpl(
     );
 
     const projectPath = host.resolveProjectPath
-      ? host.resolveProjectPath(detail.contract.projectId)
+      ? host.resolveProjectPath(contract.projectId)
       : input.projectPath;
     // Immediately demote any previously 'passed' attempt to 'pending' and clear stale verified_head_sha
     // synchronously BEFORE async diffWorktree / git / artifact verification begins.
@@ -625,8 +626,8 @@ export async function onPostTurnImpl(
       let safeWorktreePath: string | undefined;
       let changedPaths: readonly string[] = [];
       const isContractOver = (): boolean => {
-        const contract = host.getContractDetail(attempt.contractId)?.contract;
-        return !contract || isTerminalContractStatus(contract.status);
+        const now = host.getContract(attempt.contractId);
+        return !now || isTerminalContractStatus(now.status);
       };
 
       if (hasWorktreeMeta) {
@@ -653,7 +654,7 @@ export async function onPostTurnImpl(
         if (!isStillCurrent()) return null;
         if (!autoCommitRes.ok) return fail(`Worktree auto-commit failed: ${autoCommitRes.reason}`);
         const wtCheck = await verifyManagedWorktreeStateImpl(host, {
-          projectId: detail.contract.projectId,
+          projectId: contract.projectId,
           attempt,
           projectPath,
           provisioner: host.worktreeProvisioner,
@@ -706,12 +707,12 @@ export async function onPostTurnImpl(
       }
 
       if (!isStillCurrent()) return null;
-      const activeDetail = host.getContractDetail(attempt.contractId);
-      if (!activeDetail || isTerminalContractStatus(activeDetail.contract.status)) return null;
+      const contractNow = host.getContract(attempt.contractId);
+      if (!contractNow || isTerminalContractStatus(contractNow.status)) return null;
 
       const digestKeys = input.expectedDigests ? Object.keys(input.expectedDigests) : [];
       const required = new Set([
-        ...activeDetail.contract.expectedArtifacts,
+        ...contractNow.expectedArtifacts,
         ...(input.touchedPaths ?? []),
         ...digestKeys,
       ]);
@@ -862,24 +863,24 @@ export async function pickWinnerWithMergeImpl(
     host.inFlightWinnerPicks.add(contractId);
     const gen = host.getGeneration();
     try {
-      const detail = host.getContractDetail(contractId);
-      if (!detail) return { ok: false, merged: false, error: `Contract not found: ${contractId}` };
-      if (detail.contract.status === 'cancelled') {
+      const contract = host.getContract(contractId);
+      if (!contract) return { ok: false, merged: false, error: `Contract not found: ${contractId}` };
+      if (contract.status === 'cancelled') {
         return { ok: false, merged: false, error: `Contract "${contractId}" is cancelled` };
       }
-      if (detail.contract.status === 'completed') {
+      if (contract.status === 'completed') {
         return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
       }
-      const target = detail.attempts.find((a) => a.id === attemptId);
-      if (!target) return { ok: false, merged: false, error: `Attempt "${attemptId}" not found on contract "${contractId}"` };
+      const target = host.getAttempt(attemptId);
+      if (target?.contractId !== contractId) return { ok: false, merged: false, error: `Attempt "${attemptId}" not found on contract "${contractId}"` };
       if (
         target.verificationStatus !== 'passed'
-        && isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)
+        && isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds)
       ) {
         return {
           ok: false,
           merged: false,
-          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}). Change the contract to give it new rounds.`,
+          error: `Contract "${contractId}" has exhausted its fix-round budget (${contract.fixRounds}/${contract.maxFixRounds}). Change the contract to give it new rounds.`,
         };
       }
       if (target.verificationStatus === 'failed') {
@@ -893,7 +894,7 @@ export async function pickWinnerWithMergeImpl(
           error: `Attempt "${attemptId}" has incomplete worktree/branch metadata`,
         };
       }
-      const requiresVerification = detail.contract.expectedArtifacts.length > 0 || hasWorktreeMeta;
+      const requiresVerification = contract.expectedArtifacts.length > 0 || hasWorktreeMeta;
       if (requiresVerification && target.verificationStatus !== 'passed') {
         return {
           ok: false,
@@ -903,7 +904,7 @@ export async function pickWinnerWithMergeImpl(
       }
 
       // Always validate any caller-supplied projectPath against the contract's authoritative registered project root
-      const resolvedProjectPath = host.resolveAuthoritativeProjectPath(detail.contract.projectId, opts?.projectPath);
+      const resolvedProjectPath = host.resolveAuthoritativeProjectPath(contract.projectId, opts?.projectPath);
 
       if (hasWorktreeMeta && !host.worktreeProvisioner) {
         return {
@@ -933,7 +934,7 @@ export async function pickWinnerWithMergeImpl(
           throw new Error(`Forbidden: invalid git branchName on attempt "${attemptId}"`);
         }
         const wtCheck = await verifyManagedWorktreeStateImpl(host, {
-          projectId: detail.contract.projectId,
+          projectId: contract.projectId,
           attempt: target,
           projectPath,
           provisioner: host.worktreeProvisioner,
@@ -979,17 +980,17 @@ export async function pickWinnerWithMergeImpl(
             error: `Contract "${contractId}" winner merge aborted: engine disposed`,
           };
         }
-        const freshDetail = host.getContractDetail(contractId);
-        if (!freshDetail) {
+        const contractNow = host.getContract(contractId);
+        if (!contractNow) {
           return { ok: false, merged: false, error: `Contract not found: ${contractId}` };
         }
-        if (freshDetail.contract.status === 'cancelled') {
+        if (contractNow.status === 'cancelled') {
           return { ok: false, merged: false, error: `Contract "${contractId}" is cancelled` };
         }
-        if (freshDetail.contract.status === 'completed') {
+        if (contractNow.status === 'completed') {
           return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
         }
-        const freshTarget = freshDetail.attempts.find((a) => a.id === attemptId);
+        const freshTarget = host.getAttempt(attemptId);
         if (
           !freshTarget
           || freshTarget.verificationStatus !== 'passed'
@@ -1039,7 +1040,7 @@ export async function pickWinnerWithMergeImpl(
         // Their folders go away below, so nothing may be at work in them any more.
         await host.stopAttempts(contractId, ANOTHER_PICKED, attemptId);
         const cleanedWorktrees: string[] = [];
-        for (const loser of freshDetail.attempts) {
+        for (const loser of host.allAttempts(contractId)) {
           if (loser.id === attemptId || !loser.worktreePath || !loser.branchName) continue;
           if (!isSafeGitBranchName(loser.branchName)) continue;
           try {

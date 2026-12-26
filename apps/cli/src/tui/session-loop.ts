@@ -64,7 +64,7 @@ import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { followAccountCodes } from './channel-screen.ts';
-import { refreshContracts } from './contract-change.ts';
+import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
@@ -1764,6 +1764,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       followAccountCodes(tui, { renderNow }, tui.activeWorkspaceModal);
       if (kind === 'memory') void searchMemories(tui, { renderNow }, tui.activeWorkspaceModal);
+      if (data.nextCursor !== undefined) void showContracts(tui, { renderNow }, tui.activeWorkspaceModal, data);
       return;
     }
 

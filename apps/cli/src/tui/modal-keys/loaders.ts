@@ -266,6 +266,34 @@ export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
   };
 }
 
+function contractItem(contract: ChangeableContract): ResourceInspectorItem {
+  const { id, title, goal, status, structuredCriteria } = contract;
+  return {
+    id,
+    label: title,
+    desc: id,
+    right: status,
+    status: status === 'failed' ? 'warn' : ['running', 'verifying', 'completed'].includes(status) ? 'ok' : 'off',
+    detailLines: [
+      `Status: ${status}, ${contractRounds(contract)}`,
+      `Goal: ${goal}`,
+      '',
+      structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
+      ...structuredCriteria.map(({ text }) => `- ${text}`),
+      '',
+      unchangeableReason(contract) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
+    ],
+  };
+}
+
+/** The page of the contracts that `cursor` asks for; an empty one asks for the first page. */
+export async function readContractItems(tui: TuiSessionState, cursor: string): Promise<{ items: ResourceInspectorItem[]; nextCursor: string | undefined }> {
+  const { contracts, nextCursor } = await callAutoEnableRpc<{ contracts: ChangeableContract[]; nextCursor?: string }>(
+    tui, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {},
+  );
+  return { items: contracts.map(contractItem), nextCursor };
+}
+
 export interface ResourceInspectorList {
   readonly title: string;
   readonly subtitle?: string | undefined;
@@ -273,6 +301,8 @@ export interface ResourceInspectorList {
   readonly primaryHint?: string | undefined;
   readonly deleteHint?: string | undefined;
   readonly items: ResourceInspectorItem[];
+  /** What asks for the items after these. `showContracts` reads them. */
+  readonly nextCursor?: string | undefined;
   /** Why it could not be loaded. */
   readonly problem?: string | undefined;
 }
@@ -558,29 +588,12 @@ async function readResourceInspector(
       };
     }
     case 'work': {
-      const res = await callAutoEnableRpc<{ contracts?: ChangeableContract[] }>(tui, 'mod-contracts', 'contracts.list', {}).catch(otherwise({ contracts: [] }));
-      const list = Array.isArray(res?.contracts) ? res.contracts : [];
+      const page = await readContractItems(tui, '').catch(otherwise({ items: [], nextCursor: undefined }));
       return {
         title: 'Work Contracts',
         emptyMessage: 'No autonomous work contracts yet. Use /work create <title> :: <goal>.',
         primaryHint: 'open contract',
-        items: list.map((c) => ({
-          id: c.id,
-          label: c.title,
-          desc: c.id,
-          right: c.status,
-          status: c.status === 'failed' ? ('warn' as const)
-            : ['running', 'verifying', 'completed'].includes(c.status) ? ('ok' as const) : ('off' as const),
-          detailLines: [
-            `Status: ${c.status}, ${contractRounds(c)}`,
-            `Goal: ${c.goal}`,
-            '',
-            c.structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
-            ...c.structuredCriteria.map(({ text }) => `- ${text}`),
-            '',
-            unchangeableReason(c) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
-          ],
-        })),
+        ...page,
       };
     }
     case 'checkpoints': {

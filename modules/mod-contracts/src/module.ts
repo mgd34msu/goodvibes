@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, sayMorePages, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { isTooLongToRead, type JudgmentPort, type JsonValue, type Selection } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
@@ -39,6 +39,7 @@ import {
   isPastFixing,
   isTerminalContractStatus,
   LAUNCHING_ATTEMPT,
+  sanitizeAttemptsForPeer,
   sanitizeContractDetailForPeer,
   sanitizeProofsForPeer,
   type ContractAttemptSessions,
@@ -121,7 +122,7 @@ export function createContractsModule(
       kind: 'tool-pack',
       description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, execution-proof attestation, and CAS Kanban triage',
       capabilities: [
-        'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.updateStatus', 'contracts.run', 'contracts.amend',
+        'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.attempts.list', 'contracts.updateStatus', 'contracts.run', 'contracts.amend',
         'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add', 'contracts.tasks.update',
         'contracts.attempts.add', 'contracts.attempts.pickWinner', 'contracts.attempts.judgeBestOfN',
         'contracts.verifyAttempt', 'contracts.judgeDeliverable', 'contracts.judgeGroup',
@@ -227,25 +228,36 @@ export function createContractsModule(
         method: 'contracts.list',
         riskClass: 'read',
         description: 'List work contracts',
-        inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
+        inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional(), cursor: z.string().optional() }).optional(),
         handler: async (p) => {
-          const contracts = assertActive().listContracts(p?.limit ?? 100);
+          const { items: contracts, nextCursor } = assertActive().listContracts({ limit: p?.limit ?? 100, cursor: p?.cursor });
           return {
             contracts: shouldStripPaths()
               ? (redactValue(contracts, 'export', buildHostExportRedactionContext()) as WorkContractRecord[])
               : contracts,
+            nextCursor,
           };
         },
       });
       ctx.registerRpc({
         method: 'contracts.detail',
         riskClass: 'read',
-        description: 'Get contract details including DAG tasks, Best-of-N attempts, check receipts, and amendments',
+        description: 'Get contract details including DAG tasks, the first page of its Best-of-N attempts, check receipts, and amendments. nextAttempts is the cursor for contracts.attempts.list, if there are more',
         inputSchema: z.object({ contractId: z.string().min(1) }),
         handler: async (p) => {
-          const d = assertActive().getContractDetail(p.contractId);
+          const d = assertActive().openContract(p.contractId);
           if (!d) throw new Error(`Contract not found: ${p.contractId}`);
-          return shouldStripPaths() ? sanitizeContractDetailForPeer(d) : d;
+          return shouldStripPaths() ? { ...sanitizeContractDetailForPeer(d), nextAttempts: d.nextAttempts } : d;
+        },
+      });
+      ctx.registerRpc({
+        method: 'contracts.attempts.list',
+        riskClass: 'read',
+        description: 'List the attempts of a contract page by page, from the oldest on: with an empty cursor the first page, then with nextCursor',
+        inputSchema: z.object({ contractId: z.string().min(1), cursor: z.string() }),
+        handler: async (p) => {
+          const { items, nextCursor } = assertActive().listAttempts(p.contractId, p.cursor);
+          return { attempts: shouldStripPaths() ? sanitizeAttemptsForPeer(items) : items, nextCursor };
         },
       });
       ctx.registerRpc({
@@ -315,12 +327,12 @@ export function createContractsModule(
         handler: async (p) => {
           const eng = assertActive();
           if (p.sessionId !== undefined && options?.getSessionProjectId) {
-            const detail = eng.getContractDetail(p.contractId);
-            if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+            const contract = eng.getContract(p.contractId);
+            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
             const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
-            if (!sessProjectId || sessProjectId !== detail.contract.projectId) {
+            if (!sessProjectId || sessProjectId !== contract.projectId) {
               throw new Error(
-                `Forbidden: session "${p.sessionId}" does not belong to contract project "${detail.contract.projectId}"`,
+                `Forbidden: session "${p.sessionId}" does not belong to contract project "${contract.projectId}"`,
               );
             }
           }
@@ -359,25 +371,25 @@ export function createContractsModule(
         }),
         handler: async (p) => {
           const eng = assertActive();
-          const detail = eng.getContractDetail(p.contractId);
-          if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
-          if (detail.contract.status === 'cancelled') {
+          const contract = eng.getContract(p.contractId);
+          if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
+          if (contract.status === 'cancelled') {
             throw new Error(`Contract "${p.contractId}" is cancelled and cannot add attempts`);
           }
-          if (detail.contract.status === 'completed') {
+          if (contract.status === 'completed') {
             throw new Error(`Contract "${p.contractId}" is already completed and cannot add attempts`);
           }
           if (p.sessionId !== undefined && options?.getSessionProjectId) {
             const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
-            if (!sessProjectId || sessProjectId !== detail.contract.projectId) {
+            if (!sessProjectId || sessProjectId !== contract.projectId) {
               throw new Error(
-                `Forbidden: session "${p.sessionId}" does not belong to contract project "${detail.contract.projectId}"`,
+                `Forbidden: session "${p.sessionId}" does not belong to contract project "${contract.projectId}"`,
               );
             }
           }
           if (
             p.verificationStatus === 'passed'
-            && (detail.contract.expectedArtifacts.length > 0 || p.worktreePath !== undefined || p.branchName !== undefined)
+            && (contract.expectedArtifacts.length > 0 || p.worktreePath !== undefined || p.branchName !== undefined)
           ) {
             throw new Error(
               'Forbidden: cannot self-certify verificationStatus="passed" when contract has expectedArtifacts or a worktree; run contracts.verifyAttempt or verifyExecutionProof instead',
@@ -400,9 +412,9 @@ export function createContractsModule(
             } catch (err) {
               throw new Error(`Forbidden: invalid worktreePath: ${err instanceof Error ? err.message : String(err)}`);
             }
-            const projectPath = eng.resolveAuthoritativeProjectPath(detail.contract.projectId);
+            const projectPath = eng.resolveAuthoritativeProjectPath(contract.projectId);
             if (options?.resolveProjectPath && !projectPath) {
-              throw new Error(`Forbidden: contract project "${detail.contract.projectId}" is not a registered project`);
+              throw new Error(`Forbidden: contract project "${contract.projectId}" is not a registered project`);
             }
             if (options?.worktreeProvisioner?.verifyWorktree) {
               if (!projectPath) {
@@ -457,15 +469,15 @@ export function createContractsModule(
           if (p.status !== 'failed') {
             const attempt = eng.getAttempt(p.attemptId);
             if (attempt && (attempt.worktreePath !== undefined || attempt.branchName !== undefined)) {
-              const detail = eng.getContractDetail(attempt.contractId);
+              const contract = eng.getContract(attempt.contractId);
               if (
-                detail
-                && !isTerminalContractStatus(detail.contract.status)
-                && !isPastFixing(detail.contract, attempt)
+                contract
+                && !isTerminalContractStatus(contract.status)
+                && !isPastFixing(contract, attempt)
               ) {
                 const digestKeys = p.expectedDigests ? Object.keys(p.expectedDigests) : [];
                 const pathsToVerify = [...new Set([
-                  ...detail.contract.expectedArtifacts,
+                  ...contract.expectedArtifacts,
                   ...(p.touchedPaths ?? []),
                   ...digestKeys,
                 ])];
@@ -473,7 +485,7 @@ export function createContractsModule(
                   expectedContractSnapshot = eng.captureContractVerificationSnapshot(attempt.contractId) ?? undefined;
                   expectedAttemptEpoch = eng.getAttemptEpoch(attempt.id);
                   const wtRes = await eng.verifyWorktreeAttemptArtifacts({
-                    projectId: detail.contract.projectId,
+                    projectId: contract.projectId,
                     attempt,
                     pathsToVerify,
                     expectedDigests: p.expectedDigests,
@@ -537,21 +549,22 @@ export function createContractsModule(
           const eng = assertActive();
           const detail = eng.getContractDetail(p.contractId);
           if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
-          if (detail.contract.status === 'cancelled') {
+          const { contract } = detail;
+          if (contract.status === 'cancelled') {
             throw new Error(`Contract "${p.contractId}" is cancelled and cannot be run`);
           }
-          if (detail.contract.status === 'completed') {
+          if (contract.status === 'completed') {
             throw new Error(`Contract "${p.contractId}" is already completed and cannot be run`);
           }
-          if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
+          if (isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds)) {
             throw new Error(
-              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}). Change the contract to give it new rounds.`,
+              `Contract "${p.contractId}" has exhausted its fix-round budget (${contract.fixRounds}/${contract.maxFixRounds}). Change the contract to give it new rounds.`,
             );
           }
           if (!options?.launchAttempt) throw new Error('Contract run launcher is not wired');
-          const projectPath = eng.resolveAuthoritativeProjectPath(detail.contract.projectId, p.projectPath);
+          const projectPath = eng.resolveAuthoritativeProjectPath(contract.projectId, p.projectPath);
           if (options.resolveProjectPath && !projectPath) {
-            throw new Error(`Forbidden: contract project "${detail.contract.projectId}" is not a registered project`);
+            throw new Error(`Forbidden: contract project "${contract.projectId}" is not a registered project`);
           }
           const worktreeProvisioningAllowed = !isPeer() && (
             options.allowWorktreeProvisioning
@@ -560,14 +573,14 @@ export function createContractsModule(
           );
           eng.updateStatus(p.contractId, 'running');
           const candidates = p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }];
-          const criteriaBlock = detail.contract.criteria.length > 0
-            ? `\nAcceptance criteria:\n${detail.contract.criteria.map((c) => `- ${c}`).join('\n')}`
+          const criteriaBlock = contract.criteria.length > 0
+            ? `\nAcceptance criteria:\n${contract.criteria.map((c) => `- ${c}`).join('\n')}`
             : '';
           const tasksBlock = detail.tasks.length > 0
             ? `\nTasks:\n${detail.tasks.map((t) => `- [${t.status}] ${t.title}`).join('\n')}`
             : '';
           const failures = earlierFailures(detail.attempts);
-          const prompt = `Work Contract: ${detail.contract.title}\nGoal: ${detail.contract.goal}${criteriaBlock}${tasksBlock}${failures.prompt}\n\nExecute this contract thoroughly and summarize verifiable results.`;
+          const prompt = `Work Contract: ${contract.title}\nGoal: ${contract.goal}${criteriaBlock}${tasksBlock}${failures.prompt}\n\nExecute this contract thoroughly and summarize verifiable results.`;
           const launched: Array<{
             attemptId: string;
             sessionId: string;
@@ -577,7 +590,7 @@ export function createContractsModule(
           }> = [];
           for (const cand of candidates) {
             if (disposed || gen !== generation) throw new Error('Contracts module disposed');
-            const freshStatus = eng.getContractDetail(p.contractId)?.contract.status;
+            const freshStatus = eng.getContract(p.contractId)?.status;
             if (freshStatus === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" was cancelled while launching attempts`);
             }
@@ -597,7 +610,7 @@ export function createContractsModule(
             try {
               if (options.worktreeProvisioner && projectPath && worktreeProvisioningAllowed) {
                 provisionedWorktree = await options.worktreeProvisioner.createWorktree({
-                  projectId: detail.contract.projectId,
+                  projectId: contract.projectId,
                   projectPath,
                   contractId: p.contractId,
                   attemptId: preAttempt.id,
@@ -606,11 +619,11 @@ export function createContractsModule(
                 if (disposed || gen !== generation) {
                   throw new Error('Contracts module disposed');
                 }
-                const postCreateDetail = eng.getContractDetail(p.contractId);
-                if (!postCreateDetail || postCreateDetail.contract.status === 'cancelled') {
+                const statusAfterCreate = eng.getContract(p.contractId)?.status ?? 'cancelled';
+                if (statusAfterCreate === 'cancelled') {
                   throw new Error(`Contract "${p.contractId}" was cancelled while launching attempts`);
                 }
-                if (postCreateDetail.contract.status === 'completed') {
+                if (statusAfterCreate === 'completed') {
                   throw new Error(`Contract "${p.contractId}" was completed while launching attempts`);
                 }
                 const updatedWt = eng.updateAttempt(preAttempt.id, {
@@ -619,7 +632,7 @@ export function createContractsModule(
                   branchName: provisionedWorktree.branchName,
                 });
                 if (!updatedWt) {
-                  const statusAfterUpdate = eng.getContractDetail(p.contractId)?.contract.status;
+                  const statusAfterUpdate = eng.getContract(p.contractId)?.status;
                   throw new Error(
                     statusAfterUpdate === 'completed'
                       ? `Contract "${p.contractId}" was completed while launching attempts`
@@ -634,8 +647,8 @@ export function createContractsModule(
                 ? `${prompt}\n\nIsolated Git Worktree: You are running in branch "${provisionedWorktree.branchName}" (${workFolder}). Commit your changes cleanly on this branch before finishing (any remaining clean uncommitted edits will also be auto-committed before verification).`
                 : prompt;
               const spawned = await options.launchAttempt({
-                projectId: detail.contract.projectId,
-                title: `${detail.contract.title} — ${cand.label}`,
+                projectId: contract.projectId,
+                title: `${contract.title} — ${cand.label}`,
                 prompt: candidatePrompt,
                 ...(failures.longTexts.length > 0 ? { longTexts: failures.longTexts } : {}),
                 driverId: cand.driverId,
@@ -662,7 +675,7 @@ export function createContractsModule(
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
               const bound = eng.bindAttemptSession(preAttempt.id, spawned.sessionId, `Running in session ${spawned.sessionId}`);
               if (!bound) {
-                const postBindStatus = eng.getContractDetail(p.contractId)?.contract.status;
+                const postBindStatus = eng.getContract(p.contractId)?.status;
                 throw new Error(
                   postBindStatus === 'completed'
                     ? `Contract "${p.contractId}" was completed while launching attempts`
@@ -723,14 +736,15 @@ export function createContractsModule(
           const eng = assertActive();
           const detail = eng.getContractDetail(p.contractId);
           if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
-          if (detail.contract.status === 'cancelled') {
+          const { contract } = detail;
+          if (contract.status === 'cancelled') {
             throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
           }
-          if (detail.contract.status === 'completed') {
+          if (contract.status === 'completed') {
             throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
           }
           if (p.projectPath !== undefined) {
-            eng.resolveAuthoritativeProjectPath(detail.contract.projectId, p.projectPath);
+            eng.resolveAuthoritativeProjectPath(contract.projectId, p.projectPath);
           }
           const requested = p.attemptIds && p.attemptIds.length > 0
             ? detail.attempts.filter((a) => p.attemptIds!.includes(a.id))
@@ -739,14 +753,14 @@ export function createContractsModule(
           const pool = requested.filter((a) => a.verificationStatus === 'passed');
           if (pool.length === 0) {
             throw new Error(
-              isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)
-                ? `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds})`
+              isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds)
+                ? `Contract "${p.contractId}" has exhausted its fix-round budget (${contract.fixRounds}/${contract.maxFixRounds})`
                 : 'No verified passing attempts available to judge',
             );
           }
 
-          const criteriaSnapshot = JSON.stringify(detail.contract.criteria);
-          const stakesSnapshot = detail.contract.stakes;
+          const criteriaSnapshot = JSON.stringify(contract.criteria);
+          const stakesSnapshot = contract.stakes;
           const judgedCandidateSnapshots = new Map(
             pool.map((a) => [
               a.id,
@@ -790,9 +804,9 @@ export function createContractsModule(
             const select = (): Promise<Selection> => selector.select(
               port,
               {
-                title: detail.contract.title,
-                goal: detail.contract.goal,
-                acceptanceCriteria: [...detail.contract.criteria],
+                title: contract.title,
+                goal: contract.goal,
+                acceptanceCriteria: [...contract.criteria],
               },
               packed.candidates,
               {
@@ -814,18 +828,18 @@ export function createContractsModule(
             const selection = made;
             const { omittedByAttempt } = packed;
             if (disposed || gen !== generation) throw new Error('Contracts module disposed');
-            const freshDetail = eng.getContractDetail(p.contractId);
-            if (!freshDetail || freshDetail.contract.status === 'cancelled') {
+            const fresh = eng.getContract(p.contractId);
+            if (!fresh || fresh.status === 'cancelled') {
               selection.recordAction('best-of-n:cancelled');
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
             }
-            if (freshDetail.contract.status === 'completed') {
+            if (fresh.status === 'completed') {
               selection.recordAction('best-of-n:completed');
               throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
             }
             if (
-              JSON.stringify(freshDetail.contract.criteria) !== criteriaSnapshot
-              || freshDetail.contract.stakes !== stakesSnapshot
+              JSON.stringify(fresh.criteria) !== criteriaSnapshot
+              || fresh.stakes !== stakesSnapshot
             ) {
               selection.recordAction('judge:stale-amended');
               throw new Error(`Contract "${p.contractId}" was amended while judgment was in flight; re-run judgment against current criteria`);
@@ -834,9 +848,7 @@ export function createContractsModule(
             // Critical-stakes contracts enforce actAt: null — NEVER auto-merge or auto-complete on a reading alone.
             const autoPickRequested = !isCriticalStakes && p.autoPick !== false;
             const judgedSnapshot = selection.chosen ? judgedCandidateSnapshots.get(selection.chosen) : undefined;
-            const freshChosen = selection.chosen
-              ? freshDetail.attempts.find((a) => a.id === selection.chosen)
-              : undefined;
+            const freshChosen = selection.chosen ? eng.getAttempt(selection.chosen) : null;
             const chosenStillPassed = Boolean(
               judgedSnapshot
               && freshChosen
@@ -925,29 +937,29 @@ export function createContractsModule(
         }),
         handler: async (p) => {
           const eng = assertActive();
-          let detail = null;
+          let contract: WorkContractRecord | null = null;
           if (p.contractId) {
-            detail = eng.getContractDetail(p.contractId);
-            if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
-            if (detail.contract.status === 'cancelled') {
+            contract = eng.getContract(p.contractId);
+            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
+            if (contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
             }
-            if (detail.contract.status === 'completed') {
+            if (contract.status === 'completed') {
               throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
             }
           }
-          const criteriaSnapshot = detail ? JSON.stringify(detail.contract.criteria) : undefined;
-          const stakesSnapshot = detail ? detail.contract.stakes : undefined;
+          const criteriaSnapshot = contract ? JSON.stringify(contract.criteria) : undefined;
+          const stakesSnapshot = contract ? contract.stakes : undefined;
           const port = options?.judgmentPort?.();
           if (!port) {
             let checkId: string | undefined;
-            if (p.contractId && detail) {
+            if (p.contractId && contract) {
               const check = eng.recordCheck({
                 contractId: p.contractId,
                 scope: 'group',
                 targetId: p.contractId,
                 result: 'escalate',
-                policy: createAcceptancePolicySnapshot(detail.contract.stakes),
+                policy: createAcceptancePolicySnapshot(contract.stakes),
                 decisionIds: [],
                 receipt: { evaluatedBy: 'classic', winner: 'tie', reason: 'No System One port configured' },
               });
@@ -976,17 +988,17 @@ export function createContractsModule(
             const outcome = run.readings.winner.outcome;
             run.recordAction(`group-judge:${winner}`);
             let checkId: string | undefined;
-            if (p.contractId && detail) {
-              const fresh = eng.getContractDetail(p.contractId);
-              if (!fresh || fresh.contract.status === 'cancelled') {
+            if (p.contractId && contract) {
+              const fresh = eng.getContract(p.contractId);
+              if (!fresh || fresh.status === 'cancelled') {
                 throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
               }
-              if (fresh.contract.status === 'completed') {
+              if (fresh.status === 'completed') {
                 throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
               }
               if (
                 criteriaSnapshot !== undefined
-                && (JSON.stringify(fresh.contract.criteria) !== criteriaSnapshot || fresh.contract.stakes !== stakesSnapshot)
+                && (JSON.stringify(fresh.criteria) !== criteriaSnapshot || fresh.stakes !== stakesSnapshot)
               ) {
                 throw new Error(`Contract "${p.contractId}" was amended while judgment was in flight; re-run judgment against current criteria`);
               }
@@ -998,7 +1010,7 @@ export function createContractsModule(
                 scope: 'group',
                 targetId: p.contractId,
                 result: checkResult,
-                policy: createAcceptancePolicySnapshot(fresh.contract.stakes),
+                policy: createAcceptancePolicySnapshot(fresh.stakes),
                 decisionIds,
                 receipt: { evaluatedBy: 'system-one', winner, outcome },
               });
@@ -1047,12 +1059,12 @@ export function createContractsModule(
         handler: async (p) => {
           const eng = assertActive();
           if (p.contractId) {
-            const initialDetail = eng.getContractDetail(p.contractId);
-            if (!initialDetail) throw new Error(`Contract not found: ${p.contractId}`);
-            if (initialDetail.contract.status === 'cancelled') {
+            const contract = eng.getContract(p.contractId);
+            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
+            if (contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot verify citations`);
             }
-            if (initialDetail.contract.status === 'completed') {
+            if (contract.status === 'completed') {
               throw new Error(`Contract "${p.contractId}" is already completed and cannot verify citations`);
             }
           }
@@ -1115,11 +1127,11 @@ export function createContractsModule(
               ? 'fail'
               : 'escalate';
           if (p.contractId) {
-            const detail = eng.getContractDetail(p.contractId);
-            if (!detail || detail.contract.status === 'cancelled') {
+            const contract = eng.getContract(p.contractId);
+            if (!contract || contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot verify citations`);
             }
-            if (detail.contract.status === 'completed') {
+            if (contract.status === 'completed') {
               throw new Error(`Contract "${p.contractId}" is already completed and cannot verify citations`);
             }
             eng.recordCheck({
@@ -1127,7 +1139,7 @@ export function createContractsModule(
               scope: 'citation',
               targetId: p.contractId,
               result: citationCheckResult,
-              policy: createAcceptancePolicySnapshot(detail.contract.stakes),
+              policy: createAcceptancePolicySnapshot(contract.stakes),
               decisionIds,
               receipt: {
                 evaluatedBy: port ? 'system-one' : 'classic',
@@ -1162,22 +1174,22 @@ export function createContractsModule(
           if (p.attemptId !== undefined) {
             const attempt = eng.getAttempt(p.attemptId);
             if (attempt && attempt.contractId === p.contractId && (attempt.worktreePath !== undefined || attempt.branchName !== undefined)) {
-              const detail = eng.getContractDetail(p.contractId);
+              const contract = eng.getContract(p.contractId);
               if (
-                detail
-                && !isTerminalContractStatus(detail.contract.status)
-                && !isPastFixing(detail.contract, attempt)
+                contract
+                && !isTerminalContractStatus(contract.status)
+                && !isPastFixing(contract, attempt)
               ) {
                 const digestKeys = p.expectedDigests ? Object.keys(p.expectedDigests) : [];
                 const pathsToVerify = [...new Set([
-                  ...detail.contract.expectedArtifacts,
+                  ...contract.expectedArtifacts,
                   ...p.touchedPaths,
                   ...digestKeys,
                 ])];
                 expectedContractSnapshot = eng.captureContractVerificationSnapshot(p.contractId) ?? undefined;
                 expectedAttemptEpoch = eng.getAttemptEpoch(attempt.id);
                 const wtRes = await eng.verifyWorktreeAttemptArtifacts({
-                  projectId: detail.contract.projectId,
+                  projectId: contract.projectId,
                   attempt,
                   pathsToVerify,
                   expectedDigests: p.expectedDigests,
@@ -1227,27 +1239,27 @@ export function createContractsModule(
           const deliverable: JudgedDeliverable = attempt
             ? deliverableOf(attempt)
             : { summary, evidence, observedToolResults: p.observedToolResults ?? [evidence], finalAnswer: p.finalAnswer ?? summary };
-          let detail = null;
+          let contract: WorkContractRecord | null = null;
           if (p.contractId) {
-            detail = eng.getContractDetail(p.contractId);
-            if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
-            if (detail.contract.status === 'cancelled') {
+            contract = eng.getContract(p.contractId);
+            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
+            if (contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
             }
-            if (detail.contract.status === 'completed') {
+            if (contract.status === 'completed') {
               throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
             }
           }
-          const criteriaSnapshot = detail ? JSON.stringify(detail.contract.criteria) : undefined;
-          const stakesSnapshot = detail ? detail.contract.stakes : undefined;
+          const criteriaSnapshot = contract ? JSON.stringify(contract.criteria) : undefined;
+          const stakesSnapshot = contract ? contract.stakes : undefined;
           // When bound to a contract, ALWAYS evaluate against the persisted contract criteria (never caller-forged criteria)
-          const rawCriteria = detail
-            ? detail.contract.criteria
+          const rawCriteria = contract
+            ? contract.criteria
             : (p.acceptanceCriteria ?? []);
           if (rawCriteria.length === 0) {
             throw new Error('At least one acceptance criterion is required to judge a deliverable');
           }
-          const stakes: ContractStakes = detail ? detail.contract.stakes : (p.stakes ?? 'high');
+          const stakes: ContractStakes = contract ? contract.stakes : (p.stakes ?? 'high');
           const policy = createAcceptancePolicySnapshot(stakes);
           const evidenceDigest = createHash('sha256').update(deliverable.evidence).digest('hex').slice(0, 16);
           const port = options?.judgmentPort?.();
@@ -1300,21 +1312,21 @@ export function createContractsModule(
                 : hasDecisiveFailure
                   ? 'fail'
                   : 'escalate';
-              if (p.contractId && detail) {
-                const fresh = eng.getContractDetail(p.contractId);
-                if (!fresh || fresh.contract.status === 'cancelled') {
+              if (p.contractId && contract) {
+                const fresh = eng.getContract(p.contractId);
+                if (!fresh || fresh.status === 'cancelled') {
                   critRun.recordAction('deliverable:cancelled');
                   finalRun.recordAction('final-answer:cancelled');
                   throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
                 }
-                if (fresh.contract.status === 'completed') {
+                if (fresh.status === 'completed') {
                   critRun.recordAction('deliverable:completed');
                   finalRun.recordAction('final-answer:completed');
                   throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
                 }
                 if (
-                  JSON.stringify(fresh.contract.criteria) !== criteriaSnapshot
-                  || fresh.contract.stakes !== stakesSnapshot
+                  JSON.stringify(fresh.criteria) !== criteriaSnapshot
+                  || fresh.stakes !== stakesSnapshot
                 ) {
                   critRun.recordAction('judge:stale-amended');
                   finalRun.recordAction('judge:stale-amended');
@@ -1381,19 +1393,19 @@ export function createContractsModule(
               : hasDecisiveFailure
                 ? 'fail'
                 : 'escalate';
-            if (p.contractId && detail) {
-              const fresh = eng.getContractDetail(p.contractId);
-              if (!fresh || fresh.contract.status === 'cancelled') {
+            if (p.contractId && contract) {
+              const fresh = eng.getContract(p.contractId);
+              if (!fresh || fresh.status === 'cancelled') {
                 run.recordAction('deliverable:cancelled');
                 throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
               }
-              if (fresh.contract.status === 'completed') {
+              if (fresh.status === 'completed') {
                 run.recordAction('deliverable:completed');
                 throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
               }
               if (
-                JSON.stringify(fresh.contract.criteria) !== criteriaSnapshot
-                || fresh.contract.stakes !== stakesSnapshot
+                JSON.stringify(fresh.criteria) !== criteriaSnapshot
+                || fresh.stakes !== stakesSnapshot
               ) {
                 run.recordAction('judge:stale-amended');
                 throw new Error(`Contract "${p.contractId}" was amended while judgment was in flight; re-run judgment against current criteria`);
@@ -1429,13 +1441,14 @@ export function createContractsModule(
         riskClass: 'read',
         inputSchema: z.object({
           limit: z.number().int().min(1).max(50).optional(),
+          cursor: z.string().optional().describe('What the list before this one named for the next contracts'),
           attemptId: z.string().min(1).optional(),
           from: z.number().int().min(0).optional().describe('With attemptId: the character to read on from'),
         }),
         activityLabel: (input) => ((input as { attemptId?: string }).attemptId ? 'Reading an earlier attempt' : 'Listing work contracts'),
         execute: async (input, toolCtx) => {
           const eng = assertActive();
-          const parsed = input as { limit?: number; attemptId?: string; from?: number };
+          const parsed = input as { limit?: number; cursor?: string; attemptId?: string; from?: number };
           const sessionId = toolCtx?.sessionId ?? '';
           const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
           const projectId = nonOwner && sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
@@ -1447,7 +1460,7 @@ export function createContractsModule(
           }
           if (parsed.attemptId !== undefined) {
             const attempt = eng.getAttempt(parsed.attemptId);
-            if (!attempt || (nonOwner && eng.getContractDetail(attempt.contractId)?.contract.projectId !== projectId)) {
+            if (!attempt || (nonOwner && eng.getContract(attempt.contractId)?.projectId !== projectId)) {
               return { output: `Contract attempt not found: ${parsed.attemptId}`, isError: true };
             }
             const text = readAttempt(attempt, parsed.from);
@@ -1456,12 +1469,9 @@ export function createContractsModule(
               detail: attempt.label,
             };
           }
-          if (nonOwner) {
-            const list = redactValue(eng.listContracts(parsed.limit ?? 20, projectId), 'export', buildHostExportRedactionContext()) as WorkContractRecord[];
-            return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
-          }
-          const list = eng.listContracts(parsed.limit ?? 20);
-          return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
+          const page = eng.listContracts({ limit: parsed.limit ?? 20, projectId, cursor: parsed.cursor });
+          const list = nonOwner ? redactValue(page.items, 'export', buildHostExportRedactionContext()) : page.items;
+          return { output: JSON.stringify(list, null, 2) + sayMorePages(page), detail: `${page.items.length} contracts` };
         },
       });
       // An agent doesn't change what its own work is measured by.
@@ -1493,13 +1503,13 @@ export function createContractsModule(
             return { output: 'Non-owner session cannot change work contracts.', isError: true };
           }
           const change = input as Parameters<ContractEngine['amendContract']>[0];
-          const known = new Set(eng.getContractDetail(change.contractId)?.contract.structuredCriteria.map(({ id }) => id));
+          const known = new Set(eng.getContract(change.contractId)?.structuredCriteria.map(({ id }) => id));
           const unknown = [...Object.keys(change.reword ?? {}), ...(change.dropIds ?? [])].filter((id) => !known.has(id));
           if (unknown.length > 0) {
             return { output: `Contract "${change.contractId}" has no criterion ${unknown.join(', ')}. Its criteria: ${[...known].join(', ') || 'none'}.`, isError: true };
           }
           const { notes } = eng.amendContract(change);
-          const { contract } = eng.getContractDetail(change.contractId)!;
+          const contract = eng.getContract(change.contractId)!;
           return {
             output: [
               notes.length > 0 ? notes.join('\n') : 'The criteria stayed the same.',

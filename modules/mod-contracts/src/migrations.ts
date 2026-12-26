@@ -117,6 +117,13 @@ const MOD_CONTRACTS_V6_STOPPED_SQL = `
     AND NOT EXISTS (SELECT 1 FROM mod_contract_attempts a WHERE a.contract_id = mod_contracts.id AND a.verification_status != 'failed');
 `;
 
+/** A page of contracts, or of one contract's attempts, is read without going through all of them. */
+const MOD_CONTRACTS_V7_PAGES_DDL = `
+  CREATE INDEX IF NOT EXISTS idx_contracts_updated ON mod_contracts(updated_at);
+  CREATE INDEX IF NOT EXISTS idx_contract_attempts_ctr ON mod_contract_attempts(contract_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_contract_tasks_ctr ON mod_contract_tasks(contract_id, updated_at);
+`;
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -221,6 +228,14 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V6_STOPPED_SQL,
     up(db: Database): void {
       db.exec(MOD_CONTRACTS_V6_STOPPED_SQL);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_contracts_v7_pages',
+    checksumSource: MOD_CONTRACTS_V7_PAGES_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V7_PAGES_DDL);
     },
   },
 ];

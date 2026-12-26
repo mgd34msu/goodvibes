@@ -1,6 +1,7 @@
 /** The files below a folder whose path fits a pattern, in the order of their paths. */
 import { Pace, type HeldFolder } from '@goodvibes/sandbox';
 import { isNoAccessError } from './file-search.ts';
+import { NamePattern } from './name-pattern.ts';
 
 /** What is made or installed. */
 export const IGNORE_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
@@ -10,7 +11,7 @@ export interface Step {
   /** `**`, which stands for any number of folders. */
   readonly isAny: boolean;
   /** What a name has to be like; any will do without it. */
-  readonly like?: RegExp | undefined;
+  readonly like?: NamePattern | undefined;
   /** The name itself, when it has no signs that stand for others. */
   readonly name?: string | undefined;
   readonly isHidden: boolean;
@@ -52,13 +53,18 @@ const namesIn = (pattern: string): string[] => pattern.split('/').filter((name) 
 
 const plainly = (text: string): string => text.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
 
-/** The signs in a name as a regular expression, in a form that Python reads as well. */
-function likeOf(name: string): string {
-  return name.replace(/\\(.)|\[([!^]?)(\]?[^\]]*)\]|([*?])|([^\\[*?]+)|./gsu, (sign, escaped?: string, not?: string, chosen?: string, many?: string, text?: string) => {
-    if (many) return many === '*' ? '.*' : '.';
-    if (chosen) return `[${not ? '^' : ''}${chosen.replace(/[\\^[\]]/g, '\\$&')}]`;
-    return plainly(escaped ?? text ?? sign);
-  });
+/** What is before, between and after the stars of a name. */
+function partsOf(name: string): readonly string[] {
+  const parts = [''];
+  for (const [sign, escaped, not, chosen, many, text] of name.matchAll(/\\(.)|\[([!^]?)(\]?[^\]]*)\]|([*?])|([^\\[*?]+)|./gsu)) {
+    if (many === '*') {
+      parts.push('');
+      continue;
+    }
+    const like = many ? '.' : chosen ? `[${not ? '^' : ''}${chosen.replace(/[\\^[\]]/g, '\\$&')}]` : plainly(escaped ?? text ?? sign);
+    parts.push((parts.pop() ?? '') + like);
+  }
+  return parts;
 }
 
 function step(text: string, next: Step | undefined): Step {
@@ -66,7 +72,7 @@ function step(text: string, next: Step | undefined): Step {
   if (text === '**' || text === '*') return { isAny: text === '**', isHidden, next };
   if (!SIGNS.test(text)) return { isAny: false, name: text, isHidden, next };
   try {
-    return { isAny: false, like: new RegExp(`^(?:${likeOf(text)})$`, 'su'), isHidden, next };
+    return { isAny: false, like: new NamePattern(partsOf(text), 'u'), isHidden, next };
   } catch {
     throw new Error(`"${text}" is no pattern for names.`);
   }
@@ -120,7 +126,7 @@ function fitting(steps: PathPattern, name: string, kind: 'file' | 'folder' | 'an
   for (const first of steps) {
     for (let at: Step | undefined = first; at; at = at.next) {
       const { isAny, next } = at;
-      if (at.name === undefined ? at.like?.test(name) ?? true : at.name === name) {
+      if (at.name === undefined ? at.like?.fits(name) ?? true : at.name === name) {
         const isNamed = isMade ? at.name === name : !isHidden || at.isHidden;
         const rest = isAny ? at : next;
         if (!isNamed) isUnnamed = true;

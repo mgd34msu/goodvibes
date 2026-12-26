@@ -1835,11 +1835,12 @@ type CardBlock = Extract<TranscriptBlock, { kind: 'card' }>;
 /** Show a message of the user's, in place of the card it had while it was being sent from here. */
 function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
   s.shownMessages.add(m.id);
-  const own = s.transcriptBlocks.findLast((b) => b.kind === 'card' && b.sent !== undefined
-    && (b.sent.messageId === undefined ? b.sent.content === m.content : b.sent.messageId === m.id));
-  if (own) putBlock(s, undefined, (b) => b === own);
   const sent = sentParts(m.content);
   const { text } = sent;
+  // The service adds the files that are named in the text.
+  const own = s.transcriptBlocks.findLast((b) => b.kind === 'card' && b.sent !== undefined
+    && (b.sent.messageId === undefined ? b.sent.content !== undefined && sentParts(b.sent.content).text === text : b.sent.messageId === m.id));
+  if (own) putBlock(s, undefined, (b) => b === own);
   const drawn = own?.kind === 'card' && own.text === text ? own.drawn : undefined;
   putBlock(s, { kind: 'card', text, withIt: withItNotice(sent), renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
 }

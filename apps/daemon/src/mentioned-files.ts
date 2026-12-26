@@ -39,6 +39,8 @@ export interface MentionedFilesOptions {
   readonly attach: (file: AttachmentRecord, path: string, others: readonly AttachmentRecord[]) => Promise<AttachmentRecord>;
   /** GoodVibes' own agent has `read` for the rest of a long file. */
   readonly isOwnAgent: boolean;
+  /** The files are on the computer of the user, and the agent works on another one. */
+  readonly isElsewhere?: boolean | undefined;
 }
 
 function find(folder: string, name: string): NamedFile | string | undefined {
@@ -65,7 +67,7 @@ async function readFrom({ path, size }: NamedFile, maxChars: number): Promise<Fi
  */
 export async function withMentionedFiles(
   message: MessageToSend,
-  { folder, mayRead, roomFor, attach, isOwnAgent }: MentionedFilesOptions,
+  { folder, mayRead, roomFor, attach, isOwnAgent, isElsewhere = false }: MentionedFilesOptions,
 ): Promise<MessageToSend> {
   const { text, files: along, outputs } = sentParts(message.content);
   // It can be sent once more, and name other files now.
@@ -133,7 +135,8 @@ export async function withMentionedFiles(
     }
     if (shown.isWhole) return fileInMessage(name, shown.text);
     const part = partShown(shown);
-    const rest = isOwnAgent ? `\`read\` gives more of it from ${part.next} on.` : 'The rest is in the file.';
+    const rest = isElsewhere ? "The rest is on the user's computer, out of reach of your tools."
+      : isOwnAgent ? `\`read\` gives more of it from ${part.next} on.` : 'The rest is in the file.';
     return fileInMessage(name, `${shown.text}\n[These are only ${part.shown}. ${rest}]`, true);
   });
   const behind = [...[...missing].map(([name, why]) => fileLeftOut(name, why)), ...attached, ...blocks];

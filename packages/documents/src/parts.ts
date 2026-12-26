@@ -5,8 +5,11 @@ import { attribute, elementsIn } from './xml.ts';
 export interface Relation {
   /** The last word of its type, such as `styles`. */
   readonly type: string;
+  /** A part of the file, or where a link goes. */
   readonly target: string;
 }
+
+const LINK = 'hyperlink';
 
 /** The files a part of the document refers to, by the id it uses for them; those of the archive itself for ''. */
 export async function relationsOf(archive: Archive, path: string): Promise<ReadonlyMap<string, Relation>> {
@@ -16,16 +19,27 @@ export async function relationsOf(archive: Archive, path: string): Promise<Reado
   const relations = new Map<string, Relation>();
   for (const { tag } of elementsIn(xml, 'Relationship')) {
     const id = attribute(tag, 'Id');
-    const target = attribute(tag, 'Target')?.replaceAll('\\', '/');
-    if (!id || !target || attribute(tag, 'TargetMode') === 'External') continue;
-    const parts = target.startsWith('/') || !folder ? [] : folder.split('/');
-    for (const part of target.split('/')) {
+    const target = attribute(tag, 'Target');
+    const type = attribute(tag, 'Type')?.split('/').at(-1) ?? '';
+    if (!id || !target) continue;
+    if (type === LINK) {
+      relations.set(id, { type, target });
+      continue;
+    }
+    if (attribute(tag, 'TargetMode') === 'External') continue;
+    const parts = /^[\\/]/.test(target) || !folder ? [] : folder.split('/');
+    for (const part of target.split(/[\\/]/)) {
       if (part === '..') parts.pop();
       else if (part && part !== '.') parts.push(part);
     }
-    relations.set(id, { type: attribute(tag, 'Type')?.split('/').at(-1) ?? '', target: parts.join('/') });
+    relations.set(id, { type, target: parts.join('/') });
   }
   return relations;
+}
+
+/** Where the links go, by the ids with which a part refers to them. */
+export function linksOf(relations: ReadonlyMap<string, Relation>): ReadonlyMap<string, string> {
+  return new Map([...relations].flatMap(([id, { type, target }]) => (type === LINK ? [[id, target] as const] : [])));
 }
 
 export function targetsOf(relations: ReadonlyMap<string, Relation>, type: string): readonly string[] {

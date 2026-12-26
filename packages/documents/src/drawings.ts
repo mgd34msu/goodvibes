@@ -2,7 +2,7 @@
 import { DamagedDocument, type Archive } from './archive.ts';
 import { BlockReader, type DocxBlock } from './blocks.ts';
 import { numberStyle, shownNumber } from './numbers.ts';
-import { relationsOf, targetsOf, type Relation } from './parts.ts';
+import { linksOf, relationsOf, targetsOf, type Relation } from './parts.ts';
 import { attribute, isOn, readXml, type XmlHandler } from './xml.ts';
 
 // --- Charts ----------------------------------------------------------------------------------------
@@ -166,20 +166,20 @@ function chartBlocks(xml: string, hasData: boolean): readonly DocxBlock[] {
 
 class DiagramReader extends BlockReader {
   /** What stands below what. */
-  readonly links: string[] = [];
+  readonly places: string[] = [];
 
-  constructor() {
-    super({ remarks: ['pt'] });
+  constructor(links: ReadonlyMap<string, string>) {
+    super({ remarks: ['pt'], links });
   }
 
   override open(name: string, tag: string): boolean | void {
-    if (name === 'cxn') this.links.push(tag);
+    if (name === 'cxn') this.places.push(tag);
     return super.open(name, tag);
   }
 }
 
-function diagramBlocks(xml: string): readonly DocxBlock[] {
-  const reader = new DiagramReader();
+function diagramBlocks(xml: string, links: ReadonlyMap<string, string>): readonly DocxBlock[] {
+  const reader = new DiagramReader(links);
   readXml(xml, reader);
   const texts = new Map<string, string>();
   const first: string[] = [];
@@ -189,7 +189,7 @@ function diagramBlocks(xml: string): readonly DocxBlock[] {
     if (text !== '') texts.set(id, text);
   }
   const below = new Map<string, Array<{ readonly id: string; readonly place: number }>>();
-  for (const tag of reader.links) {
+  for (const tag of reader.places) {
     // The others say how it is drawn.
     if ((attribute(tag, 'type') ?? 'parOf') !== 'parOf') continue;
     const above = attribute(tag, 'srcId') ?? '';
@@ -225,7 +225,7 @@ async function blocksOfPart(archive: Archive, { type, target }: Relation, hasDat
       }
       return blocks;
     }
-    case 'diagramData': return diagramBlocks(await archive.text(target));
+    case 'diagramData': return diagramBlocks(await archive.text(target), linksOf(await relationsOf(archive, target)));
     case 'aFChunk': return [{ kind: 'paragraph', text: `[A part of this text is a file of its own in the document, "${target}", which is not read here.]` }];
     default: return [];
   }

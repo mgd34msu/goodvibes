@@ -1,8 +1,8 @@
-//! Dictation: one recording at a time, which ends by itself or when the microphone is clicked a second time.
+//! Dictation: one recording at a time, which lasts until the microphone is clicked a second time or its window is gone.
 //! Whatever was said until then becomes text.
 
-use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -10,10 +10,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::discovery::resolve_v4_home;
+use crate::kept_dictations::{mend_wav, Kept, WAV_HEADER_BYTES};
 use crate::media::{
-    clamp_speech_timeout_secs, command_exists_in_path, resolve_whisper_model_candidates,
-    select_speech_backend, spoken_language, whisper_language, DesktopSpeechResult, PrivateTempDir,
-    SpeechBackendPlan,
+    command_exists_in_path, resolve_whisper_model_candidates, select_speech_backend,
+    spoken_language, whisper_language, DesktopSpeechResult, SpeechBackendPlan,
 };
 use crate::sanitize_notification_text;
 
@@ -25,9 +25,8 @@ const PAUSE: Duration = Duration::from_secs(1);
 const TIME_FOR_LAST_WORDS: Duration = Duration::from_secs(1);
 /// A recorder that was asked to end gets this long to finish its file.
 const TIME_TO_FINISH: Duration = Duration::from_secs(3);
-/// The start of a WAV file, before any sound.
-const WAV_HEADER_BYTES: u64 = 44;
-const MAX_TEXT_CHARS: usize = 4000;
+/// A recorder writes many times a second. One that writes nothing for this long gets no sound.
+const TIME_WITHOUT_SOUND: Duration = Duration::from_secs(15);
 
 /// Each click that begins a recording takes the next turn.
 struct Recordings {
@@ -150,20 +149,31 @@ fn interrupt(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Waits for the end of a recording command. It brings the end about after `limit`, or `last_words` after it was asked to.
-/// Gives back how the command ended, or nothing when it did not end by itself.
+/// How a recording command ended.
+enum End {
+    Asked,
+    ByItself(ExitStatus),
+    WithoutSound,
+}
+
+/// Waits for the end of a recording command. It brings the end about `last_words` after it was asked to, and when the
+/// file it writes to doesn't grow any more.
 fn wait_for_end(
     child: &mut Child,
-    limit: Duration,
     last_words: Duration,
     microphone: &Microphone,
-) -> Result<Option<ExitStatus>, String> {
-    let mut end = Instant::now() + limit;
-    let mut is_asked = false;
+    file: Option<&Path>,
+) -> Result<End, String> {
+    let mut end: Option<Instant> = None;
     let mut interrupted: Option<Instant> = None;
+    let mut is_silent = false;
+    let mut written = 0;
+    let mut written_at = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(interrupted.is_none().then_some(status)),
+            Ok(Some(_)) if is_silent => return Ok(End::WithoutSound),
+            Ok(Some(_)) if end.is_some() => return Ok(End::Asked),
+            Ok(Some(status)) => return Ok(End::ByItself(status)),
             Ok(None) => {}
             Err(e) => {
                 let _ = child.kill();
@@ -171,12 +181,21 @@ fn wait_for_end(
                 return Err(format!("Failed polling command status: {e}"));
             }
         }
-        if !is_asked && microphone.is_asked_to_end() {
-            is_asked = true;
-            end = end.min(Instant::now() + last_words);
+        if end.is_none() && microphone.is_asked_to_end() {
+            end = Some(Instant::now() + last_words);
+        }
+        if let (Some(file), None) = (file, end) {
+            let size = fs::metadata(file).map_or(0, |file| file.len());
+            if size != written {
+                written = size;
+                written_at = Instant::now();
+            } else if written_at.elapsed() >= TIME_WITHOUT_SOUND {
+                is_silent = true;
+                end = Some(Instant::now());
+            }
         }
         match interrupted {
-            None if Instant::now() >= end => {
+            None if end.is_some_and(|end| Instant::now() >= end) => {
                 interrupt(child);
                 interrupted = Some(Instant::now());
             }
@@ -241,12 +260,14 @@ fn goes_on(earlier: &str, line: &str) -> bool {
 }
 
 fn heard(backend: &str, text: &str) -> DesktopSpeechResult {
-    let text = sanitize_notification_text(text, MAX_TEXT_CHARS);
+    let text = sanitize_notification_text(text, usize::MAX);
     DesktopSpeechResult {
         available: true,
         text: (!text.is_empty()).then_some(text),
         backend: backend.to_string(),
         reason: None,
+        ended_because: None,
+        kept: None,
     }
 }
 
@@ -254,9 +275,8 @@ fn heard(backend: &str, text: &str) -> DesktopSpeechResult {
 fn unavailable(backend: &str, reason: String) -> DesktopSpeechResult {
     DesktopSpeechResult {
         available: false,
-        text: None,
-        backend: backend.to_string(),
         reason: Some(reason),
+        ..heard(backend, "")
     }
 }
 
@@ -271,7 +291,6 @@ fn failed(backend: &str, reason: String) -> DesktopSpeechResult {
 pub(crate) fn dictate_with_hear(
     program: &Path,
     language: &str,
-    limit: Duration,
     microphone: &Microphone,
 ) -> DesktopSpeechResult {
     const BACKEND: &str = "macos-hear";
@@ -289,34 +308,39 @@ pub(crate) fn dictate_with_hear(
         heard.text()
     });
     let complaint = read_along(child.stderr.take(), all_text);
-    let ended = wait_for_end(&mut child, limit, TIME_FOR_LAST_WORDS, microphone);
+    let ended = wait_for_end(&mut child, TIME_FOR_LAST_WORDS, microphone, None);
     let text = lines.join().unwrap_or_default();
     let complaint = complaint.join().unwrap_or_default();
     match ended {
-        Ok(Some(status)) if text.is_empty() && !status.success() => unavailable(
-            BACKEND,
-            format!(
+        Ok(End::ByItself(status)) if !status.success() => {
+            let reason = format!(
                 "macOS speech helper exited with status {status}: {}",
                 sanitize_notification_text(&complaint, 200)
-            ),
-        ),
+            );
+            if text.is_empty() {
+                return unavailable(BACKEND, reason);
+            }
+            DesktopSpeechResult {
+                ended_because: Some(reason),
+                ..heard(BACKEND, &text)
+            }
+        }
         Err(reason) if text.is_empty() => unavailable(BACKEND, reason),
         _ => heard(BACKEND, &text),
     }
 }
 
-fn record_command(recorder: &str, wav: &Path, secs: u32) -> Command {
-    let secs = secs.to_string();
+/// It gives the sound to its output, so that it can't go on when the app is gone.
+fn record_command(recorder: &str) -> Command {
     let mut cmd = Command::new(recorder);
     match recorder {
         "arecord" => {
-            cmd.args(["-q", "-d", &secs, "-f", "S16_LE", "-r", "16000", "-c", "1"])
-                .arg(wav);
+            cmd.args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1"])
+                .args(["-t", "wav", "-"]);
         }
         "rec" => {
             cmd.args(["-q", "-r", "16000", "-c", "1", "-b", "16"])
-                .arg(wav)
-                .args(["trim", "0", &secs]);
+                .args(["-t", "wav", "-"]);
         }
         _ => {
             let (format, device) = if std::env::consts::OS == "macos" {
@@ -324,98 +348,197 @@ fn record_command(recorder: &str, wav: &Path, secs: u32) -> Command {
             } else {
                 ("pulse", "default")
             };
-            cmd.args(["-y", "-nostats", "-loglevel", "error"])
+            cmd.args(["-nostats", "-loglevel", "error"])
                 .args(["-f", format, "-i", device])
-                .args(["-ar", "16000", "-ac", "1", "-t", &secs])
-                .arg(wav);
+                .args(["-ar", "16000", "-ac", "1"])
+                .args(["-f", "wav", "pipe:1"]);
         }
     }
     cmd
 }
 
-/// Records into a file until the recording is ended.
-fn record(recorder: &str, wav: &Path, secs: u32, microphone: &Microphone) -> Result<(), String> {
-    let mut child = start(&mut record_command(recorder, wav, secs))?;
-    let _said = read_along(child.stdout.take(), all_text);
+/// Records into a file until the recording is ended. Gives back why it ended before that, if it did.
+fn record(
+    recorder: &str,
+    wav: &Path,
+    microphone: &Microphone,
+) -> Result<Option<String>, Box<DesktopSpeechResult>> {
+    let broken = |reason: String| Box::new(unavailable(recorder, reason));
+    let mut file = File::create(wav).map_err(|e| broken(e.to_string()))?;
+    let mut child = start(&mut record_command(recorder)).map_err(broken)?;
+    // Without anybody who reads it, the recorder ends as well
+    let sound = read_along(child.stdout.take(), move |mut sound| {
+        io::copy(&mut sound, &mut file).err()
+    });
     let complaint = read_along(child.stderr.take(), all_text);
-    // The recorder keeps to the time itself; this is for one that does not
-    let limit = Duration::from_secs(u64::from(secs)) + TIME_TO_FINISH;
-    wait_for_end(&mut child, limit, Duration::ZERO, microphone)?;
-    let recorded = fs::metadata(wav).map(|file| file.len()).unwrap_or(0);
-    if recorded > WAV_HEADER_BYTES {
-        return Ok(());
+    let ended = wait_for_end(&mut child, Duration::ZERO, microphone, Some(wav)).map_err(broken)?;
+    let not_written = sound.join().unwrap_or_default();
+    let complaint = || sanitize_notification_text(&complaint.join().unwrap_or_default(), 200);
+    let why = match ended {
+        End::Asked => None,
+        End::WithoutSound => Some("No sound comes from the microphone".to_string()),
+        End::ByItself(_) => Some(match not_written {
+            Some(e) => format!("What was said can't be kept on this computer: {e}"),
+            None => format!("{recorder} has ended by itself: {}", complaint()),
+        }),
+    };
+    if fs::metadata(wav).map_or(0, |file| file.len()) > WAV_HEADER_BYTES {
+        return Ok(why);
     }
-    let complaint = sanitize_notification_text(&complaint.join().unwrap_or_default(), 200);
-    Err(format!("Audio recording failed: {complaint}"))
+    Err(match (ended, why) {
+        // Whoever has spoken into it for so long has to know
+        (End::WithoutSound, Some(why)) => Box::new(failed(recorder, why)),
+        (_, why) => broken(why.unwrap_or_else(|| "Audio recording failed".to_string())),
+    })
 }
 
-fn transcribe(whisper: &str, model: &Path, wav: &Path, language: &str) -> DesktopSpeechResult {
-    let output = Command::new(whisper)
-        .arg("-m")
-        .arg(model)
-        .arg("-f")
-        .arg(wav)
-        .args(["--no-timestamps", "-nt", "-l", whisper_language(language)])
-        .stdin(Stdio::null())
-        .output();
-    match output {
-        Ok(out) if out.status.success() => heard(whisper, &String::from_utf8_lossy(&out.stdout)),
-        Ok(out) => failed(
-            whisper,
-            format!(
-                "Whisper transcription failed: {}",
-                sanitize_notification_text(&String::from_utf8_lossy(&out.stderr), 200)
-            ),
-        ),
-        Err(e) => failed(whisper, format!("Whisper transcription failed: {e}")),
+/// Runs for as long as Whisper needs, or until the person stops it.
+fn transcribe(whisper: &str, model: &Path, kept: &Kept, language: &str) -> DesktopSpeechResult {
+    let failure = |reason: String| failed(whisper, format!("Whisper transcription failed: {reason}"));
+    let wav = kept.wav();
+    if let Err(e) = mend_wav(&wav) {
+        return failure(e.to_string());
     }
+    let started = start(
+        Command::new(whisper)
+            .arg("-m")
+            .arg(model)
+            .arg("-f")
+            .arg(wav)
+            .args(["--no-timestamps", "-nt", "-l", whisper_language(language)]),
+    );
+    let mut child = match started {
+        Ok(child) => child,
+        Err(reason) => return failure(reason),
+    };
+    let text = read_along(child.stdout.take(), all_text);
+    let complaint = read_along(child.stderr.take(), all_text);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if kept.is_asked_to_stop() => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return failed(whisper, "It was stopped".to_string());
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return failure(e.to_string());
+            }
+        }
+    };
+    if status.success() {
+        return heard(whisper, &text.join().unwrap_or_default());
+    }
+    // It ends with what went wrong, after much about the model
+    let complaint = complaint.join().unwrap_or_default();
+    let last = complaint.lines().rev().find(|line| !line.trim().is_empty());
+    failure(sanitize_notification_text(last.unwrap_or("no reason given"), 200))
+}
+
+/// Writes a recording down. It stays, with its text, until the page has taken that.
+fn write_down(whisper: &str, model: &Path, kept: &Kept, language: &str) -> DesktopSpeechResult {
+    if !kept.begin_writing() {
+        return failed(whisper, "It is being written down already".to_string());
+    }
+    let result = transcribe(whisper, model, kept, language);
+    kept.writing_ended(result.reason.as_deref());
+    keep(kept, result)
+}
+
+fn keep(kept: &Kept, result: DesktopSpeechResult) -> DesktopSpeechResult {
+    match &result.text {
+        Some(text) => kept.keep_text(text),
+        // Nothing was said
+        None if result.reason.is_none() => {
+            kept.discard();
+            return result;
+        }
+        None => {}
+    }
+    DesktopSpeechResult {
+        kept: Some(kept.id.clone()),
+        ..result
+    }
+}
+
+fn speech_plan(language: &str) -> Result<SpeechBackendPlan, String> {
+    let data_dir = resolve_v4_home();
+    let explicit_model = std::env::var("GOODVIBES_WHISPER_MODEL").ok();
+    select_speech_backend(std::env::consts::OS, command_exists_in_path, || {
+        resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref(), language)
+            .into_iter()
+            .find(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
+    })
 }
 
 pub(crate) fn transcribe_desktop_speech_blocking(
     turn: Turn,
-    timeout_secs: Option<u32>,
     language: Option<&str>,
 ) -> DesktopSpeechResult {
-    let secs = clamp_speech_timeout_secs(timeout_secs);
     let language = spoken_language(language);
-    let data_dir = resolve_v4_home();
-    let explicit_model = std::env::var("GOODVIBES_WHISPER_MODEL").ok();
-    let plan = select_speech_backend(std::env::consts::OS, command_exists_in_path, || {
-        resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref(), language)
-            .into_iter()
-            .find(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
-    });
-    match plan {
-        Err(reason) => unavailable("none", reason),
-        Ok(SpeechBackendPlan::MacOsHear) => match turn.microphone() {
-            Some(microphone) => dictate_with_hear(
-                Path::new("hear"),
-                language,
-                Duration::from_secs(u64::from(secs)),
-                &microphone,
-            ),
-            None => heard("macos-hear", ""),
-        },
-        Ok(SpeechBackendPlan::WhisperCli {
+    let plan = match speech_plan(language) {
+        Ok(plan) => plan,
+        Err(reason) => return unavailable("none", reason),
+    };
+    let backend = match &plan {
+        SpeechBackendPlan::MacOsHear => "macos-hear",
+        SpeechBackendPlan::WhisperCli { whisper_bin, .. } => whisper_bin,
+    };
+    let Some(microphone) = turn.microphone() else {
+        return heard(backend, "");
+    };
+    let kept = match Kept::begin() {
+        Ok(kept) => kept,
+        Err(reason) => return unavailable(backend, reason),
+    };
+    match &plan {
+        SpeechBackendPlan::MacOsHear => {
+            let result = dictate_with_hear(Path::new("hear"), language, &microphone);
+            kept.recording_ended();
+            keep(&kept, result)
+        }
+        SpeechBackendPlan::WhisperCli {
             whisper_bin,
             recorder_bin,
             model_path,
-        }) => {
-            let temp_dir = match PrivateTempDir::create("speech") {
-                Ok(dir) => dir,
-                Err(reason) => return unavailable(&whisper_bin, reason),
-            };
-            let wav = temp_dir.path().join("dictation.wav");
-            let recorded = match turn.microphone() {
-                Some(microphone) => record(&recorder_bin, &wav, secs, &microphone),
-                None => return heard(&whisper_bin, ""),
-            };
+        } => {
+            let recorded = record(recorder_bin, &kept.wav(), &microphone);
             // The next recording can begin while this one becomes text
+            drop(microphone);
             match recorded {
-                Ok(()) => transcribe(&whisper_bin, &model_path, &wav, language),
-                Err(reason) => unavailable(&whisper_bin, reason),
+                Ok(ended_because) => DesktopSpeechResult {
+                    ended_because,
+                    ..write_down(whisper_bin, model_path, &kept, language)
+                },
+                Err(result) => {
+                    kept.discard();
+                    *result
+                }
             }
         }
+    }
+}
+
+/// The text of a kept dictation, from an earlier try or a new one.
+pub(crate) fn write_down_dictation_blocking(
+    id: &str,
+    language: Option<&str>,
+) -> Result<DesktopSpeechResult, String> {
+    let kept = Kept::find(id)?;
+    if let Some(text) = kept.text() {
+        return Ok(keep(&kept, heard("kept", &text)));
+    }
+    let language = spoken_language(language);
+    match speech_plan(language)? {
+        SpeechBackendPlan::WhisperCli {
+            whisper_bin,
+            model_path,
+            ..
+        } => Ok(write_down(&whisper_bin, &model_path, &kept, language)),
+        SpeechBackendPlan::MacOsHear => Err("whisper-cli is not installed any more".to_string()),
     }
 }
 

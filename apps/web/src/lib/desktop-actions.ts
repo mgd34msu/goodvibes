@@ -1,4 +1,5 @@
 /** What the screens do through the desktop app. It comes with them, not with the start of the web app. */
+import type { KeptRecording } from '@goodvibes/contracts/recordings';
 import {
   invokeTauri,
   isLoopbackHostName,
@@ -27,6 +28,10 @@ export interface DesktopSpeechResult {
   readonly text?: string | undefined;
   readonly backend: string;
   readonly reason?: string | undefined;
+  /** Why it ended before anybody stopped it. */
+  readonly endedBecause?: string | undefined;
+  /** The desktop app keeps the recording under this name until `discardDesktopDictation`. */
+  readonly kept?: string | undefined;
 }
 
 export interface DaemonBootDiagnostics {
@@ -214,31 +219,55 @@ export async function captureDesktopScreenshot(
   };
 }
 
-export async function transcribeDesktopSpeech(
-  timeoutSecs?: number,
-  language?: string,
-): Promise<DesktopSpeechResult | null> {
+function speechResultOf(raw: unknown): DesktopSpeechResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const textOf = (key: string): string | undefined => (typeof obj[key] === 'string' && obj[key].trim() ? obj[key].trim() : undefined);
+  const [text, reason, endedBecause, kept] = ['text', 'reason', 'endedBecause', 'kept'].map(textOf);
+  return {
+    available: obj['available'] === true,
+    backend: typeof obj['backend'] === 'string' ? obj['backend'] : 'none',
+    ...(text !== undefined ? { text } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(endedBecause !== undefined ? { endedBecause } : {}),
+    ...(kept !== undefined ? { kept } : {}),
+  };
+}
+
+/** Records until `endDesktopSpeech`, and writes down what was said. */
+export async function transcribeDesktopSpeech(language?: string): Promise<DesktopSpeechResult | null> {
   if (!isTauriDesktop()) return null;
   try {
-    const raw = await invokeTauri<unknown>('transcribe_desktop_speech', {
-      ...(timeoutSecs !== undefined ? { timeoutSecs } : {}),
-      ...(language !== undefined ? { language } : {}),
-    });
-    if (!raw || typeof raw !== 'object') return null;
-    const obj = raw as Record<string, unknown>;
-    const available = obj['available'] === true;
-    const backend = typeof obj['backend'] === 'string' ? obj['backend'] : 'none';
-    const text = typeof obj['text'] === 'string' && obj['text'].trim() ? obj['text'].trim() : undefined;
-    const reason = typeof obj['reason'] === 'string' && obj['reason'].trim() ? obj['reason'].trim() : undefined;
-    return {
-      available,
-      backend,
-      ...(text !== undefined ? { text } : {}),
-      ...(reason !== undefined ? { reason } : {}),
-    };
+    return speechResultOf(await invokeTauri<unknown>('transcribe_desktop_speech', language !== undefined ? { language } : {}));
   } catch {
     return null;
   }
+}
+
+/** The dictations of the desktop app whose text nobody has taken yet. */
+export async function keptDesktopDictations(): Promise<readonly KeptRecording[]> {
+  if (!isTauriDesktop()) return [];
+  try {
+    return await invokeTauri<readonly KeptRecording[]>('kept_dictations') ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/** Writes a kept dictation down, once more or for the first time. */
+export async function writeDownDesktopDictation(id: string, language: string): Promise<string> {
+  const result = speechResultOf(await invokeTauri<unknown>('write_down_dictation', { id, language }));
+  if (result?.reason !== undefined) throw new Error(result.reason);
+  return result?.text ?? '';
+}
+
+/** Ends the writing down. The recording stays. */
+export async function stopWritingDesktopDictation(id: string): Promise<void> {
+  await invokeTauri<void>('stop_writing_dictation', { id });
+}
+
+export async function discardDesktopDictation(id: string): Promise<void> {
+  await invokeTauri<void>('discard_dictation', { id });
 }
 
 /** Ends the recording. What was said is the result of the `transcribeDesktopSpeech` call that began it. */

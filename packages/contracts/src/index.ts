@@ -60,6 +60,7 @@ export * from './pdf-question.ts';
 export type * from './commits.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
+export * from './recordings.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './spoken-text.ts';

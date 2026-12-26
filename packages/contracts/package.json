@@ -48,6 +48,10 @@
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
     },
+    "./recordings": {
+      "types": "./src/recordings.ts",
+      "default": "./src/recordings.ts"
+    },
     "./rpc-parts": {
       "types": "./src/rpc-parts.ts",
       "default": "./src/rpc-parts.ts"

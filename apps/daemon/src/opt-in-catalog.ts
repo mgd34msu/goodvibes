@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { hostname } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import {
   isSwitchOn,
@@ -9,6 +9,7 @@ import {
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type HookRunWatcher,
+  type KeptRecording,
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
@@ -544,6 +545,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
+  /** What was dictated and is kept, each time that changes. */
+  readonly onRecordings?: ((recordings: readonly KeptRecording[]) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -1308,6 +1311,8 @@ export function createDefaultOptInCatalog(deps: {
           vaultSecretResolverAsync,
           hasVaultKey,
           () => deps.readSetting?.(SPEECH_LANGUAGE_SETTING),
+          undefined,
+          { dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'), onChange: deps.onRecordings },
         ),
       ));
     }),

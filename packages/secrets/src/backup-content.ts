@@ -40,10 +40,12 @@ const ATTACHMENTS = 'attachments';
 const SEEN = 'seen';
 /** The files of mails that were looked at since the service started. */
 const MAIL = 'mail';
+/** Dictations that are in no message yet: those of the service, and those of the desktop app. */
+const DICTATIONS: readonly string[] = ['voice-recordings', 'dictation'];
 
 export const DURABLE_HOME_DIRS: readonly string[] = [
   'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'models', ATTACHMENTS,
-  ...WORKED_IN,
+  ...DICTATIONS, ...WORKED_IN,
 ];
 
 /** What a version that was undone has left beside a database, with what the version now has no place for. */

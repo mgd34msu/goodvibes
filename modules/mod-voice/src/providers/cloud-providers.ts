@@ -14,6 +14,8 @@ const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 export const MAX_WAV_BYTES = 16 * 1024 * 1024;
 const GEMINI_SAMPLE_RATE = 24_000;
 const MAX_JSON_BYTES = 256 * 1024;
+/** What was understood is never as long, with all that is told about each word. It keeps an answer without an end out of the memory. */
+export const MAX_STT_ANSWER_BYTES = 64 * 1024 * 1024;
 const MAX_GOOGLE_TTS_JSON_BYTES = Math.ceil((MAX_AUDIO_BYTES * 4) / 3) + MAX_JSON_BYTES;
 const MAX_CLOUD_AUDIO_B64_CHARS = 5_500_000;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -171,7 +173,9 @@ async function cloudVoicePost(
   init: {
     readonly headers: Record<string, string>;
     readonly body: string | Uint8Array<ArrayBuffer>;
-    readonly signal: AbortSignal;
+    readonly signal?: AbortSignal | undefined;
+    /** It waits for as long as the service is there. */
+    readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<Response> {
   if (fetchImpl === fetch) {
@@ -181,6 +185,7 @@ async function cloudVoicePost(
       headers: init.headers,
       body: init.body,
       signal: init.signal,
+      isOpenEnded: init.isOpenEnded,
     });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
@@ -196,7 +201,7 @@ async function cloudVoicePost(
     redirect: 'error',
     headers: init.headers,
     body: init.body,
-    signal: init.signal,
+    ...(init.signal ? { signal: init.signal } : {}),
   });
 }
 
@@ -274,7 +279,7 @@ export async function transcribeDeepgram(params: {
     ? `language=${encodeURIComponent(language === 'zh' ? tag : language)}`
     : 'detect_language=true';
   const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
-  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Deepgram STT');
+  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Deepgram STT', Infinity);
   const audioBytes = Buffer.from(cleanB64, 'base64');
   try {
     const resp = await cloudVoicePost(
@@ -287,14 +292,15 @@ export async function transcribeDeepgram(params: {
           'content-type': safeMimeType,
         },
         body: audioBytes,
-        signal: buildVoiceSignal(params.signal),
+        signal: params.signal,
+        isOpenEnded: true,
       },
     );
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Deepgram STT failed: HTTP ${resp.status}`);
     }
-    const bytes = await readBoundedBytesStrict(resp, MAX_JSON_BYTES, 'Deepgram response');
+    const bytes = await readBoundedBytesStrict(resp, MAX_STT_ANSWER_BYTES, 'Deepgram response');
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
     const json = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as { results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown; confidence?: unknown }> }> } })
@@ -442,7 +448,7 @@ export async function transcribeGoogleCloud(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud STT API key');
-  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Google Cloud STT');
+  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Google Cloud STT', Infinity);
   const safeMimeType = params.mimeType !== undefined ? sanitizeVoiceAudioMimeType(params.mimeType) : undefined;
   const encoding = googleSttEncodingForMimeType(safeMimeType);
   const fetchImpl = params.fetchImpl ?? fetch;
@@ -463,14 +469,15 @@ export async function transcribeGoogleCloud(params: {
           },
           audio: { content: cleanB64 },
         }),
-        signal: buildVoiceSignal(params.signal),
+        signal: params.signal,
+        isOpenEnded: true,
       },
     );
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Google Cloud STT failed: HTTP ${resp.status}`);
     }
-    const bytes = await readBoundedBytesStrict(resp, MAX_JSON_BYTES, 'Google Cloud STT response');
+    const bytes = await readBoundedBytesStrict(resp, MAX_STT_ANSWER_BYTES, 'Google Cloud STT response');
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
     const results = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray((parsed as { results?: unknown }).results)
       ? ((parsed as { results: unknown[] }).results)
@@ -561,7 +568,7 @@ export async function transcribeAzureSpeech(params: {
   if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
   const lang = encodeURIComponent(params.language ?? 'en-US');
   const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
-  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Azure Speech STT');
+  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Azure Speech STT', Infinity);
   const audioBytes = Buffer.from(cleanB64, 'base64');
   try {
     const resp = await cloudVoicePost(
@@ -574,14 +581,15 @@ export async function transcribeAzureSpeech(params: {
           'content-type': safeMimeType,
         },
         body: audioBytes,
-        signal: buildVoiceSignal(params.signal),
+        signal: params.signal,
+        isOpenEnded: true,
       },
     );
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Azure Speech STT failed: HTTP ${resp.status}`);
     }
-    const bytes = await readBoundedBytesStrict(resp, MAX_JSON_BYTES, 'Azure Speech STT response');
+    const bytes = await readBoundedBytesStrict(resp, MAX_STT_ANSWER_BYTES, 'Azure Speech STT response');
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
     const displayText = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       && typeof (parsed as { DisplayText?: unknown }).DisplayText === 'string'

@@ -159,7 +159,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
     capabilities: [
-      'voice.providers', 'voice.synthesize', 'voice.transcribe', 'voice.capture.backends',
+      'voice.providers', 'voice.synthesize', 'voice.transcribe',
+      'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard', 'voice.capture.backends',
       'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.start',
       'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
       'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish', 'voice.spoken.status',

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import {
   defineModule,
   PermissionModeSchema,
+  RECORDINGS_CHANGED,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import type { NativeAgentDriver } from '@goodvibes/driver-native';
@@ -740,6 +741,9 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
     onHookRun: daemonCtx.runningHooks.watch,
+    onRecordings: (recordings) => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings }, { adminOnly: true });
+    },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);

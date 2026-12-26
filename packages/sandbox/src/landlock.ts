@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ContainmentUnavailableError } from './backends.ts';
+import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -330,6 +331,7 @@ export function buildLandlockWrappedCommand(
   ]) {
     addRoIfExists(sysRo);
   }
+  for (const path of databaseSockets()) roSet.add(path);
   if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
     try {
       const resolvSt = lstatSync('/etc/resolv.conf');
@@ -631,6 +633,7 @@ export function buildLandlockWrappedCommand(
     };
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
+      ['databases', DATABASE_SOCKETS],
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
       ...[...roSet].map((path) => [path === '/proc' ? 'read' : 'ro', path] as const),

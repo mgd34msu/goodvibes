@@ -11,6 +11,7 @@ import {
   detectSeatbeltPath,
   type SandboxBackend,
 } from './backends.ts';
+import { databaseMounts } from './database-sockets.ts';
 import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper } from './landlock-helper.ts';
@@ -1159,7 +1160,8 @@ export function wrapContainedCommand(
       const gitSettings = standIns?.showGitSettings(settingsFiles) ?? [];
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
-      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...gitIdentityMounts];
+      const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
+      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...gitIdentityMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
       let sessionArgs: readonly string[] = [];
       if (sessionFolder || helper) {
@@ -1171,6 +1173,7 @@ export function wrapContainedCommand(
           ...covers,
           ...gitIdentityMounts,
           ...(sessionFolder ? sessionMounts(sessionFolder) : []),
+          ...databases,
           ...(ownHome ? [{ kind: 'bind' as const, source: ownHome, path: ownHome, folder: true }] : []),
           ...(ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : []),
         ].map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);

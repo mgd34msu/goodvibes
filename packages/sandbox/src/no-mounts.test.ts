@@ -90,6 +90,22 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   expect([text('.zshrc'), text('.ssh/id'), existsSync(join(home, '.bash_profile')), existsSync(join(home, 'moved'))]).toEqual(['mine', 'key', false, false]);
 });
 
+test('a command reaches a database of this computer by its socket, but no other program', async () => {
+  if (!canRun) return;
+  mkdirSync(join(home, 'project'));
+  const port = 40_000 + (process.pid % 20_000);
+  const sockets = [`/tmp/.s.PGSQL.${port}`, `/tmp/gv-theirs-${port}.sock`];
+  const servers = sockets.map((unix) => Bun.listen({ unix, socket: { data: () => {} } }));
+  try {
+    const connect = `perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new($_) ? "yes " : "no " for @ARGV' ${sockets.join(' ')}`;
+    expect(Bun.spawnSync(['sh', '-c', connect]).stdout.toString()).toBe('yes yes ');
+    expect((await run('project', connect)).stdout).toBe('yes no ');
+  } finally {
+    for (const server of servers) server.stop(true);
+    for (const path of sockets) rmSync(path, { force: true });
+  }
+});
+
 test('without bubblewrap a session keeps its files in /tmp, and neither sees those of others nor leaves any behind', async () => {
   if (landlock === null || !canRun) return;
   mkdirSync(join(home, 'project'));

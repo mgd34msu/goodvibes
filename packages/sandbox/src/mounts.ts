@@ -5,10 +5,10 @@ import { BUN_HELPER, BUN_START, PERL_HELPER, PERL_WATCHER } from './mount-helper
 /** One thing a command sees in its sandbox. */
 export interface Mount {
   /**
-   * `bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where the kernel (before
-   * 5.2) or bubblewrap can't do that, the file itself is there, read-only.
+   * `bind-try` and `ro-bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where
+   * the kernel (before 5.2) or bubblewrap can't do that, the file itself is there, read-only.
    */
-  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'tmpfs' | 'symlink' | 'link';
+  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'ro-bind-try' | 'tmpfs' | 'symlink' | 'link';
   /** The real path, or where a link leads. Empty for `tmpfs`. For `link`, the path of the link. */
   readonly source: string;
   /** Where the command sees it. */
@@ -17,7 +17,7 @@ export interface Mount {
   readonly folder?: boolean | undefined;
 }
 
-const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'tmpfs', 'symlink'];
+const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'ro-bind-try', 'tmpfs', 'symlink'];
 const isKind = (kind: string): kind is Mount['kind'] => KINDS.includes(kind);
 
 /** Bubblewrap's arguments for a mount. */
@@ -326,7 +326,7 @@ export function helperList(
   const fields = mounts.flatMap(({ kind, source, path }) => {
     if (kind === 'symlink') return [kind, source, path];
     if (source === '/dev/null') return ['bind', CLOSED_FILE, path];
-    if (kind !== 'tmpfs') return [kind === 'ro-bind' ? 'ro' : kind, real(source), path];
+    if (kind !== 'tmpfs') return [kind.replace('ro-bind', 'ro'), real(source), path];
     // A `tmpfs` takes five times as long as a bind, so all folders that stay empty are the same one.
     return !aboveOthers.has(path) && toClose.delete(path) ? ['bind', EMPTY_FOLDER, path] : [kind, source, path];
   });

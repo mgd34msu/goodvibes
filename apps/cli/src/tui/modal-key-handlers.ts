@@ -39,6 +39,7 @@ import {
 } from './modal-keys/hosts.ts';
 import {
   activateSettingsEntry,
+  goToListedChat,
   handleAutonomyModalKey,
   handleModulesModalKey,
   handleOnboardingModalKey,
@@ -59,6 +60,7 @@ export {
   activateSettingsEntry,
   callAutoEnableRpc,
   getSettingsTopics,
+  goToListedChat,
   handleHostsModalHit,
   loadResourceInspector,
   openChangesModal,
@@ -90,9 +92,9 @@ export function handleWorkspaceModalKey(
       && clearModalConfirm(wm)
     ) {
       if ('statusNotice' in wm) {
-        wm.statusNotice = 'Cancelled confirmation';
+        wm.statusNotice = 'Nothing was done';
       } else {
-        actions.setTransientStatus('Cancelled confirmation');
+        actions.setTransientStatus('Nothing was done');
       }
       actions.renderNow();
       return;

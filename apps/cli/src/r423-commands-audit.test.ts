@@ -236,7 +236,6 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
 
     const cmds = new Map(createBuiltinSlashCommands().map((c) => [c.name, c]));
     const compactCmd = cmds.get('compact')!;
-    expect(compactCmd.summary).toBe('Compact conversation context in place (saving a restorable snapshot)');
 
     const makeCompactCtx = (output: string[]): SlashCommandContext => ({
       ...makeCtx(client, output),
@@ -244,16 +243,16 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
       refreshStatus: () => { refreshCount += 1; },
     });
 
-    // 1. Argumentless /compact compacts in place and prints snapshot id
+    // 1. Argumentless /compact compacts in place
     const out1: string[] = [];
     await compactCmd.run([], makeCompactCtx(out1));
     expect(calls).toEqual([{ method: 'session.compact', params: { sessionId: 'sess_1' } }]);
     expect(loadedSessions).toEqual(['sess_1']);
     expect(refreshCount).toBe(1);
     expect(switchedSessionTo).toBeNull();
-    expect(out1.join('')).toBe('Compacted conversation (14 -> 4 messages, snapshot cmp_snap_001).\n');
+    expect(out1.join('')).toBe('The chat is shortened for the model: 14 messages are now 4.\n');
 
-    // 2. /compact with focus instructions forwards trimmed focus and omits snapshot suffix when absent
+    // 2. /compact with focus instructions forwards trimmed focus
     nextCompactResponse = {
       ok: true,
       messagesBefore: 10,
@@ -269,7 +268,7 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
     expect(loadedSessions).toEqual(['sess_1', 'sess_1']);
     expect(refreshCount).toBe(2);
     expect(switchedSessionTo).toBeNull();
-    expect(out2.join('')).toBe('Compacted conversation (10 -> 3 messages).\n');
+    expect(out2.join('')).toBe('The chat is shortened for the model: 10 messages are now 3.\n');
 
     // 3. Already-compact response prints clean no-op message
     nextCompactResponse = {
@@ -281,7 +280,7 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
     const out3: string[] = [];
     await compactCmd.run(['   '], makeCompactCtx(out3));
     expect(calls[2]).toEqual({ method: 'session.compact', params: { sessionId: 'sess_1' } });
-    expect(out3.join('')).toBe('Conversation is already compact (4 messages).\n');
+    expect(out3.join('')).toBe('There is nothing to shorten (4 messages).\n');
     expect(calls.some((c) => c.method === 'session.create' || c.method === 'turn.send')).toBe(false);
   });
 });

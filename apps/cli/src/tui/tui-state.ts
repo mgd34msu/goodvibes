@@ -801,10 +801,12 @@ export function sanitizeTranscriptAnsi(raw: string): string {
   return sanitizeStyledAnsi(raw);
 }
 
-export function formatCopyReceipt(outcome: CopyOutcome, label: string): string {
-  if (outcome === 'copied') return `Copied ${label} to clipboard`;
-  if (outcome === 'sent') return `Sent ${label} to terminal clipboard (OSC 52)`;
-  return `Clipboard copy failed for ${label} — no clipboard tool or TTY available`;
+/** What became of copying `what`: its name, or how many characters it has. */
+export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): string {
+  const named = typeof what === 'number' ? `${what.toLocaleString()} character${what === 1 ? '' : 's'}` : what;
+  if (outcome === 'copied') return `Copied ${named}`;
+  if (outcome === 'sent') return `Gave ${named} to your terminal to copy`;
+  return `Could not copy ${named}: this computer has no program for the clipboard`;
 }
 
 export function extractTranscriptActionBlocks(

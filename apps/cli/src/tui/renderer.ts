@@ -727,17 +727,17 @@ export function renderAgentCockpitPane(
     readonly columns?: number | undefined;
   },
 ): string {
-  if (!open) return '[Agent/Autonomy cockpit collapsed]\n';
+  if (!open) return 'The fleet is no longer shown.\n';
   const theme = extras?.theme ?? resolveTuiTheme();
   const width = getTerminalWidth(extras?.columns);
-  const title = '─ Agent / Autonomy & Fleet Cockpit ';
+  const title = '─ Fleet ';
   const header = `${ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`)}\n`;
   const body = nodes.length === 0
-    ? '│ No active subagents or external harnesses running.\n'
+    ? '│ No agent is at work.\n'
     : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${sanitizeDisplayText(n.label)} [${sanitizeDisplayText(n.status)}] (${sanitizeDisplayText(n.driverId ?? n.kind)})`).join('\n') + '\n';
   const approvals = extras?.approvals ?? [];
   const appBlock = approvals.length > 0
-    ? `│ ${ansiWrap(theme.warning, `Pending Approvals (${approvals.length}):`)} ${approvals.map((a) => `${sanitizeDisplayText(a.id)}:${sanitizeDisplayText(a.toolName)}`).join(', ')}\n`
+    ? `│ ${ansiWrap(theme.warning, `Waiting for your answer (${approvals.length}):`)} ${approvals.map((a) => `${sanitizeDisplayText(a.id)}:${sanitizeDisplayText(a.toolName)}`).join(', ')}\n`
     : '';
   const footer = `${ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`)}\n`;
   return `${header}${body}${appBlock}${footer}`;

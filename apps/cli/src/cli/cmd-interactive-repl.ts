@@ -3,6 +3,7 @@ import { createInterface, emitKeypressEvents } from 'node:readline';
 import {
   approvalChoices,
   approvedText,
+  nameOfProgram,
   SECRET_WANTED,
   secretEndText,
   secretPromptIn,
@@ -92,6 +93,7 @@ import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts'
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
 import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/one-press.ts';
+import { MCP_OVER_SSH, MODE_MEANINGS, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
   renderAgentCockpitPane,
@@ -975,8 +977,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const notice = await setSessionModel(activeClient, answered, choice.modelId);
       printStatus();
       writeInline(choice.modelId
-        ? `Session model set to "${sanitizeDisplayText(choice.modelId)}".\n`
-        : `${programTitle(program)} uses its own default model.\n`);
+        ? `"${sanitizeDisplayText(choice.modelId)}" answers from now on.\n`
+        : `${programTitle(program)} takes the model it chooses itself.\n`);
       if (notice) writeInline(`${notice}\n`);
     };
 
@@ -987,16 +989,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (kind === 'context') {
         const msgs = activeClient.getState().messagesBySession[state.activeSessionId] ?? [];
         const totalChars = msgs.reduce((a, m) => a + m.content.length, 0);
-        writeInline(`Context Inspector: ${msgs.length} message(s), ~${Math.ceil(totalChars / 4)} tokens.\n`);
+        writeInline(`This chat has ${msgs.length} message${msgs.length === 1 ? '' : 's'}, about ${Math.ceil(totalChars / 4).toLocaleString()} tokens.\n`);
       } else if (kind === 'compaction') {
         const res = await activeClient.call<{ snapshots?: Array<{ snapshotId: string; trigger: string; messagesBefore: number; messagesAfter: number }> }>('compaction.snapshots', { sessionId: state.activeSessionId }).catch(() => ({ snapshots: [] }));
         const snaps = res.snapshots ?? [];
         writeInline(snaps.length === 0
-          ? 'Compaction History: no snapshots recorded yet.\n'
-          : `Compaction History (${snaps.length}):\n${snaps.map((s) => `  - ${sanitizeDisplayText(s.snapshotId)} [${sanitizeDisplayText(s.trigger)}] ${s.messagesBefore}→${s.messagesAfter} msgs`).join('\n')}\n`);
+          ? 'This chat was not shortened yet.\n'
+          : `This chat was shortened ${snaps.length === 1 ? 'once' : `${snaps.length} times`}:\n${snaps.map((s) => `  - from ${s.messagesBefore} to ${s.messagesAfter} messages (${sanitizeDisplayText(s.snapshotId)})`).join('\n')}\n`);
       } else if (kind === 'changes') {
         if (parsed.sshTarget) {
-          writeInline('Local Git changes/diff are disabled while --ssh is active (run `!git status` or `!git diff` for the remote repository).\n');
+          writeInline('You started with --ssh. For the changes on the other computer write !git status or !git diff.\n');
           return;
         }
         writeInline(await listChangedFiles((method, params) => activeClient.call(method, params), folderOf(state.activeSessionId))
@@ -1009,7 +1011,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           : `Bookmarks (${items.length}):\n${items.map((b) => `  - ${sanitizeDisplayText(b.label)} [${sanitizeDisplayText(b.key)}]${b.savedPath ? ` (${sanitizeDisplayText(b.savedPath)})` : ''}`).join('\n')}\n`);
       } else if (kind === 'mcp') {
         if (parsed.sshTarget) {
-          writeInline('Local MCP servers are disabled while --ssh remote-only isolation is active.\n');
+          writeInline(`${MCP_OVER_SSH}\n`);
           return;
         }
         try {
@@ -1049,9 +1051,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             });
           }
           const picked = await invokePicker({
-            title: 'Model Workspace',
+            title: 'Models',
             items: modelItems,
-            placeholder: 'Filter models (e.g. gpt-5, claude, gemini, ollama)...',
+            placeholder: 'Search by name…',
             theme: getEffectiveTheme(),
             out: writeInline,
             accessible: inlineAccessible,
@@ -1059,11 +1061,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (picked) {
             await setSessionModel(activeClient, activeSession(), picked.id);
             printStatus();
-            writeInline(`Session model set to "${sanitizeDisplayText(picked.id)}".\n`);
+            writeInline(`"${sanitizeDisplayText(picked.id)}" answers from now on.\n`);
           }
         });
       } else if (kind === 'settings') {
-        writeInline('Settings: use /settings get <key> or /settings set <key> <value>, or run without --inline for the interactive Settings modal.\n');
+        writeInline('Read a setting with /settings get <key> and change it with /settings set <key> <value>. Without --inline there is a screen for them.\n');
       } else if (kind === 'autonomy') {
         const res = await activeClient.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {}).catch(() => null);
         writeInline(res ? `Autonomy: ${res.spec.label} (${res.level}) — ${res.spec.description}\n` : 'Autonomy: use /autonomy <off|low|medium|high|max|yolo>.\n');
@@ -1072,10 +1074,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
       } else if (kind === 'sessions' && !opts?.initialQuery) {
         const { sessions, pendingSecretPrompts } = activeClient.getState();
-        writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
+        writeInline(sessions.length === 0 ? 'There are no chats yet.\n' : `Chats:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
         if (parsed.sshTarget) {
-          writeInline('Opt-in modules are disabled while --ssh remote-only isolation is active.\n');
+          writeInline(`${MODULE_SWITCH_OVER_SSH}\n`);
           return;
         }
         const res = await activeClient.call<{ modules: ListedModule[] }>('modules.list', {});
@@ -1084,7 +1086,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const helpCmd = slashMap.get('help');
         if (helpCmd) await helpCmd.run(['all'], buildCmdContext());
       } else if (kind === 'setup') {
-        writeInline('Onboarding & Setup: use /model, /driver, /autonomy, /theme, or /settings (or run without --inline for the full-screen wizard).\n');
+        writeInline('Set GoodVibes up with /model, /driver, /autonomy, /theme and /settings. Without --inline there is a screen that leads you through.\n');
       } else {
         const cmdName =
           kind === 'checkpoints'
@@ -1289,22 +1291,22 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         | null
       >(async () => {
         const modalItems: PickerItem[] = [
-          { id: '__modal:model', label: 'Model Workspace', category: 'Modal', detail: 'Choose from configured provider models' },
-          { id: '__modal:autonomy', label: 'Autonomy Level Dial', category: 'Modal', detail: AUTONOMY_LEVELS.join(' · ') },
-          { id: '__modal:driver', label: 'Switch Harness / Driver', category: 'Modal', detail: 'Native, Claude Code, Codex, OpenCode, Muse, ACP' },
-          { id: '__modal:mode', label: 'Switch Permission Mode', category: 'Modal', detail: PERMISSION_MODES.join(' · ') },
-          { id: '__modal:effort', label: 'Set Reasoning Effort', category: 'Modal', detail: REASONING_EFFORTS.join(' · ') },
-          { id: '__modal:context', label: 'Context Inspector', category: 'Modal', detail: 'Inspect token budget and active messages' },
-          { id: '__modal:compaction', label: 'Compaction Preview & History', category: 'Modal', detail: 'Inspect compaction snapshots' },
-          { id: '__modal:diff', label: 'Changes & Diff Review', category: 'Modal', detail: 'Inspect working tree diff' },
-          { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks', category: 'Modal', detail: 'List saved transcript bookmarks' },
-          { id: '__modal:mcp', label: 'MCP Workspace', category: 'Modal', detail: 'Configured MCP servers & tools' },
-          { id: '__modal:sessions', label: 'Switch Session / Branch', category: 'Modal', detail: 'Interactive session & branch picker' },
-          { id: '__modal:theme', label: 'Choose Terminal Theme', category: 'Modal', detail: 'Bundled + custom themes' },
-          { id: '__modal:modules', label: 'Toggle Opt-In Modules', category: 'Modal', detail: 'Enable or disable platform modules' },
-          { id: '__modal:fleet', label: 'Toggle Fleet & Approvals Cockpit', category: 'Modal', detail: 'Active subagents & pending approvals' },
-          { id: '__modal:setup', label: 'Onboarding Wizard (/setup)', category: 'Modal', detail: 'Configure providers, harness, autonomy, and theme' },
-          { id: '__modal:shortcuts', label: 'Keyboard Shortcuts', category: 'Help', detail: 'View key shortcuts' },
+          { id: '__modal:model', label: 'Models', category: 'Screen', detail: 'Choose the model that answers' },
+          { id: '__modal:autonomy', label: 'Autonomy Level', category: 'Screen', detail: AUTONOMY_LEVELS.join(' · ') },
+          { id: '__modal:driver', label: 'Programs', category: 'Screen', detail: 'Who answers in this chat: GoodVibes, Claude Code, Codex, OpenCode and others' },
+          { id: '__modal:mode', label: 'Permission Mode', category: 'Screen', detail: PERMISSION_MODES.join(' · ') },
+          { id: '__modal:effort', label: 'Reasoning Effort', category: 'Screen', detail: REASONING_EFFORTS.join(' · ') },
+          { id: '__modal:context', label: 'What the Model Reads', category: 'Screen', detail: 'How long this chat is' },
+          { id: '__modal:compaction', label: 'Shortened Before', category: 'Screen', detail: 'When this chat was shortened, and by how much' },
+          { id: '__modal:diff', label: 'Changes', category: 'Screen', detail: 'What was changed in the project' },
+          { id: '__modal:bookmarks', label: 'Bookmarks', category: 'Screen', detail: 'The replies and pieces of code you saved' },
+          { id: '__modal:mcp', label: 'MCP Servers', category: 'Screen', detail: 'Servers that bring tools along' },
+          { id: '__modal:sessions', label: 'Chats', category: 'Screen', detail: 'Open another chat' },
+          { id: '__modal:theme', label: 'Themes', category: 'Screen', detail: 'The colours of this app' },
+          { id: '__modal:modules', label: 'Modules', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
+          { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
+          { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'What matters at first: model, sign-in, autonomy and more' },
+          { id: '__modal:shortcuts', label: 'Keys', category: 'Help', detail: 'The most useful keys' },
           ...commands.filter((c) => c.name !== 'menu').map((c) => ({
             id: `cmd:${c.name}`,
             label: `/${c.name}`,
@@ -1314,9 +1316,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         ];
         writeInline('\n');
         const picked = await invokePicker({
-          title: 'GoodVibes Command Palette & Modals',
+          title: 'Command Palette',
           items: modalItems,
-          placeholder: 'Type to search actions, modals, modules...',
+          placeholder: 'Search screens and /commands…',
           theme: getEffectiveTheme(),
           out: writeInline,
           accessible: inlineAccessible,
@@ -1328,17 +1330,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (picked.id === '__modal:mcp') { await openInlineWorkspaceSummary('mcp'); return null; }
         if (picked.id === '__modal:setup') { await openInlineWorkspaceSummary('setup'); return null; }
         if (picked.id === '__modal:shortcuts') {
-          writeInline('Shortcuts: Ctrl+K Palette · Ctrl+R History · Shift+Tab Autonomy · Ctrl+O/F2 Fleet · y/a/w/A/n Approvals\n');
+          writeInline('Keys: Ctrl+K this menu · Ctrl+R search what you wrote before · Shift+Tab autonomy · Ctrl+O or F2 fleet · y/a/w/A/n answer when you are asked\n');
           return null;
         }
         if (picked.id === '__modal:autonomy') {
           const lvlPicked = await invokePicker({
-            title: 'Set Autonomy Level',
+            title: 'Autonomy Level',
             items: AUTONOMY_LEVELS.map((lvl) => ({
               id: lvl,
-              label: lvl === 'yolo' ? 'YOLO!' : lvl === 'off' ? 'off (plan-only)' : lvl,
+              label: lvl === 'yolo' ? 'YOLO!' : lvl === 'off' ? 'off (plans only)' : lvl,
               category: 'Autonomy',
-              detail: `maps to ${autonomyLevelToPermissionMode(lvl)}`,
+              detail: `permission mode ${autonomyLevelToPermissionMode(lvl)}`,
             })),
             theme: getEffectiveTheme(),
             out: writeInline,
@@ -1348,17 +1350,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             const nextLvl = lvlPicked.id as AutonomyLevel;
             if (nextLvl === 'yolo') {
               const confirmYolo = await invokePicker({
-                title: 'Confirm YOLO! Autonomy (skips confirmations; never-run still enforced)',
+                title: YOLO_QUESTION,
                 items: [
-                  { id: 'cancel', label: 'Cancel — keep current autonomy level', category: 'Safe' },
-                  { id: 'confirm', label: 'Enable YOLO! autonomy', category: 'Confirm' },
+                  { id: 'cancel', label: 'Leave the level as it is', category: 'Safe' },
+                  { id: 'confirm', label: 'Switch YOLO! on', category: 'Confirm' },
                 ],
                 theme: getEffectiveTheme(),
                 out: writeInline,
                 accessible: inlineAccessible,
               });
               if (!confirmYolo || confirmYolo.id !== 'confirm') {
-                writeInline('Cancelled YOLO! autonomy switch.\n');
+                writeInline('The autonomy level stays as it was.\n');
                 return null;
               }
             }
@@ -1378,13 +1380,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               }
               state.activeAutonomyLevel = appliedLvl;
               printStatus();
-              const clampedNote = appliedLvl !== nextLvl ? ` (clamped by policy from "${nextLvl}")` : '';
-              writeInline(`Autonomy set to "${appliedLvl}" (${appliedMode})${clampedNote}.\n`);
+              const clampedNote = appliedLvl !== nextLvl ? `. The rules of your organization don't allow ${nextLvl}` : '';
+              writeInline(`Autonomy: ${appliedLvl} (${appliedMode})${clampedNote}.\n`);
             } catch (err) {
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
               printStatus();
-              writeInline(`Failed to set autonomy to "${nextLvl}": ${err instanceof Error ? err.message : String(err)}\n`);
+              writeInline(`The autonomy level stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
             }
           }
           return null;
@@ -1395,16 +1397,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         }
         if (picked.id === '__modal:driver') {
           if (parsed.sshTarget) {
-            writeInline('Driver switching is locked to "native" while --ssh is active (external harnesses run tools locally).\n');
+            writeInline(`${PROGRAM_OVER_SSH}\n`);
             return null;
           }
           const dPicked = await invokePicker({
-            title: 'Switch Session Harness / Driver',
+            title: 'Who Answers in This Chat',
             items: DRIVER_IDS.map((id) => ({
               id,
-              label: id,
-              category: 'Harness',
-              detail: id === 'native' ? 'Default GoodVibes Native engine' : `External CLI harness (${id})`,
+              label: nameOfProgram(id),
+              category: 'Program',
+              detail: id === 'native' ? 'GoodVibes answers itself, with the models of your providers' : 'Answers with its own account and models',
             })),
             theme: getEffectiveTheme(),
             out: writeInline,
@@ -1414,18 +1416,18 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             await activeClient.call('session.update', { sessionId: state.activeSessionId, driverId: dPicked.id as DriverId });
             await activeClient.call('settings.set', { key: 'drivers.default', value: dPicked.id }).catch(() => {});
             printStatus();
-            writeInline(`Session driver set to "${dPicked.id}".\n`);
+            writeInline(`${nameOfProgram(dPicked.id)} answers from now on.\n`);
           }
           return null;
         }
         if (picked.id === '__modal:mode') {
           const modePicked = await invokePicker({
-            title: 'Switch Permission Mode',
+            title: 'Permission Mode',
             items: PERMISSION_MODES.map((m) => ({
               id: m,
               label: m,
               category: 'Mode',
-              detail: m === 'yolo' ? 'Skips confirmations (never-run still enforced)' : m === 'jev-decides' ? 'System One decision model' : m,
+              detail: MODE_MEANINGS[m],
             })),
             theme: getEffectiveTheme(),
             out: writeInline,
@@ -1435,17 +1437,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             const nextMode = modePicked.id as PermissionMode;
             if (nextMode === 'yolo') {
               const confirmYolo = await invokePicker({
-                title: 'Confirm YOLO Mode (skips confirmations; never-run still enforced)',
+                title: YOLO_QUESTION,
                 items: [
-                  { id: 'cancel', label: 'Cancel — keep current permission mode', category: 'Safe' },
-                  { id: 'confirm', label: 'Enable YOLO mode', category: 'Confirm' },
+                  { id: 'cancel', label: 'Leave the mode as it is', category: 'Safe' },
+                  { id: 'confirm', label: 'Switch YOLO! on', category: 'Confirm' },
                 ],
                 theme: getEffectiveTheme(),
                 out: writeInline,
                 accessible: inlineAccessible,
               });
               if (!confirmYolo || confirmYolo.id !== 'confirm') {
-                writeInline('Cancelled YOLO mode switch.\n');
+                writeInline('The permission mode stays as it was.\n');
                 return null;
               }
             }
@@ -1465,20 +1467,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               }
               state.activeAutonomyLevel = appliedAutonomy;
               printStatus();
-              const clampedNote = appliedMode !== nextMode ? ` (clamped by policy from "${nextMode}")` : '';
-              writeInline(`Permission mode set to "${appliedMode}"${clampedNote}.\n`);
+              const clampedNote = appliedMode !== nextMode ? `. The rules of your organization don't allow ${nextMode}` : '';
+              writeInline(`Permission mode: ${appliedMode}${clampedNote}.\n`);
             } catch (err) {
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
               printStatus();
-              writeInline(`Failed to set permission mode to "${nextMode}": ${err instanceof Error ? err.message : String(err)}\n`);
+              writeInline(`The permission mode stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
             }
           }
           return null;
         }
         if (picked.id === '__modal:effort') {
           const effPicked = await invokePicker({
-            title: 'Set Reasoning Effort',
+            title: 'Reasoning Effort',
             items: await effortItems(activeClient, activeSession()),
             theme: getEffectiveTheme(),
             out: writeInline,
@@ -1486,7 +1488,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           });
           if (effPicked) {
             await setSessionEffort(activeClient, activeSession(), effPicked.id);
-            writeInline(`Reasoning effort set to "${effPicked.id}".\n`);
+            writeInline(`Reasoning effort: ${effPicked.id}.\n`);
           }
           return null;
         }
@@ -1501,8 +1503,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (picked.id === '__modal:sessions') {
           const sessions = activeClient.getState().sessions;
           const sPicked = await invokePicker({
-            title: 'Switch Session / Branch',
-            items: sessions.map((s) => ({ id: s.id, label: s.title, category: s.driverId, detail: `${s.id} (${s.status})` })),
+            title: 'Chats',
+            items: sessions.map((s) => ({ id: s.id, label: s.title, category: nameOfProgram(s.driverId), detail: `${s.id} (${s.status})` })),
             theme: getEffectiveTheme(),
             out: writeInline,
             accessible: inlineAccessible,
@@ -1513,8 +1515,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               ?? activeClient.getState().sessions.find((s) => s.id === sPicked.id)
               ?? sessions.find((s) => s.id === sPicked.id);
             if (parsed.sshTarget && (!targetSess || targetSess.driverId !== 'native')) {
-              const driverLabel = targetSess ? `"${sanitizeDisplayText(targetSess.driverId)}"` : 'unknown';
-              writeInline(`Refused switching to session "${sanitizeDisplayText(sPicked.id)}" (driver ${driverLabel}) while --ssh is active: only "native" sessions are permitted.\n`);
+              writeInline(`${PROGRAM_OVER_SSH}\n`);
               return null;
             }
             buildCmdContext().setSessionId(sPicked.id);
@@ -1524,9 +1525,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         }
         if (picked.id === '__modal:theme') {
           const tPicked = await invokePicker({
-            title: 'Choose Terminal Theme',
+            title: 'Themes',
             items: [
-              { id: 'auto', label: 'Auto (System / OSC Palette)', category: 'Theme', detail: 'auto' },
+              { id: 'auto', label: 'The colours of your terminal', category: 'Theme', detail: 'auto' },
               ...getAllTuiThemes(dataDir).map((t) => ({ id: t.id, label: t.name, category: 'Theme', detail: t.id })),
             ],
             theme: getEffectiveTheme(),
@@ -1537,18 +1538,18 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             state.themeId = tPicked.id;
             await activeClient.call('settings.set', { key: 'display.theme', value: tPicked.id }).catch(() => {});
             printStatus();
-            writeInline(`Terminal theme set to "${tPicked.id}".\n`);
+            writeInline(`Theme: ${tPicked.label}.\n`);
           }
           return null;
         }
         if (picked.id === '__modal:modules') {
           if (parsed.sshTarget) {
-            writeInline('Refused toggling opt-in modules while --ssh remote-only isolation is active.\n');
+            writeInline(`${MODULE_SWITCH_OVER_SSH}\n`);
             return null;
           }
           const modRes = await activeClient.call<{ modules: ListedModule[] }>('modules.list', {});
           const mPicked = await invokePicker({
-            title: 'Toggle Opt-In Module',
+            title: 'Switch a Module On or Off',
             items: modRes.modules.filter((m) => !m.builtIn).map((m) => ({
               id: m.id,
               label: `${moduleMark(m)} ${moduleText(m)}`,
@@ -1564,7 +1565,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             if (targetMod) {
               const isOn = isSwitchedOn(targetMod);
               await activeClient.call('modules.setEnabled', { moduleId: targetMod.id, enabled: !isOn });
-              writeInline(`${isOn ? 'Disabled' : 'Enabled'} module "${targetMod.id}".\n`);
+              writeInline(`${moduleText(targetMod)}: switched ${isOn ? 'off' : 'on'}.\n`);
             }
           }
           return null;
@@ -1651,7 +1652,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (nextLevel === 'yolo' && Date.now() > pendingYoloConfirmUntil) {
         pendingYoloConfirmUntil = Date.now() + 5_000;
         onePress.spend(PRESS_AGAIN_MS);
-        writeInline('\n[Warning] Entering YOLO! autonomy skips confirmations. Press Shift+Tab again within 5s to confirm.\n');
+        writeInline('\nWith YOLO! you are only asked about purchases. Press Shift+Tab again within 5s to switch it on.\n');
         safePrompt();
         return;
       }

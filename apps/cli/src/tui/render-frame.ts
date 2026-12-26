@@ -350,7 +350,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Context Inspector', query: '', items: [], selectedIndex: 0, surfaceLayer: layer };
+    return { kind: 'surface', title: 'What the Model Reads', query: '', items: [], selectedIndex: 0, surfaceLayer: layer };
   }
   if (wm.kind === 'compaction') {
     const layer = buildCompactionModal({
@@ -362,7 +362,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Compaction Preview & History', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Shortened Before', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'changes') {
     const layer = buildChangesModal({
@@ -382,7 +382,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Changes & Diff Review', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Changes', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'bookmarks') {
     const layer = buildBookmarksModal({
@@ -413,7 +413,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'MCP Workspace', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'MCP Servers', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'model') {
     const layer = buildModelWorkspaceModal({
@@ -433,7 +433,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Model Workspace', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Models', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'providers') {
     const layer = buildProvidersModal({
@@ -456,7 +456,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Providers & Auth', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Providers', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'drivers') {
     const layer = buildDriversModal({
@@ -469,7 +469,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Agent Drivers & Harnesses', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-accounts') {
     const name = 'Accounts of Other Programs';
@@ -482,7 +482,7 @@ function buildWorkspaceModalLayerUncached(
     return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'channel') {
-    const name = 'Messaging Channels';
+    const name = 'Channels';
     const layer = buildPagesModal({ name, cols, rows, ...channelOnScreen(wm, s), isLight, tokens });
     return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
@@ -533,7 +533,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Permissions & Safety', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Permissions', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'inspector') {
     const layer = buildResourceInspectorModal({
@@ -618,7 +618,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Theme Picker', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Themes', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'sessions') {
     const layer = buildSessionPickerModal({
@@ -634,7 +634,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Sessions', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Chats', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'import') {
     const layer = buildImportModal({ screen: wm, cols, rows, isLight, tokens });
@@ -652,7 +652,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Opt-In Modules', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Modules', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'plugins' && wm.log?.isOpen) {
     const layer = buildPluginLogPage({ view: wm.log, cols, rows, isLight, tokens });
@@ -692,7 +692,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Plugin Panels', query: '', items: [], selectedIndex: wm.selectedPanelIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Pages of Plugins', query: '', items: [], selectedIndex: wm.selectedPanelIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'hosts') {
     const layer = buildHostsModal({
@@ -709,7 +709,7 @@ function buildWorkspaceModalLayerUncached(
       isLight,
       tokens,
     });
-    return { kind: 'surface', title: 'Hosts & Remote Daemons', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Hosts', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'mail') {
     const layer = buildMailModal(wm, { cols, rows, isLight, tokens });
@@ -730,7 +730,7 @@ function buildWorkspaceModalLayerUncached(
     isLight,
     tokens,
   });
-  return { kind: 'surface', title: 'Onboarding Wizard', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  return { kind: 'surface', title: 'Setup', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
 }
 
 export function renderTuiFrame(s: TuiSessionState): void {

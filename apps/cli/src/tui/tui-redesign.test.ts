@@ -267,14 +267,14 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       const settingsView = gridText(ctrl!);
       expect(settingsView).toContain('✦ Settings');
       expect(settingsView).toContain('Autonomy Level');
-      expect(settingsView).toContain('OS Contained Sandbox');
+      expect(settingsView).toContain('Sandbox for Commands');
       expect(settingsView).not.toContain('Autonomy Slider');
       expect(settingsView).toContain('Appearance');
       expect(settingsView).not.toContain('╭──');
-      // Typing in search filters across all 12 topics live (revealing Terminal Theme)
+      // Typing in search filters across all 12 topics live
       ctrl!.feedInput('theme');
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Terminal Theme');
+      expect(gridText(ctrl!)).toContain('Theme  [Appearance]');
       // First Esc clears search query back to 12-topic sidebar; second Esc closes Settings
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
@@ -300,7 +300,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/theme\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('✦ Theme Picker');
+      expect(gridText(ctrl!)).toContain('✦ Themes');
       ctrl!.feedInput('\x1b[B'); // Down arrow previews next theme
       ctrl!.feedInput('\x1b');   // Esc reverts cleanly
       await flushMicrotasks();
@@ -308,7 +308,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       // 5. Submitting `/modules` opens interactive Modules modal & Space toggles live via `modules.setEnabled`
       await ctrl!.openWorkspaceModal('modules');
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('✦ Opt-In Modules');
+      expect(gridText(ctrl!)).toContain('✦ Modules');
       expect(gridText(ctrl!)).toContain('mod-memory');
       ctrl!.feedInput(' ');
       await flushMicrotasks();
@@ -318,11 +318,11 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
 
       // 6. All modal-backed slash commands route directly to their real interactive modal (zero plain "Usage:" dumps)
       for (const [slash, expectedTitle] of [
-        ['/sessions', '✦ Sessions'],
-        ['/model', 'Model Workspace'],
-        ['/diff', 'Changes'],
-        ['/mcp', 'MCP Workspace'],
-        ['/help', 'GoodVibes Keyboard Shortcuts'],
+        ['/sessions', '✦ Chats'],
+        ['/model', '✦ Models'],
+        ['/diff', '✦ Changes'],
+        ['/mcp', '✦ MCP Servers'],
+        ['/help', '✦ Keys'],
       ] as const) {
         const [name] = slash.slice(1).split(/\s+/);
         const cmd = slashMap.get(name!);
@@ -481,7 +481,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'settings.set' && c.params['key'] === 'automation.enabled' && c.params['value'] === false)).toBe(true);
       expect(gridText(ctrl!)).toContain('○ off');
-      expect(gridText(ctrl!)).toContain('✓ Background Schedules & Watchers: off');
+      expect(gridText(ctrl!)).toContain('✓ Schedules and Watchers: off');
       ctrl!.feedInput('\x1b'); // clear search
       pressAnew(ctrl!, '\x1b'); // close Settings
       await flushMicrotasks();
@@ -560,16 +560,16 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'mcp.servers.importProjectConfig')).toBe(true);
-      expect(gridText(ctrl!)).toContain('Imported 1 MCP server');
+      expect(gridText(ctrl!)).toContain('Took over 1 MCP server');
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 
-      // 8. Two-column Shortcuts Help (`?`) renders real sections (`✦ navigation & modals`, `✦ slash commands`)
+      // 8. Two-column Shortcuts Help (`?`) renders real sections (`✦ screens`, `✦ slash commands`)
       await ctrl!.openWorkspaceModal('help');
       await flushMicrotasks();
       const helpView = gridText(ctrl!);
-      expect(helpView).toContain('✦ GoodVibes Keyboard Shortcuts');
-      expect(helpView).toContain('✦ navigation & modals');
+      expect(helpView).toContain('✦ Keys');
+      expect(helpView).toContain('✦ screens');
       expect(helpView).toContain('✦ slash commands');
       pressAnew(ctrl!, '\x1b');
       await flushMicrotasks();
@@ -600,7 +600,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       const sandboxRowView = gridText(ctrl!);
       expect(sandboxRowView).not.toContain('YOLO!');
-      expect(sandboxRowView).toContain('Key: safety.sandbox');
+      expect(sandboxRowView).toContain('Its key: safety.sandbox');
       expect(modalBounds()).toEqual(baseSettingsBounds);
 
       // Right on a toggle row MUST NOT flip it; Left moves to topic rail; pressing Left AGAIN in topic rail MUST NOT flip sandbox!
@@ -961,8 +961,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       await flushMicrotasks();
       const modelProvList = gridText(ctrl!);
-      expect(modelProvList).toContain('Model Workspace');
-      expect(modelProvList).toContain('Multi-Provider Synthetic');
+      expect(modelProvList).toContain('✦ Models');
+      expect(modelProvList).toContain('Several Providers');
       expect(modelProvList).toContain('openrouter');
       expect(modelProvList).not.toContain('/auth set');
       expect(modelProvList).not.toContain('more lines');
@@ -977,17 +977,17 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(openSearchText).not.toContain('gpt-oss-120b');
       expect(openSearchText).not.toContain('groq');
 
-      // 1b. Separated provider + synthetic + model search: typing `deepseek` shows `providers` up top, visual divider, then `multi-provider synthetic` and `models` below!
+      // 1b. Typing `deepseek` shows `providers` up top, a divider, then `several providers` and `models` below!
       ctrl!.feedInput('\x15deepseek');
       await flushMicrotasks();
       const dsSearchText = gridText(ctrl!);
       expect(dsSearchText).toContain('✦ providers');
-      expect(dsSearchText).toContain('✦ multi-provider synthetic');
+      expect(dsSearchText).toContain('✦ several providers');
       expect(dsSearchText).toContain('multi/deepseek-r1');
       expect(dsSearchText).toContain('✦ models');
       expect(dsSearchText).toContain('────');
-      expect(dsSearchText.indexOf('✦ providers')).toBeLessThan(dsSearchText.indexOf('✦ multi-provider synthetic'));
-      expect(dsSearchText.indexOf('✦ multi-provider synthetic')).toBeLessThan(dsSearchText.indexOf('✦ models'));
+      expect(dsSearchText.indexOf('✦ providers')).toBeLessThan(dsSearchText.indexOf('✦ several providers'));
+      expect(dsSearchText.indexOf('✦ several providers')).toBeLessThan(dsSearchText.indexOf('✦ models'));
 
       // 1c. Clear search, Ctrl+R live refresh, drill into OpenRouter (`Enter` on openrouter row), verify refreshed Claude Opus 4.6, Esc steps back to Provider List!
       ctrl!.feedInput('\x15');
@@ -999,7 +999,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('openrouter\r');
       await flushMicrotasks();
       const inOpenRouter = gridText(ctrl!);
-      expect(inOpenRouter).toContain('Model Workspace › OpenRouter');
+      expect(inOpenRouter).toContain('Models › OpenRouter');
       expect(inOpenRouter).toContain('claude-opus-4-6');
       ctrl!.feedInput('\x1b[B'); // focus claude-opus-4-6
       await flushMicrotasks();
@@ -1010,8 +1010,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(opusDetail).not.toContain('more lines');
       ctrl!.feedInput('\x1b'); // Esc steps back to Provider List (modal stays open!)
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Multi-Provider Synthetic');
-      pressAnew(ctrl!, '\x1b'); // second Esc closes Model Workspace
+      expect(gridText(ctrl!)).toContain('Several Providers');
+      pressAnew(ctrl!, '\x1b'); // second Esc closes the models
       await flushMicrotasks();
 
       // 2. `/providers open`: opens interactive `Providers & Auth` modal (ZERO raw `[off] openai` text dump!), inline key save updates status live!
@@ -1019,18 +1019,18 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       await flushMicrotasks();
       const provText = gridText(ctrl!);
-      expect(provText).toContain('Providers & Auth');
-      expect(provText).toContain('OPENAI_API_KEY');
+      expect(provText).toContain('✦ Providers');
+      expect(provText).toContain('OpenAI');
       expect(provText).not.toContain('more lines');
       expect(rawTranscriptWrites.length).toBe(0);
       // Press Enter to enter masked API key mode, type synthetic test value, save!
       pressAnew(ctrl!, '\r');
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Enter OPENAI_API_KEY');
+      expect(gridText(ctrl!)).toContain('Key for OpenAI');
       ctrl!.feedInput('demo-test-provider-value\r');
       for (let i = 0; i < 6; i += 1) await flushMicrotasks();
       expect(calls.some((c) => c.method === 'secrets.set' && c.params['key'] === 'OPENAI_API_KEY')).toBe(true);
-      expect(gridText(ctrl!)).toContain('● signed in / configured');
+      expect(gridText(ctrl!)).toContain('● Ready');
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 
@@ -1040,12 +1040,12 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       const subText = gridText(ctrl!);
       expect(calls.some((c) => c.method === 'auth.subscription.start' && c.params['provider'] === 'openai-codex')).toBe(true);
       expect(subText).toContain('subscriptions');
-      expect(subText).toContain('localhost:1455');
+      expect(subText).toContain('Address or code:');
       expect(subText).not.toContain('more lines');
       ctrl!.feedInput('http://localhost:1455/auth/callback?code=demo-code\r');
       for (let i = 0; i < 6; i += 1) await flushMicrotasks();
       expect(calls.some((c) => c.method === 'auth.subscription.complete' && c.params['flowId'] === 'sub_test_1')).toBe(true);
-      expect(gridText(ctrl!)).toContain('● signed in / configured');
+      expect(gridText(ctrl!)).toContain('● Signed in');
       // Ctrl+X twice (2-step destructive confirmation) signs out cleanly
       ctrl!.feedInput('\x18');
       pressAnew(ctrl!, '\x18');
@@ -1058,7 +1058,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/drivers\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Agent Drivers & Harnesses');
+      expect(gridText(ctrl!)).toContain('✦ Programs');
       expect(gridText(ctrl!)).not.toContain('more lines');
       ctrl!.feedInput('\x1b[B\r'); // move down to codex -> switches driver
       await flushMicrotasks();
@@ -1069,7 +1069,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/permissions\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Permissions & Safety');
+      expect(gridText(ctrl!)).toContain('✦ Permissions');
       expect(gridText(ctrl!)).toContain('shell.exec');
       ctrl!.feedInput('d'); // arm revoke rule-1 (2-step destructive confirm)
       pressAnew(ctrl!, 'd'); // confirm revoke rule-1
@@ -1132,8 +1132,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
 
       ctrl!.feedInput('/checkpoint list\r');
-      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Git Checkpoints'); i += 1) await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Git Checkpoints');
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('✦ Checkpoints'); i += 1) await flushMicrotasks();
+      expect(gridText(ctrl!)).toContain('✦ Checkpoints');
       expect(gridText(ctrl!)).toContain('Turn 1');
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
@@ -1208,7 +1208,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\x0f');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Model Workspace');
+      expect(gridText(ctrl!)).toContain('✦ Models');
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 

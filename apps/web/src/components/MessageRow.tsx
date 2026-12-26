@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
   AppWindow,
   Brain,
@@ -18,6 +18,7 @@ import type { AttachmentRecord, MessageRecord, SessionNote, ToolActivitySummary 
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
@@ -287,8 +288,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         <button
           type="button"
           className="gv-icon-btn"
-          title="Speak message"
-          aria-label="Speak message"
+          title="Read aloud"
+          aria-label="Read aloud"
           onClick={() => onSpeak(displayContent)}
         >
           <Volume2 size={13} />
@@ -424,7 +425,6 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           content={m.content}
           turnInjection={turnInjection}
           tools={m.tools}
-          onNotify={onNotify}
         />
       )}
     </>

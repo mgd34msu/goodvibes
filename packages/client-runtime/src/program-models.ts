@@ -16,7 +16,7 @@ import type { GoodVibesRpcCallOptions } from './rpc-error.ts';
 export type ProgramRpcCall = (
   method: string,
   params: Record<string, unknown>,
-  options?: Pick<GoodVibesRpcCallOptions, 'timeoutMs' | 'idempotencyKey' | 'isShown'>,
+  options?: Pick<GoodVibesRpcCallOptions, 'timeoutMs' | 'idempotencyKey' | 'isShown' | 'signal'>,
 ) => Promise<unknown>;
 
 /** What names a program in a request. */

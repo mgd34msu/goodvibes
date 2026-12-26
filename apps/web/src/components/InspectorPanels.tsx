@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   ExternalLink,
@@ -25,13 +25,14 @@ import {
   type GoodVibesClient,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
+import { DRIVER_IDS, isBranchName, toBranchName, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
   extractPreviewTargetPort,
@@ -1327,10 +1328,10 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={creatingWorktree || !newBranch.trim() || !activeCwd}
+                  disabled={creatingWorktree || !isBranchName(toBranchName(newBranch)) || !activeCwd}
                   onClick={async () => {
-                    if (!newBranch.trim() || !activeCwd || creatingWorktreeRef.current) return;
-                    const safe = newBranch.trim().replace(/[^a-zA-Z0-9._/-]/g, '-');
+                    const safe = toBranchName(newBranch);
+                    if (!isBranchName(safe) || !activeCwd || creatingWorktreeRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
                     const reqCwd = activeCwd;
@@ -1613,7 +1614,7 @@ export function InspectorPanels(props: {
                   className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
                   onClick={() => setActivePtyId(t.ptyId)}
                 >
-                  {t.label} {t.isNativePty ? '(PTY)' : ''}
+                  {t.label}
                 </button>
               ))}
             </div>
@@ -2063,8 +2064,8 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmKillPty !== null}
-        title="Kill Terminal Session?"
-        message={`Terminate terminal "${confirmKillPty?.label ?? ''}"? Any running process inside this PTY session will be terminated.`}
+        title="Kill Terminal?"
+        message={`Everything that runs in "${confirmKillPty?.label ?? ''}" ends with it.`}
         confirmLabel="Kill Terminal"
         danger
         onCancel={() => setConfirmKillPty(null)}

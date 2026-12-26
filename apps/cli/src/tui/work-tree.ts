@@ -1155,16 +1155,15 @@ function readUnanswered(value: unknown): UnansweredMessage | undefined {
   return { key, text, ...(Array.isArray(before) ? { before: before.filter((id) => typeof id === 'string') } : {}) };
 }
 
+/** How many sessions stay scrolled where they were. */
 const MAX_VIEWS = 50;
-/** Far more than the longest text that fits into the input. */
-const MAX_FOLD_FILE_BYTES = 128 * 1024 * 1024;
 
 /** Keeps how each session was left on screen: what was folded and opened, how far it was scrolled, and what was being written. */
 export class WorkTreeFoldStore {
   constructor(readonly filePath: string) {}
 
   private read(): FoldStoreSnapshot {
-    const raw = readRegularPrivateFile(this.filePath, MAX_FOLD_FILE_BYTES);
+    const raw = readRegularPrivateFile(this.filePath);
     try {
       const parsed = raw === null ? null : JSON.parse(raw) as FoldStoreSnapshot | null;
       if (parsed?.version === 1 && parsed.folds && typeof parsed.folds === 'object') return parsed;
@@ -1174,11 +1173,12 @@ export class WorkTreeFoldStore {
 
   private write(folds: Readonly<Record<string, boolean>>, views: FoldStoreSnapshot['views']): void {
     const bounded = Object.fromEntries(Object.entries(folds).slice(-MAX_FOLD_KEYS).map(([k, v]) => [k, Boolean(v)]));
-    const newest = Object.fromEntries(Object.entries(views ?? {}).slice(-MAX_VIEWS));
+    const all = Object.entries(views ?? {});
+    const kept = Object.fromEntries(all.filter(([, view], at) => view.draft || at >= all.length - MAX_VIEWS));
     writePrivateJsonAtomic(this.filePath, `${JSON.stringify({
       version: 1,
       folds: bounded,
-      ...(Object.keys(newest).length > 0 ? { views: newest } : {}),
+      ...(Object.keys(kept).length > 0 ? { views: kept } : {}),
     }, null, 2)}\n`, 'fold state');
   }
 

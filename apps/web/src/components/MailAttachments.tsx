@@ -1,10 +1,11 @@
-import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
 import { readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, mailPieces } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';

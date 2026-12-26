@@ -23,7 +23,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { removeTreeSync, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { isMakerRunning, removeTreeSync, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS } from './archive-extract.ts';
 
 /** What a release brings beside its programs. It belongs to them: the service hands out the web app it finds there. */
@@ -159,21 +159,12 @@ export function newWorkFolder(): string {
 
 export const stageOf = (folder: string, work: string): string => join(folder, work, STAGE);
 
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
 /** What an update that was cut off has left beside the programs. One that another service makes right now stays, and one that is still to be finished. */
 export function removeLeftovers(folder: string): void {
   const unfinished = noteIn(folder)?.work;
   for (const file of readdirSync(folder)) {
     const pid = Number((WORK_FOLDER.exec(file) ?? /^.+\.staged\.(\d+)\.[\da-f]{12}$/.exec(file))?.[1]);
-    if (!pid || file === unfinished || (pid !== process.pid && isRunning(pid))) continue;
+    if (!pid || file === unfinished || (pid !== process.pid && isMakerRunning(pid, join(folder, file)))) continue;
     putKeptBack(folder, file);
     removeTreeSync(join(folder, file));
   }

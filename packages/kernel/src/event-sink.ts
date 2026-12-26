@@ -43,7 +43,9 @@ import {
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
+import { indexedText, UNINDEXED_ROWS } from './search-index.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
+import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
 import {
   AUTONOMY_LEVELS,
   foldedSearchTerms,
@@ -67,6 +69,7 @@ import {
   type DriverId,
   type DriverStatusRecord,
   type EventEnvelope,
+  type FailedModule,
   type FleetNodeRecord,
   type FoundChats,
   type MessageRecord,
@@ -247,6 +250,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
+  private failedModules: FailedModule[] = [];
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -444,7 +448,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         WHEN new.delivery_state != 'streaming'
         BEGIN
           INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
-          VALUES (new.rowid, new.content, new.session_id, new.id);
+          VALUES (new.rowid, ${indexedText('new.content')}, new.session_id, new.id);
         END;
         CREATE TRIGGER trg_messages_fts_au
         AFTER UPDATE OF content, delivery_state ON messages
@@ -452,7 +456,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         BEGIN
           DELETE FROM messages_fts WHERE rowid = old.rowid;
           INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
-          VALUES (new.rowid, new.content, new.session_id, new.id);
+          VALUES (new.rowid, ${indexedText('new.content')}, new.session_id, new.id);
         END;
         CREATE TRIGGER trg_messages_fts_au_reset
         AFTER UPDATE OF delivery_state ON messages
@@ -471,7 +475,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.db.transaction(() => {
           this.db.exec('DELETE FROM messages_fts');
           this.db.exec(
-            "INSERT INTO messages_fts(rowid, content, session_id, message_id) SELECT rowid, content, session_id, id FROM messages WHERE delivery_state != 'streaming'",
+            `INSERT INTO messages_fts(rowid, content, session_id, message_id) SELECT rowid, ${indexedText('content')}, session_id, id FROM messages WHERE delivery_state != 'streaming'`,
           );
           this.db.query(
             "INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES ('messages_fts_backfilled', 1, ?)",
@@ -997,6 +1001,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.driverStatuses;
   }
 
+  setFailedModules(modules: FailedModule[]): void {
+    this.failedModules = modules;
+  }
+
   getCurrentSeq(): number {
     return readCurrentSeqFromDb(this.db);
   }
@@ -1028,7 +1036,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       hasLiveSubscribers: () => !this.closed && this.liveDeltaSubscribers.size > 0,
       emitLive: (liveEnv) => this.emitLiveEnvelope(liveEnv),
       onDurableFlushDue: () => {
-        this.flushStreamingDeltas();
+        this.flushStreamingDeltas([resolvedSessionId]);
       },
     });
   }
@@ -1056,14 +1064,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.deltaCoalescer.purgeSession(sessionId);
   }
 
-  /** Flush all coalesced streaming deltas to live subscribers and SQLite immediately. */
-  flushStreamingDeltas(): EventEnvelope[] {
+  /**
+   * Flush all coalesced streaming deltas to live subscribers and SQLite immediately. With `sessionIds`, very long texts
+   * of other sessions wait for their own time, because storing a piece of one writes the whole of it.
+   */
+  flushStreamingDeltas(sessionIds?: ReadonlyArray<string | undefined>): EventEnvelope[] {
     if (this.closed) {
       this.deltaCoalescer.clearTimers();
       return [];
     }
     this.flushLiveDeltas();
-    const { keys, entries } = this.deltaCoalescer.collectDurableBatch();
+    const { keys, entries } = this.deltaCoalescer.collectDurableBatch(sessionIds);
     if (entries.length === 0) {
       this.deltaCoalescer.deleteDurableKeys(keys);
       return [];
@@ -1088,15 +1099,25 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       throw new Error('EventSink is closed');
     }
     // Flush any buffered streaming deltas first so turn ordering is strictly preserved
-    this.flushStreamingDeltas();
-    for (const entry of entries) {
-      if (entry.event.type === 'turn.completed' || entry.event.type === 'turn.cancelled' || entry.event.type === 'turn.failed') {
-        this.deltaCoalescer.clearTurn(entry.event.sessionId, entry.event.turnId, entry.event.assistantMessageId);
-      } else if (entry.event.type === 'session.deleted' || entry.event.type === 'session.rewound') {
-        this.purgeSessionDeltaTracking(entry.event.sessionId);
+    this.flushStreamingDeltas(entries.some(({ event }) => event.type === 'project.deleted')
+      ? undefined
+      : entries.flatMap(({ event, sessionId }) => (this.isLongTextInTime(event) ? [] : [sessionId ?? inferSessionId(event)])));
+    return this.commitRaw(entries, effects, () => {
+      for (const { event } of entries) {
+        if (event.type === 'turn.completed' || event.type === 'turn.cancelled' || event.type === 'turn.failed') {
+          this.deltaCoalescer.clearTurn(event.sessionId, event.turnId, event.assistantMessageId);
+        } else if (event.type === 'session.deleted' || event.type === 'session.rewound') {
+          this.purgeSessionDeltaTracking(event.sessionId);
+        }
       }
-    }
-    return this.commitRaw(entries, effects, undefined, inSameStep);
+    }, inSameStep);
+  }
+
+  /** What a very long reply has more than is stored of it need not be stored before this: either it says nothing of the text, or it brings all of it. */
+  private isLongTextInTime(event: SessionEvent): boolean {
+    if (event.type === 'turn.usage' || event.type === 'fleet.upserted') return true;
+    return (event.type === 'turn.completed' || event.type === 'turn.cancelled')
+      && this.deltaCoalescer.unstoredText(event.sessionId, event.turnId, event.assistantMessageId) !== undefined;
   }
 
   /**
@@ -1110,7 +1131,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (this.closed) {
       throw new Error('EventSink is closed');
     }
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([item.sessionId]);
     const effectiveAttachments = attachments && attachments.length > 0
       ? [...attachments]
       : (item.attachments && item.attachments.length > 0 ? [...item.attachments] : undefined);
@@ -1161,7 +1182,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       for (const entry of plan.events) {
         const eventId = randomUUID();
         const sessionId = entry.sessionId ?? inferSessionId(entry.event);
-        const res = insertEvent.run(eventId, now, sessionId ?? null, entry.event.type, JSON.stringify(entry.event));
+        const res = insertEvent.run(eventId, now, sessionId ?? null, entry.event.type, eventToStore(entry.event));
         const seq = Number(res.lastInsertRowid);
         lastSeq = seq;
         this.applyProjection(entry.event, now);
@@ -1231,7 +1252,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           at,
           sessionId ?? null,
           entry.event.type,
-          JSON.stringify(entry.event),
+          eventToStore(entry.event),
         );
         const seq = Number(res.lastInsertRowid);
         lastSeq = seq;
@@ -1285,7 +1306,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.eventsSincePrune += entries.length;
     });
 
-    this.runTransaction(tx);
+    if (entries.some(({ event }) => bringsVeryLongText(event))) this.stepwise.runLarge(() => this.runTransaction(tx));
+    else this.runTransaction(tx);
     onAfterTx?.();
 
     // Chunked event-log retention runs off the hot commit transaction so active turns and writes stay fast.
@@ -1321,6 +1343,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query(
       'DELETE FROM outbox WHERE session_id = ? OR INSTR(payload_json, ?) > 0',
     ).run(sessionId, `"sessionId":"${sessionId}"`);
+  }
+
+  private settledParts(
+    event: { readonly sessionId: string; readonly turnId: string; readonly assistantMessageId: string },
+    final: string,
+    now: number,
+  ): string | null {
+    const unstored = this.deltaCoalescer.unstoredText(event.sessionId, event.turnId, event.assistantMessageId);
+    return this.transcript.settle(event.assistantMessageId, final, now, unstored);
   }
 
   private applyProjection(event: SessionEvent, now: number): void {
@@ -1550,24 +1581,21 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'turn.completed':
-        this.transcript.settle(event.assistantMessageId, event.content, now);
-        this.db.query('UPDATE messages SET content = ?, delivery_state = \'sent\', updated_at = ? WHERE id = ?')
-          .run(event.content, now, event.assistantMessageId);
+        this.db.query('UPDATE messages SET parts_json = COALESCE(?, parts_json), content = ?, delivery_state = \'sent\', updated_at = ? WHERE id = ?')
+          .run(this.settledParts(event, event.content, now), event.content, now, event.assistantMessageId);
         this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.cancelled':
-        this.transcript.settle(event.assistantMessageId, event.partialContent, now);
-        this.db.query('UPDATE messages SET content = ?, delivery_state = \'cancelled\', is_steered = ?, updated_at = ? WHERE id = ?')
-          .run(event.partialContent, event.isSteered ? 1 : null, now, event.assistantMessageId);
+        this.db.query('UPDATE messages SET parts_json = COALESCE(?, parts_json), content = ?, delivery_state = \'cancelled\', is_steered = ?, updated_at = ? WHERE id = ?')
+          .run(this.settledParts(event, event.partialContent, now), event.partialContent, event.isSteered ? 1 : null, now, event.assistantMessageId);
         this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.failed':
-        this.transcript.settle(event.assistantMessageId, undefined, now);
         this.db.query(
-          'UPDATE messages SET error = ?, content = CASE WHEN content = \'\' THEN \'Error: \' || ? WHEN INSTR(content, ?) > 0 THEN content ELSE content || CHAR(10) || CHAR(10) || \'> **Error:** \' || ? END, delivery_state = \'failed\', updated_at = ? WHERE id = ?',
-        ).run(event.error, event.error, event.error, event.error, now, event.assistantMessageId);
+          'UPDATE messages SET parts_json = COALESCE(?, parts_json), error = ?, content = CASE WHEN content = \'\' THEN \'Error: \' || ? WHEN INSTR(content, ?) > 0 THEN content ELSE content || CHAR(10) || CHAR(10) || \'> **Error:** \' || ? END, delivery_state = \'failed\', updated_at = ? WHERE id = ?',
+        ).run(this.transcript.settle(event.assistantMessageId, undefined, now), event.error, event.error, event.error, event.error, now, event.assistantMessageId);
         this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
@@ -1663,6 +1691,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.updated':
       case 'settings.program_servers':
       case 'settings.program_accounts':
+      case 'settings.failed_modules':
         break;
     }
   }
@@ -1890,7 +1919,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (this.closed) return;
     const sess = this.getSession(sessionId);
     if (!sess || sess.status === 'closed' || sess.status === 'suspended') return;
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([sessionId]);
     this.deltaCoalescer.clearTurn(sessionId, turnId, assistantMessageId);
     this.commit([this.turnRestarted({ sessionId, turnId, userMessageId, assistantMessageId, driverId })]);
     this.db.query("UPDATE messages SET content = '', thinking = NULL, tools_json = '[]', parts_json = '[]', error = NULL, delivery_state = 'streaming', updated_at = ? WHERE id = ?")
@@ -2022,7 +2051,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly sessions: SessionRecord[];
     readonly messages: Array<{ readonly sessionId: string; readonly sessionTitle: string; readonly message: MessageRecord }>;
   } {
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([]);
     const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
     const trimmed = query.trim();
     const needle = trimmed.toLowerCase();
@@ -2054,28 +2083,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           ORDER BY bm25(messages_fts) ASC, m.created_at DESC
           LIMIT ?
         `).all(ftsQuery, clamped);
-        // Active in-flight streaming rows are intentionally excluded from messages_fts to avoid
-        // per-delta FTS5 write amplification; inspect the tiny partial-indexed streaming set directly.
-        if (msgRows.length < clamped) {
-          const streamingRows = this.db.query<SearchMsgRow, []>(`
-            SELECT m.*, s.title AS session_title
-            FROM messages m
-            JOIN sessions s ON s.id = m.session_id
-            WHERE m.delivery_state = 'streaming'
-            ORDER BY m.created_at DESC
-          `).all();
-          if (streamingRows.length > 0) {
-            const tokens = foldedSearchTerms(trimmed).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
-            const seenIds = new Set(msgRows.map((r) => r.id));
-            for (const row of streamingRows) {
-              if (msgRows.length >= clamped) break;
-              if (seenIds.has(row.id)) continue;
-              if (holdsEveryTerm(foldSearchText(row.content), tokens)) {
-                msgRows.push(row);
-                seenIds.add(row.id);
-              }
-            }
-          }
+        // The index doesn't hold the words of these, so they are read themselves, one at a time.
+        const tokens = foldedSearchTerms(trimmed).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+        const unindexed = msgRows.length < clamped ? this.db.query<{ row: number }, []>(UNINDEXED_ROWS).all() : [];
+        const readRow = this.db.query<SearchMsgRow, [number]>(
+          'SELECT m.*, s.title AS session_title FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.rowid = ?',
+        );
+        for (const { row } of unindexed) {
+          if (msgRows.length >= clamped) break;
+          const message = readRow.get(row);
+          if (message && holdsEveryTerm(foldSearchText(message.content), tokens)) msgRows.push(message);
         }
       } catch (err) {
         // Only permanently disable FTS5 and drop sync triggers on actual virtual-table
@@ -2181,7 +2198,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         eventId: r.event_id,
         ts: r.ts,
         ...(r.session_id ? { sessionId: r.session_id } : {}),
-        event: JSON.parse(r.payload_json) as SessionEvent,
+        event: storedEvent(this.db, r.payload_json),
       })),
     };
   }
@@ -2228,7 +2245,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   listMessages(sessionId: string): MessageRecord[] {
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([sessionId]);
     return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
   }
 
@@ -2348,6 +2365,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     );
   }
 
+  /** One write of a very long text into a table of another package. */
+  writeLarge(write: () => void): void {
+    this.stepwise.runLarge(write);
+  }
+
   /** Takes away what `storeAhead` has written for a session that was never added. */
   async clearImport(sessionId: string): Promise<void> {
     const removals = (['messages', 'tool_outputs'] as const).map((table) => this.db.query(
@@ -2369,7 +2391,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** Direct message lookup by ID across all branches (never filtered by `active_leaf_id`). */
   getMessage(messageId: string): MessageRecord | undefined {
-    this.flushStreamingDeltas();
+    const written = this.db.query<{ session_id: string }, [string]>(
+      "SELECT session_id FROM messages WHERE id = ? AND delivery_state = 'streaming'",
+    ).get(messageId);
+    if (written) this.flushStreamingDeltas([written.session_id]);
     const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>(
       'SELECT * FROM messages WHERE id = ?',
     ).get(messageId);
@@ -2414,7 +2439,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** List all active streaming messages in a session across all branches. */
   listStreamingMessages(sessionId: string): MessageRecord[] {
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([sessionId]);
     return this.db.query<treeDurable.RawMessageRowWithTree, [string]>(
       "SELECT * FROM messages WHERE session_id = ? AND delivery_state = 'streaming' ORDER BY created_at ASC, rowid ASC",
     ).all(sessionId).map(treeDurable.rowToMessageWithTree);
@@ -2551,7 +2576,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listCodemodeJournalEntries(runId: string): CodemodeJournalEntry[] { return treeDurable.listCodemodeJournalEntriesInDb(this.db, runId); }
   completeCodemodeRun(runId: string, status?: Exclude<CodemodeRunStatus, 'running'>, completedAt?: number, sessionId?: string): CodemodeRunRecord | undefined { return treeDurable.completeCodemodeRunInDb(this.db, runId, status, completedAt, sessionId); }
   appendMessage(input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined }): MessageRecord { return treeDurable.appendMessageWithBridge(this.treeDurableBridge, input); }
-  getSessionTree(sessionId: string): treeDurable.SessionMessageTree { this.flushStreamingDeltas(); return treeDurable.getSessionTreeInDb(this.db, sessionId); }
+  getSessionTree(sessionId: string): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId); }
   switchSessionBranch(sessionId: string, targetLeafId: string): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId); }
   saveBranchSummary(input: treeDurable.SaveBranchSummaryInput): BranchSummaryRecord { return treeDurable.saveBranchSummaryInDb(this.db, input); }
   listBranchSummaries(sessionId: string): BranchSummaryRecord[] { return treeDurable.listBranchSummariesInDb(this.db, sessionId); }
@@ -2594,7 +2619,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   getShellSnapshot(): ShellSnapshot {
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([]);
     const permissionMode = this.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
     const autonomyLevel = this.getAutonomyLevel();
     return {
@@ -2608,6 +2633,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       sessions: this.listSessions(),
       approvals: this.listApprovals(true),
       secretPrompts: [...this.openSecretPrompts.values()],
+      failedModules: this.failedModules,
       fleet: this.listFleetNodes(),
       previews: this.previewTargets,
     };
@@ -2615,7 +2641,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** A session with its messages, or with one part of them. A part before a message comes without queue and checkpoints. */
   getSessionDetail(sessionId: string, part?: treeDurable.SessionPart): SessionDetailSnapshot | undefined {
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([sessionId]);
     const session = this.getSession(sessionId);
     if (!session) return undefined;
     const isOlderPart = part?.before !== undefined;
@@ -2663,7 +2689,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    */
   async searchSessionsAndMessagesAsync(query: string, limit = 50): Promise<SearchSessionsAndMessagesResult> {
     if (this.closed) throw new Error('EventSink is closed');
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([]);
     if (!this.longWorker) {
       return this.searchSessionsAndMessages(query, limit);
     }
@@ -2716,7 +2742,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     signal: AbortSignal | undefined,
   ): Promise<T> {
     if (this.closed) throw new Error('EventSink is closed');
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([]);
     const onBroken = (): void => {
       this.fts5Enabled = false;
       this.disableBrokenFts5Triggers();
@@ -2757,7 +2783,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    */
   async getShellSnapshotAsync(): Promise<ShellSnapshot> {
     if (this.closed) throw new Error('EventSink is closed');
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([]);
     if (!this.readWorker) {
       return this.getShellSnapshot();
     }
@@ -2768,6 +2794,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         drivers: this.driverStatuses,
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],
+        failedModules: this.failedModules,
       };
     } catch (err) {
       if (this.closed) throw err;
@@ -3048,7 +3075,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    */
   async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart): Promise<SessionDetailSnapshot | undefined> {
     if (this.closed) throw new Error('EventSink is closed');
-    this.flushStreamingDeltas();
+    this.flushStreamingDeltas([sessionId]);
     if (!this.readWorker) {
       return this.getSessionDetail(sessionId, part);
     }

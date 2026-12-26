@@ -1,8 +1,8 @@
 /** The pages of the connected MCP servers, opened without a call. */
-import { Suspense, lazy, useEffect, useState } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { Suspense, useEffect, useState } from 'react';
+import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PageOfServer } from '@goodvibes/contracts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import type { PlaceOfPage } from './McpAppFrame.tsx';
 
 const McpAppFrame = lazy(() => import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })));
@@ -44,7 +44,7 @@ export function McpServerPages({ client, isConnected, sessionId, httpBaseUrl }: 
         setPages((before) => (JSON.stringify(before) === JSON.stringify(found) ? before : found));
         setProblem(undefined);
       }, (error: unknown) => {
-        if (!isGone) setProblem(errMsg(error));
+        if (!isGone) setProblem(whyNotLoaded(error));
       });
     };
     read();

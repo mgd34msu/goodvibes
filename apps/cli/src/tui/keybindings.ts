@@ -190,7 +190,7 @@ export class KeybindingsManager {
 
   load(): void {
     if (!this.filePath) return;
-    const raw = readRegularPrivateFile(this.filePath, 256 * 1024);
+    const raw = readRegularPrivateFile(this.filePath);
     if (raw === null) return;
     try {
       const parsed = JSON.parse(raw) as KeybindingsFileShape;
@@ -438,6 +438,11 @@ export class KillRing {
 
   peek(): string | undefined {
     return this.entries[0];
+  }
+
+  /** Whether this text can be put back with one of the entries. */
+  holds(text: string): boolean {
+    return this.entries.some((entry) => entry.includes(text));
   }
 
   push(text: string): void {

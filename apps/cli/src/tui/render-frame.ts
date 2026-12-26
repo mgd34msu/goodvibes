@@ -1,5 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { fileSizeText, holdsOnlyStarted } from '@goodvibes/contracts';
+import { failedModuleText, fileSizeText, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
@@ -60,6 +60,8 @@ import {
   isTurnRunning,
   describeRunning,
   layoutTranscript,
+  noteAsked,
+  noteWindow,
   offeredNextMessage,
   sessionFolder,
   sessionFolderHere,
@@ -227,9 +229,9 @@ function computeWorkspaceModalCacheKey(
     case 'mcp':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
     case 'model':
-      return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
+      return `${base}|${keyOf(wm.models)}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
-      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
+      return `${base}|${keyOf(wm.providers)}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'program-accounts':
@@ -248,7 +250,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
       const permMode = s.activeModeOverride ?? s.client.getState().permissionMode;
-      return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
+      return `${base}|${wm.tab}|${permMode}|${keyOf(wm.rules)}|${keyOf(wm.neverRun)}|${keyOf(wm.exposures)}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
     }
     case 'inspector':
       return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.emptyMessage}|${wm.statusNotice ?? ''}`;
@@ -866,7 +868,10 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
-    ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
+    troubles: [
+      ...(trouble ? [`${trouble} Change it in /settings, "Accounts of Other Programs".`] : []),
+      ...(st.failedModules?.length ? [`See /modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+    ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
@@ -915,4 +920,6 @@ export function renderTuiFrame(s: TuiSessionState): void {
     s.shownApprovalAt = Date.now();
     s.pendingApprovalScopeConfirm = null;
   }
+  noteWindow(s);
+  noteAsked(s);
 }

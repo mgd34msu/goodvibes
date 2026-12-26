@@ -5,6 +5,7 @@ import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/sp
 import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
 import { keptDesktopDictations } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { loadPart } from '../lib/lazy-part.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import type { DictationTask } from '../lib/voice/dictation.ts';
@@ -79,7 +80,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   /** Ends what is being recorded. What was said still gets into the box it was meant for. */
   const recordingRef = useRef<AbortController | null>(null);
   /** The recordings this page looks after itself. */
-  const ownRecordingsRef = useRef(new Set<string>());
+  const [ownRecordings, setOwnRecordings] = useState<readonly string[]>([]);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   /** Chrome forgets a text nothing refers to before it is spoken. */
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
@@ -122,9 +123,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       onText: (text) => setText((before) => withSpoken(before, text)),
       onNotice: (notice, tone) => onNotifyRef.current(notice, tone),
       onKept: (id) => {
-        ownRecordingsRef.current.add(id);
+        setOwnRecordings((before) => [...before, id]);
         holdRecording(id, untilItEnds);
       },
+      onLeft: (id) => setOwnRecordings((before) => before.filter((own) => own !== id)),
     };
   };
 
@@ -158,7 +160,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (voiceStreamRef.current && activeClientRef.current === reqClient) {
       return voiceStreamRef.current;
     }
-    const { VoiceStreamClient: VoiceStreamCtor } = await import('../lib/voice-stream-client.ts');
+    const { VoiceStreamClient: VoiceStreamCtor } = await loadPart(() => import('../lib/voice-stream-client.ts'));
     if (unmountedRef.current || activeClientRef.current !== reqClient) return null;
     if (!voiceStreamRef.current) {
       voiceStreamRef.current = new VoiceStreamCtor(reqClient, {
@@ -229,7 +231,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     const phrases = wakePhrase.trim()
       ? [wakePhrase.trim(), ...DEFAULT_WAKE_PHRASES]
       : DEFAULT_WAKE_PHRASES;
-    void import('../lib/voice/wake-runtime.ts').then(({ WakeWordController }) => {
+    void loadPart(() => import('../lib/voice/wake-runtime.ts')).then(({ WakeWordController }) => {
       if (disposed) return;
       const ctrl = new WakeWordController({
         phrases,
@@ -242,7 +244,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
         onTranscript: (text) => {
           if (disposed) return;
           setComposerRef.current((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
-          onNotify(`Wake voice captured: "${text.slice(0, 60)}"`, 'info');
+          onNotify('What you said is in your message now', 'success');
         },
         takeCommand: async (stream, onRecorded) => {
           const { dictateFrom } = await import('../lib/voice/dictation.ts');
@@ -366,7 +368,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
           if (!isCurrent()) return [];
           continue;
         }
-        say('Playing speech via mod-voice TTS', 'info');
+        say('Reading the message aloud', 'info');
         const isPlayed = await playSound(audio, piece);
         if (!isCurrent()) return [];
         if (!isPlayed) {
@@ -388,7 +390,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       isCurrent,
       onSpeak: (utterance) => {
         utteranceRef.current = utterance;
-        say('Speaking message via browser TTS', 'info');
+        say('Reading the message aloud with a voice of this browser', 'info');
       },
       onNoVoice: (language) => say(noVoiceNotice(language), 'error'),
     });
@@ -428,7 +430,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   };
 
   const keptDictations = [...recordings, ...desktopRecordings.map((one) => ({ ...one, isInDesktop: true }))].filter(
-    ({ id, state, problem }) => state === 'writing' || (state === 'kept' && (problem !== undefined || !ownRecordingsRef.current.has(id))),
+    ({ id, state, problem }) => state === 'writing' || (state === 'kept' && (problem !== undefined || !ownRecordings.includes(id))),
   );
 
   return {

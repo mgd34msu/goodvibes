@@ -283,11 +283,11 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(redeemRes.status).toBe(200);
     const redeemCookie = redeemRes.headers.get('set-cookie')?.split(';')[0] ?? '';
-    expect(redeemCookie).toContain('gv_session=');
+    expect(redeemCookie).toContain('gv_share=');
 
     const guestDetailRes = await fetch(`${daemon.url}/api/rpc`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie: redeemCookie, origin: daemon.url },
+      headers: { 'content-type': 'application/json', cookie: redeemCookie, 'x-gv-share': '1', origin: daemon.url },
       body: JSON.stringify({ method: 'session.detail', params: { sessionId: sess.id } }),
     });
     expect(guestDetailRes.status).toBe(200);
@@ -298,7 +298,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     // Guest is forbidden from attaching workspace roots
     const guestAttach = await fetch(`${daemon.url}/api/rpc`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie: redeemCookie, origin: daemon.url },
+      headers: { 'content-type': 'application/json', cookie: redeemCookie, 'x-gv-share': '1', origin: daemon.url },
       body: JSON.stringify({
         method: 'session.workspace.attach',
         params: { sessionId: sess.id, path: repoB },

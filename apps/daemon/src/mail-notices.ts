@@ -29,11 +29,10 @@ export class MailNotices implements MessageTaker {
   }
 
   async arrived(notice: InboundTriageNotice): Promise<void> {
-    const count = notice.matchedExpectationIds.length;
     const mail: ExpectedMail = {
       place: placeOf(this.addresses.get(notice.accountId) ?? notice.accountId),
       id: createHash('sha256').update(notice.messageId ?? `${notice.receivedAt}\0${notice.fromAddr}\0${notice.subject}`).digest('hex').slice(0, 32),
-      sender: `${notice.fromAddr} (${count} expectation${count === 1 ? '' : 's'} matched)`.slice(0, 1_000),
+      sender: notice.fromAddr.slice(0, 1_000),
       content: notice.subject.slice(0, 100),
       notice,
     };

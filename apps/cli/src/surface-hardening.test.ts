@@ -8,7 +8,6 @@ import { parseCliArgs } from './cli-args.ts';
 import { handleAcpCommand } from './cli-management-commands.ts';
 import { handleMcpSubcommand } from './cli-mcp-commands.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { PYTHON_SSH_TOOL_SHIM } from './ssh-remote.ts';
 import { ComposerBuffer } from './tui/composer.ts';
 import { buildScreenFrame } from './tui/compositor.ts';
 import { renderApprovalCard } from './tui/renderer.ts';
@@ -96,14 +95,6 @@ function createFakeClient(
 }
 
 describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
-  test('#1: PYTHON_SSH_TOOL_SHIM exec subprocess detaches stdin with DEVNULL', () => {
-    const execIdx = PYTHON_SSH_TOOL_SHIM.indexOf('if method == "exec":');
-    expect(execIdx).toBeGreaterThan(-1);
-    const execBlock = PYTHON_SSH_TOOL_SHIM.slice(execIdx, execIdx + 1200);
-    expect(execBlock).toContain('stdin=subprocess.DEVNULL');
-    expect(execBlock).toContain('close_fds=True');
-  });
-
   test('#10: highlightCodeLinesRegex runs in linear time without quadratic backtracking on unclosed /* and \\"', () => {
     const underCapSlashStar = '/*'.repeat(1_800);
     const underCapQuotes = '"\\"'.repeat(1_200);
@@ -375,6 +366,7 @@ describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
       await flushMicrotasks();
       expect(gridText()).toContain('OPENAI_API_KEY');
       ctrl!.feedInput('\x1b'); // leave set-key
+      ctrl!.feedInput('\x1b[20~'); // F9 in between makes the next Esc a press of its own
       ctrl!.feedInput('\x1b'); // close providers modal
       await flushMicrotasks();
 

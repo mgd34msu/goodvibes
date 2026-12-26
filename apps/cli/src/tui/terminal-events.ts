@@ -1,5 +1,6 @@
 import {
   AUTONOMY_LEVELS,
+  pastedSecret,
   unrefTimer,
   type ApprovalScope,
   type EventEnvelope,
@@ -49,7 +50,8 @@ import { searchMessages, shownSessions } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
-import { changeMcpField, mcpFormFields } from './mcp-form.ts';
+import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
+import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -65,6 +67,7 @@ import {
   getTuiTheme,
   hydrateSessionTranscript,
   isAnswering,
+  isMeantForAnother,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   lastVisibleTreeRow,
@@ -88,9 +91,7 @@ import { withBlockText } from './tool-outputs.ts';
 import { handleUsageHit } from './usage-screen.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 
-const APPROVAL_KEY_GRACE_MS = 600;
 const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
-const APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS = 250;
 
 /** The scope an approval key asks for; `n` asks for none. */
 function approvalKeyScope(key: string): ApprovalScope | undefined {
@@ -260,16 +261,39 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   }
 }
 
-export function handleTerminalEvent(
-  tui: TuiSessionState,
-  actions: TuiSessionActions,
-  ev: TerminalEvent,
-  opts?: {
-    readonly isBurstBatch?: boolean | undefined;
-    /** Typed before the chat was open. It comes all at once, so its speed says nothing about a paste. */
-    readonly isTypedAhead?: boolean | undefined;
-  },
-): void {
+interface InputOptions {
+  readonly isBurstBatch?: boolean | undefined;
+  /** Typed before the chat was open. It comes all at once, so its speed says nothing about a paste. */
+  readonly isTypedAhead?: boolean | undefined;
+}
+
+export function handleTerminalEvent(tui: TuiSessionState, actions: TuiSessionActions, ev: TerminalEvent, opts?: InputOptions): void {
+  const act = (): void => handleInput(tui, actions, ev, opts);
+  if (ev.kind === 'mouse_down' && ev.button === 0) {
+    if (tui.onePress.admitsClick(`click:${ev.row}`)) act();
+    return;
+  }
+  if (ev.kind !== 'key' || opts?.isTypedAhead) {
+    act();
+    return;
+  }
+  if (ev.name === 'escape') {
+    const leave = (): void => {
+      act();
+      tui.onePress.spend(0);
+    };
+    if (tui.onePress.admits('escape', leave)) leave();
+    return;
+  }
+  const { name, char, ctrl, alt, shift } = ev;
+  const key = `${ctrl ? 'ctrl+' : ''}${alt ? 'alt+' : ''}${shift ? 'shift+' : ''}${name}:${char ?? ''}`;
+  const isWriting = Boolean(char) && !ctrl && !alt && !tui.modal && !tui.activeWorkspaceModal
+    && !tui.client.getState().approvals.some(({ id, sessionId }) => sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(id));
+  if (isWriting) tui.onePress.begin(key);
+  if (isWriting || tui.onePress.admits(key, act)) act();
+}
+
+function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: TerminalEvent, opts: InputOptions | undefined): void {
   if (tui.closed) return;
 
   if (ev.kind === 'mouse_wheel') {
@@ -295,7 +319,7 @@ export function handleTerminalEvent(
       }
     } else if (tui.modal.kind === 'shortcuts') {
       const { cols, rows } = tui.getSize();
-      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows, tui.keybindings);
       const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
       const nextIdx = up
         ? Math.max(0, cur - 3)
@@ -373,6 +397,7 @@ export function handleTerminalEvent(
                 const nextLvl = AUTONOMY_LEVELS[idx]!;
                 if (nextLvl === 'yolo' && !tui.activeWorkspaceModal.confirmingYolo) {
                   tui.activeWorkspaceModal.confirmingYolo = true;
+                  tui.onePress.spend(PRESS_AGAIN_MS);
                   actions.syncSpinner();
                   actions.renderNow();
                 } else {
@@ -635,6 +660,7 @@ export function handleTerminalEvent(
                   handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
                 } else {
                   tui.activeWorkspaceModal.selectedIndex = idx;
+                  tui.activeWorkspaceModal.isTouched = true;
                   actions.renderNow();
                 }
               }
@@ -716,7 +742,7 @@ export function handleTerminalEvent(
           && frame.visibleApprovalId === pendingApproval.id
           && pendingApproval.id === tui.shownApprovalId
           && tui.shownApprovalAt > 0
-          && Date.now() - tui.shownApprovalAt >= APPROVAL_KEY_GRACE_MS;
+          && Date.now() - tui.shownApprovalAt >= JUST_SHOWN_MS;
         if (
           pendingApproval
           && frame.visibleApprovalId === pendingApproval.id
@@ -755,7 +781,7 @@ export function handleTerminalEvent(
               );
               return;
             }
-            if (now - curConfirm.armedAt < APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS) {
+            if (now - curConfirm.armedAt < PRESS_AGAIN_MS) {
               return;
             }
           }
@@ -863,6 +889,7 @@ export function handleTerminalEvent(
     tui.kbSelCursor = null;
     // Many terminals send a line break as CR, which the cleaning would drop.
     const singleLinePaste = stripAllAnsi(ev.text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' '));
+    const secretPaste = (): string => stripAllAnsi(pastedSecret(ev.text));
     if (tui.activeWorkspaceModal) {
       const wm = tui.activeWorkspaceModal;
       if (wm.kind === 'changes') {
@@ -879,7 +906,9 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'mcp') {
         if (wm.mode === 'form') {
-          wm.form = changeMcpField(wm.form, mcpFormFields(wm.form)[wm.formField], (typed) => typed + singleLinePaste);
+          const field = mcpFormFields(wm.form)[wm.formField];
+          const pasted = typeof field === 'number' && isMcpSecret(wm.form, field) ? secretPaste() : singleLinePaste;
+          wm.form = changeMcpField(wm.form, field, (typed) => typed + pasted);
           actions.renderNow();
         } else if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;
@@ -904,7 +933,7 @@ export function handleTerminalEvent(
         }
         actions.renderNow();
       } else if (wm.kind === 'program-accounts') {
-        pasteIntoProgramAccounts(tui, actions, wm, singleLinePaste);
+        pasteIntoProgramAccounts(tui, actions, wm, wm.editor?.isHidden ? secretPaste() : singleLinePaste);
       } else if (wm.kind === 'connection') {
         pasteIntoConnection(actions, wm, singleLinePaste);
       } else if (wm.kind === 'channel') {
@@ -927,6 +956,7 @@ export function handleTerminalEvent(
         if (wm.readFrom !== undefined) return;
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
+        wm.isTouched = true;
         actions.renderNow();
       } else if (wm.kind === 'import') {
         searchImport(wm, wm.query + singleLinePaste);
@@ -989,7 +1019,7 @@ export function handleTerminalEvent(
     }
     if (tui.modal.kind === 'shortcuts') {
       const { cols, rows } = tui.getSize();
-      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows, tui.keybindings);
       const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
       if (nav === 'choose' || ev.char === '?' || ev.char === 'q') {
         actions.closeModal(null);
@@ -1282,6 +1312,7 @@ export function handleTerminalEvent(
     const nextLevel = AUTONOMY_LEVELS[(curIdx + 1) % AUTONOMY_LEVELS.length]!;
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
+      tui.onePress.spend(PRESS_AGAIN_MS);
       actions.setTransientStatus('Press Shift+Tab again within 5s to confirm YOLO! autonomy', 5_000);
       return;
     }
@@ -1374,7 +1405,7 @@ export function handleTerminalEvent(
     approvalVisible
     && pendingApproval.id === tui.shownApprovalId
     && tui.shownApprovalAt > 0
-    && nowMs - tui.shownApprovalAt >= APPROVAL_KEY_GRACE_MS;
+    && nowMs - tui.shownApprovalAt >= JUST_SHOWN_MS;
   if (
     approvalReady
     && allowSingleKeyApproval
@@ -1414,12 +1445,14 @@ export function handleTerminalEvent(
           `Press "${exactChar}" again within 5s to confirm ${lastingApprovalName(targetScope)} approval for "${pendingApproval.toolName}" (Esc/n to cancel)`,
           APPROVAL_SCOPE_CONFIRM_MS,
         );
+        tui.onePress.spend(PRESS_AGAIN_MS);
         return;
       }
-      if (nowMs - curConfirm.armedAt < APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS) {
+      if (nowMs - curConfirm.armedAt < PRESS_AGAIN_MS) {
         return;
       }
     }
+    tui.onePress.spend();
     tui.pendingApprovalScopeConfirm = null;
     const hostGen = tui.hostGen;
     tui.resolvingApprovalIds.add(pendingApproval.id);
@@ -1565,6 +1598,13 @@ export function handleTerminalEvent(
       if (guardRes.showHintNow) {
         actions.setTransientStatus('Paste burst detected: inserting newlines instead of sending');
       }
+      actions.renderNow();
+      return;
+    }
+    if (isAnswering(tui) && (opts?.isTypedAhead || isMeantForAnother(tui))) {
+      if (opts?.isTypedAhead) tui.composer.insertNewline();
+      else tui.onePress.spend(PRESS_AGAIN_MS);
+      actions.setTransientStatus('New question. Enter again answers it.');
       actions.renderNow();
       return;
     }

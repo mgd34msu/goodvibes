@@ -36,6 +36,7 @@ import {
   modelSettingKey,
   programVersionLine,
   readListPage,
+  typedSecret,
   type AutonomyLevel,
   type EventEnvelope,
   type KeyHold,
@@ -64,6 +65,7 @@ import {
   createBoundedStdioLineReader,
   DEFAULT_MAX_STDIO_LINE_CHARS,
 } from './cli-mcp-commands.ts';
+import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
@@ -750,9 +752,9 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown modules subcommand "${sub}". Usage: goodvibes modules [list|enable <moduleId>|disable <moduleId>]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
+    const res = await client.call<{ modules: ListedModule[] }>('modules.list', {});
     if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
-    for (const m of res.modules) out(`[${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id).padEnd(22)} ${sanitizeDisplayText(m.name)}\n`);
+    for (const m of res.modules) out(`${moduleMark(m)} ${sanitizeDisplayText(m.id).padEnd(22)} ${moduleText(m)}\n`);
     return 0;
   }
 
@@ -770,7 +772,7 @@ export async function handleDaemonManagementCommand(input: {
       const positionalVal = parsed.subArgs.slice(2).join(' ').trim();
       let val = '';
       if (parsed.readStdin) {
-        val = (options.stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+        val = typedSecret(options.stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
         errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes secrets set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
         val = positionalVal;

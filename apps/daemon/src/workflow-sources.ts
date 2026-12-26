@@ -2,7 +2,23 @@
  * What a workflow step goes on from, on whichever machine it is done: the session that started the run, and the
  * steps before it, in this run and in the runs it belongs to. What one of them has read from outside, the step has too.
  */
+import { withoutMiddle } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
+
+/** So much a workflow step is told of all the steps before it together. */
+const MAX_PRIOR_OUTPUT_CHARS = 32_000;
+
+/**
+ * What a step gets to read of the steps before it: the beginning and the end of a long text. Done on the machine that
+ * sends the step, so that the rest does not travel for nothing, and once more on the one that does it, for a sender of
+ * an earlier version.
+ */
+export function readableOutputs(priorOutputs: Readonly<Record<string, string>>): Record<string, string> {
+  const prior = Object.entries(priorOutputs);
+  const maxEach = Math.min(8_000, Math.max(800, Math.floor(MAX_PRIOR_OUTPUT_CHARS / prior.length)));
+  // `withoutMiddle` keeps up to an eighth more, and the line that says how much is left out. The second time changes nothing.
+  return Object.fromEntries(prior.map(([id, text]) => [id, text.length <= maxEach * 1.2 ? text : withoutMiddle(text, maxEach)]));
+}
 
 export interface StepLineage {
   readonly callerSessionId?: string | undefined;

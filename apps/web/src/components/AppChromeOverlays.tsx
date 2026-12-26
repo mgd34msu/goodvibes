@@ -2,8 +2,10 @@ import { Component, useEffect, useState, type ErrorInfo, type MouseEvent, type R
 import { X } from 'lucide-react';
 import { stopWaitingLabel, waitingLine, waitingWork } from '@goodvibes/client-runtime';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
+import { useIsPartMissing } from '../lib/lazy-part.ts';
 import { NOTICES_ID, renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { useNoticePlace } from '../lib/notice-place.ts';
+import { applyPwaUpdate } from '../lib/pwa.ts';
 
 export interface ToastItem {
   readonly id: string;
@@ -41,9 +43,12 @@ function WaitingCalls({ store }: { readonly store: ClientStore }) {
 export function ToastStack(props: {
   readonly toasts: readonly ToastItem[];
   readonly onDismiss: (id: string) => void;
+  /** Stands above the notices and stays until the person decides. */
+  readonly children?: ReactNode;
 }) {
   const store = useActiveClientStore();
   const above = useNoticePlace();
+  const isPartMissing = useIsPartMissing();
   // A click leaves the focus where it is, because a notice that is gone couldn't give it back.
   const keepFocus = (e: MouseEvent<HTMLElement>): void => {
     if (e.target instanceof Element && e.target.closest('button')) e.preventDefault();
@@ -51,6 +56,13 @@ export function ToastStack(props: {
   return renderInModalPortal(
     <div id={NOTICES_ID} className="gv-toast-stack" style={above > 0 ? { bottom: above + 4 } : undefined} onMouseDown={keepFocus}>
       {store && <WaitingCalls store={store} />}
+      {isPartMissing && (
+        <div className="gv-toast error" role="alert">
+          <span>What you opened could not be loaded. It comes when the page is loaded again.</span>
+          <button type="button" className="gv-btn" onClick={() => applyPwaUpdate()}>Load the page again</button>
+        </div>
+      )}
+      {props.children}
       <div role="status" aria-live="polite">
         {props.toasts.map((t) => (
           <div key={t.id} className={`gv-toast ${t.tone}`}>
@@ -79,8 +91,6 @@ export class ErrorBoundary extends Component<{ readonly children: ReactNode }, {
 
   override render(): ReactNode {
     if (this.state.error) {
-      // A part of the page that didn't load, as while the service restarts, only comes with the page itself.
-      const isPartMissing = /dynamically imported module|module script failed/i.test(this.state.error.message);
       return (
         <div className="gv-empty-hero" style={{ padding: 32 }}>
           <h2>Something went wrong in the GoodVibes UI</h2>
@@ -88,7 +98,7 @@ export class ErrorBoundary extends Component<{ readonly children: ReactNode }, {
           <button
             type="button"
             className="gv-btn gv-btn-accent"
-            onClick={() => (isPartMissing ? window.location.reload() : this.setState({ error: null }))}
+            onClick={() => this.setState({ error: null })}
           >
             Recover View
           </button>

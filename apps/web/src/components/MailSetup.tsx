@@ -3,7 +3,7 @@ import { Trash2 } from 'lucide-react';
 import {
   connectMailbox, EMPTY_MAIL_ACCOUNT, MAIL_PROVIDERS, mailAccountAgain, mailAccountProblem, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
-import type { Reading } from '../lib/readings.ts';
+import { countOf, type Reading } from '../lib/readings.ts';
 import type { Notify, RunCall } from '../lib/use-client-calls.ts';
 import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -50,7 +50,7 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
   });
   return (
     <>
-      <div className="gv-section-label">Connected Email Accounts ({accounts.length + (configuredSender ? 1 : 0)})</div>
+      <div className="gv-section-label">Connected Email Accounts{countOf(accounts.length + (configuredSender ? 1 : 0))}</div>
       <div ref={formRef} style={{ display: 'contents' }}>
         {field('label', 'Name of the account', 'Name, such as Work')}
         <select
@@ -64,11 +64,9 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
         {field('address', 'Email address')}
         {draft.provider === 'imap-smtp' ? (
           <>
-            <div className="gv-row">
-              {field('imapHost', 'IMAP server', 'IMAP server, such as imap.example.com')}
-              {field('smtpHost', 'SMTP server', 'SMTP server, to send mails')}
-            </div>
-            {field('password', 'Password', 'Password, or app password if your provider wants one')}
+            {field('imapHost', 'IMAP server', 'IMAP server, such as imap.example.com')}
+            {field('smtpHost', 'SMTP server', 'SMTP server, to send mails')}
+            {field('password', 'Password', 'Password, or the app password')}
           </>
         ) : <TokenFields provider={draft.provider} tokens={draft.tokens} onChange={(tokens) => setDraft({ ...draft, tokens })} />}
       </div>
@@ -133,64 +131,76 @@ function ReplyExpectations({ expectations, run, onChanged, onNotify }: SetupProp
       async () => {
         setLabel(''); setFromPattern(''); setSubjectPattern('');
         await onChanged();
-        onNotify('Added email reply expectation', 'success');
+        onNotify('GoodVibes waits for this mail now', 'success');
       },
     );
   };
   return (
     <>
-      <div className="gv-section-label" data-testid="email-expectations-panel">Reply Expectations ({expectations.length})</div>
+      <div className="gv-section-label" data-testid="email-expectations-panel">Mail You Wait For</div>
+      <div className="gv-muted" style={{ fontSize: 12 }}>
+        When it arrives, it says so here, and your devices with notifications switched on are told.
+      </div>
       <input
         className="gv-input"
-        aria-label="Email expectation label"
-        placeholder="Expectation label (e.g. Acme Order Receipt)"
+        aria-label="Name of the mail you wait for"
+        placeholder="Name, such as Receipt for the lamp"
         value={label}
         onChange={(e) => setLabel(e.target.value)}
       />
-      <div className="gv-row">
+      <div className="gv-row-wrap">
         <input
           className="gv-input"
-          aria-label="Email expectation from pattern"
-          placeholder="From pattern (e.g. acme.com)"
+          style={{ flex: '1 1 250px', minWidth: 0 }}
+          aria-label="Its sender"
+          placeholder="Sender: an address, or example.com"
           value={fromPattern}
           onChange={(e) => setFromPattern(e.target.value)}
         />
         <input
           className="gv-input"
-          aria-label="Email expectation subject pattern"
-          placeholder="Subject pattern (e.g. confirmation)"
+          style={{ flex: '1 1 160px', minWidth: 0 }}
+          aria-label="Words in its subject"
+          placeholder="Words in the subject"
           value={subjectPattern}
           onChange={(e) => setSubjectPattern(e.target.value)}
         />
       </div>
-      <div className="gv-row">
-        <input
-          className="gv-input"
-          type="number"
-          min={1}
-          style={{ width: 110 }}
-          aria-label="Email expectation TTL hours"
-          placeholder="TTL hours"
-          value={ttlHours}
-          onChange={(e) => setTtlHours(e.target.value)}
-        />
+      <div className="gv-row-wrap">
+        <label className="gv-row" style={{ fontSize: 12 }}>
+          Wait at most
+          <input
+            className="gv-input"
+            type="number"
+            min={1}
+            style={{ width: 80 }}
+            aria-label="Hours to wait for it"
+            value={ttlHours}
+            onChange={(e) => setTtlHours(e.target.value)}
+          />
+          hours
+        </label>
         <button
           type="button"
           className="gv-btn"
           disabled={!label.trim() || (!fromPattern.trim() && !subjectPattern.trim())}
           onClick={() => void add()}
         >
-          Add Expectation
+          Wait for It
         </button>
       </div>
       {expectations.map((exp) => (
         <div key={exp.id} className="gv-row-between" style={{ fontSize: 12 }}>
-          <span>
+          <span style={{ overflowWrap: 'anywhere' }}>
             <strong>{exp.label}</strong>
-            {exp.fromPattern ? <span className="gv-muted"> · from: {exp.fromPattern}</span> : null}
-            {exp.subjectPattern ? <span className="gv-muted"> · subject: {exp.subjectPattern}</span> : null}
+            <span className="gv-muted">
+              {exp.fromPattern && ` · from ${exp.fromPattern}`}
+              {exp.subjectPattern && ` · subject with "${exp.subjectPattern}"`}
+            </span>
           </span>
-          <span className="gv-pill">{exp.matchedEmailId ? 'matched' : 'watching'}</span>
+          {exp.matchedEmailId
+            ? <span className="gv-pill gv-pill-ok">arrived{exp.matchedAt ? ` ${new Date(exp.matchedAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}` : ''}</span>
+            : <span className="gv-pill">waiting until {new Date(exp.expiresAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</span>}
         </div>
       ))}
     </>

@@ -2,6 +2,8 @@
 
 GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
 
+When a module that is switched on does not start, GoodVibes runs without it, and the web and terminal apps show which module it is and why. The list of modules has the reason too. Switch the module off there, or off and on again to try once more.
+
 ---
 
 ## All 37 Opt-In Modules
@@ -38,12 +40,12 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-schedules` | `@goodvibes/mod-schedules` | Work that starts by itself: once at a date and time, every so many minutes, hours or days, or by a cron line. Cron times, and one-time runs without an offset, are in the time zone of your profile, without one in that of the computer, unless a schedule names its own. One that is turned on again goes on with its next time: what came while it was off is left out |
-| `mod-workflows` | `@goodvibes/mod-workflows` | Multi-step DAG workflows and repeatable routines |
+| `mod-workflows` | `@goodvibes/mod-workflows` | Workflows of several steps, one after another or at the same time, in which the agent works, a tool runs or you decide how it goes on |
 | `mod-watchers` | `@goodvibes/mod-watchers` | Filesystem and state watchers |
 | `mod-triggers` | `@goodvibes/mod-triggers` | Event-driven automation triggers |
 | `mod-browser` | `@goodvibes/mod-browser` | Sandboxed headless/CDP browser automation with SSRF & exposure guards |
 
-### Personal Operations, Channels & Smart Home (8)
+### Personal, Channels & Smart Home (8)
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
@@ -51,9 +53,9 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-email` | `@goodvibes/mod-email` | Email of your IMAP, Gmail and Outlook accounts: reading, drafting and sending (marks sessions externally exposed). Mail is under Personal in the web app and under Settings, Workspace in the terminal. The newest mails are fetched by themselves, and older ones come from the mail server as you scroll down to them: all folders of a Gmail account, and the inbox of an IMAP or Outlook account. The search looks through every mail of a folder, the texts and the names of the files too, also those that are still only on the mail server, and so can the agent. A reply, yours or the agent's, stays in the conversation of the mail it answers and goes to where that mail wants its answers. Both apps write new mails and answers, and keep what isn't finished under Drafts, where you go on with it, send or delete it; the files of a draft from Gmail go along. What you type into a mail in the web app stays in that browser until you send or discard it, or sign out, and in the terminal until you send or discard it, or close the terminal app. A mail is shown with all its texts, and its pictures and files stand between them where they were put. Attached files stay in the mail account until you or the agent open or save one. A file you open from a mail in the terminal is kept with what you change in it, and opening it again shows your version; saving it puts the file as it was sent into your downloads, under a name that is still free. The pictures of a mail you open in the web app are fetched with it, HEIC, AVIF and TIFF ones too. A file that is only linked from OneDrive or SharePoint is a link |
 | `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles (Telegram, Slack, Discord, Signal, WhatsApp, Matrix) |
 | `mod-checkins` | `@goodvibes/mod-checkins` | Scheduled proactive check-ins governed by PolicyGate |
-| `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |
+| `mod-occasions` | `@goodvibes/mod-occasions` | Birthdays, anniversaries, holidays and other dates that come every year, which GoodVibes brings up some days before, with the gifts you noted for them, and your plans. They are under Personal in the web app and under Settings, Workspace in the terminal, where you add, change and delete them |
 | `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines. The microphone and the wake word take the language of your browser, or the one you pick under **Language You Speak** in the settings (web and terminal). A dictation lasts until you click the microphone again, however long that is. When its page was closed or the speech service failed, GoodVibes keeps the recording: it stands above the message box until you put it into a message or discard it. Without a voice name in the settings, each text is read with a voice for its language, and in the language you speak when the text doesn't tell. When the service you chose has no voice for a language, another one that you have set up reads the text, or the voice of your browser; when none of them has one, the chat says so. When a service fails, the chat shows its reason and the browser's voice reads on |
-| `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
+| `mod-homeassistant` | `@goodvibes/mod-homeassistant` | The devices Home Assistant knows, by their rooms, with a switch at each that is only on or off, and every other action of Home Assistant by its name. They are under Personal in the web app and under Settings, Workspace in the terminal; the agent sees them and runs actions too. Connect it with its address and an access token you make there; only one of an administrator can tell the rooms |
 | `mod-payments` | `@goodvibes/mod-payments` | Payment cards with their CVV, stored encrypted, and [purchases](autonomy-and-permissions.md#purchases) by the agent within the limit you set per card |
 
 #### Signing In to Google and Microsoft

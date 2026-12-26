@@ -1,11 +1,12 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Flame, Shield } from 'lucide-react';
 import {
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
   type AutonomyLevel,
 } from '@goodvibes/contracts';
+import { lazy } from '../lib/lazy-part.ts';
 
 const ConfirmDialog = lazy(() =>
   import('./Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),

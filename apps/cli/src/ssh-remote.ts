@@ -1,22 +1,34 @@
+import { randomUUID } from 'node:crypto';
+import { deflateSync } from 'node:zlib';
 import { NdjsonLineBuffer, readJsonLine, tooLargeText } from '@goodvibes/driver-core';
 import {
   DANGEROUS_INJECTION_ENV_KEYS,
+  SILENCE_MS,
   spawnContainedProcess,
   stripDynamicLinkerEnv,
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import {
-  MAX_READ_OUTPUT_CHARS,
-  rangeOf,
+  ATTACHMENT_PATH,
+  MAX_EXEC_OUTPUT_BYTES,
+  remoteExecInput,
   resolveEditText,
-  showFolder,
-  showLines,
   type CoreToolDefinition,
-  type ReadInput,
+  type ToolExecutionContext,
   type ToolRegistry,
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { createRemoteReader, PYTHON_SSH_FILES } from './ssh-files.ts';
+import {
+  PYTHON_SSH_COMMANDS,
+  readRemoteCommand,
+  RemoteCommandError,
+  type RemoteCommandAnswer,
+  type RemoteCommandResult,
+  type RemoteOutputListener,
+  unsureWords,
+} from './ssh-commands.ts';
 import {
   PYTHON_SSH_PTY_KEEPER_DISPATCH,
   PYTHON_SSH_PTY_KEEPER_HELPERS,
@@ -29,6 +41,7 @@ import {
 } from './ssh-target.ts';
 
 export { parseSshTarget, SAFE_SSH_HOST_RE, SAFE_SSH_USER_RE, type ParsedSshTarget };
+export { RemoteCommandError, type RemoteCommandResult, type RemoteOutputListener };
 
 /**
  * `--ssh [user@]host[:port][:/remote/dir]` remote tool execution transport:
@@ -44,7 +57,6 @@ export { parseSshTarget, SAFE_SSH_HOST_RE, SAFE_SSH_USER_RE, type ParsedSshTarge
  */
 
 export const MAX_SSH_STDERR_CAPTURE_BYTES = 8 * 1024;
-export const DEFAULT_SSH_EXEC_MAX_OUTPUT_BYTES = 256 * 1024;
 
 const EXTRA_SCRUBBED_REMOTE_ENV_VARS: readonly string[] = [
   'PATH',
@@ -127,13 +139,12 @@ export function validatePtyOpenOptions(opts: RemotePtyOpenOptions): void {
  * `mcp_spawn`/`mcp_send`/`mcp_close`, and process-group cancellation via `os.killpg`.
  */
 export const PYTHON_SSH_TOOL_SHIM = `
-import codecs, errno, fcntl, fnmatch, json, math, os, pty, re, select, signal, stat, struct, subprocess, sys, termios, threading, time
+import base64, codecs, errno, fcntl, fnmatch, json, math, os, pty, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile, termios, threading, time
 
 SEND_LOCK = threading.Lock()
 STATE_LOCK = threading.RLock()
 SHUTDOWN_EVENT = threading.Event()
 IN_CLEANUP = False
-PROCS = {}
 PTYS = {}
 MCPS = {}
 PTY_SEQ = 0
@@ -237,68 +248,7 @@ def scrub_env(extra):
       env[str(k)] = str(v)
   return env
 
-def pieces_of(fd):
-  # A text file in pieces, as UTF-8.
-  decoder = None
-  is_first = True
-  while True:
-    piece = os.read(fd, 1024 * 1024)
-    if is_first and piece[:2] in (b"\\xff\\xfe", b"\\xfe\\xff"):
-      decoder = codecs.getincrementaldecoder("utf-16-le" if piece[:1] == b"\\xff" else "utf-16-be")("replace")
-      piece = piece[2:] if len(piece) > 2 else os.read(fd, 1024 * 1024)
-    is_first = False
-    if not piece:
-      return
-    yield decoder.decode(piece).encode("utf-8", errors="replace") if decoder else piece
-
-LINE_COUNTS = {}
-
-def lines_of(fd, start, column, end, room):
-  # The lines from start to end as one text, the first from this column on, and how many lines the file has. No more of
-  # them than there is room for, but then so much that it can be seen. Characters count as in JavaScript.
-  st = os.fstat(fd)
-  key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-  counted = LINE_COUNTS.get(key)
-  line = 1
-  last = b""
-  skip = column - 1
-  in_first = codecs.getincrementaldecoder("utf-8")("replace")
-  taken = bytearray()
-  is_done = is_cut = False
-  for piece in pieces_of(fd):
-    if is_done and counted is not None:
-      break
-    last = piece
-    count = piece.count(b"\\n")
-    if not is_done and line + count >= start:
-      rest = piece.split(b"\\n", start - line)[-1] if line < start else piece
-      at = max(line, start)
-      if skip and at == start:
-        first, ends, after = rest.partition(b"\\n")
-        units = in_first.decode(first, bool(ends)).encode("utf-16-le", errors="surrogatepass")
-        rest = ends + after
-        if len(units) >= 2 * skip:
-          rest = units[2 * skip:].decode("utf-16-le", errors="replace").encode("utf-8", errors="replace") + in_first.getstate()[0] + rest
-        skip = 0 if ends else max(0, skip - len(units) // 2)
-      left = end - at + 1
-      found = rest.split(b"\\n", left)
-      if len(found) > left:
-        rest = rest[:len(rest) - len(found[-1]) - 1]
-        is_done = True
-      taken += rest
-      # No character takes more than three bytes for each one of JavaScript.
-      if len(taken) > 3 * (room + 2):
-        is_done = is_cut = True
-        del taken[3 * (room + 2):]
-    line += count
-  if counted is None:
-    counted = 0 if not last else line - (1 if last.endswith(b"\\n") else 0)
-    if len(LINE_COUNTS) >= 256:
-      LINE_COUNTS.clear()
-    LINE_COUNTS[key] = counted
-  if not is_done and taken.endswith(b"\\n"):
-    del taken[-1:]
-  return codecs.getincrementaldecoder("utf-8")("replace").decode(bytes(taken), not is_cut), counted
+${PYTHON_SSH_FILES}
 
 def kill_proc_group(proc, wait_s=1.0):
   try:
@@ -411,6 +361,8 @@ def write_regular_file(full, content, create=False):
       except Exception:
         pass
 
+${PYTHON_SSH_COMMANDS}
+
 def handle(req):
   global PTY_SEQ, MCP_SEQ
   rid = req.get("id")
@@ -418,35 +370,28 @@ def handle(req):
   params = req.get("params") or {}
   try:
     if method == "ping":
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "cwd": ROOT}})
+      open_outputs(params.get("outputs"))
+      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "cwd": ROOT, "runId": RUN_ID, "pid": os.getpid()}})
       return
     if method == "cancel":
-      target = params.get("requestId")
-      with STATE_LOCK:
-        proc = PROCS.get(target)
-      if proc and proc.poll() is None:
-        kill_proc_group(proc)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"cancelled": bool(proc)}})
+      if params.get("requestId") in READS:
+        READS[params["requestId"]] = True
+      end_command(params.get("requestId"), "stopped")
+      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
+      return
+    if method == "end_run":
+      send({"jsonrpc": "2.0", "id": rid, "result": end_run(params["runId"], int(params["pid"]), params["requests"], float(params["seconds"]))})
       return
     if method == "read":
-      full = check_gv_path(params["path"])
-      if os.path.islink(full):
-        raise PermissionError("Refused symlink read")
-      start_line = max(1, int(params.get("startLine", 1)))
-      end_line = max(1, int(params.get("endLine", start_line + 399)))
-      if os.path.isdir(full):
-        with os.scandir(full) as found:
-          names = sorted(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "") for entry in found)
-        send({"jsonrpc": "2.0", "id": rid, "result": {"isFolder": True, "lines": names[start_line - 1:end_line], "totalLines": len(names)}})
-        return
-      fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+      THIS_READ.rid = rid
       try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-          raise PermissionError("Refused non-regular file read")
-        text, total_lines = lines_of(fd, start_line, max(1, int(params.get("startColumn", 1))), end_line, int(params.get("maxChars", 49152)))
+        full = kept_output(params["path"]) or check_gv_path(params["path"])
+        result = read_path(full, params)
+      except OSError as err:
+        raise NotRead(why_not_read(params["path"], err))
       finally:
-        os.close(fd)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"lines": text.split("\\n"), "totalLines": total_lines}})
+        READS.pop(rid, None)
+      send({"jsonrpc": "2.0", "id": rid, "result": result})
       return
     if method == "write":
       full = check_gv_path(params["path"])
@@ -887,102 +832,7 @@ ${PYTHON_SSH_PTY_KEEPER_DISPATCH}
       send({"jsonrpc": "2.0", "id": rid, "result": {"closed": bool(entry)}})
       return
     if method == "exec":
-      cmd = params.get("command", "")
-      cwd = check_gv_path(params.get("cwd", "."))
-      raw_timeout = params.get("timeoutMs", 60000)
-      try:
-        timeout_ms = float(raw_timeout)
-      except Exception:
-        raise ValueError("exec timeoutMs must be a finite positive number")
-      if not math.isfinite(timeout_ms) or timeout_ms <= 0:
-        raise ValueError("exec timeoutMs must be a finite positive number")
-      timeout_s = min(600.0, timeout_ms / 1000.0)
-      raw_max = params.get("maxOutputBytes", 262144)
-      try:
-        max_bytes = max(1024, min(4194304, int(raw_max)))
-      except Exception:
-        max_bytes = 262144
-      stream_chunks = bool(params.get("stream", False))
-      proc = subprocess.Popen(
-        ["/bin/sh", "-c", cmd],
-        cwd=cwd,
-        env=scrub_env(params.get("env")),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        close_fds=True,
-      )
-      should_abort = False
-      with STATE_LOCK:
-        if SHUTDOWN_EVENT.is_set():
-          should_abort = True
-        else:
-          PROCS[rid] = proc
-      if should_abort:
-        kill_proc_group(proc, wait_s=0.2)
-        return
-      out_buf = bytearray()
-      err_buf = bytearray()
-      truncated = False
-      deadline = time.monotonic() + timeout_s
-      fds = {proc.stdout.fileno(): ("stdout", out_buf), proc.stderr.fileno(): ("stderr", err_buf)}
-      for fd_num in list(fds.keys()):
-        fl = fcntl.fcntl(fd_num, fcntl.F_GETFL)
-        fcntl.fcntl(fd_num, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-      try:
-        while fds:
-          remaining = deadline - time.monotonic()
-          if remaining <= 0:
-            kill_proc_group(proc)
-            raise TimeoutError("Remote exec timed out and process group was terminated")
-          ready, _, _ = select.select(list(fds.keys()), [], [], min(0.1, remaining))
-          for fd_num in ready:
-            stream_name, target_buf = fds[fd_num]
-            try:
-              chunk = os.read(fd_num, 8192)
-            except BlockingIOError:
-              continue
-            except OSError:
-              chunk = b""
-            if not chunk:
-              del fds[fd_num]
-              continue
-            if stream_chunks:
-              send({"jsonrpc": "2.0", "method": "exec/chunk", "params": {"requestId": rid, "stream": stream_name, "data": chunk.decode("utf-8", errors="replace")}})
-            room = max_bytes - (len(out_buf) + len(err_buf))
-            if room > 0:
-              target_buf.extend(chunk[:room])
-              if len(chunk) > room:
-                truncated = True
-            else:
-              truncated = True
-        remaining = max(0.05, deadline - time.monotonic())
-        proc.wait(timeout=remaining)
-      except subprocess.TimeoutExpired:
-        kill_proc_group(proc)
-        raise TimeoutError("Remote exec timed out and process group was terminated")
-      finally:
-        with STATE_LOCK:
-          PROCS.pop(rid, None)
-        try:
-          proc.stdout.close()
-        except Exception:
-          pass
-        try:
-          proc.stderr.close()
-        except Exception:
-          pass
-      send({
-        "jsonrpc": "2.0",
-        "id": rid,
-        "result": {
-          "exitCode": proc.returncode,
-          "stdout": out_buf.decode("utf-8", errors="replace"),
-          "stderr": err_buf.decode("utf-8", errors="replace"),
-          "truncated": truncated,
-        },
-      })
+      run_command(rid, params)
       return
     send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown method {method}"}})
   except Exception as e:
@@ -992,22 +842,15 @@ def cleanup_all_children():
   global IN_CLEANUP
   IN_CLEANUP = True
   SHUTDOWN_EVENT.set()
+  ending_commands = threading.Thread(target=end_all_commands, daemon=True)
+  ending_commands.start()
   cleanup_keeper_attachments()
   with STATE_LOCK:
-    procs_snapshot = list(PROCS.values())
-    PROCS.clear()
     ptys_snapshot = list(PTYS.values())
     PTYS.clear()
     mcps_snapshot = list(MCPS.values())
     MCPS.clear()
   live_procs = []
-  for proc in procs_snapshot:
-    if proc.poll() is None:
-      try:
-        os.killpg(proc.pid, signal.SIGTERM)
-      except Exception:
-        pass
-      live_procs.append(proc)
   for entry in ptys_snapshot:
     try:
       with entry["cond"]:
@@ -1065,6 +908,7 @@ def cleanup_all_children():
       close_pty_entry_fds(entry)
     except Exception:
       pass
+  ending_commands.join()
 
 def _on_shutdown_signal(signum, frame):
   SHUTDOWN_EVENT.set()
@@ -1090,14 +934,27 @@ try:
       req = json.loads(line)
     except Exception:
       continue
+    if req.get("method") == "goodbye":
+      OUTPUTS["are_done"] = True
+      break
+    if req.get("method") == "exec/taken":
+      output_taken(**req["params"])
+      continue
+    if req.get("method") == "exec":
+      COMMANDS[req.get("id")] = new_command()
+    if req.get("method") == "read":
+      READS[req.get("id")] = False
     threading.Thread(target=handle, args=(req,), daemon=True).start()
 finally:
   cleanup_all_children()
+  # A thread that still waits for a line that is gone must not hold up the end
+  os._exit(0)
 `.trim();
 
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
-  const b64 = Buffer.from(PYTHON_SSH_TOOL_SHIM, 'utf8').toString('base64');
-  const pyCmd = `python3 -u -c "import base64; exec(base64.b64decode('${b64}').decode('utf-8'))"`;
+  // One argument can have 128 KB, which the program would soon not fit into as it is.
+  const packed = deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64');
+  const pyCmd = `python3 -u -c "import base64, zlib; exec(zlib.decompress(base64.b64decode('${packed}')))"`;
   if (remoteCwd) {
     return `cd -- ${posixSingleQuote(remoteCwd)} && ${pyCmd}`;
   }
@@ -1113,6 +970,11 @@ export function buildSshSpawnArgv(target: ParsedSshTarget, connectTimeoutSec = 1
     'BatchMode=yes',
     '-o',
     `ConnectTimeout=${timeout}`,
+    // Whether the connection lives, not how much a command says, decides about how long is waited for it
+    '-o',
+    'ServerAliveInterval=15',
+    '-o',
+    'ServerAliveCountMax=4',
     ...(target.port !== undefined ? ['-p', String(target.port)] : []),
     '--',
     target.destination,
@@ -1151,22 +1013,68 @@ export type SshToolMethod =
   | 'mcp_send'
   | 'mcp_close';
 
-interface PendingCall {
-  readonly resolve: (answer: unknown) => void;
-  readonly reject: (error: Error) => void;
+/** So long the connection may say nothing after a stop. Then the command is ended over another one. */
+const ANSWERS_A_STOP_WITHIN_MS = 10_000;
+
+/** After so much of an output has been taken, the program there is told. It sends no more than 2 MB ahead of that. */
+const TELLS_AFTER_BYTES = 256 * 1024;
+
+/** One connection to the other machine. */
+interface Line {
+  readonly proc: ContainedProcessHandle;
+  lastHeardAt: number;
+  /** What its program there is called, once it has answered. */
+  run?: { readonly runId: string; readonly pid: number } | undefined;
+  /** What became of the commands it was lost with. */
+  afterLoss?: Promise<AfterLoss> | undefined;
 }
+
+/** The commands of a lost connection. Whether they have ended is undefined when it couldn't be asked. */
+interface AfterLoss {
+  readonly ended?: boolean | undefined;
+  readonly unsure: readonly string[];
+}
+
+/** The program of a lost connection, and which of its commands are to be ended. The first of them began at `since`. */
+interface LeftRun {
+  readonly runId: string;
+  readonly pid: number;
+  readonly requests: readonly number[];
+  readonly since: number;
+}
+
+interface PendingCall {
+  readonly line: Line;
+  readonly resolve: (v: unknown) => void;
+  readonly reject: (e: Error) => void;
+  readonly isCommand: boolean;
+  readonly sentAt: number;
+  readonly onOutput?: RemoteOutputListener | undefined;
+  /** Until the listener has taken all that came so far. */
+  passed: Promise<void>;
+  /** How much it has taken that the program there has not been told of. */
+  taken: number;
+}
+
+class LostLineError extends Error {}
 
 /**
  * Local-policy-gated SSH JSON-RPC 2.0 remote tool transport.
  * Every remote call MUST pass `authorize(...)` locally BEFORE any frame is written to SSH stdin.
  */
 export class SshToolShimClient {
-  private proc?: ContainedProcessHandle | undefined;
+  private line?: Line | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingCall>();
   private readonly notificationListeners = new Set<(note: SshNotification) => void>();
   private stderrTail = '';
   private closed = false;
+  private hasConnected = false;
+  private connecting: Promise<void> | undefined;
+  /** Commands of lost connections, to be ended as soon as there is another one. */
+  private left: LeftRun[] = [];
+  /** The folder there for outputs that are too long to be shown. It goes when this is closed. */
+  private readonly outputs = randomUUID();
 
   constructor(
     readonly target: ParsedSshTarget,
@@ -1175,7 +1083,6 @@ export class SshToolShimClient {
       readonly cwd?: string | undefined;
       readonly connectTimeoutSec?: number | undefined;
       readonly pingTimeoutMs?: number | undefined;
-      readonly defaultCallTimeoutMs?: number | undefined;
       readonly spawnImpl?: ((argv: readonly string[]) => ContainedProcessHandle) | undefined;
       readonly onNotification?: ((note: SshNotification) => void) | undefined;
     },
@@ -1195,7 +1102,7 @@ export class SshToolShimClient {
   }
 
   async start(): Promise<void> {
-    if (this.proc) return;
+    if (this.line) return;
     this.closed = false;
     this.stderrTail = '';
     const argv = buildSshSpawnArgv(this.target, this.options?.connectTimeoutSec);
@@ -1208,29 +1115,63 @@ export class SshToolShimClient {
           stdout: 'pipe',
           stderr: 'pipe',
         });
-    this.proc = proc;
-    void this.readLoop(proc);
-    void this.readStderrLoop(proc);
+    const line: Line = { proc, lastHeardAt: Date.now() };
+    this.line = line;
+    void this.readLoop(line);
+    void this.readStderrLoop(line);
     try {
-      const pingTimeout = this.options?.pingTimeoutMs ?? ((this.options?.connectTimeoutSec ?? 15) * 1000 + 2_000);
-      await this.callRaw('ping', {}, pingTimeout);
+      // SSH itself gives up a computer that can't be reached. This is for one that lets it in and then says nothing.
+      const givenUpAfter = this.options?.pingTimeoutMs ?? (this.options?.connectTimeoutSec ?? 15) * 1000 + SILENCE_MS;
+      const { runId, pid } = await this.callRaw('ping', { outputs: this.outputs }, givenUpAfter) as { readonly runId?: string; readonly pid?: number };
+      if (runId !== undefined && pid !== undefined) line.run = { runId, pid };
     } catch (err) {
-      if (this.proc !== proc) {
-        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-      }
-      await this.close();
+      await this.leave(line);
       const suffix = this.stderrTail.trim() ? ` (${this.stderrTail.trim().slice(0, 300)})` : '';
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`${msg}${suffix}`);
     }
+    this.hasConnected = true;
+    for (const run of this.left.splice(0)) void this.endRun(run).catch(() => {});
   }
 
-  private async readStderrLoop(proc: ContainedProcessHandle): Promise<void> {
-    if (!proc.stderr) return;
-    const reader = proc.stderr.getReader();
+  private async endRun(run: LeftRun): Promise<AfterLoss> {
+    const { since, ...left } = run;
+    try {
+      return await this.callRaw('end_run', { ...left, seconds: (Date.now() - since) / 1_000 }) as AfterLoss;
+    } catch (err) {
+      this.left.push(run);
+      throw err;
+    }
+  }
+
+  /** Has a connection again after one was lost. */
+  private connect(): Promise<void> {
+    if (this.connecting) return this.connecting;
+    if (this.line || !this.hasConnected || this.closed) return Promise.resolve();
+    this.connecting = this.start().finally(() => { this.connecting = undefined; });
+    return this.connecting;
+  }
+
+  /** Ends the commands of a lost connection. */
+  private async endLeft({ run }: Line, requests: readonly number[], since: number): Promise<AfterLoss> {
+    const unknown = { unsure: [] };
+    if (!run || this.closed) return unknown;
+    const left = { ...run, requests, since };
+    try {
+      await this.connect();
+    } catch {
+      this.left.push(left);
+      return unknown;
+    }
+    return this.endRun(left).catch(() => unknown);
+  }
+
+  private async readStderrLoop(line: Line): Promise<void> {
+    if (!line.proc.stderr) return;
+    const reader = line.proc.stderr.getReader();
     const decoder = new TextDecoder();
     try {
-      while (!this.closed && this.proc === proc) {
+      while (!this.closed && this.line === line) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value) continue;
@@ -1244,35 +1185,40 @@ export class SshToolShimClient {
     }
   }
 
-  private async readLoop(proc: ContainedProcessHandle): Promise<void> {
-    if (!proc.stdout) return;
-    const reader = proc.stdout.getReader();
+  private async readLoop(line: Line): Promise<void> {
+    if (!line.proc.stdout) return;
+    const reader = line.proc.stdout.getReader();
     const decoder = new TextDecoder();
     // One answer that is too large ends its own call, and the connection goes on.
-    const buffer = new NdjsonLineBuffer((line) => {
-      if (line.answers !== undefined) {
-        this.takePending(line.answers)?.reject(new Error(`${tooLargeText(this.target.destination, line)} Ask it for less at once.`));
+    const buffer = new NdjsonLineBuffer((answer) => {
+      if (answer.answers !== undefined) {
+        this.takePending(answer.answers)?.reject(new Error(`${tooLargeText(this.target.destination, answer)} Ask it for less at once.`));
       }
     });
     const take = (message: unknown): void => this.take(message);
     try {
-      while (!this.closed && this.proc === proc) {
+      while (!this.closed && this.line === line) {
         const { value, done } = await reader.read();
         if (done) break;
-        for (const line of buffer.push(decoder.decode(value, { stream: true }))) {
-          const reading = readJsonLine(line, take);
+        line.lastHeardAt = Date.now();
+        for (const said of buffer.push(decoder.decode(value, { stream: true }))) {
+          const reading = readJsonLine(said, take);
           if (reading) await reading;
+          line.lastHeardAt = Date.now();
         }
       }
     } catch { /* stream closed */ } finally {
       try { reader.releaseLock(); } catch { /* ignore */ }
       const lastWords = this.stderrTail.trim().slice(0, 240);
       const detail = `SSH transport to "${this.target.destination}" disconnected${lastWords ? `: ${lastWords}` : ''}`;
-      for (const p of this.pending.values()) {
-        p.reject(new Error(detail));
+      if (this.line === line) this.line = undefined;
+      const calls = [...this.pending].filter(([, call]) => call.line === line);
+      const commands = calls.filter(([, call]) => call.isCommand);
+      if (commands.length > 0) line.afterLoss = this.endLeft(line, commands.map(([id]) => id), Math.min(...commands.map(([, { sentAt }]) => sentAt)));
+      for (const [id, call] of calls) {
+        this.pending.delete(id);
+        call.reject(new LostLineError(detail));
       }
-      this.pending.clear();
-      if (this.proc === proc) this.proc = undefined;
     }
   }
 
@@ -1296,6 +1242,8 @@ export class SshToolShimClient {
       const asked = this.takePending(id);
       if (error) asked?.reject(new Error(error.message ?? 'SSH remote tool error'));
       else asked?.resolve(result);
+    } else if (method === 'exec/chunk') {
+      this.passOn(params as { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string });
     } else if (typeof method === 'string') {
       const note: SshNotification = { method, params: params && typeof params === 'object' ? params as Record<string, unknown> : {} };
       for (const fn of [...this.notificationListeners]) {
@@ -1304,12 +1252,58 @@ export class SshToolShimClient {
     }
   }
 
-  private sendCancelBestEffort(requestId: number): void {
-    if (!this.proc?.stdin || this.closed) return;
+  /**
+   * Each listener gets its pieces one after the other. A slow one holds up only its own command: that one waits there
+   * once so much is under way, because nothing here would keep a program from writing faster than it is read.
+   */
+  private passOn({ requestId, stream, base64 }: { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string }): void {
+    const call = this.pending.get(requestId);
+    if (!call?.onOutput) return;
+    const { line, onOutput } = call;
+    const piece = Buffer.from(base64, 'base64');
+    call.passed = call.passed
+      .then(() => onOutput(piece, stream))
+      .catch(() => { /* the command goes on when its listener fails */ })
+      .then(() => {
+        call.taken += piece.length;
+        if (call.taken < TELLS_AFTER_BYTES) return;
+        try {
+          line.proc.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'exec/taken', params: { requestId, bytes: call.taken } })}\n`);
+        } catch { /* the connection is gone, and with it this command */ }
+        call.taken = 0;
+      });
+  }
+
+  /** Sends a call and says under which number. A command gets its output passed on, and its answer waits for its end. */
+  private send(
+    method: string,
+    params: Record<string, unknown>,
+    how: { readonly isCommand?: boolean; readonly onOutput?: RemoteOutputListener | undefined } = {},
+  ): { readonly id: number; readonly line: Line; readonly answer: Promise<unknown> } {
+    const { line } = this;
+    if (!line?.proc.stdin) throw new Error('SSH remote tool transport is not started.');
+    const id = this.nextId++;
+    const answer = new Promise<unknown>((resolve, reject) => {
+      const call: PendingCall = {
+        line,
+        // The listener has all of the output before the end is told
+        resolve: (result) => void call.passed.then(() => resolve(result)),
+        reject: (err) => void call.passed.then(() => reject(err)),
+        isCommand: how.isCommand ?? false,
+        sentAt: Date.now(),
+        onOutput: how.onOutput,
+        passed: Promise.resolve(),
+        taken: 0,
+      };
+      this.pending.set(id, call);
+    });
     try {
-      const cancelId = this.nextId++;
-      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: cancelId, method: 'cancel', params: { requestId } })}\n`);
-    } catch { /* ignore */ }
+      line.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    } catch (err) {
+      this.pending.delete(id);
+      throw err;
+    }
+    return { id, line, answer };
   }
 
   private async callRaw(
@@ -1318,53 +1312,89 @@ export class SshToolShimClient {
     timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    if (!this.proc?.stdin) throw new Error('SSH remote tool transport is not started.');
     if (signal?.aborted) {
       throw new Error(`SSH remote "${method}" aborted`);
     }
-    const effectiveTimeout = timeoutMs ?? this.options?.defaultCallTimeoutMs ?? 60_000;
-    const id = this.nextId++;
-    const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
-    return new Promise<unknown>((resolve, reject) => {
-      const cleanup = (): void => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-      };
-      const onAbort = (): void => {
-        if (this.pending.delete(id)) {
-          cleanup();
-          this.sendCancelBestEffort(id);
-          reject(new Error(`SSH remote "${method}" aborted`));
-        }
-      };
-      const timer = setTimeout(() => {
-        if (this.pending.delete(id)) {
-          cleanup();
-          this.sendCancelBestEffort(id);
-          reject(new Error(`SSH remote "${method}" timed out after ${effectiveTimeout}ms`));
-        }
-      }, effectiveTimeout);
-      unrefTimer(timer);
-      signal?.addEventListener('abort', onAbort, { once: true });
-      this.pending.set(id, {
-        resolve: (v) => { cleanup(); resolve(v); },
-        reject: (e) => { cleanup(); reject(e); },
-      });
+    const { id, answer } = this.send(method, params);
+    const giveUp = (why: string): void => {
+      this.pending.get(id)?.reject(new Error(`SSH remote "${method}" ${why}`));
+      this.pending.delete(id);
+    };
+    const onAbort = (): void => {
+      giveUp('aborted');
+      if (method !== 'read') return;
+      // A large file is read there for a while.
       try {
-        this.proc!.stdin!.write(payload);
-      } catch (err) {
-        this.pending.delete(id);
-        cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+        this.send('cancel', { requestId: id }).answer.catch(() => {});
+      } catch { /* the connection is gone, and with it the reading */ }
+    };
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => giveUp(`timed out after ${timeoutMs}ms`), timeoutMs);
+    unrefTimer(timer);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await answer;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
-  /** Authorize locally first, scrub env on exec/pty/mcp, honor AbortSignal cancellation, then dispatch over SSH stdio. */
+  /** Runs a command until it ends or `signal` stops it, for as long as the connection lives. */
+  private async runCommand(params: Record<string, unknown>, signal?: AbortSignal, onOutput?: RemoteOutputListener): Promise<RemoteCommandResult> {
+    const host = this.target.destination;
+    const { id, line, answer } = this.send('exec', { ...params, ...(onOutput ? { stream: true } : {}) }, { isCommand: true, onOutput });
+    let silence: ReturnType<typeof setInterval> | undefined;
+    const stop = (): void => {
+      const stoppedAt = Date.now();
+      try {
+        this.send('cancel', { requestId: id }).answer.catch(() => {});
+      } catch { /* the connection is gone, and with it this command */ }
+      silence = setInterval(() => {
+        if (this.pending.has(id) && Date.now() - Math.max(stoppedAt, line.lastHeardAt) > ANSWERS_A_STOP_WITHIN_MS) line.proc.kill('SIGKILL');
+      }, 1_000);
+      unrefTimer(silence);
+    };
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
+    try {
+      const result = readRemoteCommand(await answer as RemoteCommandAnswer);
+      if (!result.stopped) return result;
+      const { stillRuns, unsure = [] } = result;
+      const stopped = stillRuns ? `Stopped, but something it has started on ${host} could not be ended and still runs there.` : 'Stopped.';
+      throw new RemoteCommandError(
+        unsure.length > 0 ? `${stopped} ${unsureWords(unsure, host)}` : stopped,
+        stillRuns ? false : unsure.length > 0 ? undefined : true,
+        result.stdout,
+        result.stderr,
+      );
+    } catch (err) {
+      if (!(err instanceof LostLineError)) throw err;
+      const { ended, unsure = [] } = await line.afterLoss ?? {};
+      const hasEnded = ended && unsure.length > 0 ? undefined : ended;
+      const what = signal?.aborted ? 'Stopped, but the connection' : 'The connection';
+      const now = [
+        ended ? 'It has been ended there.'
+          : ended === false ? 'Something of it could not be ended and still runs there.'
+          : 'It could not be found out whether it still runs there.',
+        ...(unsure.length > 0 ? [unsureWords(unsure, host)] : []),
+      ].join(' ');
+      throw new RemoteCommandError(hasEnded && signal?.aborted ? 'Stopped.' : `${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
+    } finally {
+      clearInterval(silence);
+      signal?.removeEventListener('abort', stop);
+    }
+  }
+
+  /**
+   * Authorize locally first, scrub env on exec/pty/mcp, honor AbortSignal cancellation, then dispatch over SSH stdio.
+   * `exec` runs until it ends, unless it has a `timeoutMs`, and hands each piece of its own output to `onOutput`. A
+   * `RemoteCommandError` says what became of it when it was stopped or its connection was lost.
+   */
   async invokeTool(
     tool: SshToolMethod,
     params: Record<string, unknown>,
     signal?: AbortSignal,
+    onOutput?: RemoteOutputListener,
   ): Promise<unknown> {
     if (signal?.aborted) {
       throw new Error(`Remote SSH tool "${tool}" aborted`);
@@ -1386,45 +1416,50 @@ export class SshToolShimClient {
       (tool === 'exec' || tool === 'pty_open' || tool === 'mcp_spawn') && params['env'] && typeof params['env'] === 'object'
         ? { ...params, env: sanitizeRemoteEnv(params['env'] as Record<string, string | undefined>) }
         : params;
+    await this.connect();
+    if (signal?.aborted) {
+      throw new Error(`Remote SSH tool "${tool}" aborted`);
+    }
+    if (tool === 'exec') return await this.runCommand(safeParams, signal, onOutput);
     const callTimeout =
-      (tool === 'exec' || tool === 'pty_write' || tool === 'pty_read')
+      (tool === 'pty_write' || tool === 'pty_read')
       && typeof safeParams['timeoutMs'] === 'number'
       && Number.isFinite(safeParams['timeoutMs'])
-        ? Math.min(610_000, Math.max(5_000, safeParams['timeoutMs'] + 5_000))
+        ? Math.max(0, safeParams['timeoutMs']) + 5_000
         : undefined;
     return await this.callRaw(tool, safeParams, callTimeout, signal);
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    const proc = this.proc;
-    this.proc = undefined;
     for (const p of this.pending.values()) {
       p.reject(new Error('SSH remote tool transport closed'));
     }
     this.pending.clear();
-    if (proc) {
-      try { proc.stdin?.end?.(); } catch { /* ignore */ }
-      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-      if (proc.exited && typeof proc.exited.then === 'function') {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        let exitedCleanly = false;
-        try {
-          await Promise.race([
-            proc.exited.then(() => { exitedCleanly = true; }, () => { exitedCleanly = true; }),
-            new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, 1000);
-              unrefTimer(timer);
-            }),
-          ]);
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
-        }
-        if (!exitedCleanly) {
-          try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-        }
-      }
-    }
+    if (this.line) await this.leave(this.line);
+  }
+
+  /** Ends a connection. The program there first ends what it has started, and goes on with that when this one is gone. */
+  private async leave(line: Line): Promise<void> {
+    if (this.line === line) this.line = undefined;
+    const { proc, run } = line;
+    let hasExited = false;
+    const exits = proc.exited.then(() => { hasExited = true; }, () => { hasExited = true; });
+    const exitsSoon = async (): Promise<boolean> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([exits, new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 1000);
+        unrefTimer(timer);
+      })]);
+      clearTimeout(timer);
+      return hasExited;
+    };
+    try { if (run) proc.stdin?.write('{"method":"goodbye"}\n'); } catch { /* ignore */ }
+    try { proc.stdin?.end?.(); } catch { /* ignore */ }
+    if (run && await exitsSoon()) return;
+    try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+    if (await exitsSoon()) return;
+    try { proc.kill('SIGKILL'); } catch { /* ignore */ }
   }
 }
 
@@ -1458,17 +1493,19 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
   const overridden: string[] = [];
   const wrapTool = (
     name: string,
-    handler: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolRunOutput>,
+    handler: (input: Record<string, unknown>, signal: AbortSignal | undefined, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
+    differs: Partial<Pick<CoreToolDefinition, 'inputSchema' | 'description'>> = {},
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
     const wrapped: CoreToolDefinition = {
       ...existing,
-      description: `${existing.description} [SSH remote: ${sshClient.target.destination}]`,
+      ...differs,
+      description: `${differs.description ?? existing.description} [SSH remote: ${sshClient.target.destination}]`,
       execute: async (rawInput, ctx) => {
         const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
         try {
-          return await handler(input, ctx.signal);
+          return await handler(input, ctx.signal, ctx);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           return { ok: false, output: msg, error: msg };
@@ -1479,29 +1516,25 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     overridden.push(name);
   };
 
-  wrapTool('read', async (input, signal) => {
+  const readHere = registry.get('read');
+  const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination);
+  wrapTool('read', async (input, _signal, ctx) => {
     const path = String(input['path'] ?? '');
+    // What is attached to the conversation is on this computer.
+    if (readHere && path.startsWith(ATTACHMENT_PATH)) return readHere.execute(input, ctx);
     const numberIn = (...names: readonly string[]): number | undefined => {
       const value = names.map((name) => input[name]).find((one): one is number => typeof one === 'number' && one >= 1);
       return value === undefined ? undefined : Math.floor(value);
     };
     const startLine = numberIn('startLine', 'offset') ?? 1;
     const limit = numberIn('limit');
-    const asked: ReadInput = {
+    const shown = await readThere({
       path,
       startLine,
       startColumn: numberIn('startColumn'),
       endLine: numberIn('endLine') ?? (limit === undefined ? undefined : startLine + limit - 1),
-    };
-    if (typeof input['pages'] === 'string') return { ok: false, output: '', error: `Pages can't be read over SSH. Use startLine and endLine, or a command.` };
-    const range = rangeOf(asked);
-    const res = await sshClient.invokeTool('read', {
-      path, startLine: range.start, startColumn: range.column, endLine: range.end, maxChars: MAX_READ_OUTPUT_CHARS,
-    }, signal) as { lines?: unknown; totalLines?: unknown; isFolder?: unknown } | undefined;
-    const lines = Array.isArray(res?.lines) ? res.lines.map(String) : [];
-    const total = typeof res?.totalLines === 'number' && Number.isFinite(res.totalLines) ? res.totalLines : lines.length;
-    // An empty file has one empty line, as it does on this computer.
-    const shown = res?.isFolder ? showFolder(asked, { lines, total }) : showLines(asked, { lines, total: Math.max(1, total) });
+      pages: typeof input['pages'] === 'string' ? input['pages'] : undefined,
+    }, ctx);
     return shown.ok ? { ...shown, summary: `${shown.summary ?? path} over SSH` } : shown;
   });
 
@@ -1565,27 +1598,40 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
   });
 
   wrapTool('exec', async (input, signal) => {
-    const command = String(input['command'] ?? '');
     const cwd = typeof input['cwd'] === 'string' && input['cwd'].trim() ? input['cwd'] : '.';
-    const timeoutMs = typeof input['timeoutMs'] === 'number' && Number.isFinite(input['timeoutMs']) && input['timeoutMs'] > 0
-      ? input['timeoutMs']
-      : 60_000;
-    const res = await sshClient.invokeTool('exec', {
-      command,
-      cwd,
-      timeoutMs,
-      maxOutputBytes: DEFAULT_SSH_EXEC_MAX_OUTPUT_BYTES,
-    }, signal) as { stdout?: string; stderr?: string; exitCode?: number; truncated?: boolean };
-    const stdout = typeof res?.stdout === 'string' ? res.stdout : '';
-    const stderr = typeof res?.stderr === 'string' ? res.stderr : '';
-    const exitCode = typeof res?.exitCode === 'number' ? res.exitCode : 0;
-    const combined = [stdout, stderr ? `[stderr]\n${stderr}` : ''].filter(Boolean).join('\n');
+    const timeoutMs = typeof input['timeoutMs'] === 'number' ? input['timeoutMs'] : undefined;
+    const asText = ({ stdout, stderr }: Pick<RemoteCommandResult, 'stdout' | 'stderr'>): string =>
+      [stdout, stderr ? `[stderr]\n${stderr}` : ''].filter(Boolean).join('\n');
+    let result: RemoteCommandResult;
+    try {
+      result = await sshClient.invokeTool('exec', {
+        command: String(input['command'] ?? ''),
+        cwd,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        maxOutputBytes: MAX_EXEC_OUTPUT_BYTES,
+      }, signal) as RemoteCommandResult;
+    } catch (err) {
+      if (!(err instanceof RemoteCommandError)) throw err;
+      return { ok: false, output: asText(err), error: err.message, summary: signal?.aborted ? 'cancelled' : 'connection lost' };
+    }
+    const { exitCode, signal: endedBy, timedOut, stillRuns, unsure = [] } = result;
+    const how = timedOut ? `ended after its ${timeoutMs} ms` : endedBy ? `ended by ${endedBy}` : `exit ${exitCode ?? 'unknown'}`;
+    const isDone = exitCode === 0 && !timedOut;
     return {
-      ok: exitCode === 0,
-      output: combined || `(exit ${exitCode})`,
-      summary: `exit ${exitCode}${res?.truncated ? ' (truncated)' : ''} over SSH`,
-      ...(exitCode !== 0 ? { error: `Remote command exited with status ${exitCode}` } : {}),
+      ok: isDone,
+      output: asText(result) || `(${how})`,
+      summary: `${how} over SSH`,
+      ...(isDone ? {} : {
+        error: `${timedOut
+          ? `It was ended because it took longer than timeoutMs (${timeoutMs}). Without timeoutMs it runs until it is done.`
+          : endedBy ? `The remote command was ended by ${endedBy}.` : `Remote command exited with status ${exitCode}`
+        }${stillRuns ? ' Something it has started could not be ended and still runs there.' : ''}${
+          unsure.length > 0 ? ` ${unsureWords(unsure, sshClient.target.destination)}` : ''}`,
+      }),
     };
+  }, {
+    inputSchema: remoteExecInput,
+    description: 'Execute a shell command in the workspace. It runs until it is done, however long that takes, unless it is stopped.',
   });
 
   wrapTool('glob', async (input, signal) => {

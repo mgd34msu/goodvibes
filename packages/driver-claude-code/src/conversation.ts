@@ -136,6 +136,8 @@ export interface ClaudeConversationSetup {
    * the conversation does not have it: what is listed there GoodVibes takes up again by itself.
    */
   readonly stoppedWork: Map<string, readonly DriverBackgroundWork[]>;
+  /** How to end the programs that only stay to say what a reply has cost. */
+  readonly staying: Set<() => Promise<void>>;
   /** Keeps a limit Claude reports; the answer is all that is known of them now. */
   readonly noteLimit: (info: Frame) => DriverUsageLimits | undefined;
 }
@@ -160,6 +162,8 @@ interface Running {
   hasSpent: boolean;
   /** What the conversation had cost before, while it is not known and nothing is known to be added to it. */
   reopened: ReopenedTotal | undefined;
+  /** Set while a reply has ended whose cost is not known before that. */
+  costComes: Promise<void> | undefined;
   /** `/clear` has begun a new conversation, and most versions count its cost from zero. */
   mayCountFromZero: boolean;
   version: string | undefined;
@@ -527,6 +531,7 @@ export class ClaudeConversation implements DriverSession {
       isInitSeen: false,
       hasSpent: false,
       reopened: undefined,
+      costComes: undefined,
       mayCountFromZero: false,
       version: undefined,
       startedWith: setting.model,
@@ -702,7 +707,7 @@ export class ClaudeConversation implements DriverSession {
     let failure: Error | undefined;
     try {
       for await (const message of claude.query) {
-        if (this.closed || running.abort.signal.aborted) break;
+        if (running.abort.signal.aborted) break;
         const frame = asPlainRecord(message);
         if (!frame) continue;
         if (frame['type'] === 'result' && running.mustCheckServers && this.turn?.running === running) {
@@ -722,27 +727,47 @@ export class ClaudeConversation implements DriverSession {
       if (running.isStoppedByUser) this.setup.stoppedWork.set(this.sessionId, [...this.stoppedWork, ...running.work.list]);
       else this.lostWork = [...this.lostWork, ...running.work.list];
     }
-    running.abort.abort();
-    running.settleReady(false);
-    const { claude } = running;
-    claude?.close();
-    const gone = async (): Promise<void> => {
-      if (!claude) return;
-      this.endingPrograms.add(claude.child);
-      await stopChildGracefully(claude.child, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
-      this.endingPrograms.delete(claude.child);
-    };
-    const all: Promise<void> = Promise.all([this.ending, gone()]).then(() => {
+    const all: Promise<void> = Promise.all([this.ending, this.close(running)]).then(() => {
       if (this.ending === all) this.ending = null;
     });
     this.ending = all;
     return all;
   }
 
+  private async close(running: Running): Promise<void> {
+    running.abort.abort();
+    running.settleReady(false);
+    const { claude } = running;
+    if (!claude) return;
+    claude.close();
+    this.endingPrograms.add(claude.child);
+    await stopChildGracefully(claude.child, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
+    this.endingPrograms.delete(claude.child);
+  }
+
   /** Ends the program; the conversation goes on with a new one. */
   private recycle(running: Running): void {
     if (this.running === running) this.running = null;
     void this.end(running);
+  }
+
+  /**
+   * Ends a program that is in no turn. One that has yet to say what a reply has cost stays until it has,
+   * and nobody waits for it: it writes nothing more, so a new one may take the conversation meanwhile.
+   */
+  private letGo(running: Running): void {
+    const { costComes } = running;
+    if (!costComes || this.hasWork(running)) {
+      this.recycle(running);
+      return;
+    }
+    if (this.running === running) this.running = null;
+    const { staying } = this.setup;
+    const end = async (): Promise<void> => {
+      if (staying.delete(end)) await this.close(running);
+    };
+    staying.add(end);
+    void costComes.then(end);
   }
 
   /** Does not let the programs that are ending finish what they do before that. */
@@ -1012,7 +1037,7 @@ export class ClaudeConversation implements DriverSession {
     const isStartedOtherwise = suggests !== undefined && suggests !== running.suggests;
     if ((isStartedOtherwise && !this.hasWork(running)) || await this.hasMissedMessages(running)) {
       // Work of its own would end with it.
-      if (this.running === running && !this.hasWork(running)) this.recycle(running);
+      if (this.running === running && !this.hasWork(running)) this.letGo(running);
       return;
     }
     // Claude goes on planning after its plan was shown. A mode other than that is one its own settings chose.
@@ -1392,7 +1417,11 @@ export class ClaudeConversation implements DriverSession {
     const { reopened } = running;
     running.reopened = undefined;
     if (isFromZero) return replyCost(total);
-    if (reopened) return reopened.costOf(frame, total, known);
+    if (reopened) {
+      const cost = reopened.costOf(frame, total, known);
+      if (cost.isAwaited) running.costComes = reopened.isAnswered.then(() => { running.costComes = undefined; });
+      return cost;
+    }
     return replyCost(known === undefined || isLess ? undefined : total - known);
   }
 
@@ -1934,7 +1963,11 @@ export class ClaudeConversation implements DriverSession {
     const { stopping, running } = turn;
     if (!stopping) return;
     clearTimeout(stopping.timer);
-    if (running && this.running === running) this.recycle(running);
+    if (running && this.running === running) {
+      // A message it has not read yet would be answered after all.
+      if (turn.pendingSteers.size > 0) this.recycle(running);
+      else this.letGo(running);
+    }
     while (this.ending) await this.ending;
     this.settle(turn, this.stoppedResult(turn, stopping));
   }
@@ -2009,14 +2042,16 @@ export class ClaudeConversation implements DriverSession {
   /** Changes the running program; one that cannot be changed is replaced, unless it works on something of its own. */
   private async switchOver(running: Running, change: (claude: ClaudeQuery) => Promise<void>): Promise<void> {
     let isDone = false;
+    let answers = false;
     if (running.isReady && running.claude) {
-      await answeredWithin(SWITCH_TIMEOUT_MS, change(running.claude).then(() => { isDone = true; }));
+      answers = await answeredWithin(SWITCH_TIMEOUT_MS, change(running.claude).then(() => { isDone = true; }));
     }
     if (isDone || this.running !== running) return;
     if (this.hasWork(running)) {
       throw new Error('Claude Code has to start again for this change of the model or its options, and that would end what it still does or has planned in the background. Wait until that is done or press Stop, and then send the message again. You can also go back to the model and options you had.');
     }
-    this.recycle(running);
+    if (answers) this.letGo(running);
+    else this.recycle(running);
   }
 
   async setTitle(title: string): Promise<void> {
@@ -2059,7 +2094,7 @@ export class ClaudeConversation implements DriverSession {
     if (!headId && !isStart) return false;
     // Claude goes back only as it opens the conversation, so the next message starts it again there.
     if (this.ownReply) this.dropOwnReply(this.ownReply);
-    if (this.running) this.recycle(this.running);
+    if (this.running) this.letGo(this.running);
     if (this.ending) await this.ending;
     const { env, session } = this.setup;
     await undoRemovedNotes({ env, cwd: session.cwd, sessionId: this.claudeSessionId, headId: this.resumeAt, cursorId: headId ?? null })
@@ -2092,7 +2127,8 @@ export class ClaudeConversation implements DriverSession {
           : new Error(`Claude Code session "${this.sessionId}" stopped`));
       }
       this.running = null;
-      if (running) void this.end(running);
+      if (running && turn?.running === running) void this.end(running);
+      else if (running) this.letGo(running);
       while (this.ending) await this.ending;
     })();
     return this.closing;

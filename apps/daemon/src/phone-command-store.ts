@@ -30,7 +30,13 @@ interface PhoneCommandRow {
   updated_at_ms: number;
 }
 
-const DEFAULT_TIMEOUT_ERROR = 'Phone command timed out waiting for device result';
+export const NO_PHONE_ANSWER = 'No answer came from the phone in time.';
+
+/** Said to a phone whose answer comes when there is one already, or when nobody waits for it any more. */
+export const lateAnswerLine = (status: PhoneCommandStatus): string => (status === 'expired'
+  ? 'The agent no longer waits for this answer.'
+  : 'The agent has an answer to this already.');
+
 const MAX_RETAINED_TERMINAL_ROWS = 256;
 
 function normalizeStatus(raw: string): PhoneCommandStatus {
@@ -108,7 +114,7 @@ export class PhoneCommandStore {
              updated_at_ms = ?
          WHERE status = 'pending' AND expires_at_ms <= ?`,
       )
-      .run(DEFAULT_TIMEOUT_ERROR, nowMs, nowMs).changes;
+      .run(NO_PHONE_ANSWER, nowMs, nowMs).changes;
 
     // Bound terminal history so long-lived daemons do not grow unboundedly
     this.db
@@ -237,7 +243,7 @@ export class PhoneCommandStore {
     return rows.map(rowToStoredCommand);
   }
 
-  markExpired(commandId: string, nowMs: number = this.now(), error: string = DEFAULT_TIMEOUT_ERROR): boolean {
+  markExpired(commandId: string, nowMs: number = this.now(), error: string = NO_PHONE_ANSWER): boolean {
     const changes = this.db
       .query(
         `UPDATE daemon_phone_commands
@@ -280,9 +286,7 @@ export class PhoneCommandStore {
     }
 
     if (existing.status !== 'pending') {
-      throw new Error(
-        `Phone command "${input.commandId}" is already ${existing.status} and cannot be overwritten`,
-      );
+      throw new Error(lateAnswerLine(normalizeStatus(existing.status)));
     }
 
     const nextStatus: PhoneCommandStatus = input.ok ? 'completed' : 'failed';
@@ -302,9 +306,7 @@ export class PhoneCommandStore {
       )
       .run(nextStatus, resultJson, errorText, input.completedAt, input.commandId, existing.device_id).changes;
     if (updated === 0) {
-      throw new Error(
-        `Phone command "${input.commandId}" is no longer pending and cannot be overwritten`,
-      );
+      throw new Error(lateAnswerLine('completed'));
     }
 
     this.pruneExpired(input.completedAt);

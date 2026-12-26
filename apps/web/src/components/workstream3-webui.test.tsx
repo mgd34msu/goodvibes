@@ -123,7 +123,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     const html = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." onNotify={noop} />,
     );
-    expect(html).toContain('Define DAG Workflow');
+    expect(html).toContain('New Workflow');
     expect(html).toContain('Add Step');
     expect(html).toContain('approval');
     expect(html).toContain('Step 1');
@@ -132,7 +132,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     const hooksHtml = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." initialTab="hooks" onNotify={noop} />,
     );
-    expect(hooksHtml).toContain('Hook runner type');
+    expect(hooksHtml).toContain('How it decides');
     expect(hooksHtml).toContain('Rule (pattern)');
     expect(hooksHtml).toContain('Command');
     expect(hooksHtml).toContain('HTTP');
@@ -140,8 +140,8 @@ describe('WebUI workstream 3 controls & helpers', () => {
     const triggersHtml = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." initialTab="triggers" onNotify={noop} />,
     );
-    expect(triggersHtml).toContain('Register Trigger Action Grant');
-    expect(triggersHtml).toContain('Action Grants');
+    expect(triggersHtml).toContain('New Command for Triggers');
+    expect(triggersHtml).toContain('Commands for Triggers');
 
     const schedHtml = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." initialTab="schedules" onNotify={noop} />,

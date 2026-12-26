@@ -88,6 +88,7 @@ function purchaseView(purchase: Purchase | undefined): View {
       id: action.method,
       label: action.label,
       isDanger: action.isDanger,
+      decides: true,
       run: (visit) => visit.act(action),
     })),
   };
@@ -131,7 +132,7 @@ export function leavePurchases(tui: TuiSessionState, actions: Actions, screen: P
 }
 
 export function handlePurchaseKey(tui: TuiSessionState, actions: Actions, screen: PurchaseScreen, ev: ModalKeyEvent, nav: ModalNav): void {
-  if (pressOnPage(screen, shownView(screen), new PurchaseVisit(tui, actions, screen), ev, nav)) actions.renderNow();
+  if (pressOnPage(screen, () => shownView(screen), new PurchaseVisit(tui, actions, screen), ev, nav)) actions.renderNow();
 }
 
 export function clickPurchase(tui: TuiSessionState, actions: Actions, screen: PurchaseScreen, hitId: string): void {

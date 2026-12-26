@@ -197,7 +197,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(authorizePrincipalRpc(userEditor, 'session.create').ok).toBe(true);
     expect(authorizePrincipalRpc(userEditor, 'secrets.set').ok).toBe(false);
     expect(authorizePrincipalRpc(userAdmin, 'secrets.set').ok).toBe(true);
-    expect(authorizePrincipalRpc(userAdmin, 'custom.ownerOnly', { authPolicy: { access: 'owner-only', peerAllowed: false, sessionScoped: 'forbidden', stepUp: 'never' } }).ok).toBe(false);
+    expect(authorizePrincipalRpc(userAdmin, 'custom.ownerOnly', { authPolicy: { access: 'owner-only', peerAllowed: false, sessionScoped: 'forbidden' } }).ok).toBe(false);
 
     // Snapshot & Event sanitization: zero host paths, zero approvals/previews, strict workspace filtering
     const fakeSnap = {
@@ -367,7 +367,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     });
     expect(missingPassResp.status).toBe(403);
 
-    // Redeem participate share with valid passcode -> receives HttpOnly SameSite=Strict gv_session cookie
+    // Redeem participate share with valid passcode -> receives an HttpOnly SameSite=Strict cookie, beside the browser's own
     const redeemPartResp = await fetch(`${daemon.url}/api/share/redeem`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: daemon.url },
@@ -375,8 +375,9 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     });
     expect(redeemPartResp.status).toBe(200);
     const partSetCookies = redeemPartResp.headers.getSetCookie();
-    expect(partSetCookies.some((c) => c.includes('gv_session=') && c.includes('HttpOnly') && c.includes('SameSite=Strict'))).toBe(true);
-    const partCookie = extractCookieValue(partSetCookies, 'gv_session');
+    expect(partSetCookies.some((c) => c.includes('gv_share=') && c.includes('HttpOnly') && c.includes('SameSite=Strict'))).toBe(true);
+    expect(partSetCookies.some((c) => c.includes('gv_session='))).toBe(false);
+    const partCookie = extractCookieValue(partSetCookies, 'gv_share');
     expect(partCookie).toBeTruthy();
 
     // Redeem view-only share
@@ -386,11 +387,11 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       body: JSON.stringify({ token: viewShareResult.token }),
     });
     expect(redeemViewResp.status).toBe(200);
-    const viewCookie = extractCookieValue(redeemViewResp.headers.getSetCookie(), 'gv_session');
+    const viewCookie = extractCookieValue(redeemViewResp.headers.getSetCookie(), 'gv_share');
     expect(viewCookie).toBeTruthy();
 
-    const viewHeaders = { cookie: `gv_session=${viewCookie}`, origin: daemon.url };
-    const partHeaders = { cookie: `gv_session=${partCookie}`, origin: daemon.url };
+    const viewHeaders = { cookie: `gv_share=${viewCookie}`, 'x-gv-share': '1', origin: daemon.url };
+    const partHeaders = { cookie: `gv_share=${partCookie}`, 'x-gv-share': '1', origin: daemon.url };
 
     // View guest can read bound session & room, but CANNOT access other session, postMessage, settings, pty, or /mcp
     expect((await callRpc(daemon.url, viewHeaders, 'session.detail', { sessionId })).status).toBe(200);

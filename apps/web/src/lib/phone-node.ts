@@ -10,6 +10,7 @@ import {
   safeRemoveLocalStorage,
   safeSetLocalStorage,
 } from './safe-browser.ts';
+import { isPasskeyMissing, unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 export type DeviceCapabilityId = 'camera' | 'screen' | 'location' | 'clipboard' | 'notify';
 export type DeviceGrantDecision = 'ask' | 'allow' | 'deny';
@@ -82,10 +83,38 @@ export interface PhoneNodeWorkOutcome {
   readonly deduplicated: boolean;
   readonly result?: unknown;
   readonly error?: string | undefined;
+  /** This device did it or tried to. False when it was not allowed, or its time was over. */
+  readonly wasTried?: boolean | undefined;
 }
 
 export type PhoneNodeDispatchEventType = 'phone.command' | 'node.dispatch';
 export type PhoneNodeResultRpcMethod = 'phone.commandResult' | 'device.commandResult';
+
+/** What this device has for the agent and only sends when the person presses, because the passkey is needed for it. */
+export interface UnsentPhoneAnswer {
+  readonly workId: string;
+  readonly capability: DeviceCapabilityId;
+  /** After that the agent doesn't wait for it any more. */
+  readonly expiresAtMs?: number | undefined;
+  readonly method: PhoneNodeResultRpcMethod;
+  readonly result: {
+    readonly commandId: string;
+    readonly ok: boolean;
+    readonly output?: unknown;
+    readonly error?: string | undefined;
+    readonly deviceId: string;
+  };
+}
+
+const WANTED_FROM_PHONE: Readonly<Record<DeviceCapabilityId, string>> = {
+  camera: 'for a picture from its camera',
+  screen: 'for a picture of its screen',
+  location: 'for its location',
+  clipboard: 'for what was copied on it last',
+  notify: 'to show a notification',
+};
+
+export const askedOfPhone = (capability: DeviceCapabilityId): string => `The agent asked this phone ${WANTED_FROM_PHONE[capability]}.`;
 
 export interface PhoneNodeDispatchCommand {
   readonly eventType: PhoneNodeDispatchEventType;
@@ -840,13 +869,23 @@ export function parseDispatchEnvelope(rawEnvelope: unknown): {
   };
 }
 
+interface ExecutedWork {
+  readonly status: ExecutedWorkStatus;
+  readonly result?: unknown;
+  readonly error?: string | undefined;
+  readonly wasTried?: boolean | undefined;
+}
+
+const resultKey = (workId: string): string => `phone_cmd_res_${workId}`;
+
 /**
  * Idempotent phone-node capability runner with persisted executed-work markers,
  * per-capability DeviceGrants enforcement, real daemon dispatch subscription,
  * and bounded operator activity log.
  */
 export class PhoneNodeExecutor {
-  private readonly executed = new Map<string, { readonly status: ExecutedWorkStatus; readonly result?: unknown; readonly error?: string | undefined }>();
+  private readonly executed = new Map<string, ExecutedWork>();
+  private readonly unsent = new Map<string, UnsentPhoneAnswer>();
   private readonly activity: PhoneNodeActivity[] = [];
   private readonly listeners = new Set<() => void>();
   private readonly hostScope: string | null;
@@ -870,7 +909,7 @@ export class PhoneNodeExecutor {
       : loadDeviceGrants(this.hostScope);
     const effectiveSeed = seedMarkers ?? loadExecutedWorkMarkers(this.hostScope);
     for (const [id, status] of effectiveSeed.slice(-MAX_EXECUTED_MARKERS)) {
-      this.executed.set(id, { status });
+      this.executed.set(id, { status, wasTried: status === 'completed' });
     }
   }
 
@@ -955,13 +994,47 @@ export class PhoneNodeExecutor {
     return result;
   }
 
-  private recordExecuted(
-    workId: string,
-    record: { readonly status: ExecutedWorkStatus; readonly result?: unknown; readonly error?: string | undefined },
-  ): void {
+  /** What waits for a press to be sent, the oldest first. */
+  getUnsentAnswers(): readonly UnsentPhoneAnswer[] {
+    return [...this.unsent.values()];
+  }
+
+  /** Asks for the passkey. The answer stays here when the person closes that question. */
+  async sendAnswer(client: PhoneNodeDispatchClient, workId: string): Promise<void> {
+    const answer = this.unsent.get(workId);
+    if (!answer) return;
+    await client.call(answer.method, answer.result, resultKey(workId));
+    this.unsent.delete(workId);
+    this.notifyListeners();
+  }
+
+  /** Tells the agent that it doesn't get the answer. Where even that needs the passkey, it hears from the service that none came. */
+  async dropAnswer(client: PhoneNodeDispatchClient, workId: string): Promise<void> {
+    const answer = this.unsent.get(workId);
+    if (!answer) return;
+    const error = "The person at the phone didn't send the answer.";
+    this.unsent.delete(workId);
+    this.recordExecuted(workId, { status: 'failed', error, wasTried: false });
+    this.recordActivity({ at: this.nowFn(), workId, capability: answer.capability, ok: false, detail: 'You did not send the answer.' });
+    const { commandId, deviceId } = answer.result;
+    await unwrapStepUpRawClient(client).call(answer.method, { commandId, ok: false, error, deviceId }, resultKey(workId)).catch(() => {});
+  }
+
+  /** The agent doesn't wait for these any more. */
+  forgetOverdueAnswers(): void {
+    const now = this.nowFn();
+    for (const { workId, capability, expiresAtMs } of this.getUnsentAnswers()) {
+      if (expiresAtMs === undefined || now < expiresAtMs) continue;
+      this.unsent.delete(workId);
+      this.recordActivity({ at: now, workId, capability, ok: false, detail: 'The answer was not sent in time.' });
+    }
+  }
+
+  private recordExecuted(workId: string, record: ExecutedWork): void {
     const retainedResult = record.result !== undefined ? this.compactRetainedResult(record.result) : undefined;
-    const retainedEntry: { readonly status: ExecutedWorkStatus; readonly result?: unknown; readonly error?: string | undefined } = {
+    const retainedEntry: ExecutedWork = {
       status: record.status,
+      wasTried: record.wasTried,
       ...(retainedResult !== undefined ? { result: retainedResult } : {}),
       ...(record.error !== undefined ? { error: record.error } : {}),
     };
@@ -1003,6 +1076,7 @@ export class PhoneNodeExecutor {
         workId: item.workId,
         status: existing.status,
         deduplicated: true,
+        wasTried: existing.wasTried,
         ...(existing.result !== undefined ? { result: existing.result } : {}),
         ...(existing.error
           ? { error: existing.error }
@@ -1086,7 +1160,7 @@ export class PhoneNodeExecutor {
       } else {
         throw new Error(`Unsupported device capability "${String(item.capability)}"`);
       }
-      this.recordExecuted(item.workId, { status: 'completed', result });
+      this.recordExecuted(item.workId, { status: 'completed', result, wasTried: true });
       this.recordActivity({
         at: this.nowFn(),
         workId: item.workId,
@@ -1094,10 +1168,10 @@ export class PhoneNodeExecutor {
         ok: true,
         detail: `${item.capability} capability executed`,
       });
-      return { workId: item.workId, status: 'completed', deduplicated: false, result };
+      return { workId: item.workId, status: 'completed', deduplicated: false, result, wasTried: true };
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
-      this.recordExecuted(item.workId, { status: 'failed', error });
+      this.recordExecuted(item.workId, { status: 'failed', error, wasTried: true });
       this.recordActivity({
         at: this.nowFn(),
         workId: item.workId,
@@ -1105,7 +1179,7 @@ export class PhoneNodeExecutor {
         ok: false,
         detail: error,
       });
-      return { workId: item.workId, status: 'failed', deduplicated: false, error };
+      return { workId: item.workId, status: 'failed', deduplicated: false, error, wasTried: true };
     }
   }
 
@@ -1141,9 +1215,10 @@ export class PhoneNodeExecutor {
       }
     }
 
-    if (inFlight.has(parsed.workId)) {
+    if (inFlight.has(parsed.workId) || this.unsent.has(parsed.workId)) {
       return Promise.resolve(false);
     }
+    const quiet = unwrapStepUpRawClient(client);
 
     const rpcMethod: PhoneNodeResultRpcMethod = opts?.resultRpcMethod
       ?? (parsed.eventType === 'node.dispatch' ? 'device.commandResult' : 'phone.commandResult');
@@ -1151,15 +1226,10 @@ export class PhoneNodeExecutor {
     if (!isDeviceCapabilityId(parsed.rawCapability)) {
       const error = `Unsupported phone-node capability "${String(parsed.rawCapability)}"`;
       inFlight.add(parsed.workId);
-      return client.call(
+      return quiet.call(
         rpcMethod,
-        {
-          commandId: parsed.workId,
-          ok: false,
-          error,
-          ...(localNodeId ? { deviceId: localNodeId } : {}),
-        },
-        `phone_cmd_res_${parsed.workId}`,
+        { commandId: parsed.workId, ok: false, error, deviceId: localNodeId },
+        resultKey(parsed.workId),
       ).then(
         () => true,
         () => false,
@@ -1179,6 +1249,7 @@ export class PhoneNodeExecutor {
 
     inFlight.add(command.workId);
     return (async (): Promise<boolean> => {
+      let isAllowedByPress = false;
       try {
         const outcome = await this.executeWork(
           {
@@ -1187,7 +1258,10 @@ export class PhoneNodeExecutor {
             ...(command.params ? { params: command.params } : {}),
             ...(command.expiresAtMs !== undefined ? { expiresAtMs: command.expiresAtMs } : {}),
           },
-          opts?.confirmAsk ? (cap) => opts.confirmAsk!(cap, command) : undefined,
+          opts?.confirmAsk ? async (cap) => {
+            isAllowedByPress = await opts.confirmAsk!(cap, command);
+            return isAllowedByPress;
+          } : undefined,
           {
             ...(opts?.requireConsentOnDispatch ? { forceAsk: true } : {}),
             isCancelled: isDetached,
@@ -1204,17 +1278,30 @@ export class PhoneNodeExecutor {
         if (isDetached()) {
           return false;
         }
-        await client.call(
-          rpcMethod,
-          {
-            commandId: outcome.workId,
-            ok: outcome.status === 'completed',
-            ...(outcome.result !== undefined ? { output: outcome.result } : {}),
-            ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-            ...(localNodeId ? { deviceId: localNodeId } : {}),
-          },
-          `phone_cmd_res_${outcome.workId}`,
-        );
+        const isDone = outcome.status === 'completed';
+        const result: UnsentPhoneAnswer['result'] = {
+          commandId: outcome.workId,
+          ok: isDone,
+          ...(outcome.result !== undefined ? { output: outcome.result } : {}),
+          ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+          deviceId: localNodeId,
+        };
+        // Browsers let nobody share the screen without a press.
+        const wasPressed = isAllowedByPress || (command.capability === 'screen' && isDone && !outcome.deduplicated);
+        try {
+          await (wasPressed ? client : quiet).call(rpcMethod, result, resultKey(outcome.workId));
+        } catch (err) {
+          if (!outcome.wasTried || !isPasskeyMissing(err)) throw err;
+          this.unsent.set(command.workId, {
+            workId: command.workId,
+            capability: command.capability,
+            expiresAtMs: command.expiresAtMs,
+            method: rpcMethod,
+            result,
+          });
+          this.notifyListeners();
+          return false;
+        }
         return true;
       } catch (err) {
         const errorObj = err instanceof Error ? err : new Error(String(err));

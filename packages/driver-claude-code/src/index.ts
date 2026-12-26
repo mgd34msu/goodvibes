@@ -130,6 +130,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
   private readonly slowServers = new SlowMcpServers();
   private readonly toldAboutServers = new Set<string>();
   private readonly stoppedWork = new Map<string, readonly DriverBackgroundWork[]>();
+  private readonly staying = new Set<() => Promise<void>>();
   private readonly authFlows: ClaudeAuthFlowManager;
   private signedInUntil = 0;
   private readonly signInCheck = new SharedQuestion((signal) => this.askWhetherSignedIn(signal));
@@ -220,8 +221,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       method: opts?.method,
       claudeConfigDir: this.options.configDir,
       remote: opts?.remote,
-      stopSessions: opts?.stopSessions,
+      stopSessions: async () => {
+        await opts?.stopSessions?.();
+        await this.endStaying();
+      },
     });
+  }
+
+  private async endStaying(): Promise<void> {
+    await Promise.all([...this.staying].map((end) => end()));
   }
 
   getAuthFlow(flowId: string): DriverAuthFlowSnapshot | undefined {
@@ -246,6 +254,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     this.lastLimits = [];
     this.forgetSignedIn();
     await opts?.stopSessions?.();
+    await this.endStaying();
     try {
       return await logoutClaudeAuth({
         binaryPath: this.options.binaryPath,
@@ -261,6 +270,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
 
   dispose(): void {
     this.forgetSignedIn();
+    void this.endStaying();
     void this.authFlows.dispose();
   }
 
@@ -376,6 +386,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       slowServers: this.slowServers,
       toldAboutServers: this.toldAboutServers,
       stoppedWork: this.stoppedWork,
+      staying: this.staying,
       noteLimit: (info) => this.noteLimit(info),
     });
   }

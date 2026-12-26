@@ -24,6 +24,9 @@ export const LIVE_DELTA_COALESCE_INTERVAL_MS = 16;
 export const LIVE_DELTA_COALESCE_MAX_CHARS = 256;
 export const DURABLE_DELTA_FLUSH_INTERVAL_MS = 50;
 export const DURABLE_DELTA_FLUSH_MAX_CHARS = 512;
+const DURABLE_DELTA_FLUSH_SHARE = 16;
+/** With each piece the whole message is written, about 16 ms for a million characters. This keeps that to a thirtieth of the time. */
+const DURABLE_CHARS_PER_PAUSE_MS = 2_000;
 
 const MAX_TRACKED_DELTA_STREAMS = 1000;
 const MAX_CLIENT_LIVE_RANGES = 256;
@@ -109,8 +112,9 @@ export interface CoalescerCallbacks {
  * Coordinates two-tier streaming delta coalescing for `EventSink`:
  * 1. Ephemeral live fanout (`seq: 0`): immediate zero-TTFT flush on the first token
  *    of a stream, then 16ms / 256-char micro-coalescing to cut WS frame overhead.
- * 2. Durable SQLite persistence (`seq > 0`): 50ms / 512-char batching with full text
- *    preserved in SQLite for reconnect/gap replay.
+ * 2. Durable SQLite persistence (`seq > 0`): 50ms / 512-char batching (a sixteenth of the text so far when
+ *    that is more) with full text preserved in SQLite for reconnect/gap replay. Texts of over 100,000 characters
+ *    are written at longer intervals, the longer the text, and not whenever something of another session is.
  */
 export class StreamingDeltaCoalescer {
   private readonly pendingLive = new Map<string, PendingStreamingDelta>();
@@ -120,6 +124,8 @@ export class StreamingDeltaCoalescer {
   private readonly liveDeliveredEnd = new Map<string, number>();
   private liveFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private durableFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The sessions with a very long text that waits to be stored. */
+  private readonly longFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   emit(
     event: StreamingDeltaEvent,
@@ -219,8 +225,31 @@ export class StreamingDeltaCoalescer {
       }
     }
 
+    const flush = (): void => {
+      try {
+        callbacks.onDurableFlushDue();
+      } catch {
+        // Retain pendingDurable on transient SQLite errors; next boundary/timer will retry
+      }
+    };
+    // Text and thinking stand in one row.
+    const written = nextEnd + (this.deltaOffsets.get(otherKey) ?? 0);
+    const pauseMs = written / DURABLE_CHARS_PER_PAUSE_MS;
+    if (pauseMs > DURABLE_DELTA_FLUSH_INTERVAL_MS) {
+      if (this.longFlushTimers.has(resolvedSessionId)) return;
+      const timer = setTimeout(() => {
+        this.longFlushTimers.delete(resolvedSessionId);
+        flush();
+      }, pauseMs);
+      this.longFlushTimers.set(resolvedSessionId, timer);
+      unrefTimer(timer);
+      return;
+    }
     const currentDurable = this.pendingDurable.get(key);
-    if (currentDurable && currentDurable.delta.length >= DURABLE_DELTA_FLUSH_MAX_CHARS) {
+    if (
+      currentDurable
+      && currentDurable.delta.length >= Math.max(DURABLE_DELTA_FLUSH_MAX_CHARS, written / DURABLE_DELTA_FLUSH_SHARE)
+    ) {
       callbacks.onDurableFlushDue();
       return;
     }
@@ -228,11 +257,7 @@ export class StreamingDeltaCoalescer {
     if (!this.durableFlushTimer) {
       this.durableFlushTimer = setTimeout(() => {
         this.durableFlushTimer = null;
-        try {
-          callbacks.onDurableFlushDue();
-        } catch {
-          // Retain pendingDurable on transient SQLite errors; next boundary/timer will retry
-        }
+        flush();
       }, DURABLE_DELTA_FLUSH_INTERVAL_MS);
       unrefTimer(this.durableFlushTimer);
     }
@@ -261,7 +286,8 @@ export class StreamingDeltaCoalescer {
     return emitted;
   }
 
-  collectDurableBatch(): {
+  /** All that waits to be stored; with `sessionIds` without the very long texts of other sessions. */
+  collectDurableBatch(sessionIds?: ReadonlyArray<string | undefined>): {
     readonly keys: readonly string[];
     readonly entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId: string; readonly at: number }>;
   } {
@@ -274,7 +300,9 @@ export class StreamingDeltaCoalescer {
     }
     const keys: string[] = [];
     const entries: Array<{ readonly event: SessionEvent; readonly sessionId: string; readonly at: number }> = [];
+    for (const id of this.longFlushTimers.keys()) if (!sessionIds || sessionIds.includes(id)) this.clearLongTimer(id);
     for (const [key, item] of this.pendingDurable.entries()) {
+      if (this.longFlushTimers.has(item.sessionId)) continue;
       keys.push(key);
       if (!item.delta) continue;
       entries.push({
@@ -302,6 +330,13 @@ export class StreamingDeltaCoalescer {
     return { keys, entries };
   }
 
+  /** What a very long reply has more than is stored of it, when that is only text. */
+  unstoredText(sessionId: string, turnId: string, assistantMessageId: string): string | undefined {
+    if (!this.longFlushTimers.has(sessionId)) return undefined;
+    if (this.pendingDurable.has(makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.thinking_delta'))) return undefined;
+    return this.pendingDurable.get(makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.delta'))?.delta;
+  }
+
   deleteDurableKeys(keys: readonly string[]): void {
     for (const key of keys) {
       this.pendingDurable.delete(key);
@@ -319,7 +354,13 @@ export class StreamingDeltaCoalescer {
     ) ?? 0;
   }
 
+  private clearLongTimer(sessionId: string): void {
+    clearTimeout(this.longFlushTimers.get(sessionId));
+    this.longFlushTimers.delete(sessionId);
+  }
+
   clearTurn(sessionId: string, turnId: string, assistantMessageId: string): void {
+    this.clearLongTimer(sessionId);
     const textKey = makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.delta');
     const thinkKey = makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.thinking_delta');
     for (const key of [textKey, thinkKey]) {
@@ -332,6 +373,7 @@ export class StreamingDeltaCoalescer {
   }
 
   purgeSession(sessionId: string): void {
+    this.clearLongTimer(sessionId);
     const prefix = `${sessionId}\0`;
     for (const key of [...this.pendingLive.keys()]) {
       if (key.startsWith(prefix)) this.pendingLive.delete(key);
@@ -359,6 +401,7 @@ export class StreamingDeltaCoalescer {
       clearTimeout(this.durableFlushTimer);
       this.durableFlushTimer = null;
     }
+    for (const id of this.longFlushTimers.keys()) this.clearLongTimer(id);
   }
 }
 

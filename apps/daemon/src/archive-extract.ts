@@ -212,17 +212,21 @@ function parsePaxRecords(payload: Uint8Array): PaxHeaderOverrides {
   return overrides;
 }
 
-/** The size of what is in a gzip file, as its last four bytes state it; they leave out whole times 4 GiB. */
+/** The size of what is in a gzip file of `size` bytes, as its last four bytes state it; they leave out whole times 4 GiB. */
+export function unpackedSizeIn(lastFour: Buffer, size: number): number {
+  let unpacked = lastFour.readUInt32LE(0);
+  // A release never becomes much bigger by being packed.
+  while (unpacked < size * 0.9) unpacked += 2 ** 32;
+  return unpacked;
+}
+
 export function unpackedSize(archivePath: string): number {
   const file = openSync(archivePath, 'r');
   try {
     const { size } = fstatSync(file);
     const end = Buffer.alloc(4);
     readSync(file, end, 0, 4, Math.max(0, size - 4));
-    let unpacked = end.readUInt32LE(0);
-    // A release never becomes much bigger by being packed.
-    while (unpacked < size * 0.9) unpacked += 2 ** 32;
-    return unpacked;
+    return unpackedSizeIn(end, size);
   } finally {
     closeSync(file);
   }

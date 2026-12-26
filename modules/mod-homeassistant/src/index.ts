@@ -56,6 +56,14 @@ export interface HomeAssistantClientOptions {
 
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+/** Nobody entered where Home Assistant is, or the token for it. */
+class NotConfiguredError extends Error {
+  constructor() {
+    super('Home Assistant URL and token are not configured');
+    this.name = 'NotConfiguredError';
+  }
+}
+
 /** For an action that Home Assistant takes long over. */
 export interface ActionWait {
   /** Ends the waiting. What was begun goes on in Home Assistant. */
@@ -339,6 +347,14 @@ function assertSafeHaEntityId(val: string): string {
   return val;
 }
 
+/** Why Home Assistant refused a request, in its own words where it gives some. */
+async function refusalOf(resp: Response): Promise<Error> {
+  const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
+  return new Error(resp.status === 401
+    ? 'Home Assistant does not accept the access token. Enter a new one.'
+    : `Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
+}
+
 /** What the rooms template gives: each room's name with the entity_ids in it. */
 const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
 
@@ -491,7 +507,7 @@ export class HomeAssistantClient {
       || ((domain === 'homeassistant' || INDIRECT_HA_ENTITY_DOMAINS.has(domain)) && (service === 'reload' || service.startsWith('reload_')))
     ) {
       throw new Error(
-        `Refused dangerous Home Assistant service "${key}": RCE, Supervisor, backup, reload, and core lifecycle services are blocked unless explicitly allowlisted`,
+        `Refused dangerous Home Assistant service "${key}": actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked`,
       );
     }
     const isPhysicalSecurityCall =
@@ -687,7 +703,7 @@ export class HomeAssistantClient {
         rawToken = await this.lookupFirstEnvAsync(tokenKeys, 'token');
       }
     }
-    if (!rawUrl || !rawToken) throw new Error('Home Assistant URL and token are not configured');
+    if (!rawUrl || !rawToken) throw new NotConfiguredError();
     return {
       baseUrl: this.baseUrl ?? validateHaBaseUrl(rawUrl),
       token: validateResolvedHaToken(rawToken),
@@ -780,8 +796,7 @@ export class HomeAssistantClient {
           headers: { authorization: `Bearer ${token}` },
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant states failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_STATES_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -811,8 +826,7 @@ export class HomeAssistantClient {
           throw new Error('reading them takes an access token of a Home Assistant administrator');
         }
         if (!resp.ok) {
-          const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
-          throw new Error(`Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
+          throw await refusalOf(resp);
         }
         const json = roomsIn(await readBoundedTextStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response'));
         this.assertRequestActive(signal, gen);
@@ -839,8 +853,7 @@ export class HomeAssistantClient {
           return null;
         }
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant state ${safeEntityId} failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -863,8 +876,7 @@ export class HomeAssistantClient {
           headers: { authorization: `Bearer ${token}` },
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant services failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -950,6 +962,7 @@ export class HomeAssistantClient {
           },
         }, signal, gen);
         if (!resp.ok) {
+          if (resp.status === 401) throw await refusalOf(resp);
           const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
           const why = `HTTP ${resp.status}${said ? `: ${said}` : ''}`;
           if (IN_BETWEEN_STATUS.has(resp.status)) throw openEnd(why, wasThere || resp.status === 504 || resp.status === 524);
@@ -1071,7 +1084,7 @@ export function createHomeAssistantModule(
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Inspect smart-home entity states and call Home Assistant services',
-      capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
+      capabilities: ['ha.configure', 'ha.states', 'ha.rooms', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
     },
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
@@ -1132,11 +1145,26 @@ export function createHomeAssistantModule(
       ctx.registerRpc({
         method: 'ha.states',
         riskClass: 'admin',
-        description: 'List Home Assistant entity states',
+        description: 'List Home Assistant entity states, and tell whether its address and token were entered at all',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           const sid = assertOwnerSession('ha.states', p?.sessionId);
-          return { states: await activeClient().listStates(sid) };
+          try {
+            return { states: await activeClient().listStates(sid), isConfigured: true };
+          } catch (err) {
+            if (err instanceof NotConfiguredError) return { states: [], isConfigured: false };
+            throw err;
+          }
+        },
+      });
+      ctx.registerRpc({
+        method: 'ha.rooms',
+        riskClass: 'admin',
+        description: 'Tell which room each Home Assistant entity is in, which takes the token of an administrator there',
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
+        handler: async (p) => {
+          const sid = assertOwnerSession('ha.rooms', p?.sessionId);
+          return { rooms: Object.fromEntries(await activeClient().listRooms(sid)) };
         },
       });
       ctx.registerRpc({

@@ -4,7 +4,9 @@ import {
   hasBrowserWindow,
   resolveFetchImpl,
 } from './mobile-adapter.ts';
+import { fromService, NotReachedError } from './not-reached.ts';
 import { deriveHttpBaseUrl, getRouteKey, type ClientRoute } from './routes.ts';
+import { shareHeaders } from './share-sign-in.ts';
 import { measureUtf8Bytes } from './wire-compact.ts';
 import {
   buildRelativeSsePath,
@@ -20,6 +22,20 @@ import {
 function buildSseUrl(ctx: ClientTransportContext): string {
   const base = ctx.resolveCurrentHttpBaseUrl();
   return `${base}${buildRelativeSsePath(ctx.options, ctx.state.cursor)}`;
+}
+
+/** Said by GoodVibes while it stops, or by a proxy in front of it when it isn't there. */
+const AWAY_STATUS: ReadonlySet<number> = new Set([502, 503, 504]);
+
+/** Why there is no stream. While GoodVibes gets ready to start, it says itself what it is doing. */
+async function whyNoStream(res: Response): Promise<Error> {
+  if (!AWAY_STATUS.has(res.status)) {
+    await res.body?.cancel().catch(() => {});
+    return new Error(`SSE connection failed (${res.status})`);
+  }
+  const said: unknown = await res.json().catch(() => undefined);
+  const isStarting = typeof said === 'object' && said !== null && 'code' in said && said.code === 'STARTING';
+  return isStarting && 'message' in said && typeof said.message === 'string' ? new Error(said.message) : new NotReachedError();
 }
 
 export async function dialSseRoute(
@@ -43,6 +59,7 @@ export async function dialSseRoute(
   signal.addEventListener('abort', onOuterAbort, { once: true });
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',
+    ...shareHeaders(ctx.options, base),
   };
   const routeToken = ctx.getTokenForRoute(route);
   if (routeToken) {
@@ -52,12 +69,12 @@ export async function dialSseRoute(
     headers['Last-Event-ID'] = String(ctx.state.cursor);
   }
   try {
-    const res = await fetchFn(sseTargetUrl, {
+    const res = await fromService(fetchFn(sseTargetUrl, {
       method: 'GET',
       headers,
       ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
       signal: abort.signal,
-    });
+    }), abort.signal);
     signal.removeEventListener('abort', onOuterAbort);
     if (signal.aborted) {
       await res.body?.cancel().catch(() => {});
@@ -65,9 +82,9 @@ export async function dialSseRoute(
       throw new Error('Aborted');
     }
     if (!res.ok || !res.body) {
-      await res.body?.cancel().catch(() => {});
+      const why = await whyNoStream(res);
       abort.abort();
-      throw new Error(`SSE connection failed (${res.status})`);
+      throw why;
     }
     return { response: res, abort };
   } catch (err) {
@@ -121,6 +138,7 @@ export async function connectSse(
   ctx.sseAbort = abort;
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',
+    ...shareHeaders(ctx.options, ctx.resolveCurrentHttpBaseUrl()),
   };
   const routeToken = ctx.getTokenForRoute(streamRoute);
   if (routeToken) {
@@ -132,21 +150,21 @@ export async function connectSse(
 
   let res: Response;
   try {
-    res = await fetchFn(sseTargetUrl, {
+    res = await fromService(fetchFn(sseTargetUrl, {
       method: 'GET',
       headers,
       ...(hasBrowserWindow() && transportLabel !== 'relay' ? { credentials: 'include' as RequestCredentials } : {}),
       signal: abort.signal,
-    });
+    }), abort.signal);
     if (ctx.closed || ctx.disposed || ctx.connectGen !== startGen || ctx.sseAbort !== abort) {
       await res.body?.cancel().catch(() => {});
       try { abort.abort(); } catch { /* ignore */ }
       throw new Error('SSE connection aborted');
     }
     if (!res.ok || !res.body) {
-      await res.body?.cancel().catch(() => {});
+      const why = await whyNoStream(res);
       try { abort.abort(); } catch { /* ignore */ }
-      throw new Error(`SSE connection failed (${res.status})`);
+      throw why;
     }
   } catch (err) {
     const wasCurrent = ctx.sseAbort === abort;

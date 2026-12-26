@@ -4,7 +4,7 @@ import { WRITING_STOPPED } from '@goodvibes/contracts/recordings';
 import { discardDesktopDictation, stopWritingDesktopDictation, writeDownDesktopDictation } from '../lib/desktop-actions.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { callUntilAnswered } from '../lib/voice/recording.ts';
+import { Attention } from '../lib/voice/recording.ts';
 import type { KeptDictation } from './useChatVoice.ts';
 
 /** Most are written down before anybody could read that. */
@@ -67,11 +67,15 @@ function KeptDictationRow({ one, client, language, onText, onNotify, onDesktopCh
     else await client?.call('voice.recordings.discard', { recordingId: id });
   };
   const use = async (): Promise<void> => {
-    const text = isInDesktop
-      ? await writeDownDesktopDictation(id, language)
-      : client ? (await callUntilAnswered<{ readonly text: string }>(client, 'voice.transcribe', { recordingId: id, language })).text : '';
+    let text = '';
+    if (isInDesktop) {
+      text = await writeDownDesktopDictation(id, language);
+    } else if (client) {
+      const attention = new Attention(client, true);
+      text = await attention.writeDown({ recordingId: id, language }).finally(attention.end);
+    }
     if (text.trim()) onText(text.trim());
-    else onNotify('No speech detected', 'info');
+    else onNotify('No speech was heard', 'info');
     await discard();
   };
   const stop = async (): Promise<void> => {

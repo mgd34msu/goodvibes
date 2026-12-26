@@ -7,6 +7,7 @@ import { LostAnswerError, type GoodVibesClient } from '@goodvibes/client-runtime
 import { LONGEST_PART_MS, PART_MAY_END_MS, joinSpoken, type RecordingPiece } from '@goodvibes/contracts/recordings';
 import { isRpcNotFound } from '../rpc-helpers.ts';
 import { blobAsBase64 } from '../safe-browser.ts';
+import { StepUpCancelledError, isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } from '../step-up-rpc.ts';
 import { selectSupportedAudioMimeType } from './wake-settings.ts';
 
 /** So often the browser hands over what it has recorded. */
@@ -24,6 +25,17 @@ const REMEMBERED_MS = 10_000;
 /** Speech has pauses in this time. What sounds the same all through it is a fan or an engine. */
 const STEADY_MS = 3_000;
 
+/** Waits for the connection, however long it is gone. */
+const untilConnected = (client: GoodVibesClient): Promise<void> => new Promise((resolve) => {
+  const look = (): void => {
+    if (client.getState().connection !== 'connected') return;
+    drop();
+    resolve();
+  };
+  const drop = client.subscribeState(look);
+  look();
+});
+
 /** Makes a call until it is answered, however long the connection is gone. Who calls shows that it goes on. */
 export async function callUntilAnswered<T>(client: GoodVibesClient, method: string, params: object): Promise<T> {
   for (;;) {
@@ -31,15 +43,30 @@ export async function callUntilAnswered<T>(client: GoodVibesClient, method: stri
       return await client.call<T>(method, params, { isRepeatable: true, isShown: true });
     } catch (err) {
       if (!(err instanceof LostAnswerError)) throw err;
-      await new Promise<void>((resolve) => {
-        const look = (): void => {
-          if (client.getState().connection !== 'connected') return;
-          drop();
-          resolve();
-        };
-        const drop = client.subscribeState(look);
-        look();
-      });
+      await untilConnected(client);
+    }
+  }
+}
+
+/** Whether somebody has just pressed something, and can be asked for the passkey. Not any more once the line was lost. */
+export class Attention {
+  private isThere: boolean;
+  /** Nobody is waited for any longer. */
+  readonly end: () => void;
+
+  constructor(private readonly client: GoodVibesClient, hasPressed: boolean) {
+    this.isThere = hasPressed && client.getState().connection === 'connected';
+    this.end = client.subscribeState(({ connection }) => { if (connection !== 'connected') this.isThere = false; });
+  }
+
+  /** Has sound written down. Where the passkey is needed and nobody can be asked, a recording stays with the service. */
+  async writeDown(params: { readonly recordingId: string; readonly language: string } | { readonly audioBase64: string; readonly mimeType: string; readonly language: string }): Promise<string> {
+    try {
+      return (await callUntilAnswered<{ readonly text?: string }>(unwrapStepUpRawClient(this.client), 'voice.transcribe', params)).text ?? '';
+    } catch (err) {
+      if (!isStepUpRequiredError(err)) throw err;
+      if (!this.isThere) throw new StepUpCancelledError();
+      return (await this.client.call<{ readonly text?: string }>('voice.transcribe', params, { isShown: true })).text ?? '';
     }
   }
 }
@@ -179,22 +206,35 @@ export class SentRecording {
     }
   }
 
-  /** What was said, once the recording is over. The service keeps the sound until `drop`. */
-  async text(): Promise<string> {
-    await this.sent;
-    if (this.isKept) {
-      if (!this.isAnythingSent) return '';
-      const { text } = await callUntilAnswered<{ readonly text: string }>(this.client, 'voice.transcribe', { recordingId: this.id, language: this.language });
-      return text.trim();
+  /**
+   * What was said, once the recording is over. The service keeps the sound until `drop`.
+   * @param hasPressed the person has just ended it
+   */
+  async text(hasPressed: boolean): Promise<string> {
+    const attention = new Attention(this.client, hasPressed);
+    try {
+      await this.sent;
+      if (this.isKept) {
+        if (!this.isAnythingSent) return '';
+        try {
+          return (await attention.writeDown({ recordingId: this.id, language: this.language })).trim();
+        } catch (err) {
+          // Without the passkey the service hasn't heard yet that nothing more comes
+          if (isStepUpCancelledError(err)) void untilConnected(this.client).then(() => this.leave());
+          throw err;
+        }
+      }
+      if (this.isOff) return '';
+      const texts: string[] = [];
+      for (const { pieces, mimeType } of this.parts) {
+        if (pieces.length === 0) continue;
+        const audioBase64 = await blobAsBase64(new Blob(pieces), 'The recording');
+        texts.push(await attention.writeDown({ audioBase64, mimeType, language: this.language }));
+      }
+      return joinSpoken(texts);
+    } finally {
+      attention.end();
     }
-    if (this.isOff) return '';
-    const texts: string[] = [];
-    for (const { pieces, mimeType } of this.parts) {
-      if (pieces.length === 0) continue;
-      const audioBase64 = await blobAsBase64(new Blob(pieces), 'The recording');
-      texts.push((await callUntilAnswered<{ readonly text?: string }>(this.client, 'voice.transcribe', { audioBase64, mimeType, language: this.language })).text ?? '');
-    }
-    return joinSpoken(texts);
   }
 
   /** The text has got where it belongs. */
@@ -202,7 +242,7 @@ export class SentRecording {
     if (this.isKept && this.isAnythingSent) void callUntilAnswered(this.client, 'voice.recordings.discard', { recordingId: this.id }).catch(() => {});
   }
 
-  /** The page closes. Without this the service waits a while for it to come back. */
+  /** Nothing more comes from this page. Without this the service waits a while for it. */
   leave(): void {
     if (this.isKept && this.isAnythingSent) void this.client.call('voice.recordings.stop', { recordingId: this.id }).catch(() => {});
   }

@@ -1,3 +1,4 @@
+import { whyNotLoaded } from '@goodvibes/client-runtime';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
 import {
   extractPluginPanelsFromList,
@@ -181,7 +182,7 @@ export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
       .call<Record<string, unknown>>('plugins.status', {})
       .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}))
       .catch((err: unknown) => {
-        problem = failure(err, 'The plugins could not be read');
+        problem = failure(whyNotLoaded(err), 'The plugins could not be loaded');
         return null;
       }),
     loadBundleSummaries(tui),
@@ -423,6 +424,7 @@ function handleTrustChoiceKey(
   nav: ModalNav,
 ): void {
   if (nav === 'choose' || ev.name === 'return' || ev.name === 'enter') {
+    tui.onePress.spend();
     setTrust(tui, actions, wm, choice);
     return;
   }
@@ -470,6 +472,7 @@ function handlePluginListKey(
     const pending = wm.confirmAction;
     if (ev.name === 'return' || ev.name === 'enter' || (!ev.ctrl && !ev.alt && ev.char?.toLowerCase() === 'y')) {
       wm.confirmAction = undefined;
+      tui.onePress.spend();
       const hostGen = tui.hostGen;
       wm.statusNotice = `Unloading "${sanitizeDisplayText(pending.pluginId)}"…`;
       actions.renderNow();
@@ -548,7 +551,7 @@ function handlePluginListKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-        wm.statusNotice = sanitizeDisplayText(failure(err, 'Reload failed'));
+        wm.statusNotice = sanitizeDisplayText(failure(whyNotLoaded(err), 'The plugins could not be loaded again'));
         actions.renderNow();
       });
     return;

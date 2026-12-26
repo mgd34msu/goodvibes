@@ -31,7 +31,7 @@ export function whyRequestFailed(err: unknown, method = 'GET'): string {
   return `${said.replace(/\.$/, '')}. The change can have been made there all the same. Sync the calendar to see it.`;
 }
 
-/** What the status of an answer means for a sync.`whatNow` says what the person can do when it is a refusal. */
+/** What the status of an answer means for a sync. `whatNow` says what the person can do when it is a refusal. */
 export function refusedSync(who: string, status: number, whatNow: string): CalendarSyncError {
   if (status === 401 || status === 403) return new CalendarSyncError('refused', `${who} does not accept the sign-in (HTTP ${status}). ${whatNow}`);
   if (status === 404 || status === 410) return new CalendarSyncError('refused', `${who} says that this calendar does not exist (HTTP ${status}). ${whatNow}`);

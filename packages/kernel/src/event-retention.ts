@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace, ensurePrivateDir, writeFileAtomic } from '@goodvibes/sandbox';
+import { storedEvent } from './stored-events.ts';
 
 export const DEFAULT_EVENT_RETENTION_MAX_EVENTS = 25_000;
 export const MIN_EVENT_RETENTION_MAX_EVENTS = 1_000;
@@ -203,11 +204,11 @@ function collectSecretValues(opts?: EventRetentionPassOptions): readonly string[
   return deduped.size > 0 ? [...deduped] : undefined;
 }
 
-function formatRedactedArchiveLine(row: EventArchiveRow, secretValues?: readonly string[]): string {
+function formatRedactedArchiveLine(db: Database, row: EventArchiveRow, secretValues?: readonly string[]): string {
   const redactionCtx = secretValues && secretValues.length > 0 ? { secretValues } : {};
   let parsedEvent: unknown;
   try {
-    parsedEvent = redactValue(JSON.parse(row.payload_json) as unknown, 'local', redactionCtx);
+    parsedEvent = redactValue(storedEvent(db, row.payload_json), 'local', redactionCtx);
   } catch {
     parsedEvent = redactLocalText(row.payload_json, secretValues);
   }
@@ -324,7 +325,7 @@ export function runEventRetentionPass(
     const targetDir = resolveContainedArchiveDir(opts.dataDir, policy.archiveDir);
     ensurePrivateDir(targetDir);
     const secretValues = collectSecretValues(opts);
-    const jsonl = `${candidates.map((row) => formatRedactedArchiveLine(row, secretValues)).join('\n')}\n`;
+    const jsonl = `${candidates.map((row) => formatRedactedArchiveLine(db, row, secretValues)).join('\n')}\n`;
     const compressed = Bun.gzipSync(Buffer.from(jsonl, 'utf8'));
     const filename = `events-${minSeq}-${maxDeletedSeq}-${nowMs}-${randomUUID().slice(0, 8)}.jsonl.gz`;
     archiveFile = assertWithinWorkspace(targetDir, join(targetDir, filename));

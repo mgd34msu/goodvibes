@@ -328,6 +328,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
         openInBrowser: () => {},
         lendTerminal: () => () => {},
         refreshGitDirty: () => {},
+        followCommits: () => {},
         refreshAutonomyFallback: () => {},
         resyncActiveSession: () => {},
         setThemeId: () => {},
@@ -386,7 +387,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
       expect(shown).not.toContain('pass-99');
       expect(tui.composer.getDisplayText()).toBe('hi there');
 
-      handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'enter' });
+      handleTerminalEvent(tui, actions, { kind: 'key', name: 'enter' });
       await Promise.resolve();
       await Promise.resolve();
       expect(client.calls).toHaveLength(1);
@@ -412,7 +413,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
       // The agent still waits when the service did not take the answer, so the request stays, with what was typed.
       refusal = 'the service is busy';
       for (const name of ['escape', 'enter']) {
-        handleTuiSecretPromptInput(tui, actions, { kind: 'key', name });
+        handleTerminalEvent(tui, actions, { kind: 'key', name });
         await Promise.resolve();
         await Promise.resolve();
         expect(getSecretPromptRow(tui)?.text).toContain(refusal);
@@ -421,7 +422,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
       refusal = undefined;
       client.calls.length = 1;
 
-      handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'escape' });
+      handleTerminalEvent(tui, actions, { kind: 'key', name: 'escape' });
       await Promise.resolve();
       await Promise.resolve();
       expect(client.calls).toHaveLength(2);
@@ -535,6 +536,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
         openInBrowser: () => {},
         lendTerminal: () => () => {},
         refreshGitDirty: () => {},
+        followCommits: () => {},
         refreshAutonomyFallback: () => {},
         resyncActiveSession: () => {},
         setThemeId: () => {},

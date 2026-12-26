@@ -5054,8 +5054,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         return { body: capturedBody, headers: capturedHeaders };
       };
 
-      // Effort-typed models: Claude 4.7, 4.8, 5.x send output_config.effort and omit thinking + interleaved-thinking
+      // From Claude 4.6 on the thinking level goes along as an effort, and thinking comes back with its text
       for (const effortModel of [
+        'anthropic/claude-opus-4-6',
         'anthropic/claude-opus-4-7',
         'anthropic/claude-opus-4-8',
         'anthropic/claude-opus-5',
@@ -5065,7 +5066,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       ]) {
         const res = await captureAnthropicRequest(effortModel, 'high');
         expect(res.body['output_config']).toEqual({ effort: 'high' });
-        expect(res.body['thinking']).toBeUndefined();
+        expect(res.body['thinking']).toEqual({ type: 'adaptive', display: 'summarized' });
         expect(res.headers['anthropic-beta'] ?? '').not.toContain('interleaved-thinking-2025-05-14');
       }
 
@@ -5122,6 +5123,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         maxTokens: 128_000,
         thinkingBudget: 0,
         outputEffort: 'max',
+        isAdaptive: true,
       });
       expect(resolveAnthropicReasoningParams('anthropic-vertex/claude-3-5-sonnet-v2@20241022', 'high')).toEqual({
         mode: 'none',

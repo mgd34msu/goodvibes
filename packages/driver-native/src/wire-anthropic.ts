@@ -295,8 +295,11 @@ export function mergeAnthropicBetaHeader(headers: Record<string, string>, betaTo
   headers['anthropic-beta'] = [...tokens].join(',');
 }
 
+/** From Opus and Sonnet 4.6 on, Claude decides itself how much to think, from the thinking level. */
 const ANTHROPIC_EFFORT_MODEL_RE =
-  /^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[7-9]|[1-9]\d)|[5-9](?:-|$))/;
+  /^claude-(?:mythos-preview|(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[6-9]|[1-9]\d)|[5-9]))(?:-|$)/;
+/** Of those, the ones that think only when a request says so. The later ones think without being told. */
+const THINKS_WHEN_ASKED_RE = /^claude-(?:opus|sonnet|haiku)-4-/;
 const ANTHROPIC_PRE_37_MODEL_RE =
   /^claude(?:$|-(?:3-5(?:$|-)|3-(?:opus|sonnet|haiku)(?:$|-)|2(?:$|-)|v\d+(?:$|-)|instant(?:$|-)))/;
 
@@ -320,10 +323,13 @@ export function resolveAnthropicReasoningParams(
   readonly maxTokens: number;
   readonly thinkingBudget: number;
   readonly outputEffort?: Exclude<ReasoningEffort, 'none'> | undefined;
+  /** Whether the request asks for thinking. Its text comes only when asked for, too: most models leave it empty. */
+  readonly isAdaptive?: boolean | undefined;
 } {
   const modelName = stripProviderPrefix(model, options?.customProviderIds);
   const modelOutputCap = options?.maxOutputTokens ?? documentedMaxOutput(model);
-  const mode = classifyAnthropicReasoningMode(normalizedAnthropicCapKey(modelName));
+  const modelKey = normalizedAnthropicCapKey(modelName);
+  const mode = classifyAnthropicReasoningMode(modelKey);
   const requestedMaxTokens = options?.maxTokensOverride !== undefined
     ? Math.max(1, Math.floor(options.maxTokensOverride))
     : modelOutputCap;
@@ -338,7 +344,9 @@ export function resolveAnthropicReasoningParams(
   const outputEffort = mode === 'effort' && reasoningEffort && reasoningEffort !== 'none'
     ? reasoningEffort
     : undefined;
-  return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}) };
+  const isAdaptive = outputEffort !== undefined
+    || (mode === 'effort' && reasoningEffort === undefined && !THINKS_WHEN_ASKED_RE.test(modelKey));
+  return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}), ...(isAdaptive ? { isAdaptive } : {}) };
 }
 
 function anthropicPart(part: WirePart): Record<string, unknown> {
@@ -501,7 +509,7 @@ async function askAnthropic(
   }
 
   const modelName = stripProviderPrefix(model, cacheOpts?.customProviderIds);
-  const { maxTokens, thinkingBudget, outputEffort } = resolveAnthropicReasoningParams(model, reasoningEffort, {
+  const { maxTokens, thinkingBudget, outputEffort, isAdaptive } = resolveAnthropicReasoningParams(model, reasoningEffort, {
     maxTokensOverride: cacheOpts?.maxTokensOverride,
     customProviderIds: cacheOpts?.customProviderIds,
     maxOutputTokens: cacheOpts?.maxOutputTokens,
@@ -561,6 +569,7 @@ async function askAnthropic(
     ...(placement.body.system ? { system: placement.body.system } : {}),
     messages: placement.body.messages,
     ...(placement.body.tools && placement.body.tools.length > 0 ? { tools: placement.body.tools } : {}),
+    ...(isAdaptive ? { thinking: { type: 'adaptive', display: 'summarized' } } : {}),
     ...(thinkingBudget > 0 ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
     ...(outputEffort ? { output_config: { effort: outputEffort } } : {}),
   };

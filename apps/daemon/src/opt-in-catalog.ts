@@ -489,6 +489,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly db: Database;
   /** Does one write of a very long text, so that nothing else waits for the disk because of it. */
   readonly writeLarge?: ((write: () => void) => void) | undefined;
+  /** Does many writes, one small piece of `writes` after the other. */
+  readonly writeInSteps?: ((writes: Iterator<void>) => Promise<void>) | undefined;
   readonly dataDir?: string | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -1296,6 +1298,7 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        writeInSteps: deps.writeInSteps,
       }));
     }),
     entry('mod-calendar', async () => {

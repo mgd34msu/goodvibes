@@ -537,6 +537,7 @@ export function populateOptInCatalog(deps: {
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
     writeLarge: (write) => sink.writeLarge(write),
+    writeInSteps: (writes) => sink.writeInSteps(writes),
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),

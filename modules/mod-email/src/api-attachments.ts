@@ -1,6 +1,7 @@
 /** Finds mails in Gmail and Outlook, what they have attached, and the files themselves. */
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import type { GmailMessagePart } from './gmail.ts';
+import { readFile, readFileInJson } from './large-answers.ts';
 import { readMailContent, type MailPart, type WrittenText } from './mail-content.ts';
 import { MAX_LIST_BYTES } from './mail-text.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
@@ -15,8 +16,8 @@ export type AccountRequest = (url: string, signal?: AbortSignal, method?: 'DELET
 export interface MailApi {
   /** A short answer; undefined when there is nothing at this address. */
   readonly json: (url: string) => Promise<unknown>;
-  /** An answer of any size. */
-  readonly bytes: (url: string) => Promise<Buffer | undefined>;
+  /** A file of any size, which is the answer or, in Gmail, stands in it as `data`. */
+  readonly file: (url: string, standsIn: 'answer' | 'data') => Promise<Buffer | undefined>;
 }
 
 export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, signal?: AbortSignal): MailApi {
@@ -32,9 +33,9 @@ export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, s
       const resp = await ask(url);
       return resp && readBoundedJsonStrict(resp, MAX_LIST_BYTES, `${service} attachments`);
     },
-    bytes: async (url) => {
+    file: async (url, standsIn) => {
       const resp = await ask(url);
-      return resp && Buffer.from(await resp.arrayBuffer());
+      return resp && (standsIn === 'data' ? readFileInJson(resp, service) : readFile(resp, service));
     },
   };
 }
@@ -91,16 +92,13 @@ export async function fetchGmailFile(api: MailApi, place: Extract<AttachmentPlac
   const payload = await gmailParts(api, place.mail, partFields());
   const part = payload && findPart(payload, place.part);
   if (!part) return undefined;
-  let data: string | undefined;
   if (part.body?.attachmentId) {
-    const answer = await api.bytes(buildContainedUrl(`${gmailMailUrl(place.mail, '')}/attachments/`, part.body.attachmentId, '', 'Gmail attachmentId'));
-    data = answer && (JSON.parse(answer.toString('utf8')) as GmailMessagePart['body'])?.data;
-  } else {
-    // What is in a small part comes with the mail.
-    const answer = await api.bytes(gmailMailUrl(place.mail, '?format=full&fields=payload'));
-    const mail = answer && (JSON.parse(answer.toString('utf8')) as { readonly payload?: GmailMessagePart });
-    data = mail?.payload && findPart(mail.payload, place.part)?.body?.data;
+    return api.file(buildContainedUrl(`${gmailMailUrl(place.mail, '')}/attachments/`, part.body.attachmentId, '', 'Gmail attachmentId'), 'data');
   }
+  // What is in a small part comes with the mail.
+  const answer = await api.file(gmailMailUrl(place.mail, '?format=full&fields=payload'), 'answer');
+  const mail = answer && (JSON.parse(answer.toString('utf8')) as { readonly payload?: GmailMessagePart });
+  const data = mail?.payload && findPart(mail.payload, place.part)?.body?.data;
   return data === undefined ? undefined : Buffer.from(data, 'base64url');
 }
 
@@ -202,7 +200,7 @@ export async function fetchOutlookFile(
 ): Promise<Buffer | undefined> {
   const load = (mail: string, attachment: string): Promise<Buffer | undefined> => {
     const url = buildContainedUrl(`${OUTLOOK_MESSAGES}/`, mail, '/attachments/', 'Outlook messageId');
-    return api.bytes(buildContainedUrl(url, attachment, '/$value', 'Outlook attachmentId'));
+    return api.file(buildContainedUrl(url, attachment, '/$value', 'Outlook attachmentId'), 'answer');
   };
   const found = await load(file.place.mail, file.place.attachment);
   if (found || !file.messageId) return found;

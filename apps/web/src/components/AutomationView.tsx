@@ -9,7 +9,6 @@ import {
   Layers,
   Pause,
   Play,
-  Plus,
   RefreshCw,
   Trash2,
   Webhook,
@@ -32,13 +31,12 @@ import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { useIsThere } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
-import { DeleteWorkflow } from './DeleteWorkflow.tsx';
+import type { SavedWorkflow } from '../lib/workflow-draft.ts';
 import { ForgeCards } from './ForgeCards.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { JiraIssues } from './JiraIssues.tsx';
@@ -47,7 +45,6 @@ import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
-import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
@@ -55,6 +52,7 @@ import { Tab } from './Tab.tsx';
 import { TriggerRuns } from './TriggerRuns.tsx';
 import { WatchChecksForm } from './WatchChecksForm.tsx';
 import { WatchedFiles, type WatcherExtent } from './WatchedFiles.tsx';
+import { ChangesToDeleted, WorkflowForm, WorkflowRow } from './WorkflowForm.tsx';
 import { WorkflowRuns } from './WorkflowRuns.tsx';
 
 export type AutomationSubTab =
@@ -100,21 +98,6 @@ const WHEN_OFF: Record<AutomationSubTab, string> = {
   linear: 'Linear is switched off.',
   jira: 'Jira is switched off.',
 };
-
-interface WorkflowDraftStep {
-  readonly id: string;
-  readonly name: string;
-  readonly kind: 'prompt' | 'tool' | 'approval';
-  readonly prompt: string;
-  readonly toolName: string;
-  readonly toolInputJson: string;
-  readonly choicesText: string;
-  readonly dependsOn: readonly string[];
-  readonly placementNodeId: string;
-  readonly placementCapabilitiesText: string;
-  readonly placementAffinity: '' | 'prefer-remote' | 'require-remote' | 'local';
-  readonly placementFallbackLocal: boolean;
-}
 
 interface WatcherChangeView {
   readonly watcherId: string;
@@ -183,29 +166,6 @@ function CiCheckRows({ checks }: { readonly checks: readonly CiCheckView[] }) {
   );
 }
 
-/** Whether a step may run here instead of on another machine: not when it always runs here, or never does. */
-function canFallBack(step: WorkflowDraftStep): boolean {
-  if (step.placementAffinity) return step.placementAffinity === 'prefer-remote';
-  return Boolean(step.placementNodeId || step.placementCapabilitiesText.trim());
-}
-
-function createDraftStep(index: number): WorkflowDraftStep {
-  return {
-    id: `step-${index}`,
-    name: '',
-    kind: 'prompt',
-    prompt: '',
-    toolName: '',
-    toolInputJson: '',
-    choicesText: '',
-    dependsOn: [],
-    placementNodeId: '',
-    placementCapabilitiesText: '',
-    placementAffinity: '',
-    placementFallbackLocal: true,
-  };
-}
-
 export function AutomationView(props: {
   readonly client: GoodVibesClient | null;
   readonly hostId?: string | undefined;
@@ -223,13 +183,8 @@ export function AutomationView(props: {
   const { readings, read } = useReadings(client);
 
   // Workflows
-  const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; projectId?: string; steps: ReadonlyArray<{ id: string; name: string; kind?: string; prompt: string; dependsOn?: readonly string[] }> }>>([]);
+  const [workflows, setWorkflows] = useState<readonly SavedWorkflow[]>([]);
   const [startedRuns, setStartedRuns] = useState(0);
-  const [wfId, setWfId] = useState('');
-  const [wfName, setWfName] = useState('');
-  const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
-  const [wfSteps, setWfSteps] = usePlaceState<WorkflowDraftStep[]>('typed.workflow.steps', () => [createDraftStep(1)]);
-  const wfRows = useRowKeys(wfSteps.length);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, tab === 'workflows');
 
   // Triggers & Action Grants
@@ -370,6 +325,7 @@ export function AutomationView(props: {
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
   const isTabOff = offTab === tab || readings[tab]?.isOff === true;
   const shown = client && isTabOff ? undefined : tab;
+  const workflowPart = { client, hostId, machines: otherMachines, onSaved: () => loadTab(), onNotify };
 
   return (
     <div className="gv-dest-stack">
@@ -429,303 +385,30 @@ export function AutomationView(props: {
 
           {tab === 'workflows' && (
             <div className="gv-dest-grid">
-              <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>New Workflow</strong>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => setWfSteps((prev) => [...prev, createDraftStep(prev.length + 1)])}
-                  >
-                    <Plus size={12} /> Add Step
-                  </button>
-                </div>
-                <div className="gv-row-wrap">
-                  <input className="gv-input" style={{ flex: '1 1 230px', minWidth: 0 }} aria-label="Short name of the workflow" placeholder="Short name, such as release-check" value={wfId} onChange={(e) => setWfId(e.target.value)} />
-                  <label className="gv-row gv-muted" style={{ fontSize: 12 }}>
-                    Steps at the same time
-                    <input className="gv-input" style={{ width: 64 }} type="number" min={1} max={16} value={wfMaxConcurrency} onChange={(e) => setWfMaxConcurrency(e.target.value)} />
-                  </label>
-                </div>
-                <input className="gv-input" aria-label="Title of the workflow" placeholder="Title" value={wfName} onChange={(e) => setWfName(e.target.value)} />
-                {wfSteps.map((step, idx) => {
-                  const otherStepIds = wfSteps
-                    .filter((_, i) => i !== idx)
-                    .map((s) => s.id.trim())
-                    .filter((id) => id.length > 0);
-                  const updateStep = (patch: Partial<WorkflowDraftStep>): void => {
-                    setWfSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
-                  };
-                  return (
-                    <div key={wfRows.keys[idx]} className="gv-card" style={{ padding: 10, gap: 6 }}>
-                      <div className="gv-row-between">
-                        <strong style={{ fontSize: 12 }}>Step {idx + 1}</strong>
-                        {wfSteps.length > 1 && (
-                          <button
-                            type="button"
-                            className="gv-icon-btn"
-                            aria-label={`Remove step ${step.id || idx + 1}`}
-                            onClick={() => {
-                              const removedId = step.id.trim();
-                              wfRows.drop(idx);
-                              setWfSteps((prev) => prev
-                                .filter((_, i) => i !== idx)
-                                .map((s) => ({ ...s, dependsOn: s.dependsOn.filter((d) => d !== removedId) })));
-                            }}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        )}
-                      </div>
-                      <div className="gv-row-wrap">
-                        <input
-                          className="gv-input gv-mono"
-                          style={{ width: 100 }}
-                          aria-label={`Step ${idx + 1} ID`}
-                          placeholder={`step-${idx + 1}`}
-                          value={step.id}
-                          onChange={(e) => updateStep({ id: e.target.value })}
-                        />
-                        <input
-                          className="gv-input"
-                          style={{ flex: '1 1 140px', minWidth: 0 }}
-                          aria-label={`Step ${idx + 1} name`}
-                          placeholder={`Step ${idx + 1} name`}
-                          value={step.name}
-                          onChange={(e) => updateStep({ name: e.target.value })}
-                        />
-                        <select
-                          aria-label={`Step ${idx + 1} kind`}
-                          className="gv-select"
-                          value={step.kind}
-                          onChange={(e) => updateStep({ kind: e.target.value as WorkflowDraftStep['kind'] })}
-                        >
-                          <option value="prompt">The agent works on it</option>
-                          <option value="tool">A tool runs</option>
-                          <option value="approval">You decide</option>
-                        </select>
-                      </div>
-                      <textarea
-                        className="gv-input"
-                        rows={2}
-                        aria-label={`Step ${idx + 1} prompt`}
-                        placeholder={
-                          step.kind === 'approval'
-                            ? 'What you are asked before the workflow goes on'
-                            : step.kind === 'tool'
-                              ? 'What the step does'
-                              : 'What the agent should do'
-                        }
-                        value={step.prompt}
-                        onChange={(e) => updateStep({ prompt: e.target.value })}
-                      />
-                      {step.kind === 'tool' && (
-                        <div className="gv-row-wrap">
-                          <input
-                            className="gv-input gv-mono"
-                            style={{ flex: '1 1 180px', minWidth: 0 }}
-                            aria-label={`Step ${idx + 1} tool name`}
-                            placeholder="Tool, such as exec"
-                            value={step.toolName}
-                            onChange={(e) => updateStep({ toolName: e.target.value })}
-                          />
-                          <input
-                            className="gv-input gv-mono"
-                            style={{ flex: '1 1 260px', minWidth: 0 }}
-                            aria-label={`Step ${idx + 1} tool input JSON`}
-                            placeholder='Its input: {"cmd":"bun test"}'
-                            value={step.toolInputJson}
-                            onChange={(e) => updateStep({ toolInputJson: e.target.value })}
-                          />
-                        </div>
-                      )}
-                      {step.kind === 'approval' && (
-                        <input
-                          className="gv-input"
-                          aria-label={`Step ${idx + 1} approval choices`}
-                          placeholder="Choices (optional): deploy, hold"
-                          value={step.choicesText}
-                          onChange={(e) => updateStep({ choicesText: e.target.value })}
-                        />
-                      )}
-                      {otherStepIds.length > 0 && (
-                        <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
-                          <span className="gv-muted">Starts after:</span>
-                          {otherStepIds.map((depId) => {
-                            const checked = step.dependsOn.includes(depId);
-                            return (
-                              <label key={depId} className="gv-row" style={{ gap: 3, cursor: 'pointer' }}>
-                                <input
-                                  type="checkbox"
-                                  aria-label={`Step ${idx + 1} depends on ${depId}`}
-                                  checked={checked}
-                                  onChange={(e) => {
-                                    const nextDeps = e.target.checked
-                                      ? [...step.dependsOn, depId]
-                                      : step.dependsOn.filter((d) => d !== depId);
-                                    updateStep({ dependsOn: nextDeps });
-                                  }}
-                                />
-                                <code>{depId}</code>
-                              </label>
-                            );
-                          })}
-                        </div>
-                      )}
-                      {otherMachines.machines.length > 0 && <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
-                        <MachineChoice
-                          label={`Machine of step ${idx + 1}`}
-                          machines={otherMachines.machines}
-                          value={step.placementNodeId}
-                          onChange={(placementNodeId) => updateStep({ placementNodeId })}
-                        />
-                        <input
-                          className="gv-input"
-                          style={{ flex: '1 1 210px', minWidth: 0 }}
-                          aria-label={`What the machine of step ${idx + 1} needs`}
-                          placeholder="What it needs, such as gpu"
-                          value={step.placementCapabilitiesText}
-                          onChange={(e) => updateStep({ placementCapabilitiesText: e.target.value })}
-                        />
-                        <select
-                          aria-label={`Where step ${idx + 1} runs`}
-                          className="gv-select"
-                          value={step.placementAffinity}
-                          onChange={(e) => updateStep({ placementAffinity: e.target.value as WorkflowDraftStep['placementAffinity'] })}
-                        >
-                          <option value="">Runs here unless one is named</option>
-                          <option value="prefer-remote">Runs on another machine if it can</option>
-                          <option value="require-remote">Runs only on another machine</option>
-                          <option value="local">Runs here</option>
-                        </select>
-                        {canFallBack(step) && (
-                          <label className="gv-row" style={{ gap: 4, cursor: 'pointer' }}>
-                            <input
-                              type="checkbox"
-                              aria-label={`Step ${idx + 1} runs here if no such machine is free`}
-                              checked={step.placementFallbackLocal}
-                              onChange={(e) => updateStep({ placementFallbackLocal: e.target.checked })}
-                            />
-                            <span>Runs here if no such machine is free</span>
-                          </label>
-                        )}
-                      </div>}
-                    </div>
-                  );
-                })}
-                <MachinesLine {...otherMachines} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={
-                    !wfId.trim()
-                    || !wfName.trim()
-                    || wfSteps.length === 0
-                    || wfSteps.some((s) => !s.id.trim() || !s.name.trim() || !s.prompt.trim() || (s.kind === 'tool' && !s.toolName.trim()))
-                  }
-                  onClick={() => {
-                    const builtSteps: Array<Record<string, unknown>> = [];
-                    for (const s of wfSteps) {
-                      let parsedToolInput: Record<string, unknown> | undefined;
-                      if (s.kind === 'tool' && s.toolInputJson.trim()) {
-                        try {
-                          const raw: unknown = JSON.parse(s.toolInputJson.trim());
-                          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-                            onNotify(`What the tool of step "${s.id}" gets has to be a JSON object`, 'error');
-                            return;
-                          }
-                          parsedToolInput = raw as Record<string, unknown>;
-                        } catch {
-                          onNotify(`What the tool of step "${s.id}" gets is not valid JSON`, 'error');
-                          return;
-                        }
-                      }
-                      const parsedChoices = s.kind === 'approval'
-                        ? s.choicesText.split(',').map((c) => c.trim()).filter((c) => c.length > 0)
-                        : [];
-                      const validDeps = s.dependsOn.filter((d) => d.trim().length > 0 && d !== s.id.trim());
-                      const { placementNodeId } = s;
-                      const placementCaps = s.placementCapabilitiesText
-                        .split(',')
-                        .map((cap) => cap.trim())
-                        .filter((cap) => cap.length > 0);
-                      const staysAway = canFallBack(s) && !s.placementFallbackLocal;
-                      const hasPlacement = otherMachines.machines.length > 0
-                        && (placementNodeId !== '' || placementCaps.length > 0 || s.placementAffinity !== '' || staysAway);
-                      const placement = hasPlacement
-                        ? {
-                            ...(placementNodeId ? { nodeId: placementNodeId } : {}),
-                            ...(placementCaps.length > 0 ? { requiredCapabilities: placementCaps } : {}),
-                            ...(s.placementAffinity ? { affinity: s.placementAffinity } : {}),
-                            ...(staysAway ? { fallbackLocal: false } : {}),
-                          }
-                        : undefined;
-                      builtSteps.push({
-                        id: s.id.trim(),
-                        name: s.name.trim(),
-                        kind: s.kind,
-                        prompt: s.prompt.trim(),
-                        ...(s.kind === 'tool' && s.toolName.trim() ? { toolName: s.toolName.trim() } : {}),
-                        ...(parsedToolInput ? { toolInput: parsedToolInput } : {}),
-                        ...(parsedChoices.length > 0 ? { choices: parsedChoices } : {}),
-                        ...(validDeps.length > 0 ? { dependsOn: validDeps } : {}),
-                        ...(placement ? { placement } : {}),
-                      });
-                    }
-                    const parsedMaxConc = Number(wfMaxConcurrency);
-                    void runGuardedMutation(
-                      (c) => c.call('workflows.define', {
-                        id: wfId.trim(),
-                        name: wfName.trim(),
-                        ...madeHere,
-                        ...(Number.isInteger(parsedMaxConc) && parsedMaxConc >= 1 && parsedMaxConc <= 16
-                          ? { maxConcurrency: parsedMaxConc }
-                          : {}),
-                        steps: builtSteps,
-                      }),
-                      async (_, emptied) => {
-                        setWfId(emptied(wfId));
-                        setWfName(emptied(wfName));
-                        setWfSteps((now) => (now === wfSteps ? [createDraftStep(1)] : now));
-                        await loadTab();
-                        onNotify(`Saved the workflow (${builtSteps.length} step${builtSteps.length === 1 ? '' : 's'})`, 'success');
-                      },
-                    );
-                  }}
-                >
-                  <Plus size={13} /> Save Workflow
-                </button>
-              </div>
+              <WorkflowForm {...workflowPart} workflows={workflows} madeHere={madeHere} />
               <div className="gv-card">
                 <strong>Workflows{countOf(workflows.length)}</strong>
                 <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isRead(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
-                  <div key={w.id} className="gv-row-between" data-row={w.id}>
-                    <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                      <strong>{w.name}</strong> <code>({w.id})</code> · {w.steps.length} step{w.steps.length === 1 ? '' : 's'}
-                      <ProjectTag projects={state.projects} projectId={w.projectId} otherwise="runs in the project you start it from" />
-                    </div>
-                    <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="gv-btn gv-btn-accent"
-                        disabled={busyAction !== null}
-                        onClick={() => void runGuardedMutation(
-                          (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
-                          async (started) => {
-                            setStartedRuns((n) => n + 1);
-                            onNotify(`Started workflow run ${started.runId}`, 'success');
-                          },
-                          `workflow:${w.id}`,
-                        )}
-                      >
-                        <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
-                      </button>
-                      <DeleteWorkflow client={client} workflow={w} onDeleted={() => loadTab()} onNotify={onNotify} />
-                    </div>
-                  </div>
+                  <WorkflowRow
+                    key={`${hostId} ${w.id}`}
+                    {...workflowPart}
+                    saved={w}
+                    projects={state.projects}
+                    isStarting={busyAction === `workflow:${w.id}`}
+                    isBusy={busyAction !== null}
+                    onStart={() => void runGuardedMutation(
+                      (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
+                      async (started) => {
+                        setStartedRuns((n) => n + 1);
+                        onNotify(`Started workflow run ${started.runId}`, 'success');
+                      },
+                      `workflow:${w.id}`,
+                    )}
+                  />
                 ))}
+                {isRead(readings['workflows']) && <ChangesToDeleted {...workflowPart} workflows={workflows} />}
                 <WorkflowRuns
                   client={client}
                   isConnected={state.connection === 'connected'}

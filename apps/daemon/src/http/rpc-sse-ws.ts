@@ -43,8 +43,8 @@ import {
   requestTransportStorage,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeEventEnvelopeForPrincipal,
-  sanitizeSnapshotForPrincipal,
   securityHeaders,
+  snapshotForConnection,
   stepCallStorage,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
@@ -816,8 +816,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             give: sendEvent,
             giveState: async (after) => {
               const rawSnap = await sink.getShellSnapshotAsync();
-              const liveSsePrincipal = live.daemonStopped || sink.isClosed() ? null : revalidateSsePrincipal();
-              if (!liveSsePrincipal) {
+              const snap = await snapshotForConnection(rawSnap, () => (live.daemonStopped || sink.isClosed() ? null : revalidateSsePrincipal()));
+              if (!snap) {
                 clientHandle.close();
                 return undefined;
               }
@@ -825,7 +825,6 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                 const currentSeq = Math.max(rawSnap.cursor, sink.getCurrentSeq());
                 enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: after + 1, currentSeq })}\n\n`);
               }
-              const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
               enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
               return closed ? undefined : snap.cursor;
             },

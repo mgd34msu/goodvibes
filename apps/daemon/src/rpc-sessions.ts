@@ -56,7 +56,7 @@ import {
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
-import { redactExportInSteps, redactValue } from '@goodvibes/redaction';
+import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination } from '@goodvibes/sandbox';
 import {
   inspectWorktreeSafety,
@@ -94,6 +94,7 @@ import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-fil
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
+import { cleanValue } from './clean-messages.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
@@ -396,7 +397,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             }
           : null;
         const caller = requestPrincipalStorage.getStore();
-        return { ok: true, overrides: cleanRpcOutputForPrincipal(safeOverrides, caller, buildExportRedactionContext()) };
+        return { ok: true, overrides: await cleanRpcOutputForPrincipal(safeOverrides, caller, buildExportRedactionContext()) };
       });
       if (evictedDriver) {
         await evictedDriver.session.stop().catch(() => {});
@@ -620,7 +621,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const search = { query: p.query, limit: p.limit ?? 50, offset: p.offset ?? 0, sessionIds: getPrincipalAllowedSessionIds(caller, sink) };
         if (!isRestrictedDevicePrincipal(caller)) return sink.searchChats(search, call?.signal);
         const exportCtx = buildExportRedactionContext();
-        return findCleanedChats(sink, search, (text) => cleanRpcOutputForPrincipal(text, caller, exportCtx), call?.signal);
+        return findCleanedChats(sink, search, (text) => cleanValue(text, exportCtx), call?.signal);
       }
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
       const exportCtx = buildExportRedactionContext();
@@ -633,7 +634,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         messages: rawResults.messages.filter((m) => allowedSids.has(m.sessionId)),
       };
       if (isRestrictedDevicePrincipal(caller)) {
-        const redacted = redactValue(scopedResults, 'export', exportCtx) as typeof scopedResults;
+        const redacted = await cleanRpcOutputForPrincipal(scopedResults, caller, exportCtx);
         const tokens = foldedSearchTerms(p.query);
         if (tokens.length === 0) return redacted;
         const matchesAllTokens = (text: string): boolean => holdsEveryTerm(foldSearchText(text), tokens);
@@ -1093,7 +1094,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const runs = sink.getAgentRuns(p.sessionId, p.agentIds);
-      return { agents: sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
+      return { agents: await sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
     },
   });
 

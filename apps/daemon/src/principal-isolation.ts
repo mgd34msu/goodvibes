@@ -1,5 +1,6 @@
 import { homedir, userInfo } from 'node:os';
 import { basename } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   getEventDomain,
   type AgentRunRecord,
@@ -12,17 +13,19 @@ import {
   type SessionEvent,
   type SessionRecord,
   type SessionReply,
+  type ShellSnapshot,
   type UserWorkspaceRole,
 } from '@goodvibes/contracts';
 import type { FleetReadFilterOptions } from '@goodvibes/fleet';
 import type { EventSink } from '@goodvibes/kernel';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
+import { doInSteps, Pace } from '@goodvibes/sandbox';
 import {
-  cleanAgentRun,
   cleanAgentRunInSteps,
   cleanShownMessage,
   cleanShownMessageInSteps,
   cleanValue,
+  cleanValueInSteps,
   cleanWithFiles,
 } from './clean-messages.ts';
 import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
@@ -657,11 +660,23 @@ function stripSessionHostPaths(session: SessionRecord): SessionRecord {
   };
 }
 
-export function sanitizeSnapshotForPrincipal(
-  snap: ReturnType<EventSink['getShellSnapshot']>,
+/** The state as a connection may know it, or undefined when it has ended. When its rights change meanwhile, it is made anew. */
+export async function snapshotForConnection(snap: ShellSnapshot, principalNow: () => AuthPrincipal | null): Promise<ShellSnapshot | undefined> {
+  let principal = principalNow();
+  while (principal) {
+    const made = await sanitizeSnapshotForPrincipal(snap, principal);
+    const now = principalNow();
+    if (now && isDeepStrictEqual(now, principal)) return made;
+    principal = now;
+  }
+  return undefined;
+}
+
+export async function sanitizeSnapshotForPrincipal(
+  snap: ShellSnapshot,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-): ReturnType<EventSink['getShellSnapshot']> {
+): Promise<ShellSnapshot> {
   const { secretPrompts: _secretPrompts, failedModules, endsAfter, ...rest } = snap;
   let out: typeof snap = isOwnerPrincipal(principal) ? snap : { ...rest, ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}) };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
@@ -982,7 +997,7 @@ export function sanitizeSessionRecordForPrincipal(
   redactionContext?: ExportRedactionContext | undefined,
 ): SessionRecord {
   const stripped = shouldStripHostPathsForPrincipal(principal) ? stripSessionHostPaths(session) : session;
-  return cleanRpcOutputForPrincipal(stripped, principal, redactionContext);
+  return isRestrictedDevicePrincipal(principal) ? cleanValue(stripped, getPrincipalRedactionContext(principal, redactionContext)) : stripped;
 }
 
 /** A session as it is sent to a connection, made in steps. `isExport` cleans it as for a file that leaves this machine. */
@@ -1038,21 +1053,24 @@ export function* sanitizeReplyForPrincipal(
   return { ...reply, message: yield* cleanShownMessageInSteps(reply.message, getPrincipalRedactionContext(principal, redactionContext)) };
 }
 
-export function sanitizeAgentRunsForPrincipal(
+export async function sanitizeAgentRunsForPrincipal(
   runs: readonly AgentRunRecord[],
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-): AgentRunRecord[] {
+): Promise<AgentRunRecord[]> {
   if (!isRestrictedDevicePrincipal(principal)) return [...runs];
   const ctx = getPrincipalRedactionContext(principal, redactionContext);
-  return runs.map((run) => cleanAgentRun(run, ctx));
+  const pace = new Pace();
+  const cleaned: AgentRunRecord[] = [];
+  for (const run of runs) cleaned.push(await doInSteps(cleanAgentRunInSteps(run, ctx), undefined, pace));
+  return cleaned;
 }
 
 export function sanitizeDriverStatusesForPrincipal<T extends { readonly binaryPath?: string | undefined }>(
   statuses: readonly T[],
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-): readonly T[] {
+): Promise<readonly T[]> {
   const out = shouldStripHostPathsForPrincipal(principal)
     ? statuses.map(({ binaryPath: _bp, ...rest }) => rest as T)
     : statuses;
@@ -1060,13 +1078,13 @@ export function sanitizeDriverStatusesForPrincipal<T extends { readonly binaryPa
 }
 
 /** For a device with limited rights, an answer without this machine's paths and the owner's details. */
-export function cleanRpcOutputForPrincipal<T>(
+export async function cleanRpcOutputForPrincipal<T>(
   value: T,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-): T {
+): Promise<T> {
   if (!isRestrictedDevicePrincipal(principal)) return value;
-  return cleanValue(value, getPrincipalRedactionContext(principal, redactionContext));
+  return doInSteps(cleanValueInSteps(value, getPrincipalRedactionContext(principal, redactionContext)));
 }
 
 export function sanitizeGitRpcOutputForPrincipal<T>(
@@ -1074,7 +1092,7 @@ export function sanitizeGitRpcOutputForPrincipal<T>(
   value: T,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-): T {
+): Promise<T> {
   let out: unknown = value;
   if (shouldStripHostPathsForPrincipal(principal) && out && typeof out === 'object' && !Array.isArray(out)) {
     const rec = out as Record<string, unknown>;

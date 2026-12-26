@@ -28,7 +28,7 @@ import {
   requestTransportStorage,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeEventEnvelopeForPrincipal,
-  sanitizeSnapshotForPrincipal,
+  snapshotForConnection,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
   type ActiveLiveWsClient,
@@ -442,7 +442,6 @@ export function createBunWebsocketHandler(
               ...frame,
               protocolVersion: PROTOCOL_VERSION,
               minClientProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
-              snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
             }];
           }
           if (textsOnce) outFrames = outFrames.map((outFrame) => textsOnce.inPlaceOfFrame(outFrame));
@@ -468,6 +467,7 @@ export function createBunWebsocketHandler(
             }
           : {}),
         hasRoom: () => outbox.hasRoom(),
+        snapshotFor: (snapshot) => snapshotForConnection(snapshot, revalidateWsPrincipal),
         close: (why) => {
           if (why === 'failed') detachAndClose(1011, 'GoodVibes could not go on with this connection');
           else detachAndClose(4003, 'Device revoked');

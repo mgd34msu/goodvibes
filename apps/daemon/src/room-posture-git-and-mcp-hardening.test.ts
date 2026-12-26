@@ -969,9 +969,9 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       workspaceIds: [proj.id],
       authSource: 'oidc',
     };
-    const sanitizedCreate = sanitizeGitRpcOutputForPrincipal('git.worktree.create', { path: '/home/secretuser/work/wt1', branch: 'b1' }, edPrincipal);
+    const sanitizedCreate = await sanitizeGitRpcOutputForPrincipal('git.worktree.create', { path: '/home/secretuser/work/wt1', branch: 'b1' }, edPrincipal);
     expect(sanitizedCreate.path).toBe('[workspace]/wt1');
-    const sanitizedCp = sanitizeGitRpcOutputForPrincipal('git.checkpoint.create', { id: 'cp1', repoPath: '/home/secretuser/repo' }, edPrincipal);
+    const sanitizedCp = await sanitizeGitRpcOutputForPrincipal('git.checkpoint.create', { id: 'cp1', repoPath: '/home/secretuser/repo' }, edPrincipal);
     expect('repoPath' in sanitizedCp).toBe(false);
   });
 

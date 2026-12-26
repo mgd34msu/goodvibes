@@ -257,11 +257,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   const projectFiles = new ProjectFiles({ requireOsContainment: () => policy.requiresOsContainment() });
 
   /** Settings and permission rules as a device with limited rights gets them. */
-  const withoutSecretsAndIdentity = <T>(value: T): T =>
-    redactValue(value, 'log', buildDefaultExportRedactionContext({
+  const withoutSecretsAndIdentity = <T>(value: T): T => {
+    const context = buildDefaultExportRedactionContext({
       secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-    })) as T;
+    });
+    // A long list comes whole: cleaned as one value, it would be cut as in a log.
+    return (Array.isArray(value) ? value.map((entry) => redactValue(entry, 'log', context)) : redactValue(value, 'log', context)) as T;
+  };
 
   ctx.registerRpc({
     method: 'calls.follow',
@@ -460,8 +463,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const raw = { rules: policy.listRules() };
-      return isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(raw) : raw;
+      const rules = policy.listRules();
+      return { rules: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(rules) : rules };
     },
   });
 
@@ -516,8 +519,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const raw = { patterns: policy.listNeverRunPatterns() };
-      return isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(raw) : raw;
+      const patterns = policy.listNeverRunPatterns();
+      return { patterns: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(patterns) : patterns };
     },
   });
 

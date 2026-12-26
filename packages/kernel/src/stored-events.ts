@@ -1,16 +1,13 @@
 import type { Database } from 'bun:sqlite';
 import type { SessionEvent } from '@goodvibes/contracts';
 
-/** A longer text is not stored a second time with the event that brings it, which only names the message that has it. */
+/** A longer text is not stored a second time with the event that brings it. */
 const VERY_LONG_CHARS = 100_000;
 
 type EventWithText = Extract<SessionEvent, { type: 'turn.completed' | 'turn.cancelled' | 'message.upserted' }>;
 
-interface EventWithoutText {
-  /** The message that has the text. */
-  readonly textIn: string;
-  readonly event: EventWithText;
-}
+/** The event itself, with an empty text and beside it the message that has the text. */
+type EventWithoutText = EventWithText & { readonly textIn: string };
 
 const hasText = (event: SessionEvent): event is EventWithText =>
   event.type === 'turn.completed' || event.type === 'turn.cancelled' || event.type === 'message.upserted';
@@ -34,16 +31,17 @@ export const bringsVeryLongText = (event: SessionEvent): boolean => (event.type 
 export function eventToStore(event: SessionEvent): string {
   if (!hasText(event) || textOf(event).length <= VERY_LONG_CHARS) return JSON.stringify(event);
   const textIn = event.type === 'message.upserted' ? event.message.id : event.assistantMessageId;
-  return JSON.stringify({ textIn, event: withText(event, '') } satisfies EventWithoutText);
+  return JSON.stringify({ ...withText(event, ''), textIn } satisfies EventWithoutText);
 }
 
 /** A stored event, whole again. */
 export function storedEvent(db: Database, json: string): SessionEvent {
   const stored = JSON.parse(json) as SessionEvent | EventWithoutText;
   if (!('textIn' in stored)) return stored;
+  const { textIn, ...event } = stored;
   const statement = db.prepare<{ content: string }, [string]>('SELECT content FROM messages WHERE id = ?');
   try {
-    return withText(stored.event, statement.get(stored.textIn)?.content ?? '');
+    return withText(event, statement.get(textIn)?.content ?? '');
   } finally {
     statement.finalize();
   }

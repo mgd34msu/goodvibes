@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { whyNotDone } from '@goodvibes/client-runtime';
 import { panelWithRows, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
@@ -601,7 +602,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        `Failed to reload plugins: ${err instanceof Error ? err.message : String(err)}`,
+        whyNotDone('Failed to reload plugins', err),
         1,
         'plugin_reload_failed',
       );
@@ -652,7 +653,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        `Failed to run plugin command "${rawName}": ${err instanceof Error ? err.message : String(err)}`,
+        whyNotDone(`Failed to run plugin command "${rawName}"`, err),
         1,
         'plugin_command_failed',
       );
@@ -740,7 +741,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        `Failed to invoke action "${actionId}" on plugin panel "${panelId}": ${err instanceof Error ? err.message : String(err)}`,
+        whyNotDone(`Failed to invoke action "${actionId}" on plugin panel "${panelId}"`, err),
         1,
         'plugin_panel_action_failed',
       );
@@ -772,7 +773,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        `Failed to unload plugin: ${err instanceof Error ? err.message : String(err)}`,
+        whyNotDone('Failed to unload plugin', err),
         1,
         'plugin_unload_failed',
       );

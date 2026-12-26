@@ -1,4 +1,4 @@
-import { nameOfProgram } from '@goodvibes/client-runtime';
+import { nameOfProgram, whyNotDone } from '@goodvibes/client-runtime';
 import {
   acpSelection,
   AUTONOMY_LEVELS,
@@ -40,6 +40,7 @@ import {
   setModalInFlight,
   nextModalEntrySeq,
   isLatestModalEntrySeq,
+  tellFailure,
   tellOutcome,
 } from './loaders.ts';
 
@@ -119,7 +120,7 @@ export function activateSettingsEntry(
         if (rawIdx >= 0) wm.entries[rawIdx] = entry;
         if (entry.id === 'toggle:showThinking') setReplyDetails(tui, prevShowThinking, tui.showUsage);
         if (entry.id === 'toggle:showUsage') setReplyDetails(tui, tui.showThinking, prevShowUsage);
-        tellOutcome(tui, actions, wm, failedNotice, `${entry.label} could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+        tellFailure(tui, actions, wm, `${entry.label} could not be changed`, err);
       });
     actions.renderNow();
     return;
@@ -173,7 +174,7 @@ export function activateSettingsEntry(
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
           actions.syncSpinner();
-          tellOutcome(tui, actions, wm, failedNotice, `The autonomy level could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, 'The autonomy level could not be changed', err);
         });
       actions.renderNow();
       return;
@@ -200,7 +201,7 @@ export function activateSettingsEntry(
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
           actions.setThemeId(prevThemeId);
-          tellOutcome(tui, actions, wm, failedNotice, `The theme could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, 'The theme could not be changed', err);
         });
     } else if (entry.id === 'cycle:driver') {
       const targetSessionId = wm.sessionId ?? tui.activeSessionId;
@@ -213,7 +214,7 @@ export function activateSettingsEntry(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          tellOutcome(tui, actions, wm, failedNotice, `This chat could not be switched to ${nameOfProgram(nextChoice as DriverId)}: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, `This chat could not be switched to ${nameOfProgram(nextChoice as DriverId)}`, err);
         });
     } else if (entry.settingKey) {
       const parsedVal =
@@ -228,7 +229,7 @@ export function activateSettingsEntry(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          tellOutcome(tui, actions, wm, failedNotice, `${entry.label} could not be changed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, `${entry.label} could not be changed`, err);
         });
     }
     actions.renderNow();
@@ -260,7 +261,7 @@ export function toggleModuleEntry(
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
       if (rawIdx >= 0) wm.modules[rawIdx] = picked;
-      tellOutcome(tui, actions, wm, failedNotice, `${picked.id} could not be switched ${nextEnabled ? 'on' : 'off'}: ${err instanceof Error ? err.message : String(err)}`);
+      tellFailure(tui, actions, wm, `${picked.id} could not be switched ${nextEnabled ? 'on' : 'off'}`, err);
     });
 }
 
@@ -510,7 +511,7 @@ export function handleSessionsModalKey(
   if (ev.ctrl && ev.name === 'n') {
     actions.closeModal(null);
     void actions.executeSlashLine('/new').catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`The new chat could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('The new chat could not be opened', err));
     });
     return;
   }

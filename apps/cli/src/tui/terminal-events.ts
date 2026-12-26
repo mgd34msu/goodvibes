@@ -5,7 +5,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, begunMention, completeMention, scopeText, unofferedApprovalText } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, begunMention, completeMention, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { setSessionModel } from '../program-models.ts';
 import {
@@ -521,7 +521,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
                       })
                       .catch((err) => {
                         if (tui.closed || tui.hostGen !== hostGen) return;
-                        actions.setTransientStatus(`The model stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+                        actions.setTransientStatus(whyNotDone('The model stays as it was', err));
                       });
                   }
                 } else {
@@ -800,7 +800,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             actions.setTransientStatus(key === 'n' ? 'Denied' : approvedText(res?.scope));
           }).catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus(`Your answer didn't arrive: ${err instanceof Error ? err.message : String(err)}`);
+            actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
           }).finally(() => {
             if (tui.hostGen === hostGen) {
               tui.resolvingApprovalIds.delete(pendingApproval.id);
@@ -830,7 +830,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         else if (fHit.id === 'model') safeOpenModal('model');
         else if (fHit.id === 'palette') {
           void actions.openCommandPalette().catch((err) => {
-            if (!tui.closed) actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed) actions.setTransientStatus(whyNotDone("That didn't work", err));
           });
         }
         else if (fHit.id === 'fleet') { tui.fleetPaneOpen = !tui.fleetPaneOpen; actions.renderNow(); }
@@ -1272,7 +1272,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     return;
   }
   if (resolvedAction === 'palette.open') {
-    void actions.openCommandPalette().catch((err) => actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`));
+    void actions.openCommandPalette().catch((err) => actions.setTransientStatus(whyNotDone("That didn't work", err)));
     return;
   }
   if (resolvedAction === 'history.search') {
@@ -1306,7 +1306,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (resolvedAction === 'modal.setup') { safeOpenWorkspace('setup'); return; }
   if (resolvedAction === 'blocks.actions' && tui.composer.isEmpty()) {
     void actions.openBlockActionsModal().catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone("That didn't work", err));
     });
     return;
   }
@@ -1470,7 +1470,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       actions.setTransientStatus(exactChar === 'n' ? 'Denied' : approvedText(res?.scope));
     }).catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      actions.setTransientStatus(`Your answer didn't arrive: ${err instanceof Error ? err.message : String(err)}`);
+      actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
     }).finally(() => {
       if (tui.hostGen === hostGen) {
         tui.resolvingApprovalIds.delete(pendingApproval.id);

@@ -28,6 +28,7 @@
         "@goodvibes/driver-native": "workspace:*",
         "@goodvibes/import-v3": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
+        "@goodvibes/mod-remote-access": "workspace:*",
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
@@ -774,6 +775,10 @@
         "quickjs-emscripten-core": "0.32.0",
         "sqlite-vec": "0.1.9",
         "zod": "^3.24.2",
+      },
+      "optionalDependencies": {
+        "sqlite-vec-linux-arm64": "0.1.9",
+        "sqlite-vec-linux-x64": "0.1.9",
       },
     },
     "packages/usage-history": {

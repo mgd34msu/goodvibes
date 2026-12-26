@@ -1,4 +1,4 @@
-import type { WsServerFrame } from '@goodvibes/contracts';
+import type { WsClientFrame, WsServerFrame } from '@goodvibes/contracts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
   WS_READY_STATE_CONNECTING,
@@ -33,6 +33,7 @@ import {
   computeReconnectDelayMs,
   decodeIncomingWirePayload,
   detachRelayTunnel,
+  endOldStream,
   reassembleIncomingWsMessage,
   resetChunkState,
   stopHeartbeat,
@@ -181,12 +182,16 @@ export function cleanupActiveTransport(
     try { ctx.sseAbort.abort(); } catch { /* ignore */ }
     ctx.sseAbort = null;
   }
+  endOldStream(ctx);
   if (ctx.ws) {
     const prev = ctx.ws;
     ctx.ws = null;
     try { prev.close(); } catch { /* ignore */ }
   }
   detachRelayTunnel(ctx, 'cleanup');
+  if (ctx.closed) {
+    for (const tunnel of ctx.leftTunnels) tunnel.close('cleanup');
+  }
   resolvePendingPongWaiters(ctx, false);
   resetChunkState(ctx.chunkState);
   if (ctx.openReject) {
@@ -276,10 +281,24 @@ export function attachRelayTunnel(
   });
 }
 
+/**
+ * Until when the browser needs no other session at an address. Who dials again and again keeps this: every session opened
+ * there ends the oldest of the device, and with it a page that uses that.
+ */
+export type SessionsUntil = Map<string, number>;
+
+/** A session is good for the next dials during half of its time. */
+async function sessionGoodUntil(res: Response): Promise<number> {
+  const { expiresAt } = (await res.json().catch(() => ({}))) as { readonly expiresAt?: unknown };
+  const now = Date.now();
+  return typeof expiresAt === 'number' ? now + (expiresAt - now) / 2 : now;
+}
+
 async function prepareBrowserWsProtocols(
   ctx: ClientTransportContext,
   route?: ClientRoute,
   signal?: AbortSignal,
+  sessionsUntil?: SessionsUntil,
 ): Promise<string[] | undefined> {
   const effectiveRoute = route ?? ctx.activeRoute;
   const routeToken = ctx.getTokenForRoute(effectiveRoute);
@@ -309,6 +328,7 @@ async function prepareBrowserWsProtocols(
     Authorization: `Bearer ${routeToken}`,
   };
   if (isSameOrigin) {
+    if ((sessionsUntil?.get(base) ?? 0) > Date.now()) return undefined;
     try {
       const res = await fetchFn(`${base}/api/browser-session`, {
         method: 'POST',
@@ -316,7 +336,8 @@ async function prepareBrowserWsProtocols(
         credentials: 'include',
         ...(signal ? { signal } : {}),
       });
-      await res.body?.cancel().catch(() => {});
+      if (res.ok && sessionsUntil) sessionsUntil.set(base, await sessionGoodUntil(res));
+      else await res.body?.cancel().catch(() => {});
       if (res.ok) return undefined;
     } catch {
       if (signal?.aborted) return undefined;
@@ -356,6 +377,7 @@ export async function dialWsRoute(
   ctx: ClientTransportContext,
   route: ClientRoute,
   signal: AbortSignal,
+  sessionsUntil?: SessionsUntil,
 ): Promise<WebSocket> {
   if (signal.aborted) {
     throw new Error('WebSocket dial aborted');
@@ -367,7 +389,7 @@ export async function dialWsRoute(
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([signal, AbortSignal.timeout(preAuthTimeoutMs)])
       : signal;
-    protocols = await prepareBrowserWsProtocols(ctx, route, preAuthSignal).catch(() => undefined);
+    protocols = await prepareBrowserWsProtocols(ctx, route, preAuthSignal, sessionsUntil).catch(() => undefined);
   }
   if (signal.aborted) {
     throw new Error('WebSocket dial aborted');
@@ -424,21 +446,56 @@ export async function dialWsRoute(
   });
 }
 
+/** Asks for the events after the last one that is here. */
+export function subscribeFrame(ctx: ClientTransportContext): WsClientFrame {
+  return {
+    kind: 'subscribe',
+    ...(ctx.options.sessionId ? { sessionId: ctx.options.sessionId } : {}),
+    ...(ctx.options.domains && ctx.options.domains.length > 0 ? { domains: [...ctx.options.domains] } : {}),
+    sinceSeq: ctx.state.cursor,
+  };
+}
+
+/** Leaves the relay line to the calls and the old stream that go over it. It closes after the last of them. */
+function leaveRelayTunnel(ctx: ClientTransportContext): void {
+  const tunnel = ctx.relayTunnel;
+  if (!tunnel) return;
+  ctx.relayCloseUnsub?.();
+  ctx.relayCloseUnsub = null;
+  ctx.relayTunnel = null;
+  stopHeartbeat(ctx);
+  ctx.leftTunnels.add(tunnel);
+  const stream = ctx.oldStream?.abort.signal;
+  const streamEnded = stream && new Promise<void>((resolve) => {
+    stream.addEventListener('abort', () => resolve(), { once: true });
+  });
+  void Promise.allSettled([...ctx.relayCalls, streamEnded]).then(() => {
+    ctx.leftTunnels.delete(tunnel);
+    tunnel.close('replaced-by-ws');
+  });
+}
+
+/**
+ * Makes an open socket the connection. `begun` when it brings the events already, beside the event stream: `goesOn` when
+ * the service goes on there where the stream is, and not from a new beginning.
+ */
 export function adoptConnectedWebSocket(
   ctx: ClientTransportContext,
   ws: WebSocket,
   route: ClientRoute,
+  begun?: { readonly goesOn: boolean },
 ): void {
   if (ws.readyState !== WS_READY_STATE_OPEN) {
     try { ws.close(); } catch { /* ignore */ }
     throw new Error(`WebSocket closed before adoption (${route.url})`);
   }
-  detachRelayTunnel(ctx, 'replaced-by-ws');
+  endOldStream(ctx);
   if (ctx.sseAbort) {
-    const prevSse = ctx.sseAbort;
+    ctx.oldStream = { abort: ctx.sseAbort, afterSeq: ctx.state.cursor, signsOfLife: 0 };
     ctx.sseAbort = null;
-    try { prevSse.abort(); } catch { /* ignore */ }
+    if (!begun?.goesOn) endOldStream(ctx);
   }
+  leaveRelayTunnel(ctx);
   ctx.activeRoute = route;
   ctx.activeTransport = 'ws';
   ctx.ws = ws;
@@ -481,12 +538,7 @@ export function adoptConnectedWebSocket(
     ctx.setState({ ...ctx.state, lastError: 'WebSocket connection error' });
   });
   try {
-    ctx.sendFrame({
-      kind: 'subscribe',
-      ...(ctx.options.sessionId ? { sessionId: ctx.options.sessionId } : {}),
-      ...(ctx.options.domains && ctx.options.domains.length > 0 ? { domains: [...ctx.options.domains] } : {}),
-      sinceSeq: ctx.state.cursor,
-    });
+    if (!begun) ctx.sendFrame(subscribeFrame(ctx));
   } catch (err) {
     if (ctx.ws === ws) {
       ctx.ws = null;
@@ -1012,12 +1064,7 @@ function attachSocket(
   ws.addEventListener('open', () => {
     if (ctx.ws !== ws || ctx.closed || ctx.disposed) return;
     try {
-      ctx.sendFrame({
-        kind: 'subscribe',
-        ...(ctx.options.sessionId ? { sessionId: ctx.options.sessionId } : {}),
-        ...(ctx.options.domains && ctx.options.domains.length > 0 ? { domains: [...ctx.options.domains] } : {}),
-        sinceSeq: ctx.state.cursor,
-      });
+      ctx.sendFrame(subscribeFrame(ctx));
     } catch (err) {
       const errorObj = err instanceof Error ? err : new Error(String(err));
       if (ctx.ws === ws) {

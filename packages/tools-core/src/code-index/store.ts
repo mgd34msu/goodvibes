@@ -476,9 +476,9 @@ export class CodeIndexStore {
         this.ensureCodeVectorsFallbackTable(db);
       }
 
-      // Reconcile vector backend switches: auto-clear stale chunks & build markers when backend changed
+      // Vectors that this program can't read are made again: the chunks and the marks of the build go with them.
       const storedBackend = this.readMeta(db, 'vector_backend');
-      if (storedBackend && storedBackend !== this.vectorBackend) {
+      if (storedBackend && storedBackend !== this.vectorBackend && !this.takeOverFallbackVectors(db)) {
         db.exec('DELETE FROM code_chunks;');
         if (this.vectorBackend === 'sqlite-vec') {
           try { db.exec('DELETE FROM code_vectors;'); } catch { /* ignore */ }
@@ -502,6 +502,28 @@ export class CodeIndexStore {
 
   private ensureCodeVectorsFallbackTable(db: Database): void {
     db.exec('CREATE TABLE IF NOT EXISTS code_vectors_fallback (rowid INTEGER PRIMARY KEY, embedding BLOB NOT NULL);');
+  }
+
+  /** Moves the vectors that were kept without `sqlite-vec`, which are the same bytes. False when they aren't all there. */
+  private takeOverFallbackVectors(db: Database): boolean {
+    if (this.vectorBackend !== 'sqlite-vec') return false;
+    const countOf = (table: 'code_chunks' | 'code_vectors'): number =>
+      db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${table}`).get()?.n ?? 0;
+    try {
+      return db.transaction(() => {
+        db.exec('DELETE FROM code_vectors;');
+        db.exec(`
+          INSERT INTO code_vectors (rowid, embedding)
+          SELECT kept.rowid, kept.embedding FROM code_vectors_fallback AS kept JOIN code_chunks ON code_chunks.rowid = kept.rowid;
+        `);
+        if (countOf('code_vectors') !== countOf('code_chunks')) return false;
+        db.exec('DROP TABLE code_vectors_fallback;');
+        this.writeMeta(db, 'vector_backend', this.vectorBackend);
+        return true;
+      })();
+    } catch {
+      return false;
+    }
   }
 
   private resetIndexForProvider(db: Database, dims: number): void {

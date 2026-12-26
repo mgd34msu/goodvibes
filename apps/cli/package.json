@@ -19,6 +19,7 @@
     "@goodvibes/driver-native": "workspace:*",
     "@goodvibes/import-v3": "workspace:*",
     "@goodvibes/kernel": "workspace:*",
+    "@goodvibes/mod-remote-access": "workspace:*",
     "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",

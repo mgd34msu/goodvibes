@@ -11,6 +11,7 @@ import {
   computeReconnectDelayMs,
   decodeIncomingWirePayload,
   detachRelayTunnel,
+  endOldStream,
   type ActiveClientTransport,
   type ClientTransportContext,
 } from './ws-framing.ts';
@@ -171,8 +172,13 @@ export function startSseStreamLoop(
   transportLabel: ActiveClientTransport,
   streamRoute: ClientRoute | null = ctx.activeRoute,
 ): void {
+  endOldStream(ctx);
+  /** Whether the stream is still read, though a socket has taken over from it. */
+  const isOld = (): boolean => ctx.oldStream?.abort === abort;
+  const isRead = (): boolean => !ctx.closed && (ctx.sseAbort === abort || isOld());
   ctx.activeTransport = transportLabel;
   ctx.setState({ ...ctx.state, connection: 'connected', lastError: undefined });
+  ctx.seekSocket(abort.signal);
 
   // Consume SSE stream in the background; resolve connect() as soon as the stream headers open.
   const reader = res.body!.getReader();
@@ -182,8 +188,9 @@ export function startSseStreamLoop(
   // Over a relay the line itself is asked (startRelayHeartbeat).
   let lastChunkAt = openedAt;
   const interval = ctx.options.heartbeatIntervalMs ?? 25_000;
-  const silenceTimer = transportLabel === 'sse' && interval > 0
+  const silenceTimer = interval > 0
     ? setInterval(() => {
+        if (transportLabel === 'relay' && !isOld()) return;
         if (Date.now() - lastChunkAt > interval * 2.5) void reader.cancel().catch(() => {});
       }, interval)
     : null;
@@ -215,7 +222,7 @@ export function startSseStreamLoop(
       dataLines.push(val);
     };
     const flushBlock = (): void => {
-      if (ctx.closed || ctx.sseAbort !== abort) {
+      if (!isRead()) {
         dataLines = [];
         dataChars = 0;
         eventType = 'message';
@@ -233,7 +240,11 @@ export function startSseStreamLoop(
         const rawParsed = JSON.parse(payload) as unknown;
         const decoded = decodeIncomingWirePayload(ctx.options.compact, rawParsed, measureUtf8Bytes(payload));
         const parsed = decoded.payload;
-        if (eventType === 'snapshot') {
+        if (isOld()) {
+          const { seq } = parsed as EventEnvelope;
+          if (eventType !== 'event' || seq > (ctx.oldStream?.afterSeq ?? 0)) endOldStream(ctx);
+          else if (seq === 0) ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope }, decoded.effectiveBytes);
+        } else if (eventType === 'snapshot') {
           markStreamHealthy();
           ctx.handleFrame({ kind: 'snapshot', snapshot: parsed as ShellSnapshot });
         } else if (eventType === 'gap') {
@@ -259,7 +270,7 @@ export function startSseStreamLoop(
     };
 
     try {
-      while (!ctx.closed && ctx.sseAbort === abort) {
+      while (isRead()) {
         const chunk = await reader.read();
         lastChunkAt = Date.now();
         if (chunk.done) {
@@ -276,14 +287,14 @@ export function startSseStreamLoop(
               else if (field === 'data') pushDataLine(val);
             }
           }
-          if (!ctx.closed && ctx.sseAbort === abort) {
+          if (isRead()) {
             flushBlock();
           }
           break;
         }
         buffer += decoder.decode(chunk.value, { stream: true });
         let nl = buffer.indexOf('\n');
-        while (nl !== -1 && !ctx.closed && ctx.sseAbort === abort) {
+        while (nl !== -1 && isRead()) {
           const rawLine = buffer.slice(0, nl).replace(/\r$/, '');
           buffer = buffer.slice(nl + 1);
           if (rawLine === '') {
@@ -295,6 +306,9 @@ export function startSseStreamLoop(
             const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
             if (field === 'event') eventType = val;
             else if (field === 'data') pushDataLine(val);
+          } else if (ctx.oldStream && isOld()) {
+            ctx.oldStream.signsOfLife += 1;
+            if (ctx.oldStream.signsOfLife === 2) endOldStream(ctx);
           }
           nl = buffer.indexOf('\n');
         }
@@ -312,6 +326,7 @@ export function startSseStreamLoop(
       }
       try { await reader.cancel(); } catch { /* ignore */ }
       try { reader.releaseLock(); } catch { /* ignore */ }
+      if (isOld()) endOldStream(ctx);
       const wasCurrent = ctx.sseAbort === abort;
       if (wasCurrent) {
         ctx.sseAbort = null;

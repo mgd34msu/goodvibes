@@ -18,6 +18,7 @@ import {
   nameProgramWork,
   sameValues,
   unrefTimer,
+  withoutMiddle,
 } from '@goodvibes/contracts';
 import {
   detectUnverifiableCommand,
@@ -96,6 +97,8 @@ import { noteReadOutside, workflowSources } from './workflow-sources.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
+/** So much a workflow step is told of all the steps before it together. */
+const MAX_PRIOR_OUTPUT_CHARS = 32_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -304,6 +307,8 @@ export interface DaemonTurnPipeline {
     timerClock?: PausableTimerClock,
   ) => Promise<string>;
   readonly runWorkflowToolInDaemon: WorkflowToolRunner;
+  /** An agent gets to read what the steps of a run said: what they have read from outside, it has too. */
+  readonly noteRunRead: (sessionId: string, runId: string, text: string) => void;
 }
 
 export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipeline {
@@ -2691,6 +2696,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     context?.onReadOutside?.();
   };
 
+  const noteRunRead: DaemonTurnPipeline['noteRunRead'] = (sessionId, runId, text) => {
+    const { stepSessionIds, hasReadOutside } = workflowSources(sink, runId, undefined);
+    for (const stepSessionId of stepSessionIds) {
+      exposure.inherit(stepSessionId, sessionId);
+      policy.taintLedger.inherit(stepSessionId, sessionId);
+    }
+    if (!hasReadOutside) return;
+    if (!exposure.isExposed(sessionId)) exposure.record(sessionId, 'mcp', `workflow:${runId}:steps`);
+    policy.taintLedger.recordRead(sessionId, 'mcp', `workflow:${runId}:steps`, text);
+  };
+
   /** Whether the user answers a step. One from another machine brings that along. */
   const isAnsweredStep = (context: WorkflowStepRunContext | undefined): boolean =>
     !context?.startedFrom && !(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
@@ -2785,9 +2801,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ? Math.floor(rawStepTimeout)
         : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
-    const priorSummary = Object.entries(priorOutputs)
-      .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
-      .join('\n');
+    const prior = Object.entries(priorOutputs);
+    const maxEach = Math.min(8_000, Math.max(800, Math.floor(MAX_PRIOR_OUTPUT_CHARS / prior.length)));
+    const priorSummary = prior.map(([k, v]) => `[${k}]: ${withoutMiddle(v, maxEach)}`).join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
     const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;
@@ -3123,7 +3139,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       });
     }
     if (!result.ok) {
-      const errMsg = result.error || result.output || `Workflow tool "${tool.name}" failed`;
+      const errMsg = toolFailureText(tool.name, result);
       await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
         cwd: project.path,
         sessionId: sess.id,
@@ -3156,5 +3172,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     wireTurnExecutor,
     runWorkflowStepInDaemon,
     runWorkflowToolInDaemon,
+    noteRunRead,
   };
 }

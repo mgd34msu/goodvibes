@@ -5,6 +5,7 @@ export {
   assertSafePublicHttpsUrlResolved,
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
+  explained,
   fetchSafePublicText,
   isCloudMetadataHost,
   isRestrictedHost,

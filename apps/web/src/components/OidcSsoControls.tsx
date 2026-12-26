@@ -4,6 +4,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptied } from '../lib/typed-text.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
@@ -39,6 +40,43 @@ export interface OidcStatusSnapshot {
 }
 
 type OidcRoleValue = 'viewer' | 'participant' | 'editor' | 'admin';
+
+interface OidcForm {
+  readonly enabled: boolean;
+  readonly issuer: string;
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly defaultRole: OidcRoleValue;
+  readonly roleClaim: string;
+  readonly roleMapping: string;
+  readonly workspaceIds: string;
+  readonly allowedDomains: string;
+  readonly allowedEmails: string;
+  readonly scopes: string;
+  readonly requireEmailVerified: boolean;
+}
+
+const NO_OIDC: OidcForm = {
+  enabled: true,
+  issuer: '',
+  clientId: '',
+  redirectUri: '',
+  defaultRole: 'viewer',
+  roleClaim: '',
+  roleMapping: '',
+  workspaceIds: '',
+  allowedDomains: '',
+  allowedEmails: '',
+  scopes: '',
+  requireEmailVerified: true,
+};
+
+/** What was typed and is saved now goes; what was typed since then stays. */
+const withoutSaved = (saved: OidcForm) => (typed: Partial<OidcForm>): Partial<OidcForm> => {
+  const left: { -readonly [Field in keyof OidcForm]?: OidcForm[Field] } = { ...typed };
+  for (const field of Object.keys(saved) as Array<keyof OidcForm>) if (left[field] === saved[field]) delete left[field];
+  return left;
+};
 
 function parseCsvList(raw: string): string[] {
   return raw
@@ -147,19 +185,12 @@ export function OidcAdminPanel(props: {
   const { client, connected, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [busy, setBusy] = useState(false);
-  const [enabled, setEnabled] = useState(true);
-  const [issuer, setIssuer] = useState('');
-  const [clientId, setClientId] = useState('');
+  const [stored, setStored] = useState(NO_OIDC);
+  /** What was changed here and isn't saved yet: what is stored doesn't go over it. */
+  const [typed, setTyped] = useState<Partial<OidcForm>>({});
+  const form: OidcForm = { ...stored, ...typed };
+  const type = (change: Partial<OidcForm>): void => setTyped((now) => ({ ...now, ...change }));
   const [clientSecret, setClientSecret] = useState('');
-  const [redirectUri, setRedirectUri] = useState('');
-  const [defaultRole, setDefaultRole] = useState<OidcRoleValue>('viewer');
-  const [roleClaim, setRoleClaim] = useState('');
-  const [roleMappingText, setRoleMappingText] = useState('');
-  const [workspaceIdsText, setWorkspaceIdsText] = useState('');
-  const [allowedDomainsText, setAllowedDomainsText] = useState('');
-  const [allowedEmailsText, setAllowedEmailsText] = useState('');
-  const [scopesText, setScopesText] = useState('');
-  const [requireEmailVerified, setRequireEmailVerified] = useState(true);
   const [confirmOpenToAll, setConfirmOpenToAll] = useState(false);
   const [activeOpenWarning, setActiveOpenWarning] = useState<string | null>(null);
   const [revokeUserId, setRevokeUserId] = useState('');
@@ -169,25 +200,21 @@ export function OidcAdminPanel(props: {
   const hydrateFromStatus = (res: unknown): void => {
     if (!res || typeof res !== 'object' || Array.isArray(res)) return;
     const snap = res as OidcStatusSnapshot;
-    if (typeof snap.enabled === 'boolean') setEnabled(snap.enabled);
-    if (typeof snap.issuerUrl === 'string') setIssuer(snap.issuerUrl);
-    else if (typeof snap.issuer === 'string') setIssuer(snap.issuer);
-    if (typeof snap.clientId === 'string') setClientId(snap.clientId);
-    if (typeof snap.redirectUri === 'string') setRedirectUri(snap.redirectUri);
-    if (snap.defaultRole === 'viewer' || snap.defaultRole === 'participant' || snap.defaultRole === 'editor' || snap.defaultRole === 'admin') {
-      setDefaultRole(snap.defaultRole);
-    }
-    if (typeof snap.roleClaim === 'string') setRoleClaim(snap.roleClaim);
-    if (snap.roleMapping) setRoleMappingText(formatRoleMappingLines(snap.roleMapping));
-    else if (snap.configured === true) setRoleMappingText('');
-    if (Array.isArray(snap.workspaceIds)) setWorkspaceIdsText(snap.workspaceIds.join(', '));
-    else if (snap.configured === true) setWorkspaceIdsText('');
-    if (Array.isArray(snap.allowedEmailDomains)) setAllowedDomainsText(snap.allowedEmailDomains.join(', '));
-    else if (snap.configured === true) setAllowedDomainsText('');
-    if (Array.isArray(snap.allowedEmails)) setAllowedEmailsText(snap.allowedEmails.join(', '));
-    else if (snap.configured === true) setAllowedEmailsText('');
-    if (Array.isArray(snap.scopes)) setScopesText(snap.scopes.join(', '));
-    if (typeof snap.requireEmailVerified === 'boolean') setRequireEmailVerified(snap.requireEmailVerified);
+    const isConfigured = snap.configured === true;
+    setStored((before) => ({
+      enabled: snap.enabled ?? before.enabled,
+      issuer: snap.issuerUrl ?? snap.issuer ?? before.issuer,
+      clientId: snap.clientId ?? before.clientId,
+      redirectUri: snap.redirectUri ?? before.redirectUri,
+      defaultRole: snap.defaultRole ?? before.defaultRole,
+      roleClaim: snap.roleClaim ?? before.roleClaim,
+      roleMapping: snap.roleMapping || isConfigured ? formatRoleMappingLines(snap.roleMapping) : before.roleMapping,
+      workspaceIds: snap.workspaceIds?.join(', ') ?? (isConfigured ? '' : before.workspaceIds),
+      allowedDomains: snap.allowedEmailDomains?.join(', ') ?? (isConfigured ? '' : before.allowedDomains),
+      allowedEmails: snap.allowedEmails?.join(', ') ?? (isConfigured ? '' : before.allowedEmails),
+      scopes: snap.scopes?.join(', ') ?? before.scopes,
+      requireEmailVerified: snap.requireEmailVerified ?? before.requireEmailVerified,
+    }));
     const snapEmails = Array.isArray(snap.allowedEmails)
       ? snap.allowedEmails.map((s) => s.trim()).filter(Boolean)
       : [];
@@ -225,16 +252,9 @@ export function OidcAdminPanel(props: {
 
   const hostGuard = useHostEpoch(client, undefined, () => {
     setBusy(false);
-    setIssuer('');
-    setClientId('');
+    setStored(NO_OIDC);
+    setTyped({});
     setClientSecret('');
-    setRedirectUri('');
-    setRoleClaim('');
-    setRoleMappingText('');
-    setWorkspaceIdsText('');
-    setAllowedDomainsText('');
-    setAllowedEmailsText('');
-    setScopesText('');
     setConfirmOpenToAll(false);
     setActiveOpenWarning(null);
     setRevokeUserId('');
@@ -252,14 +272,14 @@ export function OidcAdminPanel(props: {
   }, [client, connected]);
 
   const disabled = !client || !connected || busy;
-  const draftAllowedDomains = parseCsvList(allowedDomainsText);
-  const draftAllowedEmails = parseCsvList(allowedEmailsText);
-  const isDraftOpenToAll = enabled && draftAllowedDomains.length === 0 && draftAllowedEmails.length === 0;
+  const draftAllowedDomains = parseCsvList(form.allowedDomains);
+  const draftAllowedEmails = parseCsvList(form.allowedEmails);
+  const isDraftOpenToAll = form.enabled && draftAllowedDomains.length === 0 && draftAllowedEmails.length === 0;
 
   const run = async (
     fn: () => Promise<unknown>,
     okMsg?: string,
-    opts?: { readonly hydrate?: boolean; readonly refreshStatus?: boolean },
+    opts?: { readonly hydrate?: boolean; readonly refreshStatus?: boolean; readonly onDone?: () => void },
   ): Promise<void> => {
     if (!client || !connected || busy) return;
     const req = hostGuard.capture();
@@ -268,6 +288,7 @@ export function OidcAdminPanel(props: {
       const res = await fn();
       if (!hostGuard.isCurrent(req)) return;
       if (opts?.hydrate) hydrateFromStatus(res);
+      opts?.onDone?.();
       if (opts?.refreshStatus) {
         try {
           const latestStatus = await client.call<OidcStatusSnapshot>('auth.oidc.status', {});
@@ -320,9 +341,9 @@ export function OidcAdminPanel(props: {
         <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
           <input
             type="checkbox"
-            checked={enabled}
+            checked={form.enabled}
             onChange={(e) => {
-              setEnabled(e.target.checked);
+              type({ enabled: e.target.checked });
               if (!e.target.checked) setConfirmOpenToAll(false);
             }}
           />
@@ -332,15 +353,15 @@ export function OidcAdminPanel(props: {
           className="gv-input"
           style={{ flex: 1 }}
           placeholder="Issuer URL (https://idp.example.com)"
-          value={issuer}
-          onChange={(e) => setIssuer(e.target.value)}
+          value={form.issuer}
+          onChange={(e) => type({ issuer: e.target.value })}
         />
         <input
           className="gv-input"
           style={{ flex: 1 }}
           placeholder="Client ID"
-          value={clientId}
-          onChange={(e) => setClientId(e.target.value)}
+          value={form.clientId}
+          onChange={(e) => type({ clientId: e.target.value })}
         />
       </div>
       <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
@@ -356,8 +377,8 @@ export function OidcAdminPanel(props: {
           className="gv-input"
           style={{ flex: 1 }}
           placeholder="Redirect URI (https://daemon.example.com/api/auth/oidc/callback)"
-          value={redirectUri}
-          onChange={(e) => setRedirectUri(e.target.value)}
+          value={form.redirectUri}
+          onChange={(e) => type({ redirectUri: e.target.value })}
         />
       </div>
       <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
@@ -366,8 +387,8 @@ export function OidcAdminPanel(props: {
           <select
             aria-label="OIDC default role"
             className="gv-select"
-            value={defaultRole}
-            onChange={(e) => setDefaultRole(e.target.value as OidcRoleValue)}
+            value={form.defaultRole}
+            onChange={(e) => type({ defaultRole: e.target.value as OidcRoleValue })}
           >
             <option value="viewer">viewer</option>
             <option value="participant">participant</option>
@@ -380,16 +401,16 @@ export function OidcAdminPanel(props: {
           style={{ flex: 1 }}
           aria-label="OIDC role claim"
           placeholder="Role claim (e.g. groups or roles)"
-          value={roleClaim}
-          onChange={(e) => setRoleClaim(e.target.value)}
+          value={form.roleClaim}
+          onChange={(e) => type({ roleClaim: e.target.value })}
         />
         <input
           className="gv-input"
           style={{ flex: 1 }}
           aria-label="Allowed workspace IDs"
           placeholder="Workspace IDs allowlist (comma-separated, blank = all)"
-          value={workspaceIdsText}
-          onChange={(e) => setWorkspaceIdsText(e.target.value)}
+          value={form.workspaceIds}
+          onChange={(e) => type({ workspaceIds: e.target.value })}
         />
       </div>
       <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
@@ -398,9 +419,9 @@ export function OidcAdminPanel(props: {
           style={{ flex: 1 }}
           aria-label="Allowed email domains"
           placeholder="Allowed email domains (e.g. company.com, eng.example.org)"
-          value={allowedDomainsText}
+          value={form.allowedDomains}
           onChange={(e) => {
-            setAllowedDomainsText(e.target.value);
+            type({ allowedDomains: e.target.value });
             if (parseCsvList(e.target.value).length > 0) setConfirmOpenToAll(false);
           }}
         />
@@ -409,9 +430,9 @@ export function OidcAdminPanel(props: {
           style={{ flex: 1 }}
           aria-label="Allowed emails"
           placeholder="Allowed emails (comma-separated, optional)"
-          value={allowedEmailsText}
+          value={form.allowedEmails}
           onChange={(e) => {
-            setAllowedEmailsText(e.target.value);
+            type({ allowedEmails: e.target.value });
             if (parseCsvList(e.target.value).length > 0) setConfirmOpenToAll(false);
           }}
         />
@@ -423,16 +444,16 @@ export function OidcAdminPanel(props: {
           style={{ flex: 1 }}
           aria-label="OIDC role mapping"
           placeholder="Role mapping (one per line: group=role, e.g. engineering=editor)"
-          value={roleMappingText}
-          onChange={(e) => setRoleMappingText(e.target.value)}
+          value={form.roleMapping}
+          onChange={(e) => type({ roleMapping: e.target.value })}
         />
         <input
           className="gv-input"
           style={{ flex: 1 }}
           aria-label="OIDC scopes"
           placeholder="Scopes (comma-separated, default: openid, profile, email)"
-          value={scopesText}
-          onChange={(e) => setScopesText(e.target.value)}
+          value={form.scopes}
+          onChange={(e) => type({ scopes: e.target.value })}
         />
       </div>
       <div className="gv-muted" style={{ fontSize: 11, marginTop: 4 }} data-testid="oidc-allowlist-signout-note">
@@ -450,7 +471,7 @@ export function OidcAdminPanel(props: {
             {activeOpenWarning && isDraftOpenToAll
               ? activeOpenWarning
               : isDraftOpenToAll
-                ? `Both allowed email domains and allowed emails are blank. Any verified account at this identity provider will be able to sign in with defaultRole "${defaultRole}".`
+                ? `Both allowed email domains and allowed emails are blank. Any verified account at this identity provider will be able to sign in with defaultRole "${form.defaultRole}".`
                 : activeOpenWarning}
           </div>
           {isDraftOpenToAll && (
@@ -470,8 +491,8 @@ export function OidcAdminPanel(props: {
         <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
           <input
             type="checkbox"
-            checked={requireEmailVerified}
-            onChange={(e) => setRequireEmailVerified(e.target.checked)}
+            checked={form.requireEmailVerified}
+            onChange={(e) => type({ requireEmailVerified: e.target.checked })}
           />
           Require verified email claim
         </label>
@@ -480,29 +501,28 @@ export function OidcAdminPanel(props: {
           className="gv-btn gv-btn-accent"
           disabled={
             disabled
-            || !issuer.trim()
-            || !clientId.trim()
-            || !redirectUri.trim()
+            || !form.issuer.trim()
+            || !form.clientId.trim()
+            || !form.redirectUri.trim()
             || (isDraftOpenToAll && !confirmOpenToAll)
           }
           onClick={() => {
             const secretToSend = clientSecret.trim();
-            setClientSecret('');
-            const parsedWorkspaceIds = parseCsvList(workspaceIdsText);
-            const parsedDomains = parseCsvList(allowedDomainsText);
-            const parsedEmails = parseCsvList(allowedEmailsText);
-            const parsedScopes = parseCsvList(scopesText);
-            const parsedRoleMapping = parseRoleMappingLines(roleMappingText);
+            const parsedWorkspaceIds = parseCsvList(form.workspaceIds);
+            const parsedDomains = parseCsvList(form.allowedDomains);
+            const parsedEmails = parseCsvList(form.allowedEmails);
+            const parsedScopes = parseCsvList(form.scopes);
+            const parsedRoleMapping = parseRoleMappingLines(form.roleMapping);
             void run(
               () => callWithStepUp('auth.oidc.configure', {
-                enabled,
-                issuerUrl: issuer.trim(),
-                clientId: clientId.trim(),
-                redirectUri: redirectUri.trim(),
-                defaultRole,
-                requireEmailVerified,
+                enabled: form.enabled,
+                issuerUrl: form.issuer.trim(),
+                clientId: form.clientId.trim(),
+                redirectUri: form.redirectUri.trim(),
+                defaultRole: form.defaultRole,
+                requireEmailVerified: form.requireEmailVerified,
                 ...(secretToSend ? { clientSecret: secretToSend } : {}),
-                ...(roleClaim.trim() ? { roleClaim: roleClaim.trim() } : {}),
+                ...(form.roleClaim.trim() ? { roleClaim: form.roleClaim.trim() } : {}),
                 ...(parsedRoleMapping ? { roleMapping: parsedRoleMapping } : {}),
                 ...(parsedWorkspaceIds.length > 0 ? { workspaceIds: parsedWorkspaceIds } : {}),
                 allowedEmailDomains: parsedDomains,
@@ -510,7 +530,13 @@ export function OidcAdminPanel(props: {
                 ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
               }),
               'Saved OIDC SSO configuration',
-              { hydrate: true },
+              {
+                hydrate: true,
+                onDone: () => {
+                  setTyped(withoutSaved(form));
+                  setClientSecret(emptied(clientSecret));
+                },
+              },
             );
           }}
         >
@@ -532,11 +558,10 @@ export function OidcAdminPanel(props: {
           onClick={() => {
             const targetUserId = revokeUserId.trim();
             if (!targetUserId) return;
-            setRevokeUserId('');
             void run(
               () => callWithStepUp('auth.oidc.revokeUser', { userId: targetUserId }),
               `Revoked OIDC user ${targetUserId}`,
-              { refreshStatus: true },
+              { refreshStatus: true, onDone: () => setRevokeUserId(emptied(revokeUserId)) },
             );
           }}
         >

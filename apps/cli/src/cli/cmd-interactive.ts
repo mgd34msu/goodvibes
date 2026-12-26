@@ -508,13 +508,14 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
     if (trimmed.startsWith('/')) {
       const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
+      const typed = trimmed.slice(1 + (cmdName?.length ?? 0)).trim();
       const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
       if (!cmd) {
         const handledByPlugin = cmdName && !parsed.sshTarget
           ? await tryInvokePluginSlashCommand({
               client: activeClient,
               cmdName,
-              args: rest.join(' '),
+              args: typed,
               sessionId: curSid,
               cwd: folderOf(curSid),
               out: hooks.out,
@@ -531,7 +532,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           return;
         }
       } else {
-        await cmd.run(rest, { ...hooks.buildContext(), commandView: hooks.commandView });
+        await cmd.run(rest, { ...hooks.buildContext(), typed, commandView: hooks.commandView });
         return;
       }
     }

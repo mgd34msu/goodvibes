@@ -8,6 +8,7 @@ import {
   type RenderedPluginPanelData,
 } from './plugin-command.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { typedAfter } from './typed-words.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from './yes-no.ts';
 
 export interface ParsedPluginNotifyEvent {
@@ -264,7 +265,7 @@ export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashC
     ctx.write(formatRenderedPluginPanel(rendered, '/panels'));
     return;
   }
-  const extraPayloadRaw = args.slice(2).join(' ').trim();
+  const extraPayloadRaw = typedAfter(ctx, args, 2);
   let payload: unknown;
   if (extraPayloadRaw) {
     try {

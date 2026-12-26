@@ -106,7 +106,7 @@ describe('R425 /delegate cluster placement & /trust /untrust slash commands', ()
 
   test('/trust and /untrust call workspace.trust.set with resolved path and trusted boolean', async () => {
     const client = new MockCommandClient({
-      'workspace.trust.set': () => ({ ok: true }),
+      'workspace.trust.set': (params) => params,
     });
     const { ctx, output } = makeCtx(client, '/workspace/repo');
 

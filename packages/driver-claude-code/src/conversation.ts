@@ -1484,7 +1484,9 @@ export class ClaudeConversation implements DriverSession {
     const failure = isRetry
       ? `Claude did not answer: ${retryReason(frame)}.`
       : `This reply was ended because no answer had come for ${SILENCE_MS / 60_000} minutes. The connection to Claude's API is stuck, or a gateway you use for it is. Send the message again, and check the gateway if you have one.`;
-    turn.silence = setTimeout(() => this.stopTurn(turn, new Error(failure)), SILENCE_MS);
+    // Before the next attempt Claude Code can wait long itself, and has said so.
+    const pauseMs = isRetry ? count(frame['retry_delay_ms']) ?? 0 : 0;
+    turn.silence = setTimeout(() => this.stopTurn(turn, new Error(failure)), Math.min(pauseMs + SILENCE_MS, 2 ** 31 - 1));
     unrefTimer(turn.silence);
   }
 

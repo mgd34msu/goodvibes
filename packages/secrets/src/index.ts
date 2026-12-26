@@ -17,7 +17,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { z } from 'zod';
-import { defineModule, type DeletedKey, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type DeletedKey, type GoodVibesModule, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
@@ -208,6 +208,9 @@ interface StoredSecretEntry {
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
 }
+
+/** Under their names. `undefined` stands for one that isn't there. */
+type StoredSecretEntries = ReadonlyMap<string, StoredSecretEntry | undefined>;
 
 type PersistedSecretEntry = StoredSecretEntry | EncryptedSecretEntryV2;
 
@@ -2041,33 +2044,81 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
    * callers cannot downgrade a `daemon-needed` credential into a `surface-local` scope.
    */
   set(keyRaw: string, value: string, requestedScope?: CredentialScopeClass): SecretMetadataRecord {
-    const key = validateSecretKey(keyRaw);
     if (!value) throw new Error('Secret value cannot be empty');
+    return this.change([[keyRaw, value]], requestedScope).written[0]!;
+  }
+
+  /**
+   * Several secrets of the service in one write, all of them or none: a token and the address it is sent to never
+   * stand there with only one of them changed. `null` removes one, `undefined` leaves it as it is. What is returned puts
+   * back what stood there, for when something that belongs to them could not be saved.
+   */
+  setAll(changes: SecretChanges): () => void {
+    const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
+    if (given.length === 0) return () => {};
+    const { before } = this.change(given, 'daemon-needed');
+    return () => {
+      this.withWriteLock(() => {
+        this.syncFromDiskIfChanged(true);
+        this.putAll(before);
+      });
+    };
+  }
+
+  /** Writes these entries at once and returns what stood there before. */
+  private putAll(entries: StoredSecretEntries): StoredSecretEntries {
+    const before = new Map([...entries.keys()].map((name) => [name, Object.hasOwn(this.entries, name) ? this.entries[name] : undefined] as const));
+    if (entries.size === 0) return before;
+    const put = (all: StoredSecretEntries): void => {
+      for (const [name, entry] of all) {
+        if (entry) this.entries[name] = entry;
+        else delete this.entries[name];
+      }
+    };
+    put(entries);
+    try {
+      this.persist();
+    } catch (err) {
+      put(before);
+      throw err;
+    }
+    this.cacheGeneration += 1;
+    for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
+    return before;
+  }
+
+  private change(
+    changes: ReadonlyArray<readonly [key: string, value: string | null]>,
+    requestedScope?: CredentialScopeClass,
+  ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
+    const wanted = changes.map(([keyRaw, value]) => {
+      const key = validateSecretKey(keyRaw);
+      if (value === '') throw new Error('Secret value cannot be empty');
+      const { scope } = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
+      return { key, value, scope };
+    });
     return this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
-      const resolved = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
-      const effectiveScope: CredentialScopeClass = resolved.scope;
       const updatedAt = Date.now();
-      const hadPrevious = Object.prototype.hasOwnProperty.call(this.entries, key);
-      const previous = this.entries[key];
-      const from = this.formerNames.get(key);
-      const former = from === undefined ? undefined : this.entries[from];
-      this.entries[key] = { value, scope: effectiveScope, updatedAt };
-      if (from !== undefined && former) this.entries[from] = { ...former, value, updatedAt };
-      try {
-        this.persist();
-      } catch (err) {
-        if (hadPrevious && previous) this.entries[key] = previous;
-        else delete this.entries[key];
-        if (from !== undefined && former) this.entries[from] = former;
-        throw err;
+      const after = new Map<string, StoredSecretEntry | undefined>();
+      for (const { key, value, scope } of wanted) {
+        for (const name of [key, this.formerNames.get(key)]) {
+          if (name === undefined) continue;
+          const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
+          // What was stored under a former name goes along; nothing is added there.
+          if (!previous && (value === null || name !== key)) continue;
+          after.set(name, value === null ? undefined : { value, scope: name !== key && previous ? previous.scope : scope, updatedAt });
+        }
       }
-      this.cacheGeneration += 1;
-      this.invalidateExternalRefCacheForValue(previous?.value);
-      this.invalidateExternalRefCacheForValue(former?.value);
-      this.invalidateExternalRefCacheForValue(value);
-      this.endStandIn(key);
-      return { key, scope: effectiveScope, updatedAt };
+      const before = this.putAll(after);
+      const written: SecretMetadataRecord[] = [];
+      let hasRemoved = false;
+      for (const { key, value, scope } of wanted) {
+        const hasEnded = this.endStandIn(key);
+        if (value !== null) written.push({ key, scope, updatedAt });
+        else if (hasEnded || before.size > 0) hasRemoved = true;
+      }
+      return { written, hasRemoved, before };
     });
   }
 
@@ -2123,24 +2174,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 
   delete(keyRaw: string): boolean {
-    const key = validateSecretKey(keyRaw);
-    return this.withWriteLock(() => {
-      this.syncFromDiskIfChanged(true);
-      const names = [key, this.formerNames.get(key)].filter((name): name is string => name !== undefined && Object.hasOwn(this.entries, name));
-      if (names.length === 0) return this.endStandIn(key);
-      const previous = names.map((name) => [name, this.entries[name]!] as const);
-      for (const name of names) delete this.entries[name];
-      try {
-        this.persist();
-      } catch (err) {
-        for (const [name, entry] of previous) this.entries[name] = entry;
-        throw err;
-      }
-      this.cacheGeneration += 1;
-      for (const [, entry] of previous) this.invalidateExternalRefCacheForValue(entry.value);
-      this.endStandIn(key);
-      return true;
-    });
+    return this.change([[keyRaw, null]]).hasRemoved;
   }
 
   /**

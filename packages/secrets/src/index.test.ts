@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -42,6 +42,32 @@ describe('@goodvibes/secrets', () => {
       expect(reopened.delete('OPENAI_API_KEY')).toBe(true);
       expect(reopened.has('OPENAI_API_KEY')).toBe(false);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a token and the address it is sent to change together or not at all', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const saved = (from = new EncryptedSecretsStore(dir)) => [from.get('BITBUCKET_TOKEN'), from.get('BITBUCKET_API_BASE'), from.get('BITBUCKET_WEBHOOK_SECRET')];
+      store.setAll({ BITBUCKET_TOKEN: 'one', BITBUCKET_API_BASE: 'https://one.example.test', BITBUCKET_WEBHOOK_SECRET: undefined });
+      const first = ['one', 'https://one.example.test', undefined];
+
+      const next = { BITBUCKET_TOKEN: 'two', BITBUCKET_API_BASE: null, BITBUCKET_WEBHOOK_SECRET: 'hook' };
+      chmodSync(dir, 0o500);
+      expect(() => store.setAll(next)).toThrow();
+      chmodSync(dir, 0o700);
+      expect(saved(store)).toEqual(first);
+      expect(saved()).toEqual(first);
+
+      const putBack = store.setAll(next);
+      expect(saved()).toEqual(['two', undefined, 'hook']);
+      putBack();
+      expect(saved(store)).toEqual(first);
+      expect(saved()).toEqual(first);
+    } finally {
+      chmodSync(dir, 0o700);
       rmSync(dir, { recursive: true, force: true });
     }
   });

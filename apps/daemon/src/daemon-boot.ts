@@ -780,7 +780,7 @@ export function createDaemonDrivers(deps: {
       resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
       secretResolver: (k) => secrets.resolveRef(k),
       secretResolverAsync: (k) => secrets.resolveRefAsync(k),
-      secretWriter: (k, v) => secrets.set(k, v, 'daemon-needed'),
+      saveSecrets: (changes) => { secrets.setAll(changes); },
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,

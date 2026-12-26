@@ -23,6 +23,13 @@ describe('mod-tailscale', () => {
         return {
           exitCode: 0,
           stdout: JSON.stringify({
+            TCP: { 443: { HTTPS: true }, 8443: { HTTPS: true }, 5432: { TCPForward: '127.0.0.1:5432' } },
+            Web: {
+              'workstation.tail.ts.net:443': {
+                Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' }, '/app': { Proxy: 'http://127.0.0.1:4410' } },
+              },
+              'workstation.tail.ts.net:8443': { Handlers: { '/notes.txt': { Path: '/srv/notes.txt' } } },
+            },
             AllowFunnel: { 'workstation.tail.ts.net:8443': true },
           }),
           stderr: '',
@@ -45,8 +52,17 @@ describe('mod-tailscale', () => {
     expect(calls[2]).toEqual(['serve', 'status', '--json']);
     expect(calls[3]).toEqual(['serve', '--bg', '--https=443', '--set-path=/app', 'http://127.0.0.1:4410']);
 
-    const disabled = await svc.serveDisable();
-    expect(disabled.disabled).toBe(true);
+    expect(await svc.listServed()).toEqual([
+      { address: 'https://workstation.tail.ts.net/', leadsTo: 'http://127.0.0.1:3000', isPublic: false },
+      { address: 'https://workstation.tail.ts.net/app/', leadsTo: 'http://127.0.0.1:4410', isPublic: false },
+      { address: 'https://workstation.tail.ts.net:8443/notes.txt', leadsTo: '/srv/notes.txt', isPublic: true },
+      { address: 'workstation.tail.ts.net:5432', leadsTo: '127.0.0.1:5432', isPublic: false },
+    ]);
+    // What the person opened there besides stays open.
+    expect(await svc.serveDisable(served.address ?? '')).toEqual({ disabled: true });
+    expect(calls.at(-1)).toEqual(['serve', '--https=443', '--set-path=/app', 'off']);
+    expect(await svc.serveDisable('workstation.tail.ts.net:5432')).toEqual({ disabled: true });
+    expect(calls.at(-1)).toEqual(['serve', '--tcp=5432', 'off']);
   });
 
   test('refuses serveEnable when Funnel is active on target port or BackendState is not Running', async () => {

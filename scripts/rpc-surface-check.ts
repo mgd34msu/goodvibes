@@ -708,6 +708,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'tailscale.peers': 'ui',
   'tailscale.serveDisable': 'ui',
   'tailscale.serveEnable': 'ui',
+  'tailscale.serveList': 'ui',
   'tailscale.status': 'ui',
   'templates.delete': 'ui',
   'templates.list': 'ui',

@@ -23,7 +23,15 @@ interface TailscaleStatus {
   readonly peers: readonly TailscaleDevice[];
 }
 
+/** One address on this computer that is open to them; anything on it can have opened one. */
+interface TailscaleOpening {
+  readonly address: string;
+  readonly leadsTo: string;
+  readonly isPublic: boolean;
+}
+
 const SMALL = { fontSize: 12 } as const;
+const ANYWHERE = { minWidth: 0, overflowWrap: 'anywhere' } as const;
 const USUAL_PORT = 4878;
 
 /** The port GoodVibes answers at, where the app is connected to it directly. */
@@ -46,33 +54,41 @@ function statusLine({ backendState, self }: TailscaleStatus): string {
 export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenPart) {
   const [status, setStatus] = useState<TailscaleStatus>();
   const [typedPort, setTypedPort] = useState<string>();
-  const [address, setAddress] = useState<string>();
-  const [asked, setAsked] = useState<'open' | 'close'>();
+  const [open, setOpen] = useState<readonly TailscaleOpening[]>([]);
+  const [asked, setAsked] = useState<'open' | TailscaleOpening>();
   const { readings, read } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setStatus(undefined);
     setTypedPort(undefined);
-    setAddress(undefined);
+    setOpen([]);
     setAsked(undefined);
   });
   const reading = readings['status'];
   const isOff = isBusy || !isConnected;
-  const load = (why: WhyRead): void => void read<TailscaleStatus>('status', 'tailscale.status', {}, setStatus, why);
+  const loadOpen = (why: WhyRead): void => void read<{ readonly open: readonly TailscaleOpening[] }>('open', 'tailscale.serveList', {}, (r) => setOpen(r.open), why);
+  const load = (why: WhyRead): void => {
+    void read<TailscaleStatus>('status', 'tailscale.status', {}, setStatus, why);
+    loadOpen(why);
+  };
   useReadingByItself(client, isConnected, undefined, load);
 
   const portText = typedPort ?? String(portOf(client));
   const port = Number(portText);
   const isPort = /^\d+$/.test(portText.trim()) && port >= 1 && port <= 65_535;
-  const open = (): Promise<boolean> => act(async () => {
-    const made = await call('tailscale.serveEnable', { port }) as { readonly address?: string };
-    setAddress(made.address);
+  const openPort = (): Promise<boolean> => act(async () => {
+    await call('tailscale.serveEnable', { port });
+    loadOpen({ isChanged: true });
     return 'Your Tailscale devices can open it now.';
   });
-  const close = (): Promise<boolean> => act(async () => {
-    await call('tailscale.serveDisable', {});
-    setAddress(undefined);
-    return 'Nothing on this computer is open over Tailscale Serve any more.';
+  const close = ({ address }: TailscaleOpening): Promise<boolean> => act(async () => {
+    await call('tailscale.serveDisable', { address });
+    setOpen((all) => all.filter((one) => one.address !== address));
+    loadOpen({ isChanged: true });
+    return `Your Tailscale devices can't open ${address} any more.`;
+  });
+  const copy = (address: string): void => void safeCopyText(address).then((isCopied) => {
+    onNotify(isCopied ? 'Copied.' : "This browser didn't copy it. Select it and copy it by hand.", isCopied ? 'success' : 'error');
   });
 
   if (reading?.isOff) {
@@ -96,22 +112,22 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         </Field>
         <div className="gv-row-wrap">
           <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !isPort}>Open It to Them</button>
-          <button type="button" className="gv-btn" disabled={isOff} onClick={() => setAsked('close')}>Close It Again</button>
         </div>
-        {address !== undefined && (
-          <div className="gv-row-between" style={SMALL}>
-            <span>They open it at <a href={address} target="_blank" rel="noreferrer" style={{ overflowWrap: 'anywhere' }}>{address}</a></span>
-            <button
-              type="button"
-              className="gv-btn"
-              onClick={() => void safeCopyText(address).then((isCopied) => {
-                onNotify(isCopied ? 'Copied.' : "This browser didn't copy it. Select it and copy it by hand.", isCopied ? 'success' : 'error');
-              })}
-            >
-              Copy
-            </button>
+        {isRead(reading) && <ReadingLine reading={readings['open']} what="The addresses that are open" onLoad={() => loadOpen({ isByPerson: true })} />}
+        {open.length > 0 && <strong style={SMALL}>Open to Them Now</strong>}
+        {open.map((opening) => (
+          <div key={opening.address} className="gv-row-between" style={SMALL}>
+            <div style={ANYWHERE}>
+              {/^https?:/.test(opening.address) ? <a href={opening.address} target="_blank" rel="noreferrer">{opening.address}</a> : opening.address}
+              {opening.leadsTo && <div className="gv-muted">Leads to {opening.leadsTo}</div>}
+              {opening.isPublic && <div>Tailscale Funnel is on for it, so everybody on the internet can open it.</div>}
+            </div>
+            <div className="gv-row">
+              <button type="button" className="gv-btn" aria-label={`Copy ${opening.address}`} onClick={() => copy(opening.address)}>Copy</button>
+              <button type="button" className="gv-btn" aria-label={`Close ${opening.address}`} disabled={isOff} onClick={() => setAsked(opening)}>Close</button>
+            </div>
           </div>
-        )}
+        ))}
       </form>
       <div className="gv-card">
         <strong>Your Tailscale Devices{countOf(peers.length)}</strong>
@@ -128,13 +144,13 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         title={asked === 'open' ? `Open Port ${portText.trim()} to Your Tailscale Devices?` : 'Close It to Your Tailscale Devices?'}
         message={asked === 'open'
           ? 'Every device in your Tailscale network can open what answers there. For GoodVibes itself they still need a token or a pairing code.'
-          : 'This also ends everything else on this computer that is open over Tailscale Serve. Devices that use such an address lose the connection.'}
+          : `Devices that use ${asked?.address ?? 'it'} lose the connection.`}
         confirmLabel={asked === 'open' ? 'Open It' : 'Close It'}
         danger
         onCancel={() => setAsked(undefined)}
         onConfirm={() => {
           setAsked(undefined);
-          void (asked === 'open' ? open() : close());
+          if (asked) void (asked === 'open' ? openPort() : close(asked));
         }}
       />
     </div>

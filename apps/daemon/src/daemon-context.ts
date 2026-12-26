@@ -75,6 +75,7 @@ import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollbac
 import type { CheckoutPlace } from './checkout-update.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
+import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -501,6 +502,8 @@ export interface DaemonContext {
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly exposure: ExposureTracker;
+  /** What the pages of MCP tools want the agent to know. */
+  readonly pageContexts: PageContexts;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly updates: Updates;

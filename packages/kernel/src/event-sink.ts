@@ -51,6 +51,7 @@ import {
   RPC_RESEND_WITHIN_MS,
   withProgress,
   withToolAttachments,
+  WORKFLOW_NODE_PREFIX,
   type AcpAgentRecord,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -615,8 +616,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       });
     }
 
-    const stuckFleet = this.listFleetNodes().filter(
-      (f) => f.status === 'running' && !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
+    const runningFleet = this.listFleetNodes().filter((f) => f.status === 'running');
+    // A workflow run that goes on says so itself. One that ended up to version 4.4.0 was left as running.
+    for (const f of runningFleet) {
+      if (f.id.startsWith(WORKFLOW_NODE_PREFIX)) eventsToCommit.push({ event: { type: 'fleet.removed', nodeId: f.id } });
+    }
+    const stuckFleet = runningFleet.filter(
+      (f) => !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
     );
     for (const f of stuckFleet) {
       eventsToCommit.push({
@@ -2209,12 +2215,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return kept;
   }
 
-  /** The calls of a turn that still run. */
-  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+  callsOfTurn(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
     const row = this.db.query<{ tools_json: string | null }, [string, string]>(
       "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
     ).get(sessionId, turnId);
-    return (JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[]).filter(({ status }) => status === 'running');
+    return JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[];
+  }
+
+  /** The calls of a turn that still run. */
+  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+    return this.callsOfTurn(sessionId, turnId).filter(({ status }) => status === 'running');
   }
 
   /** What a turn said it used, and whether a later one of the session has said so too. */

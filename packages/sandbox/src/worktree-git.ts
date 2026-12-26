@@ -16,6 +16,11 @@ export interface GitFolder {
   readonly missing: readonly string[];
   /** Folders on the way to a fixed file: they must not be moved away either. */
   readonly onTheWay: readonly string[];
+  /**
+   * For a command that works in another worktree of the repository: where Git notes a rebase in the main one, with the
+   * programs it runs next.
+   */
+  readonly rebase?: string | undefined;
   /** The `.git` file that leads to it, if a command could lead Git elsewhere by changing it. */
   readonly pointer?: string | undefined;
   /** Whether it is the one of a submodule and lies in a fixed folder of another one. */
@@ -25,8 +30,13 @@ export interface GitFolder {
 /** What is closed in a writable Git folder, whether it is there or not. Git may start to follow a `config.worktree` at any time. */
 export const closedIn = (git: GitFolder): readonly string[] => {
   const paths = [...git.fixed, ...git.missing];
-  return [...new Set([...paths, ...paths.map((path) => join(dirname(path), 'config.worktree'))])];
+  return [...new Set([...paths, ...paths.map((path) => join(dirname(path), 'config.worktree')), ...(git.rebase ? [git.rebase] : [])])];
 };
+
+/** The folder with the worktrees of a repository. Each one has a folder of its own in there. */
+export const worktreesOf = (git: GitFolder): string => join(git.path, 'worktrees');
+/** The name of the worktree a command works in, among those of the repository, or nothing if it isn't in one. */
+export const ownWorktreeIn = (git: GitFolder): string => (git.onTheWay.length > 0 ? basename(git.onTheWay.at(-1) ?? '') : '');
 
 /** The settings of a Git folder. Which remote branch belongs to a branch is all of it that a command can change. */
 export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config');
@@ -34,23 +44,26 @@ export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config
 /**
  * What a command sees of a writable Git folder. Each folder with something fixed in it is read-only as a whole, and only
  * the folders in it are writable: the protection of a single file would be gone as soon as another program puts a new
- * file in its place, as Git does each time it saves settings. What Git makes beside the fixed files, the helper makes.
+ * file in its place, as Git does each time it saves settings. What Git makes beside the fixed files, the helper makes. And
+ * what a command does with the other worktrees of the repository goes through the helper as well (see `tree-answers.ts`).
  */
 export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount[]; readonly watched: readonly WatchedFolder[] } {
-  const never = new Map<string, Set<string>>([[git.path, new Set()]]);
+  const never = new Map<string, Set<string>>([[git.path, new Set(['worktrees', ...(git.rebase ? [basename(git.rebase)] : [])])]]);
   for (const path of [...git.fixed, ...git.missing]) never.set(dirname(path), (never.get(dirname(path)) ?? new Set()).add(basename(path)));
-  for (const path of git.onTheWay) never.get(dirname(path))?.add(basename(path));
   // Git may start to follow it at any time, and the person may make one meanwhile.
   for (const names of never.values()) names.add('config.worktree');
   const bind = (path: string): Mount => ({ kind: 'bind', source: path, path, folder: true });
-  const mounts: Mount[] = git.onTheWay.filter((path) => !never.has(path)).map(bind);
+  const mounts: Mount[] = [];
   for (const [folder, names] of never) {
     mounts.push({ kind: 'ro-bind', source: folder, path: folder, folder: true });
     for (const entry of readdirSync(folder, { withFileTypes: true })) {
       if (entry.isDirectory() && !names.has(entry.name)) mounts.push(bind(join(folder, entry.name)));
     }
   }
-  return { mounts, watched: [...never].map(([folder, names]) => ({ seenAt: folder, target: folder, never: [...names] })) };
+  return {
+    mounts,
+    watched: [...never].map(([folder, names]) => ({ seenAt: folder, target: folder, never: [...names], ownWorktree: folder === git.path ? ownWorktreeIn(git) : undefined })),
+  };
 }
 
 export interface GitAccess {
@@ -297,6 +310,7 @@ export function gitAccessFor(options: {
       fixed: fixed ?? [],
       missing: [join(git.project, 'commondir')],
       onTheWay: git.own === git.project ? [] : [dirname(git.own), git.own],
+      rebase: git.own === git.project ? undefined : join(git.project, 'rebase-merge'),
       pointer: git.pointer,
     });
     // A worktree has the Git folders of its submodules in its own one, which is open already.

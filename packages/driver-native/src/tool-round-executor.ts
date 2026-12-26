@@ -1,5 +1,5 @@
 import { MAX_ATTACHMENT_BASE64_CHARS, type ToolOutput } from '@goodvibes/contracts';
-import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
+import type { DriverMcpCall, DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
@@ -159,6 +159,14 @@ export async function executeToolCallRound(
       // Never let UI/activity callback throws abort tool preparation or orphan tool_use blocks
     }
   };
+  const safeOnMcpCall = (callId: string, call: DriverMcpCall): void => {
+    if (!call.toolName.startsWith('mcp:')) return;
+    try {
+      callbacks.onMcpCall?.(callId, call);
+    } catch {
+      // Neither does what a page is told
+    }
+  };
   const safeOnToolResult = (
     callId: string,
     status: 'done' | 'error' | 'cancelled',
@@ -285,6 +293,7 @@ export async function executeToolCallRound(
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: tool.name, errMsg });
         continue;
       }
+      safeOnMcpCall(call.id, { toolName: tool.name, arguments: parsed.data });
       safeOnToolCall({
         callId: call.id,
         toolName: tool.name,
@@ -556,6 +565,7 @@ export async function executeToolCallRound(
                   ...(isReadOnlySession?.() ? { isReadOnlySession: true } : {}),
                   signal,
                   onProgress: (said, since) => callbacks.onToolProgress?.(item.callId, said, since),
+                  passMcpResult: (result) => safeOnMcpCall(item.callId, { toolName: tool.name, arguments: effectiveData, result }),
                   exposure,
                   taintLedger,
                   judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,

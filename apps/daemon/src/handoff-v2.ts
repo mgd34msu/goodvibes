@@ -71,6 +71,7 @@ import {
   type ArrivedPlace,
 } from './handoff-folders.ts';
 import { createHandoffWaiting, type HandoffWaiting } from './handoff-waiting.ts';
+import { isPageRecord, pageRecordOf } from './mcp-pages.ts';
 import { readSeenFile } from './seen-files.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestBytes, type HttpRequestHelpers } from './http/shared.ts';
@@ -377,7 +378,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       if (keptNotes.length > 0) notes[sessionId] = keptNotes;
       const outputs: NonNullable<HandoffEnvelopeV2['toolOutputs']>[string] = [];
       for (const { turnId, tools } of [...messages].reverse()) {
-        const callIds = (tools ?? []).filter((t) => t.output).map((t) => t.callId);
+        const callIds = (tools ?? []).flatMap((t) => [...(t.output ? [t.callId] : []), ...(t.page ? [pageRecordOf(t.callId)] : [])]);
         if (!turnId || callIds.length === 0 || shownCharsLeft <= 0) continue;
         for (const { callId, text: kept } of daemon.sink.getToolOutputs(sessionId, turnId, callIds)) {
           const text = redactExportText(kept, exportCtx);
@@ -701,7 +702,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
       const outputs = (validated.toolOutputs?.[node.session.id] ?? []).map((o) => ({
         ...o,
-        text: boundToolOutput({ kind: 'text', text: o.text }).text,
+        // Without its middle, what is kept for a page could not be read any more.
+        text: isPageRecord(o.callId) ? o.text : boundToolOutput({ kind: 'text', text: o.text }).text,
       }));
       const arrivedOutputs = new Set(outputs.map((o) => callKey(o.turnId, o.callId)));
       const messageIds = new Map<string, string>();

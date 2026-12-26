@@ -21,7 +21,7 @@ import {
   quoteImapString,
 } from './imap-protocol.ts';
 import { readMailContent, type WrittenText } from './mail-content.ts';
-import { MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
+import { KEEP_AFTER_MS, MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
 import {
   decodeMimeBody,
   decodeRfc2047,
@@ -176,7 +176,7 @@ export async function appendDraftViaImap(config: {
     if (!cont.ready) {
       throw new Error(`IMAP APPEND rejected: ${redactKnownValues(cont.lines[cont.lines.length - 1] ?? 'no continuation', [config.pass])}`);
     }
-    sock.write(`${normalizedRaw}\r\n`);
+    await io.sendAll(Buffer.from(`${normalizedRaw}\r\n`));
     const appendLines = await io.readImapUntilTag('A3');
     if (!/^A3 OK\b/i.test(appendLines[appendLines.length - 1] ?? '')) {
       throw new Error(`IMAP APPEND failed: ${redactKnownValues(appendLines[appendLines.length - 1] ?? 'unknown error', [config.pass])}`);
@@ -197,8 +197,6 @@ const HEADER_FOLLOWS = /BODY\[HEADER[^[\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i;
 const FIRST_TEXT_BYTES = 16_384;
 /** Further pieces of a longer text; the reader takes at most 256 KiB at once. */
 const NEXT_TEXT_BYTES = 200 * 1024;
-/** Time for the texts of one sync. It lies below the limit of the connection, so what has arrived is always kept. */
-const TEXT_FETCH_BUDGET_MS = 35_000;
 
 /** The bytes a server answered for one section of a mail, sent as a literal or as a quoted string. */
 export function readSectionPiece(
@@ -228,7 +226,6 @@ async function fetchWholeText(
     readonly section: string;
     readonly start: Buffer;
     readonly asked: number;
-    readonly deadlineAt: number;
     readonly signal?: AbortSignal | undefined;
   },
 ): Promise<{ readonly bytes: Buffer; readonly missing?: MissingText | undefined }> {
@@ -242,7 +239,6 @@ async function fetchWholeText(
   });
   for (let n = 1; ; n += 1) {
     if (have >= MAX_TEXT_BYTES) return result('too-long');
-    if (Date.now() > input.deadlineAt) return result('no-time');
     if (io.isClosed()) return result('refused');
     const tag = `${input.tag}N${n}`;
     const asked = Math.min(NEXT_TEXT_BYTES, MAX_TEXT_BYTES - have);
@@ -271,7 +267,7 @@ export async function fetchRecentViaImap(config: ImapMailbox & {
   readonly sinceUid?: number | undefined;
   readonly expectedUidValidity?: number | undefined;
 }): Promise<ImapFetchedMessage[]> {
-  const textDeadlineAt = Date.now() + TEXT_FETCH_BUDGET_MS;
+  const keepAt = Date.now() + KEEP_AFTER_MS;
   const resolved = !config.socketFactory || config.dnsLookupFn
     ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn)
     : { host: config.host.trim(), addresses: [] as readonly string[] };
@@ -594,7 +590,6 @@ export async function fetchRecentViaImap(config: ImapMailbox & {
                   section: 'TEXT',
                   start: bodyBytes,
                   asked: FIRST_TEXT_BYTES,
-                  deadlineAt: textDeadlineAt,
                   signal: config.signal,
                 });
                 bodyBytes = whole.bytes;
@@ -757,7 +752,7 @@ export async function fetchRecentViaImap(config: ImapMailbox & {
       if (useUidRange && rec.uid !== undefined && rec.uid <= config.sinceUid!) {
         continue;
       }
-      if (messages.length > 0 && Date.now() > textDeadlineAt) break;
+      if (messages.length > 0 && Date.now() > keepAt) break;
       const fetchTarget = rec.uid !== undefined ? `UID FETCH ${rec.uid}` : `FETCH ${rec.seq!}`;
       const hdrs = parseHeaderBlock(rec.headerRaw, rec.bodyStructure);
       // M-15 / Cycle 7 #1: Extract canonical address from raw pre-RFC-2047 From: header before decoding display names.
@@ -783,7 +778,6 @@ export async function fetchRecentViaImap(config: ImapMailbox & {
           section,
           start: first,
           asked,
-          deadlineAt: textDeadlineAt,
           signal: config.signal,
         });
         return { text: decodeMimeBody(bytes, part.encoding, part.charset ?? charset), ...(missing ? { missing } : {}) };

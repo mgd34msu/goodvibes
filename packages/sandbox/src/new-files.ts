@@ -27,6 +27,7 @@ import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
+import { WorktreeCheck } from './worktree-check.ts';
 
 /**
  * New files a contained command makes directly in a folder that holds protected entries.
@@ -72,6 +73,8 @@ interface OpenFolder {
 
 const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
+/** What the worktrees of a repository were like when the command started. */
+const WORKTREES_NAME = 'worktrees.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
 const USER_NAME = 'used-by';
 const LOOK_EVERY_MS = 500;
@@ -110,7 +113,8 @@ function isMountPoint(path: string): boolean {
   const st = lstatOrNull(path);
   if (st === null) return false;
   const mode = st.mode & 0o7777;
-  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && mode === MOUNT_POINT_MODE.file;
+  // The helper opens the one of a file for writing now and then, for which it may be written to for a moment.
+  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && (mode & ~0o200) === MOUNT_POINT_MODE.file;
 }
 
 /** The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it. */
@@ -252,6 +256,8 @@ const firstPart = (rel: string): string => rel.split('/')[0] ?? rel;
 export interface StandInPlace {
   readonly target: string;
   readonly seenAt: string;
+  /** Whether it is a folder of the project: see `WatchedFolder`. */
+  readonly isInProject: boolean;
 }
 
 /** When a folder last changed, as the helper reads it. */
@@ -276,6 +282,7 @@ export class StandInFolders {
   private readonly lastLook = new Map<string, { readonly mtimeMs: number; readonly at: number }>();
   /** Where the command sees each folder. */
   private readonly seenAt = new Map<string, string>();
+  private readonly inProject = new Set<string>();
   /** The mount points of each folder, and which of them are folders. They stay for the next command: making them takes longest. */
   private readonly points = new Map<string, Map<string, boolean>>();
   /** When each real folder last changed before its entries were read. */
@@ -286,6 +293,7 @@ export class StandInFolders {
   private gitSettings: GitSettingsCopy[] = [];
   private gitFolders: GitFolderCopy[] = [];
   private gitReports: GitReports | undefined;
+  private worktrees: WorktreeCheck | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
   private folders: StandInFolder[];
@@ -324,7 +332,7 @@ export class StandInFolders {
     return null;
   }
 
-  private addFolder({ target, seenAt }: StandInPlace): void {
+  private addFolder({ target, seenAt, isInProject }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
       const mode = modeIfWritable(target);
@@ -333,6 +341,7 @@ export class StandInFolders {
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
+      if (isInProject) this.inProject.add(path);
       this.points.set(path, new Map());
     } catch {
       // Not writable.
@@ -399,6 +408,12 @@ export class StandInFolders {
     return writeGitCommand(this.dir, this.gitFolders, this.gitReports, gitSettings);
   }
 
+  /** Has the worktrees of the command's repositories looked after as well, where no helper does. */
+  watchWorktrees(check: WorktreeCheck): void {
+    this.worktrees = check;
+    this.write(WORKTREES_NAME, check.toText());
+  }
+
   /**
    * Notes what is mounted into each folder, puts something there to mount it on, and starts carrying new files over.
    * `protectedPaths` are all paths the command must not write. With `isLeftToHelper`, the helper in the sandbox carries over
@@ -451,7 +466,7 @@ export class StandInFolders {
     });
     running.add(this);
     this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0) {
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) {
       this.timer = setInterval(() => this.look(), LOOK_EVERY_MS);
       this.timer.unref();
     }
@@ -464,6 +479,7 @@ export class StandInFolders {
       seenAt: this.seenAt.get(path) ?? target,
       target,
       standIn: { path, changed: this.readAt.get(path) ?? '' },
+      isInProject: this.inProject.has(path),
       never: [...new Set([...covered, ...hidden.map(firstPart), HELPER_NAME])],
     }));
   }
@@ -537,6 +553,7 @@ export class StandInFolders {
   look(): void {
     this.gitReports?.look();
     for (const settings of this.gitSettings) settings.look();
+    this.worktrees?.look();
     if (this.isLeftToHelper) return;
     for (const folder of this.folders) {
       try {
@@ -653,8 +670,12 @@ export class StandInFolders {
     this.isLeftToHelper = false;
     rmSync(join(this.dir, USER_NAME), { force: true });
     if (running.delete(this)) this.look();
-    const notes: string[] = [...(this.gitReports ? [this.gitReports] : []), ...this.gitFolders, ...this.gitSettings].flatMap((git) => git.finish());
+    const git = [...(this.gitReports ? [this.gitReports] : []), ...this.gitFolders, ...this.gitSettings, ...(this.worktrees ? [this.worktrees] : [])];
+    const notes: string[] = git.flatMap((each) => each.finish());
     this.gitReports = undefined;
+    if (this.worktrees) rmSync(join(this.dir, WORKTREES_NAME), { force: true });
+    this.written.delete(WORKTREES_NAME);
+    this.worktrees = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
     let isAsBefore = this.key !== null && this.gitFolders.length === 0;
     for (const [i, folder] of this.folders.entries()) {
@@ -816,6 +837,7 @@ export class StandInFolders {
           ...new GitReports(dir, GitSettingsCopy.leftIn(dir)).finish(),
           ...GitFolderCopy.carryOverAbandoned(dir),
           ...GitSettingsCopy.finishAbandoned(dir),
+          ...WorktreeCheck.finishAbandoned(join(dir, WORKTREES_NAME)),
         ]) console.warn(`[goodvibes:sandbox] ${note}`);
         let folders: StandInFolder[] = [];
         try {

@@ -368,11 +368,14 @@ function assertGvBackupExtension(filePath: string, flagLabel: string): string | 
   return null;
 }
 
-async function* piecesUntilLost(body: AsyncIterable<Uint8Array>, origin: string): AsyncGenerator<Uint8Array> {
+async function* piecesUntilLost(body: ReadableStream<Uint8Array>, origin: string): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
   try {
-    yield* body;
+    for (let piece = await reader.read(); !piece.done; piece = await reader.read()) yield piece.value;
   } catch (err) {
     throw wasConnectionLost(err) ? new Error(`The connection to ${origin} was lost before the whole backup was here`) : err;
+  } finally {
+    await reader.cancel().catch(() => {});
   }
 }
 

@@ -198,6 +198,8 @@ const tokenFor = (lines: number, id: number): string => `[Pasted ${lines} lines 
 const PASTE_TOKENS = /\[(?:Pasted \d+ lines|Image) #\d+\]/g;
 /** No token is as long as this. */
 const PASTE_TOKEN_REACH = 64;
+/** An empty line stands between messages that are put together. */
+const BETWEEN_DRAFTS = '\n\n';
 /** A longer text from before is shown as a token. */
 const MAX_SHOWN_CHARS = 20_000;
 
@@ -238,6 +240,50 @@ export function foldDraft(text: string, images: readonly PasteBlock[]): Composer
     return folded;
   }).join('');
   return { text: shown, cursor: shown.length, pasteBlocks };
+}
+
+/** Several messages as one, each in a paragraph of its own. Of two pastes with the same number, the later one gets another. */
+export function joinDrafts(drafts: readonly ComposerDraft[]): ComposerDraft {
+  const [first, ...others] = drafts.filter(({ text }) => text.trim());
+  if (!first) return drafts.at(-1) ?? { text: '', cursor: 0, pasteBlocks: [] };
+  if (others.length === 0) return first;
+  const pasteBlocks = [...first.pasteBlocks];
+  const texts = others.map((draft) => {
+    const tokens = new Map<string, string>();
+    for (const block of draft.pasteBlocks) {
+      const isTaken = pasteBlocks.some((other) => pasteIdOf(other) === pasteIdOf(block));
+      const token = isTaken ? block.token.replace(/\d+(?=\]$)/, String(Math.max(...pasteBlocks.map(pasteIdOf)) + 1)) : block.token;
+      tokens.set(block.token, token);
+      pasteBlocks.push(isTaken ? { ...block, token, ...(block.image ? { content: token } : {}) } : block);
+    }
+    return draft.text.replace(PASTE_TOKENS, (token) => tokens.get(token) ?? token);
+  });
+  const text = [first.text, ...texts].join(BETWEEN_DRAFTS);
+  return { text, cursor: text.length, pasteBlocks };
+}
+
+/**
+ * A draft without `message`, whether that is all of it or was put together with others, or undefined when it isn't in
+ * there. `read` gives the message that a part of the text stands for.
+ */
+export function withoutMessage({ text, cursor, pasteBlocks }: ComposerDraft, message: string, read: (part: string) => string): ComposerDraft | undefined {
+  const breaks: number[] = [];
+  for (let at = text.indexOf(BETWEEN_DRAFTS); at >= 0; at = text.indexOf(BETWEEN_DRAFTS, at + 1)) breaks.push(at);
+  for (const from of [undefined, ...breaks]) {
+    const start = from === undefined ? 0 : from + BETWEEN_DRAFTS.length;
+    if (!read(text.slice(start)).startsWith(message)) continue;
+    const end = [...breaks, text.length].find((at) => at >= start && read(text.slice(start, at)) === message);
+    if (end === undefined) continue;
+    const before = text.slice(0, from ?? 0);
+    const left = [before, text.slice(end + BETWEEN_DRAFTS.length)].filter(Boolean).join(BETWEEN_DRAFTS);
+    const goes = text.length - left.length;
+    return {
+      text: left,
+      cursor: cursor <= before.length ? cursor : Math.max(before.length, cursor - goes),
+      pasteBlocks: pasteBlocks.filter(({ token }) => left.includes(token)),
+    };
+  }
+  return undefined;
 }
 
 /** The text with everything that was pasted, in place of the tokens. */

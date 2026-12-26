@@ -513,7 +513,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
     }, {
       ...hooks.messageHooks,
-      onSent: (messageId) => hooks.onSend?.(content, messageId),
+      onSent: (messageId) => {
+        hooks.messageHooks.onSent?.(messageId);
+        hooks.onSend?.(content, messageId);
+      },
       onFailed: (err) => {
         // They go with the message when that is sent again.
         shellOutputs.putBack(curSid, outputs);

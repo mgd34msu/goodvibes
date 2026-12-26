@@ -7,7 +7,6 @@ import {
 import { fromService, NotReachedError } from './not-reached.ts';
 import { deriveHttpBaseUrl, getRouteKey, type ClientRoute } from './routes.ts';
 import { shareHeaders } from './share-sign-in.ts';
-import { measureUtf8Bytes } from './wire-compact.ts';
 import {
   buildRelativeSsePath,
   computeReconnectDelayMs,
@@ -258,13 +257,11 @@ export function startSseStreamLoop(
       }
       const payload = lines.join('\n');
       try {
-        const rawParsed = JSON.parse(payload) as unknown;
-        const decoded = decodeIncomingWirePayload(ctx.options.compact, rawParsed, measureUtf8Bytes(payload));
-        const parsed = decoded.payload;
+        const parsed = decodeIncomingWirePayload(ctx.options.compact, JSON.parse(payload) as unknown);
         if (isOld()) {
           const { seq: oldSeq } = parsed as EventEnvelope;
           if (type !== 'event' || oldSeq > (ctx.oldStream?.afterSeq ?? 0)) endOldStream(ctx);
-          else if (oldSeq === 0) ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope }, decoded.effectiveBytes);
+          else if (oldSeq === 0) ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope });
         } else if (type === 'snapshot') {
           markStreamHealthy();
           ctx.handleFrame({ kind: 'snapshot', snapshot: parsed as ShellSnapshot });
@@ -282,10 +279,10 @@ export function startSseStreamLoop(
           }
         } else if (type === 'event' || type === 'message') {
           markStreamHealthy();
-          ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope }, decoded.effectiveBytes);
+          ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope });
         }
       } catch {
-        // A malformed, decompression-bomb, or excessively nested payload
+        // A malformed or excessively nested payload
         if (canBeSkipped) ctx.skipEvent(seq);
       }
     };

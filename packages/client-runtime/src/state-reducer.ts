@@ -125,7 +125,7 @@ export interface ClientRuntimeState {
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
   readonly needsResync?: boolean | undefined;
   readonly resyncSessionIds?: readonly string[] | undefined;
-  /** Monotonic counter incremented whenever a snapshot replaces state after a gap or stream-budget burst resync. */
+  /** Monotonic counter incremented whenever a snapshot replaces state after a gap. */
   readonly resyncEpoch?: number | undefined;
   /** Wire protocol major version advertised by the connected daemon (defaults to 1 for older v4 daemons). */
   readonly daemonProtocolVersion?: number | undefined;

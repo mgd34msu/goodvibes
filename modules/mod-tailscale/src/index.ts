@@ -27,7 +27,7 @@ export interface TailscaleOpening {
   readonly isPublic: boolean;
 }
 
-export type TailscaleRunner = (args: readonly string[]) => Promise<{
+export type TailscaleRunner = (args: readonly string[], input?: string) => Promise<{
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
@@ -46,7 +46,8 @@ function validateServePath(path: string): string {
   return trimmed;
 }
 
-const NOT_UNDERSTOOD = 'GoodVibes does not understand the answer of Tailscale.';
+const NO_ANSWER = 'Tailscale did not answer.';
+const NOT_UNDERSTOOD ='GoodVibes does not understand the answer of Tailscale.';
 const FUNNEL_NOT_UNDERSTOOD = `${NOT_UNDERSTOOD} So it is not certain that only your own network would reach GoodVibes, and nothing was changed.`;
 
 const isPort = (port: number): boolean => Number.isInteger(port) && port >= 1 && port <= 65535;
@@ -81,16 +82,40 @@ const fieldsOf = (value: unknown): Record<string, unknown> => (
 
 interface Served {
   readonly opening: TailscaleOpening;
-  /** What Tailscale is told to end this one alone. */
+  /** What Tailscale is told to end this one alone. It takes the name this computer has now for it. */
   readonly off: readonly string[];
+  /** The parts of the configuration it is in: none for what stays open by itself. */
+  readonly within: readonly string[];
+  readonly hostPort: string;
+  /** Not for a bare port. */
+  readonly path?: string | undefined;
 }
 
-/** What `tailscale serve status --json` lists. `host` is asked only for a bare port, which has no name beside it. */
+const portOf = (hostPort: string): string => hostPort.slice(hostPort.lastIndexOf(':') + 1);
+const hostOf = (hostPort: string): string => hostPort.slice(0, hostPort.lastIndexOf(':'));
+
+/**
+ * What a configuration of Tailscale has open: what stays open by itself, what a `tailscale serve` in some terminal has
+ * open for as long as it runs, and the services this computer answers for. `host` is asked only for a bare port, which
+ * has no name beside it.
+ */
 async function servedIn(config: Record<string, unknown>, host: () => Promise<string>): Promise<Served[]> {
+  const nested = ['Foreground', 'Services'].flatMap((kind) => Object.keys(fieldsOf(config[kind])).map((name) => [kind, name] as const));
+  const all = [await servedInPart(config, [], host)];
+  for (const [kind, name] of nested) {
+    all.push(await servedInPart(fieldsOf(fieldsOf(config[kind])[name]), [kind, name], async () => {
+      const own = await host();
+      return kind === 'Services' ? `${name.replace(/^svc:/, '')}${own.replace(/^[^.]*/, '')}` : own;
+    }));
+  }
+  return all.flat();
+}
+
+async function servedInPart(config: Record<string, unknown>, within: readonly string[], host: () => Promise<string>): Promise<Served[]> {
   const ports = fieldsOf(config['TCP']);
   const funnel = fieldsOf(config['AllowFunnel']);
   const pages = Object.entries(fieldsOf(config['Web'])).flatMap(([hostPort, site]) => {
-    const port = hostPort.slice(hostPort.lastIndexOf(':') + 1);
+    const port = portOf(hostPort);
     const scheme = fieldsOf(ports[port])['HTTP'] === true ? 'http' : 'https';
     return Object.entries(fieldsOf(fieldsOf(site)['Handlers'])).map(([path, handler]): Served => {
       const { Proxy: proxy, Path: file, Redirect: redirect, Text: text } = fieldsOf(handler);
@@ -102,6 +127,9 @@ async function servedIn(config: Record<string, unknown>, host: () => Promise<str
           isPublic: funnel[hostPort] === true,
         },
         off: ['serve', `--${scheme}=${port}`, `--set-path=${path}`, 'off'],
+        within,
+        hostPort,
+        path,
       };
     });
   });
@@ -114,7 +142,26 @@ async function servedIn(config: Record<string, unknown>, host: () => Promise<str
   return [...pages, ...forwards.map(({ port, target, flag }): Served => ({
     opening: { address: `${name}:${port}`, leadsTo: redactLocalText(target), isPublic: funnel[`${name}:${port}`] === true },
     off: ['serve', `--${flag}=${port}`, 'off'],
+    within,
+    hostPort: `${name}:${port}`,
   }))];
+}
+
+/** Takes this one out of the configuration. Everything else in it stays as it is. */
+function takeOut(config: Record<string, unknown>, { within, hostPort, path }: Served): void {
+  const part = within.reduce((at, key) => fieldsOf(at[key]), config);
+  const web = fieldsOf(part['Web']);
+  const ports = fieldsOf(part['TCP']);
+  if (path !== undefined) {
+    const handlers = fieldsOf(fieldsOf(web[hostPort])['Handlers']);
+    delete handlers[path];
+    if (Object.keys(handlers).length > 0) return;
+    delete web[hostPort];
+  }
+  delete fieldsOf(part['AllowFunnel'])[hostPort];
+  if (!Object.keys(web).some((other) => portOf(other) === portOf(hostPort))) delete ports[portOf(hostPort)];
+  const [kind, name] = within;
+  if (kind !== undefined && name !== undefined && Object.keys(web).length === 0 && Object.keys(ports).length === 0) delete fieldsOf(config[kind])[name];
 }
 
 function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string[] {
@@ -176,7 +223,7 @@ export class TailscaleService {
   private serveChain: Promise<void> = Promise.resolve();
 
   constructor(
-    private readonly runner: TailscaleRunner = async (args) => {
+    private readonly runner: TailscaleRunner = async (args, input) => {
       if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
         throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
       }
@@ -187,6 +234,7 @@ export class TailscaleService {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
         timeoutMs: 15_000,
         signal: tooMuch.signal,
+        input: input === undefined ? undefined : Buffer.from(input),
         // A large network has megabytes of devices
         onOutput: (piece) => {
           if (tooMuch.signal.aborted) return;
@@ -221,7 +269,7 @@ export class TailscaleService {
   /** What Tailscale prints for this, or why it can't be had. */
   private async answerTo(args: readonly string[]): Promise<string> {
     const { exitCode, stdout, stderr, timedOut, aborted, truncated } = await this.runner(args);
-    if (timedOut || aborted) throw new Error('Tailscale did not answer.');
+    if (timedOut || aborted) throw new Error(NO_ANSWER);
     const said = redactLocalText(stderr || stdout).trim();
     if (exitCode !== 0) throw new Error(said ? `Tailscale says: ${said}` : `Tailscale ended with ${exitCode} and said nothing.`);
     if (truncated) throw new Error('The answer of Tailscale is too long to be read.');
@@ -312,7 +360,13 @@ export class TailscaleService {
     });
   }
 
-  private async served(): Promise<Served[]> {
+  /** The name this computer has in the network now. */
+  private async ownName(): Promise<string> {
+    const { Self: self } = fieldsOf(JSON.parse(await this.answerTo(['status', '--json', '--peers=false'])));
+    return parsePeer('self', fieldsOf(self)).dnsName;
+  }
+
+  private async served(host: () => Promise<string>): Promise<Served[]> {
     const answer = await this.answerTo(['serve', 'status', '--json']);
     let config: unknown;
     try {
@@ -320,23 +374,48 @@ export class TailscaleService {
     } catch {
       throw new Error(NOT_UNDERSTOOD);
     }
-    return servedIn(fieldsOf(config), async () => {
-      const { Self: self } = fieldsOf(JSON.parse(await this.answerTo(['status', '--json', '--peers=false'])));
-      return parsePeer('self', fieldsOf(self)).dnsName;
-    });
+    return servedIn(fieldsOf(config), host);
   }
 
   async listServed(): Promise<TailscaleOpening[]> {
-    return (await this.served()).map(({ opening }) => opening);
+    return (await this.served(() => this.ownName())).map(({ opening }) => opening);
   }
 
   /** Ends one of `listServed` and nothing else: other programs of the person may be open the same way. */
   async serveDisable(address: string): Promise<{ readonly disabled: boolean }> {
     return this.enqueueServe(async () => {
-      const found = (await this.served()).find(({ opening }) => opening.address === address);
-      if (found) await this.answerTo(found.off);
-      return { disabled: found !== undefined };
+      const own = await this.ownName();
+      const isIt = ({ opening }: Served): boolean => opening.address === address;
+      const found = (await this.served(async () => own)).find(isIt);
+      if (!found) return { disabled: false };
+      if (found.within.length === 0 && (found.path === undefined || hostOf(found.hostPort) === own)) await this.answerTo(found.off);
+      else await this.closeInConfiguration(isIt, async () => own);
+      return { disabled: true };
     });
+  }
+
+  /** `tailscale serve` only closes what is under the name this computer has now, so this changes the configuration itself. */
+  private async closeInConfiguration(isIt: (one: Served) => boolean, host: () => Promise<string>): Promise<void> {
+    const read = await this.runner(['debug', 'localapi', 'GET', 'serve-config']);
+    if (read.timedOut || read.aborted) throw new Error(NO_ANSWER);
+    let config: Record<string, unknown>;
+    try {
+      if (read.exitCode !== 0) throw new Error(read.stderr);
+      config = fieldsOf(JSON.parse(read.stdout));
+    } catch {
+      throw new Error('This version of Tailscale can\'t close this address alone. A newer one can: update Tailscale, then close it here.');
+    }
+    const found = (await servedIn(config, host)).find(isIt);
+    if (!found) return;
+    takeOut(config, found);
+    const written = await this.runner(['debug', 'localapi', 'POST', 'serve-config', '-'], JSON.stringify(config));
+    if (written.timedOut || written.aborted) throw new Error(NO_ANSWER);
+    if (written.exitCode === 0) return;
+    const said = redactLocalText(written.stdout.trim() || written.stderr.trim());
+    if (/\b(?:denied|403)\b/i.test(`${said} ${written.stderr}`)) {
+      throw new Error('Tailscale does not let you change this without administrator rights. "sudo tailscale set --operator=$USER", entered once in a terminal, allows it.');
+    }
+    throw new Error(said ? `Tailscale says: ${said}` : 'Tailscale did not close it and said nothing.');
   }
 }
 

@@ -245,8 +245,7 @@ export class CheckoutUpdate {
     if (noted) return this.undo(dataDir, bootRollback, noted, 1);
     const crashes = bootRollback.crashesSince(plan.begun);
     if (crashes === undefined) return undefined;
-    const why = { message: `${plan.newest.label} crashed ${crashes} times in a row after its start`, reason: crashedAgain(crashes) };
-    return this.undo(dataDir, bootRollback, why, crashes);
+    return this.undo(dataDir, bootRollback, crashedAgain(plan.newest.label, crashes), crashes);
   }
 
   /** The version in place and the one it can go back to, while that is so. */
@@ -267,12 +266,12 @@ export class CheckoutUpdate {
   }
 
   /** Goes back from the version in place. The caller has the data folder, and nothing in it is open. */
-  private async undo(dataDir: string, bootRollback: BootRollbackCoordinator, reason: UndoReason, failedStarts: number): Promise<Undone | undefined> {
+  private async undo(dataDir: string, bootRollback: BootRollbackCoordinator, { message: failed, reason }: UndoReason, failedStarts: number): Promise<Undone | undefined> {
     const plan = await this.undoablePlan(dataDir);
     const unlock = plan && this.lock();
     if (!unlock) return undefined;
     try {
-      const why = { kind: 'rollback', ...reason } as const;
+      const why = { kind: 'rollback', message: failed, reason } as const;
       const message = await this.goBack({ ...plan, step: 'back', why }, bootRollback, true, false);
       return {
         rolledBack: true,

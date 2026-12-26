@@ -32,12 +32,42 @@ export const systemdCommand = (words: readonly string[]): string => words.map(es
 const ENDS_ITSELF = 'KillMode=process';
 
 /**
- * systemd runs this whenever the service has ended. When that was a normal end, there is nothing left to do. After a
- * crash, GoodVibes ends what the service had started. A version that doesn't know the variable, as after an older one was
- * installed again, would start as a service here. So its file is asked first.
+ * systemd runs this shell whenever the service has ended. After a normal end nothing is left in the service, and it ends as
+ * well. After a crash, GoodVibes itself ends what the service had started. But the file may be of an older version, put back
+ * by hand, that doesn't know the variable and would start as a service here. That one leaves its programs to systemd, so
+ * they are ended here as systemd would do it: told, and after 90 seconds killed. When the user has set a time for the end
+ * themselves, systemd tells the shell that it is over.
+ *
+ * Whom to tell is read by `cat`: `read` in bash starts again after each line, and then skips as many as have just ended.
  */
-const AFTER_THE_END = `ExecStopPost=-/bin/sh -c '[ "$$EXIT_STATUS" = 0 ] && exit; `
-  + `grep -qsF -e ${AFTER_A_CRASH} -- "$$@" && exec env ${AFTER_A_CRASH}=1 "$$@"' goodvibes `;
+const SCRIPT_AFTER_THE_END = `
+  while IFS=: read -r _ tree group; do
+    case "$tree" in "") own=/sys/fs/cgroup$group;; name=systemd) own=/sys/fs/cgroup/systemd$group;; *) continue;; esac;
+    [ -r "$own/cgroup.procs" ] && break;
+  done < /proc/self/cgroup;
+  case "$own" in */${SYSTEMD_UNIT}) ;; *) exit;; esac;
+  lists=$own/cgroup.procs;
+  for below in "$own"/*/; do [ -d "$below" ] && lists=$(find "$own" -name cgroup.procs) && break; done;
+  alone() {
+    for list in $lists; do while read -r one; do [ "$one" = $$ ] || return 1; done < "$list"; done;
+    return 0;
+  };
+  tell() {
+    for one in $(cat $lists); do case $one in 0|$$) ;; *) kill -s "$1" "$one" 2> /dev/null;; esac; done;
+  };
+  alone && exit;
+  grep -qsF -e ${AFTER_A_CRASH} -- "$@" && exec env ${AFTER_A_CRASH}=1 "$@";
+  [ "$(systemctl --user cat ${SYSTEMD_UNIT} | grep -c "^[[:space:]]*KillMode[[:space:]]*=")" -gt 1 ] && exit;
+  tenths=900;
+  trap "tenths=0" TERM;
+  tell TERM;
+  tell CONT;
+  until alone || [ "$tenths" -le 0 ]; do sleep 0.1; tenths=$((tenths - 1)); done;
+  tell KILL;
+  until alone || [ "$tenths" -le -20 ]; do sleep 0.1; tenths=$((tenths - 1)); done`;
+
+/** In an entry, `$` stands for a variable and `%` for something of the service. */
+const AFTER_THE_END = `ExecStopPost=-/bin/sh -c '${SCRIPT_AFTER_THE_END.trim().replace(/[$%]/g, '$&$&').replace(/\n\s*/g, ' ')}' goodvibes `;
 
 /** The program that runs now is a file of its own, or part of a checkout. */
 function lineAfterTheEnd(): string {
@@ -69,6 +99,8 @@ const LIFE: Readonly<Record<ServiceManager, () => Life>> = {
     rest: [
       // A service that still stores what it has is not ended by force.
       { isSet: /^\s*Timeout(?:Stop)?Sec\s*=/m, lines: ['TimeoutStopSec=infinity'] },
+      // Otherwise systemd ends the whole service when the system kills one command of it because the memory has run out.
+      { isSet: /^\s*OOMPolicy\s*=/m, lines: ['OOMPolicy=continue'] },
       // It ends what it has started itself. systemd would kill all of that at once when the service has crashed, and not
       // start it again before all has gone, which never happens to a program that hangs in the system.
       { isSet: /^\s*KillMode\s*=/m, lines: [ENDS_ITSELF, lineAfterTheEnd()], endsItsPrograms: true },
@@ -105,21 +137,61 @@ const isSameFile = (one: string, other: string): boolean => {
 
 const isPlainFile = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
 
+/** What the user's systemd says of itself, or of the unit named last. Throws with its words when it doesn't answer. */
+async function askSystemd(...args: readonly string[]): Promise<(property: string) => string> {
+  if (Bun.which('systemctl') === null) throw new Error('this computer has no systemd');
+  const { exitCode, stdout, stderr } = await runCommand(['systemctl', '--user', 'show', ...args], { env: ownEnv() });
+  if (exitCode !== 0) throw new Error(stderr.trim() || `systemctl ended with ${exitCode}`);
+  const lines = stdout.split('\n');
+  return (property) => lines.find((line) => line.startsWith(`${property}=`))?.slice(property.length + 1) ?? '';
+}
+
+/** One with a space in it stands in quotes. */
+const wordsOf = (line: string): string[] => (
+  [...line.matchAll(/"((?:[^"\\]|\\.)*)"|\S+/g)].map(([word, quoted]) => quoted?.replace(/\\(.)/g, '$1') ?? word)
+);
+
+const valueOf = (variables: readonly string[], name: string): string | undefined => (
+  variables.findLast((one) => one.startsWith(`${name}=`))?.slice(name.length + 1)
+);
+
 /**
  * The folder of the user's own entries, among those that systemd reads: its `XDG_CONFIG_HOME` may be another one than that
- * of this program. Undefined without an answer, and for the systemd of a session with another home folder.
+ * of this program. Throws for the systemd of a session with another home folder, too: that one is not ours.
  */
-async function folderSystemdReads(): Promise<string | undefined> {
-  if (Bun.which('systemctl') === null) return undefined;
-  const { stdout } = await runCommand(['systemctl', '--user', 'show', '--property=UnitPath', '--property=Environment'], { env: ownEnv() });
-  // One with a space in it stands in quotes.
-  const wordsOf = (property: string): string[] => {
-    const line = stdout.split('\n').find((one) => one.startsWith(`${property}=`))?.slice(property.length + 1) ?? '';
-    return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|\S+/g)].map(([word, quoted]) => quoted?.replace(/\\(.)/g, '$1') ?? word);
+async function ownSystemd(): Promise<{ readonly folder: string | undefined; readonly variables: readonly string[] }> {
+  const say = await askSystemd('--property=UnitPath', '--property=Environment');
+  const variables = wordsOf(say('Environment'));
+  const home = valueOf(variables, 'HOME');
+  if (home === undefined || !isSameFile(home, homedir())) {
+    throw new Error(`the systemd that answers here is for another home folder${home === undefined ? '' : ` (${home})`}`);
+  }
+  return { folder: wordsOf(say('UnitPath')).find((folder) => folder.endsWith('/systemd/user')), variables };
+}
+
+/** What systemd or launchd knows of the background service. */
+export interface KeptService {
+  readonly isInstalled: boolean;
+  /** The process it runs now. That one may be waiting until another GoodVibes has ended. */
+  readonly pid?: number;
+  /** The folder it keeps its data in. */
+  readonly dataDir: string;
+}
+
+export const usualDataDir = (): string => join(homedir(), '.goodvibes', 'v4');
+
+/** Throws when systemd can't be asked. */
+export async function serviceOfSystemd(): Promise<KeptService> {
+  const [{ variables }, say] = await Promise.all([
+    ownSystemd(),
+    askSystemd('--property=LoadState', '--property=MainPID', '--property=Environment', SYSTEMD_UNIT),
+  ]);
+  const pid = Number(say('MainPID'));
+  return {
+    isInstalled: say('LoadState') === 'loaded',
+    ...(pid > 0 ? { pid } : {}),
+    dataDir: valueOf([...variables, ...wordsOf(say('Environment'))], 'GOODVIBES_HOME') ?? usualDataDir(),
   };
-  const home = wordsOf('Environment').find((word) => word.startsWith('HOME='))?.slice('HOME='.length);
-  if (home === undefined || !isSameFile(home, homedir())) return undefined;
-  return wordsOf('UnitPath').find((folder) => folder.endsWith('/systemd/user'));
 }
 
 export interface ServiceFile {
@@ -132,7 +204,7 @@ export async function findServiceFile(kind: ServiceManager): Promise<ServiceFile
   if (kind === 'launchd') return { path: join(homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`) };
   const usual = join(homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT);
   const stated = process.env['XDG_CONFIG_HOME']?.trim();
-  const folder = await folderSystemdReads().catch(() => undefined)
+  const folder = await ownSystemd().then((systemd) => systemd.folder, () => undefined)
     ?? (stated && isAbsolute(stated) ? join(stated, 'systemd', 'user') : dirname(usual));
   const path = join(folder, SYSTEMD_UNIT);
   // Somebody may have linked the one to the other, so that systemd finds it.
@@ -177,13 +249,14 @@ async function changeServiceEntry(change: (text: string, kind: ServiceManager) =
   await runCommand(['systemctl', '--user', 'daemon-reload'], { env: ownEnv() });
 }
 
-const isLineAfterTheEnd = (line: string): boolean => line.startsWith(AFTER_THE_END);
+/** Also when another version wrote it, with another script. */
+const isLineAfterTheEnd = (line: string): boolean => line.startsWith('ExecStopPost=') && line.includes(AFTER_A_CRASH);
 
 /**
  * Entries that GoodVibes 4.4.0 and earlier wrote, and those written by hand, lack some of it. While the version before
  * still runs, only what is right for its end, too, is added.
  */
-export const completeServiceEntry = (running: 'this version' | 'version before'): Promise<void> => changeServiceEntry((text, kind) => {
+export function completedEntry(text: string, kind: ServiceManager, running: 'this version' | 'version before'): string {
   const { restart, rest } = LIFE[kind]();
   // The program may be another file than when the line was written.
   const lines = text.split('\n').map((line) => (isLineAfterTheEnd(line) ? lineAfterTheEnd() : line));
@@ -194,7 +267,11 @@ export const completeServiceEntry = (running: 'this version' | 'version before')
   const at = lines.includes(restart) ? lines.indexOf(restart) : lines.findIndex((line) => line.trim() === '[Service]');
   if (at !== -1) lines.splice(at + 1, 0, ...missing);
   return lines.join('\n');
-});
+}
+
+export const completeServiceEntry = (running: 'this version' | 'version before'): Promise<void> => (
+  changeServiceEntry((text, kind) => completedEntry(text, kind, running))
+);
 
 /** For when the version before comes back: only systemd ends the programs of 4.4.0 and earlier. A later one adds the lines again. */
 export const leaveServiceEntryToVersionBefore = (): Promise<void> => changeServiceEntry((text) => {
@@ -218,9 +295,12 @@ export function onceEach(say: Say): (line: string, program?: number) => void {
   };
 }
 
-/** Ends what the service had started and has not ended itself. For the service, as the last it does, and for after a crash. */
-export async function endRestOfService(say: Say): Promise<void> {
-  for (const program of await endRestOfUnit(SYSTEMD_UNIT, say)) say(hangs(program));
+/**
+ * Ends what the service had started and has not ended itself. For the service, as the last it does, and for after a crash.
+ * Once `timeIsUp` is aborted, what still works then is ended as well.
+ */
+export async function endRestOfService(say: Say, timeIsUp?: AbortSignal): Promise<void> {
+  for (const program of await endRestOfUnit(SYSTEMD_UNIT, say, timeIsUp)) say(hangs(program));
 }
 
 /**

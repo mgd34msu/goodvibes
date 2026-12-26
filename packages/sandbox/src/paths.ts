@@ -1,6 +1,6 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { browserFoldersIn, isThere } from './browser-folders.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
@@ -509,6 +509,25 @@ function resolveEntry(realFolder: string, name: string): string {
   } catch {
     return resolveRealOrParent(path);
   }
+}
+
+/** `resolveRealOrParent` for many paths, most of which are in the same few folders: each folder is looked at once. */
+export function realPathsOf(paths: readonly string[]): readonly string[] {
+  const known = new Map<string, string>();
+  const isMissing = new Map<string, boolean>();
+  const look = (path: string): string => {
+    let real = known.get(path);
+    if (real !== undefined) return real;
+    const above = dirname(path);
+    if (above === path) return path;
+    const folder = look(above);
+    const isGone = isMissing.get(above) ?? !existsSync(folder);
+    isMissing.set(above, isGone);
+    real = isGone ? join(folder, basename(path)) : resolveEntry(folder, basename(path));
+    known.set(path, real);
+    return real;
+  };
+  return paths.map(look);
 }
 
 /** Return canonical GoodVibes product home roots (`~/.goodvibes`, `~/.goodvibes/v3`, `~/.goodvibes/v4`, `~/.goodvibes/next`, and custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME`) resolved through symlinks. */

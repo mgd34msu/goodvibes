@@ -71,6 +71,8 @@ export {
   compileSafeRegex,
   SafeRegex,
 } from './safe-regex.ts';
+export { beforeIn, PatternScan } from './pattern-scan.ts';
+export { compileSearchPattern, isInSet, type NeededText, type PatternStep, type SearchPattern } from './search-pattern.ts';
 export {
   bundledPublicSuffixRules,
   isPublicSuffix,
@@ -91,6 +93,7 @@ export {
   FORBIDDEN_SYSTEM_ROOTS,
   isCaseInsensitivePlatform,
   isGoodVibesDatabaseFile,
+  isInOneOf,
   isPathAtOrInside,
   isPathEqual,
   isV4GoodVibesWorktreePath,
@@ -103,7 +106,7 @@ export {
 } from './paths.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
-export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
+export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,
@@ -161,13 +164,14 @@ export {
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
 export { markWhatIsStarted } from './connection-holder.ts';
+export { shortenCrashFile } from './crash-file.ts';
 export { closeRunningBrowsers, getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { folderOfGitFolder, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
-export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
+export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
@@ -175,12 +179,14 @@ export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';
-export { withoutHook, withoutPersonalHooks } from './git-identity.ts';
+export { gitIgnoreFolder, withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
-export { Pace, rest, STEP_MS } from './pace.ts';
+export { doAtOnce, doInSteps, Pace, rest, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
+export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export {
   hasRoom,
@@ -195,17 +201,20 @@ export {
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
+export { endCommand, endingGroups, hasFinished, letCommandsFinish, markForCommand, signalCommand, startMarked, type CommandMark } from './ending-commands.ts';
+export { forgetOpenFile, makeOpenFile } from './open-file.ts';
 export {
-  endCommand,
-  endingGroups,
+  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
+  stillRunning, withChildren, type SeenProcess,
+} from './processes.ts';
+export {
   keepLauncher,
   launchDetachedCommand,
-  letCommandsFinish,
   readPieces,
   readStreamBounded,
+  detectWhatConfines,
   runContained,
   runInteractiveTtyCommand,
-  signalCommand,
   spawnContainedProcess,
   stopChildGracefully,
   unrefTimer,

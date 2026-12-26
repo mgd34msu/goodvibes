@@ -15,7 +15,8 @@ import {
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
+  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, sendDesktopNotification, subscribeDesktopMenuEvents,
+  type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { useBegunCommits } from './lib/folder-commits.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
@@ -235,6 +236,7 @@ const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ defa
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
+const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
@@ -394,7 +396,8 @@ export function App() {
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     aboutToChange();
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    const isSame = (toast: ToastItem): boolean => toast.message === message && toast.tone === tone;
+    setToasts((prev) => [...prev.filter((toast) => !isSame(toast)).slice(-3), { id, message, tone }]);
     const timer = setTimeout(() => {
       aboutToChange();
       toastTimersRef.current.delete(id);
@@ -519,7 +522,8 @@ export function App() {
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
-    handleDesktopSwitchHost,
+    ensurePool,
+    handleSwitchHost,
     handleConnectClusterRoute,
     handleDisconnectPoolEnvironment,
     handleSignOut,
@@ -717,14 +721,10 @@ export function App() {
     setSettingsOpen(true);
   }, []);
 
-  useEffect(() => {
-    if (signedOut) return undefined;
-    return subscribeDesktopMenuEvents({
-      onOpenSettings: () => openSettingsTab(),
-      onToggleInspector: toggleInspector,
-      onSwitchHost: handleDesktopSwitchHost,
-    });
-  }, [handleDesktopSwitchHost, openSettingsTab, signedOut, toggleInspector]);
+  useEffect(() => subscribeDesktopMenuEvents({
+    ...(signedOut ? {} : { onOpenSettings: () => openSettingsTab(), onToggleInspector: toggleInspector }),
+    onSwitchHost: (hostId) => void handleSwitchHost(hostId),
+  }), [handleSwitchHost, openSettingsTab, signedOut, toggleInspector]);
 
   const openPhoneNode = useCallback(() => {
     const seq = ++deepLinkSeqRef.current;
@@ -776,7 +776,7 @@ export function App() {
     setPlacesInitialTab,
     setWorkInitialTab,
     setFocusApprovalId,
-    onSwitchHost: handleDesktopSwitchHost,
+    onSwitchHost: handleSwitchHost,
     onSelectPluginPage: handleSelectPluginPage,
     openInspector,
     openSettingsTab,
@@ -1384,8 +1384,21 @@ export function App() {
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
   const activeFleetCount = fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
-  const shareBanners = (
+  const banners = (
     <>
+      {isDesktopShell() && (
+        <Suspense fallback={null}>
+          <DesktopHosts
+            openPool={ensurePool}
+            environments={poolEnvironments}
+            activeEnvId={activeEnvId}
+            connection={connection}
+            lastError={lastError}
+            onSwitchEnvironment={handleSwitchPoolEnvironment}
+            onSwitchHost={handleSwitchHost}
+          />
+        </Suspense>
+      )}
       {guestShareBanner && (
         <div className="gv-banner" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '6px 12px', fontSize: 12 }}>
           <span>
@@ -1447,7 +1460,7 @@ export function App() {
   if (signedOut) {
     return (
       <ErrorBoundary>
-        {shareBanners}
+        {banners}
         <Suspense fallback={null}>
           <LazySignedOutGate
             connection={connection}
@@ -1586,7 +1599,7 @@ export function App() {
             onToggleInspector={toggleInspector}
           />
 
-          {shareBanners}
+          {banners}
 
           {connection === 'connected' && failedModules !== undefined && failedModules.length > 0 && (
             <div className="gv-banner-warn gv-row-between" role="alert" style={{ fontSize: 12 }}>
@@ -1627,7 +1640,8 @@ export function App() {
             </div>
           )}
 
-          {(connection !== 'connected' || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
+          {/* For a host of the desktop app its own line says why it is away */}
+          {((connection !== 'connected' && !activeEnvId.startsWith(HOST_ENV)) || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
             <Suspense fallback={null}>
               <ConnectionGate
                 key={hostMountKey}

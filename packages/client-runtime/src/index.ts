@@ -27,6 +27,7 @@ export * from './contract-change.ts';
 export * from './conversation-list.ts';
 export * from './chat-handover.ts';
 export * from './chat-search.ts';
+export * from './deleted-chats.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
 export * from './account-tokens.ts';

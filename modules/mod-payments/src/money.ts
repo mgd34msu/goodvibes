@@ -723,7 +723,7 @@ function* amountsIn(text: string, amount: RegExp): Generator<RegExpExecArray, vo
 }
 
 const TRAILING_PARENTHETICAL_RE = new RegExp(`${INLINE_WS}*[(\\[]${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc}|[A-Za-z]{3})${INLINE_WS}*[)\\]]$`, 'iu');
-const BETWEEN_MARKER_AND_AMOUNT_RE =new RegExp(`${INLINE_WS}|[:/~≈—+＋]`);
+const BETWEEN_MARKER_AND_AMOUNT_RE = new RegExp(`${INLINE_WS}|[:/~≈—+＋]`);
 
 /** What stands before an amount, as far back as a local currency marker of it can go. */
 function justBefore(text: string, amountStart: number): string {

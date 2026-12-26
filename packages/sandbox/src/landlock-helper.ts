@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
-import { BUN_START, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
+import { BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
@@ -41,7 +41,7 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  * Three processes: the first waits for the command and ends as it does. The second one answers, for as long as anything the
  * command has started is still running: only a process above another may look into it. The third becomes the command.
  */
-export const PERL_LANDLOCK = String.raw`
+export const PERL_LANDLOCK = String.raw`# ${HELPER}
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }

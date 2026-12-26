@@ -3,8 +3,8 @@ import { dlopen, FFIType } from 'bun:ffi';
 
 /** `PROC_PIDPATHINFO_MAXSIZE`; it takes no larger one. */
 const MAX_PATH_BYTES = 4096;
-/** `PROC_PGRP_ONLY` */
-const OF_A_GROUP = 2;
+/** `PROC_PGRP_ONLY` and `PROC_PPID_ONLY` */
+const [OF_A_GROUP, OF_A_PARENT] = [2, 6];
 /** `RUSAGE_INFO_V2` and what its struct holds: the time in programs and in the system, and the bytes written to the disk. */
 const RUSAGE = { version: 2, bytes: 160, userTime: 16, systemTime: 24, written: 152 };
 /** Apple's own processors count 24 million ticks a second, those of Intel more. */
@@ -34,12 +34,17 @@ export function programOnMac(pid: number): string | undefined {
   return length > 0 ? new TextDecoder().decode(path.subarray(0, length)) : undefined;
 }
 
-/** The processes of a process group. */
-export function groupOnMac(group: number): readonly number[] {
+function list(of: number, number: number): readonly number[] {
   const pids = new Int32Array(1024);
-  const bytes = (calls ??= load()).proc_listpids(OF_A_GROUP, group, pids, pids.byteLength);
+  const bytes = (calls ??= load()).proc_listpids(of, number, pids, pids.byteLength);
   return [...pids.subarray(0, Math.max(0, bytes) / pids.BYTES_PER_ELEMENT)].filter((pid) => pid > 0);
 }
+
+/** The processes of a process group. */
+export const groupOnMac = (group: number): readonly number[] => list(OF_A_GROUP, group);
+
+/** Those a process has started, as long as it runs. */
+export const childrenOnMac = (parent: number): readonly number[] => list(OF_A_PARENT, parent);
 
 /**
  * How long a process has worked and what it has written so far, to tell whether that goes on. The time is rounded to a

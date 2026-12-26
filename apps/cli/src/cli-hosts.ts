@@ -12,6 +12,7 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   connectOrFail,
+  formatRouteTierBadge,
   HostNotPairedError,
   isPlaintextRemoteDaemonUrl,
   neverPaired,
@@ -168,18 +169,6 @@ export function createSwitchableGoodVibesClient(initialClient: GoodVibesClient):
 }
 
 const VALID_ROUTE_KINDS = new Set<string>(['loopback', 'lan', 'tailnet', 'public', 'ssh', 'relay']);
-
-/** Human-facing display label for a `RouteKind` tier in TUI chrome & modals. */
-export function formatRouteTierBadge(tier: RouteKind): string {
-  switch (tier) {
-    case 'loopback':
-      return 'local';
-    case 'tailnet':
-      return 'tailscale';
-    default:
-      return tier;
-  }
-}
 
 /** Format active host chrome (`<label> · <tier> · <powerState>`) for TUI header & settings. */
 export function formatHostChromeBadge(host: {

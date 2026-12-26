@@ -104,6 +104,13 @@ export function encodeFileText(
   return { ok: true, bytes: Buffer.from(oneByteEach, 'latin1') };
 }
 
+/** How many bytes a text from a file has in it, when it is not cut within a character. UTF-16 counts as UTF-8. */
+export function sizeInFile(text: string, encoding: FileEncoding): number {
+  if (encoding === 'latin1' || encoding === 'windows-1252') return text.length;
+  const size = Buffer.byteLength(text);
+  return encoding === 'utf8-mixed' ? size - 2 * (text.match(ODD_BYTE)?.length ?? 0) : size;
+}
+
 export const encodingName = (encoding: FileEncoding): string => ENCODING_NAMES[encoding];
 
 /** The text to show, with the usual sign for bytes that are no text. */

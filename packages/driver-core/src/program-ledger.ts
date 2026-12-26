@@ -4,8 +4,7 @@
  */
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { unfinishedName } from '@goodvibes/sandbox';
-import { canReadProcesses, lookAt, type SeenProcess } from './processes.ts';
+import { canReadProcesses, lookAt, unfinishedName, type SeenProcess } from '@goodvibes/sandbox';
 import { endRemains, type ProgramIdentity } from './program-remains.ts';
 
 /** The daemon's start waits for this, so it is shorter than for a program that is stopped. */

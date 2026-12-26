@@ -45,8 +45,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Workspace Watchers',
     version: '4.4.0',
     kind: 'tool-pack',
-    description: 'Native fs.watch file, directory, and glob workspace watchers with async chunked hashing, debouncing, own-write suppression, and standalone event bus emission',
-    capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
+    description: 'Watches files, folders of any size and name patterns in your projects, tells apart what GoodVibes wrote itself, and names what it can\'t watch',
+    capabilities: ['watchers.register', 'watchers.list', 'watchers.notWatched', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
   },
   'mod-triggers': {
     id: 'mod-triggers',
@@ -279,7 +279,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
-    capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec', 'ssh.runs', 'ssh.output', 'ssh.stop', 'ssh.forget'],
+    capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.hosts.check', 'ssh.hosts.trust', 'ssh.hosts.forgetKey', 'ssh.exec', 'ssh.runs', 'ssh.output', 'ssh.stop', 'ssh.forget'],
   },
   'mod-peer-links': {
     id: 'mod-peer-links',

@@ -725,15 +725,18 @@ function codexInput(text: string, attachments: readonly AttachmentRecord[] | und
   ];
 }
 
-/** A year: Codex stops a call after a minute unless told otherwise, and has no word for "never". */
-const NO_CALL_LIMIT = { tool_timeout_sec: 31_536_000 };
+/**
+ * A year each, since Codex has no word for "never". Otherwise it stops a call after a minute, and leaves out a server
+ * that did not answer at once when the thread began: these are all reached through GoodVibes, which may be busy just then.
+ */
+const NO_LIMITS = { startup_timeout_sec: 31_536_000, tool_timeout_sec: 31_536_000 };
 
 /** The session's MCP servers in the form of Codex's own settings. */
 function serverSettings(servers: DriverSessionOptions['mcpServers']): Fields {
   return Object.fromEntries(sanitizeMcpServers(servers).flatMap(({ id, command, env, url, headers }): Array<[string, Fields]> => {
     const [program, ...args] = command ?? [];
-    if (program) return [[id, { command: program, args, ...(env && Object.keys(env).length > 0 ? { env } : {}), ...NO_CALL_LIMIT }]];
-    if (url) return [[id, { url, ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}), ...NO_CALL_LIMIT }]];
+    if (program) return [[id, { command: program, args, ...(env && Object.keys(env).length > 0 ? { env } : {}), ...NO_LIMITS }]];
+    if (url) return [[id, { url, ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}), ...NO_LIMITS }]];
     return [];
   }));
 }

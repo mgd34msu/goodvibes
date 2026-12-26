@@ -13,6 +13,8 @@ export interface GroupMachine {
 export interface MachineGroup {
   /** Its name. Missing while this machine is in none. */
   readonly name?: string | undefined;
+  /** The name of the group it was in until another machine removed it. */
+  readonly removedFrom?: string | undefined;
   /** What this machine is called. */
   readonly machine: string;
   readonly machines: readonly GroupMachine[];
@@ -31,6 +33,7 @@ interface ClusterStatus {
     readonly nodeId: string;
     readonly label: string;
     readonly groupName: string | null;
+    readonly removedFrom?: string | undefined;
     readonly members: ReadonlyArray<{ readonly nodeId: string; readonly label: string; readonly revoked: boolean }>;
   };
   readonly mesh: {
@@ -46,8 +49,10 @@ export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGro
   const tried = new Set(mesh.waitingPeers);
   return {
     name: group.inGroup ? group.groupName ?? undefined : undefined,
+    removedFrom: group.removedFrom,
     machine: group.label,
-    machines: group.members.filter(({ revoked }) => !revoked).map(({ nodeId, label }) => ({
+    // One that was removed still has the list of that time.
+    machines: (group.inGroup ? group.members : []).filter(({ revoked }) => !revoked).map(({ nodeId, label }) => ({
       id: nodeId,
       name: label,
       isThis: nodeId === group.nodeId,
@@ -82,6 +87,9 @@ export const MACHINE_GROUP_WORDS = {
   aboutLeaving: 'This machine keeps its chats and settings and no longer gets anything from the group. The others go on without it.',
   remove: 'Remove from the group…',
 } as const;
+
+/** Said on a machine that another one has removed from its group. */
+export const aboutBeingRemoved = (group: string): string => `This machine was removed from the group "${group}".`;
 
 export const aboutRemovingMachine = (name: string): string =>
   `"${name}" no longer gets anything from the group. To let it in again later, make a new join key first.`;

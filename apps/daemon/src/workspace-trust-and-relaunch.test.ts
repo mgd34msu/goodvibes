@@ -3,13 +3,9 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SpawnOptions } from 'node:child_process';
-import {
-  isDaemonSupervised,
-  relaunchDaemonDetached,
-  resolveDaemonRelaunchArgs,
-  stripInheritedSupervisorEnv,
-} from './daemon-cli.ts';
+import { relaunchDaemonDetached, resolveDaemonRelaunchArgs, stripInheritedSupervisorEnv } from './daemon-cli.ts';
 import { startDaemon } from './server.ts';
+import { isDaemonSupervised } from './supervised.ts';
 
 describe('daemon protocolVersion /health, workspace trust RPCs, and unsupervised self-relaunch', () => {
   test('isDaemonSupervised detects exact supervisor ownership without false positives from inherited terminal env', () => {

@@ -3,7 +3,7 @@
  * the session or sent a message, so the session is taken from there and not from the driver.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isInUnit, listensOnPort, readProcesses, type SeenProcess } from './processes.ts';
+import { isInUnit, listensOnPort, readProcesses, type SeenProcess } from '@goodvibes/sandbox';
 import { belongsTo, type ProgramIdentity } from './program-remains.ts';
 
 interface SessionProgram extends ProgramIdentity {

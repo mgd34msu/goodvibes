@@ -5,7 +5,7 @@
  * Boots the ACTUAL `bun build --compile` binaries (`goodvibes`, `goodvibes-agent`,
  * `goodvibes-daemon`) from a completely isolated temp directory outside the repository
  * (zero `node_modules` / repo checkout access) and verifies:
- *   1. Compiled CLI `--version` output (`goodvibes` + `goodvibes-agent`)
+ *   1. `--version` of all three programs, which has to be the one of `--tag` when a release is made of them
  *   2. Compiled `goodvibes-daemon` boots, serves `/health`, and serves `web-dist/index.html`
  *   3. SQLite WAL off-thread Read Worker actually spawns from `/$bunfs/root/...` and
  *      handles `session.search` (`dbDiagnostics.readWorkerRunning === true`)
@@ -17,7 +17,7 @@
  *      a loopback OpenAI-compatible stub server
  *
  * Usage:
- *   bun scripts/release-smoke.ts --bin-dir <dir> [--runtime-dir <dir>]
+ *   bun scripts/release-smoke.ts --bin-dir <dir> [--runtime-dir <dir>] [--tag <v1.2.3>]
  */
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -27,11 +27,14 @@ import { dirname, join, resolve } from 'node:path';
 interface CliArgs {
   readonly binDir: string;
   readonly runtimeDir?: string | undefined;
+  /** What the release will be called. Empty in a run that makes none. */
+  readonly tag: string;
 }
 
 function parseCliArgs(argv: readonly string[]): CliArgs {
   let binDir = '';
   let runtimeDir: string | undefined;
+  let tag = '';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === '--bin-dir') {
@@ -42,6 +45,8 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       runtimeDir = argv[++i];
     } else if (arg.startsWith('--runtime-dir=')) {
       runtimeDir = arg.slice('--runtime-dir='.length);
+    } else if (arg === '--tag') {
+      tag = argv[++i] ?? '';
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -52,6 +57,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   return {
     binDir: resolve(binDir),
     ...(runtimeDir ? { runtimeDir: resolve(runtimeDir) } : {}),
+    tag: tag.trim(),
   };
 }
 
@@ -282,8 +288,8 @@ async function run(): Promise<void> {
   };
 
   try {
-    // 1. Verify compiled CLI binaries from outside the repo
-    for (const [label, bin] of [['goodvibes', goodvibesBin], ['goodvibes-agent', agentBin]] as const) {
+    // 1. Verify the version of the compiled binaries from outside the repo
+    for (const [label, bin, says] of [['goodvibes', goodvibesBin, 'goodvibes'], ['goodvibes-agent', agentBin, 'goodvibes'], ['goodvibes-daemon', daemonBin, 'goodvibes-daemon']] as const) {
       const res = Bun.spawnSync([bin, '--version'], {
         cwd: workspaceDir,
         env: baseEnv,
@@ -293,7 +299,8 @@ async function run(): Promise<void> {
       const out = new TextDecoder().decode(res.stdout).trim();
       const err = new TextDecoder().decode(res.stderr).trim();
       assert(res.exitCode === 0, `${label} --version exited with ${res.exitCode}: ${err}`);
-      assert(out.startsWith('goodvibes '), `${label} --version unexpected output: "${out}"`);
+      assert(out.startsWith(`${says} `), `${label} --version unexpected output: "${out}"`);
+      assert(!args.tag || `v${out.slice(says.length + 1)}` === args.tag, `the tag is ${args.tag}, but ${label} --version says "${out}"`);
       console.log(`[release-smoke] OK ${label} --version -> ${out}`);
     }
 

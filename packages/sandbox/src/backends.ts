@@ -217,22 +217,25 @@ export function detectSeatbeltPath(): string | null {
   return cachedSeatbeltPath;
 }
 
-/** Settings of Linux that forbid user namespaces, without which bubblewrap can't do anything. */
-const FORBIDS_NAMESPACES: ReadonlyArray<readonly [name: string, forbids: string, allows: string, who: string]> = [
-  ['kernel.unprivileged_userns_clone', '0', '1', 'this system'],
-  ['user.max_user_namespaces', '0', '15000', 'this system'],
-  ['kernel.apparmor_restrict_unprivileged_userns', '1', '0', 'AppArmor'],
+/**
+ * Settings of Linux that forbid user namespaces, without which bubblewrap can't do anything. Each has a file of its own,
+ * so that allowing one doesn't take back another. For the last one, it is that of Ubuntu's release notes for 24.04.
+ */
+const FORBIDS_NAMESPACES: ReadonlyArray<readonly [name: string, forbids: string, allows: string, who: string, file: string]> = [
+  ['kernel.unprivileged_userns_clone', '0', '1', 'this system', '60-user-namespaces.conf'],
+  ['user.max_user_namespaces', '0', '15000', 'this system', '60-max-user-namespaces.conf'],
+  ['kernel.apparmor_restrict_unprivileged_userns', '1', '0', 'AppArmor', '60-apparmor-namespace.conf'],
 ];
 
 /** Why bubblewrap is not used on this Linux, and what helps when that is known. */
 function explainNoBubblewrap(): readonly [why: string, help?: string] {
   const found = Bun.which('bwrap');
   if (!found) return ['Bubblewrap is not installed', 'Install the package "bubblewrap", then restart GoodVibes.'];
-  for (const [name, forbids, allows, who] of FORBIDS_NAMESPACES) {
+  for (const [name, forbids, allows, who, file] of FORBIDS_NAMESPACES) {
     if (readTextFileSafe(`/proc/sys/${name.replace('.', '/')}`)?.trim() !== forbids) continue;
     return [
       `Bubblewrap is installed, but ${who} forbids it user namespaces`,
-      `To allow them, run this and restart GoodVibes: echo ${name}=${allows} | sudo tee /etc/sysctl.d/99-user-namespaces.conf && sudo sysctl --system`,
+      `To allow them, run this and restart GoodVibes: echo ${name}=${allows} | sudo tee /etc/sysctl.d/${file} && sudo sysctl -p /etc/sysctl.d/${file}`,
     ];
   }
   const said = tryBubblewrap(found, []).stderr.trim().split('\n').at(-1);

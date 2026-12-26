@@ -1,6 +1,12 @@
 import type { EnvironmentPowerState, RouteKind } from '@goodvibes/client-runtime';
-import { ADDRESS_EXAMPLE, emptyHost, HOW_TO_GET_ADDRESS, reachedOver, type TypedHost } from '@goodvibes/client-runtime/hosts';
-import { formatRouteTierBadge } from '../../cli-hosts.ts';
+import {
+  ADDRESS_EXAMPLE,
+  emptyHost,
+  formatRouteTierBadge,
+  HOW_TO_GET_ADDRESS,
+  reachedOver,
+  type TypedHost,
+} from '@goodvibes/client-runtime/hosts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,

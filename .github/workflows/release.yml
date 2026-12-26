@@ -205,6 +205,8 @@ jobs:
       - name: Smoke test scripts/install.sh + compiled runtime (native Unix)
         if: matrix.archive_ext == 'tar.gz' && matrix.smoke_native == true
         shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
         run: |
           set -euo pipefail
           SMOKE_ROOT="$(mktemp -d)"
@@ -225,7 +227,8 @@ jobs:
           test -f "${SMOKE_ROOT}/runtime/sdk/dist/index.js"
           bun scripts/release-smoke.ts \
             --bin-dir "${SMOKE_ROOT}/bin" \
-            --runtime-dir "${SMOKE_ROOT}/runtime"
+            --runtime-dir "${SMOKE_ROOT}/runtime" \
+            --tag "${TAG_NAME}"
 
       - name: Verify cross-compiled Unix archive contents
         if: matrix.archive_ext == 'tar.gz' && matrix.smoke_native == false
@@ -492,30 +495,27 @@ jobs:
             echo "Invalid release tag name: ${TAG_NAME}" >&2
             exit 1
           fi
-          if gh release view --repo "${GH_REPO}" -- "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release upload --repo "${GH_REPO}" --clobber -- "${TAG_NAME}" \
-              release-assets/goodvibes-v4-linux-x64.tar.gz \
-              release-assets/goodvibes-v4-linux-arm64.tar.gz \
-              release-assets/goodvibes-v4-darwin-x64.tar.gz \
-              release-assets/goodvibes-v4-darwin-arm64.tar.gz \
-              release-assets/goodvibes-plugin-sdk-v4.tgz \
-              release-assets/goodvibes-desktop-v4-linux-x64.AppImage \
-              release-assets/goodvibes-desktop-v4-linux-x64.deb \
-              release-assets/goodvibes-desktop-v4-darwin-arm64.dmg \
-              release-assets/SHA256SUMS.txt
-          else
+          # Installs and updates take the newest published release, so it is only published once it has its files.
+          if ! gh release view --repo "${GH_REPO}" -- "${TAG_NAME}" >/dev/null 2>&1; then
             gh release create \
               --repo "${GH_REPO}" \
+              --draft \
+              --target "${GITHUB_SHA}" \
               --title "GoodVibes ${TAG_NAME}" \
               --generate-notes \
-              -- "${TAG_NAME}" \
-              release-assets/goodvibes-v4-linux-x64.tar.gz \
-              release-assets/goodvibes-v4-linux-arm64.tar.gz \
-              release-assets/goodvibes-v4-darwin-x64.tar.gz \
-              release-assets/goodvibes-v4-darwin-arm64.tar.gz \
-              release-assets/goodvibes-plugin-sdk-v4.tgz \
-              release-assets/goodvibes-desktop-v4-linux-x64.AppImage \
-              release-assets/goodvibes-desktop-v4-linux-x64.deb \
-              release-assets/goodvibes-desktop-v4-darwin-arm64.dmg \
-              release-assets/SHA256SUMS.txt
+              -- "${TAG_NAME}"
+          fi
+          gh release upload --repo "${GH_REPO}" --clobber -- "${TAG_NAME}" \
+            release-assets/goodvibes-v4-linux-x64.tar.gz \
+            release-assets/goodvibes-v4-linux-arm64.tar.gz \
+            release-assets/goodvibes-v4-darwin-x64.tar.gz \
+            release-assets/goodvibes-v4-darwin-arm64.tar.gz \
+            release-assets/goodvibes-plugin-sdk-v4.tgz \
+            release-assets/goodvibes-desktop-v4-linux-x64.AppImage \
+            release-assets/goodvibes-desktop-v4-linux-x64.deb \
+            release-assets/goodvibes-desktop-v4-darwin-arm64.dmg \
+            release-assets/SHA256SUMS.txt
+          IS_DRAFT="$(gh release view --repo "${GH_REPO}" --json isDraft --jq .isDraft -- "${TAG_NAME}")"
+          if [ "${IS_DRAFT}" = true ]; then
+            gh release edit --repo "${GH_REPO}" --draft=false -- "${TAG_NAME}"
           fi

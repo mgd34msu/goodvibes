@@ -141,6 +141,8 @@ describe('ssh overrides and acp', () => {
     writeFileSync(join(remoteDir, 'target.ts'), 'const alpha = 1;\nconst beta = 2;\nconst alphaAgain = alpha;\n', 'utf8');
     writeFileSync(join(remoteDir, 'sub', 'match.ts'), 'const expr = "foo(bar)+baz";\nconst rx = "item-123";\n', 'utf8');
     writeFileSync(join(remoteDir, 'sub', 'other.md'), 'foo(bar)+baz in markdown\n', 'utf8');
+    writeFileSync(join(remoteDir, 'sub', '.env'), 'KEY=item-456\n', 'utf8');
+    writeFileSync(join(remoteDir, 'sub', 'server.pem'), 'item-789\n', 'utf8');
 
     // Create a named FIFO pipe inside remoteDir to verify O_NONBLOCK + S_ISREG prevents hangs
     const fifoPath = join(remoteDir, 'hang.fifo');
@@ -297,6 +299,8 @@ describe('ssh overrides and acp', () => {
       const grepRegexRes = await grepTool.execute(grepRegexParsed, ctx);
       expect(grepRegexRes.ok).toBe(true);
       expect(grepRegexRes.output).toContain('sub/match.ts:2:');
+      // As on this computer, files with passwords and keys are not searched.
+      expect(grepRegexRes.output).not.toMatch(/item-(?:456|789)/);
 
       // 6. FIFO refusal without hanging for read, edit, and grep
       const fifoReadRes = await readTool.execute(readTool.inputSchema.parse({ path: 'hang.fifo' }), ctx);

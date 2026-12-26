@@ -52,7 +52,9 @@ import {
   keepBrowserFoldersIn,
   markWhatIsStarted,
   removeUnfinishedFiles,
+  sessionFolder,
   setTrustedFolderCheck,
+  shortenCrashFile,
   StandInFolders,
   verifyHomeCustody,
   writeFileAtomic,
@@ -96,8 +98,6 @@ import {
   DAEMON_VERSION,
   isExecutionReservedHttpPath,
   resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
-  resolveGoodVibesV4Home,
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
@@ -138,7 +138,6 @@ import {
   registerCoreAndBuiltinModules,
   runningOptInModules,
 } from './daemon-module-loader.ts';
-import { isDaemonSupervised } from './daemon-cli.ts';
 import {
   cleanupFailedStartup,
   createDaemonStopper,
@@ -174,10 +173,13 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry, leaveServiceEntryToVersionBefore } from './service-entry.ts';
+import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
+import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
+import { forgetDrafts } from './unsent-drafts.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { readPlan } from './whole-checkout.ts';
@@ -189,7 +191,6 @@ export {
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
   resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
   resolveGoodVibesV4Home,
 };
 export type { DaemonOptions, OptInModuleEntry, RunningDaemon };
@@ -258,6 +259,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   }
   markWhatIsStarted(dataDir);
   keepBrowserFoldersIn(join(dataDir, 'browser-folders', 'list'));
+  shortenCrashFile();
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const discoveryPath = join(dataDir, 'daemon.json');
@@ -265,6 +267,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
+  let serviceId: string | undefined;
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     if (!options.checkStartOnly) {
@@ -273,6 +276,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       removeUnfinishedFiles(dataDir);
       rmSync(discoveryPath, { force: true });
       cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+      serviceId = readServiceId(dataDir);
     }
   }
   bootTimer.endPhase('lockMs');
@@ -430,9 +434,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath, { dataDir });
+    const sink = new EventSink(dbPath, { dataDir, serviceId });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
+    sink.subscribe(({ event }) => {
+      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
+    });
     runDaemonMigrations(sink);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash
@@ -614,7 +621,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       });
     });
 
-    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {
@@ -2090,7 +2097,6 @@ export { KEEPS_COPY } from './start-notice.ts';
 export {
   completeSearchPath,
   INHERITED_SUPERVISOR_ENV_KEYS,
-  isDaemonSupervised,
   isStartCheck,
   ownCheckout,
   relaunchWhenUnwatched,
@@ -2100,4 +2106,5 @@ export {
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
 } from './daemon-cli.ts';
+export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 export { startArgs } from './whole-checkout.ts';

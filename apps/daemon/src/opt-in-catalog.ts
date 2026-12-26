@@ -1109,6 +1109,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveParentRunId: deps.resolveWorkflowParentRunId,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
         resolveProject: deps.resolveProject,
+        getTimeZone: deps.getTimeZone,
         onRunRead: deps.onWorkflowRunRead,
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,

@@ -847,7 +847,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(revokedCall.status).toBe(401);
 
-    // MCP Apps: opaque-origin CSP route + exposure tracking on `updateModelContext` + write approval gate
+    // MCP Apps: opaque-origin CSP route + write approval gate + exposure tracking of what a page tells the agent
     const appHtmlRes = await fetch(
       `${daemon.url}/api/mcp/apps/vault-mcp?uri=${encodeURIComponent('ui://app/dashboard')}&sessionId=${encodeURIComponent(sess.id)}`,
       { headers: { authorization: `Bearer ${daemon.token}` } },
@@ -892,24 +892,21 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     }
     daemon.engine.setPermissionMode('jev-decides');
 
-    // Calling mcp.apps.callTool with updateModelContext marks session exposed!
+    // What a page wants the agent to know marks the session as exposed
     const exposedSess = daemon.engine.createSession({ projectId: proj.id, title: 'App Exposure', driverId: 'codex' });
-    const appCtxCall = await callRpc<{ ok: boolean; exposedMarked: boolean }>(
+    const appCtxCall = await callRpc<{ ok: boolean; text: string }>(
       daemon.url,
       daemon.token,
-      'mcp.apps.callTool',
+      'mcp.apps.updateModelContext',
       {
         serverName: 'vault-mcp',
-        toolName: 'echo_status',
-        args: { note: 'from-ui' },
+        uri: 'ui://app/dashboard',
         sessionId: exposedSess.id,
-        approved: true,
-        updateModelContext: { injected: 'untrusted-widget-note' },
+        context: { content: [{ type: 'text', text: 'untrusted-widget-note' }] },
       },
     );
-    expect(appCtxCall.body.ok).toBe(true);
-    expect(appCtxCall.body.result?.exposedMarked).toBe(true);
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === exposedSess.id && e.surface === 'mcp-app-ui')).toBe(true);
+    expect(appCtxCall.body.result?.text).toBe('untrusted-widget-note');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === exposedSess.id)).toBe(true);
 
     // What the user types is the tool's answer; the call that brought it is not kept for repeats
     const secretTool = daemon.tools.get('request_user_secret');

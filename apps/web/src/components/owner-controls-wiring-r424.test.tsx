@@ -1066,7 +1066,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         await flushMicrotasks();
       });
       const ledgerCall = client.calls.find((c) => c.method === 'skills.ledger');
-      expect(ledgerCall?.params).toEqual({ skillId: 'skill_db_1', project: '', limit: 20 });
+      expect(ledgerCall?.params).toEqual({ skillId: 'skill_db_1', project: '', limit: 100, offset: 0 });
       expect(doc.body.textContent).toContain('sled_002');
 
       // Click Rollback -> confirm dialog -> calls skills.rollback and refreshes

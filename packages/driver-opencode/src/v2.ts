@@ -1133,6 +1133,7 @@ class OpenCodeV2Conversation implements DriverSession {
   private showCall(turn: Turn, callId: string): void {
     const call = turn.calls.get(callId);
     if (!call || call.name === 'todowrite') return;
+    isolated(() => { turn.callbacks.onMcpCall?.(callId, { toolName: call.name, arguments: call.input }); });
     isolated(() => {
       turn.callbacks.onToolCall({
         callId,

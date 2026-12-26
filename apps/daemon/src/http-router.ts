@@ -5,6 +5,7 @@ import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox
 import { isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { BACKUP_BYTES_HEADER } from '@goodvibes/secrets';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
 import {
   createSessionScopeLookup,
@@ -659,8 +660,10 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
         });
-        // The limit stays with the connection, which may be kept for further requests.
-        if (response) srv.timeout(req, response.headers.get('content-type')?.startsWith('text/event-stream') ? 0 : IDLE_SECONDS);
+        // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
+        // side can write it to its disk.
+        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER);
+        if (response) srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
         return response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),

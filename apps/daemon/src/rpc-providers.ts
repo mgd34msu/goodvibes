@@ -13,6 +13,7 @@ import {
   type McpServerKey,
   type McpServerVariable,
   type ModuleContext,
+  type PageOfServer,
   type ProgramModels,
   type ProgramSignIn,
   unrefTimer,
@@ -69,6 +70,7 @@ import {
   storedMcpSignIn,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
+import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
@@ -499,6 +501,8 @@ export function registerProviderRpcs(
         readonly afterCalls?: 'change' | 'reconnect' | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
+        /** The pages its tools have; absent when it has none. */
+        readonly pages?: readonly PageOfServer[] | undefined;
         readonly digest: string;
       }> = [];
 
@@ -527,6 +531,7 @@ export function registerProviderRpcs(
         const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
         const key = url ? shownKey(given(id, 'headers', entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
         const env = url ? {} : given(id, 'env', entry?.client.config.env);
+        const pages = pagesOf(entry?.client.getDiscoveredToolInfos() ?? []);
         servers.push({
           id,
           transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
@@ -544,6 +549,7 @@ export function registerProviderRpcs(
           attemptCount: connState?.attemptCount ?? 0,
           toolCount: entry?.toolNames.length ?? 0,
           tools: entry?.toolNames ?? [],
+          ...(pages.length > 0 ? { pages } : {}),
           digest: (entry ? entry.client.getToolsDigest() : row?.expected_digest) ?? '',
         });
       }

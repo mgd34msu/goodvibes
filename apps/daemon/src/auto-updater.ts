@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync, statfsSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
+  freeSpaceIn,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
@@ -164,16 +165,6 @@ const megabytes = (bytes: number): string => `${Math.ceil(bytes / 1_000_000)} MB
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const sizeOrNone = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-
-function freeSpaceIn(folder: string): number | undefined {
-  try {
-    const { bavail, blocks, bsize } = statfsSync(folder);
-    // Some network disks do not tell.
-    return blocks > 0 ? bavail * bsize : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function extractSha256ForAsset(checksumsText: string, assetName: string): string | null {
   for (const line of checksumsText.split(/\r?\n/)) {

@@ -159,6 +159,7 @@ export class CodexTurn {
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('running'); });
     this.noteChangedFiles(item);
     if (!isCodexWorkItem(type)) return;
+    this.tellMcpCall(item);
     this.tell((callbacks) => {
       callbacks.onToolCall({
         callId: String(item['id'] ?? randomUUID()),
@@ -170,6 +171,14 @@ export class CodexTurn {
     });
   }
 
+  private tellMcpCall(item: Fields): void {
+    const { id, type, server, tool, arguments: input, result } = item;
+    if (type !== 'mcpToolCall' || typeof id !== 'string' || typeof server !== 'string' || typeof tool !== 'string') return;
+    this.tell((callbacks) => {
+      callbacks.onMcpCall?.(id, { toolName: `mcp:${server}:${tool}`, arguments: input, ...(record(result) ? { result } : {}) });
+    });
+  }
+
   private onItemEnd(item: Fields): void {
     const type = String(item['type'] ?? 'tool');
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('done'); });
@@ -178,6 +187,7 @@ export class CodexTurn {
     if (!callId || !isCodexWorkItem(type)) return;
     const status = item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done';
     const { detail, error } = codexItemOutcome(item);
+    this.tellMcpCall(item);
     this.tell((callbacks) => {
       void callbacks.onToolResult(callId, status, detail, error, codexItemOutput(item, this.cwd));
     });

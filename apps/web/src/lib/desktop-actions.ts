@@ -241,6 +241,11 @@ export async function transcribeDesktopSpeech(
   }
 }
 
+/** Ends the recording. What was said is the result of the `transcribeDesktopSpeech` call that began it. */
+export async function endDesktopSpeech(): Promise<void> {
+  await invokeTauri<void>('end_desktop_speech');
+}
+
 export async function revealInFileManager(path: string, workspaceRoot: string): Promise<boolean> {
   const cleanPath = path.trim();
   const cleanRoot = workspaceRoot.trim();

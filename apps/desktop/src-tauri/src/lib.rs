@@ -1,4 +1,5 @@
 pub mod daemon;
+mod dictation;
 pub mod discovery;
 pub mod files;
 pub mod hosts;
@@ -66,15 +67,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::PageLoadEvent;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use daemon::{
     ensure_local_daemon_and_notify, get_last_boot_error, restart_local_daemon_and_notify,
     start_local_daemon_blocking, DaemonBootTracker,
 };
+use dictation::{end_last_recording, end_recording, transcribe_desktop_speech_blocking, Turn};
 use discovery::discover_daemon_blocking;
 use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
-use media::{capture_desktop_screenshot_blocking, transcribe_desktop_speech_blocking};
+use media::capture_desktop_screenshot_blocking;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
 use routes::extract_host_id_from_hash_route;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -232,12 +235,21 @@ async fn capture_desktop_screenshot(
 
 #[tauri::command]
 async fn transcribe_desktop_speech(
+    window: tauri::WebviewWindow,
     timeout_secs: Option<u32>,
     language: Option<String>,
 ) -> Result<DesktopSpeechResult, String> {
-    tauri::async_runtime::spawn_blocking(move || transcribe_desktop_speech_blocking(timeout_secs, language.as_deref()))
-        .await
-        .map_err(|e| format!("Failed to join speech transcription task: {e}"))
+    let turn = Turn::next(window.label());
+    tauri::async_runtime::spawn_blocking(move || {
+        transcribe_desktop_speech_blocking(turn, timeout_secs, language.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to join speech transcription task: {e}"))
+}
+
+#[tauri::command]
+fn end_desktop_speech(window: tauri::WebviewWindow) {
+    end_recording(window.label());
 }
 
 #[tauri::command]
@@ -621,7 +633,18 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .manage(DaemonBootTracker(Mutex::new(None)))
-        .manage(WindowZoomState(Mutex::new(HashMap::new())));
+        .manage(WindowZoomState(Mutex::new(HashMap::new())))
+        // Nobody is left to end a recording when its page is loaded again or its window closed
+        .on_page_load(|webview, load| {
+            if load.event() == PageLoadEvent::Started {
+                end_recording(webview.label());
+            }
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                end_recording(window.label());
+            }
+        });
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
@@ -809,6 +832,7 @@ pub fn run() {
             close_preview_window,
             capture_desktop_screenshot,
             transcribe_desktop_speech,
+            end_desktop_speech,
             reveal_in_file_manager,
             open_workspace_file,
         ])
@@ -820,6 +844,9 @@ pub fn run() {
             if let Some(win) = find_primary_window(app_handle) {
                 persist_window_state_now(&win);
             }
+        }
+        if let tauri::RunEvent::Exit = &event {
+            end_last_recording();
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {

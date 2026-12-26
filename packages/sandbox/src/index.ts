@@ -35,6 +35,8 @@ export {
   writeAllSync,
   writeFileAtomic,
 } from './fs-safety.ts';
+export { endWithout } from './busy-threads.ts';
+export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,

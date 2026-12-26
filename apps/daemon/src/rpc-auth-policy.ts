@@ -833,6 +833,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'acp.agents.remove': ADMIN_FORBIDDEN_RELAY,
   'mcp.apps.readResource': ADMIN_FORBIDDEN_RELAY,
   'mcp.apps.callTool': ADMIN_FORBIDDEN_RELAY,
+  'mcp.apps.ofCall': SCOPED_READ_SESSION_REQUIRED,
   'mcp.apps.updateModelContext': ADMIN_SESSION_REQUIRED_RELAY,
   'secretPrompt.submit': OWNER_ONLY_FORBIDDEN_RELAY,
   'secretPrompt.cancel': OWNER_ONLY_FORBIDDEN_RELAY,

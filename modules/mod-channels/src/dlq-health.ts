@@ -137,12 +137,18 @@ export class ChannelDeadLetterStore {
     };
   }
 
-  /** The newest 100, of all channels or of one. */
-  list(status?: 'queued' | 'replayed' | 'discarded', channelId?: string): ChannelDeadLetterRecord[] {
-    return this.db.query<DeadLetterRow, [string | null, string | null]>(
+  /** The newest first, of all channels or of one. */
+  list(status?: 'queued' | 'replayed' | 'discarded', channelId?: string, limit = 100, offset = 0): ChannelDeadLetterRecord[] {
+    return this.db.query<DeadLetterRow, [string | null, string | null, number, number]>(
       `SELECT * FROM mod_channel_dlq WHERE status = COALESCE(?, status) AND channel_id = COALESCE(?, channel_id)
-       ORDER BY created_at DESC, rowid DESC LIMIT 100`,
-    ).all(status ?? null, channelId ?? null).map((r) => this.mapRow(r));
+       ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+    ).all(status ?? null, channelId ?? null, limit, offset).map((r) => this.mapRow(r));
+  }
+
+  count(status?: 'queued' | 'replayed' | 'discarded', channelId?: string): number {
+    return this.db.query<{ total: number }, [string | null, string | null]>(
+      'SELECT COUNT(*) AS total FROM mod_channel_dlq WHERE status = COALESCE(?, status) AND channel_id = COALESCE(?, channel_id)',
+    ).get(status ?? null, channelId ?? null)?.total ?? 0;
   }
 
   get(id: string): ChannelDeadLetterRecord | null {

@@ -354,7 +354,7 @@ const SLACK_READING_PACE_MS = 1_500;
 const SLACK_SCOPES: Readonly<Record<string, string>> = { C: 'channels:history', G: 'groups:history', D: 'im:history' };
 const SLACK_FOR_NOW = /^(?:rate_?limited|internal_error|fatal_error|service_unavailable|request_timeout)$/;
 /** They mean the same next time. After anything else it is asked from the beginning once more. */
-const SLACK_FOR_GOOD =/^(?:missing_scope|not_in_channel|channel_not_found|no_permission|invalid_auth|not_authed|account_inactive|token_revoked|token_expired|access_denied|method_not_supported_for_channel_type|not_allowed_token_type|enterprise_is_restricted|team_access_not_granted|ekm_access_denied)$/;
+const SLACK_FOR_GOOD = /^(?:missing_scope|not_in_channel|channel_not_found|no_permission|invalid_auth|not_authed|account_inactive|token_revoked|token_expired|access_denied|method_not_supported_for_channel_type|not_allowed_token_type|enterprise_is_restricted|team_access_not_granted|ekm_access_denied)$/;
 const SLACK_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast']);
 
 const SlackMessageSchema = z.object({

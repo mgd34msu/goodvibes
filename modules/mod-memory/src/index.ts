@@ -1943,20 +1943,28 @@ export class MemoryStore {
     return runTx.immediate();
   }
 
-  listConsolidationReceipts(limit = 20): {
+  /** The runs and what waits for a decision, each newest first and page by page, with how many there are. */
+  listConsolidationReceipts(limit = 20, offset = 0, pendingLimit = 100, pendingOffset = 0): {
     readonly receipts: readonly MemoryConsolidationReceipt[];
-    readonly pendingProposals: readonly MemoryConsolidationProposal[];
+    readonly total: number;
+    /** With the memories themselves, and the id of the one that goes when the answer is to delete. */
+    readonly pendingProposals: ReadonlyArray<MemoryConsolidationProposal & { readonly primary?: MemoryRecord; readonly secondary?: MemoryRecord; readonly deletes: string }>;
+    readonly pendingTotal: number;
   } {
-    const safeLimit = clampMemoryInt(limit, 20, 1, 200);
     const runRows = this.db.query<
       { id: string; created_at: number; scope: string; scanned: number; merged: number; archived: number; proposals_created: number },
-      [number]
-    >('SELECT * FROM mod_memory_consolidation_runs ORDER BY created_at DESC, rowid DESC LIMIT ?').all(safeLimit);
+      [number, number]
+    >('SELECT * FROM mod_memory_consolidation_runs ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?').all(limit, offset);
     const propRows = this.db.query<
       { id: string; kind: string; status: string; primary_id: string; secondary_id: string | null; summary: string; created_at: number },
-      []
-    >("SELECT * FROM mod_memory_consolidation_proposals WHERE status = 'pending' ORDER BY created_at DESC, rowid DESC LIMIT 100").all();
+      [number, number]
+    >("SELECT * FROM mod_memory_consolidation_proposals WHERE status = 'pending' ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?").all(pendingLimit, pendingOffset);
+    const totals = this.db.query<{ runs: number; pending: number }, []>(
+      "SELECT (SELECT COUNT(*) FROM mod_memory_consolidation_runs) AS runs, (SELECT COUNT(*) FROM mod_memory_consolidation_proposals WHERE status = 'pending') AS pending",
+    ).get()!;
     return {
+      total: totals.runs,
+      pendingTotal: totals.pending,
       receipts: runRows.map((r) => ({
         id: r.id,
         createdAt: r.created_at,
@@ -1966,16 +1974,30 @@ export class MemoryStore {
         archived: r.archived,
         proposalsCreated: r.proposals_created,
       })),
-      pendingProposals: propRows.map((p) => ({
-        id: p.id,
-        kind: p.kind as MemoryConsolidationProposal['kind'],
-        status: p.status as MemoryConsolidationProposal['status'],
-        primaryId: p.primary_id,
-        ...(p.secondary_id ? { secondaryId: p.secondary_id } : {}),
-        summary: p.summary,
-        createdAt: p.created_at,
-      })),
+      pendingProposals: propRows.map((p) => {
+        const primary = this.get(p.primary_id);
+        const secondary = p.secondary_id ? this.get(p.secondary_id) : undefined;
+        return {
+          id: p.id,
+          kind: p.kind as MemoryConsolidationProposal['kind'],
+          status: p.status as MemoryConsolidationProposal['status'],
+          primaryId: p.primary_id,
+          ...(p.secondary_id ? { secondaryId: p.secondary_id } : {}),
+          summary: p.summary,
+          createdAt: p.created_at,
+          ...(primary ? { primary } : {}),
+          ...(secondary ? { secondary } : {}),
+          deletes: this.deletedByProposal(p),
+        };
+      }),
     };
+  }
+
+  /** The memory that goes when the answer is to delete. Never a trusted owner memory over an untrusted one. */
+  private deletedByProposal({ primary_id: primaryId, secondary_id: secondaryId }: { readonly primary_id: string; readonly secondary_id: string | null }): string {
+    const primary = this.get(primaryId);
+    const secondary = secondaryId ? this.get(secondaryId) : undefined;
+    return primary && secondary && !isTrustedOwnerMemory(primary) && isTrustedOwnerMemory(secondary) ? primaryId : secondaryId ?? primaryId;
   }
 
   decideProposal(proposalId: string, action: 'merge' | 'delete' | 'keep'): { readonly ok: boolean; readonly status: string } {
@@ -2045,17 +2067,7 @@ export class MemoryStore {
         return { ok: true, status: 'merged' };
       }
       if (action === 'delete') {
-        const primaryRec = this.get(prop.primary_id);
-        const secondaryRec = prop.secondary_id ? this.get(prop.secondary_id) : undefined;
-        // Defense in depth: even for legacy proposals, never delete a trusted owner memory over an untrusted one
-        const deletedId = (
-          primaryRec
-          && secondaryRec
-          && !isTrustedOwnerMemory(primaryRec)
-          && isTrustedOwnerMemory(secondaryRec)
-        )
-          ? primaryRec.id
-          : (prop.secondary_id ?? prop.primary_id);
+        const deletedId = this.deletedByProposal(prop);
         this.db.query('DELETE FROM mod_memory_vectors WHERE record_id = ?').run(deletedId);
         this.db.query('DELETE FROM mod_memories WHERE id = ?').run(deletedId);
         deletedVecId = deletedId;
@@ -2331,9 +2343,14 @@ export function createMemoryModule(
       ctx.registerRpc({
         method: 'memory.consolidation.receipts',
         riskClass: 'read',
-        description: 'List memory consolidation run receipts and pending proposals',
-        inputSchema: z.object({ limit: z.number().int().positive().max(100).optional() }).optional(),
-        handler: async (p) => assertActive().listConsolidationReceipts(p?.limit ?? 20),
+        description: 'List memory consolidation runs and the proposals that wait for a decision, newest first, and how many there are of each',
+        inputSchema: z.object({
+          limit: z.number().int().min(0).max(1_000).optional(),
+          offset: z.number().int().min(0).optional(),
+          pendingLimit: z.number().int().min(0).max(1_000).optional(),
+          pendingOffset: z.number().int().min(0).optional(),
+        }).optional(),
+        handler: async (p) => assertActive().listConsolidationReceipts(p?.limit, p?.offset, p?.pendingLimit, p?.pendingOffset),
       });
       ctx.registerRpc({
         method: 'memory.consolidation.decide',

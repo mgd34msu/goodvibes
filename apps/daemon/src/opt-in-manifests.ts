@@ -45,8 +45,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Workspace Watchers',
     version: '4.4.0',
     kind: 'tool-pack',
-    description: 'Native fs.watch file, directory, and glob workspace watchers with async chunked hashing, debouncing, own-write suppression, and standalone event bus emission',
-    capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
+    description: 'Watches files, folders of any size and name patterns in your projects, tells apart what GoodVibes wrote itself, and names what it can\'t watch',
+    capabilities: ['watchers.register', 'watchers.list', 'watchers.notWatched', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
   },
   'mod-triggers': {
     id: 'mod-triggers',

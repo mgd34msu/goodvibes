@@ -783,6 +783,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'voice.synthesize': SCOPED_WRITE_FORBIDDEN,
   'voice.transcribe': SCOPED_WRITE_FORBIDDEN,
   'watchers.list': SCOPED_READ_FORBIDDEN,
+  'watchers.notWatched': SCOPED_READ_FORBIDDEN,
   'watchers.pause': ADMIN_FORBIDDEN,
   'watchers.poll': SCOPED_WRITE_FORBIDDEN,
   'watchers.register': ADMIN_FORBIDDEN,

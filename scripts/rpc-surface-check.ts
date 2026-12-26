@@ -747,6 +747,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'voice.synthesize': 'ui',
   'voice.transcribe': 'ui',
   'watchers.list': 'ui',
+  'watchers.notWatched': 'ui',
   'watchers.pause': 'ui',
   'watchers.poll': 'ui',
   'watchers.register': 'ui',

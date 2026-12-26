@@ -9,31 +9,27 @@ import {
   openSync,
   readFileSync,
   renameSync,
-  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { dirname } from 'node:path';
+
+/** Whether a folder is there. Refuses a symlink, and what is no folder. */
+export function isPrivateStateDir(dirPath: string, label: string): boolean {
+  const dirSt = lstatSync(dirPath, { throwIfNoEntry: false });
+  // A symlink isn't followed here, so it is no folder either.
+  if (dirSt && !dirSt.isDirectory()) throw new Error(`Refusing symlink or non-directory ${label} dir at ${dirPath}`);
+  return dirSt !== undefined;
+}
 
 /**
  * Ensure `dirPath` exists as a private (`0700`) real directory, refusing symlinks or
  * non-directories both before and after `mkdirSync`.
  */
 export function ensurePrivateStateDir(dirPath: string, label: string): void {
-  try {
-    const dirSt = lstatSync(dirPath);
-    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-      throw new Error(`Refusing symlink or non-directory ${label} dir at ${dirPath}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
+  isPrivateStateDir(dirPath, label);
   mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  const postDirSt = lstatSync(dirPath);
-  if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory()) {
-    throw new Error(`Refusing symlink or non-directory ${label} dir at ${dirPath}`);
-  }
+  isPrivateStateDir(dirPath, label);
 }
 
 /**
@@ -91,37 +87,6 @@ export function readRegularPrivateFile(filePath: string): string | null {
 }
 
 const unfinishedPath = (filePath: string): string => `${filePath}.tmp.${process.pid}.${randomUUID()}`;
-
-const PART_CHARS = 1024 * 1024;
-
-/**
- * Writes a long text while other work goes on, under the name of an unfinished file in the same folder. Whoever has a use
- * for it gives it its own name. In one piece, 20 MB hold up the window for 0.2 s on a busy disk.
- */
-export async function writePrivateTextAside(filePath: string, text: string, label: string, onPart = (_part: string): void => {}): Promise<string> {
-  ensurePrivateStateDir(dirname(filePath), label);
-  const tmpPath = unfinishedPath(filePath);
-  try {
-    // Bun's `createWriteStream` leaves out what a full disk didn't take, without an error.
-    const file = await open(tmpPath, 'wx', 0o600);
-    try {
-      for (let from = 0, to = 0; from < text.length; from = to) {
-        to = from + PART_CHARS;
-        // A character of two halves stays whole.
-        if (/[\ud800-\udbff]/.test(text.charAt(to - 1))) to += 1;
-        const part = text.slice(from, to);
-        onPart(part);
-        await file.appendFile(part);
-      }
-    } finally {
-      await file.close();
-    }
-    return tmpPath;
-  } catch (err) {
-    rmSync(tmpPath, { force: true });
-    throw err;
-  }
-}
 
 /**
  * Atomically write UTF-8 text to a private (`0600`) state file after refusing symlinked

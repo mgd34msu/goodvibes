@@ -16,6 +16,7 @@ import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/des
 import { lazy } from '../lib/lazy-part.ts';
 import type { PluginStatusEntry } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AutonomySlider = lazy(() =>
@@ -41,6 +42,7 @@ export interface AppTopbarProps {
   readonly onOpenArtifacts: () => void;
   readonly onOpenInspector: (tab?: InspectorTab) => void;
   readonly onToggleInspector: () => void;
+  readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export function AppTopbar(props: AppTopbarProps) {
@@ -60,6 +62,7 @@ export function AppTopbar(props: AppTopbarProps) {
     onOpenArtifacts,
     onOpenInspector,
     onToggleInspector,
+    onNotify,
   } = props;
   const pwa = usePwaState();
 
@@ -101,18 +104,20 @@ export function AppTopbar(props: AppTopbarProps) {
       <div className="gv-topbar-group">
         {!pwa.online && (
           <span className="gv-pill gv-pill-warn" role="status" aria-label="Browser offline">
-            <WifiOff size={12} /> Offline
+            <WifiOff size={12} /> <span className="gv-topbar-word">Offline</span>
           </span>
         )}
-        {pwa.updateAvailable && !isTauriDesktop() && (
+        {pwa.updateAvailable && (
           <button
             type="button"
             className="gv-btn gv-btn-primary"
             style={{ padding: '4px 8px', fontSize: 12 }}
-            title="Load the page again with the new version of GoodVibes"
-            onClick={() => applyPwaUpdate()}
+            title={isTauriDesktop()
+              ? 'Start the app again with the version of GoodVibes that is installed now'
+              : 'Load the page again with the new version of GoodVibes'}
+            onClick={() => { applyPwaUpdate().catch((err: unknown) => onNotify(errMsg(err), 'error')); }}
           >
-            <RefreshCw size={12} /> Update
+            <RefreshCw size={12} /> <span className="gv-topbar-word">Update</span>
           </button>
         )}
         {pwa.canInstall && !pwa.installed && !isTauriDesktop() && (
@@ -123,7 +128,7 @@ export function AppTopbar(props: AppTopbarProps) {
             title="Install GoodVibes as an app"
             onClick={() => void promptPwaInstall()}
           >
-            <Download size={12} /> Install
+            <Download size={12} /> <span className="gv-topbar-word">Install</span>
           </button>
         )}
         <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>

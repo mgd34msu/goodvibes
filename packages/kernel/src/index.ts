@@ -37,6 +37,7 @@ export {
 } from './session-tree-and-durable.ts';
 export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 export { ChangeNotice } from './change-notice.ts';
+export { EventFeed, type EventReader } from './event-feed.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export {
@@ -111,12 +112,15 @@ export {
   homeHolder,
   isWalUnsafeFilesystem,
   parseProcMountInfo,
+  waitsForRoom,
+  whyItWaits,
   type AcquireHomeLockOptions,
   type DetectFilesystemOptions,
   type HeldHomeLock,
   type HomeOwnerClaim,
   type MountInfoEntry,
   type ServiceState,
+  type WayOut,
 } from './home-lock.ts';
 export {
   SessionEngine,

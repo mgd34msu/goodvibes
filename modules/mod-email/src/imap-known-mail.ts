@@ -1,7 +1,7 @@
 /** Mails that were fetched from an IMAP server before, looked at again wherever their account has them now. */
 import { isWrittenInAscii } from '@goodvibes/contracts';
 import { redactKnownValues, redactLocalText } from '@goodvibes/redaction';
-import { sanitizeInboundHeader, UNRESOLVED_MAIL_SECRET_REF_RE } from './headers-and-attachments.ts';
+import { assertSignInIsRead, sanitizeInboundHeader } from './headers-and-attachments.ts';
 import {
   inlineImapListChunks,
   parseImapFetchItems,
@@ -9,7 +9,15 @@ import {
   parseListedMailboxes,
   quoteImapString,
 } from './imap-protocol.ts';
-import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
+import {
+  mailDate,
+  NO_SIGN_IN,
+  parseHeaderBlock,
+  readSectionPiece,
+  refusedByServer,
+  shownHeaders,
+  type ImapMailbox,
+} from './imap.ts';
 import { decodeFile, joinPieces } from './large-answers.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
 import { MAX_TEXT_BYTES } from './mail-text.ts';
@@ -61,9 +69,7 @@ async function signIn(mailbox: ImapMailbox): Promise<Connection> {
   const { host, addresses } = !mailbox.socketFactory || mailbox.dnsLookupFn
     ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn)
     : { host: mailbox.host.trim(), addresses: [] as readonly string[] };
-  if (UNRESOLVED_MAIL_SECRET_REF_RE.test(user.trim()) || UNRESOLVED_MAIL_SECRET_REF_RE.test(pass.trim())) {
-    throw new Error('Refused IMAP fetch: credentials contain an unresolved secret reference');
-  }
+  assertSignInIsRead(user, pass);
   const port = Math.max(1, Math.min(65535, Math.floor(mailbox.port || 993)));
   const sock = mailbox.socketFactory
     ? await mailbox.socketFactory(host, port)
@@ -90,8 +96,8 @@ async function signIn(mailbox: ImapMailbox): Promise<Connection> {
     },
   };
   try {
-    const { isOk } = await connection.answerTo(connection.send(`LOGIN ${quoteImapString(user, 'user')} ${quoteImapString(pass, 'pass')}`));
-    if (!isOk) throw new Error('IMAP LOGIN failed');
+    const { isOk, status } = await connection.answerTo(connection.send(`LOGIN ${quoteImapString(user, 'user')} ${quoteImapString(pass, 'pass')}`));
+    if (!isOk) throw new Error(refusedByServer(NO_SIGN_IN, status));
     return connection;
   } catch (err) {
     connection.end();

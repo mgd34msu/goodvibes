@@ -78,7 +78,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Work in several steps, one after another or at the same time, that goes on after a restart',
     capabilities: [
-      'workflows.define', 'workflows.list', 'workflows.run', 'workflows.start',
+      'workflows.define', 'workflows.delete', 'workflows.usedBy', 'workflows.list', 'workflows.run', 'workflows.start',
       'workflows.approveStep', 'workflows.runs', 'workflows.runDetail', 'workflows.cancel',
       'workflows.executeStep',
     ],
@@ -134,7 +134,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.files.add', 'email.thread.get',
       'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone', 'email.attachments.list',
-      'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
+      'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.attachments.close', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
       'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.expectations.remove', 'email.diagnoseRefusal', 'email.styleProfile',
     ],
   },
@@ -347,8 +347,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Bitbucket',
     version: '4.4.0',
     kind: 'forge',
-    description: 'Pull requests and issues at Bitbucket, in the cloud or on a server of your own',
-    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
+    description: 'Pull requests, checks and issues at Bitbucket, in the cloud or on a server of your own',
+    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
   },
   'forge-azure-devops': {
     id: 'forge-azure-devops',
@@ -364,7 +364,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Your issues in Linear: finding, adding and changing them',
-    capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
+    capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
   },
   'tracker-jira': {
     id: 'tracker-jira',

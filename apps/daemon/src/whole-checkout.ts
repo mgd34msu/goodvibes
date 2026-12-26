@@ -116,7 +116,9 @@ function finishUpdate(root: string): void {
   if (!unfinishedPlan(root)) return;
   process.stderr.write('GoodVibes is being updated. One moment…\n');
   const program = join(root, UPDATE_FOLDER, PREPARED_FOLDER, 'apps', 'daemon', 'src', 'finish-update.ts');
-  spawnSync(process.execPath, startArgs([program, root]), { stdio: ['ignore', 2, 2] });
+  const { signal } = spawnSync(process.execPath, startArgs([program, root]), { stdio: ['ignore', 2, 2] });
+  // Whoever ends it means the program that waits for it, too.
+  if (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGHUP') process.kill(process.pid, signal);
   const plan = unfinishedPlan(root);
   if (plan) process.stderr.write(`The update could not be finished. ${byHand(root, plan)}\n`);
 }

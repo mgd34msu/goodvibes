@@ -23,7 +23,10 @@ import { folderListeners, unfinishedName } from './unfinished-files.ts';
 export interface HeldFolder {
   /** Where it was when it was opened. */
   readonly path: string;
-  /** Opens a file in it. A new one is for its owner only until `fchmod` says something else, or as new files are with this `mode`. */
+  /**
+   * Opens a file in it. A new one is for its owner only until `fchmod` says something else. With `FOR_OTHERS` it is what any
+   * other program would make there, going by the umask and by the access list that the folder gives on.
+   */
   open(name: EntryName, flags: number, mode?: number): number;
   /** Opens a folder in it. `make`: if it isn't there; `replace`: also instead of a file or a link. */
   folder(name: EntryName, how?: 'make' | 'replace', mode?: number): HeldFolder;
@@ -72,6 +75,8 @@ export type EntryName = string | Buffer;
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 const FOLDER = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0);
 const NEW_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
+/** What programs ask for when they make a file. The umask takes away what the person doesn't want. */
+const FOR_OTHERS = 0o666;
 /** Without the last one, opening a pipe would wait for who writes to it. */
 export const TO_READ = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 
@@ -445,8 +450,8 @@ export class FolderByNumber extends Held {
 
   open(name: EntryName, flags: number, mode = 0o600): number {
     const fd = this.openIn(name, flags);
-    // Which permissions a new file gets is not said in the call.
-    if (flags & constants.O_CREAT) fchmodSync(fd, mode & ~process.umask());
+    // Which permissions a new file gets is not said in the call. The access list of the folder is on it already.
+    if (flags & constants.O_CREAT) fchmodSync(fd, mode === 0o600 ? mode : mode & ~process.umask());
     return fd;
   }
 
@@ -748,15 +753,20 @@ function removeUnfinished(folder: HeldFolder, unfinished: string): void {
   }
 }
 
-/** Writes a file so that it is there whole or not at all, also after the power has gone. */
-export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number): void {
+/**
+ * Writes a file so that it is there whole or not at all, also after the power has gone. With `mode` it is one of GoodVibes'
+ * own. Without, it is the person's: see `putWholeIn`.
+ */
+export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode?: number): void {
   for (const hear of folderListeners) hear(folder.path);
   const unfinished = unfinishedName(name);
-  const fd = folder.open(unfinished, NEW_FILE);
+  const isNew = mode === undefined && !folder.has(name);
+  const fd = folder.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
   try {
     try {
       writeAllSync(fd, bytes);
-      setMode(fd, mode);
+      if (mode === undefined) takeOver(folder, name, fd, isNew);
+      else setMode(fd, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -775,31 +785,47 @@ export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array
 
 const WRITTEN_AT_ONCE = 16 * 1024 * 1024;
 
-/** Who may do what with a file that takes the place of this one, and all else that belongs to it. `mode`: for one that is new. */
-function takeOver(folder: HeldFolder, name: string, fd: number, mode: number): void {
+/** Gives a file what a new one in this folder has. */
+function makeAsNew(folder: HeldFolder, name: string, fd: number): void {
+  const unfinished = unfinishedName(name);
+  const example = folder.open(unfinished, NEW_FILE, FOR_OTHERS);
+  try {
+    carryOver(example, fd);
+  } finally {
+    closeSync(example);
+    removeUnfinished(folder, unfinished);
+  }
+}
+
+/** Who may do what with a file that takes the place of this one, and all else that belongs to it. `isNew`: it was made as one. */
+function takeOver(folder: HeldFolder, name: string, fd: number, isNew: boolean): void {
   let old: number;
   try {
     old = folder.open(name, TO_READ);
   } catch (err) {
     // What can't be looked at may well be closed to others.
-    return setMode(fd, ['ENOENT', 'ELOOP'].includes(codeOf(err)) ? mode : 0o600);
+    if (!['ENOENT', 'ELOOP'].includes(codeOf(err))) setMode(fd, 0o600);
+    else if (!isNew) makeAsNew(folder, name, fd);
+    return;
   }
   try {
     if (fstatSync(old).isFile()) carryOver(old, fd);
-    else setMode(fd, mode);
+    else if (!isNew) makeAsNew(folder, name, fd);
   } finally {
     closeSync(old);
   }
 }
 
 /**
- * The same while everything else goes on, however long the drive takes. A file that is there already gives its group, its
- * access list and its attributes on. `check` runs at the very last moment, and when it throws, that file stays.
+ * Writes a file of the person's in the same way, while everything else goes on, however long the drive takes. One that is
+ * there already gives its group, its access list and its attributes on, and a new one gets what any program's new files get
+ * there. `check` runs at the very last moment, and when it throws, nothing changes.
  */
-export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number, check: () => void): Promise<void> {
+export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, check: () => void): Promise<void> {
   for (const hear of folderListeners) hear(folder.path);
   const unfinished = unfinishedName(name);
-  const fd = folder.open(unfinished, NEW_FILE);
+  const isNew = !folder.has(name);
+  const fd = folder.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
   try {
     try {
       for (let at = 0; at < bytes.byteLength;) {
@@ -807,7 +833,7 @@ export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8A
         if (bytesWritten <= 0) throw new Error(`Only ${at} of ${bytes.byteLength} bytes could be written.`);
         at += bytesWritten;
       }
-      takeOver(folder, name, fd, mode);
+      takeOver(folder, name, fd, isNew);
       await syncFile(fd);
     } finally {
       closeSync(fd);

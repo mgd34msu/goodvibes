@@ -4,7 +4,6 @@ import {
   ExternalLink,
   FolderOpen,
   GitBranch,
-  GitPullRequest,
   History,
   Monitor,
   Plus,
@@ -47,16 +46,16 @@ import {
   type PreviewTunnelClientHandle,
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
-import type { WhyRead } from '../lib/readings.ts';
+import { useOtherMachines } from '../lib/machines.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
-import { useForgeList } from '../lib/use-forge-list.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
-import { ForgeListRows } from './ForgeListRows.tsx';
+import { ForgeCards } from './ForgeCards.tsx';
 import { ListEnd } from './ListEnd.tsx';
+import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
@@ -99,16 +98,6 @@ interface WorktreeView {
   readonly isMain: boolean;
 }
 
-interface PullRequestView {
-  readonly number: number;
-  readonly title: string;
-  readonly state: string;
-  readonly url: string;
-  readonly headBranch?: string;
-}
-
-const pullRequestNumber = (pr: PullRequestView): number => pr.number;
-
 interface PtyTabEntry {
   readonly ptyId: string;
   readonly label: string;
@@ -117,6 +106,7 @@ interface PtyTabEntry {
 
 export function InspectorPanels(props: {
   readonly client: GoodVibesClient;
+  readonly hostId?: string | undefined;
   readonly state: ClientRuntimeState;
   readonly activeTab: InspectorTab;
   readonly onSelectTab: (tab: InspectorTab) => void;
@@ -136,6 +126,7 @@ export function InspectorPanels(props: {
 }) {
   const {
     client,
+    hostId = 'default',
     state,
     activeTab,
     onSelectTab,
@@ -169,6 +160,7 @@ export function InspectorPanels(props: {
   const [delegateTargetNodeId, setDelegateTargetNodeId] = useState('');
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useState('');
   const [delegateFallbackLocal, setDelegateFallbackLocal] = useState(true);
+  const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
   const [spawningDelegate, setSpawningDelegate] = useState(false);
   const spawningDelegateRef = useRef(false);
   const [confirmStopFleetNode, setConfirmStopFleetNode] = useState<{ readonly nodeId: string; readonly label: string } | null>(null);
@@ -180,7 +172,6 @@ export function InspectorPanels(props: {
   const [gitChangesError, setGitChangesError] = useState('');
   const [diffMode, setDiffMode] = useState<'head' | 'unstaged' | 'staged'>('head');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
-  const pullRequests = useForgeList<PullRequestView>(pullRequestNumber, client, activeCwd);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
@@ -194,21 +185,9 @@ export function InspectorPanels(props: {
   const savingCheckpointRef = useRef(false);
   const [creatingWorktree, setCreatingWorktree] = useState(false);
   const creatingWorktreeRef = useRef(false);
-  const [creatingPr, setCreatingPr] = useState(false);
-  const creatingPrRef = useRef(false);
   const [newBranch, setNewBranch] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
   const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
-  const [ghRepo, setGhRepo] = useState('');
-  const [prTitle, setPrTitle] = useState('');
-  const [prHead, setPrHead] = useState('');
-  const [prBase, setPrBase] = useState('main');
-  const [prReviewNumber, setPrReviewNumber] = useState('');
-  const [prReviewEvent, setPrReviewEvent] = useState<'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'>('COMMENT');
-  const [prReviewBody, setPrReviewBody] = useState('');
-  const [submittingPrReview, setSubmittingPrReview] = useState(false);
-  const submittingPrReviewRef = useRef(false);
-  const [ghChecks, setGhChecks] = useState<Array<{ name: string; status: string; conclusion?: string }>>([]);
   const [branchCompareOpen, setBranchCompareOpen] = useState(false);
 
   // Multi-tab PTY terminal state
@@ -263,8 +242,6 @@ export function InspectorPanels(props: {
   const activeClientRef = useRef<GoodVibesClient>(client);
   activeClientRef.current = client;
   const panelHostGenRef = useRef(0);
-  const createPrGenRef = useRef(0);
-  const ghChecksReqGenRef = useRef(0);
   const clientHostKeyRef = useRef<{ client: GoodVibesClient; key: number }>({ client, key: 0 });
   if (clientHostKeyRef.current.client !== client) {
     clientHostKeyRef.current = { client, key: clientHostKeyRef.current.key + 1 };
@@ -280,8 +257,6 @@ export function InspectorPanels(props: {
       mountedRef.current = false;
       panelHostGenRef.current += 1;
       gitReqGenRef.current += 1;
-      createPrGenRef.current += 1;
-      ghChecksReqGenRef.current += 1;
     };
   }, []);
 
@@ -313,20 +288,11 @@ export function InspectorPanels(props: {
       setSavingCheckpoint(false);
       creatingWorktreeRef.current = false;
       setCreatingWorktree(false);
-      creatingPrRef.current = false;
-      setCreatingPr(false);
-      submittingPrReviewRef.current = false;
-      setSubmittingPrReview(false);
-      setPrReviewNumber('');
-      setPrReviewBody('');
       gitReqGenRef.current += 1;
-      createPrGenRef.current += 1;
-      ghChecksReqGenRef.current += 1;
       setGitStatus(null);
       setGitChanges(null);
       setGitChangesError('');
       setWorktrees([]);
-      setGhChecks([]);
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
       setConfirmRemoveWorktree(null);
@@ -344,14 +310,6 @@ export function InspectorPanels(props: {
     if (prevCwdRef.current !== activeCwd) {
       prevCwdRef.current = activeCwd;
       gitReqGenRef.current += 1;
-      createPrGenRef.current += 1;
-      ghChecksReqGenRef.current += 1;
-      creatingPrRef.current = false;
-      setCreatingPr(false);
-      submittingPrReviewRef.current = false;
-      setSubmittingPrReview(false);
-      setPrReviewNumber('');
-      setPrReviewBody('');
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
       setConfirmRemoveWorktree(null);
@@ -360,20 +318,12 @@ export function InspectorPanels(props: {
       setGitChanges(null);
       setGitChangesError('');
       setWorktrees([]);
-      setGhChecks([]);
     }
   }, [activeCwd]);
 
   useEffect(() => {
     setConfirmPluginAction(null);
   }, [selectedPluginPanelKey]);
-
-  const loadPullRequests = (owner: string, repo: string, onError: (err: unknown) => void, why?: WhyRead): Promise<void> => (
-    pullRequests.load(async (from, cursor) => {
-      const res = await from.call<{ pullRequests?: readonly PullRequestView[]; nextCursor?: string }>('github.pr.list', { owner, repo, cursor });
-      return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
-    }, onError, why)
-  );
 
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     const reqCwd = activeCwd;
@@ -852,7 +802,7 @@ export function InspectorPanels(props: {
                       <div className="gv-row" style={{ gap: 4 }}>
                         {node.hostNodeId && (
                           <span className="gv-pill" data-remote-node={node.hostNodeId}>
-                            on {node.hostNodeId}
+                            on {otherMachines.nameOf(node.hostNodeId)}
                           </span>
                         )}
                         <span className="gv-pill">{stateWords(fleetNodeStatus(state, node))}</span>
@@ -1033,33 +983,31 @@ export function InspectorPanels(props: {
                 value={delegatePrompt}
                 onChange={(e) => setDelegatePrompt(e.target.value)}
               />
-              <div className="gv-row-wrap" style={{ gap: 6 }} data-testid="delegate-cluster-placement">
-                <input
-                  className="gv-input gv-mono"
-                  style={{ flex: 1, minWidth: 120 }}
-                  aria-label="Target cluster node ID"
-                  placeholder="Target Node ID (optional)"
-                  value={delegateTargetNodeId}
-                  onChange={(e) => setDelegateTargetNodeId(e.target.value)}
-                />
-                <input
-                  className="gv-input"
-                  style={{ flex: 1, minWidth: 140 }}
-                  aria-label="Required cluster capabilities"
-                  placeholder="Capabilities (comma-separated)"
-                  value={delegateRequiredCaps}
-                  onChange={(e) => setDelegateRequiredCaps(e.target.value)}
-                />
-                <label className="gv-check-label" style={{ fontSize: 11 }}>
+              <MachinesLine {...otherMachines} />
+              {otherMachines.machines.length > 0 && (
+                <div className="gv-row-wrap" style={{ gap: 6 }} data-testid="delegate-cluster-placement">
+                  <MachineChoice label="Machine of the new agent" machines={otherMachines.machines} value={delegateTargetNodeId} onChange={setDelegateTargetNodeId} />
                   <input
-                    type="checkbox"
-                    aria-label="Fallback local if remote node unavailable"
-                    checked={delegateFallbackLocal}
-                    onChange={(e) => setDelegateFallbackLocal(e.target.checked)}
+                    className="gv-input"
+                    style={{ flex: '1 1 210px', minWidth: 0 }}
+                    aria-label="What its machine needs"
+                    placeholder="What it needs, such as gpu"
+                    value={delegateRequiredCaps}
+                    onChange={(e) => setDelegateRequiredCaps(e.target.value)}
                   />
-                  Fallback local
-                </label>
-              </div>
+                  {(delegateTargetNodeId || delegateRequiredCaps.trim()) && (
+                    <label className="gv-check-label" style={{ fontSize: 11 }}>
+                      <input
+                        type="checkbox"
+                        aria-label="The new agent runs here if no such machine is free"
+                        checked={delegateFallbackLocal}
+                        onChange={(e) => setDelegateFallbackLocal(e.target.checked)}
+                      />
+                      Runs here if no such machine is free
+                    </label>
+                  )}
+                </div>
+              )}
               <div className="gv-row-between">
                 <select
                   className="gv-select"
@@ -1076,15 +1024,13 @@ export function InspectorPanels(props: {
                     if (!activeProjectId || spawningDelegateRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
-                    const trimmedNodeId = delegateTargetNodeId.trim();
                     const parsedCaps = delegateRequiredCaps
                       .split(',')
                       .map((c) => c.trim())
                       .filter((c) => c.length > 0);
-                    const hasPlacement = trimmedNodeId.length > 0 || parsedCaps.length > 0 || !delegateFallbackLocal;
-                    const placement = hasPlacement
+                    const placement = otherMachines.machines.length > 0 && (delegateTargetNodeId || parsedCaps.length > 0)
                       ? {
-                          ...(trimmedNodeId ? { nodeId: trimmedNodeId } : {}),
+                          ...(delegateTargetNodeId ? { nodeId: delegateTargetNodeId } : {}),
                           ...(parsedCaps.length > 0 ? { requiredCapabilities: parsedCaps } : {}),
                           fallbackLocal: delegateFallbackLocal,
                         }
@@ -1099,7 +1045,6 @@ export function InspectorPanels(props: {
                         title: delegateTitle.trim(),
                         prompt: delegatePrompt.trim(),
                         driverId: delegateDriver,
-                        ...(trimmedNodeId ? { targetNodeId: trimmedNodeId } : {}),
                         ...(placement ? { placement } : {}),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1345,6 +1290,7 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className="gv-btn"
+                      style={{ flex: 'none' }}
                       onClick={() => {
                         const targetCwd = cp.repoPath ?? activeCwd;
                         if (targetCwd) {
@@ -1359,219 +1305,14 @@ export function InspectorPanels(props: {
               </div>
             )}
 
-            {/* GitHub PRs */}
-            <div className="gv-card">
-              <div className="gv-row-wrap" style={{ justifyContent: 'space-between' }}>
-                <strong><GitPullRequest size={13} /> GitHub Pull Requests</strong>
-                <div className="gv-row-wrap">
-                  <input
-                    className="gv-input"
-                    style={{ width: 145 }}
-                    aria-label="Repository on GitHub, as owner/name"
-                    placeholder="owner/name"
-                    value={ghRepo}
-                    onChange={(e) => setGhRepo(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={async () => {
-                      const [owner, repo] = ghRepo.trim().split('/');
-                      if (!owner || !repo) return;
-                      await loadPullRequests(owner, repo, notifyRpcErr);
-                    }}
-                  >
-                    Load
-                  </button>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={async () => {
-                      const [owner, repo] = ghRepo.trim().split('/');
-                      if (!owner || !repo) return;
-                      const reqClient = client;
-                      const reqHostGen = panelHostGenRef.current;
-                      const reqCwd = activeCwd;
-                      const reqChecksGen = ++ghChecksReqGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ checks: typeof ghChecks }>('github.checks', {
-                          owner,
-                          repo,
-                          ref: gitStatus?.branch || 'HEAD',
-                        });
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
-                        setGhChecks(res.checks ?? []);
-                        if (!res.checks?.length) onNotify('GitHub has no checks for this branch', 'info');
-                      } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
-                        notifyRpcErr(err);
-                      }
-                    }}
-                  >
-                    Checks
-                  </button>
-                </div>
-              </div>
-              <div className="gv-row-wrap">
-                <input className="gv-input" style={{ flex: 1, minWidth: 120 }} aria-label="Title of a new pull request" placeholder="New pull request: title" value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
-                <input className="gv-input" style={{ width: 95 }} aria-label="Branch with the changes" placeholder={gitStatus?.branch || 'from'} value={prHead} onChange={(e) => setPrHead(e.target.value)} />
-                <input className="gv-input" style={{ width: 70 }} aria-label="Branch they go into" placeholder="into" value={prBase} onChange={(e) => setPrBase(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={creatingPr || !ghRepo.includes('/') || !prTitle.trim()}
-                  onClick={async () => {
-                    if (creatingPrRef.current) return;
-                    const [owner, repo] = ghRepo.trim().split('/');
-                    if (!owner || !repo) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    const reqCwd = activeCwd;
-                    const reqCreateGen = ++createPrGenRef.current;
-                    creatingPrRef.current = true;
-                    setCreatingPr(true);
-                    const emptied = emptiedSince();
-                    try {
-                      await reqClient.call('github.pr.create', {
-                        owner,
-                        repo,
-                        title: prTitle.trim(),
-                        head: prHead.trim() || gitStatus?.branch || 'HEAD',
-                        base: prBase.trim() || 'main',
-                      });
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
-                      setPrTitle(emptied(prTitle));
-                      onNotify('The pull request is on GitHub', 'success');
-                      // The pull request is there: its notice stays, also when the list does not load.
-                      await loadPullRequests(owner, repo, () => undefined, { isChanged: true });
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
-                      notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd && createPrGenRef.current === reqCreateGen) {
-                        creatingPrRef.current = false;
-                        setCreatingPr(false);
-                      }
-                    }
-                  }}
-                >
-                  {creatingPr ? 'Creating…' : 'Create'}
-                </button>
-              </div>
-              {ghChecks.length > 0 && (
-                <div className="gv-row-wrap" style={{ fontSize: 11 }}>
-                  {ghChecks.map((c, idx) => (
-                    <span key={idx} className={`gv-pill ${c.conclusion === 'success' ? 'gv-pill-ok' : ''}`}>
-                      {c.name}: {c.conclusion ?? c.status}
-                    </span>
-                  ))}
-                </div>
-              )}
-              <ForgeListRows list={pullRequests} noun="pull requests">
-                {(pr) => (
-                  <div className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span>#{pr.number} {pr.title}</span>
-                    <div className="gv-row" style={{ gap: 4 }}>
-                      <button
-                        type="button"
-                        className="gv-btn"
-                        style={{ fontSize: 11, padding: '2px 6px' }}
-                        aria-label={`Review pull request #${pr.number}`}
-                        onClick={() => setPrReviewNumber(String(pr.number))}
-                      >
-                        Review
-                      </button>
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        aria-label={`Open pull request #${pr.number}`}
-                        title={`Open pull request #${pr.number}`}
-                        onClick={() => void openExternalUrl(pr.url)}
-                      >
-                        <ExternalLink size={12} />
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </ForgeListRows>
-              <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }} data-testid="github-pr-review-form">
-                <div className="gv-section-label">Review a Pull Request</div>
-                <div className="gv-row-wrap" style={{ gap: 6 }}>
-                  <input
-                    className="gv-input"
-                    type="number"
-                    min={1}
-                    style={{ width: 84 }}
-                    aria-label="Number of the pull request"
-                    placeholder="Number"
-                    value={prReviewNumber}
-                    onChange={(e) => setPrReviewNumber(e.target.value)}
-                  />
-                  <select
-                    className="gv-select"
-                    aria-label="What the review says"
-                    value={prReviewEvent}
-                    onChange={(e) => setPrReviewEvent(e.target.value as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT')}
-                  >
-                    <option value="APPROVE">Approve</option>
-                    <option value="REQUEST_CHANGES">Ask for Changes</option>
-                    <option value="COMMENT">Comment</option>
-                  </select>
-                </div>
-                <textarea
-                  className="gv-input"
-                  rows={2}
-                  aria-label="Text of the review"
-                  placeholder="What you want to say"
-                  value={prReviewBody}
-                  onChange={(e) => setPrReviewBody(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={
-                    submittingPrReview
-                    || !ghRepo.includes('/')
-                    || !Number.isInteger(Number(prReviewNumber))
-                    || Number(prReviewNumber) <= 0
-                  }
-                  onClick={async () => {
-                    if (submittingPrReviewRef.current) return;
-                    const [owner, repo] = ghRepo.trim().split('/');
-                    const prNum = Number(prReviewNumber);
-                    if (!owner || !repo || !Number.isInteger(prNum) || prNum <= 0) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    const reqCwd = activeCwd;
-                    submittingPrReviewRef.current = true;
-                    setSubmittingPrReview(true);
-                    const emptied = emptiedSince();
-                    try {
-                      await reqClient.call('github.pr.review', {
-                        owner,
-                        repo,
-                        number: prNum,
-                        event: prReviewEvent,
-                        body: prReviewBody,
-                      });
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
-                      setPrReviewBody(emptied(prReviewBody));
-                      onNotify(`Your review of pull request #${prNum} is on GitHub`, 'success');
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
-                      notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd) {
-                        submittingPrReviewRef.current = false;
-                        setSubmittingPrReview(false);
-                      }
-                    }
-                  }}
-                >
-                  {submittingPrReview ? 'Sending…' : 'Send Review'}
-                </button>
-              </div>
-            </div>
+            <ForgeCards
+              client={client}
+              isConnected={state.connection === 'connected'}
+              hostId={hostId}
+              cwd={activeCwd}
+              changes={gitStatus?.branch}
+              onNotify={onNotify}
+            />
           </>
         )}
 
@@ -1881,6 +1622,7 @@ export function InspectorPanels(props: {
                       invokingActionId={pluginPanels.runningActionId}
                       onInvokeAction={pluginPanels.invoke}
                       onRequestDangerAction={setConfirmPluginAction}
+                      onMoreRows={pluginPanels.loadMoreRows}
                     />
                   </Suspense>
                 )}

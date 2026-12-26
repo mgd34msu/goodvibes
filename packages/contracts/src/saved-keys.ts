@@ -1,32 +1,58 @@
+import { RefusedError } from './rpc-parts.ts';
 import { firstChars } from './text-piece.ts';
 
 /**
- * What is said when GitLab, Jira and the like can't be asked: the token or the address is missing or can't be used, or
- * the service refused. The apps show it where the list would stand, and an agent gets it as the answer of its tool.
+ * What is said when GitLab, Jira, a mail server and the like can't be asked: the token or the address is missing or can't
+ * be used, or the service refused. The apps show it where the list would stand, and an agent gets it as the answer of its
+ * tool.
  */
 const SERVICES: readonly (readonly [string, string])[] = [
+  ['GITHUB_', 'GitHub'],
   ['GITLAB_', 'GitLab'],
   ['BITBUCKET_', 'Bitbucket'],
   ['AZURE_DEVOPS_', 'Azure DevOps'],
   ['FORGEJO_', 'Forgejo'],
   ['LINEAR_', 'Linear'],
   ['JIRA_', 'Jira'],
+  ['CALDAV_', 'the CalDAV server'],
+  ['IMAP_', 'the IMAP server'],
+  ['SMTP_', 'the SMTP server'],
+  ['GMAIL_', 'Gmail'],
+  ['GOOGLE_CALENDAR_', 'Google Calendar'],
+  ['OPENAI_', 'OpenAI'],
+  ['ELEVENLABS_', 'ElevenLabs'],
+  ['DEEPGRAM_', 'Deepgram'],
+  ['GOOGLE_CLOUD_SPEECH_', 'Google Cloud'],
+  ['GOOGLE_', 'Google'],
+  ['AZURE_SPEECH_', 'Azure Speech'],
+  ['GOODVIBES_PIPER_', 'Piper'],
+  ['GOODVIBES_WHISPER_', 'Whisper'],
 ];
 
 const KINDS: Readonly<Record<string, string>> = {
   TOKEN: 'token',
   PAT: 'token',
   API_TOKEN: 'token',
+  ACCESS_TOKEN: 'access token',
   API_KEY: 'key',
+  KEY: 'key',
+  REGION: 'region',
   EMAIL: 'email address',
   WEBHOOK_SECRET: 'webhook secret',
   API_BASE: 'address',
   BASE_URL: 'address',
   API_URL: 'address',
+  URL: 'address',
+  HOST: 'address',
+  USER: 'user name',
+  USERNAME: 'user name',
+  PASSWORD: 'password',
 };
 
+const serviceOf = (key: string): readonly [string, string] | undefined => SERVICES.find(([start]) => key.startsWith(start));
+
 function nameOf(key: string): string {
-  const [prefix, service] = SERVICES.find(([start]) => key.startsWith(start)) ?? [];
+  const [prefix, service] = serviceOf(key) ?? [];
   const kind = prefix === undefined ? undefined : KINDS[key.slice(prefix.length)];
   return kind === undefined ? key : `${kind} for ${service}`;
 }
@@ -37,15 +63,54 @@ function nameOf(key: string): string {
  */
 export type SecretChanges = Readonly<Record<string, string | null | undefined>>;
 
+/** What a store of keys knows beside them: for each the server it is sent to, or the program it is given to. */
+export interface KeyPlaces {
+  /** Undefined for a key that was saved without it, as GoodVibes up to 4.4 did. */
+  savedFor?(key: string): string | undefined;
+  /** For the start: a key that was saved without it is for the place it has now. */
+  noteFor?(places: Readonly<Record<string, string | undefined>>): void;
+}
+
 export const KEEPS_NO_KEYS = 'Keys and passwords cannot be saved here, as this service keeps none.';
 
 export const notEntered = (key: string): string => `The ${nameOf(key)} is not entered yet (${key}).`;
 export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
 export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be read from where it is kept (${key}).`;
 
-/** A saved token goes only to a saved address: whatever else runs on the computer could set the other one. */
+/** For what was typed instead of an address. */
+export const hasToLookLike = (addressKey: string): string =>
+  `The ${nameOf(addressKey)} has to look like https://${(serviceOf(addressKey)?.[1] ?? 'server').toLowerCase().replaceAll(' ', '')}.example.com.`;
+
+/** Nobody has said yet that the saved token is for this address: whatever else runs on the computer could have set it. */
 export const addressNotSaved = (tokenKey: string, addressKey: string): string =>
   `The ${nameOf(tokenKey)} is saved in GoodVibes, but the address is only set where GoodVibes was started (${addressKey}). Save it in GoodVibes too.`;
+
+const SIGN_IN_PARTS: Readonly<Record<string, string>> = {
+  username: 'user name',
+  password: 'password',
+  accessToken: 'access token',
+  refreshToken: 'refresh token',
+  clientId: 'client ID',
+  clientSecret: 'client secret',
+};
+const signInPart = (part: string): string => SIGN_IN_PARTS[part] ?? part;
+
+/** `parts` are kept in a password manager, and the sign-in of a mailbox or calendar only says where. */
+export const partsNotRead = (whose: string, parts: readonly string[]): string =>
+  `What ${whose} signs in with can't be read from the password manager: ${parts.map(signInPart).join(', ')}.`;
+
+export const partHasLineBreak = (part: string): string => `The ${signInPart(part)} has a line break in it. Enter it again.`;
+
+/** What was entered is `env:…`, `secret://…` and the like. */
+export const onlySaysWhere = (part: string, canBeInOnePassword: boolean): string =>
+  `This only says where the ${signInPart(part)} is kept. Enter the ${signInPart(part)} itself${canBeInOnePassword ? ', or its place in 1Password (op://…)' : ''}.`;
+
+/** The address was changed or taken away without entering a token for the server that is asked now. */
+export const givenForOther = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
+  `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}: enter the one for ${goesTo}.`;
+
+export const serverNotKnown = (tokenKey: string, goesTo: string): string =>
+  `It is not known which server the ${nameOf(tokenKey)} is for, so it is not sent to ${goesTo}: enter it again.`;
 
 export const notEncrypted = (tokenKey: string, host: string): string =>
   `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;
@@ -61,9 +126,30 @@ const REFUSALS: Readonly<Record<number, string>> = {
   429: 'got too many requests, so try again later',
 };
 
-export class ServiceRefusedError extends Error {
-  constructor(service: string, readonly status: number) {
-    super(`${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`);
+/** What is entered for the service is missing or can't be used. The apps offer the fields for it. */
+export class SignInNeededError extends RefusedError {
+  constructor(message: string) {
+    super('SIGN_IN_NEEDED', message);
+  }
+}
+
+/** With another token these may be answered. */
+const NEEDS_SIGN_IN: ReadonlySet<number> = new Set([401, 403, 404]);
+
+export class ServiceRefusedError extends RefusedError {
+  /** `said` is the reason that the service gave. */
+  constructor(service: string, readonly status: number, said?: string) {
+    const refusal = said === undefined
+      ? REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')
+      : `refused this: ${said.replace(/\.$/, '')}`;
+    super(NEEDS_SIGN_IN.has(status) ? 'SIGN_IN_NEEDED' : 'SERVICE_REFUSED', `${service} ${refusal} (HTTP ${status}).`);
+  }
+}
+
+/** A branch that is asked for is only on this computer so far. */
+export class BranchNotThereError extends RefusedError {
+  constructor(service: string, branch: string) {
+    super('BRANCH_NOT_THERE', `${service} doesn't have ${branch} yet.`);
   }
 }
 

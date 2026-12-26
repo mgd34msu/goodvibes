@@ -11,6 +11,7 @@ import {
   suggestedNextMessage,
   waitingLine,
   waitingWork,
+  whyNotDone,
   type GoodVibesClient,
   type KeptOfChat,
   type MailOnServer,
@@ -56,6 +57,7 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
+import { FilesBeside } from '../files-beside.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
@@ -126,6 +128,7 @@ import type { ImportScreen } from './modals/import-conversations.ts';
 import type { Mail, MailScreen } from './modals/mail.ts';
 import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
+import type { PanelReach } from './modals/plugins-panels.ts';
 import type { DecisionModelState } from './modals/settings.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
@@ -318,6 +321,8 @@ export type ActiveWorkspaceModal =
       isTouched?: boolean | undefined;
       /** Since when another item stands under the selection, when the person didn't put it there. */
       cameUnderAt?: number | undefined;
+      /** The entry the person just made. It is selected as soon as the list has it. */
+      justMade?: string | undefined;
       /** The selected item is open to be read whole, from this row on. */
       readFrom?: number | undefined;
       statusNotice?: string | undefined;
@@ -391,9 +396,17 @@ export type ActiveWorkspaceModal =
       panels: PluginPanelModalEntry[];
       selectedPanelIndex: number;
       renderedPanel: RenderedPluginPanelData | null;
+      /** Which one that is. */
+      renderedKey?: string | undefined;
+      /** Counts what was asked for: only the last answer is shown. */
+      asked?: number | undefined;
       loading: boolean;
       error?: string | undefined;
       scrollOffset: number;
+      /** Where the last drawing of the panel ended. */
+      reach?: PanelReach | undefined;
+      /** The panel whose next rows are on their way. */
+      isReadingOnIn?: RenderedPluginPanelData | undefined;
       selectedActionIndex: number;
       activeTabId?: string | undefined;
       formEditing: boolean;
@@ -703,6 +716,8 @@ export interface TuiSessionState {
   readonly selection: SelectionManager;
   kbSelCursor: { row: number; col: number } | null;
   readonly bookmarks: BookmarkStore;
+  /** Writes what the three after it keep. */
+  readonly files: FilesBeside;
   readonly foldStore: WorkTreeFoldStore;
   readonly draftImages: DraftImages;
   readonly live: LiveDrafts;
@@ -978,6 +993,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
   const syntaxHighlighter = new SyntaxHighlighter();
   const selection = new SelectionManager();
   const bookmarks = new BookmarkStore(join(dataDir, 'bookmarks.json'), join(dataDir, 'saved-blocks'));
+  const files = new FilesBeside();
   const foldStore = new WorkTreeFoldStore(join(dataDir, 'worktree-folds.json'));
   const workTreeFocus = new WorkTreeFocusController();
   const keybindings = new KeybindingsManager(join(dataDir, 'keybindings.json'));
@@ -1055,9 +1071,10 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     selection,
     kbSelCursor: null,
     bookmarks,
+    files,
     foldStore,
     draftImages: new DraftImages(join(dataDir, 'unsent-images')),
-    live: new LiveDrafts(join(dataDir, 'being-written'), (sessionId) => unsentOf(state, sessionId, state.entered)),
+    live: new LiveDrafts(join(dataDir, 'being-written'), files, (sessionId) => unsentOf(state, sessionId, state.entered)),
     entered: [],
     workTreeFocus,
     replyId: null,
@@ -1218,8 +1235,8 @@ export function shownElsewhere(s: TuiSessionState): string | undefined {
 /** What is worked on for long, apart from replies. */
 export interface WaitingLine {
   readonly text: string;
-  /** The key that ends it now. */
-  readonly stops?: { readonly key: RunningKey; readonly run: () => void } | undefined;
+  /** The key that ends it now. `run` gives what is said when only the waiting for it ended. */
+  readonly stops?: { readonly key: RunningKey; readonly run: () => string | undefined } | undefined;
 }
 
 function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningCommand, others: number): WaitingLine {
@@ -1238,7 +1255,7 @@ function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningC
       ...(hasWaiting ? ['what you typed next waits'] : []),
       ...(others > 0 ? [`and ${others} more`] : []),
     ].join(' · '),
-    ...(key ? { stops: { key: { key, does: 'stop' }, run: stop } } : {}),
+    ...(key ? { stops: { key: { key, does: 'stop' }, run: () => { stop(); return undefined; } } } : {}),
   };
 }
 
@@ -1256,7 +1273,7 @@ export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
     ...(isEscFree ? {
       stops: {
         key: { key: 'esc', does: stopWaitingLabel(first).toLowerCase() },
-        run: () => { for (const callId of first.callIds) s.client.stopCall(callId); },
+        run: () => s.client.stopCalls(first.callIds),
       },
     } : {}),
   };
@@ -1264,7 +1281,9 @@ export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
 
 /** Stops the running reply or, between two replies, what the program goes on with. */
 export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: string) => void): void {
-  void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch(() => {});
+  void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch((err: unknown) => {
+    setTransientStatus(sanitizeDisplayText(whyNotDone('The reply could not be stopped', err)));
+  });
   // Another program can take some seconds, which the line above the composer shows.
   if (getActiveSession(s).driverId === 'native') setTransientStatus('Cancelled active turn');
 }
@@ -1301,7 +1320,7 @@ export function persistSessionFolds(s: TuiSessionState, sessionId: string): void
   for (const id of s.workTreeFocus.getExpandedIds()) folds[id] = true;
   for (const id of s.workTreeFocus.getFoldedIds()) folds[`fold:${id}`] = true;
   for (const id of s.workTreeFocus.getUnfoldedIds()) folds[`fold:${id}`] = false;
-  try { s.foldStore.saveForSession(sessionId, folds); } catch { /* ignore */ }
+  s.files.order(s.foldStore.saveForSession(sessionId, folds), 'folds');
 }
 
 const NOTHING_WRITTEN: ComposerDraft = { text: '', cursor: 0, pasteBlocks: [] };
@@ -1445,14 +1464,20 @@ export function keepDraft(s: TuiSessionState, sessionId: string, draft: Composer
   // As long as the app runs, the messages that were entered are on their way.
   const unsent = unsentOf(s, sessionId, s.closed ? s.entered : []);
   const isLong = isLongDraft(unsent.draft);
-  try {
-    if (isLong) s.live.keep(sessionId, unsent, undefined);
-    const stored = isLong ? NOTHING_WRITTEN : unsent.draft;
-    const text = draftText(stored);
-    s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: isLong ? [] : messagesIn(unsent), service: unsent.service });
-    s.draftImages.save(sessionId, stored, () => s.foldStore.kept().map((one) => one.sessionId));
-    if (!isLong) s.live.keep(sessionId, unsent, text);
-  } catch { /* it comes back as it was written down last */ }
+  const stored = isLong ? NOTHING_WRITTEN : unsent.draft;
+  const text = draftText(stored);
+  const wasOnlyShown = !isLong && s.foldStore.isUntouched(sessionId, text);
+  const keepLive = s.live.keep(sessionId, unsent);
+  const saveView = s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: isLong ? [] : messagesIn(unsent), service: unsent.service });
+  // It goes from the place where it was once it is at the new one, and stays there when that can't be written.
+  s.files.order(function* () {
+    if (isLong) yield* keepLive(undefined);
+    yield* saveView();
+    // Another window has left something else in this chat. That comes back first, and this after it.
+    const isThere = (s.foldStore.loadView(sessionId).draft ?? '') === text;
+    if (isThere) yield* s.draftImages.save(sessionId, stored, () => s.foldStore.kept().map((one) => one.sessionId));
+    if (!isLong) yield* keepLive(isThere || wasOnlyShown ? text : undefined);
+  });
 }
 
 /** Remember how far the session on screen is scrolled and what is being written in it. */
@@ -1462,10 +1487,12 @@ export function keepSessionView(s: TuiSessionState): void {
 
 /** Keep everything that is not sent when the app is closed. Returns the sessions with messages on their way, to be kept again once those are there. */
 export function keepAllUnsent(s: TuiSessionState, before: readonly string[] = []): readonly string[] {
-  s.live.end();
+  s.live.flush();
   keepSessionView(s);
   const sessionIds = [...new Set([...before, ...s.entered.map(({ sessionId }) => sessionId)])];
   for (const sessionId of sessionIds) if (sessionId !== s.activeSessionId) keepDraft(s, sessionId, writtenIn(s, sessionId));
+  // The app can be ended by force while it is closing.
+  s.files.finish();
   return sessionIds;
 }
 
@@ -1483,14 +1510,21 @@ export function goOnOnOtherService(s: TuiSessionState): void {
 /** Go on where the session on screen was left. */
 export function restoreSessionView(s: TuiSessionState): void {
   const { activeSessionId: sessionId } = s;
-  const { scroll = 0, draft: kept = '', unanswered = [], service: keptFor } = s.foldStore.loadView(sessionId);
+  const before = s.drafts.get(sessionId);
+  // One that was only shown here is as another window has left it meanwhile.
+  const isStill = (draft: ComposerDraft): boolean => s.foldStore.isUntouched(sessionId, draftText(draft));
+  const own = before && (isLongDraft(before) || !isStill(before)) ? before : undefined;
+  const { scroll = 0, draft: kept = '', unanswered = [], service: keptFor } = own ? s.foldStore.loadView(sessionId) : s.foldStore.takeView(sessionId);
   s.compositor.setScrollOffset(scroll);
-  const own = s.drafts.get(sessionId);
   const left = own ? undefined : s.live.take(sessionId, kept);
-  s.composer.setDraft(own ?? left?.draft ?? s.draftImages.load(sessionId, kept));
+  const shown = own ?? left?.draft ?? (before && isStill(before) ? before : undefined);
+  s.composer.setDraft(shown ?? s.draftImages.load(sessionId, kept));
   noteOpenedOn(s, sessionId, left ? left.service : keptFor);
   for (const message of left ? messagesIn(left) : unanswered) rememberUnanswered(s.client, sessionId, message);
-  if (!own && !left) s.live.keep(sessionId, unsentOf(s, sessionId, []), kept);
+  if (!own && !left) {
+    const keepLive = s.live.keep(sessionId, unsentOf(s, sessionId, []));
+    s.files.order(() => keepLive(kept));
+  }
   dropArrivedDrafts(s);
 }
 
@@ -1510,14 +1544,14 @@ export function dropArrivedDrafts(s: TuiSessionState): void {
 /** What is kept of deleted sessions goes as well. */
 function forgetKept(s: TuiSessionState, gone: readonly KeptOfChat[]): void {
   if (gone.length === 0) return;
-  s.foldStore.forget(gone);
+  s.files.order(s.foldStore.forget(gone));
   const left = new Set(s.foldStore.kept().map(({ sessionId }) => sessionId));
   for (const one of gone) {
-    s.live.forget(one);
+    s.files.order(() => s.live.forget(one));
     // What there still is was written in the same session of another service.
     if (left.has(one.sessionId)) continue;
     s.drafts.delete(one.sessionId);
-    s.draftImages.forget(one.sessionId);
+    s.files.order(() => s.draftImages.forget(one.sessionId));
   }
 }
 
@@ -1525,8 +1559,10 @@ const keptOfSessions = (s: TuiSessionState): readonly KeptOfChat[] => [...s.fold
 const knowsOtherServices = (s: TuiSessionState): boolean => loadSavedHostProfiles(s.dataDir).length > 0;
 
 /** The service says that this session is deleted. */
-export function forgetDraft(s: TuiSessionState, sessionId: string): void {
+export async function forgetDraft(s: TuiSessionState, sessionId: string): Promise<void> {
   try {
+    // What is on its way to the disk goes as well.
+    await s.files.soFar();
     const { serviceId } = s.client.getState();
     const hasOthers = knowsOtherServices(s);
     forgetKept(s, keptOfSessions(s).filter((one) => one.sessionId === sessionId && isOfService(serviceId, one, hasOthers)));
@@ -1536,6 +1572,7 @@ export function forgetDraft(s: TuiSessionState, sessionId: string): void {
 /** Asks for the sessions that were deleted while no app was there to hear of it. */
 export async function forgetDeletedSessions(s: TuiSessionState): Promise<void> {
   try {
+    await s.files.soFar();
     const gone = await keptOfDeleted(s.client, keptOfSessions(s), knowsOtherServices(s));
     if (!s.closed) forgetKept(s, gone.filter(({ sessionId }) => sessionId !== s.activeSessionId));
   } catch { /* an older service can't say */ }
@@ -1544,6 +1581,13 @@ export async function forgetDeletedSessions(s: TuiSessionState): Promise<void> {
 /** To be called after each frame, and at once when a message is entered or goes out. */
 export function noteUnsent(s: TuiSessionState): void {
   s.live.look(s.activeSessionId, s.composer.getDisplayText(), s.entered);
+}
+
+/** Has all of it on the disk at once. For the last moment of the app, and before it is stopped. */
+export function noteUnsentNow(s: TuiSessionState): void {
+  noteUnsent(s);
+  s.live.flush();
+  s.files.finish();
 }
 
 /** Notes what has become of the message that was entered with `line`. Undefined when there is nothing left to do for it. */
@@ -2267,6 +2311,8 @@ export function showNote(
     if (s.shownNotes.has(id)) return;
     s.shownNotes.add(id);
     appendTextToTranscript(s, text, isError);
+    // Said below by the key that ended the waiting, and now by the command that was waited for
+    if (s.statusMessage === text.trim()) s.statusMessage = undefined;
   }
   if (/\S/.test(text)) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
 }

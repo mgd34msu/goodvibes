@@ -1,6 +1,8 @@
+import { dirname } from 'node:path';
 import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { costText, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
-import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
+import { inTurn, NOTHING_TO_DO, privateFile, type Steps } from '../files-beside.ts';
+import { readRegularPrivateFile } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import {
@@ -1185,12 +1187,24 @@ export function readUnanswered(value: unknown): readonly UnansweredMessage[] {
 
 /** How many sessions stay scrolled where they were. */
 const MAX_VIEWS = 50;
+const FOLD_STATE = 'fold state';
 
-/** Keeps how each session was left on screen: what was folded and opened, how far it was scrolled, and what was being written. */
+/** Gives back the same object when it changes nothing. */
+type FoldStoreChange = (left: FoldStoreSnapshot) => FoldStoreSnapshot;
+
+/**
+ * Keeps how each session was left on screen: what was folded and opened, how far it was scrolled, and what was being written.
+ * What is saved counts from then on. It is on the disk once the steps are done that saving it returns.
+ */
 export class WorkTreeFoldStore {
+  /** What is not on the disk yet, the oldest first. All windows write the same file, so each change is made to what is there then. */
+  private readonly pending: FoldStoreChange[] = [];
+  /** The draft of each session as this window has found or left it. */
+  private readonly known = new Map<string, string>();
+
   constructor(readonly filePath: string) {}
 
-  private read(): FoldStoreSnapshot {
+  private readFile(): FoldStoreSnapshot {
     const raw = readRegularPrivateFile(this.filePath);
     try {
       const parsed = raw === null ? null : JSON.parse(raw) as FoldStoreSnapshot | null;
@@ -1199,23 +1213,43 @@ export class WorkTreeFoldStore {
     return { version: 1, folds: {} };
   }
 
-  private write(folds: Readonly<Record<string, boolean>>, views: FoldStoreSnapshot['views']): void {
+  private read(): FoldStoreSnapshot {
+    return this.pending.reduce((left, change) => change(left), this.readFile());
+  }
+
+  private change(change: FoldStoreChange): () => Steps {
+    const now = this.read();
+    if (change(now) !== now) this.pending.push(change);
+    const last = this.pending.at(-1);
+    return last ? () => inTurn(dirname(this.filePath), 'worktree-folds', FOLD_STATE, () => this.write(last)) : NOTHING_TO_DO;
+  }
+
+  /** With the changes before it that could not be written. */
+  private *write(change: FoldStoreChange): Steps {
+    const due = this.pending.slice(0, this.pending.indexOf(change) + 1);
+    if (due.length === 0) return;
+    const { folds, views = {} } = due.reduce((left, one) => one(left), this.readFile());
     const bounded = Object.fromEntries(Object.entries(folds).slice(-MAX_FOLD_KEYS).map(([k, v]) => [k, Boolean(v)]));
-    const all = Object.entries(views ?? {});
+    const all = Object.entries(views);
     const kept = Object.fromEntries(all.filter(([, view], at) => view.draft || at >= all.length - MAX_VIEWS));
-    writePrivateJsonAtomic(this.filePath, `${JSON.stringify({
+    yield* privateFile(this.filePath, `${JSON.stringify({
       version: 1,
       folds: bounded,
       ...(Object.keys(kept).length > 0 ? { views: kept } : {}),
-    }, null, 2)}\n`, 'fold state');
+    }, null, 2)}\n`, FOLD_STATE);
+    this.pending.splice(0, due.length);
   }
 
-  load(): Record<string, boolean> {
-    return { ...this.read().folds };
+  /** Whether this window has found or left this draft in the session, and nothing was changed in it since. */
+  isUntouched(sessionId: string, draft: string): boolean {
+    return (this.known.get(sessionId) ?? '') === draft;
   }
 
-  save(folds: Readonly<Record<string, boolean>>): void {
-    this.write(folds, this.read().views);
+  /** The same as `loadView`, for a session whose draft is taken up in this window. */
+  takeView(sessionId: string): SessionView {
+    const view = this.loadView(sessionId);
+    this.known.set(sessionId, view.draft ?? '');
+    return view;
   }
 
   loadView(sessionId: string): SessionView {
@@ -1236,52 +1270,69 @@ export class WorkTreeFoldStore {
   }
 
   /** For deleted sessions. */
-  forget(gone: readonly KeptOfChat[]): void {
-    const { folds, views = {} } = this.read();
-    const leftViews = Object.fromEntries(Object.entries(views).filter(([id, { service }]) =>
-      !gone.some((one) => one.sessionId === id && one.service === service)));
-    const ids = new Set(gone.map(({ sessionId }) => sessionId).filter((id) => !(id in leftViews)));
-    this.write(Object.fromEntries(Object.entries(folds).filter(([key]) => !ids.has(key.split('::', 1)[0]!))), leftViews);
+  forget(gone: readonly KeptOfChat[]): () => Steps {
+    return this.change((left) => {
+      const { folds, views = {} } = left;
+      const leftViews = Object.fromEntries(Object.entries(views).filter(([id, { service }]) =>
+        !gone.some((one) => one.sessionId === id && one.service === service)));
+      const ids = new Set(gone.map(({ sessionId }) => sessionId).filter((id) => !(id in leftViews)));
+      const leftFolds = Object.fromEntries(Object.entries(folds).filter(([key]) => !ids.has(key.split('::', 1)[0]!)));
+      const hasMore = (before: object, after: object): boolean => Object.keys(before).length > Object.keys(after).length;
+      return hasMore(views, leftViews) || hasMore(folds, leftFolds) ? { ...left, folds: leftFolds, views: leftViews } : left;
+    });
   }
 
-  /** Keep where a session was left; the end of it with nothing written is where a session opens anyway. */
-  saveView(sessionId: string, { scroll = 0, draft = '', unanswered = [], service }: SessionView): void {
-    const { folds, views = {} } = this.read();
-    if (scroll === 0 && !draft && !(sessionId in views)) return;
-    const { [sessionId]: _before, ...others } = views;
-    this.write(folds, scroll > 0 || draft
-      ? {
-          ...others,
-          [sessionId]: {
-            ...(scroll > 0 ? { scroll } : {}),
-            ...(draft ? { draft, ...(unanswered.length > 0 ? { unanswered } : {}) } : {}),
-            ...(service ? { service } : {}),
-          },
-        }
-      : others);
+  /**
+   * Keep where a session was left; the end of it with nothing written is where a session opens anyway. A draft that another
+   * window has left there meanwhile stays in its place, and one that was only shown here counts for nothing.
+   */
+  saveView(sessionId: string, { scroll = 0, draft = '', unanswered = [], service }: SessionView): () => Steps {
+    const known = this.known.get(sessionId) ?? '';
+    this.known.set(sessionId, draft);
+    const wasOnlyShown = draft === known;
+    const own: SessionView = {
+      ...(draft && !wasOnlyShown ? { draft, ...(unanswered.length > 0 ? { unanswered } : {}) } : {}),
+      ...(service ? { service } : {}),
+    };
+    const save = this.change((left) => {
+      const { views = {} } = left;
+      const { [sessionId]: there, ...others } = views;
+      const stays = there?.draft && (wasOnlyShown || (there.draft !== known && there.draft !== draft));
+      const { scroll: _before, ...written } = stays ? there : own;
+      if (scroll > 0 || written.draft) {
+        return { ...left, views: { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...written } } };
+      }
+      return there ? { ...left, views: others } : left;
+    });
+    /** With another one in its place this draft was not left there. */
+    const look = (): void => {
+      if (this.known.get(sessionId) === draft && (this.loadView(sessionId).draft ?? '') !== draft) this.known.set(sessionId, known);
+    };
+    look();
+    return function* () {
+      yield* save();
+      look();
+    };
   }
 
   /** Load only folds scoped to `sessionId`, preserving other sessions' persisted fold states. */
   loadForSession(sessionId: string): Record<string, boolean> {
     const prefix = `${sessionId}::`;
-    const all = this.load();
     const out: Record<string, boolean> = {};
-    for (const [k, v] of Object.entries(all)) {
+    for (const [k, v] of Object.entries(this.read().folds)) {
       if (k.startsWith(prefix)) out[k.slice(prefix.length)] = Boolean(v);
     }
     return out;
   }
 
   /** Merge `sessionId`-scoped fold states into the sidecar store without overwriting other sessions. */
-  saveForSession(sessionId: string, sessionFolds: Readonly<Record<string, boolean>>): void {
+  saveForSession(sessionId: string, sessionFolds: Readonly<Record<string, boolean>>): () => Steps {
     const prefix = `${sessionId}::`;
-    const merged = this.load();
-    for (const k of Object.keys(merged)) {
-      if (k.startsWith(prefix)) delete merged[k];
-    }
-    for (const [k, v] of Object.entries(sessionFolds)) {
-      merged[`${prefix}${k}`] = Boolean(v);
-    }
-    this.save(merged);
+    const own = Object.entries(sessionFolds).map(([key, isOpen]) => [`${prefix}${key}`, isOpen] as const);
+    return this.change((left) => {
+      const others = Object.entries(left.folds).filter(([key]) => !key.startsWith(prefix));
+      const isSame = Object.keys(left.folds).length === others.length + own.length && own.every(([key, isOpen]) => left.folds[key] === isOpen);
+      return isSame ? left : { ...left, folds: Object.fromEntries([...others, ...own]) };
+    });
   }
 }

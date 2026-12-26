@@ -42,6 +42,7 @@ import {
 import { jsonOf } from '@goodvibes/contracts/long-json';
 import { CallBook, DONE_ALREADY } from './call-book.ts';
 import { ChangeNotice } from './change-notice.ts';
+import { EventFeed } from './event-feed.ts';
 import type { EventSink } from './event-sink.ts';
 import {
   buildModuleStorageNamespace,
@@ -54,7 +55,7 @@ import {
   deltaKindFromEventType,
 } from './delta-coalescer.ts';
 import { RpcLatencyTracker, type RpcLatencySnapshot } from './rpc-latency.ts';
-import { WebSocketMessageAssembler } from './ws-transport.ts';
+import { lengthOf, WebSocketMessageAssembler } from './ws-transport.ts';
 
 const IDEMPOTENCY_DENIED_METHOD_PREFIXES: readonly string[] = [
   'remote.',
@@ -781,6 +782,10 @@ export class ModuleRegistry {
     return [...this.modules.values()].map((m) => m.manifest);
   }
 
+  onlyReads(method: string): boolean {
+    return this.rpcMethods.get(method)?.riskClass === 'read';
+  }
+
   listMethods(): Array<{ readonly method: string; readonly riskClass: string; readonly description: string }> {
     return [...this.rpcMethods.values()].map((m) => ({
       method: m.method,
@@ -1046,6 +1051,8 @@ export interface WsConnectionAdapter {
   send(frame: WsServerFrame): unknown;
   /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. Returning `false` signals a revoked/closed client and detaches it immediately. */
   sendRaw?: ((serializedFrame: string) => unknown) | undefined;
+  /** Whether the client has read nearly all it was sent. Until then it gets no events: later it gets them from the log. */
+  readonly hasRoom?: (() => boolean) | undefined;
   close?: (() => void) | undefined;
   /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
   readonly loadsFilesLater?: boolean | undefined;
@@ -1069,12 +1076,16 @@ interface ClientSubState {
   readonly liveDeltas: ClientLiveDeltaTracker;
   sessionFilter?: string | undefined;
   domainFilter?: ReadonlySet<EventDomain> | undefined;
-  subscribed: boolean;
-  replayBuffer?: EventEnvelope[] | undefined;
-  subscribeToken: number;
+  /** What it gets once it has subscribed. */
+  feed?: EventFeed | undefined;
   /** The session it loaded or sent a message in last, which is the one it shows. */
   openSessionId?: string | undefined;
+  /** How long the answers are that wait until it has read the events before them. */
+  charsHeld: number;
 }
+
+/** So much may wait for a client in memory. With more, a call that only reads is worked on later. */
+const MOST_CHARS_HELD = 4 * 1024 * 1024;
 
 export interface KernelWsHubMetrics {
   readonly connectedClients: number;
@@ -1097,6 +1108,7 @@ export class KernelWsHub {
   private readonly lightFrameCache = new WeakMap<EventEnvelope, string | null>();
   private readonly unsubSink: () => void;
   private readonly unsubLiveDelta: () => void;
+  private lastAck: { readonly of: EventEnvelope; readonly ack: EventEnvelope | null } | undefined;
   private memoHits = 0;
   private memoMisses = 0;
   private broadcastDeliveries = 0;
@@ -1105,82 +1117,48 @@ export class KernelWsHub {
     private readonly sink: EventSink,
     private readonly registry: ModuleRegistry,
   ) {
-    const matchesFilters = (client: ClientSubState, envelope: EventEnvelope, domain: EventDomain): boolean => {
-      const boundSessionId = client.adapter.sessionId?.trim() || undefined;
-      if (boundSessionId) {
-        if (envelope.sessionId !== boundSessionId) return false;
-      } else if (client.sessionFilter && envelope.sessionId && envelope.sessionId !== client.sessionFilter) {
-        return false;
-      }
-      return !client.domainFilter || client.domainFilter.has(domain);
-    };
+    this.unsubSink = this.sink.subscribe((envelope) => {
+      for (const client of this.clients) client.feed?.stored(envelope);
+    });
+    this.unsubLiveDelta = this.sink.subscribeLiveDelta((envelope) => {
+      for (const client of this.clients) client.feed?.live(envelope);
+    });
+  }
 
-    const liveFanout = (envelope: EventEnvelope): void => {
-      const domain = getEventDomain(envelope.event);
-      const ev = envelope.event;
-      const isStreamDelta = ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta';
-      const deltaKind = isStreamDelta ? deltaKindFromEventType(ev.type) : undefined;
-      for (const client of this.clients) {
-        if (!client.subscribed || !matchesFilters(client, envelope, domain)) continue;
-        const delivered = this.deliverEvent(client, envelope);
-        if (delivered && isStreamDelta && deltaKind !== undefined && typeof ev.offset === 'number') {
-          client.liveDeltas.recordRange(ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKind, ev.offset, ev.delta.length);
-        }
-      }
-    };
+  private wants(client: ClientSubState, envelope: EventEnvelope): boolean {
+    const boundSessionId = client.adapter.sessionId?.trim() || undefined;
+    if (boundSessionId) {
+      if (envelope.sessionId !== boundSessionId) return false;
+    } else if (client.sessionFilter && envelope.sessionId && envelope.sessionId !== client.sessionFilter) {
+      return false;
+    }
+    return !client.domainFilter || client.domainFilter.has(getEventDomain(envelope.event));
+  }
 
-    const durableFanout = (envelope: EventEnvelope): void => {
-      const domain = getEventDomain(envelope.event);
-      const ev = envelope.event;
-      for (const client of this.clients) {
-        if (client.replayBuffer !== undefined && matchesFilters(client, envelope, domain)) {
-          client.replayBuffer.push(envelope);
-        }
-      }
-      if (ev.type === 'turn.started') {
-        for (const client of this.clients) {
-          client.liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
-        }
-      }
-      if (ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') {
-        const ackEnvelope = buildDeltaAckEnvelope(envelope);
-        const deltaKind = deltaKindFromEventType(ev.type);
-        const offset = ev.offset;
-        const length = ev.delta.length;
-        for (const client of this.clients) {
-          if (!client.subscribed || !matchesFilters(client, envelope, domain)) continue;
-          if (
-            ackEnvelope !== null
-            && offset !== undefined
-            && client.liveDeltas.coversRange(ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKind, offset, length)
-          ) {
-            this.deliverEvent(client, ackEnvelope);
-          } else {
-            const delivered = this.deliverEvent(client, envelope);
-            if (delivered && offset !== undefined) {
-              client.liveDeltas.recordRange(ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKind, offset, length);
-            }
-          }
-        }
-        return;
-      }
-      for (const client of this.clients) {
-        if (!client.subscribed || !matchesFilters(client, envelope, domain)) continue;
-        this.deliverEvent(client, envelope);
-      }
-      if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
-        for (const client of this.clients) {
-          client.liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
-        }
-      } else if (ev.type === 'session.deleted' || ev.type === 'session.rewound') {
-        for (const client of this.clients) {
-          client.liveDeltas.clearSession(ev.sessionId);
-        }
-      }
-    };
+  /** Gives a client an event that it wants. Of a piece of a reply it has got already, it only hears that it is stored now. */
+  private giveEvent(client: ClientSubState, envelope: EventEnvelope): void {
+    if (!this.wants(client, envelope)) return;
+    const { liveDeltas } = client;
+    const ev = envelope.event;
+    if (ev.type === 'turn.started') liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
+    if ((ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') && ev.offset !== undefined) {
+      const piece = [ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKindFromEventType(ev.type), ev.offset, ev.delta.length] as const;
+      const ack = envelope.seq > 0 && liveDeltas.coversRange(...piece) ? this.ackOf(envelope) : null;
+      if (this.deliverEvent(client, ack ?? envelope) && !ack) liveDeltas.recordRange(...piece);
+      return;
+    }
+    this.deliverEvent(client, envelope);
+    if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
+      liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
+    } else if (ev.type === 'session.deleted' || ev.type === 'session.rewound') {
+      liveDeltas.clearSession(ev.sessionId);
+    }
+  }
 
-    this.unsubSink = this.sink.subscribe(durableFanout);
-    this.unsubLiveDelta = this.sink.subscribeLiveDelta(liveFanout);
+  /** One for all clients, so that it is made into a text only once. */
+  private ackOf(envelope: EventEnvelope): EventEnvelope | null {
+    if (this.lastAck?.of !== envelope) this.lastAck = { of: envelope, ack: buildDeltaAckEnvelope(envelope) };
+    return this.lastAck.ack;
   }
 
   /**
@@ -1202,13 +1180,15 @@ export class KernelWsHub {
   }
 
   private dropClient(client: ClientSubState): void {
-    client.subscribeToken += 1;
-    client.subscribed = false;
-    client.replayBuffer = undefined;
+    this.forget(client);
+    try { client.adapter.close?.(); } catch { /* already closed */ }
+  }
+
+  private forget(client: ClientSubState): void {
+    client.feed?.end();
     client.assembler.reset();
     client.liveDeltas.clear();
     this.clients.delete(client);
-    try { client.adapter.close?.(); } catch { /* already closed */ }
   }
 
   private sendFrame(client: ClientSubState, frame: WsServerFrame): boolean {
@@ -1277,14 +1257,14 @@ export class KernelWsHub {
   /** What is stored has changed without an event: every client loads what it shows anew. */
   startAllOver(): void {
     for (const client of [...this.clients]) {
-      if (client.subscribed || client.replayBuffer) this.startOver(client, this.sink.getCurrentSeq());
+      if (client.feed) this.startOver(client, this.sink.getCurrentSeq());
     }
   }
 
   getMetrics(): KernelWsHubMetrics {
     let subscribedClients = 0;
     for (const c of this.clients) {
-      if (c.subscribed) subscribedClients += 1;
+      if (c.feed) subscribedClients += 1;
     }
     return {
       connectedClients: this.clients.size,
@@ -1315,14 +1295,15 @@ export class KernelWsHub {
 
   attach(adapter: WsConnectionAdapter): {
     readonly onMessage: (raw: string) => Promise<void>;
+    /** Call it when `hasRoom` of the adapter is true again. */
+    readonly onRoom: () => void;
     readonly onClose: () => void;
   } {
     const state: ClientSubState = {
       adapter,
       assembler: new WebSocketMessageAssembler(),
       liveDeltas: new ClientLiveDeltaTracker(),
-      subscribed: false,
-      subscribeToken: 0,
+      charsHeld: 0,
     };
     this.clients.add(state);
 
@@ -1355,16 +1336,11 @@ export class KernelWsHub {
       await this.handleFrame(state, parsed.data, rawAssembled);
     };
 
-    const onClose = (): void => {
-      state.subscribeToken += 1;
-      state.subscribed = false;
-      state.replayBuffer = undefined;
-      state.assembler.reset();
-      state.liveDeltas.clear();
-      this.clients.delete(state);
+    return {
+      onMessage,
+      onRoom: () => { state.feed?.readOn().catch(() => this.dropClient(state)); },
+      onClose: () => this.forget(state),
     };
-
-    return { onMessage, onClose };
   }
 
   private async buildSnapshotForClientAsync(client: ClientSubState): Promise<ShellSnapshot> {
@@ -1381,23 +1357,6 @@ export class KernelWsHub {
       fleet: snapshot.fleet.filter((f) => f.sessionId === boundSessionId),
       previews: [],
     };
-  }
-
-  private flushReplayBufferAndSubscribe(client: ClientSubState, buffer: EventEnvelope[], minSeqExclusive: number, token: number): void {
-    let maxSeq = minSeqExclusive;
-    let head = 0;
-    while (head < buffer.length) {
-      if (!this.clients.has(client) || client.subscribeToken !== token) return;
-      const env = buffer[head]!;
-      head += 1;
-      if (env.seq <= maxSeq) continue;
-      maxSeq = env.seq;
-      if (!this.deliverEvent(client, env)) return;
-    }
-    if (this.clients.has(client) && client.subscribeToken === token) {
-      client.replayBuffer = undefined;
-      client.subscribed = true;
-    }
   }
 
   private async handleFrame(
@@ -1431,57 +1390,31 @@ export class KernelWsHub {
           });
           return;
         }
-        const effectiveSessionFilter = boundSessionId ?? frame.sessionId;
-        const token = ++client.subscribeToken;
-        client.subscribed = false;
+        client.feed?.end();
         client.liveDeltas.clear();
-        client.sessionFilter = effectiveSessionFilter;
+        client.sessionFilter = boundSessionId ?? frame.sessionId;
         client.domainFilter = normalizedDomains ? new Set<EventDomain>(normalizedDomains) : undefined;
-        // Buffer live durable commits BEFORE awaiting async SQLite replay/snapshot so zero events are missed or duplicated.
-        const buffer: EventEnvelope[] = [];
-        client.replayBuffer = buffer;
-        try {
-          if (frame.sinceSeq === undefined || frame.sinceSeq === 0) {
+        const feed: EventFeed = new EventFeed(this.sink, {
+          sessionId: client.sessionFilter,
+          hasRoom: () => client.adapter.hasRoom?.() ?? true,
+          give: (envelope) => this.giveEvent(client, envelope),
+          giveState: async (after) => {
+            if (after !== undefined && !this.sendFrame(client, { kind: 'gap', expectedSeq: after + 1, currentSeq: this.sink.getCurrentSeq() })) return undefined;
             const snapshot = await this.buildSnapshotForClientAsync(client);
-            if (!this.clients.has(client) || client.subscribeToken !== token) return;
-            if (this.sendFrame(client, { kind: 'snapshot', snapshot })) {
-              this.flushReplayBufferAndSubscribe(client, buffer, snapshot.cursor, token);
-            }
-            return;
-          }
-          const replay = await this.sink.readEventsSinceAsync(frame.sinceSeq, effectiveSessionFilter);
-          if (!this.clients.has(client) || client.subscribeToken !== token) return;
-          if (replay.gap) {
-            if (!this.sendFrame(client, { kind: 'gap', expectedSeq: frame.sinceSeq + 1, currentSeq: this.sink.getCurrentSeq() })) return;
-            const snapshot = await this.buildSnapshotForClientAsync(client);
-            if (!this.clients.has(client) || client.subscribeToken !== token) return;
-            if (this.sendFrame(client, { kind: 'snapshot', snapshot })) {
-              this.flushReplayBufferAndSubscribe(client, buffer, snapshot.cursor, token);
-            }
-            return;
-          }
-          let maxReplayedSeq = frame.sinceSeq;
-          for (const env of replay.events) {
-            if (!this.clients.has(client) || client.subscribeToken !== token) return;
-            if (env.seq > maxReplayedSeq) maxReplayedSeq = env.seq;
-            if (boundSessionId && env.sessionId !== boundSessionId) continue;
-            if (client.domainFilter && !client.domainFilter.has(getEventDomain(env.event))) continue;
-            if (!this.deliverEvent(client, env)) return;
-          }
-          this.flushReplayBufferAndSubscribe(client, buffer, maxReplayedSeq, token);
-        } finally {
-          if (client.subscribeToken === token && !client.subscribed) client.replayBuffer = undefined;
-        }
+            return client.feed === feed && this.sendFrame(client, { kind: 'snapshot', snapshot }) ? snapshot.cursor : undefined;
+          },
+        }, frame.sinceSeq);
+        client.feed = feed;
+        await feed.readOn();
         break;
       }
       case 'unsubscribe':
         if (!frame.sessionId || client.sessionFilter === frame.sessionId) {
-          client.subscribeToken += 1;
+          client.feed?.end();
+          client.feed = undefined;
           client.sessionFilter = undefined;
           client.domainFilter = undefined;
-          client.replayBuffer = undefined;
           client.liveDeltas.clear();
-          client.subscribed = false;
         }
         break;
       case 'rpc.request': {
@@ -1531,6 +1464,7 @@ export class KernelWsHub {
           const base = client.adapter.deviceId ? `device:${client.adapter.deviceId}` : 'owner';
           return client.adapter.sessionId ? `${base}:session:${client.adapter.sessionId}` : base;
         };
+        if (client.charsHeld > MOST_CHARS_HELD && this.registry.onlyReads(frame.method)) await client.feed?.givenAll();
         const invokeRpc = () => this.registry.invoke(
           frame.method,
           rpcParams,
@@ -1551,6 +1485,14 @@ export class KernelWsHub {
             message: error instanceof Error ? error.message : String(error),
             status: 500,
           };
+        }
+        // An answer that is newer than events still to come would be undone by them
+        const givenAll = client.feed?.givenAll();
+        if (givenAll) {
+          const chars = res.ok ? lengthOf(jsonOf(res.result ?? null)) : 0;
+          client.charsHeld += chars;
+          await givenAll;
+          client.charsHeld -= chars;
         }
         if (!this.clients.has(client)) break;
         if (res.ok) {
@@ -1580,7 +1522,6 @@ export class KernelWsHub {
   dispose(): void {
     this.unsubSink();
     this.unsubLiveDelta();
-    for (const c of this.clients) c.assembler.reset();
-    this.clients.clear();
+    for (const client of [...this.clients]) this.forget(client);
   }
 }

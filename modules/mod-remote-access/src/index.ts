@@ -1016,6 +1016,19 @@ export class RemoteAccessService {
     return { valid: true, scopes: JSON.parse(r.scopes_json) as string[], principalId: r.principal_id };
   }
 
+  /**
+   * Ends the pairing of the device that was given this token, because it signs out. The devices that were paired with a code
+   * from its screen stay, as if they had been paired where it was paired itself.
+   */
+  signOutDevice(bearerToken: string): boolean {
+    const device = this.db.query<{ id: string; minted_by: string | null }, [string]>(
+      'SELECT id, minted_by FROM mod_paired_devices WHERE token_hash = ? AND revoked_at IS NULL',
+    ).get(sha256Hex(bearerToken));
+    if (!device) return false;
+    this.db.query('UPDATE mod_paired_devices SET minted_by = ? WHERE minted_by = ?').run(device.minted_by, device.id);
+    return this.revokeDevice(device.id, 'signed out');
+  }
+
   revokeDevice(deviceId: string, reason = 'revoked by owner'): boolean {
     const now = this.nowFn();
     const revokedIds: string[] = [];

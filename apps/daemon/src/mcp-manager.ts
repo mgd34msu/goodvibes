@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { firstChars, isAtServerOf, unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, isAtServerOf, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
@@ -40,13 +40,13 @@ import type {
   McpClientEntry,
   McpConnectConfig,
   McpConnectResult,
-  McpNotKept,
   McpReconnectResult,
   McpServerConnectionState,
   PendingMcpOAuthFlow,
+  RemovedMcpServer,
 } from './daemon-context.ts';
 import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
-import { isAuthorization, keyHeaderOf, shownNames, withKey, withVariables } from './mcp-keys.ts';
+import { headersNotKept, isAuthorization, keyHeaderOf, placeOf, savedValues, shownNames, withKey, withVariables } from './mcp-keys.ts';
 import { saveWithKeys } from './save-with-keys.ts';
 import { projectFolderOf } from './work-project.ts';
 
@@ -244,20 +244,23 @@ export function parseSaved<T = Record<string, string>>(raw: string | undefined):
 /**
  * The stored sign-in of a server. Renewing one uses it up, so the renewed one is stored at once, whatever
  * becomes of the connection it was renewed for. It takes the place of the one it was renewed from and of no
- * other: a server may have been removed, or signed in to anew or at another address, in the meantime.
+ * other: a server may have been removed, or signed in to anew or at another address, in the meantime. `keyNow` gives
+ * nothing once the server is removed. The calls that still run there go on with the sign-in their connection has.
  */
-export function storedMcpSignIn(secrets: EncryptedSecretsStore, keyNow: () => string): {
+export function storedMcpSignIn(secrets: EncryptedSecretsStore, keyNow: () => string | undefined): {
   readonly load: () => McpOAuthTokenRecord | undefined;
   readonly keepRenewed: (renewed: McpOAuthTokenRecord) => void;
 } {
   let loaded: string | undefined;
   return {
     load: () => {
-      loaded = secrets.get(keyNow());
+      const key = keyNow();
+      loaded = key && secrets.get(key);
       return parseSaved<McpOAuthTokenRecord>(loaded);
     },
     keepRenewed: (renewed) => {
       const key = keyNow();
+      if (!key) return;
       const old = parseSaved<McpOAuthTokenRecord>(loaded);
       const isOfOld = old?.issuer === renewed.issuer && old.clientId === renewed.clientId && old.resource === renewed.resource;
       if (!isOfOld || secrets.get(key) !== loaded) return;
@@ -272,6 +275,7 @@ type McpNeeds = Pick<McpServerConnectionState, 'needsSignIn' | 'needsKey'>;
 
 function needsText({ needsSignIn, needsKey }: McpNeeds): string | undefined {
   if (needsKey === 'refused') return 'its key was refused';
+  if (needsKey === 'elsewhere') return 'its key was saved for another address and has to be entered again';
   if (needsKey) return needsSignIn ? 'it needs a sign-in or a key' : 'it needs a key';
   return needsSignIn ? 'it needs a sign-in' : undefined;
 }
@@ -285,9 +289,18 @@ class McpRefusedError extends Error {
   constructor(id: string, needs: McpNeeds, cause: unknown) {
     super(needs.needsKey === 'refused'
       ? `The MCP server "${id}" refused the key.`
-      : `The MCP server "${id}" ${(needsText(needs) ?? 'refused the connection').replace(/^it /, '')}.`, { cause });
+      : needs.needsKey === 'elsewhere'
+        ? `The key of the MCP server "${id}" was saved for another address. Enter it again.`
+        : `The MCP server "${id}" ${(needsText(needs) ?? 'refused the connection').replace(/^it /, '')}.`, { cause });
     this.needs = needs;
     this.answered = isForbidden(cause) ? 'It answered with HTTP 403.' : undefined;
+  }
+}
+
+/** A program is not given the variables that were saved for another command. */
+class VariablesElsewhereError extends Error {
+  constructor() {
+    super('The variables were saved for another command. Enter them again.');
   }
 }
 
@@ -366,13 +379,15 @@ export async function resolveMcpRecordSecretRefs(
     const resolved = await secrets.resolveSecretStringAsync(v);
     if (resolved === undefined) {
       throw new Error(
-        `MCP server "${serverId}" ${kindLabel} "${k}" references an unresolvable secret; refusing to pass literal secret reference.`,
+        `The ${kindLabel === 'env' ? 'variable' : 'header'} "${k}" of the MCP server "${serverId}" takes its value from a stored key that isn't there.`,
       );
     }
     out[k] = resolved;
   }
   return out;
 }
+
+const noServerText = (id: string): string => `There is no MCP server "${id}".`;
 
 type McpClient = McpClientEntry['client'];
 
@@ -386,8 +401,8 @@ export interface DaemonMcpManager {
   readonly signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
   /** A request that a call makes: a change of the server waits for it, and it waits for a change that is to come. */
   readonly useMcpServer: DaemonContext['useMcpServer'];
-  /** Stops a connection that is not used any more, once its calls have ended. */
-  readonly stopMcpClient: (client: McpClient) => Promise<void>;
+  readonly stopMcpClient: DaemonContext['stopMcpClient'];
+  readonly removedMcpServersWithCalls: DaemonContext['removedMcpServersWithCalls'];
   readonly whyMcpProgramIsLeft: DaemonContext['whyMcpProgramIsLeft'];
   readonly cancelMcpReconnect: (id: string) => void;
   /**
@@ -605,19 +620,33 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const notRunningText = (id: string, client?: McpClient): string => {
     const state = mcpServerStates.get(id);
+    if (!state && !client && !loadSavedMcpServerRow(id)) return `The MCP server "${id}" was removed.`;
     const why = (state && needsText(state)) ?? state?.lastError ?? client?.endedBecause;
     return `The MCP server "${id}" is not running${why ? `: ${why}` : ''}.`;
   };
 
   /** How many requests of calls run at a connection. It isn't given up for a change before they have ended. */
   const requestsAt = new Map<McpClient, number>();
-  const stopsAfterRequests = new Set<McpClient>();
+  /** The connections that stop when their requests have ended, each with the server that was removed with it, if one was. */
+  const stopsAfterRequests = new Map<McpClient, RemovedMcpServer | undefined>();
   /** What calls set off goes on without what belongs to the call. */
   const outsideCalls = AsyncLocalStorage.snapshot();
 
-  const stopMcpClient = async (client: McpClient): Promise<void> => {
-    if (requestsAt.has(client)) stopsAfterRequests.add(client);
+  const stopMcpClient: DaemonContext['stopMcpClient'] = async (client, removed) => {
+    if (requestsAt.has(client)) stopsAfterRequests.set(client, removed);
     else await client.stop().catch(() => {});
+  };
+
+  const removedMcpServersWithCalls = (): readonly RemovedMcpServer[] => [...stopsAfterRequests.values()].flatMap((removed) => removed ?? []);
+
+  /** The connection that took the place of another one, also under a new name of the server. */
+  const nextOf = new WeakMap<McpClient, McpClient>();
+  /** The name of the server that a connection is for; nothing when that was removed. */
+  const nameNowOf = (client: McpClient): string | undefined => {
+    let last = client;
+    for (let next = nextOf.get(last); next; next = nextOf.get(last)) last = next;
+    const { id } = last.config;
+    return mcpClients.get(id)?.client === last ? id : undefined;
   };
 
   const hasRunningCalls = (id: string): boolean => {
@@ -654,7 +683,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         requestsAt.set(client, left);
       } else {
         requestsAt.delete(client);
-        if (stopsAfterRequests.delete(client)) void outsideCalls(() => client.stop()).catch(() => {});
+        if (stopsAfterRequests.delete(client)) void outsideCalls(() => stopMcpClient(client));
         else if (mcpClients.get(id)?.client === client) outsideCalls(() => connectAfterCalls(id));
       }
     }
@@ -670,7 +699,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const disposeMcpReconnectTimers = async (): Promise<void> => {
-    const stops = [...stopsAfterRequests].map((client) => client.stop());
+    const stops = [...stopsAfterRequests.keys()].map((client) => client.stop());
     stopsAfterRequests.clear();
     for (const [id, timer] of [...reconnectTimers.entries()]) {
       clearTimeout(timer);
@@ -688,17 +717,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const buildConnectConfigFromSavedRow = (row: SavedMcpServerRow): McpConnectConfig => {
-    const encHeaders = secrets.get(`mcp.${row.id}.headers`);
-    const encEnv = secrets.get(`mcp.${row.id}.env`);
     const boundary: 'host-allowed' | 'required' | undefined =
       row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
+    const command = row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined;
+    const place = placeOf({ url: row.url, command });
     return {
       id: row.id,
       transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
-      command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
+      command,
       url: row.url ?? undefined,
-      headers: encHeaders ? (JSON.parse(encHeaders) as Record<string, string>) : undefined,
-      env: encEnv ? (JSON.parse(encEnv) as Record<string, string>) : undefined,
+      headers: savedValues(secrets, row.id, 'headers', place).values,
+      env: savedValues(secrets, row.id, 'env', place).values,
       cwd: savedMcpFolder(row.cwd),
       useBubblewrap: row.use_bubblewrap !== 0,
       boundary,
@@ -957,7 +986,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const row = change.renames || change.replace ? loadSavedMcpServerRow(change.renames ?? change.id) : null;
     if (!row) {
       if (change.renames || (change.replace && !change.url && !change.command)) {
-        throw new Error(`Persisted MCP server not found: ${change.renames ?? change.id}`);
+        throw new Error(noServerText(change.renames ?? change.id));
       }
       return change;
     }
@@ -991,7 +1020,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const entry = mcpClients.get(row.id);
     if (entry) {
       mcpClients.set(row.id, { ...entry, project: project || undefined });
-      daemon.execution?.mcpGateway.revokeByServer(row.id, (sessionId) => !project || projectFolderOf(sink, sessionId) === project);
       await evictExternalDriverSessionsForMcpChange();
     }
     return { id: row.id, toolNames: entry?.toolNames ?? [], digest: row.expected_digest ?? undefined };
@@ -1003,8 +1031,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const assertIsNew = ({ id, persist, replace }: McpConnectConfig): void => {
     if (replace) return;
-    if (persist !== false && loadSavedMcpServerRow(id)) throw new Error(`MCP server already configured: ${id}`);
-    if (mcpClients.has(id)) throw new Error(`MCP server already connected: ${id}`);
+    if ((persist !== false && loadSavedMcpServerRow(id)) || mcpClients.has(id)) throw new Error(`There is already an MCP server "${id}".`);
   };
 
   const connectAndPersistMcpServer = async (given: McpConnectConfig): Promise<McpConnectResult> => {
@@ -1036,24 +1063,20 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const prevUrl = existingRow ? existingRow.url ?? undefined : prevEntry?.client.config.url;
       const wasProgram = !prevUrl;
       const isProgram = transport === 'stdio';
-      const keepsEnv = hasExistingConfig && wasProgram === isProgram;
-      const keepsHeaders = hasExistingConfig && !wasProgram && !isProgram && isAtServerOf(cfg.url ?? '', prevUrl);
+      const place = placeOf({ url: isProgram ? undefined : cfg.url, command: cfg.command });
+      const prevPlace = existingRow ? existingRow.url || existingRow.command_json || place : placeOf(prevEntry?.client.config ?? {});
+      const savedEnv = [place, prevPlace].map((at) => savedValues(secrets, cfg.id, 'env', at)).find(({ isForAnother }) => !isForAnother);
+      const keepsEnv = hasExistingConfig && wasProgram === isProgram && savedEnv !== undefined;
+      const headersAreFor = secrets.savedFor(`mcp.${cfg.id}.headers`) ?? prevUrl;
+      const keepsHeaders = hasExistingConfig && !isProgram && isAtServerOf(cfg.url ?? '', headersAreFor);
+      if (cfg.isPersistedServer && !isProgram && !keepsHeaders && !cfg.headers && secrets.has(`mcp.${cfg.id}.headers`)) {
+        throw new McpRefusedError(cfg.id, { needsKey: 'elsewhere' }, undefined);
+      }
+      if (cfg.isPersistedServer && isProgram && !savedEnv && !cfg.env) throw new VariablesElsewhereError();
       const signInIsForAnother = hasExistingConfig && !(wasProgram && isProgram) && !isSameMcpResource(prevUrl, cfg.url);
 
-      let effectiveHeaders = cfg.headers;
-      if (effectiveHeaders === undefined && keepsHeaders) {
-        const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
-        if (savedHeaders) {
-          try { effectiveHeaders = JSON.parse(savedHeaders) as Record<string, string>; } catch { /* ignore */ }
-        }
-      }
-      let effectiveEnv = cfg.env;
-      if (effectiveEnv === undefined && keepsEnv) {
-        const savedEnv = secrets.get(`mcp.${cfg.id}.env`);
-        if (savedEnv) {
-          try { effectiveEnv = JSON.parse(savedEnv) as Record<string, string>; } catch { /* ignore */ }
-        }
-      }
+      let effectiveHeaders = cfg.headers ?? (keepsHeaders ? savedValues(secrets, cfg.id, 'headers', place).values : undefined);
+      let effectiveEnv = cfg.env ?? (keepsEnv ? savedEnv?.values : undefined);
       if (cfg.key !== undefined && isProgram) throw new Error('A key is for a server at an address. A local program gets its key in a variable.');
       if (cfg.variables !== undefined && !isProgram) throw new Error('Variables are for a local program. A server at an address gets a key.');
       const savedAs = existingRow ?? (cfg.renames ? loadSavedMcpServerRow(cfg.renames) : null);
@@ -1105,7 +1128,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         ? mcpOAuthSecretKey(cfg.renames)
         : undefined;
       let clientCommitted = false;
-      const storedSignIn = storedMcpSignIn(secrets, () => (!clientCommitted && oldSignInKey) || mcpOAuthSecretKey(cfg.id));
+      const storedSignIn = storedMcpSignIn(secrets, () => {
+        if (!clientCommitted) return oldSignInKey ?? mcpOAuthSecretKey(cfg.id);
+        const name = nameNowOf(client);
+        return name && mcpOAuthSecretKey(name);
+      });
       const requireOsContainment = policy.requiresOsContainment();
       const effectiveBoundary: 'host-allowed' | 'required' | undefined =
         requireOsContainment ? 'required' : cfg.boundary;
@@ -1171,19 +1198,15 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const notKept: McpNotKept[] = [];
 
       const save = (): void => {
-        const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
         const signIn = cfg.renames ? secrets.get(mcpOAuthSecretKey(cfg.renames)) : undefined;
         const newEnv = asSaved(effectiveEnv);
         const dropsEnv = !newEnv && (envGiven || !keepsEnv);
-        if (cfg.headers === undefined && !keepsHeaders && !cfg.renames && savedHeaders !== undefined) {
-          const old = parseSaved(savedHeaders);
-          const isOnlyKey = cfg.key !== undefined && Object.keys(old ?? {}).length === 1 && keyHeaderOf(old, savedKeyHeader) !== undefined;
-          if (!isOnlyKey) notKept.push('headers');
+        if (cfg.headers === undefined && (cfg.renames || !keepsHeaders)) {
+          notKept.push(...headersNotKept(parseSaved(secrets.get(`mcp.${cfg.renames ?? cfg.id}.headers`)), savedKeyHeader, cfg.key !== undefined));
         }
         if (dropsEnv && !envGiven && secrets.has(`mcp.${cfg.id}.env`)) notKept.push('variables');
         if (signInIsForAnother && secrets.has(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`)) notKept.push('sign-in');
         if (cfg.renames) {
-          if (!effectiveHeaders && secrets.get(`mcp.${cfg.renames}.headers`)) notKept.push('headers');
           if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
           if (signIn && !oldSignInKey) notKept.push('sign-in');
         }
@@ -1211,7 +1234,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           [`mcp.${cfg.id}.headers`]: asSaved(effectiveHeaders) ?? (headersGiven || !keepsHeaders ? null : undefined),
           [`mcp.${cfg.id}.env`]: newEnv ?? (dropsEnv ? null : undefined),
           [`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`]: (oldSignInKey && signIn) || (signInIsForAnother || replacesSignIn ? null : undefined),
-        }));
+        }, place));
       };
 
       const dropOldSignIns = (): void => {
@@ -1239,7 +1262,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       if (cfg.persist !== false && !cfg.waitsUnderLock && !goesOnMeanwhile) {
         assertRunning();
         if (isProgram && !cfg.command?.length) throw new Error(`The MCP server "${cfg.id}" needs a command or an address.`);
-        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `MCP HTTP server "${cfg.id}" URL`, { allowQuery: true, preserveTrailingSlash: true });
+        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `MCP server "${cfg.id}" URL`, { allowQuery: true, preserveTrailingSlash: true });
         save();
         dropOldSignIns();
         startNow(cfg.id);
@@ -1306,6 +1329,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           ...(referencedSecretKeys.size > 0 ? { referencedSecretKeys } : {}),
           project: projectNow() || undefined,
         });
+        for (const before of [livePrevEntry, cfg.renames !== undefined ? mcpClients.get(cfg.renames) : undefined]) {
+          if (before) nextOf.set(before.client, client);
+        }
         clientCommitted = true;
         end.removeEventListener('abort', giveUp);
         clearReconnectTimerOnly(cfg.id);
@@ -1446,7 +1472,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const reasonOf = (err: unknown): string => redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues())
-    .replace(/^MCP (?:plugin|server) "[^"]*" (?:disconnected|is not running): /, '');
+    .replace(/^MCP server "[^"]*" is not running: /, '');
 
   /** The server has no connection any more, and its tools go at once. */
   const letGo = async (id: string): Promise<void> => {
@@ -1454,7 +1480,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (!entry) return;
     mcpClients.delete(id);
     for (const name of entry.toolNames) tools.unregister(name);
-    daemon.execution?.mcpGateway.revokeByServer(id);
     await evictExternalDriverSessionsForMcpChange();
     await stopMcpClient(entry.client);
   };
@@ -1479,7 +1504,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       void evictExternalDriverSessionsForMcpChange().catch(() => {});
     }
     // Without another key it would only be refused again.
-    if (err instanceof McpToolsChangedError || refused?.needs.needsKey || (isProgram && keepsFailing)) {
+    if (err instanceof McpToolsChangedError || err instanceof VariablesElsewhereError || refused?.needs.needsKey || (isProgram && keepsFailing)) {
       clearReconnectTimerOnly(id);
       mcpServerStates.set(id, {
         id,
@@ -1613,7 +1638,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       assertRunning();
       const row = loadSavedMcpServerRow(id);
       if (!row) {
-        throw new Error(`Persisted MCP server not found: ${id}`);
+        throw new Error(noServerText(id));
       }
       const digest = row.expected_digest ?? '';
       // Meanwhile it may have been connected anew.
@@ -1669,7 +1694,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const signOutOfMcpServer: DaemonMcpManager['signOutOfMcpServer'] = (id) => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (isStopping()) throw new Error('Daemon shutting down');
-    if (!loadSavedMcpServerRow(id)) throw new Error(`Persisted MCP server not found: ${id}`);
+    if (!loadSavedMcpServerRow(id)) throw new Error(noServerText(id));
     endPendingMcpSignIns(daemon.pendingMcpOAuthFlows, id, 'You signed out of the server.');
     secrets.delete(mcpOAuthSecretKey(id));
     // It may work without a sign-in too.
@@ -1699,6 +1724,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     signOutOfMcpServer,
     useMcpServer,
     stopMcpClient,
+    removedMcpServersWithCalls,
     whyMcpProgramIsLeft,
     cancelMcpReconnect,
     whenToolsReady,

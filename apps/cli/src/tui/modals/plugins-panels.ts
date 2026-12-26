@@ -1,3 +1,4 @@
+import { hasMoreRows, pluginLoadAction, pluginStateLabel } from '@goodvibes/contracts';
 import type { PluginTrustTier } from '@goodvibes/tools-core';
 import type { RenderedPluginPanelData } from '../../plugin-command.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
@@ -7,6 +8,7 @@ import {
   clipText,
   drawList,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -36,6 +38,7 @@ export interface PluginModalEntry {
   readonly state: string;
   readonly trustTier: 'untrusted' | 'limited' | 'trusted' | string;
   readonly reason?: string | undefined;
+  readonly olderRuns?: boolean | undefined;
   readonly toolCount?: number | undefined;
   readonly commandCount?: number | undefined;
   readonly panelCount?: number | undefined;
@@ -51,6 +54,8 @@ export interface PluginBundleSummaryEntry {
   readonly kind: string;
   readonly trustTier: string;
   readonly quarantined?: boolean | undefined;
+  /** Why it doesn't run. */
+  readonly reason?: string | undefined;
   readonly description?: string | undefined;
 }
 
@@ -75,7 +80,7 @@ export interface PluginTrustChoice {
 }
 
 export type PluginConfirmAction =
-  | { readonly kind: 'unload'; readonly pluginId: string }
+  | { readonly kind: 'unload'; readonly pluginId: string; readonly pluginKind?: string | undefined }
   | PluginTrustChoice;
 
 function trustChoiceRows({ pluginId, currentTier, selectedTier }: PluginTrustChoice, isNarrow: boolean, tokens: TuiThemeTokens): KitRow[] {
@@ -104,7 +109,7 @@ export function filterPluginManagerItems(
   };
   const out: PluginManagerListItem[] = [];
   for (const plugin of plugins) {
-    if (matches([plugin.id, plugin.name, plugin.state, plugin.trustTier, plugin.reason, plugin.version])) {
+    if (matches([plugin.id, plugin.name, pluginStateLabel(plugin.state), plugin.trustTier, plugin.reason, plugin.version])) {
       out.push({ entryKind: 'plugin', plugin });
     }
   }
@@ -155,6 +160,7 @@ export function buildPluginsManagerModal(input: {
     return st === 'active' || st === 'loaded';
   }).length;
 
+  const loadAction = focused?.entryKind === 'plugin' ? pluginLoadAction(focused.plugin) : undefined;
   const trustChoice = input.confirmAction?.kind === 'trust' ? input.confirmAction : undefined;
   const hints: KitHint[] = input.confirmAction
     ? trustChoice
@@ -164,8 +170,8 @@ export function buildPluginsManagerModal(input: {
         ['↑↓', 'move'],
         ['⏎', 'log'],
         ['ctrl+t', 'trust'],
-        ['ctrl+d', 'stop'],
-        ['ctrl+r', 'load again'],
+        ...(loadAction ? [['ctrl+d', loadAction] satisfies KitHint] : []),
+        ['ctrl+r', 'load all again'],
         ['ctrl+p', 'pages'],
         ['esc', 'close'],
       ];
@@ -204,14 +210,13 @@ export function buildPluginsManagerModal(input: {
         const p = item.plugin;
         const safeId = sanitizeDisplayText(p.id);
         const safeVer = p.version ? `@${sanitizeDisplayText(p.version)}` : '';
-        const safeState = sanitizeDisplayText(p.state);
         const safeTier = sanitizeDisplayText(p.trustTier);
-        const glyph = pluginStatusGlyph(safeState, tokens);
+        const glyph = pluginStatusGlyph(p.state, tokens);
         rows.push({
           mark: glyph.mark,
           markFg: glyph.fg,
           label: `${safeId}${safeVer}`,
-          desc: safeState,
+          desc: sanitizeDisplayText(pluginStateLabel(p.state)),
           right: safeTier,
           rightFg: trustTierColor(safeTier, tokens),
           selected: idx === clamped,
@@ -271,16 +276,15 @@ export function buildPluginsManagerModal(input: {
       const pl = focused.plugin;
       const safeName = sanitizeDisplayText(pl.name || pl.id);
       const safeId = sanitizeDisplayText(pl.id);
-      const safeState = sanitizeDisplayText(pl.state);
       const safeTier = sanitizeDisplayText(pl.trustTier);
       lines.push({ text: safeName, style: { fg: tokens.text, bold: true } });
       lines.push({
         text: `${safeId}${pl.version ? `@${sanitizeDisplayText(pl.version)}` : ''} · ${safeTier}`,
         style: { fg: trustTierColor(safeTier, tokens) },
       });
-      lines.push({ text: `State: ${safeState}`, style: { fg: pluginStatusGlyph(safeState, tokens).fg } });
+      lines.push({ text: `State: ${sanitizeDisplayText(pluginStateLabel(pl.state))}`, style: { fg: pluginStatusGlyph(pl.state, tokens).fg } });
       if (pl.reason) {
-        lines.push({ text: `Reason: ${sanitizeDisplayText(pl.reason)}`, style: { fg: tokens.warning } });
+        lines.push({ text: sanitizeDisplayText(pl.reason), style: { fg: tokens.warning } });
       }
       lines.push({ text: '' });
       const counts = [
@@ -301,7 +305,8 @@ export function buildPluginsManagerModal(input: {
         });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Enter: log · Ctrl+T: trust · Ctrl+D: stop · Ctrl+R: load all again · Ctrl+P: pages of plugins', style: { fg: tokens.textFaint } });
+      const loadKey = loadAction ? ` · Ctrl+D: ${loadAction}` : '';
+      lines.push({ text: `Enter: log · Ctrl+T: trust${loadKey} · Ctrl+R: load all again · Ctrl+P: pages of plugins`, style: { fg: tokens.textFaint } });
     } else if (focused?.entryKind === 'bundle') {
       const b = focused.bundle;
       const safeId = sanitizeDisplayText(b.id);
@@ -310,7 +315,7 @@ export function buildPluginsManagerModal(input: {
       lines.push({ text: `${safeId}@${sanitizeDisplayText(b.version)}`, style: { fg: tokens.text, bold: true } });
       lines.push({ text: `${safeKind} · ${safeTier}`, style: { fg: trustTierColor(safeTier, tokens) } });
       if (b.quarantined) {
-        lines.push({ text: 'It runs once its trust is limited or trusted.', style: { fg: tokens.warning } });
+        lines.push({ text: sanitizeDisplayText(b.reason ?? 'It runs once its trust is limited or trusted.'), style: { fg: tokens.warning } });
       }
       if (b.description) {
         lines.push({ text: '' });
@@ -326,6 +331,8 @@ export function buildPluginsManagerModal(input: {
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
+    /** For the notice and for the reason of the selected one, so that the list keeps most of it. */
+    const textRoom = Math.floor((frame.bottom - bodyTop + 1) / 4);
     const banner = input.confirmAction
       ? {
           text: `Stop "${sanitizeDisplayText(input.confirmAction.pluginId)}"? y/n`,
@@ -337,10 +344,13 @@ export function buildPluginsManagerModal(input: {
     if (trustChoice) {
       curTop += drawList(frame.canvas, { rows: trustChoiceRows(trustChoice, true, tokens), top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r }).rendered + 1;
     } else if (banner && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(banner.text, innerW), banner.style);
-      curTop += 1;
+      for (const line of firstLines(banner.text, innerW, Math.max(1, textRoom))) frame.canvas.put(frame.l, curTop++, line, banner.style);
     }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    const reason = trustChoice ? undefined : focused?.entryKind === 'plugin' ? focused.plugin.reason : focused?.bundle.reason;
+    const reasonLines = reason ? firstLines(reason, innerW, textRoom) : [];
+    const listBottom = reasonLines.length > 0 ? frame.bottom - reasonLines.length - 1 : frame.bottom;
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: listBottom, x0: frame.l, x1: frame.r });
+    reasonLines.forEach((line, at) => frame.canvas.put(frame.l, listBottom + 2 + at, line, { fg: tokens.warning }));
     frame.hintRight = scrollCountText(res.above, res.below);
   }
 
@@ -410,6 +420,59 @@ function wrapSanitizedText(raw: string, maxW: number): string[] {
   return segs.length > 0 ? segs : [''];
 }
 
+/** Where a drawing of a panel ended. */
+export interface PanelReach {
+  /** How many lines are on the screen at once. */
+  readonly room: number;
+  /** How far it can be scrolled. */
+  readonly maxScroll: number;
+  /** How many lines lie between what is shown and the rows of its table that aren't loaded yet. */
+  readonly linesToMoreRows: number;
+}
+
+type PanelLine = InsetLine & { readonly isRowsEnd?: true };
+
+/** The part of the lines that is on the screen, and what lies around it. */
+function shownPart(lines: readonly PanelLine[], room: number, scrollOffset: number) {
+  const maxScroll = Math.max(0, lines.length - room);
+  const above = Math.max(0, Math.min(maxScroll, Math.floor(scrollOffset)));
+  const rowsEnd = lines.findIndex((line) => line.isRowsEnd);
+  return {
+    shown: lines.slice(above, above + room),
+    countText: scrollCountText(above, Math.max(0, lines.length - above - room)),
+    reach: { room, maxScroll, linesToMoreRows: rowsEnd < 0 ? Infinity : rowsEnd - above - room } satisfies PanelReach,
+  };
+}
+
+/** How wide the columns of a table would have to be, by its first row. Only rows that have come since are measured. */
+const measuredTables = new WeakMap<readonly string[], { rowCount: number; readonly needs: number[] }>();
+
+function columnNeeds(columns: readonly string[], rows: ReadonlyArray<readonly string[]>): readonly number[] {
+  const first = rows[0];
+  const table = (first && measuredTables.get(first)) ?? { rowCount: 0, needs: columns.map((c) => Math.max(3, getDisplayWidth(c))) };
+  for (const row of rows.slice(table.rowCount)) {
+    columns.forEach((_, i) => {
+      table.needs[i] = Math.max(table.needs[i] ?? 0, getDisplayWidth(sanitizeDisplayText(row[i] ?? '')));
+    });
+  }
+  table.rowCount = Math.max(table.rowCount, rows.length);
+  if (first) measuredTables.set(first, table);
+  return table.needs;
+}
+
+/** The narrow columns get what they need, the wide ones share the rest. */
+function fittingWidths(needs: readonly number[], room: number): readonly number[] {
+  const widths = [...needs];
+  const byNeed = needs.map((_, i) => i).sort((a, b) => (needs[a] ?? 0) - (needs[b] ?? 0));
+  let left = room;
+  byNeed.forEach((column, i) => {
+    const width = Math.min(needs[column] ?? 0, Math.max(4, Math.floor(left / (byNeed.length - i))));
+    widths[column] = width;
+    left -= width;
+  });
+  return widths;
+}
+
 function buildRenderedPanelContentLines(input: {
   readonly rendered: RenderedPluginPanelData | null;
   readonly loading?: boolean | undefined;
@@ -420,10 +483,10 @@ function buildRenderedPanelContentLines(input: {
   readonly formEditing: boolean;
   readonly formValues: Readonly<Record<string, string | boolean>>;
   readonly tokens: TuiThemeTokens;
-}): InsetLine[] {
+}): PanelLine[] {
   const { rendered, loading, error, maxWidth, selectedActionIndex, activeTabId, formEditing, formValues, tokens } = input;
   const w = Math.max(6, maxWidth);
-  const lines: InsetLine[] = [];
+  const lines: PanelLine[] = [];
 
   if (loading && !rendered) {
     lines.push({ text: 'Loading…', style: { fg: tokens.textMuted } });
@@ -517,17 +580,7 @@ function buildRenderedPanelContentLines(input: {
   if (s && s.table && Array.isArray(s.table.columns) && s.table.columns.length > 0) {
     renderedAnyWidget = true;
     const cols = s.table.columns.map((c) => sanitizeDisplayText(c));
-    const colCount = cols.length;
-    const sepWidth = Math.max(0, (colCount - 1) * 3);
-    const colMaxW = Math.max(4, Math.floor((w - 2 - sepWidth) / colCount));
-    const colWidths = cols.map((c, idx) => {
-      let best = Math.min(colMaxW, Math.max(3, getDisplayWidth(c)));
-      for (const row of s.table!.rows.slice(0, 50)) {
-        const cell = sanitizeDisplayText(row[idx] ?? '');
-        best = Math.max(best, Math.min(colMaxW, getDisplayWidth(cell)));
-      }
-      return best;
-    });
+    const colWidths = fittingWidths(columnNeeds(cols, s.table.rows), w - 2 - (cols.length - 1) * 3);
     const padCell = (text: string, width: number): string => {
       const clipped = clipText(text, width);
       const dw = getDisplayWidth(clipped);
@@ -538,8 +591,22 @@ function buildRenderedPanelContentLines(input: {
     lines.push({ text: clipText(`  ${headerRow}`, w), style: { fg: tokens.brand, bold: true } });
     lines.push({ text: clipText(`  ${ruleRow}`, w), style: { fg: tokens.textFaint } });
     for (const row of s.table.rows) {
-      const formatted = colWidths.map((cw, i) => padCell(sanitizeDisplayText(row[i] ?? ''), cw)).join(' │ ');
-      lines.push({ text: clipText(`  ${formatted}`, w), style: { fg: tokens.text } });
+      lines.push({
+        // Of a long table only the rows on the screen are ever written out
+        get text() {
+          const formatted = colWidths.map((cw, i) => padCell(sanitizeDisplayText(row[i] ?? ''), cw)).join(' │ ');
+          return clipText(`  ${formatted}`, w);
+        },
+        style: { fg: tokens.text },
+      });
+    }
+    if (hasMoreRows(s.table)) {
+      const { rows, rowCount = 0 } = s.table;
+      lines.push({
+        text: clipText(`  ${rows.length.toLocaleString()} of ${rowCount.toLocaleString()} rows`, w),
+        style: { fg: tokens.textFaint },
+        isRowsEnd: true,
+      });
     }
     lines.push({ text: '' });
   }
@@ -681,6 +748,7 @@ export function buildPanelsModal(input: {
   readonly loading?: boolean | undefined;
   readonly error?: string | undefined;
   readonly scrollOffset: number;
+  readonly onReach?: ((reach: PanelReach) => void) | undefined;
   readonly selectedActionIndex: number;
   readonly activeTabId?: string | undefined;
   readonly formEditing?: boolean | undefined;
@@ -745,12 +813,9 @@ export function buildPanelsModal(input: {
     const detailH = Math.max(4, frame.bottom - bodyTop + 1);
     const p = inset(frame.canvas, detailX, bodyTop, detailW, detailH);
     const contentW = Math.max(6, p.r - p.l + 1);
-    const allLines: InsetLine[] = [];
-    if (input.statusNotice) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      allLines.push({ ...notice, text: clipText(notice.text, contentW) }, { text: '' });
-    }
-    allLines.push(
+    const notice = input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
+    const allLines: PanelLine[] = [
+      ...(notice ? [{ ...notice, text: clipText(notice.text, contentW) }, { text: '' }] : []),
       ...buildRenderedPanelContentLines({
         rendered: input.renderedPanel,
         loading: input.loading,
@@ -762,18 +827,16 @@ export function buildPanelsModal(input: {
         formValues: input.formValues ?? {},
         tokens,
       }),
-    );
+    ];
 
-    const visibleRows = Math.max(1, p.bottom - p.top + 1);
-    const maxScroll = Math.max(0, allLines.length - visibleRows);
-    const clampedScroll = Math.max(0, Math.min(maxScroll, Math.floor(input.scrollOffset)));
-    const slice = allLines.slice(clampedScroll, clampedScroll + visibleRows);
-    insetLines(frame.canvas, p, p.l, p.top, slice);
-    frame.hintRight = scrollCountText(clampedScroll, Math.max(0, allLines.length - clampedScroll - visibleRows));
+    const { shown, countText, reach } = shownPart(allLines, Math.max(1, p.bottom - p.top + 1), input.scrollOffset);
+    insetLines(frame.canvas, p, p.l, p.top, shown);
+    frame.hintRight = countText;
+    input.onReach?.(reach);
   } else {
     let curTop = bodyTop;
     if (activePanel && curTop <= frame.bottom) {
-      const headerLabel = `${clampedPanelIdx + 1} of ${input.panels.length}: ${sanitizeDisplayText(activePanel.title || activePanel.id)}`;
+      const headerLabel = `${clampedPanelIdx + 1} of ${input.panels.length}: ${sanitizeDisplayText(`${activePanel.title || activePanel.id} (${activePanel.pluginId})`)}`;
       frame.canvas.put(frame.l, curTop, clipText(headerLabel, innerW), { fg: tokens.brand, bold: true });
       curTop += 1;
     }
@@ -795,17 +858,15 @@ export function buildPanelsModal(input: {
           formValues: input.formValues ?? {},
           tokens,
         });
-    const visibleRows = Math.max(1, frame.bottom - curTop + 1);
-    const maxScroll = Math.max(0, allLines.length - visibleRows);
-    const clampedScroll = Math.max(0, Math.min(maxScroll, Math.floor(input.scrollOffset)));
-    const slice = allLines.slice(clampedScroll, clampedScroll + visibleRows);
-    slice.forEach((line, idx) => {
+    const { shown, countText, reach } = shownPart(allLines, Math.max(1, frame.bottom - curTop + 1), input.scrollOffset);
+    shown.forEach((line, idx) => {
       const y = curTop + idx;
       if (y <= frame.bottom) {
         frame.canvas.put(frame.l, y, clipText(line.text, innerW), line.style);
       }
     });
-    frame.hintRight = scrollCountText(clampedScroll, Math.max(0, allLines.length - clampedScroll - visibleRows));
+    frame.hintRight = countText;
+    input.onReach?.(reach);
   }
 
   return finishModal(frame);

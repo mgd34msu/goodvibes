@@ -830,7 +830,7 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
       writeFileSync(join(realWs, 'b.ts'), 'export function beta() { return 2; }\n');
       writeFileSync(join(realWs, 'sub', 'c.ts'), 'export function gamma() { return 3; }\n');
 
-      // H-13: With maxFiles=2 (causing overFileCap skip), buildFull STILL stamps embedding_space and avoids wipe-and-reembed loops
+      // H-13: a second build leaves what hasn't changed alone
       let embedCalls = 0;
       const countingProvider: EmbeddingProvider = {
         id: 'counting',
@@ -851,23 +851,23 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
         workspaceRoot: linkWs,
         dbPath: join(dir, 'idx.db'),
         embeddings: reg,
-        maxFiles: 2,
       });
       const first = await store.buildFull();
       expect(first.aborted).toBe(false);
-      expect(first.skipped.overFileCap).toBe(1);
-      expect(first.indexedFiles).toBe(2);
+      expect(first.lacks).toBeUndefined();
+      expect(first.indexedFiles).toBe(3);
       expect(store.status().semanticReady).toBe(true);
       const callsAfterFirst = embedCalls;
 
       // Second buildFull must skip unchanged files (NOT wipe and re-embed!)
       const second = await store.buildFull();
       expect(second.indexedFiles).toBe(0);
-      expect(second.skippedUnchanged).toBe(2);
+      expect(second.skippedUnchanged).toBe(3);
       expect(embedCalls).toBe(callsAfterFirst);
 
       // M-10: indexSingleFile accepts canonical absolute path under symlinked workspaceRoot
       const canonicalC = join(realpathSync(realWs), 'sub', 'c.ts');
+      writeFileSync(canonicalC, 'export function gamma() { return 4; }\n');
       const idxSingle = await store.indexSingleFile(canonicalC);
       expect(idxSingle).toBe('indexed');
 
@@ -901,20 +901,22 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
       expect(rerankCalled).toBe(false);
       store.close();
 
-      // H-13 (totalBytes accumulator): an oversized file must not poison totalBytes for subsequent smaller files
-      const bytesWs = join(dir, 'bytes-ws');
-      mkdirSync(bytesWs, { recursive: true });
-      writeFileSync(join(bytesWs, '01_big.ts'), `export const big = "${'x'.repeat(200)}";\n`);
-      writeFileSync(join(bytesWs, '02_small.ts'), 'export const small = 1;\n');
-      const bytesStore = new CodeIndexStore({
-        workspaceRoot: bytesWs,
-        dbPath: join(dir, 'bytes.db'),
-        maxTotalBytes: 120,
-      });
-      const bytesReport = await bytesStore.buildFull();
-      expect(bytesReport.skipped.overTotalBytes).toBe(1);
-      expect(bytesReport.indexedFiles).toBe(1);
-      bytesStore.close();
+      // The end of a large file is found with the lines around it, and a file without text by its name
+      const largeWs = join(dir, 'large-ws');
+      mkdirSync(largeWs, { recursive: true });
+      writeFileSync(join(largeWs, 'orders.sql'), `${'INSERT INTO orders VALUES (1);\n'.repeat(40_000)}-- settleQuarterlyLedger\n`);
+      writeFileSync(join(largeWs, 'company-logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+      const largeStore = new CodeIndexStore({ workspaceRoot: largeWs, dbPath: join(dir, 'large.db') });
+      try {
+        await largeStore.buildFull();
+        const [hit] = (await largeStore.search('settleQuarterlyLedger')).hits;
+        expect(hit?.path).toBe('orders.sql');
+        expect(hit?.endLine).toBe(40_001);
+        expect(hit?.snippet).toContain('settleQuarterlyLedger');
+        expect((await largeStore.search('company logo')).files).toEqual({ total: 1, paths: ['company-logo.png'] });
+      } finally {
+        largeStore.close();
+      }
 
       // Suppress unused chmodSync lint in environments running as root
       void chmodSync;

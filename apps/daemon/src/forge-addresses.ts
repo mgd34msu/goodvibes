@@ -8,11 +8,18 @@ type Keys = Pick<EncryptedSecretsStore, 'resolveRef'>;
 export function forgeAddresses(secrets: Keys): ForgeAddresses {
   const entered = (key: string): string | undefined => secrets.resolveRef(key, {})?.trim() || process.env[key]?.trim() || undefined;
   return {
+    github: entered('GITHUB_API_BASE'),
     gitlab: entered('GITLAB_API_BASE'),
     forgejo: entered('FORGEJO_API_BASE'),
     bitbucket: entered('BITBUCKET_API_BASE'),
     'azure-devops': entered('AZURE_DEVOPS_API_BASE'),
   };
+}
+
+/** The server that a stored token is for. Its address can be stored as a reference such as `op://…`. */
+export function serverOfToken(secrets: Pick<EncryptedSecretsStore, 'resolveRef' | 'savedFor'>, key: string): string | undefined {
+  const isFor = secrets.savedFor(key);
+  return isFor && !/^https?:/i.test(isFor) ? secrets.resolveRef(isFor, {}) ?? isFor : isFor;
 }
 
 /** The repository of a folder at the server that the calls of a forge go to. A key is never sent to where a remote leads. */

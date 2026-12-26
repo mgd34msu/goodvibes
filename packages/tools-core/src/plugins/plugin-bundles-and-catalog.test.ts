@@ -10,14 +10,6 @@ import {
   computeEd25519SpkiFingerprint,
   fetchAndVerifyBundle,
   installVerifiedBundle,
-  MAX_PANEL_FORM_FIELDS,
-  MAX_PANEL_MARKDOWN_BYTES,
-  MAX_PANEL_METRICS,
-  MAX_PANEL_PROGRESS,
-  MAX_PANEL_TABLE_COLUMNS,
-  MAX_PANEL_TABLE_ROWS,
-  MAX_PANEL_TABS,
-  MAX_PANEL_UI_HTML_BYTES,
   normalizePanelRenderOutput,
   parseMarketplaceIndex,
   PluginRuntimeHost,
@@ -339,14 +331,14 @@ describe('Declarative Plugin UI widgets, pageSlot metadata & size bounds', () =>
     }
   });
 
-  test('enforces strict widget count and byte size ceilings and rejects invalid panel slots', async () => {
-    const oversized = normalizePanelRenderOutput({
+  test('keeps all parts of a large panel and rejects invalid panel slots', async () => {
+    const large = normalizePanelRenderOutput({
       metrics: Array.from({ length: 50 }, (_, i) => ({ label: `M${i}`, value: String(i), tone: 'good' })),
       table: {
         columns: Array.from({ length: 30 }, (_, i) => `C${i}`),
         rows: Array.from({ length: 300 }, (_, r) => Array.from({ length: 30 }, (_, c) => `${r}:${c}`)),
       },
-      markdown: `${'a'.repeat(MAX_PANEL_MARKDOWN_BYTES + 10_000)}<iframe src="evil"></iframe>`,
+      markdown: `${'a'.repeat(80_000)}<iframe src="evil"></iframe>`,
       progress: [
         { label: 'invalid-zero-max', value: 1, max: 0 },
         ...Array.from({ length: 30 }, (_, i) => ({ label: `P${i}`, value: i, max: 10 })),
@@ -360,20 +352,19 @@ describe('Declarative Plugin UI widgets, pageSlot metadata & size bounds', () =>
         })),
       },
       tabs: Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, label: `Tab ${i}` })),
-      uiHtml: '<div>' + 'x'.repeat(MAX_PANEL_UI_HTML_BYTES + 8_192) + '</div>',
+      uiHtml: `<div>${'x'.repeat(200_000)}</div>`,
     });
 
-    expect(oversized.structured?.metrics?.length).toBe(MAX_PANEL_METRICS);
-    expect(oversized.structured?.table?.columns.length).toBe(MAX_PANEL_TABLE_COLUMNS);
-    expect(oversized.structured?.table?.rows.length).toBe(MAX_PANEL_TABLE_ROWS);
-    expect(oversized.structured?.table?.rows[0]?.length).toBe(MAX_PANEL_TABLE_COLUMNS);
-    expect(Buffer.byteLength(oversized.structured?.markdown ?? '', 'utf8')).toBeLessThanOrEqual(MAX_PANEL_MARKDOWN_BYTES);
-    expect(oversized.structured?.markdown).not.toContain('<iframe');
-    expect(oversized.structured?.progress?.length).toBe(MAX_PANEL_PROGRESS);
-    expect(oversized.structured?.progress?.every((p) => p.label !== 'invalid-zero-max')).toBe(true);
-    expect(oversized.structured?.form?.fields.length).toBe(MAX_PANEL_FORM_FIELDS);
-    expect(oversized.structured?.tabs?.length).toBe(MAX_PANEL_TABS);
-    expect(Buffer.byteLength(oversized.structured?.uiHtml ?? '', 'utf8')).toBeLessThanOrEqual(MAX_PANEL_UI_HTML_BYTES);
+    expect(large.structured?.metrics?.length).toBe(50);
+    expect(large.structured?.table?.columns.length).toBe(30);
+    expect(large.structured?.table?.rows.length).toBe(300);
+    expect(large.structured?.table?.rows.at(-1)?.at(-1)).toBe('299:29');
+    expect(large.structured?.markdown).toStartWith('a'.repeat(80_000));
+    expect(large.structured?.markdown).not.toContain('<iframe');
+    expect(large.structured?.progress?.map((p) => p.label)).toEqual(Array.from({ length: 30 }, (_, i) => `P${i}`));
+    expect(large.structured?.form?.fields.length).toBe(40);
+    expect(large.structured?.tabs?.length).toBe(30);
+    expect(large.structured?.uiHtml).toBe(`<div>${'x'.repeat(200_000)}</div>`);
 
     // Invalid slot inside sandboxed registerPanel must fail activation
     const work = makeTmpDir('gv-p3-badslot-');

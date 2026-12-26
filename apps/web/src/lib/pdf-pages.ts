@@ -129,7 +129,7 @@ export class PdfPages {
 
   private next(): void {
     if (!this.ask || this.problem !== undefined) return;
-    // Where each question needs the passkey, only what somebody pressed for is asked.
+    // Where the passkey is needed, only what somebody pressed for is asked.
     if (this.waits && !this.pressed) return;
     const count = this.read.sizes?.length;
     if (count === undefined) {
@@ -196,7 +196,10 @@ export class PdfPages {
     if (!ask || this.running.has(name)) return;
     this.running.add(name);
     const pressed = isPressedFor ? this.pressed : undefined;
-    work(pressed ?? ask).catch((err: unknown) => {
+    work(pressed ?? ask).then(() => {
+      // The passkey counts for the whole file, so the rest is asked for as well.
+      if (pressed) this.waits = false;
+    }).catch((err: unknown) => {
       // What failed because the connection ended is asked for again.
       if (this.ask !== ask) return;
       if (isPasskeyMissing(err)) {

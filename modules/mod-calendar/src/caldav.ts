@@ -1,3 +1,4 @@
+import { notEncrypted, partHasLineBreak, partsNotRead } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -16,7 +17,7 @@ import {
 import { FilesTakenOut } from './ics-files.ts';
 import { inMegabytes, MAX_CALENDAR_BYTES } from './ics-parts.ts';
 import { createIcsTimeReader } from './ics-times.ts';
-import { asSyncError, refusedSync, whyRequestFailed, type CalendarSyncError } from './sync-errors.ts';
+import { asSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed, type CalendarSyncError } from './sync-errors.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
@@ -49,13 +50,9 @@ export interface CaldavResource {
 
 const UNRESOLVED_CALDAV_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
-function assertResolvedCaldavCredential(value: string, label: string): void {
-  if (/[\r\n\0]/.test(value)) {
-    throw new Error(`CalDAV ${label} contains invalid control characters`);
-  }
-  if (UNRESOLVED_CALDAV_SECRET_REF_RE.test(value.trim())) {
-    throw new Error(`CalDAV ${label} contains an unresolved secret reference`);
-  }
+function assertResolvedCaldavCredential(value: string, part: 'username' | 'password'): void {
+  if (/[\r\n\0]/.test(value)) throw new Error(partHasLineBreak(part));
+  if (UNRESOLVED_CALDAV_SECRET_REF_RE.test(value.trim())) throw new Error(partsNotRead('this calendar', [part]));
 }
 
 function sanitizeHttpHeaderValue(raw: string | undefined): string | undefined {
@@ -347,17 +344,19 @@ export function assertSafeCaldavBaseUrl(
   rawUrl: string,
   options?: { readonly rejectPublicHttpHostname?: boolean | undefined },
 ): string {
+  const typed = URL.canParse(rawUrl.trim()) ? new URL(rawUrl.trim()) : undefined;
+  if (!typed || !/^https?:$/.test(typed.protocol) || typed.search || typed.hash) {
+    throw new Error('That is no address of a CalDAV server. Write it like https://example.com/dav/.');
+  }
+  const { username, password } = typed;
+  if (username || password) throw new Error("The address of a CalDAV server can't have a user name or password in it. Enter them on their own.");
   const normalized = assertSafeServiceBaseUrl(rawUrl, 'CalDAV URL', { preserveTrailingSlash: true });
   const parsed = new URL(normalized);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     const isPublicHost = !isRestrictedHost(host) || isCloudMetadataHost(host);
-    if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) {
-      throw new Error(
-        `Refusing to send CalDAV Basic Auth credentials over cleartext http:// to public host "${host}"; use https://`,
-      );
-    }
+    if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) throw new Error(notEncrypted('CALDAV_PASSWORD', host));
   }
   return normalized;
 }
@@ -379,11 +378,7 @@ async function resolveCaldavDestination(
     const isPrivateTarget = dest.addresses.length > 0
       ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
       : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
-    if (!isPrivateTarget) {
-      throw new Error(
-        `Refusing to send CalDAV Basic Auth credentials over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-      );
-    }
+    if (!isPrivateTarget) throw new Error(notEncrypted('CALDAV_PASSWORD', dest.url.hostname));
   }
   return dest;
 }
@@ -411,7 +406,7 @@ async function caldavRequest(
     const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...request, isPacked, isOpenEnded });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`CalDAV redirect rejected (HTTP ${resp.status})`);
+      throw movedAway('The CalDAV server', resp, 'Connect this calendar with the address it has now.', dest.url);
     }
     return resp;
   };
@@ -483,7 +478,7 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
   }, cfg);
   if (!resp.ok && resp.status !== 207) {
     await resp.body?.cancel().catch(() => {});
-    throw new Error(`CalDAV PROPFIND failed: HTTP ${resp.status}`);
+    throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
   }
   const answer = new ArrivingAnswer(resp);
   const out: CaldavCollection[] = [];
@@ -812,8 +807,7 @@ async function askForCaldavEvent(cfg: CaldavConfig, resourceUrl: string): Promis
     headers: authHeaders(cfg, { accept: 'text/calendar, */*' }),
   }, cfg);
   if (resp.ok) return resp;
-  await resp.body?.cancel().catch(() => {});
-  throw new CaldavHttpError(resp.status, `CalDAV GET failed: HTTP ${resp.status}`);
+  throw new CaldavHttpError(resp.status, (await refusedChange('The CalDAV server', resp, true)).message);
 }
 
 const etagOf = (resp: Response): string | undefined => sanitizeHttpHeaderValue(resp.headers.get('etag') ?? undefined);
@@ -873,11 +867,9 @@ export async function putCaldavEvent(
     headers,
     body: icsBody,
   }, cfg);
+  if (!resp.ok) throw await refusedChange('The CalDAV server', resp);
   const etag = etagOf(resp);
   await resp.body?.cancel().catch(() => {});
-  if (!resp.ok) {
-    throw new Error(`CalDAV PUT failed: HTTP ${resp.status}`);
-  }
   return { ok: true, ...(etag ? { etag } : {}) };
 }
 
@@ -893,11 +885,10 @@ export async function deleteCaldavEvent(
     method: 'DELETE',
     headers: authHeaders(cfg, safeIfMatch ? { 'if-match': safeIfMatch } : {}),
   }, cfg);
+  const alreadyGone = resp.status === 404 || resp.status === 410;
+  if (!resp.ok && !alreadyGone) throw await refusedChange('The CalDAV server', resp);
   await resp.body?.cancel().catch(() => {});
-  if (!resp.ok && resp.status !== 404 && resp.status !== 410) {
-    throw new Error(`CalDAV DELETE failed: HTTP ${resp.status}`);
-  }
-  return { deleted: resp.status !== 404 && resp.status !== 410 };
+  return { deleted: !alreadyGone };
 }
 
 export type RsvpStatus = 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';

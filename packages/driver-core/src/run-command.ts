@@ -1,7 +1,8 @@
 import { homedir } from 'node:os';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
-import { bytesMoved, processorTime, Progress, spawnContainedProcess, stopChildGracefully, waitsForDisk } from '@goodvibes/sandbox';
+import { bytesMoved, processorTime, Progress, spawnContainedProcess, stopChildGracefully, Unanswered, waitsForDisk } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
+import { watchReceived } from './received-bytes.ts';
 
 /** How long output may still arrive after the command has ended: something it started can hold it open. */
 const LATE_OUTPUT_MS = 1_000;
@@ -18,8 +19,12 @@ export interface CommandOptions {
   readonly stuckAfterMs?: number | undefined;
   /** Ends it when it has written nothing for this long. For one that waits for a server and says how far it is. */
   readonly silentAfterMs?: number | undefined;
+  /** Ends it when all it has done for this long is to wait for an answer. For one that fetches something and doesn't say how far it is. */
+  readonly unansweredAfterMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onLine?: ((line: string) => void) | undefined;
+  /** How much it has received over the network so far, on a system that tells. */
+  readonly onReceived?: ((bytes: number) => void) | undefined;
 }
 
 export interface CommandResult {
@@ -33,16 +38,25 @@ export interface CommandResult {
 
 export type CommandRunner = (argv: readonly string[], options: CommandOptions) => Promise<CommandResult>;
 
-/** Calls `onStuck` when a process has not got on with its work for so long. Returns how to end the watch. */
-function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () => void {
-  const progress = new Progress(stuckAfterMs);
+/** Looks at a process again and again, and calls `onOver` once there is no more sense in waiting for it. Returns how to end that. */
+function watch(pid: number, lookEveryMs: number, isOver: (processorMs: number) => boolean, onOver: () => void): () => void {
   const timer = setInterval(() => {
     void processorTime(pid).catch(() => undefined).then((used = 0) => {
-      if (progress.isStuck(used, bytesMoved(pid), () => waitsForDisk(pid))) onStuck();
+      if (isOver(used)) onOver();
     });
-  }, progress.lookEveryMs);
+  }, lookEveryMs);
   unrefTimer(timer);
   return () => clearInterval(timer);
+}
+
+function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () => void {
+  const progress = new Progress(stuckAfterMs);
+  return watch(pid, progress.lookEveryMs, (used) => progress.isStuck(used, bytesMoved(pid), () => waitsForDisk(pid)), onStuck);
+}
+
+function watchAnswers(pid: number, unansweredAfterMs: number, onUnanswered: () => void): () => void {
+  const waiting = new Unanswered(pid, unansweredAfterMs);
+  return watch(pid, waiting.lookEveryMs, (used) => waiting.isUnanswered(used), onUnanswered);
 }
 
 class Output {
@@ -103,6 +117,8 @@ export const runCommand: CommandRunner = async (argv, options) => {
   const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.timeoutMs);
   if (timer) unrefTimer(timer);
   const endWatch = options.stuckAfterMs === undefined ? undefined : watchWork(child.pid, options.stuckAfterMs, () => stop('timeout'));
+  const endWaiting = options.unansweredAfterMs === undefined ? undefined : watchAnswers(child.pid, options.unansweredAfterMs, () => stop('timeout'));
+  const endCount = options.onReceived && watchReceived(child.pid, options.onReceived);
   const silence = options.silentAfterMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.silentAfterMs);
   if (silence) unrefTimer(silence);
   const listenOn = (): void => { silence?.refresh(); };
@@ -119,6 +135,8 @@ export const runCommand: CommandRunner = async (argv, options) => {
     clearTimeout(timer);
     clearTimeout(silence);
     endWatch?.();
+    endWaiting?.();
+    endCount?.();
     options.signal?.removeEventListener('abort', cancel);
   }
 };

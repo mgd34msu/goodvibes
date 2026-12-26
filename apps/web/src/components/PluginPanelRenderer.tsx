@@ -1,14 +1,12 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
 import { lazy } from '../lib/lazy-part.ts';
-import {
-  MAX_SANDBOXED_HTML_BYTES,
-  SandboxedHtmlTooLargeError,
-  hardenSandboxedSrcDocHtml,
-} from '../lib/sandbox-html-csp.ts';
+import { hardenSandboxedSrcDocHtml } from '../lib/sandbox-html-csp.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
+import { PanelTable } from './PanelTable.tsx';
 
 const MarkdownMessage = lazy(() =>
   import('./MarkdownMessage.tsx').then((m) => ({ default: m.MarkdownMessage })),
@@ -43,11 +41,6 @@ export interface PluginPanelMetric {
   readonly label: string;
   readonly value: string;
   readonly tone?: PluginPanelMetricTone | undefined;
-}
-
-export interface PluginPanelTable {
-  readonly columns: readonly string[];
-  readonly rows: readonly (readonly string[])[];
 }
 
 export interface PluginPanelProgress {
@@ -85,7 +78,7 @@ export interface StructuredPluginPanelContent {
   readonly sections?: readonly PluginPanelSection[] | undefined;
   readonly actions?: readonly PluginPanelAction[] | undefined;
   readonly metrics?: readonly PluginPanelMetric[] | undefined;
-  readonly table?: PluginPanelTable | undefined;
+  readonly table?: PanelTablePart | undefined;
   readonly markdown?: string | undefined;
   readonly progress?: readonly PluginPanelProgress[] | undefined;
   readonly form?: PluginPanelForm | undefined;
@@ -106,6 +99,8 @@ export interface RenderedPluginPanel {
   readonly actions?: readonly PluginPanelAction[] | undefined;
   readonly hasActions?: boolean | undefined;
   readonly hasUiHtml?: boolean | undefined;
+  /** Of the plugin's style sheet, which its pages come without then. */
+  readonly styleSheetVersion?: string | undefined;
 }
 
 export interface NormalizedStructuredPluginPanel {
@@ -114,7 +109,7 @@ export interface NormalizedStructuredPluginPanel {
   readonly sections: readonly PluginPanelSection[];
   readonly actions: readonly PluginPanelAction[];
   readonly metrics: readonly PluginPanelMetric[];
-  readonly table?: PluginPanelTable | undefined;
+  readonly table?: PanelTablePart | undefined;
   readonly markdown?: string | undefined;
   readonly progress: readonly PluginPanelProgress[];
   readonly form?: PluginPanelForm | undefined;
@@ -161,6 +156,18 @@ export function buildPluginPanelHtmlUrl(
     // Reject malformed or non-HTTP(S) base URLs and fall back to relative path
   }
   return path;
+}
+
+/** Why the service refused it, in its own words. */
+function refusal(status: number, body: string): Error {
+  let why = `GoodVibes answered with error ${status}.`;
+  try {
+    const said: unknown = JSON.parse(body);
+    if (typeof said === 'object' && said !== null && 'message' in said && typeof said.message === 'string') why = said.message;
+  } catch {
+    // Not from the service itself.
+  }
+  return new Error(`The page could not be loaded: ${why}`);
 }
 
 export function extractInitialFormValues(form: PluginPanelForm): Record<string, string | boolean> {
@@ -248,25 +255,10 @@ export function extractStructuredPluginPanel(
     }
   }
 
-  let table: PluginPanelTable | undefined;
-  if (candidate.table && typeof candidate.table === 'object' && Array.isArray(candidate.table.columns)) {
-    const columns = candidate.table.columns.filter((c): c is string => typeof c === 'string');
-    if (columns.length > 0) {
-      const rows: (readonly string[])[] = [];
-      if (Array.isArray(candidate.table.rows)) {
-        for (const rawRow of candidate.table.rows) {
-          if (!Array.isArray(rawRow)) continue;
-          const cells: string[] = [];
-          for (let i = 0; i < columns.length; i += 1) {
-            const cell = rawRow[i];
-            cells.push(typeof cell === 'string' ? cell : cell == null ? '' : String(cell));
-          }
-          rows.push(cells);
-        }
-      }
-      table = { columns, rows };
-    }
-  }
+  // The service has made texts of all of it. The rows are taken as they are, so that the ones drawn already are left alone.
+  const table = Array.isArray(candidate.table?.columns) && candidate.table.columns.length > 0 && Array.isArray(candidate.table.rows)
+    ? candidate.table
+    : undefined;
 
   const markdown = typeof candidate.markdown === 'string' && candidate.markdown.trim().length > 0
     ? candidate.markdown
@@ -394,6 +386,8 @@ export interface PluginPanelRendererProps {
   /** Whether it was done, when that is known. */
   readonly onInvokeAction?: ((panelId: string, actionId: string, payload?: unknown) => Promise<boolean>) | undefined;
   readonly onRequestDangerAction?: ((req: PluginPanelDangerRequest) => void) | undefined;
+  /** Reads on in a long table. */
+  readonly onMoreRows?: (() => void) | undefined;
 }
 
 export function PluginPanelRenderer(props: PluginPanelRendererProps) {
@@ -405,6 +399,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     invokingActionId = null,
     onInvokeAction,
     onRequestDangerAction,
+    onMoreRows,
   } = props;
 
   const structured = useMemo(() => extractStructuredPluginPanel(panel), [panel]);
@@ -426,7 +421,9 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const [authHtmlLoading, setAuthHtmlLoading] = useState(false);
   const [authHtmlError, setAuthHtmlError] = useState<string | null>(null);
   /** The page in the frame as the plugin gave it. The same one again leaves the frame alone, with what is typed there. */
-  const shownHtml = useRef<{ readonly raw: string; readonly remade: number } | null>(null);
+  const shownHtml = useRef<{ readonly raw: string; readonly styleSheet: string | undefined; readonly remade: number } | null>(null);
+  /** The style sheet it was fetched with, for the next page of the same plugin. */
+  const keptSheet = useRef<{ readonly address: string; readonly text: string } | null>(null);
 
   const isRelayTransport = Boolean(
     client && (
@@ -444,14 +441,16 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlError(null);
   });
 
-  const showHtml = (raw: string): void => {
-    if (shownHtml.current?.raw === raw && shownHtml.current.remade === remade) return;
+  const showHtml = (raw: string, styleSheet: string | undefined): void => {
+    const shown = shownHtml.current;
+    if (shown?.raw === raw && shown.styleSheet === styleSheet && shown.remade === remade) return;
     const doc = hardenSandboxedSrcDocHtml(raw, {
       allowForms: false,
       allowInlineScripts: true,
       navigationRevokeToken: createNavigationRevokeToken(),
+      styleSheet,
     });
-    shownHtml.current = { raw, remade };
+    shownHtml.current = { raw, styleSheet, remade };
     setAuthHtmlDoc(doc);
   };
 
@@ -468,49 +467,44 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlLoading(true);
     setAuthHtmlError(null);
 
-    const loadHtml = async (): Promise<void> => {
-      try {
-        const panelPath = buildPluginPanelHtmlUrl(undefined, panel.pluginId, panel.id);
-        if (isRelayTransport) {
-          const tunnel = client.getRelayTunnel?.();
-          if (!tunnel || !tunnel.isConnected) {
-            throw new NotReachedError();
-          }
-          const resp = await tunnel.request({
-            method: 'GET',
-            path: panelPath,
-            headers: activeBearerToken ? { authorization: `Bearer ${activeBearerToken}` } : {},
-          });
-          if (!hostGuard.isCurrent(req)) return;
-          if (resp.status < 200 || resp.status >= 300) {
-            throw new Error(`The page could not be loaded (HTTP ${resp.status})`);
-          }
-          if (resp.body.byteLength > MAX_SANDBOXED_HTML_BYTES) {
-            throw new SandboxedHtmlTooLargeError(resp.body.byteLength, MAX_SANDBOXED_HTML_BYTES);
-          }
-          showHtml(new TextDecoder('utf-8', { fatal: false }).decode(resp.body));
-          return;
-        }
-        const targetUrl = buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id);
-        const resp = await fromService(fetch(targetUrl, {
+    const fetchText = async (address: string): Promise<string> => {
+      if (!isRelayTransport) {
+        const resp = await fromService(fetch(address, {
           method: 'GET',
           headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
           ...(abort ? { signal: abort.signal } : {}),
         }), abort?.signal);
-        if (!hostGuard.isCurrent(req)) return;
-        if (!resp.ok) {
-          throw new Error(`The page could not be loaded (HTTP ${resp.status})`);
-        }
-        const contentLenHeader = resp.headers?.get?.('content-length');
-        if (contentLenHeader) {
-          const declaredLen = Number.parseInt(contentLenHeader, 10);
-          if (Number.isFinite(declaredLen) && declaredLen > MAX_SANDBOXED_HTML_BYTES) {
-            throw new SandboxedHtmlTooLargeError(declaredLen, MAX_SANDBOXED_HTML_BYTES);
-          }
-        }
-        const rawHtml = await resp.text();
+        const text = await fromService(resp.text(), abort?.signal);
+        if (!resp.ok) throw refusal(resp.status, text);
+        return text;
+      }
+      const tunnel = client.getRelayTunnel?.();
+      if (!tunnel || !tunnel.isConnected) throw new NotReachedError();
+      const resp = await tunnel.request({
+        method: 'GET',
+        path: address,
+        headers: activeBearerToken ? { authorization: `Bearer ${activeBearerToken}` } : {},
+      });
+      const text = new TextDecoder('utf-8', { fatal: false }).decode(resp.body);
+      if (resp.status < 200 || resp.status >= 300) throw refusal(resp.status, text);
+      return text;
+    };
+
+    const loadHtml = async (): Promise<void> => {
+      try {
+        const address = buildPluginPanelHtmlUrl(isRelayTransport ? undefined : httpBaseUrl, panel.pluginId, panel.id);
+        const { styleSheetVersion } = panel;
+        const sheetAddress = styleSheetVersion === undefined
+          ? undefined
+          : `${address}?part=style-sheet&version=${encodeURIComponent(styleSheetVersion)}`;
+        const fetchSheet = async (from: string): Promise<string> => (keptSheet.current?.address === from ? keptSheet.current.text : fetchText(from));
+        const [rawHtml, styleSheet] = await Promise.all([
+          fetchText(sheetAddress === undefined ? address : `${address}?part=page`),
+          sheetAddress === undefined ? undefined : fetchSheet(sheetAddress),
+        ]);
         if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
-        showHtml(rawHtml);
+        keptSheet.current = sheetAddress === undefined || styleSheet === undefined ? null : { address: sheetAddress, text: styleSheet };
+        showHtml(rawHtml, styleSheet);
       } catch (err) {
         if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
         setAuthHtmlError(err instanceof Error ? err.message : String(err));
@@ -681,46 +675,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
               </div>
             )}
 
-            {structured.table && (
-              <div style={{ overflowX: 'auto' }} data-plugin-panel-table="true">
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                  <thead>
-                    <tr>
-                      {structured.table.columns.map((col, ci) => (
-                        <th
-                          key={`col-${ci}`}
-                          style={{
-                            textAlign: 'left',
-                            padding: '6px 8px',
-                            borderBottom: '1px solid var(--line)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {col}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {structured.table.rows.map((row, ri) => (
-                      <tr key={`row-${ri}`}>
-                        {row.map((cell, ci) => (
-                          <td
-                            key={`cell-${ri}-${ci}`}
-                            style={{
-                              padding: '5px 8px',
-                              borderBottom: '1px solid var(--border-subtle, rgba(255,255,255,0.06))',
-                            }}
-                          >
-                            {cell}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            {structured.table && <PanelTable table={structured.table} onMoreRows={onMoreRows} />}
 
             {structured.sections.map((sec, idx) => (
               <div

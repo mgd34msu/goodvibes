@@ -32,20 +32,62 @@ export function embeddingSpaceKey(provider: Pick<EmbeddingProvider, 'id' | 'mode
   return `${provider.id}:${provider.model}:${provider.dimensions}`;
 }
 
-function fnv1a32(str: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < str.length; i += 1) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
+const UNDERSCORE = 0x5f;
+const isCapital = (code: number): boolean => code >= 0x41 && code <= 0x5a;
+const isSmallOrDigit = (code: number): boolean => (code >= 0x61 && code <= 0x7a) || (code >= 0x30 && code <= 0x39);
+
+/** FNV-1a of a part of a text in small letters, going on from the hash of what stands before it. */
+function hashOn(before: number, text: string, from: number, to: number): number {
+  let hash = before;
+  for (let i = from; i < to; i += 1) {
+    const code = text.charCodeAt(i);
+    hash = Math.imul(hash ^ (isCapital(code) ? code + 0x20 : code), 0x01000193);
   }
-  return h >>> 0;
+  return hash;
 }
 
-function addHashedFeature(vec: number[], feature: string, weight: number): void {
-  const h = fnv1a32(feature);
-  const idx = h % vec.length;
-  const sign = (h & 0x8000_0000) === 0 ? 1 : -1;
-  vec[idx] = (vec[idx] ?? 0) + sign * weight;
+/** Each kind of feature is hashed with its own letter before it. */
+const kindOf = (letter: string): number => hashOn(0x811c9dc5, `${letter}:`, 0, 2);
+const [TOKEN, PART, TRIGRAM, BIGRAM] = [kindOf('t'), kindOf('p'), kindOf('g'), kindOf('b')];
+
+/** Makes no strings on the way: an index has the vectors of a million pieces. */
+function hashedVector(text: string): number[] {
+  const sums = new Float64Array(CODE_VECTOR_DIMS);
+  const add = (hash: number, weight: number): void => {
+    const place = (hash >>> 0) % CODE_VECTOR_DIMS;
+    sums[place] = (sums[place] ?? 0) + (hash >= 0 ? weight : -weight);
+  };
+  const [starts, ends]: [number[], number[]] = [[], []];
+  for (let at = 0; at < text.length; at += 1) {
+    const from = at;
+    // Where the present part of a name like `runBackup` or `run_backup` begins.
+    let part = at;
+    let before = 0;
+    const endPart = (): void => { if (at - part > 1) add(hashOn(PART, text, part, at), 0.8); };
+    let end = at;
+    for (let code = text.charCodeAt(end); isCapital(code) || isSmallOrDigit(code) || code === UNDERSCORE; code = text.charCodeAt(end)) end += 1;
+    if (end === from) continue;
+    add(hashOn(TOKEN, text, from, end), 1.2);
+    for (; at < end; at += 1) {
+      const code = text.charCodeAt(at);
+      if (code === UNDERSCORE) {
+        endPart();
+        part = at + 1;
+      } else if (isCapital(code) && isSmallOrDigit(before)) {
+        endPart();
+        part = at;
+      }
+      before = code;
+    }
+    endPart();
+    for (let i = from; i + 3 <= Math.min(end, from + 32); i += 1) add(hashOn(TRIGRAM, text, i, i + 3), 0.35);
+    starts.push(from);
+    ends.push(end);
+  }
+  for (let i = 1; i < starts.length; i += 1) {
+    add(hashOn(hashOn(hashOn(BIGRAM, text, starts[i - 1]!, ends[i - 1]!), '_', 0, 1), text, starts[i]!, ends[i]!), 0.9);
+  }
+  return normalizeVector(sums, CODE_VECTOR_DIMS);
 }
 
 /**
@@ -62,34 +104,7 @@ export const HASHED_EMBEDDING_PROVIDER: EmbeddingProvider = {
     const vectors: Array<readonly number[]> = [];
     for (const text of texts) {
       if (pace.isDue()) await pace.rest();
-      const vec = new Array<number>(CODE_VECTOR_DIMS).fill(0);
-      const rawTokens = text.split(/[^A-Za-z0-9_]+/).filter((t) => t.length > 0);
-      const normTokens: string[] = [];
-      for (const tok of rawTokens) {
-        const lower = tok.toLowerCase();
-        normTokens.push(lower);
-        addHashedFeature(vec, `t:${lower}`, 1.2);
-        // CamelCase / snake_case sub-parts
-        const parts = tok
-          .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-          .toLowerCase()
-          .split('_')
-          .filter((p) => p.length > 1);
-        for (const part of parts) {
-          addHashedFeature(vec, `p:${part}`, 0.8);
-        }
-        // Character trigrams
-        if (lower.length >= 3) {
-          const capped = lower.slice(0, 32);
-          for (let i = 0; i <= capped.length - 3; i += 1) {
-            addHashedFeature(vec, `g:${capped.slice(i, i + 3)}`, 0.35);
-          }
-        }
-      }
-      for (let i = 0; i < normTokens.length - 1; i += 1) {
-        addHashedFeature(vec, `b:${normTokens[i]}_${normTokens[i + 1]}`, 0.9);
-      }
-      vectors.push(normalizeVector(vec, CODE_VECTOR_DIMS));
+      vectors.push(hashedVector(text));
     }
     return vectors;
   },

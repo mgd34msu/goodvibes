@@ -50,6 +50,9 @@ pub struct ShownHost {
     #[serde(default)]
     pub route_tier: String,
     pub is_connected: bool,
+    /// The page or the chat that is open, as in the address of the page: `session/<id>`, `settings`.
+    #[serde(default)]
+    pub shows: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

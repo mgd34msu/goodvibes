@@ -3,7 +3,9 @@ import { resolve } from 'node:path';
 import { type ForgeRepository, isBranchName } from '@goodvibes/contracts';
 import { walkShellCommand, type ShellWord } from '@goodvibes/policy';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
-import { findRemoteRepository, findRepository, listAllGit, listRemotes, nameText, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import {
+  findRemoteRepository, findRepository, type ForgeAddresses, listAllGit, listRemotes, nameText, serverAddress, type VcsContainmentOptions,
+} from '@goodvibes/vcs-git';
 
 export interface DetectedCiPush {
   readonly kind: 'push' | 'pr';
@@ -96,7 +98,7 @@ function afterGitOptions(words: readonly string[], cwd: string): { readonly fold
 }
 
 /** The pushes and new pull requests that the text of a command shows, and where it works. */
-export function readCommand(command: string, cwd: string): ShownInCommand {
+export function readCommand(command: string, cwd: string, setUp: ForgeAddresses = {}): ShownInCommand {
   const start = resolve(cwd);
   const pushes: DetectedCiPush[] = [];
   const folders = new Set<string>();
@@ -114,11 +116,11 @@ export function readCommand(command: string, cwd: string): ShownInCommand {
       isHarmless = GIT_PUSHES_NOTHING.has(subcommand);
       if (subcommand === 'push') {
         isToPush = true;
-        found = readPushArguments(rest);
+        found = readPushArguments(rest, setUp);
       }
     } else if (program === 'gh' && words[0]?.value === 'pr' && /^(?:create|new)$/.test(words[1]?.value ?? '')) {
       isToPush = true;
-      found = readPullRequestArguments(words.slice(2).map(literal));
+      found = readPullRequestArguments(words.slice(2).map(literal), setUp);
     }
     canPush ||= !isHarmless;
     if (folder === undefined) continue;
@@ -130,7 +132,7 @@ export function readCommand(command: string, cwd: string): ShownInCommand {
 }
 
 /** The branches that `git push` sends with these words. None for one that only tries it, that deletes, or that sends tags. */
-export function readPushArguments(words: readonly string[]): readonly DetectedCiPush[] {
+export function readPushArguments(words: readonly string[], setUp: ForgeAddresses = {}): readonly DetectedCiPush[] {
   const named: string[] = [];
   let repository: string | undefined;
   let hasTags = false;
@@ -155,11 +157,11 @@ export function readPushArguments(words: readonly string[]): readonly DetectedCi
   }
   // The first word goes before what `--repo` says.
   const [target = repository, ...refspecs] = named;
-  const slug = target === undefined ? undefined : atGitHub(findRepository(target));
-  if (target !== undefined && !slug && (!SAFE_REMOTE_NAME.test(target) || target === '.' || target === '..')) return [];
+  const remoteUrl = target === undefined ? undefined : atGitHub(findRepository(target, setUp))?.address;
+  if (target !== undefined && !remoteUrl && (!SAFE_REMOTE_NAME.test(target) || target === '.' || target === '..')) return [];
   const push: DetectedCiPush = {
     kind: 'push',
-    ...(slug ? { remoteUrl: `https://github.com/${slug.owner}/${slug.repo}` } : target === undefined ? {} : { remote: target }),
+    ...(remoteUrl ? { remoteUrl } : target === undefined ? {} : { remote: target }),
   };
   if (refspecs.length === 0) return hasTags ? [] : [push];
   const branches = new Set<string | undefined>();
@@ -184,7 +186,7 @@ function branchOf(refspec: string): { readonly branch?: string | undefined } | u
   return !name.startsWith('refs/') && isWatchedRef(name) ? { branch: name } : undefined;
 }
 
-function readPullRequestArguments(words: readonly string[]): readonly DetectedCiPush[] {
+function readPullRequestArguments(words: readonly string[], setUp: ForgeAddresses): readonly DetectedCiPush[] {
   let push: DetectedCiPush = { kind: 'pr' };
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i] ?? '';
@@ -194,8 +196,8 @@ function readPullRequestArguments(words: readonly string[]): readonly DetectedCi
     if (given === undefined) i += 1;
     const value = given ?? words[i] ?? '';
     if (name === '--repo' || name === '-R') {
-      const remoteUrl = parseGhRepoFlagToRemoteUrl(value);
-      if (remoteUrl === null) return [];
+      const remoteUrl = addressOfNamed(value.trim(), setUp);
+      if (remoteUrl === undefined) return [];
       push = { ...push, remoteUrl };
     } else if (name === '--head' || name === '-H') {
       const head = branchOf(value);
@@ -207,17 +209,18 @@ function readPullRequestArguments(words: readonly string[]): readonly DetectedCi
 }
 
 /** `--repo` also takes the name without an address, with or without the server in front of it. */
-function parseGhRepoFlagToRemoteUrl(raw: string): string | null {
-  const named = raw.trim();
-  const slug = atGitHub(findRepository(named)) ?? atGitHub(findRepository(`https://github.com/${named.replace(/^github\.com\//i, '')}`));
-  return slug ? `https://github.com/${slug.owner}/${slug.repo}` : null;
+function addressOfNamed(named: string, setUp: ForgeAddresses): string | undefined {
+  return [named, `https://${named}`, `${serverAddress('github', setUp)}/${named}`]
+    .map((address) => atGitHub(findRepository(address, setUp))?.address)
+    .find((address) => address !== undefined);
 }
 
-/** The names of a repository at GitHub, where the checks are asked. Undefined for one that is elsewhere. */
-function atGitHub(repository: ForgeRepository | undefined): { readonly owner: string; readonly repo: string } | undefined {
+/** A repository at the GitHub where the checks are asked. Undefined for one that is elsewhere. */
+function atGitHub(repository: ForgeRepository | undefined): { readonly owner: string; readonly repo: string; readonly address: string } | undefined {
   if (repository?.forge !== 'github' || !repository.isSetUp) return undefined;
-  const { owner, repo } = repository;
-  return owner.length <= MAX_CI_WATCH_SLUG_LEN && repo.length <= MAX_CI_WATCH_SLUG_LEN ? { owner, repo } : undefined;
+  const { server, owner, repo } = repository;
+  if (owner.length > MAX_CI_WATCH_SLUG_LEN || repo.length > MAX_CI_WATCH_SLUG_LEN) return undefined;
+  return { owner, repo, address: `${server}/${owner}/${repo}` };
 }
 
 /** Whether a remote address leads to this repository, on whichever forge. */
@@ -261,6 +264,7 @@ export async function resolveGitPushTarget(
   cwd: string,
   { kind, remote, remoteUrl, branch, dir }: DetectedCiPush,
   c?: VcsContainmentOptions,
+  setUp: ForgeAddresses = {},
 ): Promise<ResolvedGitPushTarget | null> {
   if (branch === undefined || !isWatchedRef(branch)) return null;
   let repoDir: string;
@@ -270,6 +274,6 @@ export async function resolveGitPushTarget(
     return null;
   }
   const [address] = remoteUrl !== undefined ? [remoteUrl] : remote === undefined ? [] : await askGit(repoDir, ['remote', 'get-url', '--push', '--', remote], c);
-  const slug = address === undefined ? undefined : atGitHub(await findRemoteRepository(address, {}, c));
-  return slug ? { ...slug, ref: branch, kind, repoDir } : null;
+  const at = address === undefined ? undefined : atGitHub(await findRemoteRepository(address, setUp, c));
+  return at ? { owner: at.owner, repo: at.repo, ref: branch, kind, repoDir } : null;
 }

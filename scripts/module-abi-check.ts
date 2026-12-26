@@ -1,7 +1,7 @@
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { temporaryFolder } from './temporary-folder.ts';
 
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
 const CREATE_TABLE_KEYWORD_RE = /\bCREATE\s+(?:VIRTUAL\s+)?TABLE\b/i;
@@ -277,8 +277,10 @@ function checkOptInCatalog(repoRoot: string): string[] {
 }
 
 async function runLazyDdlBootProof(): Promise<string[]> {
-  const dataDir = mkdtempSync(join(tmpdir(), 'gv-module-abi-check-'));
+  const dataDir = temporaryFolder('gv-module-abi-check-');
   let daemon: Awaited<ReturnType<typeof import('../apps/daemon/src/server.ts').startDaemon>> | undefined;
+  // No provider is asked for its models.
+  process.env['GOODVIBES_TEST_ISOLATED'] = '1';
   try {
     const { startDaemon } = await import('../apps/daemon/src/server.ts');
     daemon = await startDaemon({
@@ -302,14 +304,7 @@ async function runLazyDdlBootProof(): Promise<string[]> {
     }
     return [];
   } finally {
-    if (daemon) {
-      await daemon.stop();
-    }
-    try {
-      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    } catch {
-      // Windows may keep SQLite WAL handles briefly open after stop
-    }
+    await daemon?.stop();
   }
 }
 

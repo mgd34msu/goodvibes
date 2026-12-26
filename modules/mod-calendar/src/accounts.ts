@@ -1,10 +1,11 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { PageTrail } from '@goodvibes/contracts';
+import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlaces } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafePublicHttpsUrl,
+  isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
@@ -15,7 +16,7 @@ import {
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
-import { asSyncError, CalendarSyncError, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
 
@@ -26,10 +27,12 @@ const FEED_COUNTED_BYTES = 4 * MAX_CALENDAR_BYTES;
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
-export interface CalendarSecretStorePort {
+export interface CalendarSecretStorePort extends KeyPlaces {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
-  set(key: string, value: string): void;
+  /** Also of one whose value can't be read from where it is kept. */
+  has?(key: string): boolean;
+  set(key: string, value: string, isFor?: string): void;
   delete(key: string): boolean;
 }
 
@@ -167,6 +170,18 @@ function graphAddress(raw: string): string {
 
 const GRAPH_PAGE_SIZE = 250;
 
+/** What was typed as the address of a feed. Links that calendars offer often begin with webcal:// and lead to the same file. */
+function feedAddress(typed: string): string {
+  if (/[\r\n\0]/.test(typed.trim())) throw new Error(partHasLineBreak('address'));
+  const address = typed.trim().replace(/^webcals?:\/\//i, 'https://');
+  if (!URL.canParse(address)) throw new Error('That is no address of a feed. Write it like https://example.com/team.ics.');
+  const { protocol, username, password, hostname } = new URL(address);
+  if (protocol !== 'https:') throw new Error('A feed is read only over an encrypted connection. Use an address with https://.');
+  if (username || password) throw new Error("The address of a feed can't have a user name or password in it.");
+  if (isRestrictedHost(hostname)) throw new Error(`Only feeds on the internet can be followed, and ${hostname} is not there.`);
+  return assertSafePublicHttpsUrl(address).toString();
+}
+
 export function maskSubscriptionUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
@@ -296,6 +311,14 @@ export function assertSafeCalendarPathSegment(raw: string, label: string): strin
   return raw.trim();
 }
 
+/**
+ * Where the sign-in of an account is sent. It is stored with it, for the account itself is stored elsewhere: when the
+ * service ends between the two, the new password stands there with the former server, and is not sent to that one.
+ */
+function destinationOf({ provider, caldavUrl, tokenEndpoint, tenantId }: CalendarAccountRecord): string {
+  return JSON.stringify([provider, normalizeUrlOrigin(caldavUrl), tokenEndpoint, tenantId?.trim()]);
+}
+
 function assertExactPathname(url: string, expectedPathname: string, label: string): string {
   const parsed = new URL(url);
   if (parsed.pathname !== expectedPathname) {
@@ -352,6 +375,7 @@ export class CalendarAccountRegistry {
         last_synced_at INTEGER
       );
     `);
+    this.secretStore?.noteFor?.(Object.fromEntries(this.listAccounts().map((account) => [`calendar.account.${account.id}`, destinationOf(account)])));
   }
 
   registerAccount(given: {
@@ -392,7 +416,6 @@ export class CalendarAccountRegistry {
 
     if (input.credentials) {
       CalendarAccountRegistry.assertSafeCredentialsInput(
-        id,
         input.provider,
         input.credentials,
         validatedTokenEndpoint !== null,
@@ -415,6 +438,7 @@ export class CalendarAccountRegistry {
 
     const now = Date.now();
     const formerKeys = this.secretStore?.get(`calendar.account.${id}`);
+    const formerPlace = this.secretStore?.savedFor?.(`calendar.account.${id}`);
     let hasNewKeys = false;
     const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
@@ -443,7 +467,7 @@ export class CalendarAccountRegistry {
         now,
       );
       if (input.credentials) {
-        this.secretStore!.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
+        this.storeCredentials(id, input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -454,7 +478,7 @@ export class CalendarAccountRegistry {
       } catch { /* ignore rollback cleanup error */ }
       try {
         // The calendar keeps its former server, so the new password must not be sent there.
-        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys);
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys, formerPlace);
         else if (hasNewKeys) this.secretStore!.delete(`calendar.account.${id}`);
       } catch { /* what went wrong first is told */ }
       throw err;
@@ -517,7 +541,6 @@ export class CalendarAccountRegistry {
   private static readonly AUTH_PREFIXED_OP_REF_RE = /^([A-Za-z][A-Za-z0-9._-]*\s+)(op:\/\/.*)$/i;
 
   private static assertSafeCredentialsInput(
-    accountId: string,
     provider: CalendarAccountProvider,
     credentials: CalendarAccountCredentials,
     hasCustomTokenEndpoint: boolean,
@@ -533,30 +556,15 @@ export class CalendarAccountRegistry {
     for (const [name, raw] of fields) {
       if (raw === undefined) continue;
       if (/[\r\n\0]/.test(raw)) {
-        throw new Error(`Refused registering calendar account "${accountId}": credential field "${name}" contains invalid control characters.`);
+        throw new Error(partHasLineBreak(name));
       }
       const trimmed = raw.trim();
-      if (!trimmed) continue;
-      if (CalendarAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
-        throw new Error(
-          `Refused registering calendar account "${accountId}": credential field "${name}" must not reference internal vault or local URIs (secret://, goodvibes://, env:, file:).`,
-        );
-      }
-      if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmed)) {
-        const isOpRef =
-          CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)
-          || CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed);
-        if (!isOpRef) {
-          throw new Error(
-            `Refused registering calendar account "${accountId}": credential field "${name}" contains an unsupported secret reference URI.`,
-          );
-        }
-        if (provider === 'caldav' || hasCustomTokenEndpoint) {
-          throw new Error(
-            `Refused registering calendar account "${accountId}": external secret references in "${name}" are not permitted for CalDAV or custom tokenEndpoint accounts.`,
-          );
-        }
-      }
+      if (!trimmed || !CalendarAccountRegistry.isUnresolvedSecretRef(trimmed)) continue;
+      // Only 1Password is asked, and only for a sign-in at Google or Microsoft: any other server gets what is typed.
+      const canBeInOnePassword = provider !== 'caldav' && !hasCustomTokenEndpoint;
+      const isInOnePassword = !CalendarAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)
+        && (CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed) || CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed));
+      if (!canBeInOnePassword || !isInOnePassword) throw new Error(onlySaysWhere(name, canBeInOnePassword));
     }
   }
 
@@ -569,9 +577,20 @@ export class CalendarAccountRegistry {
       : CalendarAccountRegistry.UNRESOLVED_SECRET_REF_RE.test(trimmed);
   }
 
+  private storeCredentials(id: string, credentials: CalendarAccountCredentials): void {
+    const account = this.getAccount(id);
+    this.secretStore?.set(`calendar.account.${id}`, JSON.stringify(credentials), account ? destinationOf(account) : undefined);
+  }
+
+  private isForAccount(id: string): boolean {
+    const savedFor = this.secretStore?.savedFor?.(`calendar.account.${id}`);
+    const account = savedFor === undefined ? undefined : this.getAccount(id);
+    return !account || savedFor === destinationOf(account);
+  }
+
   private readRawCredentials(id: string): CalendarAccountCredentials | null {
     const raw = this.secretStore?.get(`calendar.account.${id}`);
-    if (!raw) return null;
+    if (!raw || !this.isForAccount(id)) return null;
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -585,6 +604,9 @@ export class CalendarAccountRegistry {
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
     if (!raw) return null;
+    if (!this.isForAccount(id)) {
+      throw new CalendarSyncError('refused', 'The sign-in of this calendar was saved for another server. Connect the calendar again to enter it.');
+    }
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -711,21 +733,11 @@ export class CalendarAccountRegistry {
     return acc;
   }
 
-  private static validateRefreshedOAuthToken(raw: unknown, fieldName: string, accountId: string): string {
-    if (typeof raw !== 'string') {
-      throw new Error(`Calendar OAuth refresh returned non-string ${fieldName} for account "${accountId}"`);
-    }
-    if (/[\r\n\0]/.test(raw)) {
-      throw new Error(`Calendar OAuth refresh returned ${fieldName} with invalid control characters for account "${accountId}"`);
-    }
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      throw new Error(`Calendar OAuth refresh returned empty ${fieldName} for account "${accountId}"`);
-    }
-    if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmed)) {
-      throw new Error(`Calendar OAuth refresh returned ${fieldName} containing an unresolved secret reference for account "${accountId}"`);
-    }
-    return trimmed;
+  /** A token as it was sent, or nothing where it can't be one. */
+  private static usableToken(raw: unknown): string | undefined {
+    if (typeof raw !== 'string' || /[\r\n\0]/.test(raw)) return undefined;
+    const token = raw.trim();
+    return token && !CalendarAccountRegistry.isUnresolvedSecretRef(token) ? token : undefined;
   }
 
   private assertNotDisposed(): void {
@@ -745,7 +757,7 @@ export class CalendarAccountRegistry {
     }
     const { creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
     if (unresolvedFields.includes('accessToken')) {
-      throw new Error(`Refused OAuth token use for calendar account "${accountId}": unresolved secret reference for accessToken.`);
+      throw new Error(partsNotRead('this calendar', ['accessToken']));
     }
     const { accessToken, expiresAt } = creds;
     const canRenew = Boolean(creds.refreshToken && creds.clientId);
@@ -827,7 +839,8 @@ export class CalendarAccountRegistry {
       // 304 says that a feed has not changed.
       if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+        // The address of a feed can be a secret, and the new one as well.
+        throw movedAway('The server', resp, 'Look for the new one where you got this one.');
       }
       return resp;
     }
@@ -870,11 +883,7 @@ export class CalendarAccountRegistry {
     const refreshUnresolved = unresolvedFields.filter((f) =>
       f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
     );
-    if (refreshUnresolved.length > 0) {
-      throw new Error(
-        `Refused OAuth token refresh for calendar account "${accountId}": unresolved secret reference(s) for ${refreshUnresolved.join(', ')}.`,
-      );
-    }
+    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this calendar', refreshUnresolved));
     if (!creds.refreshToken || !creds.clientId) {
       throw new CalendarSyncError('refused', `The access token of ${SIGN_IN_AT[provider]} for this calendar has run out. ${CONNECT_WITH_TOKENS}`);
     }
@@ -914,37 +923,16 @@ export class CalendarAccountRegistry {
     }
     const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh');
     this.assertNotDisposed();
-    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
-      throw new Error(`Calendar OAuth refresh returned invalid payload for account "${accountId}"`);
-    }
-    const payload = rawPayload as {
+    const payload = (rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) as {
       access_token?: unknown;
       refresh_token?: unknown;
       expires_in?: unknown;
     };
-    if (payload.access_token === undefined || payload.access_token === null) {
-      throw new Error('Calendar OAuth refresh returned no access_token');
-    }
-    const validatedAccessToken = CalendarAccountRegistry.validateRefreshedOAuthToken(
-      payload.access_token,
-      'access_token',
-      accountId,
-    );
-    let validatedRefreshToken: string | undefined;
-    if (payload.refresh_token !== undefined && payload.refresh_token !== null) {
-      if (typeof payload.refresh_token !== 'string') {
-        throw new Error(`Calendar OAuth refresh returned non-string refresh_token for account "${accountId}"`);
-      }
-      if (/[\r\n\0]/.test(payload.refresh_token)) {
-        throw new Error(`Calendar OAuth refresh returned refresh_token with invalid control characters for account "${accountId}"`);
-      }
-      const trimmedRefresh = payload.refresh_token.trim();
-      if (trimmedRefresh) {
-        if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmedRefresh)) {
-          throw new Error(`Calendar OAuth refresh returned refresh_token containing an unresolved secret reference for account "${accountId}"`);
-        }
-        validatedRefreshToken = trimmedRefresh;
-      }
+    const validatedAccessToken = CalendarAccountRegistry.usableToken(payload.access_token);
+    const validatedRefreshToken = CalendarAccountRegistry.usableToken(payload.refresh_token);
+    const sendsNoRefreshToken = String(payload.refresh_token ?? '').trim() === '';
+    if (!validatedAccessToken || (!validatedRefreshToken && !sendsNoRefreshToken)) {
+      throw new CalendarSyncError('other', `${SIGN_IN_AT[provider]} sent no token that can be used when the sign-in of this calendar was renewed.`);
     }
     const rawExpiresIn = typeof payload.expires_in === 'number'
       ? payload.expires_in
@@ -982,7 +970,7 @@ export class CalendarAccountRegistry {
       ...(nextClientSecret !== undefined ? { clientSecret: nextClientSecret } : {}),
       expiresAt: nowMs + expiresInSec * 1000,
     };
-    this.secretStore?.set(`calendar.account.${accountId}`, JSON.stringify(updated));
+    this.storeCredentials(accountId, updated);
     return updated.accessToken!;
   }
 
@@ -1017,10 +1005,8 @@ export class CalendarAccountRegistry {
     );
     const getResp = await request(eventUrl, { headers: { accept: 'application/json' } });
     this.assertNotDisposed();
-    if (!getResp.ok) {
-      await getResp.body?.cancel().catch(() => {});
-      throw new Error(`Google Calendar pre-RSVP fetch failed (HTTP ${getResp.status}); refusing PATCH to avoid overwriting existing attendees`);
-    }
+    // Without the others that are invited, the answer would take them away.
+    if (!getResp.ok) throw await refusedChange('Google', getResp, true);
     const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google Calendar event')) as {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
@@ -1046,9 +1032,9 @@ export class CalendarAccountRegistry {
       },
       body: JSON.stringify({ attendees: existingAttendees }),
     });
+    if (!resp.ok) throw await refusedChange('Google', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok) throw new Error(`Google Calendar RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
@@ -1066,10 +1052,10 @@ export class CalendarAccountRegistry {
       'Google Calendar delete URL',
     );
     const resp = await request(deleteUrl, { method: 'DELETE' });
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw await refusedChange('Google', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    const alreadyGone = resp.status === 404 || resp.status === 410;
-    if (!resp.ok && !alreadyGone) throw new Error(`Google Calendar delete failed: HTTP ${resp.status}`);
     return { deleted: !alreadyGone };
   }
 
@@ -1273,9 +1259,9 @@ export class CalendarAccountRegistry {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sendResponse: true }),
     });
+    if (!resp.ok) throw await refusedChange('Microsoft', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok) throw new Error(`Microsoft Graph RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
@@ -1291,10 +1277,10 @@ export class CalendarAccountRegistry {
       'Microsoft Graph delete URL',
     );
     const resp = await request(deleteUrl, { method: 'DELETE' });
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw await refusedChange('Microsoft', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    const alreadyGone = resp.status === 404 || resp.status === 410;
-    if (!resp.ok && !alreadyGone) throw new Error(`Microsoft Graph delete failed: HTTP ${resp.status}`);
     return { deleted: !alreadyGone };
   }
 
@@ -1305,10 +1291,7 @@ export class CalendarAccountRegistry {
     if (!this.secretStore) {
       throw new Error('Encrypted secret store is not configured; refusing to drop calendar subscription URL.');
     }
-    if (/[\r\n\0]/.test(input.url)) {
-      throw new Error('Invalid calendar subscription URL: control characters are not allowed');
-    }
-    const normalizedUrl = assertSafePublicHttpsUrl(input.url).toString();
+    const normalizedUrl = feedAddress(input.url);
     const id = `csub_${randomUUID().slice(0, 10)}`;
     const maskedUrl = maskSubscriptionUrl(normalizedUrl);
     const calendarId = input.calendarId?.trim() || `sub_${id}`;
@@ -1416,11 +1399,8 @@ export class CalendarAccountRegistry {
       return this.secretStore?.get(k);
     };
     const rawCandidate = (await readSubRaw(primaryKey)) ?? (await readSubRaw(legacyKey));
-    if (!rawCandidate) throw new Error(`Subscription URL not available in secret store for "${subscriptionId}"`);
     const rawUrl = await this.resolveCredentialFieldAsync(rawCandidate, true, false);
-    if (!rawUrl) {
-      throw new Error(`Subscription URL for "${subscriptionId}" contains an unresolved secret reference`);
-    }
+    if (!rawUrl) throw new Error(`The address of "${sub.label}" can't be read any more. Follow this calendar again with its address.`);
     this.assertNotDisposed();
     const stalled = new AbortController();
     const patience = setTimeout(() => stalled.abort(), FEED_SILENCE_MS);

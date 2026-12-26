@@ -47,6 +47,10 @@ fn arriving() -> MutexGuard<'static, Option<AllArriving>> {
     ARRIVING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub(crate) fn is_a_file_arriving() -> bool {
+    arriving().as_ref().is_some_and(|all| !all.files.is_empty())
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct SavedPiece {
     /// Goes with the next piece of the same file.

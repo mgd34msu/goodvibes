@@ -25,7 +25,6 @@ import {
   LOCAL_BOOTSTRAP_META_NAME,
   type HttpRequestContext,
 } from './http/loopback-uid.ts';
-import { heldForSlowClient } from './http/held-answer.ts';
 import { createPreviewRouteHandlers, PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
@@ -33,6 +32,7 @@ import {
   MAX_RPC_BODY_BYTES,
   type HttpRouterState,
 } from './http/shared.ts';
+import { heldForSlowClient } from './http/unsent.ts';
 import { pageAddress, pageHeaders, withSlashScript } from './http/web-page.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
@@ -428,8 +428,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           );
           return renderMcpOAuthCallbackHtml({
             status: 400,
-            heading: 'MCP authorization failed',
-            body: `The authorization server returned an error (${detail}). Close this tab and retry sign-in in GoodVibes.`,
+            heading: 'You are not signed in',
+            body: `The page you signed in on refused it (${detail}). Close this tab and try again in GoodVibes.`,
           });
         }
 
@@ -438,8 +438,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         if (!rawCode || !rawState) {
           return renderMcpOAuthCallbackHtml({
             status: 400,
-            heading: 'Incomplete MCP OAuth callback',
-            body: 'Missing required authorization code or state parameter. Close this tab and restart sign-in from GoodVibes.',
+            heading: 'You are not signed in',
+            body: 'The page you signed in on did not send everything that is needed. Close this tab and start the sign-in again in GoodVibes.',
           });
         }
 
@@ -447,8 +447,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         if (!matched) {
           return renderMcpOAuthCallbackHtml({
             status: 400,
-            heading: 'Invalid or expired MCP OAuth state',
-            body: 'This MCP sign-in request is unknown, already used, or expired. Close this tab and start a new sign-in from GoodVibes.',
+            heading: 'This sign-in is over',
+            body: 'It was already used, it took too long, or GoodVibes does not know it. Close this tab and start the sign-in again in GoodVibes.',
           });
         }
 
@@ -473,8 +473,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           const status = rpcRes.status >= 400 && rpcRes.status < 600 ? rpcRes.status : 502;
           return renderMcpOAuthCallbackHtml({
             status,
-            heading: 'MCP authorization could not be completed',
-            body: `Token exchange failed: ${safeErr}. Close this tab and retry sign-in from GoodVibes.`,
+            heading: 'You are not signed in',
+            body: `${/[.!?]$/.test(safeErr) ? safeErr : `${safeErr}.`} Close this tab and try again in GoodVibes.`,
           });
         }
 
@@ -486,8 +486,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           : matched.flow.serverId;
         return renderMcpOAuthCallbackHtml({
           status: 200,
-          heading: 'MCP server authorized',
-          body: `Successfully authorized MCP server "${serverId}". You can close this window and return to GoodVibes.`,
+          heading: 'You are signed in',
+          body: `GoodVibes can use the MCP server "${serverId}" now. You can close this tab.`,
         });
       })();
     }
@@ -549,7 +549,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       return rpcSseWs.handleWsUpgrade(req, httpCtx, helpers);
     }
     if (url.pathname === '/api/events' && req.method === 'GET') {
-      return rpcSseWs.handleSseEvents(req, helpers);
+      return rpcSseWs.handleSseEvents(req, httpCtx, helpers);
     }
     if (isMcpPathname) {
       return rpcSseWs.handleMcpRequest(req, httpCtx, helpers);
@@ -639,7 +639,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         // With a body it does so only until that has arrived.
         const hasBody = req.headers.has('transfer-encoding') || Number(req.headers.get('content-length') ?? 0) > 0;
         if (!hasBody) srv.timeout(req, 0);
-        const response = await handleHttpRequest(req, {
+        const httpCtx: HttpRequestContext = {
           boundPort: srv.port ?? requestedPort,
           remoteAddress: reqIp?.address ?? '',
           remotePort: reqIp?.port,
@@ -647,14 +647,15 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             data: opts.data,
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
-        });
+        };
+        const response = await handleHttpRequest(req, httpCtx);
         if (!response) return response;
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
         // side can write it to its disk, a page of a dev server as fast as that one makes it.
         const isOfAnySize = response.headers.has(BACKUP_BYTES_HEADER) || req.url.includes(PREVIEW_HTTP_PATH);
         const mayBeSilent = isOfAnySize || response.headers.get('content-type')?.startsWith('text/event-stream');
         srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
-        return isOfAnySize ? heldForSlowClient(response, reqIp) : response;
+        return isOfAnySize ? heldForSlowClient(response, httpCtx) : response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),
     });

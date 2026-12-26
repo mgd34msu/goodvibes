@@ -41,6 +41,7 @@ import {
   unsubscribeDevicePush,
   type BrowserPushState,
 } from '../lib/push-client.ts';
+import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import {
   applyPwaUpdate,
   checkForPwaUpdate,
@@ -530,11 +531,11 @@ export function PhoneNodeView(props: {
         <div className="gv-row-between">
           <strong><Smartphone size={14} /> Mobile PWA &amp; Phone Node Capabilities</strong>
           <div className="gv-row" style={{ gap: 6 }}>
-            {pwa.updateAvailable && (
+            {pwa.updateAvailable && !isDesktopShell() && (
               <button
                 type="button"
                 className="gv-btn gv-btn-primary"
-                onClick={() => applyPwaUpdate()}
+                onClick={() => void applyPwaUpdate()}
               >
                 <RefreshCw size={12} /> Reload to Update PWA
               </button>

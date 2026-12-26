@@ -97,7 +97,7 @@ export async function putFile(ctx: MultiWorkspaceContextLike, path: string, { by
   }
   try {
     const name = basename(target.realPath);
-    await putWholeIn(folder, name, bytes, 0o644, () => {
+    await putWholeIn(folder, name, bytes, () => {
       signal.throwIfAborted();
       if (!isAnyway && !isAsFound(found, folder, name)) throw new ChangedMeanwhile(label);
     });

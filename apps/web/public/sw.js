@@ -309,7 +309,8 @@ function cacheFirstAsset(req) {
   const response = (async () => {
     try {
       const cache = await caches.open(ASSET_CACHE);
-      const cached = await cache.match(req);
+      // The page asks anew for a file that has arrived broken
+      const cached = req.cache === 'reload' ? undefined : await cache.match(req);
       if (cached) {
         if (!hasValidAssetMime(url, cached)) {
           await cache.delete(req).catch(() => undefined);

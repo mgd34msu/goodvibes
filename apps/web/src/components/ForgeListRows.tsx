@@ -12,33 +12,45 @@ export function forgeListCount({ isLoaded, items, rest }: Pick<ForgeList<unknown
   return isLoaded ? ` (${items.length}${rest === 'none' ? '' : '+'})` : '';
 }
 
-/** The rows of a list of issues or pull requests. The end says whether more are on their way. */
+/** The rows of a list of issues or pull requests. The next page comes when the end is in view. */
 export function ForgeListRows<T>(props: {
   readonly list: ForgeList<T>;
   /** What is listed, in the plural: "issues". */
   readonly noun: string;
+  /** What it says when there is none. */
+  readonly none?: string | undefined;
   readonly children: (item: T) => ReactNode;
 }) {
-  const { list, noun, children } = props;
+  const { list, noun, none = `No ${noun}.`, children } = props;
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
-  const waiting = list.reading && <ReadingLine reading={list.reading} what={`The ${noun}`} onLoad={list.goOn} />;
-  if (!list.isLoaded) return waiting;
+  const { items, isLoaded, isLoading, rest, problem, reading } = list;
+  const why = (reading || isLoading) && <ReadingLine reading={reading} what={`The ${noun}`} onLoad={list.goOn} />;
+  if (!isLoaded) return why || null;
   return (
     <>
-      {waiting}
-      <div className="gv-long-list">
-        {list.items.slice(0, drawn).map((item) => <Fragment key={list.idOf(item)}>{children(item)}</Fragment>)}
-        <ListEnd shown={drawn} hasMore={drawn < list.items.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
-      </div>
-      {list.items.length === 0 && list.rest === 'none' && <div className="gv-muted">No {noun}.</div>}
-      {list.rest === 'loading' && <div className="gv-muted" role="status">Loading more {noun}…</div>}
-      {list.rest === 'failed' && (
+      {why}
+      {(items.length > 0 || rest === 'more') && (
+        <div className="gv-long-list">
+          {items.slice(0, drawn).map((item) => <Fragment key={list.idOf(item)}>{children(item)}</Fragment>)}
+          <ListEnd
+            shown={Math.min(drawn, items.length)}
+            hasMore={drawn < items.length || (rest === 'more' && !reading)}
+            onMore={() => {
+              setDrawn((n) => n + LIST_PAGE_ROWS);
+              if (drawn >= items.length) list.goOn();
+            }}
+          />
+        </div>
+      )}
+      {items.length === 0 && rest === 'none' && <div className="gv-muted">{none}</div>}
+      {rest === 'loading' && <div className="gv-muted" role="status">Loading more {noun}…</div>}
+      {rest === 'failed' && !reading && (
         <div className="gv-row-wrap gv-muted" role="status">
-          <span>The rest of the {noun} did not load.</span>
+          <span>The rest of the {noun} did not load: {problem}</span>
           <button type="button" className="gv-btn" onClick={list.goOn}>Try again</button>
         </div>
       )}
-      {list.rest === 'waits' && !waiting && <ReadingLine reading={MORE} what={`The ${noun}`} onLoad={list.goOn} />}
+      {rest === 'waits' && !reading && <ReadingLine reading={MORE} what={`The ${noun}`} onLoad={list.goOn} />}
     </>
   );
 }

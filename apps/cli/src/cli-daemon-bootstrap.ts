@@ -13,17 +13,18 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import {
-  completeSearchPath,
   isDaemonSupervised,
   isStartCheck,
   KEEPS_COPY,
   NewerDataError,
   ownCheckout,
-  relaunchDaemonDetached,
+  relaunchUntilItRuns,
   relaunchWhenUnwatched,
+  setUpAsInTerminal,
   START_AGAIN,
   startArgs,
   startDaemon,
+  startWhenThereIsRoom,
   stripInheritedSupervisorEnv,
   untilDataMayBeReadable,
   type DaemonOptions,
@@ -31,7 +32,7 @@ import {
   type ServiceStart,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import { EventSink, homeHolder, HomeLockBusyError, type HomeOwnerClaim } from '@goodvibes/kernel';
+import { EventSink, homeHolder, HomeLockBusyError, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
   parseManagedPolicyObject,
@@ -40,8 +41,9 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from '@goodvibes/policy';
-import { keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
+import { createContainedKeychainRunner, keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
+import { withWayOut } from './host-keys.ts';
 
 export interface DiscoveryFile {
   readonly pid?: number | undefined;
@@ -257,29 +259,42 @@ export function waitingLines(say: SayWaiting = (line) => { process.stderr.write(
 }
 
 const isStarting = (pid: number | undefined): string => `GoodVibes is starting${pid ? ` (process ${pid})` : ''}…`;
+export const isEnding = (pid: number): string => `GoodVibes${pid > 0 ? ` (process ${pid})` : ''} is ending. Waiting until it has stored everything…`;
 
 /**
  * Brings a service the key to the saved passwords when that waits for a keychain it can't reach, as one does that was started
- * without the desktop. Gets told what has the data folder now, and is ended by its signal.
+ * without the desktop. Gets told what has the data folder now, and is ended by its signal. The answer says for what that waits.
  */
-export function keyBringer(dataDir: string, signal: AbortSignal): (holder: HomeOwnerClaim) => void {
+export function keyBringer(dataDir: string, signal: AbortSignal): (holder: HomeOwnerClaim) => string {
   let broughtTo: string | undefined;
-  return ({ pid, service, why }) => {
-    const wait = `${pid} ${why}`;
-    if (service !== 'waiting' || wait === broughtTo) return;
-    broughtTo = wait;
-    Promise.all([import('@goodvibes/secrets'), import('@goodvibes/sandbox')])
-      .then(([{ bringKeyWithinReach }, { createContainedKeychainRunner }]) => bringKeyWithinReach(dataDir, createContainedKeychainRunner(), signal))
-      .catch(() => {}); // The service says for what it still waits.
+  let problem: string | undefined;
+  return (holder) => {
+    const wait = `${holder.pid} ${holder.why}`;
+    if (holder.service !== 'waiting') return whyWaiting(dataDir, holder);
+    if (wait !== broughtTo) {
+      broughtTo = wait;
+      problem = undefined;
+      void import('@goodvibes/secrets').then(async ({ bringKeyWithinReach, VaultShutError }) => {
+        try {
+          await bringKeyWithinReach(dataDir, createContainedKeychainRunner(), signal);
+        } catch (err) {
+          // The keychain can be reached from here, and the key isn't in it. For anything else the service says for what it still waits.
+          if (err instanceof VaultShutError) problem = whyItWaits(dataDir, { why: err.whileWaiting, wayOut: 'without-secrets' });
+        }
+      });
+    }
+    return problem ?? whyWaiting(dataDir, holder);
   };
 }
 
-export function whyWaiting({ pid, service, why }: HomeOwnerClaim): string {
+export function whyWaiting(dataDir: string, holder: HomeOwnerClaim): string {
+  const { pid, service } = holder;
+  const why = whyItWaits(dataDir, holder);
   const which = pid > 0 ? ` (process ${pid})` : '';
   if (service === 'waiting' && why !== undefined) return why;
   if (service === 'starting' || service === 'waiting') return isStarting(pid);
   if (service === 'copying') return KEEPS_COPY;
-  if (service === 'ending') return `GoodVibes${which} is ending. Waiting until it has stored everything…`;
+  if (service === 'ending') return isEnding(pid);
   if (service === 'running') return `GoodVibes${which} is running, but has not answered yet. Waiting for it…`;
   return `Another GoodVibes program${which} is at work on the data. Waiting until it is done…`;
 }
@@ -310,8 +325,7 @@ export async function runningService(dataDir: string, say?: SayWaiting): Promise
       if (holder.service === 'running' && !hasSaidWhereItIs(dataDir, holder.pid)) {
         throw new HomeLockBusyError(dataDir, holder.pid, holder.claimedAt);
       }
-      bringKey(holder);
-      tell(whyWaiting(holder));
+      tell(bringKey(holder));
       await pause(LOOK_MS);
     }
   } finally {
@@ -794,13 +808,13 @@ export async function handleDaemonOrWebCommand(input: {
   readonly webDistDirResolver?: ((opts?: ResolveCliWebDistDirOptions) => string | undefined) | undefined;
   readonly startDaemonImpl?: typeof startDaemon | undefined;
   readonly isSupervisedImpl?: (() => boolean) | undefined;
-  readonly relaunchDaemonImpl?: typeof relaunchDaemonDetached | undefined;
+  readonly relaunchDaemonImpl?: typeof relaunchUntilItRuns | undefined;
   readonly onStarted?: ((running: RunningDaemon) => void) | undefined;
 }): Promise<number> {
   const { parsed, cwd, dataDir, standaloneDaemonOptions, out } = input;
   const startDaemonFn = input.startDaemonImpl ?? startDaemon;
   const isSupervisedFn = input.isSupervisedImpl ?? isDaemonSupervised;
-  const relaunchDaemonFn = input.relaunchDaemonImpl ?? relaunchDaemonDetached;
+  const relaunchDaemonFn = input.relaunchDaemonImpl ?? relaunchUntilItRuns;
   const openCleanWebUrl = (baseUrl: string): void => {
     const cleanUrl = `${webUiUrl(baseUrl)}/`;
     const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
@@ -829,7 +843,7 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
   }
-  completeSearchPath();
+  setUpAsInTerminal();
   const explicitWebDist = standaloneDaemonOptions?.webDistDir;
   const resolvedWebDistDir = explicitWebDist !== undefined
     ? (existsSync(join(explicitWebDist, 'index.html')) ? explicitWebDist : undefined)
@@ -859,14 +873,12 @@ export async function handleDaemonOrWebCommand(input: {
         if (running) {
           await running.stop();
         }
-        const relaunched = relaunchDaemonFn();
-        if (!relaunched.ok) {
-          return { ok: false, reason: relaunched.reason ?? 'Failed to relaunch updated daemon binary' };
-        }
+        const { ok, reason = 'Failed to relaunch updated daemon binary', whenItRuns } = relaunchDaemonFn(effectiveDataDir);
+        if (!ok) return { ok, reason };
         restartHandoverRequested = true;
         exitCode = 0;
-        resolveRunWait?.();
-        return { ok: true };
+        void Promise.resolve(whenItRuns).finally(() => resolveRunWait?.());
+        return { ok };
       },
       onIncompleteHandover: (reason, stopStarted) => {
         console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
@@ -881,7 +893,10 @@ export async function handleDaemonOrWebCommand(input: {
     const { webDistDir: _ignoredExplicitWebDist, autoUpdate: _ignoredAutoUpdate, ...restStandaloneOpts } = standaloneDaemonOptions ?? {};
     if (parsed.command === 'web' && parsed.openBrowser) keepLauncher();
     try {
-      running = await startDaemonFn({
+      const startService = (serviceOptions: DaemonOptions): Promise<RunningDaemon> => (
+        parsed.standalone ? startDaemonFn(serviceOptions) : startWhenThereIsRoom(serviceOptions, startDaemonFn)
+      );
+      running = await startService({
         host: parsed.hostname ?? '127.0.0.1',
         port: parsed.port ?? (parsed.standalone ? 0 : 4878),
         dataDir: effectiveDataDir,
@@ -893,8 +908,8 @@ export async function handleDaemonOrWebCommand(input: {
         autoUpdate: mergedAutoUpdate,
       });
     } catch (startErr) {
-      // Up to there the new version starts, and the service will wait for the key.
-      if (isStartCheck() && startErr instanceof Error && startErr.name === 'KeyOutOfReachError') return 0;
+      // Up to there the new version starts, and the service will wait for the key or the file that is missing.
+      if (isStartCheck() && startErr instanceof (await import('@goodvibes/secrets')).SecretStoreUnreadableError) return 0;
       if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
         console.error(`[goodvibes-daemon] ${startErr.message}`);
         relaunchWhenUnwatched();
@@ -1436,7 +1451,7 @@ async function untilStartedAnswers(
       if (hasEnded && !started.wantsRestart?.()) return undefined;
       if (hasEnded) started = await start();
       const holder = homeHolder(dataDir);
-      tell(holder?.service ? whyWaiting(holder) : isStarting(started.pid));
+      tell(holder?.service ? whyWaiting(dataDir, holder) : isStarting(started.pid));
     }
   } catch {
     // The one who asked for it starts it in this process then, and gets the reason there.
@@ -1514,7 +1529,7 @@ export async function bootstrapDaemonConnection(input: {
       enforceSshNativeOnlyDrivers(embeddedDaemon);
     } catch (startErr) {
       removeTreeSync(ephemeralStandaloneDir);
-      throw startErr;
+      throw await withWayOut(startErr, sshSourceDir, ephemeralStandaloneDir);
     }
     wsUrl = embeddedDaemon.wsUrl;
     token = embeddedDaemon.token;

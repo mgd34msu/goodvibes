@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { useMemo, useSyncExternalStore } from 'react';
+import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { eachListPage, type ListPage } from '@goodvibes/contracts/paged-list';
 import { readingAfter, type Reading, type WhyRead } from './readings.ts';
-import { isPasskeyMissing, isStepUpRequiredError, unwrapStepUpRawClient, type Asker } from './step-up-rpc.ts';
+import { isPasskeyMissing, unwrapStepUpRawClient, type Asker } from './step-up-rpc.ts';
 
 interface ShownForgeList<T> {
   readonly items: readonly T[];
   readonly isLoaded: boolean;
-  /** What is missing after the last item: nothing, or pages that are on their way, did not come, or need the passkey. */
-  readonly rest: 'none' | 'loading' | 'failed' | 'waits';
-  /** Why the list waits for a press, after a reading that started by itself. */
+  /** It is on its way for the first time. */
+  readonly isLoading: boolean;
+  /** What is missing after the last item: nothing, the next page, or a page that is on its way, did not come, or needs the passkey. */
+  readonly rest: 'none' | 'more' | 'loading' | 'failed' | 'waits';
+  /** Why the page that is missing did not come. */
+  readonly problem?: string | undefined;
+  /** Why the list isn't there or may be out of date. */
   readonly reading?: Reading | undefined;
 }
 
@@ -19,96 +23,141 @@ export type ReadForgePage<T> = (from: Asker, cursor: string) => Promise<ListPage
 export interface ForgeList<T> extends ShownForgeList<T> {
   readonly idOf: (item: T) => string | number;
   /**
-   * Shows the first page and is done then. The others follow by themselves. Only a reading that the person asked for
-   * may ask for the passkey, and only for its first page. `onError` hears when a page does not come.
+   * Reads the first page. Only a reading that the person asked for may ask for the passkey, with `asker` when one press
+   * asks for several lists.
    */
-  readonly load: (readPage: ReadForgePage<T>, onError: (err: unknown) => void, why?: WhyRead) => Promise<void>;
-  /** For a press where something is missing: the list, or the rest of it. */
+  readonly load: (readPage: ReadForgePage<T>, why?: WhyRead, asker?: Asker) => Promise<void>;
+  /** Reads what is missing: the next page, or the list itself. After a page that did not come it is for a press. */
   readonly goOn: () => void;
 }
 
-const NOTHING_LOADED: ShownForgeList<never> = { items: [], isLoaded: false, rest: 'none' };
+const NOTHING: ShownForgeList<never> = { items: [], isLoaded: false, isLoading: false, rest: 'none' };
 
-/**
- * Issues or pull requests of a forge or tracker, which the daemon hands out page by page. `idOf` stays the same
- * function. The list is emptied when the machine or the `place` it belongs to becomes another one.
- */
-export function useForgeList<T>(
-  idOf: (item: T) => string | number,
-  client: GoodVibesClient | null,
-  place = '',
-): ForgeList<T> {
-  const [shown, setShown] = useState<ShownForgeList<T>>(NOTHING_LOADED);
-  // Counts up whenever the list on its way is no longer the one that is wanted
-  const generation = useRef(0);
-  /** Goes on where a page is missing. */
-  const goOn = useRef<() => void>(undefined);
+/** GitHub says of its answers that they are good for this long, and counts how often it is asked. */
+const FRESH_MS = 60_000;
 
-  const load = useCallback(async (
-    readPage: ReadForgePage<T>,
-    onError: (err: unknown) => void,
-    { isByPerson = false, isChanged = false }: WhyRead = { isByPerson: true },
-  ): Promise<void> => {
-    if (!client) return;
-    generation.current += 1;
-    const gen = generation.current;
-    goOn.current = undefined;
-    const quiet = unwrapStepUpRawClient(client);
-    /** Reads the page, however often somebody has to press for it. */
-    const readLater = async (cursor: string): Promise<ListPage<T>> => {
-      let from: Asker = quiet;
+/** Issues or pull requests of a forge or tracker, which the service hands out page by page. */
+class PagesOfForge<T> {
+  private shown: ShownForgeList<T> = NOTHING;
+  private readonly listeners = new Set<() => void>();
+  /** Counts up whenever the list is read again from its start. */
+  private turn = 0;
+  private reads: 'by itself' | 'by person' | undefined;
+  private readAt = -Infinity;
+  private next: (() => void) | undefined;
+
+  constructor(private readonly client: GoodVibesClient, private readonly idOf: (item: T) => string | number) {}
+
+  readonly read = (): ShownForgeList<T> => this.shown;
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  readonly goOn = (): void => this.next?.();
+
+  private set(change: Partial<ShownForgeList<T>>): void {
+    this.shown = { ...this.shown, ...change };
+    for (const listener of this.listeners) listener();
+  }
+
+  private isEnough({ isByPerson = false, isChanged = false }: WhyRead): boolean {
+    if (isChanged) return false;
+    if (isByPerson) return this.reads === 'by person';
+    return this.reads !== undefined || (!this.shown.reading && performance.now() - this.readAt < FRESH_MS);
+  }
+
+  async load(readPage: ReadForgePage<T>, why: WhyRead = { isByPerson: true }, asker: Asker = this.client): Promise<void> {
+    if (this.isEnough(why)) return;
+    const { isByPerson = false, isChanged = false } = why;
+    this.turn += 1;
+    const { turn } = this;
+    const quiet = unwrapStepUpRawClient(this.client);
+    const earlier = this.shown.items;
+    let from: Asker = isByPerson ? asker : quiet;
+    const pages = eachListPage(async (cursor) => {
       for (;;) {
         try {
           return await readPage(from, cursor);
         } catch (err) {
-          if (gen !== generation.current) throw err;
+          if (cursor === '' || turn !== this.turn) throw err;
           const isWaiting = isPasskeyMissing(err);
-          setShown((before) => ({ ...before, rest: isWaiting ? 'waits' : 'failed' }));
-          if (!isWaiting) onError(err);
-          await new Promise<void>((resolve) => { goOn.current = resolve; });
-          goOn.current = undefined;
-          setShown((before) => ({ ...before, rest: 'loading' }));
-          from = client;
+          this.set({ rest: isWaiting ? 'waits' : 'failed', problem: isWaiting ? undefined : whyNotLoaded(err) });
+          await new Promise<void>((resolve) => { this.next = resolve; });
+          this.set({ rest: 'loading' });
+          from = this.client;
         }
       }
+    }, this.idOf);
+    let come: readonly T[] = [];
+    const showNext = async (): Promise<void> => {
+      const page = await pages.next();
+      if (page.done || turn !== this.turn) return;
+      come = [...come, ...page.value.items];
+      const isLast = page.value.nextCursor === undefined;
+      this.next = isLast ? undefined : () => {
+        this.next = undefined;
+        from = quiet;
+        this.set({ rest: 'loading' });
+        showNext().catch(() => {}); // It is read from its start by now
+      };
+      // What was shown before stays behind the pages that were read again.
+      const ids = new Set(come.map(this.idOf));
+      this.set({
+        items: isLast ? come : [...come, ...earlier.filter((item) => !ids.has(this.idOf(item)))],
+        isLoaded: true,
+        isLoading: false,
+        rest: isLast ? 'none' : 'more',
+        problem: undefined,
+        reading: undefined,
+      });
     };
-    const pages = eachListPage((cursor) => (cursor === '' ? readPage(isByPerson ? client : quiet, cursor) : readLater(cursor)), idOf);
-    let items: readonly T[] = [];
-    /** Says whether another page follows. */
-    const showNext = async (): Promise<boolean> => {
-      const next = await pages.next();
-      if (next.done || gen !== generation.current) return false;
-      items = [...items, ...next.value.items];
-      const isLast = next.value.nextCursor === undefined;
-      setShown({ items, isLoaded: true, rest: isLast ? 'none' : 'loading' });
-      return !isLast;
-    };
-    const showRest = async (): Promise<void> => {
-      let hasMore = true;
-      while (hasMore) hasMore = await showNext();
-    };
+    this.reads = isByPerson ? 'by person' : 'by itself';
+    this.next = undefined;
+    if (!this.shown.isLoaded && !this.shown.reading) this.set({ isLoading: true });
     try {
-      if (await showNext()) showRest().catch(() => {}); // Another list is wanted by now
+      await showNext();
+      if (turn === this.turn) this.readAt = performance.now();
     } catch (err) {
-      if (gen !== generation.current) return;
-      if (!isStepUpRequiredError(err)) {
-        onError(err);
-        return;
-      }
-      setShown((before) => ({
-        ...before,
-        rest: before.rest === 'loading' ? 'waits' : before.rest,
-        reading: readingAfter({ isShown: before.isLoaded }, err, isChanged),
-      }));
-      goOn.current = () => void load(readPage, onError);
+      if (turn !== this.turn) return;
+      this.next = () => void this.load(readPage);
+      const { isLoaded: isShown, reading } = this.shown;
+      this.set({ isLoading: false, reading: readingAfter({ ...reading, isShown }, err, isChanged) });
+    } finally {
+      if (turn === this.turn) this.reads = undefined;
     }
-  }, [client, idOf]);
+  }
+}
 
-  useEffect(() => () => {
-    generation.current += 1;
-    goOn.current = undefined;
-    setShown(NOTHING_LOADED);
-  }, [client, place]);
+const NEVER = (): (() => void) => () => {};
+const readNothing = (): ShownForgeList<never> => NOTHING;
 
-  return { ...shown, idOf, load, goOn: () => goOn.current?.() };
+const lists = new WeakMap<GoodVibesClient, Map<string, PagesOfForge<unknown>>>();
+
+function pagesAt<T>(client: GoodVibesClient, name: string, idOf: (item: T) => string | number): PagesOfForge<T> {
+  const ofClient = lists.get(client) ?? new Map<string, PagesOfForge<unknown>>();
+  lists.set(client, ofClient);
+  const pages = ofClient.get(name) as PagesOfForge<T> | undefined ?? new PagesOfForge<T>(client, idOf);
+  ofClient.set(name, pages as PagesOfForge<unknown>);
+  return pages;
+}
+
+/**
+ * `idOf` stays the same function. A list with a `name` is there at once where the same is shown again, and is read
+ * again by itself once it is older than a minute. One without is gone with the part of the screen that shows it.
+ */
+export function useForgeList<T>(idOf: (item: T) => string | number, client: GoodVibesClient | null, name?: string): ForgeList<T> {
+  const pages = useMemo(
+    () => (client === null ? undefined : name === undefined ? new PagesOfForge<T>(client, idOf) : pagesAt(client, name, idOf)),
+    [client, name, idOf],
+  );
+  const read = pages?.read ?? readNothing;
+  const shown = useSyncExternalStore<ShownForgeList<T>>(pages?.subscribe ?? NEVER, read, read);
+  return {
+    ...shown,
+    idOf,
+    load: async (readPage, why, asker) => pages?.load(readPage, why, asker),
+    goOn: () => pages?.goOn(),
+  };
 }

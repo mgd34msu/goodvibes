@@ -5,7 +5,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, scopeText, unofferedApprovalText } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, begunMention, completeMention, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { setSessionModel } from '../program-models.ts';
 import {
@@ -521,7 +521,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
                       })
                       .catch((err) => {
                         if (tui.closed || tui.hostGen !== hostGen) return;
-                        actions.setTransientStatus(`The model stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+                        actions.setTransientStatus(whyNotDone('The model stays as it was', err));
                       });
                   }
                 } else {
@@ -580,7 +580,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             }
           } else if (hit.id.startsWith('compaction:') && tui.activeWorkspaceModal?.kind === 'compaction') {
             const idx = Number.parseInt(hit.id.slice('compaction:'.length), 10);
-            if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.entries.length) {
+            if (idx >= tui.activeWorkspaceModal.entries.length && tui.activeWorkspaceModal.selectedIndex === idx) {
+              handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
+            } else if (Number.isFinite(idx) && idx >= 0) {
               tui.activeWorkspaceModal.selectedIndex = idx;
               actions.renderNow();
             }
@@ -707,9 +709,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const sel = Number.isFinite(idx) ? activeSlash?.items[idx] : undefined;
         if (sel) {
           if (sel.command.startsWith('@')) {
-            const curText = tui.composer.getDisplayText();
-            const suffix = sel.command.endsWith('/') ? '' : ' ';
-            tui.composer.setValue(curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`));
+            tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
             actions.renderNow();
           } else if (PARAMETERIZED_SLASH_COMMANDS.has(sel.command)) {
             tui.composer.setValue(`/${sel.command} `);
@@ -802,7 +802,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             actions.setTransientStatus(key === 'n' ? 'Denied' : approvedText(res?.scope));
           }).catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus(`Your answer didn't arrive: ${err instanceof Error ? err.message : String(err)}`);
+            actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
           }).finally(() => {
             if (tui.hostGen === hostGen) {
               tui.resolvingApprovalIds.delete(pendingApproval.id);
@@ -832,7 +832,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         else if (fHit.id === 'model') safeOpenModal('model');
         else if (fHit.id === 'palette') {
           void actions.openCommandPalette().catch((err) => {
-            if (!tui.closed) actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed) actions.setTransientStatus(whyNotDone("That didn't work", err));
           });
         }
         else if (fHit.id === 'fleet') { tui.fleetPaneOpen = !tui.fleetPaneOpen; actions.renderNow(); }
@@ -1233,7 +1233,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     const waiting = shownWaiting(tui)?.stops;
     if (waiting?.key.key === 'esc') {
-      waiting.run();
+      const said = waiting.run();
+      if (said) actions.setTransientStatus(said);
       return;
     }
     const suggestion = offeredNextMessage(tui);
@@ -1274,7 +1275,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     return;
   }
   if (resolvedAction === 'palette.open') {
-    void actions.openCommandPalette().catch((err) => actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`));
+    void actions.openCommandPalette().catch((err) => actions.setTransientStatus(whyNotDone("That didn't work", err)));
     return;
   }
   if (resolvedAction === 'history.search') {
@@ -1308,7 +1309,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (resolvedAction === 'modal.setup') { safeOpenWorkspace('setup'); return; }
   if (resolvedAction === 'blocks.actions' && tui.composer.isEmpty()) {
     void actions.openBlockActionsModal().catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`That didn't work: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone("That didn't work", err));
     });
     return;
   }
@@ -1472,7 +1473,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       actions.setTransientStatus(exactChar === 'n' ? 'Denied' : approvedText(res?.scope));
     }).catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      actions.setTransientStatus(`Your answer didn't arrive: ${err instanceof Error ? err.message : String(err)}`);
+      actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
     }).finally(() => {
       if (tui.hostGen === hostGen) {
         tui.resolvingApprovalIds.delete(pendingApproval.id);
@@ -1522,10 +1523,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       const sel = activeSlash.items[activeSlash.selectedIndex];
       if (sel) {
         if (sel.command.startsWith('@')) {
-          const curText = tui.composer.getDisplayText();
-          const suffix = sel.command.endsWith('/') ? '' : ' ';
-          const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`);
-          tui.composer.setValue(replaced);
+          tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
         } else {
           const suffix = PARAMETERIZED_SLASH_COMMANDS.has(sel.command) ? ' ' : '';
           tui.composer.setValue(`/${sel.command}${suffix}`);
@@ -1539,21 +1537,18 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       const sel = activeSlash.items[activeSlash.selectedIndex];
       if (sel && sel.command.startsWith('@')) {
         const curText = tui.composer.getDisplayText();
-        const curAtMatch = /(?:^|\s)(@[A-Za-z0-9._/-]*)$/.exec(curText);
-        const typedAtToken = curAtMatch?.[1] ?? '';
+        const typedName = begunMention(curText) ?? '';
         const userExplicitlyPicked = activeSlash.selectedIndex > 0 || tui.slashSelectionMoved;
         if (
           !userExplicitlyPicked
-          && typedAtToken.length > 1
-          && !typedAtToken.endsWith('/')
-          && activeSlash.items.some((it) => it.command === typedAtToken)
+          && typedName.length > 0
+          && !typedName.endsWith('/')
+          && activeSlash.items.some((it) => it.command === `@${typedName}`)
         ) {
           actions.submitComposer();
           return;
         }
-        const suffix = sel.command.endsWith('/') ? '' : ' ';
-        const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`);
-        tui.composer.setValue(replaced);
+        tui.composer.setValue(completeMention(curText, sel.command.slice(1)));
         actions.renderNow();
         return;
       }
@@ -1722,7 +1717,7 @@ export function handleDaemonEvent(
         actions.renderNow();
       }
     }
-    forgetDraft(tui, deletedId);
+    void forgetDraft(tui, deletedId);
     return;
   }
 

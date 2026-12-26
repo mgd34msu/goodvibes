@@ -1,7 +1,18 @@
 import { whyNotLoaded } from '@goodvibes/client-runtime';
-import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
+import {
+  loadedRowsOf,
+  PANEL_TABLE_ROWS,
+  panelWithRows,
+  pluginLoadAction,
+  pluginStateSentence,
+  programCommandSummary,
+  type PanelRowsAnswer,
+  type PanelRowsRequest,
+  type ProgramCommands,
+} from '@goodvibes/contracts';
 import {
   extractPluginPanelsFromList,
+  loadedPluginText,
   summarizePluginsReloadResponse,
   type RenderedPluginPanelData,
 } from '../../plugin-command.ts';
@@ -94,6 +105,7 @@ function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefin
       state,
       trustTier,
       ...(reason ? { reason } : {}),
+      ...(rec['olderRuns'] === true ? { olderRuns: true } : {}),
       toolCount: toolCounts.get(id) ?? 0,
       commandCount: cmdCounts.get(id) ?? 0,
       panelCount: panelCounts.get(id) ?? 0,
@@ -117,6 +129,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
         readonly kind: string;
         readonly effectiveTrustTier: string;
         readonly runtimeState?: string;
+        readonly runtimeReason?: string;
       }>;
     }>('plugins.bundles.list', {})
     .catch(() => null);
@@ -126,6 +139,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
     kind: b.kind,
     trustTier: b.effectiveTrustTier,
     quarantined: b.runtimeState !== undefined ? b.runtimeState === 'quarantined' : b.effectiveTrustTier === 'untrusted',
+    reason: b.runtimeReason,
   }));
 }
 
@@ -241,6 +255,9 @@ function seedPanelFormValues(rendered: RenderedPluginPanelData | null): Record<s
   return values;
 }
 
+const rowsReader = ({ client }: TuiSessionState) => (request: PanelRowsRequest) =>
+  client.call<PanelRowsAnswer>('plugins.panelRows', { ...request });
+
 export function renderSelectedPluginPanel(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -248,6 +265,8 @@ export function renderSelectedPluginPanel(
   preserveFormValues = false,
 ): void {
   const panel = wm.panels[wm.selectedPanelIndex];
+  const asked = (wm.asked ?? 0) + 1;
+  wm.asked = asked;
   if (!panel) {
     wm.renderedPanel = null;
     wm.loading = false;
@@ -263,16 +282,20 @@ export function renderSelectedPluginPanel(
   wm.loading = true;
   wm.error = undefined;
   actions.renderNow();
+  const isWanted = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.asked === asked;
   void tui.client
     .call<RenderedPluginPanelData>('plugins.renderPanel', { panelId: panelKey, width, height })
-    .then((rendered) => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      const curPanel = wm.panels[wm.selectedPanelIndex];
-      if (!curPanel || getPanelKey(curPanel) !== panelKey) return;
+    .then(async (made) => {
+      if (!isWanted()) return;
+      const isMadeAgain = preserveFormValues && wm.renderedKey === panelKey;
+      // Who has scrolled down in its table stays there
+      const rendered = (isMadeAgain ? await panelWithRows(made, loadedRowsOf(wm.renderedPanel), rowsReader(tui)) : made) ?? made;
+      if (!isWanted()) return;
       wm.renderedPanel = rendered;
+      wm.renderedKey = panelKey;
       wm.loading = false;
       wm.error = undefined;
-      if (!preserveFormValues) {
+      if (!isMadeAgain) {
         wm.formValues = seedPanelFormValues(rendered);
         wm.scrollOffset = 0;
         wm.selectedActionIndex = 0;
@@ -287,9 +310,51 @@ export function renderSelectedPluginPanel(
       actions.renderNow();
     })
     .catch((err) => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      if (!isWanted()) return;
       wm.loading = false;
       wm.error = sanitizeDisplayText(err instanceof Error ? err.message : String(err));
+      actions.renderNow();
+    });
+}
+
+/** So many lines before the end of what is loaded, the next rows are read. */
+const LINES_AHEAD = PANEL_TABLE_ROWS / 2;
+
+/** Scrolls the panel, and reads on in its table when the end of what is loaded comes near. */
+function scrollPanel(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+  lines: number,
+): void {
+  const { maxScroll } = wm.reach ?? { maxScroll: 0 };
+  const from = Math.min(maxScroll, wm.scrollOffset);
+  wm.scrollOffset = Math.max(0, Math.min(maxScroll, from + lines));
+  actions.renderNow();
+  if (lines > 0 && wm.reach && wm.reach.linesToMoreRows < LINES_AHEAD) loadMoreRows(tui, actions, wm);
+}
+
+function loadMoreRows(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+): void {
+  const panel = wm.renderedPanel;
+  if (!panel || wm.isReadingOnIn === panel) return;
+  const isWanted = (): boolean => !tui.closed && tui.activeWorkspaceModal === wm && wm.renderedPanel === panel;
+  wm.isReadingOnIn = panel;
+  void panelWithRows(panel, loadedRowsOf(panel) + PANEL_TABLE_ROWS, rowsReader(tui))
+    .then((longer) => {
+      if (!isWanted()) return;
+      if (longer) {
+        wm.renderedPanel = longer;
+        actions.renderNow();
+      } else renderSelectedPluginPanel(tui, actions, wm, true);
+    })
+    .catch((err) => {
+      if (!isWanted()) return;
+      wm.isReadingOnIn = undefined;
+      wm.statusNotice = sanitizeDisplayText(failure(err, 'The next rows could not be read'));
       actions.renderNow();
     });
 }
@@ -368,9 +433,7 @@ export async function refreshActivePluginModal(
     wm.panels = panels;
     if (panels.length === 0) {
       wm.selectedPanelIndex = 0;
-      wm.renderedPanel = null;
-      wm.loading = false;
-      actions.renderNow();
+      renderSelectedPluginPanel(tui, actions, wm);
       return;
     }
     const nextIdx = prevKey ? panels.findIndex((p) => getPanelKey(p) === prevKey) : -1;
@@ -450,6 +513,33 @@ export function handlePluginsModalKey(
   followSelectedLog(tui, actions, wm);
 }
 
+/** Loads one that was stopped. */
+function loadPlugin(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
+  { id, kind = 'plugin' }: PluginModalEntry,
+): void {
+  const { hostGen } = tui;
+  const isGone = (): boolean => tui.closed || tui.hostGen !== hostGen;
+  wm.statusNotice = `Loading "${sanitizeDisplayText(id)}"…`;
+  void tui.client
+    .call<Record<string, unknown>>('plugins.reload', { id: `${kind}:${id}` })
+    .then(async (res) => {
+      if (isGone()) return;
+      await actions.refreshPluginCommands?.();
+      if (isGone() || tui.activeWorkspaceModal !== wm) return;
+      const { isRunning, text } = loadedPluginText(res, `${kind}:${id}`, id);
+      wm.statusNotice = isRunning ? doneNotice(text) : failedNotice(text);
+      await refreshActivePluginModal(tui, actions);
+    })
+    .catch((err) => {
+      if (isGone() || tui.activeWorkspaceModal !== wm) return;
+      wm.statusNotice = sanitizeDisplayText(failure(err, 'Loading failed'));
+      actions.renderNow();
+    });
+}
+
 function handlePluginListKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -476,12 +566,12 @@ function handlePluginListKey(
       wm.statusNotice = `Stopping "${sanitizeDisplayText(pending.pluginId)}"…`;
       actions.renderNow();
       void tui.client
-        .call<Record<string, unknown>>('plugins.unload', { id: pending.pluginId })
+        .call<Record<string, unknown>>('plugins.unload', { id: `${pending.pluginKind ?? 'plugin'}:${pending.pluginId}` })
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           await actions.refreshPluginCommands?.();
           if (tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`Stopped "${sanitizeDisplayText(pending.pluginId)}". Ctrl+R loads it again.`);
+            wm.statusNotice = doneNotice(`Stopped "${sanitizeDisplayText(pending.pluginId)}". Ctrl+D loads it again.`);
             await refreshActivePluginModal(tui, actions);
           }
         })
@@ -557,10 +647,16 @@ function handlePluginListKey(
     return;
   }
   if (ev.ctrl && ev.name === 'd') {
-    if (focused?.entryKind === 'plugin') {
-      wm.confirmAction = { kind: 'unload', pluginId: focused.plugin.id };
-    } else {
+    const plugin = focused?.entryKind === 'plugin' ? focused.plugin : undefined;
+    const action = plugin && pluginLoadAction(plugin);
+    if (!plugin) {
       wm.statusNotice = 'Select a plugin first. A bundle by itself does not run.';
+    } else if (action === 'load') {
+      loadPlugin(tui, actions, wm, plugin);
+    } else if (action === 'stop') {
+      wm.confirmAction = { kind: 'unload', pluginId: plugin.id, pluginKind: plugin.kind };
+    } else {
+      wm.statusNotice = sanitizeDisplayText(pluginStateSentence(plugin.name || plugin.id, plugin.state, plugin.reason));
     }
     actions.renderNow();
     return;
@@ -679,30 +775,19 @@ export function handlePanelsModalKey(
     if (wm.panels.length > 1) {
       wm.selectedPanelIndex = (wm.selectedPanelIndex - 1 + wm.panels.length) % wm.panels.length;
       renderSelectedPluginPanel(tui, actions, wm);
-    } else if (wm.scrollOffset > 0) {
-      wm.scrollOffset -= 1;
-      actions.renderNow();
-    }
+    } else scrollPanel(tui, actions, wm, -1);
     return;
   }
   if (nav === 'move-down' || ev.name === 'down') {
     if (wm.panels.length > 1) {
       wm.selectedPanelIndex = (wm.selectedPanelIndex + 1) % wm.panels.length;
       renderSelectedPluginPanel(tui, actions, wm);
-    } else {
-      wm.scrollOffset += 1;
-      actions.renderNow();
-    }
+    } else scrollPanel(tui, actions, wm, 1);
     return;
   }
-  if (ev.name === 'pageup') {
-    wm.scrollOffset = Math.max(0, wm.scrollOffset - 6);
-    actions.renderNow();
-    return;
-  }
-  if (ev.name === 'pagedown') {
-    wm.scrollOffset += 6;
-    actions.renderNow();
+  if (ev.name === 'pageup' || ev.name === 'pagedown') {
+    const page = Math.max(1, (wm.reach?.room ?? 1) - 1);
+    scrollPanel(tui, actions, wm, ev.name === 'pageup' ? -page : page);
     return;
   }
   if (ev.name === 'tab') {
@@ -740,8 +825,7 @@ export function handlePanelsModalKey(
         return;
       }
     }
-    wm.scrollOffset = Math.max(0, wm.scrollOffset + (ev.name === 'left' ? -2 : 2));
-    actions.renderNow();
+    scrollPanel(tui, actions, wm, ev.name === 'left' ? -2 : 2);
     return;
   }
 
@@ -856,18 +940,10 @@ export function handlePluginDaemonEvent(
 ): boolean {
   const pluginChanged = parsePluginChangedEvent(rawEvent);
   if (pluginChanged) {
-    if (pluginChanged.action === 'unloaded') {
-      if (pluginChanged.pluginId) {
-        const prefix = `${pluginChanged.pluginId}:`;
-        for (const k of [...tui.pluginStatusItems.keys()]) {
-          if (k.startsWith(prefix)) tui.pluginStatusItems.delete(k);
-        }
-        for (const k of [...tui.pluginWidgets.keys()]) {
-          if (k.startsWith(prefix)) tui.pluginWidgets.delete(k);
-        }
-      } else {
-        tui.pluginStatusItems.clear();
-        tui.pluginWidgets.clear();
+    if (pluginChanged.hasEnded) {
+      const prefix = `${pluginChanged.pluginId}:`;
+      for (const slots of [tui.pluginStatusItems, tui.pluginWidgets]) {
+        for (const key of slots.keys()) if (key.startsWith(prefix)) slots.delete(key);
       }
     }
     void actions.refreshPluginCommands?.();

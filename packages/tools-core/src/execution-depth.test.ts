@@ -1012,7 +1012,7 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', (
       // 1. State persistence across evaluations in the same session
       const r1 = await manager.eval({ code: 'counter = 40\nprint("init")' }, makeCtx('ptc-s1'));
       expect(r1.ok).toBe(true);
-      expect(r1.stdout).toContain('init');
+      expect(r1.output).toContain('init');
 
       const r2 = await manager.eval({ code: 'counter += 2\ncounter' }, makeCtx('ptc-s1'));
       expect(r2.ok).toBe(true);

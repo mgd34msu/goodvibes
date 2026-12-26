@@ -920,13 +920,13 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
         expect(sink.getArchivedThroughSeq()).toBe(highWaterSeq);
 
         // readEventsSince (sync AND async worker) reports accurate gap when sinceSeq < archivedThroughSeq
-        expect(sink.readEventsSince(0)).toEqual({ gap: true, events: [] });
-        expect(sink.readEventsSince(highWaterSeq - 1)).toEqual({ gap: true, events: [] });
-        expect(sink.readEventsSince(highWaterSeq)).toEqual({ gap: false, events: [] });
+        expect(sink.readEventsSince(0)).toMatchObject({ gap: true, events: [] });
+        expect(sink.readEventsSince(highWaterSeq - 1)).toMatchObject({ gap: true, events: [] });
+        expect(sink.readEventsSince(highWaterSeq)).toEqual({ gap: false, events: [], upTo: highWaterSeq });
 
-        expect(await sink.readEventsSinceAsync(0)).toEqual({ gap: true, events: [] });
-        expect(await sink.readEventsSinceAsync(highWaterSeq - 1)).toEqual({ gap: true, events: [] });
-        expect(await sink.readEventsSinceAsync(highWaterSeq)).toEqual({ gap: false, events: [] });
+        expect(await sink.readEventsSinceAsync(0)).toMatchObject({ gap: true, events: [] });
+        expect(await sink.readEventsSinceAsync(highWaterSeq - 1)).toMatchObject({ gap: true, events: [] });
+        expect(await sink.readEventsSinceAsync(highWaterSeq)).toEqual({ gap: false, events: [], upTo: highWaterSeq });
 
         engine.dispose();
       } finally {
@@ -939,8 +939,8 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
         expect(reopened.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM events').get()?.cnt).toBe(0);
         expect(reopened.getCurrentSeq()).toBeGreaterThan(1_100);
         expect(reopened.getArchivedThroughSeq()).toBe(reopened.getCurrentSeq());
-        expect(reopened.readEventsSince(0)).toEqual({ gap: true, events: [] });
-        expect(reopened.readEventsSince(reopened.getCurrentSeq())).toEqual({ gap: false, events: [] });
+        expect(reopened.readEventsSince(0)).toMatchObject({ gap: true, events: [] });
+        expect(reopened.readEventsSince(reopened.getCurrentSeq())).toMatchObject({ gap: false, events: [] });
       } finally {
         reopened.close();
       }

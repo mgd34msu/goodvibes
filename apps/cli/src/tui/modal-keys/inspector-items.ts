@@ -8,6 +8,7 @@ import {
   callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem,
   type MemoryEntry, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
 } from './loaders.ts';
+import { NEW_ENTRIES } from './new-entries.ts';
 
 export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 
@@ -24,6 +25,12 @@ const NEW_HOOK: ResourceInspectorItem = {
   label: 'New hook…',
   detailLines: ['Runs by itself before or after a tool or a reply. It can warn, refuse or ask.'],
 };
+
+/** The last row of the other lists. Skills, workflows, channels and the computers of a cluster are not made here. */
+function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
+  const entry = NEW_ENTRIES[wm.resourceKind];
+  return entry ? [{ id: 'new', isNew: true, label: entry.row, detailLines: [entry.about] }] : [];
+}
 
 const runningHookItem = ({ id, name, stage, target, startedAt }: RunningHook): ResourceInspectorItem => ({
   id,
@@ -56,7 +63,7 @@ export function foundItems(wm: InspectorModal): InspectorModal['found'] {
 
 export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[] {
   const found = foundItems(wm);
-  if (found) return found.items;
+  if (found) return [...found.items, ...newEntryRow(wm)];
   const filtered = filterInspectorItems(wm.items, wm.query);
   if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
   if (wm.resourceKind === 'hooks') {
@@ -69,28 +76,33 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
     ];
   }
   const query = wm.query.trim();
-  if (wm.resourceKind !== 'memory' || !query) return filtered;
+  if (wm.resourceKind !== 'memory' || !query) return [...filtered, ...newEntryRow(wm)];
   return [...filtered, {
     id: 'search',
     isSearch: true,
     label: `Search memories for "${query}"`,
     detailLines: ['Finds the memories that have any of these words or are similar, best match first.'],
-  }];
+  }, ...newEntryRow(wm)];
 }
 
 const isSame = (a: ResourceInspectorItem | undefined, b: ResourceInspectorItem | undefined): boolean => a?.id === b?.id && a?.project === b?.project;
 
 /**
  * Changes what stands in the list. The selected item stays selected, and open if it was, as long as it is among them. A list
- * that comes late begins at its first entry like any other, not at the row that was there without it.
+ * that comes late begins at its first entry like any other, not at the row that was there without it. What the person just
+ * made is selected.
  */
 export function keepSelected(wm: InspectorModal, change: () => void): void {
   const before = shownItems(wm)[wm.selectedIndex];
   change();
   const shown = shownItems(wm);
-  const at = !wm.isTouched && (before?.isNew || before?.isSearch)
-    ? shown.findIndex((item) => !item.isRunning)
-    : shown.findIndex((item) => isSame(item, before));
+  const made = wm.justMade === undefined ? -1 : shown.findIndex((item) => item.id === wm.justMade);
+  const at = made >= 0
+    ? made
+    : !wm.isTouched && (before?.isNew || before?.isSearch)
+      ? shown.findIndex((item) => !item.isRunning)
+      : shown.findIndex((item) => isSame(item, before));
+  if (made >= 0) wm.justMade = undefined;
   if (at < 0) wm.readFrom = undefined;
   wm.selectedIndex = at < 0 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
   if (before && !isSame(shown[wm.selectedIndex], before)) wm.cameUnderAt = Date.now();
@@ -102,7 +114,10 @@ export function isForItemBefore(wm: InspectorModal, { name, ctrl = false }: Moda
   const { cameUnderAt = 0 } = wm;
   wm.cameUnderAt = undefined;
   const isForItem = nav === 'choose' || name === 'return' || name === 'delete' || (nav === null && ctrl && name !== 'u');
-  if (!isForItem) wm.isTouched = true;
+  if (!isForItem) {
+    wm.isTouched = true;
+    wm.justMade = undefined;
+  }
   return isForItem && Date.now() - cameUnderAt < JUST_SHOWN_MS;
 }
 

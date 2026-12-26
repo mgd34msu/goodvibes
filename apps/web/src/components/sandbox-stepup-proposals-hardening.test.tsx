@@ -701,7 +701,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         await flushMicrotasks();
       });
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('safety cap');
+      expect(rootEl.textContent).toContain('The page is too large: more than 2 MB.');
       await act(async () => { root.unmount(); });
     } finally {
       globalThis.fetch = prevFetch;
@@ -1619,7 +1619,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       await flushMicrotasks();
     });
     const queuedTrayAfterEdit = rootEl.querySelector('section[aria-label="Messages waiting to be sent"]')!;
-    const queueInput = queuedTrayAfterEdit.querySelector('input')!;
+    const queueInput = queuedTrayAfterEdit.querySelector('textarea')!;
     await act(async () => {
       changeInput(queueInput, 'Updated follow-up prompt');
       await flushMicrotasks();

@@ -1,4 +1,4 @@
-import { NOT_REACHED, whyNotLoaded } from '@goodvibes/client-runtime';
+import { NOT_REACHED, StoppedWaitingError, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import { formatCopyReceipt, type CopyOutcome } from '../selection-clipboard.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
@@ -12,10 +12,10 @@ export const doneNotice = (text: string): string => DONE + text;
 /** The notice line of a screen for something that failed or was refused. */
 export const failedNotice = (text: string): string => FAILED + text;
 
-/** The same for what a failed call threw. */
+/** The same for what a failed call threw. One that nobody waits for any more has not failed. */
 export function failure(err: unknown, what?: string): string {
-  const reason = err instanceof Error ? err.message : String(err);
-  return failedNotice(what === undefined ? reason : `${what}: ${reason}`);
+  const text = what !== undefined ? whyNotDone(what, err) : err instanceof Error ? err.message : String(err);
+  return err instanceof StoppedWaitingError ? text : failedNotice(text);
 }
 
 /** The same for what became of copying something. */

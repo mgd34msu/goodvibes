@@ -22,6 +22,11 @@ function formatSafeOAuthError(json: Record<string, unknown>): string {
   return firstChars(redactLocalText(summary), 240);
 }
 
+const noDetailsText = (url: string, status: number): string => `${url} gave no details for signing in (HTTP ${status})`;
+const noBrowserSignInText = (issuer: string): string => `${issuer} doesn't offer a sign-in in the browser`;
+const otherIssuerText = (expected: string, got: string | null | undefined): string =>
+  `The sign-in came back from ${got || 'an address that is not named'}, not from ${expected}`;
+
 /**
  * MCP OAuth 2.1 discovery (RFC 9728 PRM, RFC 8414 / OIDC AS), CIMD validation, PKCE S256,
  * RFC 7591 Dynamic Client Registration, RFC 8707/9207 token exchange, and single-flight +
@@ -222,13 +227,13 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid OAuth URL: "${rawUrl}"`);
+    throw new Error(`The address for signing in is not a web address: "${rawUrl}"`);
   }
   if (parsed.protocol !== 'https:' && !(opts?.allowHttp && parsed.protocol === 'http:')) {
-    throw new Error(`Refused non-HTTPS OAuth URL "${rawUrl}" (set allowHttp only for trusted local endpoints)`);
+    throw new Error(`The address for signing in has to begin with https://: ${rawUrl}`);
   }
   if (isCloudMetadataHost(parsed.hostname)) {
-    throw new Error(`Refused cloud metadata OAuth URL "${rawUrl}"`);
+    throw new Error(`GoodVibes doesn't sign in at the metadata address of a cloud: ${rawUrl}`);
   }
   const useRealTransport = (opts?.fetchImpl ?? fetch) === fetch;
   const hostLower = parsed.hostname.toLowerCase();
@@ -252,7 +257,7 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
   }
   // Public internet OAuth endpoints MUST always use HTTPS even when allowHttp is enabled for local/approved endpoints.
   if (parsed.protocol !== 'https:') {
-    throw new Error(`Refused non-HTTPS public OAuth URL "${rawUrl}" (allowHttp is permitted only for loopback or explicitly approvedPrivateHosts)`);
+    throw new Error(`An address for signing in that is on the internet has to begin with https://: ${rawUrl}`);
   }
   if (!useRealTransport && !opts?.dnsLookupFn) {
     return { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
@@ -351,7 +356,7 @@ export async function fetchSafeOAuthJson(
   const fetcher = opts?.fetchImpl ?? fetch;
   const useRealTransport = fetcher === fetch;
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(new Error('OAuth metadata request timed out')), OAUTH_FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => ac.abort(new Error(`${new URL(rawUrl).host} did not answer`)), OAUTH_FETCH_TIMEOUT_MS);
   if (typeof timer.unref === 'function') timer.unref();
   const onAbort = (): void => ac.abort(opts?.signal?.reason);
   opts?.signal?.addEventListener('abort', onAbort, { once: true });
@@ -373,21 +378,21 @@ export async function fetchSafeOAuthJson(
         });
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {});
-      throw new OAuthAnswerError(`Refused HTTP ${res.status} redirect while fetching OAuth endpoint "${rawUrl}"`, res.status);
+      throw new OAuthAnswerError(`${rawUrl} points to another address (HTTP ${res.status}), and a sign-in doesn't go there`, res.status);
     }
     const bounded = await readBoundedTextStream(res, MAX_OAUTH_METADATA_BYTES);
     if (bounded.truncated || Buffer.byteLength(bounded.text, 'utf8') > MAX_OAUTH_METADATA_BYTES) {
-      throw new OAuthAnswerError(`OAuth response from "${rawUrl}" exceeded ${MAX_OAUTH_METADATA_BYTES} bytes`, res.status);
+      throw new OAuthAnswerError(`The answer of ${rawUrl} is too large for one about signing in`, res.status);
     }
     const text = bounded.text;
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new OAuthAnswerError(`OAuth endpoint "${rawUrl}" returned non-JSON body (HTTP ${res.status})`, res.status);
+      throw new OAuthAnswerError(noDetailsText(rawUrl, res.status), res.status);
     }
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new OAuthAnswerError(`OAuth endpoint "${rawUrl}" returned non-object JSON`, res.status);
+      throw new OAuthAnswerError(noDetailsText(rawUrl, res.status), res.status);
     }
     return { status: res.status, json: parsed as Record<string, unknown> };
   } finally {
@@ -449,13 +454,13 @@ export async function discoverProtectedResourceMetadata(
   for (const cand of candidates) {
     try {
       const { status, json } = await fetchSafeOAuthJson(cand.url, opts);
-      if (status !== 200) throw new OAuthAnswerError(`PRM discovery at "${cand.url}" returned HTTP ${status}`, status);
+      if (status !== 200) throw new OAuthAnswerError(noDetailsText(cand.url, status), status);
       const resource = typeof json['resource'] === 'string' ? json['resource'] : '';
       const authServers = Array.isArray(json['authorization_servers'])
         ? json['authorization_servers'].filter((x): x is string => typeof x === 'string' && x.length > 0)
         : [];
       if (!resource || authServers.length === 0) {
-        throw new Error(`Invalid PRM metadata at "${cand.url}": missing resource or authorization_servers`);
+        throw new Error(`${cand.url} doesn't say where to sign in`);
       }
       const canonServer = canonicalizeResourceUrl(serverUrl);
       const canonRes = canonicalizeResourceUrl(resource);
@@ -463,13 +468,13 @@ export async function discoverProtectedResourceMetadata(
         ? oauthTokenMatchesServerUrl(canonRes, canonServer)
         : canonRes === canonServer;
       if (!validResource) {
-        throw new Error(`PRM resource mismatch: expected "${canonServer}", got "${canonRes}"`);
+        throw new Error(`The sign-in that the server offers is for another address: ${canonRes}, not ${canonServer}`);
       }
       const bearerMethods = Array.isArray(json['bearer_methods_supported'])
         ? json['bearer_methods_supported'].filter((x): x is string => typeof x === 'string')
         : undefined;
       if (bearerMethods && !bearerMethods.includes('header')) {
-        throw new Error(`PRM at "${cand.url}" does not support header bearer tokens`);
+        throw new Error(`The server wants its sign-in sent in a way that GoodVibes doesn't know (${cand.url})`);
       }
       const scopes = Array.isArray(json['scopes_supported'])
         ? json['scopes_supported'].filter((x): x is string => typeof x === 'string')
@@ -485,7 +490,7 @@ export async function discoverProtectedResourceMetadata(
     }
   }
   // What is wrong with the address the server names says more than that the usual places have nothing.
-  const why = (named ? failures[0] : failures.at(-1)) ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
+  const why = (named ? failures[0] : failures.at(-1)) ?? new Error(`${serverUrl} doesn't say where to sign in`);
   throw failures.every((err) => err instanceof OAuthAnswerError && err.isFinal) ? new NoSignInPlaceError(why.message) : why;
 }
 
@@ -514,18 +519,18 @@ export async function discoverAuthorizationServerMetadata(
     try {
       const { status, json } = await fetchSafeOAuthJson(url, opts);
       if (status !== 200) {
-        lastErr = new Error(`AS metadata at "${url}" returned HTTP ${status}`);
+        lastErr = new Error(noDetailsText(url, status));
         continue;
       }
       const issuer = typeof json['issuer'] === 'string' ? json['issuer'] : '';
       // RFC 8414 §3.3 exact string issuer comparison (no trailing-slash folding)
       if (issuer !== authServerUrl) {
-        throw new Error(`AS issuer mismatch: expected "${authServerUrl}", got "${issuer}"`);
+        throw new Error(`${url} is about signing in at another address: ${issuer || 'none'}, not ${authServerUrl}`);
       }
       const authEp = typeof json['authorization_endpoint'] === 'string' ? json['authorization_endpoint'] : '';
       const tokenEp = typeof json['token_endpoint'] === 'string' ? json['token_endpoint'] : '';
       if (!authEp || !tokenEp) {
-        throw new Error(`AS metadata at "${url}" missing authorization_endpoint or token_endpoint`);
+        throw new Error(`${url} doesn't name the page to sign in on`);
       }
       await assertSafeOAuthUrl(authEp, opts);
       await assertSafeOAuthUrl(tokenEp, opts);
@@ -536,13 +541,13 @@ export async function discoverAuthorizationServerMetadata(
         ? json['response_types_supported'].filter((x): x is string => typeof x === 'string')
         : undefined;
       if (respTypes && !respTypes.includes('code')) {
-        throw new Error(`AS at "${url}" does not support response_type=code`);
+        throw new Error(noBrowserSignInText(authServerUrl));
       }
       const grantTypes = Array.isArray(json['grant_types_supported'])
         ? json['grant_types_supported'].filter((x): x is string => typeof x === 'string')
         : undefined;
       if (grantTypes && !grantTypes.includes('authorization_code')) {
-        throw new Error(`AS at "${url}" does not support authorization_code grant`);
+        throw new Error(noBrowserSignInText(authServerUrl));
       }
       const challengeMethods = Array.isArray(json['code_challenge_methods_supported'])
         ? json['code_challenge_methods_supported'].filter((x): x is string => typeof x === 'string')
@@ -565,7 +570,7 @@ export async function discoverAuthorizationServerMetadata(
       lastErr = err instanceof Error ? err : new Error(String(err));
     }
   }
-  throw lastErr ?? new Error(`Failed RFC 8414 / OIDC discovery for "${authServerUrl}"`);
+  throw lastErr ?? new Error(`${authServerUrl} doesn't name the page to sign in on`);
 }
 
 const FORBIDDEN_REDIRECT_SCHEMES = new Set(['javascript:', 'data:', 'file:', 'vbscript:', 'blob:']);
@@ -645,7 +650,7 @@ export function buildMcpOAuthPkceAuthorization(params: {
   readonly resource: string;
 } {
   if (!params.asMetadata.pkceSupported) {
-    throw new Error(`Authorization server "${params.asMetadata.issuer}" does not advertise PKCE S256 support; refusing insecure OAuth flow.`);
+    throw new Error(`The sign-in at ${params.asMetadata.issuer} isn't protected against being intercepted (it doesn't offer PKCE), so GoodVibes doesn't start it.`);
   }
   const safeRedirectUri = validateMcpOAuthRedirectUri(params.redirectUri, {
     allowedNativeSchemes: params.allowedNativeSchemes,
@@ -697,7 +702,7 @@ export async function registerMcpOAuthClient(
   opts?: OAuthFetchOptions,
 ): Promise<McpOAuthClientRegistration> {
   if (!asMetadata.registration_endpoint) {
-    throw new Error(`Authorization server "${asMetadata.issuer}" does not expose a registration_endpoint`);
+    throw new Error(`${asMetadata.issuer} doesn't let programs register themselves, and GoodVibes can't sign in there without that. If the server also takes a key, give it one.`);
   }
   if (!Array.isArray(params.redirectUris) || params.redirectUris.length === 0) {
     throw new Error('OAuth dynamic client registration requires at least one valid redirect_uri.');
@@ -726,16 +731,16 @@ export async function registerMcpOAuthClient(
     }),
   });
   if (status !== 200 && status !== 201) {
-    throw new Error(`Dynamic client registration failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
+    throw new Error(`${asMetadata.issuer} refused to register GoodVibes for a sign-in (HTTP ${status}): ${formatSafeOAuthError(json)}`);
   }
   const clientId = typeof json['client_id'] === 'string' ? json['client_id'] : '';
-  if (!clientId) throw new Error('Dynamic client registration response missing client_id');
+  if (!clientId) throw new Error(`${asMetadata.issuer} registered GoodVibes for a sign-in without giving it a client ID`);
   const echoedUris = Array.isArray(json['redirect_uris'])
     ? json['redirect_uris'].filter((x): x is string => typeof x === 'string')
     : [];
   for (const reqUri of safeRedirectUris) {
     if (!echoedUris.includes(reqUri)) {
-      throw new Error(`Dynamic client registration did not echo requested redirect_uri "${reqUri}"`);
+      throw new Error(`${asMetadata.issuer} doesn't accept the address a sign-in comes back to: ${reqUri}`);
     }
   }
   const authMethodRaw = typeof json['token_endpoint_auth_method'] === 'string' ? json['token_endpoint_auth_method'] : preferredMethod;
@@ -759,10 +764,10 @@ export function verifyOAuthCallbackIssuer(
 ): void {
   if (asMetadata.authorization_response_iss_parameter_supported) {
     if (!callbackIss || callbackIss !== asMetadata.issuer) {
-      throw new Error(`OAuth callback missing or mismatched RFC 9207 iss parameter (expected "${asMetadata.issuer}", got "${callbackIss ?? ''}")`);
+      throw new Error(otherIssuerText(asMetadata.issuer, callbackIss));
     }
   } else if (callbackIss && callbackIss !== asMetadata.issuer) {
-    throw new Error(`OAuth callback iss mismatch (expected "${asMetadata.issuer}", got "${callbackIss}")`);
+    throw new Error(otherIssuerText(asMetadata.issuer, callbackIss));
   }
 }
 
@@ -864,7 +869,7 @@ export async function exchangeMcpOAuthCode(
     body: form.toString(),
   });
   if (status !== 200) {
-    throw new Error(`OAuth token exchange failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
+    throw new Error(`${params.asMetadata.issuer} did not finish the sign-in (HTTP ${status}): ${formatSafeOAuthError(json)}`);
   }
   const validated = parseValidatedOAuthTokenFields(json, 'Bearer');
   const tokenHost = hostOf(params.asMetadata.token_endpoint);
@@ -944,6 +949,7 @@ interface InFlightMcpRefreshWaiter {
 }
 
 interface InFlightMcpRefreshState {
+  readonly refreshToken: string;
   readonly waiters: InFlightMcpRefreshWaiter[];
   sealed: boolean;
   resolvedToken?: McpOAuthTokenRecord | undefined;
@@ -987,7 +993,12 @@ export async function refreshMcpOAuthTokens(
   // (issuer, clientId, resource) rather than refreshToken digest so callers holding older vs rotated
   // refresh tokens serialize before reading loadLatestToken() and never double-spend a rotating token.
   const key = `${token.issuer}::${token.clientId}::${token.resource}`;
-  const existing = inFlightMcpRefreshes.get(key);
+  let existing = inFlightMcpRefreshes.get(key);
+  while (existing && !existing.state.sealed && existing.state.refreshToken !== token.refreshToken) {
+    // This sign-in before it was renewed, or that of another account: `loadLatestToken` has the right one afterwards.
+    await existing.promise.catch(() => {});
+    existing = inFlightMcpRefreshes.get(key);
+  }
   if (existing && !existing.state.sealed) {
     let waiterPromise: Promise<void> | undefined;
     if (opts?.saveToken) {
@@ -1021,6 +1032,7 @@ export async function refreshMcpOAuthTokens(
   }
 
   const state: InFlightMcpRefreshState = {
+    refreshToken: token.refreshToken,
     waiters: [],
     sealed: false,
   };

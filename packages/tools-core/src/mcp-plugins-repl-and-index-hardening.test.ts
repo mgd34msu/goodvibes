@@ -280,14 +280,14 @@ describe('MCP OAuth, server teardown, and client lifecycle hardening', () => {
         allowHttp: true,
         dnsLookupFn: publicDns,
       }),
-    ).rejects.toThrow(/non-HTTPS/i);
+    ).rejects.toThrow(/has to begin with https/);
 
     await expect(
       assertSafeOAuthUrl('http://auth.example.com/token', {
         allowHttp: true,
         fetchImpl: (async () => new Response('ok')) as unknown as typeof fetch,
       }),
-    ).rejects.toThrow(/non-HTTPS/i);
+    ).rejects.toThrow(/has to begin with https/);
 
     // Loopback and approvedPrivateHosts remain allowed with allowHttp: true
     const localUrl = await assertSafeOAuthUrl('http://127.0.0.1:8080/token', { allowHttp: true });
@@ -504,7 +504,7 @@ describe('MCP OAuth, server teardown, and client lifecycle hardening', () => {
     try {
       await client.start();
       // Wait for stdout EOF disconnect to trigger readLoop finally -> process-group teardown
-      await expect(client.request('tools/list', {}, 2_000)).rejects.toThrow(/disconnected|not started|stopped/i);
+      await expect(client.request('tools/list', {}, 2_000)).rejects.toThrow(/is not running: it closed its output/);
       await client.stop();
 
       const pidRaw = Number.parseInt(await Bun.file(pidFile).text(), 10);

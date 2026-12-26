@@ -1,8 +1,8 @@
-import { Suspense, useEffect, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates,
-  fleetNodeStatus, nameOfProgram, newIdempotencyKey, stateWords, type ChangeableContract, type ClientRuntimeState,
+  fleetNodeStatus, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, type ChangeableContract, type ClientRuntimeState,
   type ContractChange as ContractChangeInput, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
@@ -10,13 +10,13 @@ import { firstChars, type ApprovalAnswer, type ApprovalScope, type DriverId } fr
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
+import { useOtherMachines } from '../lib/machines.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import {
-  parseContractCriteria,
   parseWorkApprovalParams,
   resolveTabDeepLink,
   type PendingApprovalDeepLink,
@@ -28,6 +28,7 @@ import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
+import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
@@ -35,7 +36,7 @@ const EcosystemOpsPanel = lazy(() =>
 );
 const UsagePage = lazy(() => import('./UsagePage.tsx'));
 
-export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
+export { parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
 
 interface ContractRow extends ChangeableContract {
   readonly projectId: string;
@@ -53,9 +54,28 @@ interface ContractTaskRow {
 
 type AttemptRow = ContractAttemptView;
 
-/** The states of a chat that aren't a plain word by themselves. */
+/** Drawn again only when a chat changes, not with every other change on the page. */
+const ChatRows = memo(function ChatRows({ chats, onSelect }: {
+  readonly chats: ClientRuntimeState['sessions'];
+  readonly onSelect: (id: string) => void;
+}) {
+  return (
+    <div className="gv-long-list">
+      <ListParts rows={chats}>
+        {(chat) => (
+          <button type="button" className="gv-nav-item" onClick={() => onSelect(chat.id)}>
+            <span style={{ minWidth: 0 }}>{chat.title}</span>
+            <span className="gv-pill">{nameOfProgram(chat.driverId)} · {stateWords(chat.status)}</span>
+          </button>
+        )}
+      </ListParts>
+    </div>
+  );
+});
+
 export function WorkView(props: {
   readonly client: GoodVibesClient | null;
+  readonly hostId?: string | undefined;
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
   readonly activeCwd?: string | undefined;
@@ -68,10 +88,16 @@ export function WorkView(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const {
-    client, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, usageMachines, onOpenConversation, onNotify,
+    client, hostId, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, usageMachines, onOpenConversation, onNotify,
   } = props;
+  const onSelect = useRef(onSelectSession);
+  onSelect.current = onSelectSession;
+  const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
+  const otherMachines = useOtherMachines(
+    client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
+  );
   const [contractsEnabled, setContractsEnabled] = useState(true);
   const [observeEnabled, setObserveEnabled] = useState(true);
   const [contracts, setContracts] = useState<readonly ContractRow[]>([]);
@@ -418,12 +444,11 @@ export function WorkView(props: {
                   setCreatingContract(true);
                   const emptied = emptiedSince();
                   try {
-                    const criteria = parseContractCriteria(newGoal, newCriteria);
                     const created = await callWithStepUp<ContractRow>('contracts.create', {
                       projectId,
                       title: newTitle.trim(),
                       goal: newGoal.trim(),
-                      criteria: criteria.length > 0 ? criteria : [newGoal.trim()],
+                      criteria: parseContractCriteria(newGoal, newCriteria),
                     });
                     if (!isCurrentHost(reqClient, reqHostGen)) return;
                     setNewTitle(emptied(newTitle));
@@ -684,7 +709,7 @@ export function WorkView(props: {
       )}
 
       {subTab === 'automation' && (
-        <AutomationView client={client} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
+        <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
       )}
 
       {subTab === 'approvals' && (
@@ -778,12 +803,7 @@ export function WorkView(props: {
         <div className="gv-dest-grid">
           <div className="gv-card">
             <strong>Chats ({state.sessions.length})</strong>
-            {state.sessions.map((s) => (
-              <button key={s.id} type="button" className="gv-nav-item" onClick={() => onSelectSession(s.id)}>
-                <span>{s.title}</span>
-                <span className="gv-pill">{nameOfProgram(s.driverId)} · {stateWords(s.status)}</span>
-              </button>
-            ))}
+            <ChatRows chats={state.sessions} onSelect={selectChat} />
           </div>
           <div className="gv-card">
             <strong>Running Agents ({state.fleet.filter((n) => !n.isBackgroundService).length})</strong>
@@ -791,7 +811,7 @@ export function WorkView(props: {
               <div key={n.id} className="gv-row-between">
                 <span>
                   {n.label} ({AGENT_WORDS[n.kind]})
-                  {n.hostNodeId ? ` · on ${n.hostNodeId}` : ''}
+                  {n.hostNodeId ? ` · on ${otherMachines.nameOf(n.hostNodeId)}` : ''}
                 </span>
                 <span className="gv-pill">{stateWords(fleetNodeStatus(state, n))}</span>
               </div>

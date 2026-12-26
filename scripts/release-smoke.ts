@@ -20,9 +20,9 @@
  *   bun scripts/release-smoke.ts --bin-dir <dir> [--runtime-dir <dir>] [--tag <v1.2.3>]
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { removeTemporaryFolder, temporaryFolder } from './temporary-folder.ts';
 
 interface CliArgs {
   readonly binDir: string;
@@ -263,7 +263,7 @@ async function run(): Promise<void> {
   assert(existsSync(agentBin), `Missing compiled agent binary: ${agentBin}`);
   assert(existsSync(daemonBin), `Missing compiled daemon binary: ${daemonBin}`);
 
-  const smokeRoot = mkdtempSync(join(tmpdir(), 'gv-release-smoke-'));
+  const smokeRoot = temporaryFolder('gv-release-smoke-');
   const homeDir = join(smokeRoot, 'home');
   const dataDir = join(smokeRoot, 'gv-data');
   const workspaceDir = join(smokeRoot, 'workspace');
@@ -684,7 +684,7 @@ async function run(): Promise<void> {
     if (daemonProc && daemonProc.exitCode === null) {
       try { daemonProc.kill('SIGKILL'); } catch { /* ignore */ }
     }
-    try { rmSync(smokeRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    removeTemporaryFolder(smokeRoot);
   }
 }
 

@@ -1,12 +1,13 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { BY_NAME, REPORTS, type GitPush, type GitReports } from './git-reports.ts';
-import { GitSettingsCopy } from './git-settings.ts';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
+import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
+import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
 import { moveBetween } from './move-entry.ts';
 import { isPathEqual } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
-import { coreSetting } from './worktree-git.ts';
+import { coreSetting, folderOfGitFolder } from './worktree-git.ts';
 
 /**
  * Git for a command on macOS, where nothing can be mounted in the place of a repository's settings, and nobody can do for
@@ -18,6 +19,11 @@ import { coreSetting } from './worktree-git.ts';
  * on `PATH` and names that folder in `GIT_COMMON_DIR`, but only where Git reads or saves what belongs to a branch, and
  * only for these repositories: Git takes the variable for whatever repository it works in, so what it starts itself must
  * not get it. That is why hooks are called without it too.
+ *
+ * With Landlock alone no file can be made in the real folder either, because there are closed ones in it. There a Git that
+ * changes something works in the second folder altogether (`GIT_DIR`), with copies of the files that aren't in a folder of
+ * their own. GoodVibes gives it these when it says that it starts, and puts them back when it has ended (`git-files.ts`).
+ * What it starts itself is told the real folder again (`outsideScript`).
  *
  * A Git that is called by its full path comes past all this. Where the text of the command names one, the shell gets a
  * function of that name. For any other, GoodVibes saves afterwards what it could not (see `git-reports.ts`). So that a
@@ -53,11 +59,32 @@ export function withNamedGits(argv: readonly string[], { folder }: GitCommand): 
 export const GIT_COMMAND_FOLDER = 'bin';
 /** Beside the `git`: the settings of the person, for a Git that is not called through it. */
 const SETTINGS = 'settings';
+/** Beside it as well: lines for a shell that a Git with a second folder has started. What runs there is not to know about it. */
+const OUTSIDE = 'outside';
 
 /** What Git may make anew in the folder, or put something else in the place of. It follows a link for that. */
 const MAY_COME = ['packed-refs', 'shallow', 'gc.pid'];
 
+/**
+ * In a second folder: what stands for the folders of linked worktrees, and for the one above them. Git has to be told such a
+ * folder, because it doesn't go by GIT_COMMON_DIR when it looks for the packed branches.
+ */
+const LINKED = '.linked';
+/** Beside a second folder, after its name: what GoodVibes notes about the files of linked worktrees. */
+const TREES = '.trees';
+/** In the folder of a linked worktree: where it belongs, and its own settings. */
+const CLOSED_IN_LINKED: ReadonlySet<string> = new Set(['commondir', 'gitdir', 'config.worktree', 'locked']);
+
+/**
+ * For the upkeep that Git does by itself after a commit. It deletes a loose branch as soon as it has packed it, and that
+ * would be in the real folder before the packed one is. And it must not go on once the second folder is gone.
+ */
+const UPKEEP = '[gc]\n\tpackRefs = false\n\tautoDetach = false\n[maintenance]\n\tautoDetach = false\n[maintenance "pack-refs"]\n\tenabled = false\n';
+
 const quoted = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
+
+/** The same for a settings file of Git. */
+const settingText = (text: string): string => `"${text.replace(/[\\"]/g, '\\$&').replaceAll('\n', '\\n').replaceAll('\t', '\\t')}"`;
 
 const lstatOrNull = (path: string) => lstatSync(path, { throwIfNoEntry: false }) ?? null;
 
@@ -70,23 +97,37 @@ const isProgram = (path: string): boolean => {
   }
 };
 
-/** Calls the repository's own hook as Git would without us. `isElsewhere`: Git was told to look here for it. */
-const hookScript = (hook: string, isElsewhere: boolean): string => `#!/bin/sh
-unset GIT_COMMON_DIR GIT_TRACE2_PARENT_NAME
-${isElsewhere ? 'GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - 1))\n[ "$GIT_CONFIG_COUNT" -gt 0 ] || unset GIT_CONFIG_COUNT\n' : ''}[ -x ${quoted(hook)} ] || exit 0
-exec ${quoted(hook)} "$@"
-`;
+/** A setting that a Git is told with its call. */
+type Told = readonly [key: string, value: string];
+
+/** The files that settings include by a path that starts where they are. A Git with the copy would look for them beside that. */
+function includedBeside({ copy, file }: GitSettingsCopy): readonly Told[] {
+  if (!/^[^#;\n]*\bpath\s*=/im.test(readFileSync(copy, 'latin1'))) return [];
+  const listed = askGit('config', '--file', copy, '--no-includes', '-z', '--get-regexp', '^include(if\\..*)?\\.path$') ?? '';
+  return listed.split('\0').flatMap((entry) => {
+    const cut = entry.indexOf('\n');
+    const [key, value, folder] = [entry.slice(0, cut), entry.slice(cut + 1), dirname(file)];
+    if (cut < 0 || /^(?:$|\/|~|%\()/.test(value)) return [];
+    // The same goes for the folder in a condition.
+    return [[key.replace(/^(includeif\.gitdir(?:\/i)?:)\.(?=\/)/i, (_, start: string) => start + folder), resolve(folder, value)] as const];
+  });
+}
 
 /** The second folder of one repository. */
 export class GitFolderCopy {
   readonly folder: string;
   /** The hooks lie beside it, where the command can't write. */
   readonly hooks: string;
-  /** Whether there are hooks in another folder, which the settings name. */
-  hasHooksElsewhere = false;
+  /** What every Git that uses it is told, because it would not find it there. */
+  private readonly told: Told[] = [];
   /** Whether everything that Git has made in it is in the real folder. */
   isSaved = false;
-  private hasMadeWorktrees = false;
+  /** Folders in the real one that were missing before. */
+  private readonly made: string[] = [];
+  /** The files in it, where the command can't make any in the real folder. */
+  files: GitFiles | undefined;
+  /** The same for each linked worktree that a Git of the command has worked in, by the name of its folder. */
+  private readonly linked = new Map<string, GitFiles>();
 
   /** `never`: names in the real folder that a command must not make or change. */
   constructor(readonly settings: GitSettingsCopy, readonly real: string, private readonly never: readonly string[]) {
@@ -94,25 +135,131 @@ export class GitFolderCopy {
     this.hooks = `${this.folder}.hooks`;
   }
 
-  /** `top` is a folder of the repository's own files: its hooks can lie there. */
-  begin(top: string): boolean {
+  /**
+   * `top` is a folder of the repository's own files: its hooks can lie there. `isAlone`: nothing can be made in the real
+   * folder itself, so what isn't a folder there is a copy here.
+   */
+  begin(top: string, isAlone: boolean): boolean {
     if (!this.settings.prepare()) return false;
     writeFileSync(`${this.folder}.never`, this.never.join('\n'), { mode: 0o600 });
     const real = openFolder(this.real);
     let names: readonly string[];
     try {
-      if (!real.has('worktrees')) {
-        // A new worktree notes where its own folder is, so that has to be the real one from the start.
-        real.folder('worktrees', 'make').close();
-        this.hasMadeWorktrees = true;
+      // A new worktree notes where its own folder is, so that has to be the real one from the start. A history that is only
+      // here would not be found by a Git that doesn't use this folder.
+      for (const name of ['worktrees', ...(isAlone ? ['logs'] : [])]) {
+        if (real.has(name)) continue;
+        real.folder(name, 'make').close();
+        this.made.push(name);
       }
       names = real.names().filter((name) => name !== 'config' && name !== 'hooks' && !name.endsWith('.lock'));
     } finally {
       real.close();
     }
-    for (const name of new Set([...names, ...MAY_COME])) symlinkSync(join(this.real, name), join(this.folder, name));
+    if (isAlone) {
+      this.files = GitFiles.make(this.places());
+      this.files.linkOthers(['config', 'hooks']);
+    } else {
+      for (const name of new Set([...names, ...MAY_COME])) symlinkSync(join(this.real, name), join(this.folder, name));
+    }
+    this.told.push(...includedBeside(this.settings));
     symlinkSync(this.writeHooks(top) ? this.hooks : join(this.real, 'hooks'), join(this.folder, 'hooks'));
     return true;
+  }
+
+  private readonly isClosed = (name: string): boolean => ['config', 'hooks', ...this.never].some((closed) => isPathEqual(closed, name));
+
+  private places(): GitPlaces {
+    return { real: this.real, folder: this.folder, notes: this.folder, isClosed: this.isClosed };
+  }
+
+  /** For the folder of a linked worktree. */
+  private placesOf(id: string, notes: string): GitPlaces {
+    return {
+      ...this.places(),
+      insideReal: `worktrees/${id}`,
+      insideFolder: `${LINKED}/worktrees/${id}`,
+      notes,
+      isClosed: (name) => CLOSED_IN_LINKED.has(name),
+    };
+  }
+
+  private filesOf(id: string): GitFiles {
+    const known = this.linked.get(id);
+    if (known) return known;
+    if (id === '' || id === '.' || id === '..' || id.includes('/')) throw new Error('that is no worktree');
+    mkdirSync(`${this.folder}${TREES}`, { recursive: true, mode: 0o700 });
+    const notes = join(`${this.folder}${TREES}`, String(this.linked.size));
+    writeFileSync(`${notes}.of`, id, { mode: 0o600 });
+    const files = GitFiles.make(this.placesOf(id, notes));
+    this.linked.set(id, files);
+    return files;
+  }
+
+  /**
+   * For a Git that starts, before it goes on: gives it the files. `gitDir` and `commonDir` are what it was told. False if it
+   * has to wait. Undefined if it doesn't use this folder.
+   */
+  letBegin(pid: number, gitDir: string | undefined, commonDir: string | undefined, use: (own: string) => GitUse, isLast: boolean): boolean | undefined {
+    if (!this.files) return undefined;
+    if (gitDir === this.folder) return this.files.begin(pid, use(this.real), isLast);
+    if (commonDir === this.folder) return this.files.begin(pid, 'branches', isLast);
+    const above = join(this.folder, LINKED, 'worktrees');
+    if (gitDir === undefined || dirname(gitDir) !== above) return undefined;
+    const id = basename(gitDir);
+    const files = this.filesOf(id);
+    if (!files.begin(pid, use(join(this.real, 'worktrees', id)), isLast)) return false;
+    this.files.begin(pid, 'branches', true);
+    this.showLinked(id, files);
+    return true;
+  }
+
+  /** What Git looks for in the folder of a linked worktree and in the one above it, besides the files. */
+  private showLinked(id: string, files: GitFiles): void {
+    const [own, common, trees] = [
+      OpenedFolder.open(this.folder, `${LINKED}/worktrees/${id}`), OpenedFolder.open(this.folder, LINKED), OpenedFolder.open(this.folder, `${LINKED}/worktrees`),
+    ];
+    try {
+      const pointer = join(own.at, 'commondir');
+      if (!lstatOrNull(pointer)) writeFileSync(pointer, '../..\n', { flag: 'wx', mode: 0o600 });
+      files.linkOthers();
+      for (const name of new Set([...readdirSync(this.folder), ...MAY_COME])) {
+        if (name !== LINKED && name !== 'worktrees' && !name.endsWith('.lock')) common.link(join('..', name), name);
+      }
+      // Git looks through them for the branches that are checked out.
+      for (const name of readdirSync(join(this.real, 'worktrees'))) trees.link(join(this.real, 'worktrees', name), name);
+    } finally {
+      for (const folder of [own, common, trees]) folder.close();
+    }
+  }
+
+  /** Once a Git has ended. */
+  end(pid: number): void {
+    for (const files of this.linked.values()) files.end(pid);
+    if (this.files?.end(pid)) this.settings.look();
+  }
+
+  /** The lines of the `git` for this one. */
+  toShell(settings: string): string {
+    return `if [ "$gv_common" -ef ${quoted(this.real)} ]; then
+  gv_copy=${quoted(this.folder)}
+  gv_settings=${quoted(settings)}
+${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
+  gv_bare=${/^(?:true|yes|on|1)$/i.test(coreSetting(this.real, 'bare') ?? '') ? '1' : ''}
+  gv_is_change "$@" || ${AS_CALLED}
+` : ''}${this.told.map(([key, value]) => `  gv_tell ${quoted(key)} ${quoted(value)}\n`).join('')}fi`;
+  }
+
+  /** Calls the repository's own hook as Git would without us. */
+  private hookScript(hook: string): string {
+    const count = this.told.length;
+    return `#!/bin/sh
+${this.files ? `. ${quoted(join(dirname(this.folder), GIT_COMMAND_FOLDER, OUTSIDE))}` : `unset GIT_COMMON_DIR GIT_TRACE2_PARENT_NAME${count > 0 ? `
+GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - ${count}))
+[ "$GIT_CONFIG_COUNT" -gt 0 ] || unset GIT_CONFIG_COUNT` : ''}`}
+[ -x ${quoted(hook)} ] || exit 0
+exec ${quoted(hook)} "$@"
+`;
   }
 
   private writeHooks(top: string): boolean {
@@ -125,12 +272,12 @@ export class GitFolderCopy {
       // There are none.
     }
     if (names.length === 0) return false;
-    this.hasHooksElsewhere = Boolean(elsewhere);
+    if (elsewhere) this.told.push(['core.hooksPath', this.hooks]);
     mkdirSync(this.hooks, { mode: 0o700 });
     for (const name of names) {
       // Git runs a hook in the top folder of the worktree, whichever that is.
       const hook = join(isAbsolute(from) ? from : `./${from}`, name);
-      writeFileSync(join(this.hooks, name), hookScript(isAbsolute(from) ? hook : `./${hook}`, this.hasHooksElsewhere), { mode: 0o700 });
+      writeFileSync(join(this.hooks, name), this.hookScript(isAbsolute(from) ? hook : `./${hook}`), { mode: 0o700 });
     }
     return true;
   }
@@ -141,80 +288,348 @@ export class GitFolderCopy {
    * `settings`.
    */
   finish(): readonly string[] {
+    const notes: string[] = [];
     openForOwner(this.folder, OWNER);
-    const own = openFolder(this.folder);
-    try {
-      const made = own.names().flatMap((name) => {
-        const st = lstatOrNull(join(this.folder, name));
-        return name !== 'config' && !name.endsWith('.lock') && (st?.isFile() || st?.isDirectory()) ? [[name, st] as const] : [];
-      });
-      // The history is complete now, so the list of where it was cut off is gone.
-      const isComplete = own.has('packed-refs') && !own.has('shallow') && lstatOrNull(join(this.real, 'shallow'))?.isFile() === true;
-      this.isSaved = true;
-      return made.length > 0 || isComplete || this.hasMadeWorktrees ? this.save(own, made, isComplete) : [];
-    } finally {
-      own.close();
+    this.isSaved = true;
+    const all: (readonly [files: GitFiles, inside: string])[] = [...this.linked].map(([id, files]) => [files, `worktrees/${id}`]);
+    if (this.files) all.push([this.files, '']);
+    for (const [files, inside] of all) {
+      const { notes: more, late } = files.finish();
+      notes.push(...more);
+      for (const [name, err] of late) {
+        this.isSaved = false;
+        notes.push(`${join(this.real, inside, name)} could not be saved (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and saved at the next start of GoodVibes.`);
+      }
     }
+    const names = readdirSync(this.folder);
+    // The history is complete now, so the list of where it was cut off is gone.
+    const isComplete = !this.files && names.includes('packed-refs') && !names.includes('shallow') && lstatOrNull(join(this.real, 'shallow'))?.isFile() === true;
+    notes.push(...this.moveMade('', '', this.isClosed));
+    if (this.linked.size > 0) notes.push(...this.moveMade(LINKED, '', this.isClosed));
+    for (const id of this.linked.keys()) {
+      // The pointer in there is GoodVibes' own.
+      notes.push(...this.moveMade(`${LINKED}/worktrees/${id}`, `worktrees/${id}`, (name) => name !== 'commondir' && CLOSED_IN_LINKED.has(name)));
+    }
+    if (isComplete || this.made.length > 0) notes.push(...this.tidyUp(isComplete ? ['shallow'] : []));
+    return notes;
   }
 
-  private save(own: HeldFolder, made: readonly (readonly [name: string, st: Stats])[], isComplete: boolean): readonly string[] {
-    const notes: string[] = [];
+  /** Deletes these files in the real folder, and the folders that were made in it for nothing. */
+  private tidyUp(files: readonly string[]): readonly string[] {
     let real: HeldFolder | undefined;
-    let problem: unknown;
     try {
       real = openFolder(this.real);
-      if (isComplete) real.remove('shallow');
+      for (const name of files) real.removeNow(name);
     } catch (err) {
-      problem = err;
+      return files.map((name) => `${join(this.real, name)} could not be deleted (${err instanceof Error ? err.message : String(err)}). Git has no more use for it.`);
+    } finally {
+      for (const name of this.made) {
+        try {
+          real?.removeEmpty(name);
+        } catch {
+          // There is something in it now.
+        }
+      }
+      real?.close();
     }
+    return [];
+  }
+
+  /** Moves what stands beside the links in a folder of this one to one in the real folder. What of it belongs to `GitFiles` is there already. */
+  private moveMade(insideFrom: string, insideTo: string, isClosed: (name: string) => boolean): readonly string[] {
+    const shown = join(this.real, insideTo);
+    const notes: string[] = [];
+    let from: HeldFolder | undefined;
+    let to: HeldFolder | undefined;
     try {
-      for (const [name, st] of made) {
-        const place = join(this.real, name);
-        if (this.never.some((one) => isPathEqual(one, name))) {
-          notes.push(`${place} is protected and was not saved.`);
+      from = openFolder(join(this.folder, insideFrom));
+      for (const name of from.names()) {
+        const st = lstatOrNull(join(from.path, name));
+        if (name === 'config' || name === LINKED || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) continue;
+        if (isClosed(name)) {
+          notes.push(`${join(shown, name)} is protected and was not saved.`);
           continue;
         }
         try {
-          if (!real) throw problem;
-          if (!real.has(name)) moveBetween(own, name, real, st);
+          to ??= openFolder(shown);
+          if (!to.has(name)) moveBetween(from, name, to, st);
         } catch (err) {
           this.isSaved = false;
-          notes.push(`${place} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${join(this.folder, name)}, and moved at the next start of GoodVibes.`);
+          notes.push(`${join(shown, name)} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and moved at the next start of GoodVibes.`);
         }
       }
-      if (this.hasMadeWorktrees) real?.removeEmpty('worktrees');
-    } catch {
-      // There is a worktree now.
+    } catch (err) {
+      this.isSaved = false;
+      notes.push(`What a Git has made for ${shown} could not be saved (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}.`);
     } finally {
-      real?.close();
+      from?.close();
+      to?.close();
     }
     return notes;
   }
 
-  /** The ones of these copies that a command of a GoodVibes that is no longer running had. */
-  static leftIn(copies: readonly GitSettingsCopy[]): readonly GitFolderCopy[] {
-    return copies.flatMap((copy) => {
+  /**
+   * The ones of these copies that a command of a GoodVibes that is no longer running had. Undefined while one of its Gits
+   * still works there.
+   */
+  static leftIn(dir: string, copies: readonly GitSettingsCopy[]): readonly GitFolderCopy[] | undefined {
+    const all = copies.flatMap((copy) => {
       try {
-        return [new GitFolderCopy(copy, dirname(copy.file), readFileSync(`${copy.folder}.never`, 'utf8').split('\n'))];
+        const left = new GitFolderCopy(copy, dirname(copy.file), readFileSync(`${copy.folder}.never`, 'utf8').split('\n'));
+        left.files = GitFiles.leftIn(left.places());
+        const trees = `${left.folder}${TREES}`;
+        for (const name of existsSync(trees) ? readdirSync(trees) : []) {
+          if (!name.endsWith('.of')) continue;
+          const id = readFileSync(join(trees, name), 'utf8');
+          try {
+            const files = GitFiles.leftIn(left.placesOf(id, join(trees, name.slice(0, -'.of'.length))));
+            if (files) left.linked.set(id, files);
+          } catch {
+            // The worktree is gone.
+          }
+        }
+        return [left];
       } catch {
         // It was shown the settings alone.
         return [];
       }
     });
+    const files = all.flatMap((left) => [...(left.files ? [left.files] : []), ...left.linked.values()]);
+    if (files.length > 0 && isGitAtWork(dir)) {
+      for (const each of files) each.leave();
+      return undefined;
+    }
+    for (const each of files) each.takeOver();
+    return all;
   }
+}
+
+/** Commands that read or save what belongs to a branch. */
+const ABOUT_BRANCHES = 'push | fetch | pull | branch | switch | checkout | status | log | show | diff | merge | cherry | rev-list | for-each-ref';
+
+/** Runs the real one as it was called. */
+const AS_CALLED = 'exec "$gv_git" "$@"';
+
+/** Which commands use the second folder. The others run as they were called. */
+const USES = `case $gv_name in
+  ${ABOUT_BRANCHES}) ;;
+  rev-parse) case " $* " in *' --git-common-dir '* | *' --git-path'*) ${AS_CALLED} ;; esac ;;
+  config) case "$*" in *branch.*) ;; *) ${AS_CALLED} ;; esac ;;
+  worktree) case " $* " in *' add '*) ;; *) ${AS_CALLED} ;; esac ;;
+  rebase) [ "$gv_left" -eq 0 ] || ${AS_CALLED} ;;
+  *) ${AS_CALLED} ;;
+esac`;
+
+/** These change nothing in the folder of a repository, except for objects. */
+const READS = [
+  'status', 'log', 'show', 'diff', 'rev-parse', 'rev-list', 'for-each-ref', 'ls-files', 'ls-tree', 'cat-file', 'describe', 'blame', 'annotate', 'grep', 'show-ref',
+  'merge-base', 'name-rev', 'check-ignore', 'check-attr', 'check-ref-format', 'diff-tree', 'diff-files', 'diff-index', 'hash-object', 'shortlog', 'var', 'version', 'cherry',
+  'count-objects', 'fsck', 'archive', 'whatchanged', 'format-patch', 'range-diff', 'ls-remote', 'verify-commit', 'verify-tag', 'verify-pack', 'commit-tree', 'merge-tree',
+  'mktree', 'mktag', 'clean', 'show-branch', 'patch-id', 'interpret-trailers', 'stripspace', 'fast-export', 'credential', 'difftool', 'request-pull',
+];
+/** These change nothing that is checked out. */
+const CHANGES_BRANCHES = new Set([
+  ...READS, 'branch', 'tag', 'fetch', 'push', 'pull', 'remote', 'gc', 'maintenance', 'repack', 'pack-refs', 'prune', 'notes', 'replace', 'config', 'worktree',
+]);
+
+/** These change something that is checked out, or are used by others for that. */
+const CHANGES_ALL = [
+  'add', 'am', 'apply', 'bisect', 'checkout', 'checkout-index', 'cherry-pick', 'clone', 'commit', 'fast-import', 'help', 'init', 'merge', 'mergetool', 'mv', 'read-tree',
+  'rebase', 'reflog', 'rerere', 'reset', 'restore', 'revert', 'rm', 'sparse-checkout', 'stash', 'submodule', 'switch', 'symbolic-ref', 'update-index', 'update-ref', 'write-tree',
+];
+
+/**
+ * Where nothing can be made in the real folder: which commands use the second folder to change something. What only reads is
+ * right in the real one. What sets up a repository gets the error of the real one instead of being lost.
+ */
+const USES_ALONE = `gv_shell=
+case $gv_name in
+  '' | ${[...CHANGES_BRANCHES, ...CHANGES_ALL].join(' | ')}) ;;
+  *)
+    # The person's own name for something.
+    gv_alias=$(unset GIT_TRACE2 GIT_TRACE2_PERF GIT_TRACE2_EVENT; "$gv_git" -C "$gv_at" \${gv_dir:+"--git-dir=$gv_dir"} config --get "alias.$gv_name" 2>/dev/null)
+    case $gv_alias in
+      '!'*) gv_shell=\${gv_alias#?} ;;
+      [a-z]*) gv_name=\${gv_alias%% *} ;;
+    esac
+    ;;
+esac
+case $gv_name in
+  '' | init | clone | help | submodule | sparse-checkout) ${AS_CALLED} ;;
+  ${READS.join(' | ')}) gv_how=reads ;;
+  config) case "$*" in *branch.*) gv_how=common ;; *) gv_how=reads ;; esac ;;
+  worktree) case " $* " in *' add '*) gv_how=common ;; *) ${AS_CALLED} ;; esac ;;
+  remote) case " $* " in *' update '* | *' prune '*) ;; *) gv_how=reads ;; esac ;;
+  stash) case " $* " in *' stash list '* | *' stash show '*) gv_how=reads ;; esac ;;
+  reflog) case " $* " in *' expire '* | *' delete '* | *' drop '*) ;; *) gv_how=reads ;; esac ;;
+  maintenance) case " $* " in *' run '*) ;; *) ${AS_CALLED} ;; esac ;;
+esac`;
+
+/** A hook of a Git that works in the second folder has to find what that one has done. */
+const IS_CHANGE = `gv_is_change() {
+  [ "$gv_how" != reads ] || { [ "\${GV_IN_COPY-}" = "$gv_copy" ] && [ -f "$gv_copy/HEAD" ]; }
+}`;
+
+/** Has Git work in the second folder, or in the one in it that stands for the folder of a linked worktree. */
+const runAlone = (outside: string): string => `# Loose branches would be gone from the real folder before the packed ones are there.
+[ "$gv_name" != pack-refs ] || set -- "$@" --no-prune
+gv_main=
+if [ "$gv_how" = common ]; then
+  export GIT_COMMON_DIR="$gv_copy"
+elif [ -z "$gv_shell" ]; then
+  gv_main=1
+  if [ "$gv_own" -ef "$gv_common" ]; then
+    gv_tree=\${gv_tree:-\${gv_files:-$gv_top}}
+    [ -n "$gv_tree" ] || [ -n "$gv_bare" ] || ${AS_CALLED}
+    export GIT_DIR="$gv_copy"
+  else
+    gv_tree=\${gv_tree:-$gv_top}
+    gv_id=\${gv_own%/}
+    gv_id=\${gv_id##*/}
+    { [ -n "$gv_tree" ] && [ "$gv_common/worktrees/$gv_id" -ef "$gv_own" ]; } || ${AS_CALLED}
+    export GIT_DIR="$gv_copy/${LINKED}/worktrees/$gv_id"
+  fi
+  [ -z "$gv_tree" ] || export GIT_WORK_TREE="$gv_tree"
+  # Git names it to its hooks.
+  case \${GIT_INDEX_FILE-} in
+    '') ;;
+    .git/index) unset GIT_INDEX_FILE ;;
+    *) [ ! "$GIT_INDEX_FILE" -ef "$gv_own/index" ] || unset GIT_INDEX_FILE ;;
+  esac
+fi
+# What Git starts for the person can go to another repository.
+gv_outside=${quoted(`[ ! -f ${quoted(outside)} ] || . ${quoted(outside)}; `)}
+gv_own=$(($# - gv_left - 1))
+gv_before=
+for gv_arg do
+  shift
+  gv_own=$((gv_own - 1))
+  if [ "$gv_own" -ge 0 ]; then
+    # The options before the name say where the real folder is.
+    case $gv_before in
+      --git-dir | --work-tree)
+        gv_before=
+        [ -z "$gv_main" ] || continue
+        ;;
+      ?*) gv_before= ;;
+      *)
+        case $gv_arg in
+          -C | -c | --namespace | --config-env | --attr-source | --super-prefix) gv_before=$gv_arg ;;
+          --git-dir | --work-tree)
+            gv_before=$gv_arg
+            [ -z "$gv_main" ] || continue
+            ;;
+          --git-dir=* | --work-tree=*) [ -z "$gv_main" ] || continue ;;
+        esac
+        ;;
+    esac
+  elif [ "$gv_own" -eq -1 ]; then
+    [ -z "$gv_shell" ] || set -- "$@" -c "alias.$gv_arg=!$gv_outside$gv_shell"
+  elif [ "$gv_name" = rebase ]; then
+    case $gv_before:$gv_arg in
+      exec:*)
+        gv_arg=$gv_outside$gv_arg
+        gv_before=
+        ;;
+      :-x | :--exec | :-[a-z]x) gv_before=exec ;;
+      :-x*) gv_arg=-x$gv_outside\${gv_arg#-x} ;;
+      :--exec=*) gv_arg=--exec=$gv_outside\${gv_arg#--exec=} ;;
+    esac
+  elif [ "$gv_name$gv_before" = bisect ] && [ "$gv_arg" = run ]; then
+    gv_before=run
+    set -- "$@" run sh -c '[ ! -f "$0" ] || . "$0"; exec "$@"' ${quoted(outside)}
+    continue
+  fi
+  set -- "$@" "$gv_arg"
+done`;
+
+/** For what a Git with a second folder has started: Git is as it would be without that. */
+const outsideScript = (own: string, dir: string, copies: readonly GitFolderCopy[]): string => `case \${GIT_COMMON_DIR-} in
+  ${quoted(`${dir}/git-`)}*)
+    export GV_IN_COPY="$GIT_COMMON_DIR"
+    unset GIT_COMMON_DIR
+    ;;
+esac
+case \${GIT_DIR-} in
+${copies.map(({ folder, real }) => `  ${quoted(folder)})
+    export GV_IN_COPY=${quoted(folder)}
+    unset GIT_WORK_TREE
+    [ "\${GIT_INDEX_FILE-}" != ${quoted(`${folder}/index`)} ] || GIT_INDEX_FILE=${quoted(basename(real) === '.git' ? '.git/index' : `${real}/index`)}
+    ${basename(real) === '.git' ? 'unset GIT_DIR' : `GIT_DIR=${quoted(real)}`}
+    ;;
+  ${quoted(`${folder}/${LINKED}/worktrees/`)}*)
+    export GV_IN_COPY=${quoted(folder)}
+    unset GIT_WORK_TREE
+    [ "\${GIT_INDEX_FILE-}" != "$GIT_DIR/index" ] || GIT_INDEX_FILE=${quoted(`${real}/worktrees/`)}\${GIT_DIR##*/}/index
+    GIT_DIR=${quoted(`${real}/worktrees/`)}\${GIT_DIR##*/}
+    ;;`).join('\n')}
+esac
+if [ -n "\${GV_TOLD-}" ]; then
+  GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - GV_TOLD))
+  [ "$GIT_CONFIG_COUNT" -gt 0 ] || unset GIT_CONFIG_COUNT
+fi
+unset GV_TOLD GIT_TRACE2_PARENT_NAME
+# Git puts its own folder first, with a \`git\` that knows nothing about this.
+case $PATH in ${quoted(own)}:*) ;; *) PATH=${quoted(own)}:$PATH ;; esac
+`;
+
+/** Whether the branch that is checked out has no commit yet. `own` is the folder of the worktree, `common` the one of the repository. */
+function isUnborn(own: string, common: string): boolean {
+  const branch = /^ref: (.+)$/m.exec(readFileAt(join(own, 'HEAD')).text.toString())?.[1];
+  if (branch === undefined || existsSync(join(common, branch))) return false;
+  const packed = join(common, 'packed-refs');
+  return !(existsSync(packed) && readFileAt(packed).text.includes(` ${branch}\n`));
+}
+
+/** What a Git that was called like this changes there. */
+function useOf(words: readonly string[], own: string, common: string): GitUse {
+  const { name, args } = calledAs(words);
+  const isAll = name === 'branch'
+    ? args.some((arg) => /^(?:-\w*m\w*|--move)$/i.test(arg))
+    : name === 'pull' ? isUnborn(own, common) : !CHANGES_BRANCHES.has(name);
+  return isAll ? 'all' : 'branches';
+}
+
+/** Gives each Git that changes something the files for it, and puts them back once it has ended. */
+export function watchGits(copies: readonly GitFolderCopy[]): GitWatcher {
+  return {
+    begin: (pid, isLast) => {
+      try {
+        const read = (what: string): readonly string[] => readFileSync(`/proc/${pid}/${what}`, 'utf8').split('\0').slice(0, -1);
+        const variables = read('environ');
+        const valueOf = (name: string): string | undefined => variables.find((variable) => variable.startsWith(`${name}=`))?.slice(name.length + 1);
+        const [gitDir, commonDir, words] = [valueOf('GIT_DIR'), valueOf('GIT_COMMON_DIR'), read('cmdline')];
+        for (const copy of copies) {
+          const mayGoOn = copy.letBegin(pid, gitDir, commonDir, (own) => useOf(words, own, copy.real), isLast);
+          if (mayGoOn !== undefined) return mayGoOn;
+        }
+      } catch {
+        // It has ended.
+      }
+      return true;
+    },
+    end: (pid) => {
+      for (const copy of copies) copy.end(pid);
+    },
+  };
 }
 
 /**
  * The `git` that stands before the real one. It starts no other program, except for one more process where it has to know
- * the real path of the folder it is in.
+ * the real path of the folder it is in. `person` are the settings of the person, and `settings` the ones for each repository.
  */
-function gitScript(own: string, dir: string, copies: readonly GitFolderCopy[], gitSettings: string, vars: Readonly<Record<string, string>>): string {
-  const uses = copies.map(({ real, folder, hooks, hasHooksElsewhere }) => `gv_use ${quoted(real)} ${quoted(folder)} ${hasHooksElsewhere ? quoted(hooks) : "''"}`);
+function gitScript(
+  own: string, dir: string, copies: readonly GitFolderCopy[], person: string, settings: readonly string[], vars: Readonly<Record<string, string>>, isAlone: boolean,
+): string {
   return `#!/bin/sh
 # Git, for a command of GoodVibes: the settings of its repositories are protected, and which remote branch belongs to a
 # branch is saved by way of a copy. Everything else about Git is as always.
-[ "\${GIT_CONFIG_GLOBAL-}" != ${quoted(join(own, SETTINGS))} ] || export GIT_CONFIG_GLOBAL=${quoted(gitSettings)}
-gv_rest=$PATH:
+case \${GIT_CONFIG_GLOBAL-} in
+  ${quoted(`${own}/`)}*) export GIT_CONFIG_GLOBAL=${quoted(person)} ;;
+  # Started without the variables of the command. The person's own file is closed, and Git ends when it can't read it.
+  '') [ ! -e "\${HOME-}/.gitconfig" ] || { true < "$HOME/.gitconfig"; } 2>/dev/null || export GIT_CONFIG_GLOBAL=${quoted(person)} ;;
+esac
+${isAlone ? `. ${quoted(join(own, OUTSIDE))}\n` : ''}gv_rest=$PATH:
 gv_git=\${GV_GIT-}
 unset GV_GIT
 while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
@@ -234,6 +649,8 @@ esac
 
 gv_at=.
 gv_dir=\${GIT_DIR-}
+gv_tree=\${GIT_WORK_TREE-}
+gv_how=
 gv_name=
 gv_before=
 gv_left=$#
@@ -247,6 +664,7 @@ for gv_arg do
       esac
       ;;
     --git-dir) gv_dir=$gv_arg ;;
+    --work-tree) gv_tree=$gv_arg ;;
   esac
   if [ -n "$gv_before" ]; then
     gv_before=
@@ -255,6 +673,7 @@ for gv_arg do
   case $gv_arg in
     -C | -c | --git-dir | --work-tree | --namespace | --config-env | --attr-source | --super-prefix) gv_before=$gv_arg ;;
     --git-dir=*) gv_dir=\${gv_arg#*=} ;;
+    --work-tree=*) gv_tree=\${gv_arg#*=} ;;
     -*) ;;
     *)
       gv_name=$gv_arg
@@ -262,10 +681,13 @@ for gv_arg do
       ;;
   esac
 done
-case $gv_name in
+${isAlone ? `${USES_ALONE}
+case $gv_how in
+  # Nothing has to be known about what only reads.
+  reads)` : `case $gv_name in
   # These start no hook that could call another Git, so nothing has to be known about them.
   status | log | show | diff | rev-parse | rev-list | config | branch | for-each-ref | ls-files | ls-tree | cat-file | describe | remote | tag | add | blame | \\
-  grep | show-ref | symbolic-ref | merge-base | name-rev | reflog | check-ignore | diff-index | diff-tree | diff-files | hash-object | shortlog | var | version)
+  grep | show-ref | symbolic-ref | merge-base | name-rev | reflog | check-ignore | diff-index | diff-tree | diff-files | hash-object | shortlog | var | version)`}
     gv_waits=
     # Unless they have to wait for what another one could not save.
     for gv_report in ${quoted(join(dir, REPORTS))}/*; do
@@ -277,16 +699,9 @@ ${Object.entries(vars).map(([name, value]) => `      [ "\${${name}-}" != ${quote
     fi
     ;;
 esac
-case $gv_name in
-  push | fetch | pull | branch | switch | checkout | status | log | show | diff | merge | cherry | rev-list | for-each-ref) ;;
-  rev-parse) case " $* " in *' --git-common-dir '* | *' --git-path'*) exec "$gv_git" "$@" ;; esac ;;
-  config) case "$*" in *branch.*) ;; *) exec "$gv_git" "$@" ;; esac ;;
-  worktree) case " $* " in *' add '*) ;; *) exec "$gv_git" "$@" ;; esac ;;
-  rebase) [ "$gv_left" -eq 0 ] || exec "$gv_git" "$@" ;;
-  *) exec "$gv_git" "$@" ;;
-esac
-
+${isAlone ? '' : `${USES}\n`}
 if [ -n "$gv_dir" ]; then
+  gv_top=.
   case $gv_dir in
     /*) gv_own=$gv_dir ;;
     *) gv_own=$gv_at/$gv_dir ;;
@@ -311,6 +726,7 @@ else
     fi
     if [ -f "$gv_top/HEAD" ] && { [ -d "$gv_top/objects" ] || [ -f "$gv_top/commondir" ]; }; then
       gv_own=$gv_top
+      gv_top=
       break
     fi
     case $gv_top in
@@ -327,31 +743,61 @@ if [ -f "$gv_own/commondir" ]; then
     *) gv_common=$gv_own/$gv_common ;;
   esac
 fi
-
-gv_use() {
-  [ "$gv_common" -ef "$1" ] || return 0
-  export GIT_COMMON_DIR="$2" GIT_TRACE2_PARENT_NAME=${BY_NAME}
-  [ -n "$3" ] || return 0
+${isAlone ? `\n${IS_CHANGE}` : ''}
+gv_tell() {
   gv_count=\${GIT_CONFIG_COUNT:-0}
-  export "GIT_CONFIG_KEY_$gv_count=core.hooksPath" "GIT_CONFIG_VALUE_$gv_count=$3" GIT_CONFIG_COUNT=$((gv_count + 1))
+  export "GIT_CONFIG_KEY_$gv_count=$1" "GIT_CONFIG_VALUE_$gv_count=$2" GIT_CONFIG_COUNT=$((gv_count + 1))${isAlone ? '\n  export GV_TOLD=$((${GV_TOLD:-0} + 1))' : ''}
 }
-${uses.join('\n')}
-exec "$gv_git" "$@"
+gv_copy=
+${copies.map((copy, i) => copy.toShell(settings[i] ?? person)).join('\n')}
+[ -n "$gv_copy" ] || ${AS_CALLED}
+export GIT_TRACE2_PARENT_NAME=${BY_NAME}
+case \${GIT_CONFIG_GLOBAL-} in ${quoted(person)}) export GIT_CONFIG_GLOBAL="$gv_settings" ;; esac
+${isAlone ? `# GoodVibes has to know about each one that changes something.
+[ "$gv_how" = reads ] || export ${Object.entries(vars).map(([name, value]) => `${name}=${quoted(value)}`).join(' ')}
+${runAlone(join(own, OUTSIDE))}` : 'export GIT_COMMON_DIR="$gv_copy"'}
+${AS_CALLED}
 `;
+}
+
+/** The person's settings as they are in this repository. Git goes by where it works for some of the conditions in there. */
+function settingsIn(real: string, gitSettings: string): string {
+  const listed = askGitIn(real, 'config', '--file', gitSettings, '--includes', '-z', '--list') ?? '';
+  return listed.split('\0').flatMap((entry) => {
+    const [, section, name, value] = /^(user|author|committer)\.([\w-]+)\n([^]*)$/.exec(entry) ?? [];
+    return section && name && value !== undefined ? [`[${section}]\n\t${name} = ${settingText(value)}\n`] : [];
+  }).join('');
 }
 
 /** Stands for `*` and the like in a condition of Git's settings, and for the quotes around it. */
 const inCondition = (path: string): string => `"gitdir:${path.replace(/[*?[\\]/g, '\\$&').replace(/[\\"]/g, '\\$&')}`;
 
-/** Writes the `git` for these repositories into `dir`. `gitSettings` are the settings of the person for the command. */
-export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], reports: GitReports, gitSettings: string): GitCommand {
+/**
+ * Writes the `git` for these repositories into `dir`. `gitSettings` are the settings of the person for the command. Null if
+ * the files of the repositories are needed for it (`GitFiles`), and Git can't say when it starts.
+ */
+export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], reports: GitReports, gitSettings: string): GitCommand | null {
   const folder = join(dir, GIT_COMMAND_FOLDER);
-  mkdirSync(folder, { mode: 0o700 });
   const { env, writable, socket } = reports.begin();
-  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, gitSettings, env), { mode: 0o700 });
+  const isAlone = copies.some(({ files }) => files);
+  if (isAlone && !socket) return null;
+  mkdirSync(folder, { mode: 0o700 });
+  const person = isAlone ? join(folder, 'person') : gitSettings;
+  const included = `[include]\n\tpath = ${settingText(gitSettings)}\n`;
+  const settings: string[] = [];
+  if (isAlone) {
+    writeFileSync(join(folder, OUTSIDE), outsideScript(folder, dir, copies), { mode: 0o600 });
+    writeFileSync(person, `${included}${UPKEEP}`, { mode: 0o600 });
+    if (/^\s*\[includeIf/im.test(readFileSync(gitSettings, 'utf8'))) {
+      for (const [i, { real }] of copies.entries()) {
+        writeFileSync(settings[i] = `${person}-${i}`, `${settingsIn(real, gitSettings)}${UPKEEP}`, { mode: 0o600 });
+      }
+    }
+  }
+  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, person, settings, env, isAlone), { mode: 0o700 });
   writeFileSync(join(folder, 'alone'), '[branch]\n\tautoSetupMerge = false\n', { mode: 0o600 });
   writeFileSync(join(folder, SETTINGS), [
-    `[include]\n\tpath = "${gitSettings.replace(/[\\"]/g, '\\$&')}"\n`,
+    included,
     ...copies.flatMap(({ real }) => [`[includeIf ${inCondition(real)}"]\n\tpath = alone\n`, `[includeIf ${inCondition(real)}/"]\n\tpath = alone\n`]),
   ].join(''), { mode: 0o600 });
   return {

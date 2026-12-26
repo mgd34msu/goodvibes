@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   METHOD_FIELD,
@@ -68,6 +68,7 @@ import type {
   DaemonOptions,
 } from './daemon-context.ts';
 import { ensureSessionProvenanceSchema } from './daemon-migrations.ts';
+import { OWN_PACKAGE, packagesFolder } from './desktop-package.ts';
 import { createDaemonHandoffV2Service } from './handoff-v2.ts';
 import { ExternalProtocolsHandler } from './external-protocols.ts';
 import { createDaemonOidcAuthService } from './oidc-routes.ts';
@@ -1310,18 +1311,20 @@ export function createDaemonAutoUpdater(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly bootRollback: BootRollbackCoordinator;
+  readonly dataDir: string;
   readonly runningModules: () => readonly string[];
   readonly isDaemonIdle: () => boolean;
   readonly getStopDaemon: () => (() => Promise<void>) | undefined;
 }): DaemonAutoUpdater {
-  const { options, sink, live, bootRollback, runningModules, isDaemonIdle, getStopDaemon } = deps;
+  const { options, sink, live, bootRollback, dataDir, runningModules, isDaemonIdle, getStopDaemon } = deps;
   const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath
     ? resolveRuntimeBinaryPath(options.autoUpdate.binaryPath)
-    : resolveDefaultRollbackTargets(options)?.[0]?.path;
+    : resolveDefaultRollbackTargets(options, dataDir)?.[0]?.path;
   return new DaemonAutoUpdater({
     currentVersion: DAEMON_VERSION,
     ...(options.autoUpdate ?? {}),
     ...(defaultUpdaterBinaryPath ? { binaryPath: defaultUpdaterBinaryPath } : {}),
+    ...(OWN_PACKAGE && defaultUpdaterBinaryPath === OWN_PACKAGE.place ? { desktopApp: { package: OWN_PACKAGE, packages: packagesFolder(dataDir) } } : {}),
     releasesUrlNow: options.autoUpdate?.releasesUrlNow ?? (() => {
       if (sink.hasSetting('update.releasesUrl')) {
         const saved = sink.getSetting<unknown>('update.releasesUrl', null);
@@ -1343,8 +1346,8 @@ export function createDaemonAutoUpdater(deps: {
       }
       return active;
     }),
-    firstStartNeeds: options.autoUpdate?.firstStartNeeds
-      ?? (() => (defaultUpdaterBinaryPath ? bootRollback.dbBackupNeeds(dirname(defaultUpdaterBinaryPath)) : 0)),
+    firstStartNeeds: options.autoUpdate?.firstStartNeeds ?? ((folder) => bootRollback.dbBackupNeeds(folder)),
+    dataDir,
     getRejectedVersion: options.autoUpdate?.getRejectedVersion ?? (() => bootRollback.getRejectedVersion()),
     stopGracefully: options.autoUpdate?.stopGracefully ?? (async () => { await getStopDaemon()?.(); }),
     onInstalled: (fromVersion, toVersion) => {

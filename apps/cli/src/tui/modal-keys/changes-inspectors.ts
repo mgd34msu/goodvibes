@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, followCommit, splitCommitError, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
@@ -23,10 +23,12 @@ import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/noti
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
+import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
+import { askToDeleteWorkflow } from '../workflow-screen.ts';
 import {
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
@@ -51,6 +53,7 @@ import {
   setModalInFlight,
   checkOrArmModalConfirm,
   clearModalConfirm,
+  tellFailure,
 } from './loaders.ts';
 import { foundItems, isForItemBefore, searchMemories, showItems, shownItems } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
@@ -264,6 +267,13 @@ export function switchChangesScope(
   void refreshChanges(tui, actions, wm);
 }
 
+function shortenChat(tui: TuiSessionState, actions: TuiSessionActions): void {
+  actions.closeModal(null);
+  void actions.executeSlashLine('/compact').catch((err) => {
+    if (!tui.closed) actions.setTransientStatus(whyNotDone('The chat could not be shortened', err));
+  });
+}
+
 export function handleContextModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -288,10 +298,7 @@ export function handleContextModalKey(
     wm.scrollBack = Math.max(0, Math.min(maxScrollBack, wm.scrollBack) - step);
     actions.renderNow();
   } else if (ev.char === 'c') {
-    actions.closeModal(null);
-    void actions.executeSlashLine('/compact').catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`The chat could not be shortened: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    shortenChat(tui, actions);
   } else if (ev.char === 'q') {
     actions.closeModal(null);
   }
@@ -311,12 +318,12 @@ export function handleCompactionModalKey(
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + listStep(ev));
+    wm.selectedIndex = Math.min(wm.entries.length, wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
     const snap = wm.entries[wm.selectedIndex];
     if (!snap) {
-      actions.setTransientStatus('This chat was not shortened yet, so there is nothing to bring back.');
+      shortenChat(tui, actions);
       return;
     }
     const opKey = `compaction:restore:${snap.snapshotId}`;
@@ -343,7 +350,7 @@ export function handleCompactionModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`The messages could not be brought back: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone('The messages could not be brought back', err));
       })
       .finally(() => {
         setModalInFlight(wm, opKey, false);
@@ -480,9 +487,7 @@ export function handleChangesModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const m = `${cur.path} could not be ${unstages ? 'unstaged' : 'staged'}: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
-          actions.setTransientStatus(m);
+          tellFailure(tui, actions, wm, `${cur.path} could not be ${unstages ? 'unstaged' : 'staged'}`, err);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);
@@ -529,9 +534,7 @@ export function handleChangesModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const m = `Not undone: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
-          actions.setTransientStatus(m);
+          tellFailure(tui, actions, wm, 'Not undone', err);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);
@@ -720,8 +723,10 @@ export function handleInspectorModalKey(
     return;
   }
   if ((selected?.isNew || selected?.isRunning) && (nav === 'choose' || ev.name === 'return')) {
+    clearModalConfirm(wm);
     if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
-    else openSchedule(tui, actions, wm);
+    else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
+    else openNewEntry(tui, actions, wm);
     return;
   }
   const focused = selected?.isSearch || selected?.isNew || selected?.isRunning ? undefined : selected;
@@ -850,6 +855,8 @@ export function handleInspectorModalKey(
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {
       openContractChange(tui, actions, wm, focused.id);
+    } else if (focused.template) {
+      fillInTemplate(tui, actions, wm, focused.template);
     } else if (wm.resourceKind === 'workflows') {
       const wfOpKey = `wf:run:${focused.id}`;
       if (isModalInFlight(wm, wfOpKey)) return;
@@ -920,7 +927,7 @@ export function handleInspectorModalKey(
             actions.setTransientStatus([`The files are as they were at "${focused.label}"`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
           })
           .catch((err) => {
-            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`The files could not be put back: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(whyNotDone('The files could not be put back', err));
           })
           .finally(() => {
             setModalInFlight(wm, opKey, false);
@@ -939,6 +946,10 @@ export function handleInspectorModalKey(
     }
     if (wm.resourceKind === 'worktrees') {
       void removeWorktree(tui, actions, wm, focused);
+      return;
+    }
+    if (wm.resourceKind === 'workflows') {
+      askToDeleteWorkflow(tui, actions, wm, focused);
       return;
     }
     const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);

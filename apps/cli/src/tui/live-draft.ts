@@ -1,11 +1,10 @@
 /** Writes down what is not sent yet while it is being written, so that it is there again when the app ended without a chance to keep it. */
-import { readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { readdirSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { isProcessRunning, processName } from '@goodvibes/sandbox';
-import {
-  ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAside, writePrivateTextAtomic,
-} from '../private-state-file.ts';
+import { privateFile, privateFolder, remove, type FilesBeside, type Steps } from '../files-beside.ts';
+import { readRegularPrivateFile } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
 import { isSamePaste, tokensIn, type ComposerDraft, type PasteBlock } from './composer.ts';
 import { readImageBlock } from './draft-images.ts';
@@ -30,27 +29,19 @@ export interface EnteredMessage {
   readonly unanswered?: UnansweredMessage | undefined;
 }
 
-/** A paste that is written beside the work, and where it is once it is complete. */
-interface Aside {
-  path?: string;
-}
-
+/** What is on the disk of a session, as far as this app knows it. */
 interface OwnSession {
   /** What the app starts with anyway, as `stateOf` gives it. */
   start: string;
   /** Its text as it was kept when the session was left. */
   kept: string;
-  /** What the folder of this session holds. Undefined when there is none. */
+  /** What the folder of this session holds. Undefined when there is none, and empty while it isn't certain. */
   written?: string | undefined;
   /** The pastes in that folder, by their tokens. */
   readonly pastes: Map<string, PasteBlock>;
-  /** By their texts. */
-  readonly aside: Map<string, Aside>;
 }
 
 const WRITE_EVERY_MS = 250;
-/** A longer paste is written beside the work. Of this one nobody notices anything. */
-const AT_ONCE_CHARS = 100_000;
 const TEXT_FILE = 'text.json';
 const LABEL = 'unsent message';
 
@@ -88,6 +79,16 @@ function readPaste(folder: string, token: string): PasteBlock | undefined {
   return content === null ? readImageBlock(readJson(join(folder, imageFile(token)))) : { token, content };
 }
 
+function* writePaste(folder: string, block: PasteBlock): Steps {
+  if (block.image) {
+    yield* privateFile(join(folder, imageFile(block.token)), JSON.stringify(block), LABEL);
+    return;
+  }
+  const path = join(folder, pasteFile(block.token));
+  if (block.earlier && (yield* block.earlier.keepAt(path))) return;
+  yield* privateFile(path, block.content, LABEL);
+}
+
 /** Each app has a folder of its own for each session, named after its process. */
 export class LiveDrafts {
   private readonly sessions = new Map<string, OwnSession>();
@@ -96,10 +97,13 @@ export class LiveDrafts {
     { sessionId: '', text: '', entered: [] };
   private timer: ReturnType<typeof setTimeout> | undefined;
   private app: string | undefined;
-  private isEnding = false;
 
-  /** `unsentOf` says what there is of a session, without what must not be written down. */
-  constructor(private readonly folder: string, private readonly unsentOf: (sessionId: string) => UnsentText) {}
+  constructor(
+    private readonly folder: string,
+    private readonly files: FilesBeside,
+    /** What there is of a session, without what must not be written down. */
+    private readonly unsentOf: (sessionId: string) => UnsentText,
+  ) {}
 
   /** To be called after each frame: what changed since the last time is written down a moment later. */
   look(sessionId: string, text: string, entered: readonly EnteredMessage[]): void {
@@ -117,18 +121,26 @@ export class LiveDrafts {
     }
   }
 
-  /** Writes down what changed. From now on nothing is written beside the work, where the end of the app would cut it off. */
-  end(): void {
-    this.isEnding = true;
-    for (const [sessionId, { aside }] of this.sessions) if (aside.size > 0) this.changed.add(sessionId);
-    this.flush();
+  /** Has what changed written down now, without waiting for the moment. */
+  flush(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    const changed = [...this.changed];
+    this.changed.clear();
+    for (const sessionId of changed) {
+      const unsent = this.unsentOf(sessionId);
+      this.files.order(() => this.write(sessionId, unsent), `unsent in ${sessionId}`);
+    }
   }
 
   /** `kept` is the text that the app starts with in the session anyway. Undefined when it is only here. */
-  keep(sessionId: string, { draft, unanswered }: UnsentText, kept: string | undefined): void {
-    Object.assign(this.own(sessionId), { start: kept === undefined ? NOTHING : stateOf(draft.text, unanswered), kept: kept ?? '' });
+  keep(sessionId: string, { draft, unanswered }: UnsentText): (kept: string | undefined) => Steps {
     this.changed.delete(sessionId);
-    this.update(sessionId);
+    const unsent = this.unsentOf(sessionId);
+    return (kept) => {
+      Object.assign(this.own(sessionId), { start: kept === undefined ? NOTHING : stateOf(draft.text, unanswered), kept: kept ?? '' });
+      return this.write(sessionId, unsent);
+    };
   }
 
   /** What there is, from this app or another one. */
@@ -137,11 +149,11 @@ export class LiveDrafts {
   }
 
   /** The session is gone, and what was written in it as well. */
-  forget({ sessionId, service }: KeptOfChat): void {
+  *forget({ sessionId, service }: KeptOfChat): Steps {
     const own = this.nameOf(sessionId);
     for (const name of [...this.leftIn(sessionId), own]) {
       if (this.serviceOf(name) !== service) continue;
-      rmSync(join(this.folder, name), { recursive: true, force: true });
+      yield* remove(join(this.folder, name));
       if (name !== own) continue;
       this.sessions.delete(sessionId);
       this.changed.delete(sessionId);
@@ -162,12 +174,14 @@ export class LiveDrafts {
       const file = join(this.folder, name, TEXT_FILE);
       const { text, before, unanswered } = readJson(file);
       // The app ended while it wrote there for the first time.
-      if (typeof text !== 'string') rmSync(join(this.folder, name), { recursive: true, force: true });
+      if (typeof text !== 'string') this.files.order(() => remove(join(this.folder, name)));
       if (typeof text !== 'string' || (kept && kept !== before)) return [];
       return [{ name, text, unanswered: readUnanswered(unanswered), service: this.serviceOf(name), at: changedAt(file) }];
     }).sort((a, b) => b.at - a.at)[0];
     if (!left) return undefined;
     const folder = join(this.folder, this.nameOf(sessionId));
+    // What was ordered for this session before was not meant for what is there from now on.
+    this.files.finish();
     try {
       renameSync(join(this.folder, left.name), folder);
     } catch {
@@ -177,98 +191,47 @@ export class LiveDrafts {
     const pasteBlocks = tokens.flatMap((token) => readPaste(folder, token) ?? []);
     // Pastes that were deleted again, and one that was cut off.
     const known = new Set([TEXT_FILE, ...tokens.flatMap((token) => [pasteFile(token), imageFile(token)])]);
-    for (const file of filesIn(folder)) if (!known.has(file)) rmSync(join(folder, file), { force: true });
+    const others = filesIn(folder).filter((file) => !known.has(file));
+    for (const file of others) this.files.order(() => remove(join(folder, file)));
     const pastes = new Map(pasteBlocks.map((block) => [block.token, block]));
-    this.sessions.set(sessionId, { start: stateOf(kept, []), kept, written: '', pastes, aside: new Map() });
+    this.sessions.set(sessionId, { start: stateOf(kept, []), kept, written: '', pastes });
     return { draft: { text: left.text, cursor: left.text.length, pasteBlocks }, unanswered: left.unanswered, service: left.service };
   }
 
-  private flush(): void {
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    const changed = [...this.changed];
-    this.changed.clear();
-    for (const sessionId of changed) this.update(sessionId);
-  }
-
   private own(sessionId: string): OwnSession {
-    const own = this.sessions.get(sessionId) ?? { start: NOTHING, kept: '', pastes: new Map(), aside: new Map() };
+    const own = this.sessions.get(sessionId) ?? { start: NOTHING, kept: '', pastes: new Map() };
     this.sessions.set(sessionId, own);
     return own;
   }
 
-  private update(sessionId: string): void {
-    try {
-      this.write(sessionId, this.unsentOf(sessionId));
-    } catch { /* it is still in the input */ }
-  }
-
-  private write(sessionId: string, { draft: { text, pasteBlocks }, unanswered, service }: UnsentText): void {
+  private *write(sessionId: string, { draft: { text, pasteBlocks }, unanswered, service }: UnsentText): Steps {
     const own = this.own(sessionId);
     const folder = join(this.folder, this.nameOf(sessionId));
     if (stateOf(text, unanswered) === own.start) {
       if (own.written === undefined) return;
-      rmSync(folder, { recursive: true, force: true });
-      own.written = undefined;
+      own.written = '';
       own.pastes.clear();
-      own.aside.clear();
+      yield* remove(folder);
+      own.written = undefined;
       return;
     }
     const missing = pasteBlocks.filter((block) => {
       const before = own.pastes.get(block.token);
       return text.includes(block.token) && !(before && isSamePaste(before, block));
     });
-    const texts = missing.flatMap((block) => block.image || block.earlier ? [] : [block.content]);
-    for (const [content, { path }] of own.aside) {
-      if (!path || texts.includes(content)) continue;
-      own.aside.delete(content);
-      rmSync(path, { force: true });
-    }
     const written = JSON.stringify({ text, before: own.kept, unanswered, service });
-    if (written === own.written) return;
-    own.written ??= '';
-    const long = this.isEnding ? [] : texts.filter((content) => content.length > AT_ONCE_CHARS && !own.aside.get(content)?.path);
-    for (const content of long) if (!own.aside.has(content)) void this.writeAside(sessionId, own, content);
-    // Its token means nothing without it. This goes on when it is there.
-    if (long.length > 0) return;
-    ensurePrivateStateDir(folder, LABEL);
+    if (written === own.written && missing.length === 0) return;
+    // What fails is still in the input, and is written again with the next change.
+    own.written = '';
+    yield* privateFolder(folder, LABEL);
+    // A token means nothing without its paste, so that one comes first.
     for (const block of missing) {
-      this.writePaste(folder, own, block);
+      own.pastes.delete(block.token);
+      yield* writePaste(folder, block);
       own.pastes.set(block.token, block);
     }
-    writePrivateJsonAtomic(join(folder, TEXT_FILE), written, LABEL);
+    yield* privateFile(join(folder, TEXT_FILE), written, LABEL);
     own.written = written;
-  }
-
-  private writePaste(folder: string, { aside }: OwnSession, block: PasteBlock): void {
-    if (block.image) {
-      writePrivateJsonAtomic(join(folder, imageFile(block.token)), JSON.stringify(block), LABEL);
-      return;
-    }
-    const path = join(folder, pasteFile(block.token));
-    if (block.earlier?.keepAt(path)) return;
-    const { content } = block;
-    const ready = aside.get(content)?.path;
-    aside.delete(content);
-    if (ready) renameSync(ready, path);
-    else writePrivateTextAtomic(path, content, LABEL);
-  }
-
-  private async writeAside(sessionId: string, own: OwnSession, content: string): Promise<void> {
-    const aside: Aside = {};
-    own.aside.set(content, aside);
-    try {
-      const path = await writePrivateTextAside(join(this.folder, this.nameOf(sessionId), 'paste'), content, LABEL);
-      if (own.aside.get(content) !== aside) {
-        rmSync(path, { force: true });
-        return;
-      }
-      aside.path = path;
-      this.update(sessionId);
-    } catch {
-      // It is still in the input, and tried again with the next change.
-      if (own.aside.get(content) === aside) own.aside.delete(content);
-    }
   }
 
   /** The folders of this session whose app doesn't run any more. */

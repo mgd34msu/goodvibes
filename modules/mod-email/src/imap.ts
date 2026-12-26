@@ -5,10 +5,10 @@ import { readCharacters } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import {
+  assertSignInIsRead,
   formatDecodedAddressHeader,
   replyAddresses,
   sanitizeInboundHeader,
-  UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
 import {
   buildImapAppendHeader,
@@ -108,6 +108,11 @@ export function shownHeaders(headers: ReadonlyMap<string, string>): {
   };
 }
 
+export const NO_SIGN_IN = 'does not accept the sign-in';
+
+/** `status` is what the server answered, without the tag of the command and without the password. */
+export const refusedByServer = (what: string, status: string): string => `The mail server ${what}${status ? `: ${status}` : ''}`;
+
 /** Append an RFC 5322 draft message to the server's `\Drafts` mailbox via RFC 3501 `APPEND`. */
 export async function appendDraftViaImap(config: {
   readonly host: string;
@@ -123,9 +128,7 @@ export async function appendDraftViaImap(config: {
   const resolved = !config.socketFactory || config.dnsLookupFn
     ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn)
     : { host: config.host.trim(), addresses: [] as readonly string[] };
-  if (UNRESOLVED_MAIL_SECRET_REF_RE.test(config.user.trim()) || UNRESOLVED_MAIL_SECRET_REF_RE.test(config.pass.trim())) {
-    throw new Error('Refused IMAP APPEND: credentials contain an unresolved secret reference');
-  }
+  assertSignInIsRead(config.user, config.pass);
   const host = resolved.host;
   const port = Math.max(1, Math.min(65535, Math.floor(config.port || 993)));
   let sock: net.Socket | tls.TLSSocket;
@@ -142,14 +145,15 @@ export async function appendDraftViaImap(config: {
     });
   }
 
+  const refusal = (what: string, lines: readonly string[]): Error => (
+    new Error(refusedByServer(what, redactKnownValues(lines.at(-1) ?? '', [config.pass]).replace(/^A\d\s+/, '')))
+  );
   let io: ReturnType<typeof createLineSocketReader> | null = null;
   try {
     io = createLineSocketReader(sock, { signal: config.signal });
     io.sendLine(`A1 LOGIN ${quoteImapString(config.user, 'user')} ${quoteImapString(config.pass, 'pass')}`);
     const loginLines = await io.readImapUntilTag('A1');
-    if (!/^A1 OK\b/i.test(loginLines[loginLines.length - 1] ?? '')) {
-      throw new Error('IMAP LOGIN failed');
-    }
+    if (!/^A1 OK\b/i.test(loginLines.at(-1) ?? '')) throw refusal(NO_SIGN_IN, loginLines);
 
     let mailbox = config.mailbox?.trim();
     if (!mailbox) {
@@ -161,15 +165,11 @@ export async function appendDraftViaImap(config: {
 
     io.sendLine(buildImapAppendHeader('A3', mailbox, config.mail.sizeBytes));
     const cont = await io.readImapUntilContinuationOrTag('A3');
-    if (!cont.ready) {
-      throw new Error(`IMAP APPEND rejected: ${redactKnownValues(cont.lines[cont.lines.length - 1] ?? 'no continuation', [config.pass])}`);
-    }
+    if (!cont.ready) throw refusal('did not take the draft', cont.lines);
     await io.sendAll(config.mail.pieces());
     await io.sendAll(['\r\n']);
     const appendLines = await io.readImapUntilTag('A3');
-    if (!/^A3 OK\b/i.test(appendLines[appendLines.length - 1] ?? '')) {
-      throw new Error(`IMAP APPEND failed: ${redactKnownValues(appendLines[appendLines.length - 1] ?? 'unknown error', [config.pass])}`);
-    }
+    if (!/^A3 OK\b/i.test(appendLines.at(-1) ?? '')) throw refusal('did not take the draft', appendLines);
     if (!io.isClosed()) {
       try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
     }

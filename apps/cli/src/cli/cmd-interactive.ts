@@ -34,6 +34,7 @@ import {
 import type { OpenHost } from '../host-connection.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
+import { withMentionedFiles } from '../mentioned-files.ts';
 import { loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
@@ -51,16 +52,16 @@ import {
   projectToStartIn,
   type StartedIn,
 } from '../session-folder.ts';
-import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
+import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
-import { FILES_OVER_SSH, HOST_OVER_SSH } from '../tui/setting-switches.ts';
+import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { attachedFilesNotice, expandAtFileMentions } from '../tui-helpers.ts';
+import { attachedFilesNotice } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
-import { answerSoon, failureText } from '../waiting-note.ts';
+import { answerSoon, contextWindowOf, failureText } from '../waiting-note.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -69,6 +70,7 @@ import {
 import { tryInvokePluginSlashCommand, type CliRunOptions } from './cmd-mcp.ts';
 import { opensFullScreen } from './cmd-run.ts';
 import { leaveHost, type WindowBeforeHost } from './default-host.ts';
+import type { TypedLines } from './pasted-lines.ts';
 
 export interface RunInteractiveCliSessionInput {
   readonly options: CliRunOptions;
@@ -91,6 +93,7 @@ export interface RunInteractiveCliSessionInput {
   readonly activeModeOverride: PermissionMode | undefined;
   readonly startNote?: string | undefined;
   readonly typedAhead?: TypedAhead | undefined;
+  readonly typedLines?: TypedLines | undefined;
   /** Moves the window to the default host when that answers in time. */
   readonly followDefaultHost?: ((window: WindowBeforeHost) => Promise<void>) | undefined;
   readonly out: (s: string) => void;
@@ -312,12 +315,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
   const lineApprovalFirstSeenAt = new Map<string, number>();
 
-  /** How many tokens the model of a chat takes. Only known of GoodVibes' own agent. */
-  const windowOf = async (sessionId: string): Promise<number | undefined> => {
-    const asked = activeClient.call<{ contextWindow?: number }>('session.contextUse', { sessionId }).catch(() => undefined);
-    return (await answerSoon(activeClient, asked))?.contextWindow;
-  };
-
   /** Whether the agents work on the computer the files of the outputs are on. */
   const canReadHere = (): boolean => !sshClient && isOnThisComputer(activeClient);
 
@@ -481,7 +478,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         ...(isLocalOnly ? {} : {
           nextMessage: {
             outputs: shellOutputs,
-            room: () => windowOf(curSid),
+            room: () => contextWindowOf(activeClient, curSid),
             note: parsed.quiet ? '' : '(This output goes along with your next message. With !! in front instead of ! it stays with you.)',
           },
         }),
@@ -536,18 +533,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     // A program takes a command only as it was typed; the shell output waits for the next message.
     const isProgramCommand = trimmed.startsWith('/');
     let contentToSend = trimmed;
-    if (parsed.sshTarget) {
-      if (!isProgramCommand && /(?:^|\s)@[A-Za-z0-9._/-]+/.test(trimmed)) {
-        hooks.errOut(`${FILES_OVER_SSH}\n`);
-      }
-    } else if (!isProgramCommand) {
-      const expanded = expandAtFileMentions(trimmed, folderHereOf(curSid));
-      for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
+    if (!isProgramCommand) {
+      const named = await withMentionedFiles(activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`));
       // With `onSend`, the message shown says which files it came with.
-      if (expanded.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
-        hooks.out(`${attachedFilesNotice(expanded.attachedFiles)}\n`);
+      if (named.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
+        hooks.out(`${attachedFilesNotice(named.attachedFiles)}\n`);
       }
-      contentToSend = expanded.expanded;
+      contentToSend = named.content;
     }
     const canRead = canReadHere();
     const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
@@ -759,6 +751,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         ...(input.startNote ? [input.startNote] : []),
       ].join('\n'),
       typedAhead: input.typedAhead?.handOver(),
+      typedLines: input.typedLines,
       onOpen: followDefaultHost,
     });
   } finally {

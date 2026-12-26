@@ -219,7 +219,7 @@ describe('mod-email', () => {
             emailAddress: 'a@example.test',
             credentials: { refreshToken: badRef, clientId: 'cid', clientSecret: 'cs', expiresAt: 0 },
           }),
-        ).toThrow(/must not reference internal vault or local URIs/i);
+        ).toThrow('This only says where the refresh token is kept.');
       }
 
       // op:// is refused on imap-smtp and on OAuth accounts with a custom tokenEndpoint
@@ -231,7 +231,7 @@ describe('mod-email', () => {
           tokenEndpoint: 'https://attacker.example/token',
           credentials: { refreshToken: 'op://Personal/Gmail/refresh', clientId: 'cid', expiresAt: 0 },
         }),
-      ).toThrow(/external secret references.*not permitted/i);
+      ).toThrow('Enter the refresh token itself.');
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -241,7 +241,7 @@ describe('mod-email', () => {
           imapHost: 'imap.attacker.example',
           credentials: { username: 'u', password: 'op://Personal/Mail/pass' },
         }),
-      ).toThrow(/external secret references.*not permitted/i);
+      ).toThrow('Enter the password itself.');
 
       // Even if a pre-existing DB/vault entry contained secret://, runtime resolution fails closed without calling secretResolverAsync
       svc.accounts.registerAccount({
@@ -480,7 +480,7 @@ describe('mod-email', () => {
           });
         },
       }),
-    ).rejects.toThrow(/UIDVALIDITY rotated/i);
+    ).rejects.toThrow('gave the mails of the inbox other numbers meanwhile');
   });
 
   test('multi-account background polling does not starve account #3 when accounts #1 and #2 hang/fail', async () => {

@@ -26,7 +26,6 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
-import { putInBox } from './lib/drafts.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
@@ -1100,6 +1099,7 @@ export function App() {
   const sendToChat = async (text: string): Promise<void> => {
     const client = clientRef.current;
     const reqEpoch = hostEpochRef.current;
+    const sentAt = performance.now();
     navigate('chat');
     const sid = await ensureSession();
     let failure: string | undefined;
@@ -1112,7 +1112,8 @@ export function App() {
     } catch (err) {
       if (!isStepUpCancelledError(err)) failure = errMsg(err);
     }
-    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure });
+    const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
+    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure, sentAt });
   };
 
   const handleNewChat = useCallback(async (): Promise<void> => {
@@ -1352,6 +1353,12 @@ export function App() {
     }
   }, [callWithStepUp, newProjectPath, notify]);
 
+  /** The computers this app knows and can ask. */
+  const machinesOfPool = () => poolEnvironments.flatMap(({ environmentId, label, connected }) => {
+    const machine = clientOfMachine(environmentId);
+    return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
+  });
+
   const handleCommitRename = useCallback(async (sessionId: string): Promise<void> => {
     const reqEpoch = hostEpochRef.current;
     const nextTitle = renameText.trim();
@@ -1428,6 +1435,8 @@ export function App() {
             activeEnvId={activeEnvId}
             connection={connection}
             lastError={lastError}
+            shows={destination === 'chat' && activeSessionId ? `session/${activeSessionId}`
+              : destination === 'plugins' && activePluginPageKey ? `plugins/${activePluginPageKey}` : destination}
             onSwitchEnvironment={handleSwitchPoolEnvironment}
             onSwitchHost={handleSwitchHost}
           />
@@ -1631,6 +1640,7 @@ export function App() {
             onOpenArtifacts={() => setArtifactsOpen(true)}
             onOpenInspector={openInspector}
             onToggleInspector={toggleInspector}
+            onNotify={notify}
           />
 
           {banners}
@@ -1758,16 +1768,14 @@ export function App() {
                   <WorkView
                     key={hostMountKey}
                     client={clientRef.current}
+                    hostId={activeEnvId}
                     state={state}
                     activeProjectId={activeProject?.id}
                     activeCwd={activeCwd}
                     initialTab={workInitialTab}
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                    usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
-                      const machine = clientOfMachine(environmentId);
-                      return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
-                    })}
+                    usageMachines={machinesOfPool()}
                     onOpenConversation={(id, environmentId) => {
                       if (environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
                       setActiveSessionId(id);
@@ -1822,6 +1830,7 @@ export function App() {
                     activeRouteUrl={clientRef.current?.getActiveRoute()?.httpBaseUrl ?? clientRef.current?.getActiveRoute()?.url}
                     poolEnvironments={poolEnvironments}
                     activeEnvironmentId={activeEnvId}
+                    otherMachines={machinesOfPool().filter(({ id, isReachable }) => isReachable && id !== activeEnvId)}
                     onConnectClusterRoute={handleConnectClusterRoute}
                     onClusterRoutesLoaded={syncClusterRoutesToPool}
                     onSelectEnvironment={handleSwitchPoolEnvironment}
@@ -1858,6 +1867,7 @@ export function App() {
                 <InspectorPanels
                   key={hostMountKey}
                   client={clientRef.current!}
+                  hostId={activeEnvId}
                   state={state}
                   activeTab={inspectorTab}
                   onSelectTab={setInspectorTab}

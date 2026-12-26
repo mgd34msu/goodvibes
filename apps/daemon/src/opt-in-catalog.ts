@@ -10,6 +10,7 @@ import {
   type GoodVibesModule,
   type HookRunWatcher,
   type KeptRecording,
+  type KeyPlaces,
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
@@ -61,12 +62,14 @@ import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
+import type { ForgeAddresses } from '@goodvibes/vcs-git';
 import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 import { passkeyHolder } from './passkey-gate.ts';
+import { workflowStarters } from './workflow-starters.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -499,13 +502,13 @@ export function createDefaultOptInCatalog(deps: {
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly secretPort?: {
+  readonly secretPort?: (KeyPlaces & {
     get(key: string): string | undefined;
-    set(key: string, value: string): void;
+    set(key: string, value: string, isFor?: string): void;
     setAll(changes: SecretChanges): void;
     delete(key: string): boolean;
     has?(key: string): boolean;
-  } | undefined;
+  }) | undefined;
   readonly secretsStore?: (OnePasswordSecretRefRegistry & {
     list?: (() => readonly { readonly key: string }[]) | undefined;
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
@@ -624,10 +627,14 @@ export function createDefaultOptInCatalog(deps: {
   readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
   readonly githubForge?: GitHubForgeService | undefined;
   readonly findRepository?: RepositoryFinder | undefined;
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
+  /** For which server the stored token of a forge or a tracker is. */
+  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;
   readonly onCalendarChanged?: (() => void) | undefined;
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
@@ -762,12 +769,16 @@ export function createDefaultOptInCatalog(deps: {
   };
   const vaultSecretResolver = (key: string): string | undefined => resolveVaultOnlyKey(key);
   const vaultSecretResolverAsync = (key: string): Promise<string | undefined> => resolveVaultOnlyKeyAsync(key);
+  /** The tokens of the forges and the trackers. */
+  const savedTokens = { vaultSecretResolver, hasVaultKey, savedFor: deps.serverOfToken };
   const resolvedSecretPort = deps.secretPort
     ? {
         get: vaultSecretResolver,
         getAsync: vaultSecretResolverAsync,
-        set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
+        set: (key: string, value: string, isFor?: string): void => { deps.secretPort!.set(key, value, isFor); },
         setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
+        savedFor: (key: string): string | undefined => deps.secretPort!.savedFor?.(key),
+        noteFor: (places: Parameters<NonNullable<KeyPlaces['noteFor']>>[0]): void => { deps.secretPort!.noteFor?.(places); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
@@ -1005,7 +1016,7 @@ export function createDefaultOptInCatalog(deps: {
       let gitlabForge: GitLabForgeService | undefined;
       const gitlabService = async (): Promise<GitLabForgeService> => {
         const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
-        gitlabForge ??= new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+        gitlabForge ??= new GitLabForgeService(fetch, process.env, savedTokens);
         return gitlabForge;
       };
       const multiForgeFetcher: ForgeCheckFetcher = async (target) => {
@@ -1058,7 +1069,7 @@ export function createDefaultOptInCatalog(deps: {
       };
       const forgejoService = async (): Promise<ForgejoService> => {
         const { ForgejoService } = await import('@goodvibes/forge-forgejo');
-        return new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+        return new ForgejoService(fetch, process.env, savedTokens);
       };
       const meaningOfFailure = async ({ forge, owner, repo, check, suiteId, endedAt, job }: ReportedFailure): Promise<FailureVerdict> => {
         if (forge === 'github' && suiteId !== undefined) {
@@ -1090,6 +1101,7 @@ export function createDefaultOptInCatalog(deps: {
             meaningOfFailure,
             newestCommit,
             sessions: deps.ciRepairSessions,
+            forgeAddresses: deps.forgeAddresses,
           },
         ),
         {
@@ -1124,6 +1136,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         onRunRead: deps.onWorkflowRunRead,
+        starters: () => workflowStarters(deps.db),
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,
@@ -1282,6 +1295,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
+        whenStarted: deps.whenStarted,
         ...(deps.onEmailTriageNotice ? {
           onTriageNotice: (notice) => {
             void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});
@@ -1289,6 +1303,8 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+        onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
       }));
@@ -1837,7 +1853,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('forge-gitlab', async () => {
       const { createGitLabForgeModule, GitLabForgeService } = await import('@goodvibes/forge-gitlab');
       return wrapModuleWithWarmSecrets(createGitLabForgeModule(
-        new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new GitLabForgeService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
@@ -1851,7 +1867,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('forge-forgejo', async () => {
       const { createForgejoModule, ForgejoService } = await import('@goodvibes/forge-forgejo');
       return wrapModuleWithWarmSecrets(createForgejoModule(
-        new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new ForgejoService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
@@ -1865,7 +1881,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('forge-bitbucket', async () => {
       const { createBitbucketForgeModule, BitbucketForgeService } = await import('@goodvibes/forge-bitbucket');
       return wrapModuleWithWarmSecrets(createBitbucketForgeModule(
-        new BitbucketForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
+        new BitbucketForgeService(fetch, process.env, { ...savedTokens, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
@@ -1879,7 +1895,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('forge-azure-devops', async () => {
       const { createAzureDevOpsForgeModule, AzureDevOpsForgeService } = await import('@goodvibes/forge-azure-devops');
       return wrapModuleWithWarmSecrets(createAzureDevOpsForgeModule(
-        new AzureDevOpsForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
+        new AzureDevOpsForgeService(fetch, process.env, { ...savedTokens, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
@@ -1893,7 +1909,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('tracker-linear', async () => {
       const { createLinearTrackerModule, LinearTrackerService } = await import('@goodvibes/tracker-linear');
       return wrapModuleWithWarmSecrets(createLinearTrackerModule(
-        new LinearTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new LinearTrackerService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
@@ -1906,7 +1922,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('tracker-jira', async () => {
       const { createJiraTrackerModule, JiraTrackerService } = await import('@goodvibes/tracker-jira');
       return wrapModuleWithWarmSecrets(createJiraTrackerModule(
-        new JiraTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        new JiraTrackerService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,

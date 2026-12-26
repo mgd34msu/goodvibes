@@ -78,7 +78,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
-import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
+import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
@@ -97,6 +97,7 @@ import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
+import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -544,6 +545,8 @@ export function populateOptInCatalog(deps: {
     getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
     githubForge: github,
     findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
+    forgeAddresses: () => forgeAddresses(secrets),
+    serverOfToken: (key) => serverOfToken(secrets, key),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
@@ -551,8 +554,10 @@ export function populateOptInCatalog(deps: {
     screenUntrustedContent: channelBridge.screenUntrustedContent,
     secretPort: {
       get: (k) => secrets.get(k),
-      set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+      set: (k, v, isFor) => { secrets.setAll({ [k]: v }, isFor); },
       setAll: (changes) => { secrets.setAll(changes); },
+      savedFor: (k) => secrets.savedFor(k),
+      noteFor: (places) => { noteWhatKeysAreFor(secrets, places); },
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },
@@ -1060,6 +1065,7 @@ export function populateOptInCatalog(deps: {
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
+    onMailFilesReady: (openings) => { live.mailFiles = openings; },
     onCalendarChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'calendar.updated' }, { adminOnly: true });
     },

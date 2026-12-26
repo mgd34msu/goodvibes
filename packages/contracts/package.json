@@ -52,6 +52,14 @@
       "types": "./src/paged-list.ts",
       "default": "./src/paged-list.ts"
     },
+    "./panel-table": {
+      "types": "./src/panel-table.ts",
+      "default": "./src/panel-table.ts"
+    },
+    "./plugin-states": {
+      "types": "./src/plugin-states.ts",
+      "default": "./src/plugin-states.ts"
+    },
     "./program-conversations": {
       "types": "./src/program-conversations.ts",
       "default": "./src/program-conversations.ts"

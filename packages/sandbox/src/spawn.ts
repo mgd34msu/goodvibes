@@ -38,7 +38,7 @@ import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
-import { hasFinished, markForCommand, signalCommand, startMarked } from './started-program.ts';
+import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -557,9 +557,10 @@ export interface ContainedProcessOptions {
   /**
    * Only with `sandboxPolicy: 'host'`: a command that is given `argv` behind its own arguments and in the
    * end replaces itself with it, so the process keeps its number. It leads a process group, and finds as
-   * descriptor 3 a pipe whose other end only this process holds.
+   * descriptor 3 a pipe whose other end only this process holds. `mark` is already in `env`; what comes
+   * with it from `startMarked` stands behind that pipe.
    */
-  readonly launcher?: readonly string[] | undefined;
+  readonly launcher?: { readonly argv: readonly string[]; readonly mark: ProgramMark } | undefined;
   /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
   readonly onContainmentFallback?: ((warning: string) => void) | undefined;
 }
@@ -690,12 +691,12 @@ export function spawnContainedProcess(
     // Whoever starts something on the host has its own way to end what that has started.
     const mark = useSandbox && !options.exactEnv ? markForCommand(wrapped) : {};
     const proc = startIn(safeCwd, () => startExpendable(() => (launcher
-      ? Bun.spawn([...launcher, ...wrapped.cmd], {
+      ? startMarked(launcher.mark, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
-          stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', 'pipe'],
+          stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', 'pipe', ...descriptors],
           detached: true,
-        })
+        }))
       : startMarked(mark, (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...cleanEnv, ...mark },
@@ -748,7 +749,11 @@ export function spawnContainedProcess(
     };
     liveContainedProcessCheck.set(handle, isProcExited);
     const { sandboxedWithBwrap, processesAbove } = wrapped;
-    endersOfLeftGroups.set(handle, (graceIsOver) => endLeftGroup({ proc, sandboxedWithBwrap, processesAbove, mark }, graceIsOver));
+    endersOfLeftGroups.set(handle, (graceIsOver, withGroup) => {
+      const command = { proc, sandboxedWithBwrap, processesAbove, mark };
+      if (withGroup) void graceIsOver.then(() => signalCommand(proc, 'SIGKILL', sandboxedWithBwrap));
+      return endLeftGroup(command, graceIsOver);
+    });
     return handle;
   } catch (err) {
     release?.();
@@ -761,7 +766,7 @@ export function spawnContainedProcess(
 
 const exitedContainedProcesses = new WeakSet<object>();
 const liveContainedProcessCheck = new WeakMap<object, () => boolean>();
-const endersOfLeftGroups = new WeakMap<object, (graceIsOver: Promise<unknown>) => Promise<void>>();
+const endersOfLeftGroups = new WeakMap<object, (graceIsOver: Promise<unknown>, withGroup: boolean) => Promise<void>>();
 
 function hasSyncChildExitStatus(child: object): boolean {
   const rec = child as { readonly exitCode?: unknown; readonly signalCode?: unknown };
@@ -776,6 +781,8 @@ export interface StopChildOptions {
   readonly cancel?: (() => Promise<void> | void) | undefined;
   readonly graceMs?: number | undefined;
   readonly forcedExitMs?: number | undefined;
+  /** What is left of its process group after `graceMs` is ended by force, also when the child itself has ended by then. */
+  readonly withGroup?: boolean | undefined;
 }
 
 /**
@@ -873,7 +880,7 @@ export async function stopChildGracefully(
   };
 
   const graceIsOver = new Promise<void>((resolve) => { unrefTimer(setTimeout(resolve, graceMs)); });
-  void endersOfLeftGroups.get(child)?.(graceIsOver).catch(() => {});
+  void endersOfLeftGroups.get(child)?.(graceIsOver, options?.withGroup === true).catch(() => {});
   signalChild('SIGTERM');
   if (await waitWithTimer(graceMs)) return;
 

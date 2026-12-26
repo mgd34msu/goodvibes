@@ -1,7 +1,8 @@
 import { isUtf8 } from 'node:buffer';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
-import { readCharacters, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, readCharacters, unrefTimer } from '@goodvibes/contracts';
+import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import {
   assertSafePublicHttpsUrl,
   Pace,
@@ -16,15 +17,25 @@ import {
 
 const IP_LITERAL_HOST_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
 
+/** What was entered as the mail server can't be one. */
+export const notAMailServer = (typed: string, kind: string): Error => (
+  new Error(`"${firstChars(typed, 120)}" can't be the ${kind} server. Write it like ${kind.toLowerCase()}.example.com.`)
+);
+
+/** The mail server sent more than is taken in one line or one answer. */
+export class TooLongAnswerError extends Error {
+  constructor() {
+    super('The mail server sent a longer answer than can be read');
+  }
+}
+
 export async function resolveSafeMailDestination(
   host: string,
   label: string,
   dnsLookupFn?: DnsLookupFn,
 ): Promise<{ readonly host: string; readonly addresses: readonly string[] }> {
   const clean = host.trim();
-  if (!clean || /[\s/\\@:?#]/.test(clean)) {
-    throw new Error(`Invalid or blocked ${label} host: "${clean}"`);
-  }
+  if (!clean || /[\s/\\@:?#]/.test(clean)) throw notAMailServer(clean, label);
   const dest = await resolveSafeServiceDestination(`https://${clean}`, `${label} host`, {
     ...(dnsLookupFn ? { dnsLookupFn } : {}),
   });
@@ -70,6 +81,24 @@ export function buildContainedUrl(baseOriginAndPrefix: string, rawSegment: strin
     throw new Error(`Invalid ${label}: resolved URL escaped expected API prefix`);
   }
   return parsed.toString();
+}
+
+/** Why no connection to a mail server came about, in words. An error without a code of its own stays as it is. */
+export function noConnection(err: unknown, host: string, port: number): unknown {
+  const code = err instanceof Error && 'code' in err ? err.code : undefined;
+  if (typeof code !== 'string') return err;
+  // Where nobody speaks TLS, Bun finds fault with an empty certificate.
+  const hasNone = err instanceof Error && 'cert' in err && typeof err.cert === 'object' && err.cert !== null && Object.keys(err.cert).length === 0;
+  const origin = `${host}:${port}`;
+  return new Error(hasNone || code.startsWith('ERR_SSL_')
+    ? `${origin} offers no encrypted connection. Encrypted, IMAP mostly uses port 993 and SMTP port 465 or 587.`
+    : whyNoAnswer(code, { origin, hostname: host, protocol: '' }, false), { cause: err });
+}
+
+/** The mail server sent nothing and took nothing for so long. */
+export function mailServerSilent(ms: number): Error {
+  const minutes = ms / 60_000;
+  return new Error(`The mail server did not answer for ${minutes === 1 ? 'a minute' : `${minutes} minutes`}`);
 }
 
 export async function connectPinnedMailSocket(params: {
@@ -127,7 +156,7 @@ export async function connectPinnedMailSocket(params: {
         const timer = setTimeout(() => {
           cleanup();
           sock.destroy();
-          reject(new Error(`${params.label} connect timed out`));
+          reject(mailServerSilent(SILENCE_MS));
         }, index < params.addresses.length - 1 ? 12_000 : SILENCE_MS);
         unrefTimer(timer);
         if (params.signal) {
@@ -153,7 +182,7 @@ export async function connectPinnedMailSocket(params: {
       if (params.signal?.aborted) break;
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error(`${params.label} connect failed for "${params.host}"`);
+  throw noConnection(lastErr, params.host, params.port);
 }
 
 export interface MailRequestInit {
@@ -221,7 +250,7 @@ async function ask(
     // Gmail says with 308 how much it has of a mail that comes in pieces, which leads nowhere else.
     if (resp.status >= 300 && resp.status < 400 && resp.headers.has('location')) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+      throw new Error(`${SERVICES[parsed.hostname] ?? parsed.hostname} sends to another address (HTTP ${resp.status}). It is not followed, for the sign-in would go there too.`);
     }
     return resp;
   }
@@ -412,8 +441,7 @@ export function createLineSocketReader(
       if (idx !== -1) waiters.splice(idx, 1);
       closed = true;
       try { sock.destroy(); } catch { /* ignore */ }
-      const minutes = silenceMs / 60_000;
-      reject(new Error(`The mail server did not answer for ${minutes === 1 ? 'a minute' : `${minutes} minutes`}`));
+      reject(mailServerSilent(silenceMs));
     }, silenceMs);
     unrefTimer(timer);
     waiters.push(waiter);
@@ -421,8 +449,8 @@ export function createLineSocketReader(
 
   const waitMore = async (): Promise<void> => {
     if (aborted) throw new Error('Mail operation aborted');
-    if (overflowed) throw new Error('Mail server response exceeded buffer limit');
-    if (closed) throw new Error('Mail socket closed unexpectedly');
+    if (overflowed) throw new TooLongAnswerError();
+    if (closed) throw new Error('The mail server ended the connection');
     if (paused) {
       paused = false;
       sock.resume();
@@ -433,14 +461,14 @@ export function createLineSocketReader(
   const nextLine = async (): Promise<string> => {
     while (true) {
       if (aborted) throw new Error('Mail operation aborted');
-      if (overflowed) throw new Error('Mail server response exceeded buffer limit');
+      if (overflowed) throw new TooLongAnswerError();
       const lfOffset = findNewlineOffset();
       if (lfOffset !== -1) {
         if (lfOffset > MAX_MAIL_LINE_BUFFER) {
           overflowed = true;
           closed = true;
           sock.destroy();
-          throw new Error(`Mail server line exceeded max length (${MAX_MAIL_LINE_BUFFER} bytes)`);
+          throw new TooLongAnswerError();
         }
         const rawLine = consumeBytes(lfOffset + 1);
         const lineEnd = rawLine.length >= 2 && rawLine[rawLine.length - 2] === 0x0d
@@ -454,7 +482,7 @@ export function createLineSocketReader(
         overflowed = true;
         closed = true;
         sock.destroy();
-        throw new Error(`Mail server line exceeded max length (${MAX_MAIL_LINE_BUFFER} bytes)`);
+        throw new TooLongAnswerError();
       }
       await waitMore();
     }
@@ -463,11 +491,11 @@ export function createLineSocketReader(
   const readExactBytes = async (count: number): Promise<Buffer> => {
     while (queuedBytes < count) {
       if (aborted) throw new Error('Mail operation aborted');
-      if (overflowed) throw new Error('Mail server response exceeded buffer limit');
+      if (overflowed) throw new TooLongAnswerError();
       await waitMore();
     }
     if (aborted) throw new Error('Mail operation aborted');
-    if (overflowed) throw new Error('Mail server response exceeded buffer limit');
+    if (overflowed) throw new TooLongAnswerError();
     const out = consumeBytes(count);
     maybeResume();
     return out;
@@ -527,9 +555,7 @@ export function createLineSocketReader(
         if (lines.length >= MAX_SMTP_RESPONSE_LINES || totalBytes > MAX_SMTP_RESPONSE_BYTES) {
           closed = true;
           sock.destroy();
-          throw new Error(
-            `SMTP response exceeded limit (max ${MAX_SMTP_RESPONSE_LINES} lines / ${MAX_SMTP_RESPONSE_BYTES} bytes)`,
-          );
+          throw new TooLongAnswerError();
         }
         lines.push(line);
         // RFC 5321 §4.2 allows final reply lines with empty text (`250\r\n` with no trailing space).
@@ -549,7 +575,7 @@ export function createLineSocketReader(
         if (totalBytes > MAX_IMAP_RESPONSE_BYTES) {
           closed = true;
           sock.destroy();
-          throw new Error(`IMAP response exceeded size limit (${MAX_IMAP_RESPONSE_BYTES} bytes)`);
+          throw new TooLongAnswerError();
         }
       };
       while (true) {
@@ -565,7 +591,7 @@ export function createLineSocketReader(
           if (litBytes > MAX_MAIL_LINE_BUFFER) {
             closed = true;
             sock.destroy();
-            throw new Error(`IMAP literal size ${litBytes} exceeds max buffer limit (${MAX_MAIL_LINE_BUFFER} bytes)`);
+            throw new TooLongAnswerError();
           }
           trackBytes(litBytes);
           charset = setNamedIn(line) ?? (line.startsWith('* ') ? undefined : charset);
@@ -599,9 +625,7 @@ export function createLineSocketReader(
         if (lines.length >= MAX_IMAP_CONTINUATION_LINES || totalBytes > MAX_IMAP_RESPONSE_BYTES) {
           closed = true;
           sock.destroy();
-          throw new Error(
-            `IMAP continuation response exceeded limit (max ${MAX_IMAP_CONTINUATION_LINES} lines / ${MAX_IMAP_RESPONSE_BYTES} bytes)`,
-          );
+          throw new TooLongAnswerError();
         }
         lines.push(line);
         if (line.startsWith('+')) return { ready: true, lines };

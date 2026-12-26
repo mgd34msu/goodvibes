@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { canCloneIn, removeTreeSync } from '@goodvibes/sandbox';
 import { copyNeeds, DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
+import { installPackageBefore, packageFile } from './desktop-package.ts';
 import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
 import {
@@ -34,6 +35,7 @@ import {
   removePreviousVersionSidecarBestEffort,
   takeExchangeBack,
   writePreviousVersionSidecar,
+  type Place,
 } from './program-places.ts';
 
 export { CRASH_LOOP_FAILED_START_THRESHOLD, normalizeVersion, writePreviousVersionSidecar, type LifecycleMarker };
@@ -159,6 +161,8 @@ interface GoingBack {
   /** The version that comes back. */
   readonly to: string;
   readonly places: readonly string[];
+  /** The package the system has to install for that. */
+  readonly package?: string | undefined;
   /** So many of the places are done. */
   readonly exchanged: number;
   readonly restored: readonly string[];
@@ -241,6 +245,10 @@ export interface RollbackTargetFile {
   readonly label: string;
   readonly path: string;
   readonly previousVersion?: string | undefined;
+  /** For the desktop app, which is one file or, on a Mac, one folder. Whatever is beside it is not of it. */
+  readonly isAlone?: boolean | undefined;
+  /** For what the system installs from packages, and only it can exchange: the folder with those that are kept. */
+  readonly packages?: string | undefined;
 }
 
 export interface BootRollbackCoordinatorOptions {
@@ -256,6 +264,8 @@ export interface BootRollbackCoordinatorOptions {
   readonly stabilityWindowMs?: number | undefined;
   /** The opt-in modules that run now. */
   readonly runningModules?: (() => readonly string[]) | undefined;
+  /** Hears what the user has to do before the version before can come back. */
+  readonly onWaiting?: ((why: string) => void) | undefined;
   readonly now?: (() => number) | undefined;
 }
 
@@ -364,18 +374,40 @@ function lstatPathState(filePath: string): 'missing' | 'regular-file' | 'invalid
 
 const isMadeSince = (backup: DatabaseBackup, at: number): boolean => (backup.meta()?.createdAt ?? -1) >= at;
 
+/** Whether it is what a version has in its place: a program or, for the desktop app on a Mac, a folder. */
+const isPlainProgram = (path: string, isAlone: boolean | undefined): boolean => isRegularNonSymlinkFile(path) || (isAlone === true && isRealFolder(path));
+
 /** Before anything is changed, so that nothing is left half done where it cannot be done. */
-function assertCanBeExchanged(path: string, kept: string): void {
+function assertCanBeExchanged(path: string, kept: string, isAlone?: boolean): void {
   assertParentDirCustody(path);
   accessSync(dirname(path), constants.W_OK);
-  if (!isRegularNonSymlinkFile(kept)) throw new Error(`Refused rollback: ${kept} is not a regular file`);
-  if (lstatPathState(path) === 'invalid') throw new Error(`Refused rollback: ${path} is not a regular file`);
+  if (!isPlainProgram(kept, isAlone)) throw new Error(`Refused rollback: ${kept} is not a regular file`);
+  if (lstatPathState(path) === 'invalid' && !isPlainProgram(path, isAlone)) throw new Error(`Refused rollback: ${path} is not a regular file`);
+}
+
+/** The version before, as far as it is written down. The system may have installed one while the service did not run. */
+const versionBefore = ({ packages }: RollbackTargetFile, { versionBefore: ranBefore, previousVersion }: LifecycleMarker): string | undefined =>
+  (packages === undefined ? undefined : ranBefore) ?? previousVersion;
+
+/** What is kept of the version before. */
+function keptOf(target: RollbackTargetFile, marker: LifecycleMarker): string | undefined {
+  if (target.packages === undefined) return `${target.path}.previous`;
+  const version = versionBefore(target, marker);
+  return version === undefined ? undefined : packageFile(target.packages, 'system', normalizeVersion(version));
+}
+
+/** Where a version is installed. Nothing for what only the system can exchange. */
+function placeOf(target: RollbackTargetFile | undefined): Place | undefined {
+  if (!target || target.packages !== undefined) return undefined;
+  const path = resolveCanonicalTargetPath(target.path);
+  return { folder: dirname(path), name: basename(path), isAlone: target.isAlone };
 }
 
 /** The folders first and the program that runs last: a power cut in between leaves one that goes on with it. */
-function placesToExchange(programs: readonly RollbackTargetFile[]): string[] {
+function placesToExchange(targets: readonly RollbackTargetFile[]): string[] {
+  const programs = targets.filter(({ packages }) => packages === undefined);
   const paths = programs.map(({ path }) => path);
-  const folders = [...new Set(paths.map((path) => dirname(path)))]
+  const folders = [...new Set(programs.filter(({ isAlone }) => !isAlone).map(({ path }) => dirname(path)))]
     .flatMap((place) => RELEASE_FOLDERS.map((name) => join(place, name)))
     .filter((folder) => isRealFolder(folder) && isRealFolder(`${folder}.previous`));
   const running = resolveCanonicalTargetPath(process.execPath);
@@ -393,6 +425,7 @@ export class BootRollbackCoordinator {
   private readonly isStartNoted: boolean;
   private readonly stabilityWindowMs: number;
   private readonly runningModules: (() => readonly string[]) | undefined;
+  private readonly onWaiting: ((why: string) => void) | undefined;
   private readonly now: () => number;
   private pendingHealthyTimer: ReturnType<typeof setTimeout> | null = null;
   /** The service is up, and only has to go on running. */
@@ -411,6 +444,7 @@ export class BootRollbackCoordinator {
     this.isStartNoted = options.isStartNoted === true;
     this.stabilityWindowMs = Math.max(0, Math.floor(options.stabilityWindowMs ?? DEFAULT_BOOT_STABILITY_WINDOW_MS));
     this.runningModules = options.runningModules;
+    this.onWaiting = options.onWaiting;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -547,15 +581,13 @@ export class BootRollbackCoordinator {
    * it is another version that is in place then, and this start has to end.
    */
   async untilInstalled(): Promise<string | undefined> {
-    const [program] = this.targets;
-    if (!program) return undefined;
-    const folder = dirname(resolveCanonicalTargetPath(program.path));
-    const installing = installingNow(folder);
+    const place = placeOf(this.targets[0]);
+    const installing = place && installingNow(place);
     if (!installing) return undefined;
     console.warn(`[goodvibes-daemon] The installer is putting GoodVibes ${installing.to} in place. The start goes on when it is done.`);
-    while (installingNow(folder)) await Bun.sleep(INSTALLER_LOOK_MS);
+    while (installingNow(place)) await Bun.sleep(INSTALLER_LOOK_MS);
     // It may have been cut off in the meantime.
-    if (isUnfinished(folder, installing.work) || this.isThisVersion(installing.to)) return undefined;
+    if (isUnfinished(place, installing.work) || this.isThisVersion(installing.to)) return undefined;
     return `GoodVibes ${installing.to} is installed now and comes with the next start.`;
   }
 
@@ -564,10 +596,8 @@ export class BootRollbackCoordinator {
    * anything else of them is used. Says so when it is another version that is in place then, and this start has to end.
    */
   finishCutOffInstallation(): string | undefined {
-    const [program] = this.targets;
-    if (!program) return undefined;
-    const path = resolveCanonicalTargetPath(program.path);
-    const cutOff = finishInstallation(dirname(path), basename(path), (version) => this.isThisVersion(version));
+    const place = placeOf(this.targets[0]);
+    const cutOff = place && finishInstallation(place, (version) => this.isThisVersion(version));
     if (!cutOff) return undefined;
     const { from, to, at, failure, isTakenBack } = cutOff;
     const { version, previousVersion, receipts } = this.readMarker();
@@ -581,7 +611,7 @@ export class BootRollbackCoordinator {
           if (!isNoted) this.recordPreviousVersion(from, to);
           if (!receipts.some((receipt) => receipt.kind === 'update' && receipt.at === at)) this.appendReceipt(updateDone(from, to, at));
         }
-        endInstallation(dirname(path), cutOff);
+        endInstallation(place, cutOff);
       }
     } catch {
       // The next start does it
@@ -707,10 +737,14 @@ export class BootRollbackCoordinator {
 
     // Multi-target rollback must be all-or-nothing: never leave a mixed-version install
     // by rolling back only a subset of configured targets, and require regular non-symlink `.previous` files.
+    const isKept = (target: RollbackTargetFile): boolean => {
+      const kept = keptOf(target, prev);
+      return kept !== undefined && isPlainProgram(kept, target.isAlone);
+    };
     const allTargetsRestorable =
       !duplicateTargetConflict
       && deduplicatedTargets.length > 0
-      && deduplicatedTargets.every((t) => isRegularNonSymlinkFile(`${t.path}.previous`));
+      && deduplicatedTargets.every(isKept);
     const restorable = allTargetsRestorable ? deduplicatedTargets : [];
 
     // Validate previousVersion/sidecar across ALL restorable targets (not only target 0)
@@ -718,7 +752,7 @@ export class BootRollbackCoordinator {
     let previousVersion: string | undefined;
     if (restorable.length > 0) {
       const targetVersions = restorable.map(
-        (t) => t.previousVersion ?? readPreviousVersionSidecar(t.path) ?? prev.previousVersion,
+        (t) => t.previousVersion ?? readPreviousVersionSidecar(t.path) ?? versionBefore(t, prev),
       );
       const hasMissingOrInvalid = targetVersions.some((v) => v === undefined || !parseSemver(v));
       if (hasMissingOrInvalid) {
@@ -763,7 +797,7 @@ export class BootRollbackCoordinator {
   /** Puts the databases back, and writes down what is left to do and what the user is told then. */
   private beginUndo(prev: LifecycleMarker, { restorable, previousVersion }: KeptPrograms, { message, reason, needsRoom }: UndoReason): BegunUndo {
     const backups = this.backupsOf(previousVersion, this.currentVersion);
-    for (const path of restorable.map((target) => target.path)) assertCanBeExchanged(path, `${path}.previous`);
+    for (const { path, isAlone, packages } of restorable) if (packages === undefined) assertCanBeExchanged(path, `${path}.previous`, isAlone);
     for (const { backup } of backups) assertCanBeExchanged(backup.database.path, backup.path);
     // Before the programs: this version can read either database, the one before only its own. So nothing has to be
     // undone here when a program cannot be exchanged or the power is cut.
@@ -780,6 +814,7 @@ export class BootRollbackCoordinator {
     const rejectedVersion = needsRoom ? prev.rejectedVersion : this.currentVersion;
     const places = placesToExchange(restorable);
     for (const path of places) removeTreeSync(asideOf(path));
+    const packaged = restorable.find(({ packages }) => packages !== undefined);
     const undoNext: BegunUndo = {
       message,
       reason,
@@ -787,6 +822,7 @@ export class BootRollbackCoordinator {
       begun: {
         to,
         places,
+        package: packaged && keptOf(packaged, prev),
         exchanged: 0,
         restored: [...restorable.map(({ label }) => label), ...databases.filter(({ isPutBack }) => isPutBack).map(({ path }) => basename(path))],
         receipt,
@@ -815,13 +851,18 @@ export class BootRollbackCoordinator {
     const { undoNext: _isDoneThen, ...marker } = this.readMarker();
     let { exchanged } = begun;
     const places = [...begun.places.entries()];
+    const isBack = this.isThisVersion(begun.to);
+    if (begun.package !== undefined && !isBack) {
+      this.onWaiting?.(`${why.message}. To bring ${begun.to} back, enter your password in the window on this computer.`);
+      installPackageBefore(begun.package);
+    }
     try {
       for (const [at, path] of places) {
         if (at < exchanged) {
           keepAside(path);
           continue;
         }
-        exchangeWithPrevious(path, () => {
+        exchangeWithPrevious(path, isBack, () => {
           exchanged = at + 1;
           this.writeMarker({ ...marker, undoNext: { ...why, begun: { ...begun, exchanged } } });
         });

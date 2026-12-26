@@ -26,6 +26,8 @@ const PARTS: ReadonlySet<string> = new Set([
   'drivers.auth.flow',
   // What became of a draft that was sent or deleted with a passkey
   'email.drafts.gone',
+  // Ends what was opened with a passkey
+  'email.attachments.close',
   // A file in many calls. It does nothing until a mail or a message is sent with it.
   'email.files.add',
   'session.addFile',
@@ -37,9 +39,15 @@ const PARTS: ReadonlySet<string> = new Set([
   'voice.recordings.stop',
 ]);
 
+/** These give out a file of a mail. The first call asks, and the rest of what this device has opened with it follows without. */
+const MAIL_FILES: ReadonlySet<string> = new Set(['email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture']);
+
 /** Everything but reading and the parts above asks. Only this decides it: no module or plugin can say it of its calls. */
-export function needsPasskey({ method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'recordings'>): boolean {
+export function needsPasskey(
+  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'recordings' | 'mailFiles'>,
+): boolean {
   if (riskClass === 'read') return false;
+  if (MAIL_FILES.has(method)) return live.mailFiles?.covers(method, params, holder) !== true;
   if (!PARTS.has(method)) return true;
   if (!method.startsWith('voice.recordings.')) return false;
   // The dictation of another device is no part of what this one has asked for

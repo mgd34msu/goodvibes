@@ -2,7 +2,7 @@ import type { DriverId, ProgramSetup, ProgramSetupJob } from '@goodvibes/contrac
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type { AgentDriver } from './index.ts';
 import { programIdentity } from './program-check.ts';
-import { runCommand, type CommandRunner } from './run-command.ts';
+import { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
 
 /** How long the newest version and the way to it hold, and a question that got no answer. */
 const KNOWN_FOR_MS = 60 * 60_000;
@@ -78,6 +78,7 @@ class SetupError extends Error {}
 
 interface Job {
   state: ProgramSetupJob;
+  readonly beganAt: number;
   readonly abort: AbortController;
   /** What was known about the program when the job began; asking it now could find half of it. */
   readonly before: ProgramSetup | undefined;
@@ -99,6 +100,10 @@ function reasonIn(output: string): string | undefined {
 
 function plainLine(line: string): string {
   return firstChars(Bun.stripANSI(line).trim(), MAX_LINE_CHARS);
+}
+
+function stateOf({ state, beganAt }: Job): ProgramSetupJob {
+  return state.status === 'running' ? { ...state, runningMs: Math.round(performance.now() - beganAt) } : state;
 }
 
 /** Installs and updates programs, one job per program at a time. */
@@ -125,7 +130,7 @@ export class ProgramSetups {
     const installer = this.getDriver(driverId)?.installer;
     if (!installer) return undefined;
     const job = this.jobs.get(driverId);
-    if (job?.state.status === 'running' && job.before) return { ...job.before, job: job.state };
+    if (job?.state.status === 'running' && job.before) return { ...job.before, job: stateOf(job) };
     const found = await installer.find();
     const works = found !== undefined && found.problem === undefined;
     const way = found && !found.isOwnCopy ? await soon(this.wayOf(installer, found)) : undefined;
@@ -144,7 +149,7 @@ export class ProgramSetups {
       isOwnCopy: found?.isOwnCopy === true,
       ...(works ? {} : { installCommand: installer.command }),
       ...(way && way !== LATER ? { update: { command: way.argv.join(' '), runsHere: way.runsHere } } : {}),
-      ...(job ? { job: job.state } : {}),
+      ...(job ? { job: stateOf(job) } : {}),
     };
   }
 
@@ -160,6 +165,8 @@ export class ProgramSetups {
   cancel(driverId: DriverId, reason?: Error): boolean {
     const job = this.jobs.get(driverId);
     if (job?.state.status !== 'running' || !job.state.canCancel) return false;
+    // An installer gets a moment to clear up
+    this.say(job, 'Stopping.');
     job.abort.abort(reason);
     return true;
   }
@@ -192,6 +199,7 @@ export class ProgramSetups {
       if (this.jobs.get(driverId)?.state.status !== 'running') {
         const job: Job = {
           state: { kind, status: 'running', message: 'Looking at what is installed.', canCancel: true },
+          beganAt: performance.now(),
           abort: new AbortController(),
           before: before ? { ...before, job: undefined, isLooking: undefined } : undefined,
           hasRun: false,
@@ -234,7 +242,7 @@ export class ProgramSetups {
   }
 
   private say(job: Job, message: string): void {
-    if (job.state.status === 'running') job.state = { ...job.state, message };
+    if (job.state.status === 'running' && !job.abort.signal.aborted) job.state = { ...job.state, message };
   }
 
   private async runInstall(installer: ProgramInstaller, job: Job): Promise<string> {
@@ -267,11 +275,7 @@ export class ProgramSetups {
       ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', installer.command]
       : ['/bin/sh', '-c', installer.command];
     try {
-      const result = await (this.host.run ?? runCommand)(argv, {
-        env: installer.env(),
-        signal: job.abort.signal,
-        onLine: this.linesOf(job),
-      });
+      const result = await this.run(argv, job, installer.env(), job.abort.signal);
       if (result.exitCode === 0) return undefined;
       const reason = reasonIn(result.stderr) ?? reasonIn(result.stdout);
       return `The installer ended with exit code ${result.exitCode}${reason ? `: ${reason.replace(/\.$/, '')}` : ''}.`;
@@ -310,14 +314,21 @@ export class ProgramSetups {
     return `${name} is version ${now.version ?? newest} now.`;
   }
 
-  /** Shows what a command writes, one line a second at most. */
-  private linesOf(job: Job): (line: string) => void {
-    let saidAt = 0;
-    return (line) => {
-      if (Date.now() - saidAt < 1_000 || !plainLine(line)) return;
-      saidAt = Date.now();
-      this.say(job, plainLine(line));
-    };
+  /** Runs a command, and shows the last line it has written and what it has received. */
+  private async run(argv: readonly string[], job: Job, env: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<CommandResult> {
+    try {
+      return await (this.host.run ?? runCommand)(argv, {
+        env,
+        signal,
+        onLine: (line) => {
+          const text = plainLine(line);
+          if (text) this.say(job, text);
+        },
+        onReceived: (receivedBytes) => { job.state = { ...job.state, receivedBytes }; },
+      });
+    } finally {
+      job.state = { ...job.state, receivedBytes: undefined };
+    }
   }
 
   /** The updater is never ended from here, however long it takes: that can leave half a program. */
@@ -331,10 +342,7 @@ export class ProgramSetups {
       await this.closeConversations(driverId, installer);
       this.say(job, `Running ${way.argv.join(' ')}`);
       job.hasRun = true;
-      const result = await (this.host.run ?? runCommand)(way.argv, {
-        env: { ...installer.env(), ...way.env },
-        onLine: this.linesOf(job),
-      });
+      const result = await this.run(way.argv, job, { ...installer.env(), ...way.env });
       if (result.exitCode !== 0) {
         const reason = reasonIn(result.stderr) ?? reasonIn(result.stdout);
         throw new SetupError(`The update failed: ${reason ?? `exit code ${result.exitCode}`}`);

@@ -43,7 +43,15 @@ import {
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
 import { handleMcpAddCommand } from './cli-mcp-add.ts';
-import { mcpImportText, mcpServerListText, tellMcpServerStarts, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import {
+  mcpImportText,
+  mcpRemovalText,
+  mcpServerListText,
+  tellMcpServerStarts,
+  type ListedMcpServer,
+  type McpImport,
+  type McpRemoval,
+} from './mcp-server-lines.ts';
 import { confirmDestructiveCliAction } from './subcommands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -815,11 +823,11 @@ export async function handleMcpSubcommand(input: {
       stdin: input.stdin,
       out,
       errOut,
-      prompt: `Remove persisted MCP server "${sanitizeDisplayText(serverId)}" and delete its stored credentials?`,
+      prompt: `Remove the MCP server "${sanitizeDisplayText(serverId)}" and delete its keys and sign-in?`,
     });
     if (!confirmed) return 2;
-    const res = await client.call('mcp.servers.remove', { id: serverId });
-    out(`${JSON.stringify(res, null, 2)}\n`);
+    const res = await client.call<McpRemoval>('mcp.servers.remove', { id: serverId });
+    out(parsed.output === 'text' ? mcpRemovalText(serverId, res) : `${JSON.stringify(res, null, 2)}\n`);
     return 0;
   }
   if (sub === 'repin') {
@@ -921,8 +929,8 @@ export async function handleMcpSubcommand(input: {
       } else {
         const completedServerId = typeof res['serverId'] === 'string' ? res['serverId'] : 'MCP server';
         const issuer = typeof res['issuer'] === 'string' ? res['issuer'] : undefined;
-        const lines = [`Completed MCP OAuth sign-in for "${sanitizeDisplayText(completedServerId)}".`];
-        if (issuer) lines.push(`  Issuer: ${sanitizeDisplayText(issuer)}`);
+        const lines = [`Signed in to "${sanitizeDisplayText(completedServerId)}".`];
+        if (issuer) lines.push(`  Signed in at: ${sanitizeDisplayText(issuer)}`);
         out(`${lines.join('\n')}\n`);
       }
       return 0;
@@ -1041,17 +1049,15 @@ export async function handleMcpSubcommand(input: {
         ? res['state']
         : (typeof res['flowId'] === 'string' ? res['flowId'] : undefined);
       const issuer = typeof res['issuer'] === 'string' ? res['issuer'] : undefined;
-      const lines = [`Started MCP OAuth flow for "${sanitizeDisplayText(serverName)}".`];
-      if (authUrl) lines.push(`  Authorize URL: ${sanitizeDisplayText(authUrl)}`);
-      lines.push(`  Callback URL:  ${sanitizeDisplayText(redirectUri)}`);
-      if (state) lines.push(`  State:         ${sanitizeDisplayText(state)}`);
-      if (issuer) lines.push(`  Issuer:        ${sanitizeDisplayText(issuer)}`);
+      const lines = [`Sign in to "${sanitizeDisplayText(serverName)}" in your browser${issuer ? `, at ${sanitizeDisplayText(issuer)}` : ''}.`];
+      if (authUrl) lines.push(`  Open this address: ${sanitizeDisplayText(authUrl)}`);
+      lines.push(`  Then the browser goes to: ${sanitizeDisplayText(redirectUri)}`);
       if (state) {
         const extraFlags = [
           ...(allowHttp ? ['--allow-http'] : []),
           ...(allowPrivateHost ? ['--allow-private-host'] : []),
         ];
-        lines.push(`  Manual finish: goodvibes mcp oauth complete ${sanitizeDisplayText(state)} <code>${extraFlags.length > 0 ? ` ${extraFlags.join(' ')}` : ''}`);
+        lines.push(`  If it can't get there, finish with the code in its address: goodvibes mcp oauth complete ${sanitizeDisplayText(state)} <code>${extraFlags.length > 0 ? ` ${extraFlags.join(' ')}` : ''}`);
       }
       out(`${lines.join('\n')}\n`);
     }

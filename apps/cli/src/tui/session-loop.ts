@@ -3,9 +3,12 @@ import {
   approvalDetailLabel,
   approvalKind,
   approvalNetworkText,
+  begunMention,
+  completeMention,
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
+  whyNotDone,
   whyNotLoaded,
 } from '@goodvibes/client-runtime';
 import {
@@ -53,7 +56,9 @@ import {
 import {
   formatPluginPromptLines,
   formatQuestionLines,
+  isBesidePluginPrompt,
   parsePluginPromptAnswer,
+  pluginPromptAgain,
   takeQuestionLine,
 } from '../plugin-ui-events.ts';
 import {
@@ -70,9 +75,10 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { completeAtFileCandidates, withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
-import { completeAtFileCandidates, expandAtFileMentions } from '../tui-helpers.ts';
+import { folderOfSessionHere } from '../session-folder.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
@@ -145,7 +151,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
-import { FILES_OVER_SSH, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
@@ -157,6 +163,7 @@ import {
   keepSessionView,
   noteEntered,
   noteUnsent,
+  noteUnsentNow,
   restoreSessionView,
   setReplyDetails,
   showEndedCommand,
@@ -469,7 +476,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const changed = choice.modelId ? `"${choice.modelId}" answers from now on` : `${programTitle(program)} takes the model it chooses itself`;
       setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
-      setTransientStatus(`The model stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The model stays as it was', err));
     }
   };
 
@@ -491,7 +498,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await setSessionEffort(tui.client, session, picked.id);
       setTransientStatus(`Reasoning effort: ${picked.id}`);
     } catch (err) {
-      setTransientStatus(`The reasoning effort stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The reasoning effort stays as it was', err));
     }
   };
 
@@ -516,7 +523,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await tui.client.call('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: picked.id });
       setTransientStatus(`Language you speak: ${picked.id ? speechLanguageName(picked.id) : AUTOMATIC_LANGUAGE}`);
     } catch (err) {
-      setTransientStatus(`The language stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The language stays as it was', err));
     }
   };
 
@@ -1053,7 +1060,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ) {
           return;
         }
-        wm.statusNotice = failedNotice(isUnknownMethod(err) ? OLDER_SERVICE : `The sign-in did not begin: ${err instanceof Error ? err.message : String(err)}`);
+        wm.statusNotice = isUnknownMethod(err) ? failedNotice(OLDER_SERVICE) : failure(err, 'The sign-in did not begin');
         renderNow();
       });
   };
@@ -1557,7 +1564,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'open:mail',
           category: 'Workspace',
           label: 'Mail',
-          description: 'Read, answer and write mail with your email accounts, and open or save the files that came with it.',
+          description: 'Read, answer and write mail with your email accounts, open or save the files that came with it, and connect mailboxes.',
           kind: 'action',
           value: 'Open',
         },
@@ -2054,18 +2061,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const before = line.slice(0, cursor);
     const after = line.slice(cursor);
 
-    const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(before);
-    if (atMatch) {
+    const partial = begunMention(before);
+    if (partial !== undefined) {
       if (tui.deps.sshActive) {
         setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
         return;
       }
-      const partial = atMatch[1] ?? '';
       const entries = completeAtFileCandidates(partial, sessionFolderHere(tui), { rejectUnsafe: false });
       if (entries.length === 1) {
-        const safeEntry = stripAllAnsi(entries[0]!);
-        const suffix = safeEntry.endsWith('/') ? '' : ' ';
-        const nextBefore = `${before.slice(0, before.length - partial.length)}${safeEntry}${suffix}`;
+        const nextBefore = completeMention(before, stripAllAnsi(entries[0]!));
         tui.composer.setValue(`${nextBefore}${after}`, nextBefore.length);
         renderNow();
       } else if (entries.length > 1) {
@@ -2512,7 +2516,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes (/diff)', category: 'Screen', detail: 'What was changed in the project and in this chat, with your remarks' },
       { id: '__modal:blocks', label: 'Copy, Save or Bookmark', category: 'Screen', detail: 'Any reply or piece of code of this chat' },
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
-      { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, and open or save the files that came with it' },
+      { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
@@ -2522,7 +2526,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
       { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colors of this app, seen while you choose' },
       { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
-      { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'Add, trust, load again and remove plugins' },
+      { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'See your plugins, stop and load them, and set their trust' },
       { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },
       { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add or remove one' },
       { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
@@ -2636,7 +2640,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           setTransientStatus(`Permission mode: ${appliedMode}${clampedNote}`);
         } catch (err) {
           if (!tui.closed && tui.hostGen === hostGen && autonomyApplySeq === modeSeq) {
-            setTransientStatus(`The permission mode stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+            setTransientStatus(whyNotDone('The permission mode stays as it was', err));
           }
         }
       }
@@ -2765,7 +2769,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return {
       onQueued: () => noteEntered(tui, line, { isQueued: true }),
       isTakenBack: () => takenBack.has(line),
-      onBegun: (unanswered) => noteEntered(tui, line, { unanswered }),
+      onBegun: (unanswered) => {
+        noteEntered(tui, line, { unanswered });
+        return tui.files.soFar();
+      },
       onSent: () => noteEntered(tui, line, undefined),
       onFiles: (files) => {
         tui.sentFiles = files && { sessionId: line.sessionId, files };
@@ -2834,7 +2841,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          setTransientStatus(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
+          setTransientStatus(stripAllAnsi(whyNotDone("Your answer didn't arrive", err)));
         })
         .finally(() => {
           if (tui.hostGen !== hostGen) return;
@@ -2847,11 +2854,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = [], draft?: ComposerDraft): void => {
-    const trimmed = rawText.trim();
-    if (tui.pendingPluginPrompts.length > 0) {
-      const activePrompt = tui.pendingPluginPrompts[0]!;
+    const activePrompt = tui.pendingPluginPrompts[0];
+    if (activePrompt && isBesidePluginPrompt(activePrompt, rawText)) {
+      submitToChat(rawText, images, draft);
+      if (tui.pendingPluginPrompts[0] !== activePrompt) return;
+      appendTextToTranscript(tui, pluginPromptAgain(activePrompt));
+      renderNow();
+      return;
+    }
+    if (activePrompt) {
       const parsedAnswer = parsePluginPromptAnswer(activePrompt, rawText);
       if (parsedAnswer.invalidReason) {
+        // The line stays where it was written, to be corrected.
+        tui.composer.setEarlier(rawText);
         setTransientStatus(parsedAnswer.invalidReason);
         renderNow();
         return;
@@ -2882,7 +2897,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
           showNote(
             tui,
-            `Your answer to the plugin ${activePrompt.pluginId} didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
+            stripAllAnsi(whyNotDone(`Your answer to the plugin ${activePrompt.pluginId} didn't arrive`, err)),
             true,
           );
           if (tui.pendingPluginPrompts.length > 0) {
@@ -2893,7 +2908,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
-    if (answerOpenQuestion(rawText)) return;
+    if (!answerOpenQuestion(rawText)) submitToChat(rawText, images, draft);
+  };
+
+  const submitToChat = (rawText: string, images: readonly AttachmentRecord[], draft: ComposerDraft | undefined): void => {
+    const trimmed = rawText.trim();
     if (!trimmed) {
       renderNow();
       return;
@@ -3260,8 +3279,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
   const onSigterm = (): void => { tui.finishLoop?.(); };
   const onSighup = (): void => { restoreTtySync(); tui.finishLoop?.(); };
+  const writeDownNow = (): void => {
+    noteUnsentNow(tui);
+    typedHistory.finish();
+  };
   const onSigtstp = (): void => {
     restoreTtySync();
+    // Stopped in the middle of its turn, it would hold up the other windows.
+    writeDownNow();
     try { process.kill(process.pid, 'SIGSTOP'); } catch { /* ignore */ }
   };
   const onSigcont = (): void => {
@@ -3275,8 +3300,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const onProcessExit = (): void => {
     restoreTtySync();
     try {
-      noteUnsent(tui);
-      tui.live.end();
+      writeDownNow();
     } catch { /* what was written down before is there */ }
   };
 
@@ -3371,24 +3395,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       void tui.lines
         .add(line, async () => {
           if (tui.closed) return;
-          let contentToSend = promptText;
-          if (tui.deps.sshActive) {
-            if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              errOut(`${FILES_OVER_SSH}\n`);
-            }
-          } else {
-            const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
-            for (const w of expanded.warnings) {
-              errOut(`${stripAllAnsi(w)}\n`);
-            }
-            contentToSend = expanded.expanded;
-          }
-          onSend(contentToSend);
-          await sendMessage(tui.client, 'turn.send', { sessionId, content: contentToSend }, {
+          const folder = tui.deps.sshActive ? undefined : folderOfSessionHere(tui.client, sessionId, tui.cwd);
+          const { content } = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`));
+          onSend(content);
+          await sendMessage(tui.client, 'turn.send', { sessionId, content }, {
             ...messageHooks,
             onSent: (messageId) => {
               messageHooks.onSent?.(messageId);
-              onSend(contentToSend, messageId);
+              onSend(content, messageId);
             },
           });
         })
@@ -3474,7 +3488,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('exit', onProcessExit);
     tui.compositor.leave();
     const kept = keepAllUnsent(tui);
-    typedHistory.save();
+    typedHistory.finish();
     tui.lines.close();
     for (const { stop } of tui.typedCommands.values()) stop();
     await tui.lines.settled();

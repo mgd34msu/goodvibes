@@ -29,8 +29,8 @@ import {
   type McpOAuthClientRegistration,
 } from '@goodvibes/tools-core';
 import type { DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
-import { withoutAuthorization } from './mcp-keys.ts';
-import { mcpSignInReach, normalizeMcpUrlForComparison, parseSaved, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
+import { savedValues, withoutAuthorization } from './mcp-keys.ts';
+import { mcpSignInReach, normalizeMcpUrlForComparison, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 
 const SERVER_ID = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/);
@@ -65,6 +65,8 @@ function assertRunning({ live, daemonShutdownAbort, sink }: DaemonContext): void
   if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('Daemon shutting down');
 }
 
+const metadataHostText = (url: string): string => `GoodVibes doesn't sign in at the metadata address of a cloud: ${url}`;
+
 /** Where a server is; nothing when there is none of this name. A running one may still be where it was before a change. */
 function serverAt({ mcpClients, sink }: DaemonContext, id: string): { readonly transport?: string | undefined; readonly url?: string | undefined } | undefined {
   const saved = sink.db
@@ -82,10 +84,9 @@ async function refusalWithoutSignIn(
 ): Promise<BearerChallenge | undefined> {
   let client: McpHttpClient | undefined;
   try {
-    const saved = secrets.get(`mcp.${id}.headers`);
     const running = mcpClients.get(id)?.client.config;
     const headers = (running?.url === url ? running.headers : undefined)
-      ?? await resolveMcpRecordSecretRefs(secrets, id, saved ? JSON.parse(saved) as Record<string, string> : undefined, 'header');
+      ?? await resolveMcpRecordSecretRefs(secrets, id, savedValues(secrets, id, 'headers', url).values, 'header');
     client = new McpHttpClient({
       id,
       transport,
@@ -120,13 +121,13 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
   const existing = serverAt(daemon, p.id);
   if (existing) {
     if (existing.transport !== 'http' && existing.transport !== 'sse') {
-      throw new Error(`Refused mcp.oauthStart for "${p.id}": server uses non-HTTP transport "${existing.transport ?? 'unknown'}"`);
+      throw new Error(`The MCP server "${p.id}" is a local program. There is nothing to sign in to.`);
     }
     const existingUrl = normalizeMcpUrlForComparison(existing.url);
     const requestedUrl = normalizeMcpUrlForComparison(p.serverUrl);
     if (existingUrl && requestedUrl !== existingUrl) {
       throw new Error(
-        `Refused mcp.oauthStart for "${p.id}": serverUrl "${requestedUrl}" does not match configured server URL "${existingUrl}"`,
+        `The MCP server "${p.id}" is saved with another address: ${existingUrl}, not ${requestedUrl}.`,
       );
     }
   }
@@ -135,7 +136,7 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
   if (p.allowPrivateHost) {
     const serverHost = new URL(p.serverUrl).hostname.toLowerCase();
     if (isCloudMetadataHost(serverHost)) {
-      throw new Error(`Refused cloud metadata OAuth URL "${p.serverUrl}"`);
+      throw new Error(metadataHostText(p.serverUrl));
     }
     approvedPrivateHosts = new Set<string>([serverHost]);
   }
@@ -146,19 +147,14 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
   await assertSafeOAuthUrl(p.serverUrl, fetchOpts);
   const challenge = daemon.mcpServerStates?.get(p.id)?.refusal ?? await refusalWithoutSignIn(daemon, p.id, p.serverUrl, existing?.transport === 'sse' ? 'sse' : 'http');
   const prm = await discoverProtectedResourceMetadata(p.serverUrl, { ...fetchOpts, challenge });
-  if (existing?.url && !oauthTokenMatchesServerUrl(prm.resource, existing.url)) {
-    throw new Error(
-      `Refused mcp.oauthStart for "${p.id}": discovered OAuth resource "${prm.resource}" does not match configured server URL "${expectedServerUrl}"`,
-    );
-  }
-  if (!oauthTokenMatchesServerUrl(prm.resource, p.serverUrl)) {
-    throw new Error(
-      `Refused mcp.oauthStart for "${p.id}": discovered OAuth resource "${prm.resource}" does not match requested server URL "${normalizeMcpUrlForComparison(p.serverUrl)}"`,
-    );
+  for (const address of [existing?.url, p.serverUrl]) {
+    if (address && !oauthTokenMatchesServerUrl(prm.resource, address)) {
+      throw new Error(`The sign-in that the MCP server "${p.id}" offers is for another address: ${prm.resource}, not ${normalizeMcpUrlForComparison(address)}.`);
+    }
   }
   const authServerUrl = prm.authorization_servers[0];
   if (!authServerUrl) {
-    throw new Error(`Protected resource metadata for "${p.serverUrl}" returned no authorization_servers`);
+    throw new Error(`The MCP server "${p.id}" doesn't say where to sign in.`);
   }
   const asMetadata = await discoverAuthorizationServerMetadata(authServerUrl, fetchOpts);
   const registration: McpOAuthClientRegistration = p.clientId
@@ -221,19 +217,17 @@ function assertStillThatServer(daemon: DaemonContext, pending: PendingMcpOAuthFl
   const meta = pendingMeta.get(pending);
   const existing = serverAt(daemon, pending.serverId);
   if (!existing) {
-    if (meta?.existedAtStart) throw new Error(`MCP server "${pending.serverId}" was removed before OAuth completed`);
+    if (meta?.existedAtStart) throw new Error(`The MCP server "${pending.serverId}" was removed before the sign-in was finished.`);
     return;
-  }
-  if (existing.transport !== 'http' && existing.transport !== 'sse') {
-    throw new Error(`MCP server "${pending.serverId}" was retargeted to non-HTTP transport before OAuth completed`);
   }
   const currentUrl = normalizeMcpUrlForComparison(existing.url);
   const expectedUrl = meta?.expectedServerUrl ?? normalizeMcpUrlForComparison(pending.serverUrl);
-  if (currentUrl && currentUrl !== expectedUrl && currentUrl !== normalizeMcpUrlForComparison(pending.serverUrl)) {
-    throw new Error(`MCP server "${pending.serverId}" was retargeted before OAuth completed`);
-  }
-  if (existing.url && !oauthTokenMatchesServerUrl(pending.serverUrl, existing.url)) {
-    throw new Error(`MCP server "${pending.serverId}" URL does not match OAuth resource "${pending.serverUrl}"`);
+  if (
+    (existing.transport !== 'http' && existing.transport !== 'sse')
+    || (currentUrl && currentUrl !== expectedUrl && currentUrl !== normalizeMcpUrlForComparison(pending.serverUrl))
+    || (existing.url && !oauthTokenMatchesServerUrl(pending.serverUrl, existing.url))
+  ) {
+    throw new Error(`The address of the MCP server "${pending.serverId}" was changed before the sign-in was finished. Sign in again.`);
   }
 }
 
@@ -250,7 +244,7 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
   assertRunning(daemon);
   endExpiredMcpSignIns(pendingMcpOAuthFlows);
   const initialPending = pendingMcpOAuthFlows.get(p.state);
-  if (!initialPending) throw new Error('Invalid or expired MCP OAuth state');
+  if (!initialPending) throw new Error('This sign-in is over. Start it again.');
   const exchange = async (pending: PendingMcpOAuthFlow) => {
     const meta = pendingMeta.get(pending);
     assertStillThatServer(daemon, pending);
@@ -258,7 +252,7 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     if (!approvedPrivateHosts && p.allowPrivateHost) {
       const resourceHost = new URL(pending.serverUrl).hostname.toLowerCase();
       if (isCloudMetadataHost(resourceHost)) {
-        throw new Error(`Refused cloud metadata OAuth URL "${pending.serverUrl}"`);
+        throw new Error(metadataHostText(pending.serverUrl));
       }
       approvedPrivateHosts = new Set<string>([resourceHost]);
     }
@@ -280,12 +274,13 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     assertRunning(daemon);
     assertStillThatServer(daemon, pending);
     const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
-    const headers = parseSaved(secrets.get(`mcp.${pending.serverId}.headers`));
+    const place = serverAt(daemon, pending.serverId)?.url ?? pending.serverUrl;
+    const { values: headers, isForAnother } = savedValues(secrets, pending.serverId, 'headers', place);
     secrets.setAll({
       [`GOODVIBES_MCP_OAUTH_${oauthSuffix}`]: JSON.stringify(token),
       // It takes the place of a key that is sent in the same header.
-      [`mcp.${pending.serverId}.headers`]: headers && JSON.stringify(withoutAuthorization(headers)),
-    });
+      [`mcp.${pending.serverId}.headers`]: headers ? JSON.stringify(withoutAuthorization(headers)) : isForAnother ? null : undefined,
+    }, place);
     return {
       ok: true,
       serverId: pending.serverId,
@@ -299,7 +294,7 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     assertRunning(daemon);
     const pending = pendingMcpOAuthFlows.get(p.state);
     pendingMcpOAuthFlows.delete(p.state);
-    if (pending !== initialPending) throw new Error('Invalid or expired MCP OAuth state');
+    if (pending !== initialPending) throw new Error('This sign-in is over. Start it again.');
     try {
       return await exchange(pending);
     } catch (err) {

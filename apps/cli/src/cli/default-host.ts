@@ -17,6 +17,7 @@ import {
   type HeadlessIntakePrepContinue,
   type SessionPrepOrRunResult,
 } from './cmd-run.ts';
+import type { TypedLines } from './pasted-lines.ts';
 
 export interface DefaultHostStart {
   readonly parsed: ParsedCliArgs;
@@ -25,6 +26,7 @@ export interface DefaultHostStart {
   readonly dataDir: string;
   readonly intakePrep: HeadlessIntakePrepContinue;
   readonly typedAhead?: TypedAhead | undefined;
+  readonly typedLines?: TypedLines | undefined;
   readonly out: (text: string) => void;
   readonly errOut: (text: string) => void;
 }

@@ -11,11 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::discovery::{
-    home_holder, is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery,
+    home_holder, is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery, why_no_room,
     DaemonDiscovery, HomeHolder,
 };
 use crate::emit_webview_app_event;
 use crate::hosts::ensure_safe_state_dir;
+use crate::installed::{daemon_binary_candidates, newest_first};
+use crate::outside;
+use crate::update::{own_service, service_now};
 
 pub(crate) const DAEMON_BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const DAEMON_BOOT_LOG_TAIL_LINES: usize = 40;
@@ -52,6 +55,9 @@ pub struct DaemonBootDiagnostics {
     pub daemon_alive: bool,
     /// What is waited for while the daemon does not answer yet.
     pub waiting: Option<String>,
+    /// When that are the stored passwords and API keys and it can also start without them: the
+    /// folder in which it then keeps the old ones.
+    pub set_aside_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,37 +71,6 @@ pub struct DaemonRestartResult {
     pub last_error: Option<String>,
     pub tail_lines: Vec<String>,
     pub daemon_alive: bool,
-}
-
-/// Build ordered candidate `(binary_path, needs_daemon_subcommand)` list for local daemon auto-start.
-pub fn daemon_binary_candidates(
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Vec<(PathBuf, bool)> {
-    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = exe_dir {
-        search_dirs.push(dir.to_path_buf());
-    }
-    if let Some(home) = home_dir {
-        search_dirs.push(home.join(".goodvibes").join("v4").join("runtime"));
-        search_dirs.push(home.join(".goodvibes").join("bin"));
-        search_dirs.push(home.join(".local").join("bin"));
-    }
-    let bin_names: &[(&str, bool)] = &[("goodvibes-daemon", false), ("goodvibes", true)];
-
-    for dir in &search_dirs {
-        for &(name, needs_arg) in bin_names {
-            let p = dir.join(name);
-            if p.is_file() {
-                candidates.push((p, needs_arg));
-            }
-        }
-    }
-    for &(name, needs_arg) in bin_names {
-        candidates.push((PathBuf::from(name), needs_arg));
-    }
-    candidates
 }
 
 fn find_checkout_daemon_entry(start_dir: Option<&Path>) -> Option<PathBuf> {
@@ -291,8 +266,28 @@ pub fn collect_daemon_boot_diagnostics_in(
         last_error,
         tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
         daemon_alive,
+        set_aside_in: holder
+            .as_ref()
+            .filter(|h| h.can_start_without_secrets())
+            .map(|_| data_dir.display().to_string()),
         waiting: holder.map(|h| h.describe()),
     }
+}
+
+/// Has the daemon that waits for the key to the stored passwords and API keys put them aside and
+/// start without them. It looks for this file, and does it itself.
+pub fn ask_to_start_without_secrets(data_dir: &Path) -> Result<(), String> {
+    if !home_holder(data_dir).is_some_and(|holder| holder.can_start_without_secrets()) {
+        return Err("GoodVibes does not wait for your stored passwords and API keys any more.".to_string());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(data_dir.join("secrets.start-without"))
+        .map(|_| ())
+        .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))
 }
 
 /// A daemon that this app has started.
@@ -303,24 +298,38 @@ struct StartedDaemon {
     end: Arc<OnceLock<Option<i32>>>,
 }
 
+/// None when the disk takes no file for it. The daemon starts all the same, and says that it waits for room.
+fn daemon_boot_log(data_dir: &Path) -> Result<Option<fs::File>, String> {
+    match prepare_daemon_boot_log(data_dir) {
+        Ok((_, file)) => Ok(Some(file)),
+        Err(_) if why_no_room(data_dir).is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn spawn_daemon_with_log(
     cmd: &mut Command,
     data_dir: &Path,
     label: &str,
 ) -> Result<StartedDaemon, String> {
-    let (_, mut log_file) = prepare_daemon_boot_log(data_dir)?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let _ = writeln!(log_file, "[{ts}] Launching local daemon: {label}");
-    let stderr_file = log_file
-        .try_clone()
-        .map_err(|e| format!("Failed cloning daemon boot log handle: {e}"))?;
+    let (stdout, stderr) = match daemon_boot_log(data_dir)? {
+        Some(mut log_file) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(log_file, "[{ts}] Launching local daemon: {label}");
+            let stderr_file = log_file
+                .try_clone()
+                .map_err(|e| format!("Failed cloning daemon boot log handle: {e}"))?;
+            (Stdio::from(log_file), Stdio::from(stderr_file))
+        }
+        None => (Stdio::null(), Stdio::null()),
+    };
     let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(stderr_file))
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
     let pid = child.id();
@@ -337,6 +346,8 @@ fn spawn_daemon_with_log(
 }
 
 fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, String> {
+    // What is wrong with the log is no reason to look for another program.
+    daemon_boot_log(data_dir)?;
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -345,17 +356,30 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
-    let candidates = daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref());
+    let own_daemon = own_service();
+    let (own_version, app_image) = service_now();
+    let candidates = newest_first(
+        daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref()),
+        own_daemon.as_deref(),
+        &own_version,
+    );
 
     for (bin, needs_daemon_arg) in candidates {
-        let mut cmd = Command::new(&bin);
-        if needs_daemon_arg {
-            cmd.arg("daemon");
-        }
-        let label = if needs_daemon_arg {
-            format!("{} daemon", bin.display())
-        } else {
-            bin.display().to_string()
+        let is_own = own_daemon.as_ref() == Some(&bin);
+        let (mut cmd, label) = match app_image {
+            Some(app) if is_own => {
+                let mut cmd = outside::command(app);
+                cmd.arg("--service");
+                (cmd, format!("{} --service", app.display()))
+            }
+            // It is in the AppImage as this app is, so it gets the same environment, and sets it right itself.
+            _ if is_own => (Command::new(&bin), bin.display().to_string()),
+            _ if needs_daemon_arg => {
+                let mut cmd = outside::command(&bin);
+                cmd.arg("daemon");
+                (cmd, format!("{} daemon", bin.display()))
+            }
+            _ => (outside::command(&bin), bin.display().to_string()),
         };
         if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
             return Ok(started);
@@ -374,7 +398,7 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         }
         bun_bins.push(PathBuf::from("bun"));
         for bun in bun_bins {
-            let mut cmd = Command::new(&bun);
+            let mut cmd = outside::command(&bun);
             // `whole-checkout.ts` says what Bun would otherwise read in the folder it is started in.
             cmd.args(["--config=/dev/null", "--no-env-file", "--tsconfig-override=/dev"]);
             cmd.arg(&entry);
@@ -524,15 +548,23 @@ pub(crate) fn ensure_local_daemon_and_notify(
                         pid: s.pid,
                         service: Some("starting".to_string()),
                         why: None,
+                        way_out: None,
                     }
                     .describe(),
                 ),
                 (Some(s), Some(code)) if code != Some(START_AGAIN) => {
-                    let err = format!(
-                        "The local daemon ended before it could be reached ({}). Its log: {}",
-                        s.message,
-                        daemon_boot_log_path(data_dir).display()
-                    );
+                    // What it says last is why it has ended, when it knows that itself.
+                    let last = read_daemon_boot_log_tail(data_dir, 1);
+                    let why = last
+                        .first()
+                        .and_then(|line| line.strip_prefix("[goodvibes-daemon] "));
+                    let err = why.map(str::to_string).unwrap_or_else(|| {
+                        format!(
+                            "The local daemon ended before it could be reached ({}). Its log: {}",
+                            s.message,
+                            daemon_boot_log_path(data_dir).display()
+                        )
+                    });
                     append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
                     return report_boot_error(app, data_dir, err);
                 }
@@ -592,6 +624,7 @@ pub fn terminate_live_local_daemon_in(
         pid,
         service: Some("ending".to_string()),
         why: None,
+        way_out: None,
     };
     while is_daemon_pid_alive(pid) {
         on_wait(ending.describe());

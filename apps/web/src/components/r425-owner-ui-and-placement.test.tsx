@@ -795,10 +795,17 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         'fleet.pause': () => ({ ok: true }),
         'fleet.resume': () => ({ ok: true }),
         'delegate.spawn': () => ({ sessionId: 'sess_remote_1', hostNodeId: 'gpu-box' }),
+        'cluster.listNodes': () => ({ nodes: [{ id: 'gpu-box', label: 'Workshop', online: true, draining: false }], thisId: 'here' }),
         'git.status': () => ({ branch: 'main', dirty: false, totalAdditions: 0, totalDeletions: 0, files: [] }),
         'git.diff': () => ({ diff: '' }),
         'git.worktree.list': () => ({ worktrees: [] }),
-        'github.pr.review': () => ({ id: 99, state: 'APPROVED', url: 'https://github.com/acme/repo/pull/7' }),
+        'git.remotes': () => ({
+          repositories: [{ remote: 'origin', forge: 'github', server: 'https://github.com', isSetUp: true, owner: 'acme', repo: 'repo' }],
+        }),
+        'github.pr.list': () => ({ pullRequests: [{ number: 7, title: 'Fix widget', state: 'open', url: 'https://github.com/acme/repo/pull/7' }] }),
+        'github.issues.list': () => ({ issues: [] }),
+        'github.checks': () => ({ checks: [] }),
+        'github.pr.review': () => ({ id: 99,state: 'APPROVED', url: 'https://github.com/acme/repo/pull/7' }),
       },
       fleetState,
     );
@@ -836,9 +843,11 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       await act(async () => {
         fireChange(titleInput, 'GPU Run');
         fireChange(promptArea, 'Execute CUDA tests');
-        fireChange(findByAriaLabel(rootEl, 'Target cluster node ID'), 'gpu-box');
-        fireChange(findByAriaLabel(rootEl, 'Required cluster capabilities'), 'gpu, docker');
-        fireCheckbox(findByAriaLabel(rootEl, 'Fallback local if remote node unavailable'), false);
+        fireChange(findByAriaLabel(rootEl, 'Machine of the new agent'), 'gpu-box');
+        fireChange(findByAriaLabel(rootEl, 'What its machine needs'), 'gpu, docker');
+      });
+      await act(async () => {
+        fireCheckbox(findByAriaLabel(rootEl, 'The new agent runs here if no such machine is free'), false);
       });
       await act(async () => {
         findButtonByText(rootEl, 'Spawn Subagent').click();
@@ -850,7 +859,6 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         title: 'GPU Run',
         prompt: 'Execute CUDA tests',
         driverId: 'native',
-        targetNodeId: 'gpu-box',
         placement: {
           nodeId: 'gpu-box',
           requiredCapabilities: ['gpu', 'docker'],
@@ -876,15 +884,16 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         await flushMicrotasks();
       });
 
-      const repoInput = rootEl.querySelector('input[placeholder="owner/name"]')!;
+      await act(async () => { await flushMicrotasks(); });
+      await act(async () => findByAriaLabel(rootEl, 'Review #7').click());
       await act(async () => {
-        fireChange(repoInput, 'acme/repo');
-        fireChange(findByAriaLabel(rootEl, 'Number of the pull request'), '7');
         fireChange(findByAriaLabel(rootEl, 'What the review says'), 'APPROVE');
         fireChange(findByAriaLabel(rootEl, 'Text of the review'), 'LGTM!');
       });
+      const reviewForm = rootEl.querySelector('form[data-testid="forge-review-form"]')!;
+      const submit = getReactProps(reviewForm)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
       await act(async () => {
-        findButtonByText(rootEl, 'Send Review').click();
+        submit({ preventDefault: () => {} });
         await flushMicrotasks();
       });
       expect(client.calls.find((c) => c.method === 'github.pr.review')?.params).toEqual({
@@ -907,6 +916,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       'workflows.list': () => ({ workflows: [] }),
       'workflows.runs': () => ({ runs: [] }),
       'workflows.define': () => ({ id: 'wf-gpu' }),
+      'cluster.listNodes': () => ({ nodes: [{ id: 'worker-a100', label: 'Workshop', online: true, draining: false }], thisId: 'here' }),
     });
 
     const root = createRoot(toDomContainer(rootEl));

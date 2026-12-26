@@ -1,5 +1,6 @@
 /** The user's machines as a group: what both apps read of it, do in it and say about it. */
 import type { ProgramRpcCall } from './program-models.ts';
+import { isUnknownMethod } from './rpc-error.ts';
 
 export interface GroupMachine {
   readonly id: string;
@@ -8,6 +9,8 @@ export interface GroupMachine {
   readonly isConnected: boolean;
   /** This machine knows where it is and keeps trying. */
   readonly isTried: boolean;
+  /** The user disconnected it here, and it stays so until the user connects it again. */
+  readonly isDisconnected: boolean;
 }
 
 export interface MachineGroup {
@@ -25,7 +28,12 @@ export interface MachineGroup {
     /** Why they can't although it is on. */
     readonly problem?: string | undefined;
   };
+  /** Its GoodVibes, up to 4.4.0, knows neither requests nor answers, and doesn't tell when something about the group changes. */
+  readonly isOlder: boolean;
 }
+
+/** Where a machine listens for the others when nothing else is set. */
+const PORT = 4890;
 
 interface ClusterStatus {
   readonly group: {
@@ -37,16 +45,25 @@ interface ClusterStatus {
     readonly members: ReadonlyArray<{ readonly nodeId: string; readonly label: string; readonly revoked: boolean }>;
   };
   readonly mesh: {
-    readonly reachable: MachineGroup['reachable'];
     readonly connectedPeers: readonly string[];
-    readonly waitingPeers: readonly string[];
+    // An older service has none of these but the first of them, and says where it listens instead.
+    readonly waitingPeers?: readonly string[] | undefined;
+    readonly disconnectedPeers?: readonly string[] | undefined;
+    readonly reachable?: MachineGroup['reachable'] | undefined;
+    readonly listening?: { readonly host: string; readonly port: number } | null | undefined;
   };
 }
+
+/** What an older service listens at, as a newer one says it. */
+const reachableAt = ({ listening }: ClusterStatus['mesh']): MachineGroup['reachable'] => (
+  { isOn: Boolean(listening && !/^(localhost|127\.|\[?::1)/.test(listening.host)), port: listening?.port ?? PORT }
+);
 
 export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGroup> {
   const { group, mesh } = await call('cluster.status', {}) as ClusterStatus;
   const connected = new Set(mesh.connectedPeers);
   const tried = new Set(mesh.waitingPeers);
+  const disconnected = new Set(mesh.disconnectedPeers);
   return {
     name: group.inGroup ? group.groupName ?? undefined : undefined,
     removedFrom: group.removedFrom,
@@ -58,9 +75,47 @@ export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGro
       isThis: nodeId === group.nodeId,
       isConnected: connected.has(nodeId),
       isTried: tried.has(nodeId),
+      isDisconnected: disconnected.has(nodeId),
     })),
-    reachable: mesh.reachable,
+    reachable: mesh.reachable ?? reachableAt(mesh),
+    isOlder: mesh.reachable === undefined,
   };
+}
+
+/** A machine that takes work, as it stands in the list this one keeps of them. */
+export interface WorkingMachine {
+  readonly id: string;
+  readonly label: string;
+  readonly draining: boolean;
+}
+
+export interface Machines {
+  readonly group: MachineGroup;
+  readonly workers: readonly WorkingMachine[];
+}
+
+export async function readMachines(call: ProgramRpcCall): Promise<Machines> {
+  const [group, { nodes }] = await Promise.all([
+    readMachineGroup(call),
+    call('cluster.listNodes', {}) as Promise<{ readonly nodes: readonly WorkingMachine[] }>,
+  ]);
+  return { group, workers: nodes };
+}
+
+/** Those that stand in the list only because somebody once entered them there. */
+export const enteredByHand = ({ group, workers }: Machines): readonly WorkingMachine[] =>
+  workers.filter(({ id }) => !group.machines.some((machine) => machine.id === id));
+
+export const MACHINE_GROUP_MODULE = 'mod-cluster';
+
+/** The group of another machine this app is connected with; `off` when it has groups switched off. */
+export async function readGroupOfAnother(call: ProgramRpcCall): Promise<MachineGroup | 'off'> {
+  try {
+    return await readMachineGroup(call);
+  } catch (err) {
+    if (isUnknownMethod(err)) return 'off';
+    throw err;
+  }
 }
 
 export const MACHINE_GROUP_WORDS = {
@@ -79,36 +134,56 @@ export const MACHINE_GROUP_WORDS = {
   request: 'Request of this machine',
   aboutRequest: 'Copy it, and paste it on a machine of the group.',
   typedRequest: 'Request of the new machine',
+  whereRequest: 'Choose "Join a group…" there: in the app under Places, Machines, in the terminal under Your Machines.',
   answer: 'Answer for the new machine',
   typedAnswer: 'Answer from the machine of the group',
+  disconnect: 'Disconnect',
+  connectAgain: 'Connect',
   connect: 'Connect by address…',
   aboutAddress: 'As this machine reaches it: its name or number in your network, or the end of a tunnel.',
+  takesWork: 'Takes work from the others',
   leave: 'Leave the group…',
   aboutLeaving: 'This machine keeps its chats and settings and no longer gets anything from the group. The others go on without it.',
   remove: 'Remove from the group…',
+  enteredByHand: 'Computers that were entered by hand',
+  aboutEnteredByHand: 'They get no work, because they aren\'t in your group.',
 } as const;
 
-/** Said on a machine that another one has removed from its group. */
-export const aboutBeingRemoved = (group: string): string => `This machine was removed from the group "${group}".`;
+/** Said on a machine that is in no group, or that another one has removed from its group. */
+export const aboutNoGroup = ({ machine, removedFrom }: MachineGroup): string => removedFrom === undefined
+  ? `This machine, "${machine}", is in no group yet.`
+  : `This machine was removed from the group "${removedFrom}".`;
+
+/** Said in place of letting a machine in and joining a group, on a machine whose GoodVibes can't do that yet. */
+export const aboutOlder = ({ machine }: MachineGroup): string =>
+  `GoodVibes on this machine, "${machine}", has to be updated before it can let a machine in or join a group.`;
+
+export const aboutOlderNewMachine = (name: string): string => `GoodVibes on "${name}" has to be updated before you can let it in.`;
+
+export const aboutOlderMember = (name: string, group: string): string =>
+  `"${name}" is in the group "${group}". GoodVibes there has to be updated before this machine can join through it.`;
+
+export const aboutAnswer = (newMachine: string): string => `Copy it, and paste it on "${newMachine}", with the join key.`;
 
 export const aboutRemovingMachine = (name: string): string =>
   `"${name}" no longer gets anything from the group. To let it in again later, make a new join key first.`;
 
-export function machineLine({ isThis, isConnected, isTried }: GroupMachine): string {
+export function machineLine({ isThis, isConnected, isTried, isDisconnected }: GroupMachine): string {
   if (isThis) return 'this machine';
+  if (isDisconnected) return 'disconnected';
   if (isConnected) return 'connected';
   return isTried ? 'not connected; GoodVibes keeps trying' : 'not connected';
 }
 
-/** Said when no machine of the two knows where the other one is. */
+/** Said about the machines that have no link with this one. An address of theirs is known also when they aren't reachable. */
 export function unreachableLine({ machines, reachable }: MachineGroup): string | undefined {
-  if (reachable.isOn) return undefined;
-  const names = machines.filter(({ isThis, isConnected, isTried }) => !isThis && !isConnected && !isTried).map(({ name }) => `"${name}"`);
-  if (names.length === 0) return undefined;
-  return `This machine and ${names.join(', ')} can't reach each other. Make this one reachable, or the other one there.`;
+  const away = machines.filter((machine) => !machine.isThis && !machine.isConnected && !machine.isDisconnected);
+  if (away.length === 0 || (reachable.isOn && reachable.problem)) return undefined;
+  const names = away.map(({ name }) => `"${name}"`).join(', ');
+  return reachable.isOn
+    ? `Nothing comes from ${names}. Either it is off, or it can't reach this machine.`
+    : `Nothing comes from ${names}. Either it is off, or neither of the two is reachable for the other: make this machine reachable, or the other one there.`;
 }
-
-const PORT = 4890;
 
 /** What the person typed for a machine, as a whole address: `ws://` and the port are filled in where they are missing. */
 export function machineAddress(typed: string): string {
@@ -122,14 +197,106 @@ export function machineAddress(typed: string): string {
   return `ws://${host}${hasPort ? '' : `:${PORT}`}${path.length > 0 ? `/${path.join('/')}` : ''}`;
 }
 
+/** The port in what the person typed. */
+export function typedPort(text: string): number | undefined {
+  const port = /^\d+$/.test(text.trim()) ? Number(text) : 0;
+  return port >= 1 && port <= 65_535 ? port : undefined;
+}
+
+// What can be done with the group. Each gives the sentence that says what was done.
+
+const ALL_ADDRESSES = '0.0.0.0';
+
+export async function createMachineGroup(call: ProgramRpcCall, name: string): Promise<{ readonly joinKey: string; readonly said: string }> {
+  const { joinKey } = await call('cluster.group.create', { name }) as { readonly joinKey: string };
+  return { joinKey, said: `There is the group "${name}" now, with this machine in it.` };
+}
+
+export async function makeNewJoinKey(call: ProgramRpcCall): Promise<{ readonly joinKey: string; readonly said: string }> {
+  const { newJoinKey } = await call('cluster.group.rotateKeys', { rotateJoinKey: true }) as { readonly newJoinKey: string };
+  return { joinKey: newJoinKey, said: 'The group has a new join key.' };
+}
+
+export async function requestToJoin(call: ProgramRpcCall): Promise<string> {
+  const { text } = await call('cluster.group.request', {}) as { readonly text: string };
+  return text;
+}
+
+export async function answerRequest(call: ProgramRpcCall, request: string, joinKey: string): Promise<{ readonly text: string; readonly machine: string; readonly said: string }> {
+  const { text, label } = await call('cluster.group.admit', { request, joinKey }) as { readonly text: string; readonly label: string };
+  return { text, machine: label, said: `"${label}" may join now. Take it the answer.` };
+}
+
+export async function joinWithAnswer(call: ProgramRpcCall, answer: string, joinKey: string): Promise<string> {
+  await call('cluster.group.join', { answer, joinKey });
+  return 'This machine is in the group now.';
+}
+
 /** Brings a machine into the group in one go, when the app is connected with it and with a machine of the group. */
-export async function joinInOneGo({ newMachine, member, joinKey }: {
-  readonly newMachine: ProgramRpcCall;
-  readonly member: ProgramRpcCall;
-  readonly joinKey: string;
-}): Promise<{ readonly name: string }> {
-  const { text: request } = await newMachine('cluster.group.request', {}) as { readonly text: string };
-  const { text: answer, label } = await member('cluster.group.admit', { request, joinKey }) as { readonly text: string; readonly label: string };
-  await newMachine('cluster.group.join', { answer, joinKey });
-  return { name: label };
+async function joinInOneGo(newMachine: ProgramRpcCall, member: ProgramRpcCall, joinKey: string): Promise<void> {
+  const { text } = await answerRequest(member, await requestToJoin(newMachine), joinKey);
+  await joinWithAnswer(newMachine, text, joinKey);
+}
+
+export async function joinGroupOf(call: ProgramRpcCall, member: ProgramRpcCall, group: string, joinKey: string): Promise<string> {
+  await joinInOneGo(call, member, joinKey);
+  return `This machine is in the group "${group}" now.`;
+}
+
+export async function letMachineIn(call: ProgramRpcCall, newMachine: { readonly name: string; readonly call: ProgramRpcCall; readonly isSwitchedOff: boolean }, joinKey: string): Promise<string> {
+  const switchGroups = async (enabled: boolean): Promise<void> => {
+    if (newMachine.isSwitchedOff) await newMachine.call('modules.setEnabled', { moduleId: MACHINE_GROUP_MODULE, enabled });
+  };
+  await switchGroups(true);
+  try {
+    await joinInOneGo(newMachine.call, call, joinKey);
+  } catch (err) {
+    if (!isUnknownMethod(err)) throw err;
+    await switchGroups(false);
+    throw new Error(aboutOlderNewMachine(newMachine.name));
+  }
+  return `"${newMachine.name}" is in the group now.`;
+}
+
+/** Without an address wherever it can be reached. */
+export async function connectMachine(call: ProgramRpcCall, { id, name }: GroupMachine, address?: string): Promise<string> {
+  const where = address === undefined ? {} : { url: machineAddress(address) };
+  const { connected } = await call('cluster.mesh.connectPeer', { peerId: id, ...where }) as { readonly connected: boolean };
+  return connected ? `"${name}" is connected.` : `GoodVibes connects "${name}" again as soon as one of the two reaches the other.`;
+}
+
+export async function disconnectMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {
+  await call('cluster.mesh.disconnectPeer', { peerId: id });
+  return `"${name}" is disconnected.`;
+}
+
+export async function changeTakesWork(call: ProgramRpcCall, { id, draining }: WorkingMachine, name: string): Promise<string> {
+  await call('cluster.setDraining', { id, draining: !draining });
+  return draining ? `"${name}" takes work again.` : `"${name}" gets no new work.`;
+}
+
+export async function removeMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {
+  const { ok, reason } = await call('cluster.group.forget', { targetNodeId: id }) as { readonly ok: boolean; readonly reason?: string };
+  if (!ok) throw new Error(reason ?? `"${name}" could not be removed.`);
+  return `"${name}" is no longer in the group.`;
+}
+
+export async function removeEnteredByHand(call: ProgramRpcCall, { id, label }: WorkingMachine): Promise<string> {
+  await call('cluster.removeNode', { id });
+  return `"${label}" is no longer in the list.`;
+}
+
+export async function letOthersReach(call: ProgramRpcCall, port: number): Promise<string> {
+  await call('cluster.mesh.listen', { host: ALL_ADDRESSES, port });
+  return `The other machines can reach this one now, at port ${port}.`;
+}
+
+export async function stopBeingReachable(call: ProgramRpcCall): Promise<string> {
+  await call('cluster.mesh.stop', {});
+  return 'The other machines can no longer connect to this one.';
+}
+
+export async function leaveMachineGroup(call: ProgramRpcCall): Promise<string> {
+  await call('cluster.group.leave', {});
+  return 'This machine is in no group any more.';
 }

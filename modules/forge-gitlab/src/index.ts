@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBe,
   cantBeRead,
   defineModule,
@@ -10,12 +9,13 @@ import {
   type ListPage,
   nameRepository,
   notEncrypted,
-  notEntered,
   readListPage,
+  RefusedError,
   type RepositoryFinder,
   sayMorePages,
   serviceMoved,
-  ServiceRefusedError,
+  signInFor,
+  SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -26,9 +26,11 @@ import {
   MAX_LIST_PAGE_BYTES,
   nextPageQuery,
   pageQuery,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
+  serviceRefusal,
+  whyServiceFailed,
   type DnsLookupFn,
   type FailedJobMeans,
   type ResolvedDestination,
@@ -81,20 +83,7 @@ const PROJECT_PATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/;
 const GITLAB_MR_STATES: ReadonlySet<string> = new Set(['opened', 'closed', 'merged', 'all']);
 const GITLAB_ISSUE_STATES: ReadonlySet<string> = new Set(['opened', 'closed', 'all']);
 const MAX_GL_RESPONSE_BYTES = 2 * 1024 * 1024;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak(envKey));
-  }
-  const token = raw?.trim();
-  if (!token) throw new Error(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(cantBeRead(envKey));
-  }
-  return token;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -144,10 +133,10 @@ function validateProjectPath(raw: string): string {
 
 function validateGitLabBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak('GITLAB_API_BASE'));
+    throw new SignInNeededError(hasLineBreak('GITLAB_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error(cantBeRead('GITLAB_API_BASE'));
+    throw new SignInNeededError(cantBeRead('GITLAB_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'GitLab API base');
   const parsed = new URL(safe);
@@ -155,7 +144,7 @@ function validateGitLabBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(notEncrypted('GITLAB_TOKEN', host));
+      throw new SignInNeededError(notEncrypted('GITLAB_TOKEN', host));
     }
   }
   return safe;
@@ -165,6 +154,8 @@ export interface GitLabForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 const MAX_KNOWN_ENDS = 500;
@@ -182,6 +173,11 @@ export class GitLabForgeService {
     private readonly options?: GitLabForgeServiceOptions,
   ) {}
 
+  /** The same service for one call, whose requests end with `stop`. Both remember the same pipelines. */
+  until(stop: AbortSignal | undefined): GitLabForgeService {
+    return stop ? Object.create(this, { options: { value: { ...this.options, stop } } }) : this;
+  }
+
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateGitLabBaseUrl(rawBase);
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
@@ -198,82 +194,48 @@ export class GitLabForgeService {
     init?: { readonly method?: string; readonly body?: unknown },
     readPage?: (json: unknown, headers: Headers) => T,
   ): Promise<T> {
-    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('GITLAB_TOKEN'));
-    const rawVaultToken = this.options?.vaultSecretResolver?.('GITLAB_TOKEN');
-    const rawEnvToken = this.env['GITLAB_TOKEN'];
-    if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new Error(hasLineBreak('GITLAB_TOKEN'));
-    }
-    const vaultToken = rawVaultToken?.trim();
-    if (vaultHasToken && !vaultToken) {
-      throw new Error(cantBeRead('GITLAB_TOKEN'));
-    }
-    const tokenFromVault = Boolean(vaultToken);
-    const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'GITLAB_TOKEN');
-    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('GITLAB_API_BASE'));
-    const rawVaultBase = this.options?.vaultSecretResolver?.('GITLAB_API_BASE');
-    const rawEnvBase = this.env['GITLAB_API_BASE'];
-    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error(hasLineBreak('GITLAB_API_BASE'));
-    }
-    const vaultBase = rawVaultBase?.trim();
-    if (vaultHasBase && !vaultBase) {
-      throw new Error(cantBeRead('GITLAB_API_BASE'));
-    }
-    const envBase = rawEnvBase?.trim();
-    if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(addressNotSaved('GITLAB_TOKEN', 'GITLAB_API_BASE'));
-    }
-    if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error(hasLineBreak('GITLAB_API_BASE'));
-    }
-    const selectedRawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
-    const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://gitlab.com/api/v4';
+    const { token, address } = signInFor('GITLAB_TOKEN', {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    });
     try {
-      const dest = await this.resolveDestination(rawBase);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(notEncrypted('GITLAB_TOKEN', dest.url.hostname));
+          throw new SignInNeededError(notEncrypted('GITLAB_TOKEN', dest.url.hostname));
         }
       }
-      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      // Entered as in a browser, the address is without the part for programs.
+      const folder = dest.url.pathname.replace(/\/$/, '');
+      const baseUrl = `${dest.url.origin}${/\/api\/v\d+$/.test(folder) ? folder : `${folder}/api/v4`}`;
       const targetUrl = new URL(`${baseUrl}${path}`);
       const headers: Record<string, string> = {
         'private-token': token,
         'content-type': 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('GitLab', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('GitLab', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new ServiceRefusedError('GitLab', resp.status);
-      }
+      if (!resp.ok) throw await serviceRefusal('GitLab', resp, (said) => redactKnownValues(said, [token]));
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_GL_RESPONSE_BYTES, 'GitLab response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
-      if (err instanceof ServiceRefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
+      if (err instanceof RefusedError) throw err;
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST'), [token]));
     }
   }
 
@@ -622,9 +584,9 @@ export function createGitLabForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('gitlab.mrs.list', p.sessionId);
-          const { items: mergeRequests, nextCursor } = await service.pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor);
+          const { items: mergeRequests, nextCursor } = await service.until(call?.signal).pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor);
           if (mergeRequests.length > 0) {
             const summary = mergeRequests
               .map((m) => `!${m.iid} [${m.state}] ${m.title} (${m.sourceBranch}->${m.targetBranch}) ${m.webUrl}`)
@@ -660,9 +622,9 @@ export function createGitLabForgeModule(
           ref: z.string().max(256).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('gitlab.pipelines.list', p.sessionId);
-          const pipelines = await service.listPipelineChecks(p.projectPath, p.ref);
+          const pipelines = await service.until(call?.signal).listPipelineChecks(p.projectPath, p.ref);
           if (pipelines.length > 0) {
             const summary = pipelines
               .map((pl) => `#${pl.id} [${pl.status}] ${pl.ref} ${pl.webUrl}`)
@@ -682,9 +644,9 @@ export function createGitLabForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('gitlab.issues.list', p.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p.projectPath, p.state ?? 'opened', p.cursor);
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.projectPath, p.state ?? 'opened', p.cursor);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.iid} [${iss.state}] ${iss.title} ${iss.webUrl}`)
@@ -731,7 +693,7 @@ export function createGitLabForgeModule(
           }
           const p = i as { projectPath?: string; state?: GitLabMergeRequestState; cursor?: string };
           const { projectPath } = await nameRepository('gitlab', p, ['projectPath'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfMergeRequests(projectPath, p.state ?? 'opened', p.cursor ?? '');
+          const page = await service.until(toolCtx.signal).pageOfMergeRequests(projectPath, p.state ?? 'opened', p.cursor ?? '');
           const mrs = page.items;
           const output = (mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)') + sayMorePages(page);
           if (effectiveSessionId) {

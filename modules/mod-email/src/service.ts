@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { fileText, firstChars, unrefTimer, type FoundFile, type PdfQuestion } from '@goodvibes/contracts';
+import { addressNotSaved, cantBeRead, fileText, firstChars, unrefTimer, type FoundFile, type PdfQuestion } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 
@@ -270,7 +270,14 @@ function describeAccount(account: EmailAccountRecord): string {
   return `${account.label} (${account.emailAddress})`;
 }
 
+const signInMissing = (account: EmailAccountRecord): Error => (
+  new Error(`The mail server, the user name or the password of ${describeAccount(account)} is missing. Connect this mailbox again.`)
+);
+
 const SETTINGS_MAILBOX = 'the mailbox set up in the settings';
+
+/** So many mailboxes are asked together, and the next when one has answered. One that does not answer leaves room for the others. */
+const ASKED_AT_ONCE = 3;
 
 /** A mailbox on an IMAP server. */
 interface ImapSource {
@@ -358,6 +365,8 @@ export class EmailService {
     readonly bytes: Buffer; readonly isSentWhole: boolean; readonly timer: ReturnType<typeof setTimeout>;
   }>();
   private readonly pollingAccounts = new Set<string>();
+  /** Those that were due at the last look and have not been asked yet. */
+  private dueAccounts: Iterator<string> = [].values();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly goneDrafts: GoneDrafts;
   private readonly keptFiles: KeptFiles;
@@ -459,7 +468,7 @@ export class EmailService {
     if (this.disposed) return;
     const clampedInterval = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
     this.pollIntervalMs = clampedInterval;
-    // Every account goes on for as long as its server answers. Nothing waits for it, and none is asked twice at a time.
+    // Every account goes on for as long as its server answers, and none is asked twice at a time.
     this.supervisor.startPolling(clampedInterval, async () => {
       const mailboxes = [...this.accounts.listAccounts().map(({ id }) => id), 'default'];
       for (const staleId of [...this.accountPollBackoff.keys(), ...this.problems.keys()].filter((id) => !mailboxes.includes(id))) {
@@ -471,9 +480,18 @@ export class EmailService {
       // When nothing works it is probably the network, and that can be back at any moment. A refused sign-in stays refused.
       const isAnyDueAccount = due.some((id) => id !== 'default');
       const asked = isAnyDueAccount ? due : mailboxes.filter((id) => due.includes(id) || !this.accountPollBackoff.get(id)?.isRefused);
-      for (const id of asked) void this.pollAccount(id);
-    });
+      this.dueAccounts = asked.values();
+      for (let begun = 0; begun < ASKED_AT_ONCE; begun += 1) void this.pollDueAccounts();
+    }, this.transport?.whenStarted?.());
     this.isPolling = true;
+  }
+
+  /** Asks one after the other of those that are due, until none is left. What is much goes on by itself after its first part. */
+  private async pollDueAccounts(): Promise<void> {
+    for (let next = this.dueAccounts.next(); !next.done && !this.disposed; next = this.dueAccounts.next()) {
+      const accountId = next.value;
+      await new Promise<void>((resolve) => { void this.pollAccount(accountId, resolve); });
+    }
   }
 
   /** Why the last sync of a mailbox failed; `default` is the one set up in the settings. */
@@ -509,9 +527,15 @@ export class EmailService {
     }
   }
 
-  /** Fetches everything that came in for an account, or for the mailbox set up in the settings (`default`). */
-  private async pollAccount(accountId: string): Promise<void> {
-    if (this.pollingAccounts.has(accountId)) return;
+  /**
+   * Fetches everything that came in for an account, or for the mailbox set up in the settings (`default`). Tells
+   * `onAnswer` when the first part is here, or none comes.
+   */
+  private async pollAccount(accountId: string, onAnswer: () => void = () => {}): Promise<void> {
+    if (this.pollingAccounts.has(accountId)) {
+      onAnswer();
+      return;
+    }
     this.pollingAccounts.add(accountId);
     const gen = this.accounts.getAccountGeneration(accountId);
     const isStillThatOne = (): boolean => gen === this.accounts.getAccountGeneration(accountId);
@@ -519,6 +543,7 @@ export class EmailService {
       let goesOn: boolean | undefined = true;
       while (goesOn && !this.disposed) {
         ({ goesOn } = accountId === 'default' ? await this.syncInbound(20) : await this.syncAccount(accountId, 20));
+        onAnswer();
       }
       this.accountPollBackoff.delete(accountId);
     } catch (err) {
@@ -532,6 +557,7 @@ export class EmailService {
       }
     } finally {
       this.pollingAccounts.delete(accountId);
+      onAnswer();
     }
     // Connected again while it was at it.
     if (!isStillThatOne() && this.accounts.getAccount(accountId)) await this.pollAccount(accountId);
@@ -646,7 +672,8 @@ export class EmailService {
     if (rawSync) {
       return { present: true, value: await this.resolveExternalRefAsync(rawSync) };
     }
-    return { present: false, value: undefined };
+    // What is saved only says where the value is kept, and it can't be read from there.
+    return { present: this.transport?.secretStore?.has?.(key) ?? false, value: undefined };
   }
 
   private async lookupEnvDetailedAsync(key: string): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
@@ -656,17 +683,25 @@ export class EmailService {
     return { present: true, value: await this.resolveExternalRefAsync(raw) };
   }
 
-  private async lookupAsync(key: string): Promise<string | undefined> {
+  private async lookupDetailedAsync(key: string): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
     const vault = await this.lookupVaultDetailedAsync(key);
-    if (vault.present) return vault.value;
+    if (vault.present) return vault;
     if (!this.transport?.vaultSecretResolverAsync && this.transport?.secretResolverAsync) {
       const rawAsync = (await this.transport.secretResolverAsync(key))?.trim();
-      if (rawAsync) {
-        return this.resolveExternalRefAsync(rawAsync);
-      }
+      if (rawAsync) return { present: true, value: await this.resolveExternalRefAsync(rawAsync) };
     }
-    const envRes = await this.lookupEnvDetailedAsync(key);
-    return envRes.value;
+    return this.lookupEnvDetailedAsync(key);
+  }
+
+  private async lookupAsync(key: string): Promise<string | undefined> {
+    return (await this.lookupDetailedAsync(key)).value;
+  }
+
+  /** The token of the Gmail mailbox set up in the settings; undefined when none is set up there. */
+  private async configuredGmailToken(): Promise<string | undefined> {
+    const { present, value } = await this.lookupDetailedAsync('GMAIL_ACCESS_TOKEN');
+    if (present && !value) throw new Error(cantBeRead('GMAIL_ACCESS_TOKEN'));
+    return value;
   }
 
   private async resolveDefaultMailConfigAsync(
@@ -680,30 +715,17 @@ export class EmailService {
     const portKey = prefix === 'IMAP' ? 'IMAP_PORT' : 'SMTP_PORT';
     const vaultPass = await this.lookupVaultDetailedAsync(passKey);
     if (vaultPass.present) {
-      if (!vaultPass.value) {
-        throw new Error(`Refused default ${prefix} connection: vault ${passKey} contains an unresolved secret reference`);
-      }
+      if (!vaultPass.value) throw new Error(cantBeRead(passKey));
       const vaultHost = await this.lookupVaultDetailedAsync(hostKey);
-      if (vaultHost.present && !vaultHost.value) {
-        throw new Error(`Refused default ${prefix} connection: vault ${hostKey} contains an unresolved secret reference`);
-      }
+      if (vaultHost.present && !vaultHost.value) throw new Error(cantBeRead(hostKey));
       if (!vaultHost.value) {
-        if (env[hostKey]?.trim()) {
-          throw new Error(
-            `Refused default ${prefix} connection: vault ${passKey} requires vault ${hostKey} (will not send vault password to process.env ${hostKey})`,
-          );
-        }
+        if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
         return null;
       }
       const vaultUser = await this.lookupVaultDetailedAsync(userKey);
-      if (vaultUser.present && !vaultUser.value) {
-        throw new Error(`Refused default ${prefix} connection: vault ${userKey} contains an unresolved secret reference`);
-      }
-      const envUser = vaultUser.present ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync(userKey);
-      if (envUser.present && !envUser.value) {
-        throw new Error(`Refused default ${prefix} connection: ${userKey} contains an unresolved secret reference`);
-      }
-      const user = vaultUser.value ?? envUser.value;
+      const foundUser = vaultUser.present ? vaultUser : await this.lookupEnvDetailedAsync(userKey);
+      if (foundUser.present && !foundUser.value) throw new Error(cantBeRead(userKey));
+      const user = foundUser.value;
       if (!user) return null;
       const vaultPort = await this.lookupVaultDetailedAsync(portKey);
       const port = Number.parseInt(vaultPort.value ?? String(defaultPort), 10) || defaultPort;
@@ -712,9 +734,7 @@ export class EmailService {
 
     const envPass = await this.lookupEnvDetailedAsync(passKey);
     if (envPass.present) {
-      if (!envPass.value) {
-        throw new Error(`Refused default ${prefix} connection: ${passKey} contains an unresolved secret reference`);
-      }
+      if (!envPass.value) throw new Error(cantBeRead(passKey));
       const envHost = await this.lookupEnvDetailedAsync(hostKey);
       const envUser = await this.lookupEnvDetailedAsync(userKey);
       if (!envHost.value || !envUser.value) return null;
@@ -729,14 +749,8 @@ export class EmailService {
       const rawPass = (await this.transport.secretResolverAsync(passKey))?.trim();
       if (rawPass) {
         const resolvedPass = await this.resolveExternalRefAsync(rawPass);
-        if (!resolvedPass) {
-          throw new Error(`Refused default ${prefix} connection: ${passKey} contains an unresolved secret reference`);
-        }
-        if (env[hostKey]?.trim()) {
-          throw new Error(
-            `Refused default ${prefix} connection: vault ${passKey} requires vault ${hostKey} (will not send vault password to process.env ${hostKey})`,
-          );
-        }
+        if (!resolvedPass) throw new Error(cantBeRead(passKey));
+        if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
         const rawHost = (await this.transport.secretResolverAsync(hostKey))?.trim();
         const resolvedHost = rawHost ? await this.resolveExternalRefAsync(rawHost) : undefined;
         if (!resolvedHost) return null;
@@ -987,6 +1001,16 @@ export class EmailService {
   fileInMail(id: string): FoundFile | undefined {
     const row = this.findAttachment(id);
     return row && row.emailId !== NO_MAIL ? { name: row.filename, sizeBytes: row.sizeBytes } : undefined;
+  }
+
+  /** Those of `others` that came with the same mail as this file. */
+  filesOfSameMail(id: string, others: readonly string[]): readonly string[] {
+    if (others.length === 0) return [];
+    return this.db.query<{ id: string }, [string, string]>(
+      `SELECT id FROM mod_email_attachments
+       WHERE email_id = (SELECT email_id FROM mod_email_attachments WHERE id = ? AND email_id <> '${NO_MAIL}')
+         AND id IN (SELECT value FROM json_each(?))`,
+    ).all(id, JSON.stringify(others)).map((file) => file.id);
   }
 
   /**
@@ -1334,7 +1358,7 @@ export class EmailService {
       }
       const creds = await this.accounts.readCredentialsAsync(targetAccountId);
       if (!account.imapHost || !creds?.username || !creds.password) {
-        throw new Error(`IMAP credentials incomplete for account "${targetAccountId}"`);
+        throw signInMissing(account);
       }
       host = account.imapHost;
       port = account.imapPort ?? 993;
@@ -1343,9 +1367,7 @@ export class EmailService {
       resolvedAccountId = targetAccountId;
     } else {
       const defaultImap = await this.resolveDefaultImapConfigAsync();
-      if (!defaultImap) {
-        throw new Error('No IMAP account configured for draft sync.');
-      }
+      if (!defaultImap) throw new Error('No mailbox is connected that could keep the draft. Connect one first.');
       host = defaultImap.host;
       port = defaultImap.port;
       user = defaultImap.user;
@@ -1684,7 +1706,7 @@ export class EmailService {
     };
     if (account.provider !== 'imap-smtp') return { ...common, kind: account.provider === 'gmail-oauth' ? 'gmail' : 'outlook' };
     const source = await this.imapMailboxOf(account.id);
-    if (!source) throw new Error(`IMAP credentials incomplete for account "${account.id}"`);
+    if (!source) throw signInMissing(account);
     return { ...common, kind: 'imap', source };
   }
 
@@ -2197,7 +2219,7 @@ export class EmailService {
 
   /** Asks Gmail for the mailbox set up in the settings; undefined when that is not one of Gmail. */
   private async configuredGmail(): Promise<AccountRequest | undefined> {
-    const token = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
+    const token = await this.configuredGmailToken();
     if (!token) return undefined;
     return (url, within, method) => this.askConfiguredGmail(token, url, { method, signal: within });
   }
@@ -2300,15 +2322,19 @@ export class EmailService {
     return (await this.lookupAsync('SMTP_FROM')) ?? (await this.lookupAsync('SMTP_USER'));
   }
 
-  /** The mailbox set up in the settings of this service instead of as an account; it is used where no account is named. */
-  async configuredSender(): Promise<{ readonly address?: string | undefined } | null> {
+  /**
+   * The mailbox set up in the settings of this service instead of as an account; it is used where no account is named.
+   * `problem` says why it can't send.
+   */
+  async configuredSender(): Promise<{ readonly address?: string | undefined; readonly problem?: string | undefined } | null> {
+    let problem: string | undefined;
     try {
-      if (!(await this.lookupAsync('GMAIL_ACCESS_TOKEN')) && !(await this.resolveDefaultSmtpConfigAsync())) return null;
-      const address = await this.configuredFromAddress();
-      return address ? { address } : {};
-    } catch {
-      return null;
+      if (!(await this.configuredGmailToken()) && !(await this.resolveDefaultSmtpConfigAsync())) return null;
+    } catch (err) {
+      problem = err instanceof Error ? err.message : String(err);
     }
+    const address = await this.configuredFromAddress().catch(() => undefined);
+    return { ...(address ? { address } : {}), ...(problem === undefined ? {} : { problem }) };
   }
 
   /** The connected account a mail goes out from when none is named: the only one that can send. */
@@ -2322,9 +2348,9 @@ export class EmailService {
       throw new Error(`Several email accounts are connected. Name the one to send from: ${able.map(describeAccount).join(', ')}.`);
     }
     if (accounts.length > 0) {
-      throw new Error(`No connected email account can send mail. An SMTP host is missing for: ${accounts.map(describeAccount).join(', ')}.`);
+      throw new Error(`No connected email account can send mail. The SMTP server is missing for: ${accounts.map(describeAccount).join(', ')}.`);
     }
-    throw new Error('No outbound email transport configured (connect an email account, or configure GMAIL_ACCESS_TOKEN / SMTP_HOST + SMTP_USER + SMTP_PASSWORD).');
+    throw new Error('No mailbox is connected that can send mail. Connect one first.');
   }
 
   /** The id of the account meant by its address or label; undefined for the mailbox set up in the settings. */
@@ -2444,7 +2470,7 @@ export class EmailService {
     let gmailToken: string | undefined;
     let defaultSmtp: Awaited<ReturnType<EmailService['resolveDefaultSmtpConfigAsync']>> = null;
     if (!this.sender && !targetAccount) {
-      gmailToken = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
+      gmailToken = await this.configuredGmailToken();
       defaultSmtp = gmailToken ? null : await this.resolveDefaultSmtpConfigAsync();
       if (!gmailToken && !defaultSmtp) targetAccount = this.accountToSendFrom(explicitFrom);
     }
@@ -2535,7 +2561,7 @@ export class EmailService {
         } else {
           const creds = await this.accounts.readCredentialsAsync(targetAccount.id);
           if (!targetAccount.smtpHost || !creds?.username || !creds.password) {
-            throw new Error(`SMTP credentials incomplete for account "${targetAccount.id}"`);
+            throw signInMissing(targetAccount);
           }
           result = await sendOverSmtp(targetAccount.smtpHost, targetAccount.smtpPort ?? 587, creds.username, creds.password);
         }

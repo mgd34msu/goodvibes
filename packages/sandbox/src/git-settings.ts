@@ -43,7 +43,8 @@ function answerOf(cmd: readonly string[], env: Readonly<Record<string, string>> 
   return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
 }
 
-const askGit = (...args: readonly string[]): string | null => answerOf(['git', '-C', '/', ...args]);
+/** Only for files that no command can change meanwhile. */
+export const askGit = (...args: readonly string[]): string | null => answerOf(['git', '-C', '/', ...args]);
 
 /**
  * The same in a repository where a command may still be at work. What it changes there stays in this Git folder, wherever a
@@ -282,7 +283,8 @@ export class GitSettingsCopy {
   private readonly locked = new Set<string>();
   /** The folder that the command sees. What it doesn't see lies beside it, under the same name with an ending. */
   readonly folder: string;
-  private readonly copy: string;
+  /** The file in there that stands for the real one. */
+  readonly copy: string;
 
   constructor(dir: string, private readonly index: number, readonly file: string) {
     this.folder = join(dir, `git-${index}`);
@@ -398,7 +400,11 @@ export class GitSettingsCopy {
   }
 
   remove(): void {
-    for (const ending of ['', '.of', '.before', '.link', '.next', '.never', '.hooks']) removeIfPossible(`${this.folder}${ending}`);
+    // The second line is what `GitFiles` keeps there.
+    for (const ending of [
+      '', '.of', '.before', '.link', '.next', '.never', '.hooks',
+      '.files', '.files.next', '.packed-refs', '.locks', '.again', '.HEAD', '.trees',
+    ]) removeIfPossible(`${this.folder}${ending}`);
   }
 
   /** The command of another session can put something else in the place of a folder on the way to it, and what is there is not read or changed. */

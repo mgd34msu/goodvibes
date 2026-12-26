@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { pluginLoadAction, pluginStateLabel, pluginStateSentence } from '@goodvibes/contracts/plugin-states';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -31,7 +32,6 @@ const TRUST_MEANINGS: Readonly<Record<PluginTrustTierValue, string>> = {
 };
 const TRUST_NAMES: Readonly<Record<string, string>> = { untrusted: 'Not trusted', limited: 'Limited', trusted: 'Trusted' };
 const KIND_NAMES: Readonly<Record<string, string>> = { plugin: 'plugin', skill: 'skill', 'hook-pack': 'hooks', 'policy-pack': 'rules' };
-const STATE_NAMES: Readonly<Record<string, string>> = { active: 'runs', loading: 'starting', quarantined: 'held back', disabled: 'stopped', error: "didn't start" };
 const UNAPPLIED: Readonly<Record<string, string>> = {
   'files-changed': 'its files have changed since',
   moved: 'its folder has moved since',
@@ -52,11 +52,15 @@ export interface PluginRuntimeStatusEntry {
   readonly trustTier?: string | undefined;
   readonly state?: string | undefined;
   readonly reason?: string | undefined;
+  readonly olderRuns?: boolean | undefined;
   readonly tools?: readonly string[] | undefined;
   readonly commands?: readonly string[] | undefined;
   readonly panels?: readonly string[] | undefined;
   readonly hooks?: readonly string[] | undefined;
 }
+
+/** A plugin and a skill may have the same id. */
+const pluginKeyOf = ({ kind = 'plugin', id }: PluginRuntimeStatusEntry): string => `${kind}:${id}`;
 
 export interface PluginStatusResponse {
   readonly allowThirdPartyPlugins?: boolean | undefined;
@@ -73,7 +77,7 @@ export interface InstalledBundleEntry {
   readonly trustTier?: string | undefined;
   readonly effectiveTrustTier?: string | undefined;
   readonly unappliedTier?: string | undefined;
-  readonly quarantined?: boolean | undefined;
+  readonly runtimeState?: string | undefined;
   readonly grantedCapabilities?: readonly string[] | undefined;
   readonly revokedCapabilities?: readonly string[] | undefined;
   readonly installDir?: string | undefined;
@@ -445,7 +449,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
 
   const handleReload = (): void => {
     void runMutating('reload', async (reqClient, reqHostGen) => {
-      const res = await invokeAdminRpc<{ readonly plugins?: ReadonlyArray<{ readonly state?: string | undefined }> | undefined }>('plugins.reload', {});
+      const res = await invokeAdminRpc<PluginStatusResponse | undefined>('plugins.reload', {});
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       const running = (res?.plugins ?? []).filter(({ state }) => state === 'active').length;
       const others = (res?.plugins ?? []).length - running;
@@ -453,16 +457,29 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     });
   };
 
-  const handleUnload = (pluginId?: string): void => {
+  const handleLoad = (plugin: PluginRuntimeStatusEntry): void => {
+    const key = pluginKeyOf(plugin);
+    void runMutating(`load:${key}`, async (reqClient, reqHostGen) => {
+      const res = await invokeAdminRpc<PluginStatusResponse>('plugins.reload', { id: key });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      const { state = 'error', reason } = res.plugins?.find((entry) => pluginKeyOf(entry) === key) ?? {};
+      onNotify(pluginStateSentence(plugin.id, state, reason), state === 'active' ? 'success' : 'error');
+    });
+  };
+
+  const handleUnload = (plugin?: PluginRuntimeStatusEntry): void => {
     setConfirmAction({
-      title: pluginId ? 'Stop This Plugin?' : 'Stop All Plugins?',
-      message: `${pluginId ? `The tools, commands and pages of "${pluginId}" are` : 'The tools, commands and pages of all plugins are'} gone at once. "Load all again" brings them back.`,
-      confirmLabel: pluginId ? 'Stop Plugin' : 'Stop All',
+      title: plugin ? 'Stop This Plugin?' : 'Stop All Plugins?',
+      message: plugin
+        ? `The tools, commands and pages of "${plugin.id}" are gone at once. "Load" brings them back.`
+        : 'The tools, commands and pages of all plugins are gone at once. "Load All Again" brings them back.',
+      confirmLabel: plugin ? 'Stop Plugin' : 'Stop All',
       run: async () => {
-        await runMutating(pluginId ? `unload:${pluginId}` : 'unload:all', async (reqClient, reqHostGen) => {
-          await invokeAdminRpc('plugins.unload', pluginId ? { id: pluginId } : {});
+        const key = plugin ? pluginKeyOf(plugin) : 'all';
+        await runMutating(`unload:${key}`, async (reqClient, reqHostGen) => {
+          await invokeAdminRpc('plugins.unload', plugin ? { id: key } : {});
           if (!isCurrentHost(reqClient, reqHostGen)) return;
-          onNotify(pluginId ? `"${pluginId}" is stopped.` : 'All plugins are stopped.', 'info');
+          onNotify(plugin ? `"${plugin.id}" is stopped.` : 'All plugins are stopped.', 'info');
         });
       },
     });
@@ -537,13 +554,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
     await runMutating(`trust:${cleanId}:${tier}`, async (reqClient, reqHostGen) => {
       const trimmedPem = verifyPubkeyPem.trim();
-      const res = await invokeAdminRpc<{
-        readonly plugins?: ReadonlyArray<{
-          readonly id?: string;
-          readonly state?: string;
-          readonly reason?: string;
-        }>;
-      }>('plugins.trust.set', {
+      const res = await invokeAdminRpc<PluginStatusResponse | undefined>('plugins.trust.set', {
         id: cleanId,
         tier,
         ...(validKind ? { kind: validKind } : {}),
@@ -551,10 +562,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      const updated = Array.isArray(res?.plugins)
-        ? res.plugins.find((entry) => entry?.id === cleanId)
-        : undefined;
-      if (updated?.state === 'quarantined') {
+      const updated = res?.plugins?.find((entry) => entry.id === cleanId && (!validKind || pluginKeyOf(entry) === `${validKind}:${cleanId}`));
+      if (tier !== 'untrusted' && (updated?.state === 'quarantined' || updated?.state === 'error')) {
         onNotify(
           `Saved, but "${cleanId}" still doesn't run${updated.reason ? `: ${updated.reason}` : '.'}`,
           'error',
@@ -759,8 +768,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {plugins.map((p) => {
               const verification = verifyResults[p.id];
-              const key = `${p.kind ?? 'plugin'}:${p.id}`;
+              const key = pluginKeyOf(p);
               const isLogOpen = openLogs.has(key);
+              const loadAction = pluginLoadAction(p);
               return (
                 <div
                   key={key}
@@ -779,7 +789,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       <strong>{p.displayName || p.name || p.id}</strong>
                       {p.version && <span className="gv-pill">v{p.version}</span>}
                       <span className={`gv-pill ${p.state === 'active' ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
-                        {p.state ? STATE_NAMES[p.state] ?? p.state : 'unknown'}
+                        {pluginStateLabel(p.state)}
                       </span>
                       <span className="gv-pill">{TRUST_NAMES[p.trustTier ?? 'untrusted'] ?? p.trustTier}</span>
                     </div>
@@ -802,15 +812,28 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       >
                         <ShieldCheck size={12} /> Check It
                       </button>
-                      <button
-                        type="button"
-                        className="gv-btn gv-btn-danger"
-                        data-plugin-unload={p.id}
-                        disabled={!connected || busyKey !== null}
-                        onClick={() => handleUnload(p.id)}
-                      >
-                        Stop…
-                      </button>
+                      {loadAction === 'load' && (
+                        <button
+                          type="button"
+                          className="gv-btn gv-btn-accent"
+                          data-plugin-load={p.id}
+                          disabled={!connected || busyKey !== null}
+                          onClick={() => handleLoad(p)}
+                        >
+                          {busyKey === `load:${key}` ? 'Loading…' : 'Load'}
+                        </button>
+                      )}
+                      {loadAction === 'stop' && (
+                        <button
+                          type="button"
+                          className="gv-btn gv-btn-danger"
+                          data-plugin-unload={p.id}
+                          disabled={!connected || busyKey !== null}
+                          onClick={() => handleUnload(p)}
+                        >
+                          Stop…
+                        </button>
+                      )}
                     </div>
                   </div>
                   {p.reason && <div className="gv-muted" style={{ fontSize: 12 }}>{p.reason}</div>}
@@ -868,7 +891,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     <strong>{b.name || b.id}</strong>
                     <span className="gv-pill">{KIND_NAMES[b.kind] ?? b.kind}</span>
                     <span className="gv-pill" title={`SHA-256: ${b.sha256}`}>v{b.version}</span>
-                    {b.quarantined && <span className="gv-pill gv-pill-warn">{STATE_NAMES['quarantined']}</span>}
+                    {b.runtimeState && b.runtimeState !== 'active' && <span className="gv-pill gv-pill-warn">{pluginStateLabel(b.runtimeState)}</span>}
                   </div>
                   <div className="gv-row" style={{ gap: 6 }}>
                     <button

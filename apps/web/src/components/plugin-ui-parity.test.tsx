@@ -1239,7 +1239,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       clickElement(confirmUnloadBtn!);
       await flushMicrotasks();
     });
-    expect(stepUpCalls.some((c) => c.method === 'plugins.unload' && c.params?.['id'] === 'demo-plug')).toBe(true);
+    expect(stepUpCalls.some((c) => c.method === 'plugins.unload' && c.params?.['id'] === 'plugin:demo-plug')).toBe(true);
 
     // 7. Uninstall bundle -> ConfirmDialog -> callWithStepUp('plugins.bundles.uninstall')
     const uninstallBtn = rootEl.querySelector('[data-bundle-uninstall="plugin:demo-plug"]');
@@ -1328,7 +1328,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       client: null,
       callRpc: async <TResult = unknown>(method: string): Promise<TResult> => {
         rpcCalls.push(method);
-        return { ok: true, activeVmCount: 2, plugins: [{ id: 'a' }, { id: 'b' }] } as TResult;
+        return { ok: true, activeVmCount: 1, plugins: [{ id: 'a', state: 'active' }, { id: 'b', state: 'quarantined' }] } as TResult;
       },
       ensureSession: async () => undefined,
       setActiveSessionId: () => {},

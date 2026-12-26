@@ -7,9 +7,12 @@ import {
   fchmodSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -17,13 +20,14 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { z } from 'zod';
-import { defineModule, type DeletedKey, type GoodVibesModule, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
+import { assertAddresses, defineModule, type DeletedKey, type GoodVibesModule, KEYS_FOR_SERVERS, noteAfter, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
 } from '@goodvibes/policy';
+import { asTyped } from '@goodvibes/sandbox';
 import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 import {
   computeMasterKeyFingerprint,
@@ -147,8 +151,11 @@ export interface EncryptedSecretsStoreAsyncOptions extends Omit<EncryptedSecrets
 export interface KeychainWait {
   /** Ends the wait. */
   readonly signal: AbortSignal;
-  /** Gets a sentence that says for what it waits, and another one when that changes. */
-  onWaiting(why: string): void;
+  /**
+   * Gets a sentence that says for what it waits, and another one when that changes. `isLost`: that may never come, and the
+   * person can go on without what is stored, with `putVaultAside`.
+   */
+  onWaiting(why: string, isLost: boolean): void;
 }
 
 interface InternalPreloadedKeychainState {
@@ -162,6 +169,37 @@ export class SecretStoreUnreadableError extends Error {
     this.name = 'SecretStoreUnreadableError';
   }
 }
+
+/** What the vault needs to be opened is gone or damaged. No version of GoodVibes can put that right, only the person can. */
+export class VaultShutError extends SecretStoreUnreadableError {
+  /** The message for whoever waits until it can be opened. */
+  readonly whileWaiting: string;
+
+  constructor(
+    /** What is the matter with it, for the end of a sentence. */
+    problem: string,
+    /** What the person can do about it, as a sentence without its end. */
+    remedy: string,
+    /** What else the person can do, as whole sentences. */
+    others = '',
+    /** Whether a start that waits goes on once the remedy is done. */
+    goesOn = true,
+  ) {
+    const all = (end: string): string => `GoodVibes can't open your stored passwords and API keys: ${problem}. ${remedy}${end}.${others && ` ${others}`}`;
+    super(all(''));
+    this.name = 'VaultShutError';
+    this.whileWaiting = all(goesOn ? ', and GoodVibes starts by itself' : '');
+  }
+}
+
+const orFromBackup = (storePath: string): string => `Or bring all your data back from a backup: ${asTyped('goodvibes backup import <file>', dirname(storePath))}.`;
+
+const vaultDamaged = (storePath: string): VaultShutError =>
+  new VaultShutError(`the file they are in is damaged, ${storePath}`, 'Put a good copy in its place', orFromBackup(storePath));
+const isUnreadable = (what: string, path: string, err: unknown): VaultShutError => (
+  new VaultShutError(`${what} can't be read, ${path} (${err instanceof Error ? err.message : String(err)})`, 'Put that right')
+);
+const isOtherKey = (where: string): VaultShutError => new VaultShutError(`the key in ${where} is not the one they were stored with`, 'Put that one there');
 
 type OutOfReach = Exclude<OsKeychainErrorCode, 'corrupt' | 'error'>;
 
@@ -201,12 +239,15 @@ export interface EncryptedSecretEntryV2 {
   readonly ciphertext: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  readonly isFor?: string | undefined;
 }
 
 interface StoredSecretEntry {
   readonly value: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  /** See `savedFor`. Versions up to 4.4 write none, and drop it from all entries when they change one. */
+  readonly isFor?: string | undefined;
 }
 
 /** Under their names. `undefined` stands for one that isn't there. */
@@ -451,6 +492,73 @@ function isEncryptedEntryV2(entry: PersistedSecretEntry): entry is EncryptedSecr
   );
 }
 
+/** All that is stored. `keyFails` says what is wrong when `key` doesn't open a file that is whole as far as can be seen. */
+function readVaultEntries(storePath: string, key: Buffer, keyFails: () => VaultShutError): Record<string, StoredSecretEntry> {
+  let text: string;
+  try {
+    text = readTextFileNoFollowSync(storePath);
+  } catch (err) {
+    throw isUnreadable('the file they are in', storePath, err);
+  }
+  let raw: EncryptedEnvelope;
+  try {
+    raw = JSON.parse(text) as EncryptedEnvelope;
+  } catch {
+    throw vaultDamaged(storePath);
+  }
+  if (
+    !raw
+    || (raw.version !== 1 && raw.version !== 2)
+    || typeof raw.iv !== 'string'
+    || typeof raw.tag !== 'string'
+    || typeof raw.ciphertext !== 'string'
+    || (raw.version === 2 && raw.aad !== OUTER_ENVELOPE_AAD_V2)
+  ) throw vaultDamaged(storePath);
+  const iv = Buffer.from(raw.iv, 'base64');
+  const tag = Buffer.from(raw.tag, 'base64');
+  if (iv.length !== 12 || tag.length !== 16) throw vaultDamaged(storePath);
+  let parsed: Record<string, PersistedSecretEntry>;
+  let plainBuf: Buffer | null = null;
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    if (raw.version === 2) decipher.setAAD(Buffer.from(OUTER_ENVELOPE_AAD_V2, 'utf8'));
+    decipher.setAuthTag(tag);
+    plainBuf = Buffer.concat([
+      decipher.update(Buffer.from(raw.ciphertext, 'base64')),
+      decipher.final(),
+    ]);
+    parsed = JSON.parse(plainBuf.toString('utf8')) as Record<string, PersistedSecretEntry>;
+  } catch {
+    throw keyFails();
+  } finally {
+    zeroBuffer(plainBuf);
+  }
+
+  const entries = Object.create(null) as Record<string, StoredSecretEntry>;
+  if (!parsed || typeof parsed !== 'object') return entries;
+  for (const [name, entry] of Object.entries(parsed)) {
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+    if (!entry || typeof entry !== 'object') continue;
+    const { scope, updatedAt } = entry;
+    if (isEncryptedEntryV2(entry)) {
+      try {
+        entries[name] = {
+          value: decryptSecretEntryValue(key, name, entry),
+          scope,
+          updatedAt,
+          ...(typeof entry.isFor === 'string' ? { isFor: entry.isFor } : {}),
+        };
+      } catch {
+        throw vaultDamaged(storePath);
+      }
+    } else if (typeof entry.value === 'string') {
+      // Backward-compatible legacy v1 un-AAD entry
+      entries[name] = { value: entry.value, scope, updatedAt };
+    }
+  }
+  return entries;
+}
+
 function writeAllSync(fd: number, buf: Uint8Array): void {
   let offset = 0;
   while (offset < buf.byteLength) {
@@ -652,41 +760,34 @@ function writePrivateJsonAtomic(filePath: string, payload: unknown): void {
 }
 
 function readKeyBytesFromPath(keyPath: string): Buffer {
-  if (statIdentity(keyPath) === null) {
-    throw new SecretStoreUnreadableError('Missing secrets.key master keyfile for existing secrets.enc');
-  }
+  if (statIdentity(keyPath) === null) throw new VaultShutError(`the file with their key is gone, ${keyPath}`, 'Put it back');
   let hex: string;
   try {
     hex = readTextFileNoFollowSync(keyPath, { maxBytes: 4096 }).trim();
   } catch (err) {
-    throw new SecretStoreUnreadableError(
-      `Failed to read secrets.key master keyfile: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    throw isUnreadable('the file with their key', keyPath, err);
   }
-  if (!HEX_64_RE.test(hex)) {
-    throw new SecretStoreUnreadableError('Corrupt secrets.key master keyfile (expected exactly 64 hex characters)');
-  }
-  const buf = Buffer.from(hex, 'hex');
-  if (buf.length !== 32) {
-    zeroBuffer(buf);
-    throw new SecretStoreUnreadableError('Corrupt secrets.key master keyfile (expected 32 bytes)');
-  }
-  return buf;
+  if (!HEX_64_RE.test(hex)) throw new VaultShutError(`the file with their key is damaged, ${keyPath}`, 'Put a good copy in its place');
+  return Buffer.from(hex, 'hex');
 }
 
 function readKeyMetaFromPath(keyMetaPath: string): MasterKeyMetaRecord | null {
   if (statIdentity(keyMetaPath) === null) return null;
+  const what = 'the file that says where their key is';
+  const damaged = (): VaultShutError => new VaultShutError(`${what} is damaged, ${keyMetaPath}`, 'Put a good copy in its place');
+  let text: string;
+  try {
+    text = readTextFileNoFollowSync(keyMetaPath, { maxBytes: 65_536 });
+  } catch (err) {
+    throw isUnreadable(what, keyMetaPath, err);
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readTextFileNoFollowSync(keyMetaPath, { maxBytes: 65_536 }));
-  } catch (err) {
-    throw new SecretStoreUnreadableError(
-      `Failed to parse secrets.key.meta: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    parsed = JSON.parse(text);
+  } catch {
+    throw damaged();
   }
-  if (!parsed || typeof parsed !== 'object') {
-    throw new SecretStoreUnreadableError('Malformed secrets.key.meta metadata file');
-  }
+  if (!parsed || typeof parsed !== 'object') throw damaged();
   const obj = parsed as Record<string, unknown>;
   if (
     obj['version'] !== 1
@@ -696,9 +797,7 @@ function readKeyMetaFromPath(keyMetaPath: string): MasterKeyMetaRecord | null {
     || typeof obj['fingerprint'] !== 'string'
     || !FINGERPRINT_HEX_16_RE.test(obj['fingerprint'])
     || typeof obj['updatedAt'] !== 'number'
-  ) {
-    throw new SecretStoreUnreadableError('Malformed secrets.key.meta metadata file');
-  }
+  ) throw damaged();
   const migratedAt = typeof obj['migratedAt'] === 'number' ? obj['migratedAt'] : undefined;
   return {
     version: 1,
@@ -802,9 +901,64 @@ const WAITS_FOR: Readonly<Record<OutOfReach | 'answer', string>> = {
   unavailable: `GoodVibes waits for your keychain, which it can't reach from here. ${KEY_OUT_OF_REACH_HELP}`,
 };
 
+const CANT_BE_READ: Readonly<Record<OutOfReach, string>> = {
+  locked: 'is locked',
+  dismissed: 'is locked',
+  silent: 'does not answer',
+  unavailable: "can't be reached from here",
+};
+
+const NEEDS_KEYCHAIN = "GoodVibes waits for your keychain, which it can't reach from here. "
+  + 'GOODVIBES_KEY_STORAGE says that only the keychain may hold the key to your stored passwords and API keys.';
+
 /** An unlocked keychain has answered by then. */
 const SAY_AFTER_MS = 1_000;
 const LOOK_AGAIN_MS = 5_000;
+const LOOK_AT_FILES_MS = 500;
+/** For a keychain that is only looked at. */
+const ANSWERS_WITHIN_MS = 10_000;
+
+/** The files of the vault. The vault itself comes last: as long as that is there, nobody makes a new key. */
+const VAULT_FILES = ['secrets.key', 'secrets.key.meta', 'secrets.key.dpapi', 'secrets.enc'] as const;
+/** Changes with any of them. */
+const vaultFilesNow = (dataDir: string): string => VAULT_FILES.map((name) => statIdentity(join(dataDir, name))).join(' ');
+
+/** The desktop app makes this file when the person has said there to go on without the vault. */
+const START_WITHOUT = 'secrets.start-without';
+const SET_ASIDE = 'secrets.set-aside.';
+
+/**
+ * Moves the vault with all that belongs to it into a folder of its own, for when it can't be opened, and gives that back.
+ * The next to open the vault begins with an empty one. A key in the keychain stays there.
+ */
+export function putVaultAside(dataDir: string): string {
+  return withCrossProcessLock(join(dataDir, 'secrets.init.lock.sqlite'), () => withCrossProcessLock(join(dataDir, 'secrets.lock.sqlite'), () => {
+    const folder = join(dataDir, `${SET_ASIDE}${new Date().toISOString().slice(0, 19).replaceAll(':', '-')}`);
+    mkdirSync(folder, { mode: 0o700 });
+    for (const name of VAULT_FILES) {
+      if (lstatSync(join(dataDir, name), { throwIfNoEntry: false })) renameSync(join(dataDir, name), join(folder, name));
+    }
+    syncDirectoryBestEffort(folder);
+    syncDirectoryBestEffort(dataDir);
+    return folder;
+  }));
+}
+
+/** Then the key in the keychain may be the one that belongs to it. */
+export const hasVaultSetAside = (dataDir: string): boolean => readdirSync(dataDir).some((name) => name.startsWith(SET_ASIDE));
+
+export const saidOfSetAside = (folder: string): string =>
+  `GoodVibes starts without your stored passwords and API keys. The files with the old ones are in ${folder}.`;
+
+/** Whether the key in that file is the one the note is about. */
+function isNotedKey(keyPath: string, meta: MasterKeyMetaRecord): boolean {
+  const key = readKeyBytesFromPath(keyPath);
+  try {
+    return computeMasterKeyFingerprint(key) === meta.fingerprint;
+  } finally {
+    zeroBuffer(key);
+  }
+}
 
 /**
  * For a program on the desktop while a service waits for a keychain that it can't reach: puts the key into `secrets.key`,
@@ -812,7 +966,7 @@ const LOOK_AGAIN_MS = 5_000;
  */
 export async function bringKeyWithinReach(dataDir: string, keychainRunner: AsyncKeychainCommandRunner, signal: AbortSignal): Promise<void> {
   if (!readKeyMetaFromPath(join(dataDir, 'secrets.key.meta'))?.keepInFile || statIdentity(join(dataDir, 'secrets.key')) !== null) return;
-  (await EncryptedSecretsStore.open(dataDir, { keychainRunner, wait: { signal, onWaiting: () => {} } })).dispose();
+  (await EncryptedSecretsStore.openOnce(dataDir, { keychainRunner, wait: { signal, onWaiting: () => {} } })).dispose();
 }
 
 export function resolveKeyStorageMode(
@@ -986,9 +1140,43 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
    * Async factory for callers wiring an async OS keychain backend (such as `@goodvibes/sandbox`'s
    * `spawnContainedProcess`-backed command runner). Transparently loads, creates, or migrates
    * plaintext `secrets.key` into the OS keychain, verifies round-trip readback, and returns a
-   * ready `EncryptedSecretsStore` instance.
+   * ready `EncryptedSecretsStore` instance. With `wait` it also waits for a key or a file that is gone or damaged.
    */
   static async open(
+    dataDir: string,
+    options?: EncryptedSecretsStoreAsyncOptions,
+  ): Promise<EncryptedSecretsStore> {
+    const wait = options?.wait;
+    if (!wait) return EncryptedSecretsStore.openOnce(dataDir, options);
+    const isToGoWithout = (): boolean => existsSync(join(dataDir, START_WITHOUT));
+    // It was said to an earlier start, which has ended before it saw that. This one asks anew.
+    rmSync(join(dataDir, START_WITHOUT), { force: true });
+    while (true) {
+      const before = vaultFilesNow(dataDir);
+      try {
+        const store = await EncryptedSecretsStore.openOnce(dataDir, options);
+        rmSync(join(dataDir, START_WITHOUT), { force: true });
+        return store;
+      } catch (err) {
+        wait.signal.throwIfAborted();
+        if (!(err instanceof SecretStoreUnreadableError)) throw err;
+        const isLost = err instanceof VaultShutError;
+        if (isLost && isToGoWithout()) {
+          console.warn(`[goodvibes-daemon] ${saidOfSetAside(putVaultAside(dataDir))}`);
+          rmSync(join(dataDir, START_WITHOUT), { force: true });
+          continue;
+        }
+        if (isLost) wait.onWaiting(err.whileWaiting, true);
+        else wait.onWaiting(err instanceof KeyOutOfReachError ? err.message : `GoodVibes can't open your stored passwords and API keys yet: ${err.message}`, false);
+      }
+      const next = performance.now() + LOOK_AGAIN_MS;
+      do await pause(LOOK_AT_FILES_MS, undefined, { signal: wait.signal });
+      while (performance.now() < next && vaultFilesNow(dataDir) === before && !isToGoWithout());
+    }
+  }
+
+  /** Doesn't wait for what is gone or damaged, but with `wait` it does for a keychain that is locked or out of reach. */
+  static async openOnce(
     dataDir: string,
     options?: EncryptedSecretsStoreAsyncOptions,
   ): Promise<EncryptedSecretsStore> {
@@ -1008,10 +1196,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const keyPath = join(dataDir, 'secrets.key');
     const keyMetaPath = join(dataDir, 'secrets.key.meta');
     const openWithKeyFile = (): EncryptedSecretsStore => new EncryptedSecretsStore(dataDir, { ...baseSyncOptions, keyStorage: 'file' });
-    const existingMeta = readKeyMetaFromPath(keyMetaPath);
     const hasKeyFile = statIdentity(keyPath) !== null;
-    if (options?.leaveKeyInPlace && (hasKeyFile || existingMeta === null)) return openWithKeyFile();
-    if (hasKeyFile && existingMeta?.keepInFile && mode !== 'keychain') return openWithKeyFile();
     const effectiveRunner = options?.asyncKeychainRunner ?? options?.keychainRunner;
     const asyncKeychain = mode === 'file'
       ? null
@@ -1023,16 +1208,76 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
           env: options?.env,
         }));
 
-    if (!asyncKeychain) {
-      return new EncryptedSecretsStore(dataDir, baseSyncOptions);
-    }
-
     // Keep the async OS keychain initialization lock (`secrets.init.lock.sqlite`) separate from the
     // synchronous vault write lock (`secrets.lock.sqlite`) so `open()` NEVER holds `secrets.lock.sqlite`
     // across `await` (preventing same-process self-deadlock & 15s event-loop freeze when sync vault
     // operations run concurrently), while committing disk metadata atomically under `secrets.lock.sqlite`.
     const lockPath = join(dataDir, 'secrets.lock.sqlite');
     const initLockPath = join(dataDir, 'secrets.init.lock.sqlite');
+
+    const opensVault = (key: Buffer): boolean => {
+      try {
+        readVaultEntries(storePath, key, () => vaultDamaged(storePath));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const noteKey = (key: Buffer, backend: string): void => {
+      withCrossProcessLock(lockPath, () => writePrivateJsonAtomic(keyMetaPath, {
+        version: 1, storage: 'keychain', backend, fingerprint: computeMasterKeyFingerprint(key), updatedAt: Date.now(),
+      } satisfies MasterKeyMetaRecord));
+    };
+    /**
+     * For a vault whose note on its key is gone, damaged or about another key: the key that opens the vault is the right one.
+     * Nobody is asked for anything. The answer says whether there is one.
+     */
+    const noteKeyAgain = async (): Promise<boolean> => {
+      let key: Buffer | null = null;
+      try {
+        if (hasKeyFile) {
+          key = readKeyBytesFromPath(keyPath);
+          if (!opensVault(key)) return false;
+          // It is needed only for one in the keychain.
+          rmSync(keyMetaPath, { force: true });
+          return true;
+        }
+        if (!asyncKeychain || !(await asyncKeychain.isAvailable())) return false;
+        key = await asyncKeychain.getMasterKey({ mayAsk: false, signal: options?.wait?.signal ?? AbortSignal.timeout(ANSWERS_WITHIN_MS) });
+        if (!key || !opensVault(key)) return false;
+        noteKey(key, asyncKeychain.name);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        zeroBuffer(key);
+      }
+    };
+
+    let existingMeta: MasterKeyMetaRecord | null;
+    try {
+      existingMeta = readKeyMetaFromPath(keyMetaPath);
+      const isNoteWrong = existingMeta === null
+        ? !hasKeyFile && statIdentity(storePath) !== null
+        : hasKeyFile && !existingMeta.keepInFile && !isNotedKey(keyPath, existingMeta);
+      if (isNoteWrong && !options?.leaveKeyInPlace && await noteKeyAgain()) existingMeta = readKeyMetaFromPath(keyMetaPath);
+    } catch (err) {
+      if (options?.leaveKeyInPlace || !(await noteKeyAgain())) throw err;
+      existingMeta = readKeyMetaFromPath(keyMetaPath);
+    }
+    if (options?.leaveKeyInPlace && (hasKeyFile || existingMeta === null)) return openWithKeyFile();
+    if (hasKeyFile && existingMeta?.keepInFile && mode !== 'keychain') return openWithKeyFile();
+    if (!asyncKeychain) {
+      if (mode === 'file' && existingMeta && !hasKeyFile && statIdentity(storePath) !== null) {
+        throw new VaultShutError(
+          'their key is in your keychain, but GOODVIBES_KEY_STORAGE is set to file',
+          `Take that setting away, then: ${asTyped('goodvibes service restart', dataDir)}`,
+          '',
+          false,
+        );
+      }
+      return new EncryptedSecretsStore(dataDir, baseSyncOptions);
+    }
 
     let available = false;
     try {
@@ -1045,26 +1290,32 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const askForKey = (): string => {
       if (!options?.needsKeyAtEveryStart || mode === 'keychain') return '';
       try { keepKeyInFile(dataDir, null); } catch { return ''; }
-      return `. ${KEY_OUT_OF_REACH_HELP}`;
+      return ` ${KEY_OUT_OF_REACH_HELP}`;
     };
+    const outOfReach = (why: OutOfReach): KeyOutOfReachError => new KeyOutOfReachError(
+      `GoodVibes can't open your stored passwords and API keys: your keychain, which holds the key to them, ${CANT_BE_READ[why]}.${why === 'unavailable' ? askForKey() : ''}`,
+    );
     const keychainOnUsualBus = async (): Promise<AsyncOsKeychainBackend | null> => {
       const busEnv = options?.asyncKeychain ? null : usualSessionBusEnv(options?.platform ?? process.platform, options?.env ?? process.env);
       const onUsualBus = busEnv && createPlatformAsyncOsKeychainBackend({ dataDir, runner: effectiveRunner, platform: options?.platform, env: busEnv });
       return onUsualBus && await onUsualBus.isAvailable() ? onUsualBus : null;
     };
     const keyThatFits = (key: Buffer | null, meta: MasterKeyMetaRecord): Buffer => {
-      if (!key) {
-        throw new SecretStoreUnreadableError(
-          `Missing master key in OS keychain (${meta.backend}) for existing vault`,
-        );
-      }
+      if (!key) throw new VaultShutError('their key is gone from your keychain', 'Put it back');
       if (computeMasterKeyFingerprint(key) !== meta.fingerprint) {
-        zeroBuffer(key);
-        throw new SecretStoreUnreadableError(
-          `OS keychain (${meta.backend}) master key fingerprint mismatch`,
-        );
+        if (options?.leaveKeyInPlace || !opensVault(key)) {
+          zeroBuffer(key);
+          throw isOtherKey('your keychain');
+        }
+        noteKey(key, meta.backend);
       }
       return key;
+    };
+    /** The keychain has answered, but not with the key. */
+    const noKeyFrom = (err: unknown): SecretStoreUnreadableError => {
+      if (err instanceof SecretStoreUnreadableError) return err;
+      if (err instanceof OsKeychainError && err.code === 'corrupt') return new VaultShutError('their key in your keychain is damaged', 'Put a good copy in its place');
+      return new VaultShutError(`your keychain does not give out their key (${err instanceof Error ? err.message : String(err)})`, 'Put that right');
     };
 
     /** Opens the vault as soon as its key can be had, from the keychain or from `secrets.key`. */
@@ -1073,7 +1324,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       let looksWithoutKeychain = 0;
       let last: OutOfReach | undefined;
       while (true) {
-        const isAsking = mayAsk && last !== 'silent' ? setTimeout(() => { wait.onWaiting(WAITS_FOR.answer); }, last ? LOOK_AGAIN_MS : SAY_AFTER_MS) : undefined;
+        const isAsking = mayAsk && last !== 'silent' ? setTimeout(() => { wait.onWaiting(WAITS_FOR.answer, false); }, last ? LOOK_AGAIN_MS : SAY_AFTER_MS) : undefined;
         try {
           const keychain = available ? asyncKeychain : await keychainOnUsualBus();
           if (!keychain) throw new OsKeychainError('unavailable', meta.backend, 'No session bus');
@@ -1090,23 +1341,22 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         } catch (err) {
           wait.signal.throwIfAborted();
           const why = whyOutOfReach(err);
-          if (why === undefined) {
-            throw err instanceof SecretStoreUnreadableError
-              ? err
-              : new SecretStoreUnreadableError(`Failed to read master key from OS keychain (${meta.backend}): ${err instanceof Error ? err.message : String(err)}`);
-          }
+          if (why === undefined) throw noKeyFrom(err);
           // Whoever closes the window is not asked again and again.
           if (why === 'dismissed') mayAsk = false;
           last = why;
           looksWithoutKeychain = why === 'unavailable' ? looksWithoutKeychain + 1 : 0;
           // One that only just comes up, as after the login, needs no help.
           if (looksWithoutKeychain === 2) askForKey();
-          if (looksWithoutKeychain !== 1) wait.onWaiting(WAITS_FOR[why]);
+          if (looksWithoutKeychain !== 1) wait.onWaiting(why === 'unavailable' && mode === 'keychain' ? NEEDS_KEYCHAIN : WAITS_FOR[why], false);
         } finally {
           clearTimeout(isAsking);
         }
         await pause(LOOK_AGAIN_MS, undefined, { signal: wait.signal });
-        if (statIdentity(keyPath) !== null) return openWithKeyFile();
+        const hasKeyNow = statIdentity(keyPath) !== null;
+        if (hasKeyNow && mode !== 'keychain') return openWithKeyFile();
+        // Without the note, the vault was put aside meanwhile.
+        if (hasKeyNow || statIdentity(keyMetaPath) === null) return EncryptedSecretsStore.openOnce(dataDir, options);
       }
     };
     if (options?.wait && existingMeta && !hasKeyFile && (available || mode === 'keychain' || statIdentity(storePath) !== null)) {
@@ -1114,11 +1364,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
 
     if (!available) {
-      if (mode === 'keychain') {
-        throw new KeyOutOfReachError(
-          `OS keychain (${asyncKeychain.name}) is unavailable while keyStorage="keychain" is enforced`,
-        );
-      }
+      if (mode === 'keychain') throw new KeyOutOfReachError(NEEDS_KEYCHAIN);
       if (existingMeta && statIdentity(storePath) !== null && !hasKeyFile) {
         let key: Buffer | null = null;
         try {
@@ -1133,9 +1379,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         } finally {
           zeroBuffer(key);
         }
-        throw new KeyOutOfReachError(
-          `Vault master key is stored in OS keychain (${existingMeta.backend}), which is currently unavailable${askForKey()}`,
-        );
+        throw outOfReach('unavailable');
       }
       return openWithKeyFile();
     }
@@ -1146,8 +1390,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         kcKey = await asyncKeychain.getMasterKey();
       } catch (err) {
         const why = whyOutOfReach(err);
-        const message = `Failed to read master key from OS keychain (${meta.backend}): ${err instanceof Error ? err.message : String(err)}${why === 'unavailable' ? askForKey() : ''}`;
-        throw why ? new KeyOutOfReachError(message) : new SecretStoreUnreadableError(message);
+        throw why ? outOfReach(why) : noKeyFrom(err);
       }
       return keyThatFits(kcKey, meta);
     };
@@ -1180,10 +1423,16 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
               try {
                 const diskFingerprint = computeMasterKeyFingerprint(diskKey);
                 // Verify metadata consistency BEFORE writing to the OS keychain so we never overwrite a mismatched slot.
-                if (snapshot.meta !== null && snapshot.meta.fingerprint !== diskFingerprint) {
-                  throw new SecretStoreUnreadableError(
-                    `OS keychain (${snapshot.meta.backend}) master key fingerprint mismatch during migration`,
-                  );
+                if (snapshot.meta !== null && snapshot.meta.fingerprint !== diskFingerprint) throw isOtherKey(keyPath);
+                if (snapshot.meta === null && mode !== 'keychain' && hasVaultSetAside(dataDir)) {
+                  const kept = await asyncKeychain.getMasterKey();
+                  const isOther = kept !== null && !kept.equals(diskKey);
+                  zeroBuffer(kept);
+                  // The vault that was put aside may still need it.
+                  if (isOther) {
+                    zeroBuffer(diskKey);
+                    return null;
+                  }
                 }
                 await asyncKeychain.setMasterKey(diskKey);
                 readback = await asyncKeychain.getMasterKey();
@@ -1196,11 +1445,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
                 }
                 const committed = withCrossProcessLock(lockPath, () => {
                   const latestMeta = readKeyMetaFromPath(keyMetaPath);
-                  if (latestMeta !== null && latestMeta.fingerprint !== diskFingerprint) {
-                    throw new SecretStoreUnreadableError(
-                      `OS keychain (${latestMeta.backend}) master key fingerprint mismatch during migration`,
-                    );
-                  }
+                  if (latestMeta !== null && latestMeta.fingerprint !== diskFingerprint) throw isOtherKey(keyPath);
                   if (statIdentity(keyPath) !== null) {
                     const latestDiskKey = readKeyBytesFromPath(keyPath);
                     try {
@@ -1254,30 +1499,31 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
             }
 
             // 3. Existing `secrets.enc` with neither `secrets.key` nor `secrets.key.meta` -> never mint
-            if (snapshot.hasStore) {
-              throw new SecretStoreUnreadableError(
-                'Missing secrets.key master keyfile and secrets.key.meta for existing secrets.enc',
-              );
-            }
+            if (snapshot.hasStore) throw new VaultShutError(`the file with their key is gone, ${keyPath}`, 'Put it back');
 
-            // 4. Brand-new vault -> mint 32-byte key, store + verify readback in async OS keychain,
+            // 4. Brand-new vault -> take the key the keychain still has for this folder, which a vault that was put
+            //    aside may need, or mint a 32-byte key, store + verify readback in async OS keychain,
             //    then commit non-secret meta strictly under synchronous `secrets.lock.sqlite` ONLY if
             //    no concurrent writer created `secrets.key`/`secrets.key.meta`/`secrets.enc` in the meantime.
             //    Both `open()` and sync keychain initializers/migrators coordinate on `initLockPath`
             //    (strictly ordered `initLockPath -> lockPath`), preventing a concurrent sync writer from
             //    minting a keychain key that `setMasterKey(fresh)` would overwrite.
-            const fresh = randomBytes(32);
+            let fresh: Buffer | null = null;
             let readback: Buffer | null = null;
             try {
               if (
                 readKeyMetaFromPath(keyMetaPath) !== null
                 || statIdentity(keyPath) !== null
                 || statIdentity(storePath) !== null
-              ) {
-                zeroBuffer(fresh);
-                continue;
+              ) continue;
+              fresh = await asyncKeychain.getMasterKey().catch((err: unknown) => {
+                if (whyOutOfReach(err) || hasVaultSetAside(dataDir)) throw err;
+                return null;
+              });
+              if (fresh === null) {
+                fresh = randomBytes(32);
+                await asyncKeychain.setMasterKey(fresh);
               }
-              await asyncKeychain.setMasterKey(fresh);
               readback = await asyncKeychain.getMasterKey();
               if (!readback || readback.length !== 32 || !readback.equals(fresh)) {
                 throw new OsKeychainError(
@@ -1833,82 +2079,17 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
 
     const key = this.resolveMasterKeyForRead(alreadyLocked);
-    let raw: EncryptedEnvelope;
+    let freshEntries: Record<string, StoredSecretEntry>;
     try {
-      raw = JSON.parse(readTextFileNoFollowSync(this.storePath)) as EncryptedEnvelope;
-    } catch (err) {
-      if (key !== this.masterKey) zeroBuffer(key);
-      throw new SecretStoreUnreadableError(`Failed to parse secrets.enc: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (
-      !raw
-      || (raw.version !== 1 && raw.version !== 2)
-      || typeof raw.iv !== 'string'
-      || typeof raw.tag !== 'string'
-      || typeof raw.ciphertext !== 'string'
-    ) {
-      if (key !== this.masterKey) zeroBuffer(key);
-      throw new SecretStoreUnreadableError('Unsupported or malformed secrets.enc envelope');
-    }
-    if (raw.version === 2 && raw.aad !== OUTER_ENVELOPE_AAD_V2) {
-      if (key !== this.masterKey) zeroBuffer(key);
-      throw new SecretStoreUnreadableError('Unsupported or tampered AAD tag in secrets.enc v2 envelope');
-    }
-    const iv = Buffer.from(raw.iv, 'base64');
-    const tag = Buffer.from(raw.tag, 'base64');
-    if (iv.length !== 12) {
-      if (key !== this.masterKey) zeroBuffer(key);
-      throw new SecretStoreUnreadableError(`Invalid AES-GCM IV length in secrets.enc (${iv.length} bytes, expected 12)`);
-    }
-    if (tag.length !== 16) {
-      if (key !== this.masterKey) zeroBuffer(key);
-      throw new SecretStoreUnreadableError(`Invalid AES-GCM auth tag length in secrets.enc (${tag.length} bytes, expected 16)`);
-    }
-    let parsed: Record<string, PersistedSecretEntry>;
-    let plainBuf: Buffer | null = null;
-    try {
-      const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
-      if (raw.version === 2) {
-        decipher.setAAD(Buffer.from(OUTER_ENVELOPE_AAD_V2, 'utf8'));
-      }
-      decipher.setAuthTag(tag);
-      plainBuf = Buffer.concat([
-        decipher.update(Buffer.from(raw.ciphertext, 'base64')),
-        decipher.final(),
-      ]);
-      parsed = JSON.parse(plainBuf.toString('utf8')) as Record<string, PersistedSecretEntry>;
-    } catch (err) {
-      if (key !== this.masterKey) zeroBuffer(key);
-      throw new SecretStoreUnreadableError(
-        `Failed to decrypt or parse secrets.enc: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      zeroBuffer(plainBuf);
-    }
-
-    const freshEntries = Object.create(null) as Record<string, StoredSecretEntry>;
-    try {
-      if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-          if (!v || typeof v !== 'object') continue;
-          if (isEncryptedEntryV2(v)) {
-            const decryptedValue = decryptSecretEntryValue(key, k, v);
-            freshEntries[k] = {
-              value: decryptedValue,
-              scope: v.scope,
-              updatedAt: v.updatedAt,
-            };
-          } else if (typeof v.value === 'string') {
-            // Backward-compatible legacy v1 un-AAD entry
-            freshEntries[k] = {
-              value: v.value,
-              scope: v.scope,
-              updatedAt: v.updatedAt,
-            };
-          }
-        }
-      }
+      freshEntries = readVaultEntries(this.storePath, key, () => {
+        const meta = readKeyMetaFromPath(this.keyMetaPath);
+        if (meta !== null) return meta.fingerprint === computeMasterKeyFingerprint(key) ? vaultDamaged(this.storePath) : isOtherKey(this.keyPath);
+        return new VaultShutError(
+          `the key in ${this.keyPath} does not fit them, or the file they are in is damaged, ${this.storePath}`,
+          'Put the right files in their place',
+          orFromBackup(this.storePath),
+        );
+      });
     } catch (err) {
       if (key !== this.masterKey) zeroBuffer(key);
       throw err;
@@ -1940,6 +2121,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         ciphertext: sealed.ciphertext,
         scope: entry.scope,
         updatedAt: entry.updatedAt,
+        ...(entry.isFor === undefined ? {} : { isFor: entry.isFor }),
       };
     }
 
@@ -2051,18 +2233,58 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /**
    * Several secrets of the service in one write, all of them or none: a token and the address it is sent to never
    * stand there with only one of them changed. `null` removes one, `undefined` leaves it as it is. What is returned puts
-   * back what stood there, for when something that belongs to them could not be saved.
+   * back what stood there, for when something that belongs to them could not be saved. `isFor` is saved with each: see
+   * `savedFor`.
    */
-  setAll(changes: SecretChanges): () => void {
+  setAll(changes: SecretChanges, isFor?: string): () => void {
     const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
     if (given.length === 0) return () => {};
-    const { before } = this.change(given, 'daemon-needed');
+    const { before } = this.change(given, 'daemon-needed', isFor);
     return () => {
       this.withWriteLock(() => {
         this.syncFromDiskIfChanged(true);
         this.putAll(before);
       });
     };
+  }
+
+  /**
+   * Adds what these secrets are for, by name, where it is missing: GoodVibes up to 4.4 saved them without it. They stay
+   * as they are otherwise. All in one write, and none when nothing is missing.
+   */
+  noteFor(places: Readonly<Record<string, string | undefined>>): void {
+    const wanted = Object.entries(places).map(([keyRaw, isFor]) => [validateSecretKey(keyRaw), isFor] as const);
+    const missing = (): StoredSecretEntries => {
+      const entries = new Map<string, StoredSecretEntry>();
+      for (const [key, isFor] of wanted) {
+        if (isFor === undefined) continue;
+        for (const name of [key, this.formerNames.get(key), this.standIns.get(key)?.from]) {
+          const entry = name !== undefined && Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
+          if (name !== undefined && entry && entry.isFor === undefined) entries.set(name, { ...entry, isFor });
+        }
+      }
+      return entries;
+    };
+    this.syncFromDiskIfChanged();
+    if (missing().size === 0) return;
+    this.withWriteLock(() => {
+      this.syncFromDiskIfChanged(true);
+      this.putAll(missing());
+    });
+  }
+
+  /** Saves the secrets of a backup in one write, each with what it is for, where the backup says it. */
+  putFromBackup(entries: ReadonlyArray<Omit<StoredSecretEntry, 'updatedAt'> & { readonly key: string }>): void {
+    const updatedAt = Date.now();
+    const restored = new Map(entries.map(({ key: keyRaw, value, scope: requestedScope, isFor }) => {
+      const key = validateSecretKey(keyRaw);
+      const { scope } = resolveEffectiveCredentialScope(key, requestedScope);
+      return [key, { value, scope, updatedAt, ...(isFor === undefined ? {} : { isFor }) }] as const;
+    }));
+    this.withWriteLock(() => {
+      this.syncFromDiskIfChanged(true);
+      this.putAll(restored);
+    });
   }
 
   /** Writes these entries at once and returns what stood there before. */
@@ -2087,9 +2309,23 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return before;
   }
 
+  /** Adds to a write which server each token is for whose address is a secret of its own. */
+  private noteServers(after: Map<string, StoredSecretEntry | undefined>): void {
+    const before = (name: string): string | undefined => this.entries[name]?.value;
+    const now = (name: string): string | undefined => (after.has(name) ? after.get(name)?.value : before(name));
+    for (const key of KEYS_FOR_SERVERS) {
+      const isNew = after.has(key);
+      const entry = isNew ? after.get(key) : this.entries[key];
+      if (!entry) continue;
+      const isFor = noteAfter(key, { isNew, note: entry.isFor, before, after: now, env: (name) => process.env[name] });
+      if (isFor !== undefined && isFor !== entry.isFor) after.set(key, { ...entry, isFor });
+    }
+  }
+
   private change(
     changes: ReadonlyArray<readonly [key: string, value: string | null]>,
     requestedScope?: CredentialScopeClass,
+    isFor?: string,
   ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
     const wanted = changes.map(([keyRaw, value]) => {
       const key = validateSecretKey(keyRaw);
@@ -2107,9 +2343,15 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
           const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
           // What was stored under a former name goes along; nothing is added there.
           if (!previous && (value === null || name !== key)) continue;
-          after.set(name, value === null ? undefined : { value, scope: name !== key && previous ? previous.scope : scope, updatedAt });
+          after.set(name, value === null ? undefined : {
+            value,
+            scope: name !== key && previous ? previous.scope : scope,
+            updatedAt,
+            ...(isFor === undefined ? {} : { isFor }),
+          });
         }
       }
+      if (after.size > 0) this.noteServers(after);
       const before = this.putAll(after);
       const written: SecretMetadataRecord[] = [];
       let hasRemoved = false;
@@ -2154,6 +2396,17 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const key = validateSecretKey(keyRaw);
     this.syncFromDiskIfChanged();
     return this.entryOf(key)?.value;
+  }
+
+  /**
+   * What this one was saved for: the server it is sent to, or the program it is given to. That is kept elsewhere too,
+   * and what is there can be older when the service ended between the two writes. Whoever sends the secret compares them
+   * first. Nothing for one that was saved without it.
+   */
+  savedFor(keyRaw: string): string | undefined {
+    const key = validateSecretKey(keyRaw);
+    this.syncFromDiskIfChanged();
+    return this.entryOf(key)?.isFor;
   }
 
   has(keyRaw: string): boolean {
@@ -2853,7 +3106,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
       version: '4.4.0',
       kind: 'core',
       description: 'The keys, tokens and passwords GoodVibes uses, stored encrypted on this computer',
-      capabilities: ['secrets.set', 'secrets.list', 'secrets.has', 'secrets.delete'],
+      capabilities: ['secrets.set', 'secrets.setAll', 'secrets.list', 'secrets.has', 'secrets.delete'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -2866,9 +3119,23 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
           scope: z.enum(['daemon-needed', 'surface-local']).optional(),
         }),
         handler: async (p) => {
+          assertAddresses({ [p.key]: p.value });
           const res = store.set(p.key, p.value, p.scope);
           options?.onChange?.(p.key);
           return res;
+        },
+      });
+      ctx.registerRpc({
+        method: 'secrets.setAll',
+        riskClass: 'admin',
+        description: 'Store several encrypted secrets in one write, all of them or none, such as a token and the address it is sent to. null removes one.',
+        inputSchema: z.object({ secrets: z.record(z.string().trim().min(1).max(128), z.string().min(1).nullable()) }),
+        handler: async ({ secrets }) => {
+          assertAddresses(secrets);
+          store.setAll(secrets);
+          const keys = Object.keys(secrets);
+          for (const key of keys) options?.onChange?.(key);
+          return { keys };
         },
       });
       ctx.registerRpc({

@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { A_LATER_VERSION, laterVersionIn } from './boot-rollback.ts';
+import { OWN_PACKAGE } from './desktop-package.ts';
 import { mainDatabase } from './known-databases.ts';
 import { lifecycleFile, readLifecycle } from './lifecycle-marker.ts';
+import { OWN_APPIMAGE } from './own-appimage.ts';
 import { ownCheckout } from './relaunch.ts';
 
 const LOOK_MS = 1_000;
@@ -42,9 +44,9 @@ export function newerDataText(usedBy: string): readonly [problem: string, remedy
     usedBy === A_LATER_VERSION
       ? `Your data was last used by a later version of GoodVibes than this one (${GOODVIBES_VERSION}), which can't read it.`
       : `Your data was last used by GoodVibes ${usedBy}. This is GoodVibes ${GOODVIBES_VERSION}, which is older and can't read it.`,
-    root === undefined
-      ? `To install the newest version: ${INSTALL}`
-      : `To update this checkout: cd '${root}' && git pull && bun install`,
+    root !== undefined
+      ? `To update this checkout: cd '${root}' && git pull && bun install`
+      : OWN_PACKAGE ? 'Update the desktop app.' : `To install the newest version: ${INSTALL}`,
   ];
 }
 
@@ -52,7 +54,7 @@ export function newerDataText(usedBy: string): readonly [problem: string, remedy
 function filesThatDecide(dataDir: string): readonly string[] {
   const own = ownCheckout()
     ? ['./daemon-migrations.ts', '../../../packages/kernel/src/migrations.ts'].map((file) => join(import.meta.dir, file))
-    : [process.execPath];
+    : [OWN_APPIMAGE?.file ?? process.execPath];
   return [...own, lifecycleFile(dataDir)];
 }
 

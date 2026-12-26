@@ -1599,7 +1599,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(!hideTopology && spawned.worktreePath ? { worktreePath: spawned.worktreePath } : {}),
         ...(spawned.branchName ? { branchName: spawned.branchName } : {}),
         ...(spawnedWarning ? { warning: spawnedWarning } : {}),
-        ...(!hideTopology && spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId } : {}),
+        ...(!hideTopology && spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId, hostName: spawned.hostName } : {}),
         ...(!hideTopology && spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),
         ...(!hideTopology && spawned.fencingToken !== undefined ? { fencingToken: spawned.fencingToken } : {}),
       };

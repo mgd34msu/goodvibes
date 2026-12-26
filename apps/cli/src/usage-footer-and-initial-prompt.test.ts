@@ -220,9 +220,9 @@ describe('usage footer and initial prompt', () => {
       sessions: [s1],
     };
     const { client } = makeHarnessClient(initState);
-    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    const sent = Promise.withResolvers<unknown>();
     (client as unknown as { call: (method: string, params: unknown) => Promise<unknown> }).call = async (method, params) => {
-      rpcCalls.push({ method, params });
+      if (method === 'turn.send') sent.resolve(params);
       return {};
     };
     const commands = createBuiltinSlashCommands();
@@ -257,14 +257,9 @@ describe('usage footer and initial prompt', () => {
       onReadyController: (c) => { ctrl = c; },
     });
 
-    await flushMicrotasks();
+    expect(await sent.promise).toEqual({ sessionId: s1.id, content: '!echo pwned && inspect @../outside.txt' });
     // MUST NEVER invoke executeLine (no `!cmd` shell exec, no `/slash`, no `:wq`, no approval confusion)
     expect(executedLines).toEqual([]);
-    const turnSendCall = rpcCalls.find((c) => c.method === 'turn.send');
-    expect(turnSendCall).toEqual({
-      method: 'turn.send',
-      params: { sessionId: s1.id, content: '!echo pwned && inspect @../outside.txt' },
-    });
     const histText = readHistoryText(ctrl);
     // User prompt echoed into transcript as a sleek tinted card (dismissing splash)
     expect(histText).toContain('┃  !echo pwned && inspect @../outside.txt');

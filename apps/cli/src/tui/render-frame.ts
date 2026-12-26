@@ -1,8 +1,8 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, begunMention, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
-import { completeAtFileCandidates } from '../tui-helpers.ts';
+import { completeAtFileCandidates } from '../mentioned-files.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -133,16 +133,15 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
       s.slashSelectionMoved = false;
       s.lastSlashQuery = raw;
     }
-    const items = pool.slice(0, 12).map((c) => ({ command: c.name, summary: c.summary }));
+    const items = pool.map((c) => ({ command: c.name, summary: c.summary }));
     const selectedIndex = Math.max(0, Math.min(items.length - 1, s.slashCompletionIndex));
     return { items, selectedIndex };
   }
   // 2. `@file` workspace picker popup (`main:file-picker-overlay.ts`)
-  const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(raw);
-  if (atMatch) {
+  const partial = begunMention(raw);
+  if (partial !== undefined) {
     if (s.deps.sshActive) return undefined;
-    const partial = atMatch[1] ?? '';
-    const files = completeAtFileCandidates(partial, sessionFolderHere(s)).slice(0, 10);
+    const files = completeAtFileCandidates(partial, sessionFolderHere(s));
     if (files.length === 0) return undefined;
     if (raw !== s.lastSlashQuery) {
       s.slashCompletionIndex = 0;
@@ -280,9 +279,9 @@ function computeWorkspaceModalCacheKey(
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}:${p.reason ?? ''}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}:${b.reason ?? ''}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
     case 'panels':
-      return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel ? keyOf(wm.renderedPanel) : 0}|${wm.statusNotice ?? ''}`;
     case 'hosts':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}:${h.label}:${h.url}:${h.tokenRef ?? ''}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}`;
     case 'mail':
@@ -688,6 +687,9 @@ function buildWorkspaceModalLayerUncached(
       loading: wm.loading,
       ...(wm.error ? { error: wm.error } : {}),
       scrollOffset: wm.scrollOffset,
+      onReach: (reach) => {
+        wm.reach = reach;
+      },
       selectedActionIndex: wm.selectedActionIndex,
       ...(wm.activeTabId ? { activeTabId: wm.activeTabId } : {}),
       formEditing: wm.formEditing,
@@ -881,8 +883,8 @@ function drawFrame(s: TuiSessionState): void {
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     troubles: [
-      ...(trouble ? [`${trouble} Change it in /settings, "Accounts of Other Programs".`] : []),
-      ...(st.failedModules?.length ? [`See /modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...(trouble ? [`${trouble} Change it in the menu (ctrl+k) under Accounts of Other Programs.`] : []),
+      ...(st.failedModules?.length ? [`More in the menu (ctrl+k) under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
     ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),
     modal: s.modal,

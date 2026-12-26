@@ -17,7 +17,10 @@ import {
   ALL_REFUSED_BY_POLICY,
   filesNotRead,
   FOLDER_ELSEWHERE,
+  isNamed,
+  isSomethingElse,
   notTrusted,
+  oldOneRuns,
   REFUSED_BY_POLICY,
   UNLOADED,
 } from './not-running.ts';
@@ -566,6 +569,8 @@ export interface BundleRuntimeStatusEntry {
   readonly trustTier: PluginTrustTier;
   readonly state: 'active' | 'quarantined' | 'error' | 'disabled';
   readonly reason?: string | undefined;
+  /** This version did not start, and the one before goes on running. */
+  readonly olderRuns?: boolean | undefined;
   readonly hooks: readonly string[];
 }
 
@@ -576,6 +581,8 @@ export interface BundleActivationLoaderOptions {
   readonly allowUnverifiedTrusted?: boolean | undefined;
   readonly allowedPlugins?: readonly string[] | undefined;
   readonly runtimeVersion?: string | undefined;
+  /** Unloaded by the owner, as `kind:id`; they are not loaded. */
+  readonly unwanted?: ReadonlySet<string> | undefined;
   readonly callbacks?: BundleActivationCallbacks | undefined;
 }
 
@@ -1064,6 +1071,10 @@ function bundleMapKey(kind: NonPluginBundleKind, id: string): string {
   return `${kind}:${id}`;
 }
 
+function unloaded({ reason: _, ...status }: Omit<BundleRuntimeStatusEntry, 'state' | 'hooks'>): BundleRuntimeStatusEntry {
+  return { ...status, state: 'disabled', reason: UNLOADED, hooks: [] };
+}
+
 function readBundleManifestFromSnapshot(
   snapshot: CapturedPluginDirectorySnapshot,
 ): { readonly ok: true; readonly manifest: BundleManifestV1; readonly raw: Record<string, unknown> } | { readonly ok: false; readonly reason: string } {
@@ -1097,6 +1108,7 @@ export class BundleActivationLoader {
   private readonly allowUnverifiedTrusted: boolean;
   private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
   private readonly runtimeVersion: string;
+  private readonly unwanted: ReadonlySet<string> | undefined;
   private readonly callbacks: BundleActivationCallbacks;
 
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
@@ -1111,6 +1123,7 @@ export class BundleActivationLoader {
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
     this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
     this.runtimeVersion = options.runtimeVersion ?? DEFAULT_PLUGIN_RUNTIME_VERSION;
+    this.unwanted = options.unwanted;
     this.callbacks = options.callbacks ?? {};
   }
 
@@ -1156,30 +1169,23 @@ export class BundleActivationLoader {
     if (this.disposed) return false;
     let found = false;
     for (const [key, rec] of [...this.activeBundles.entries()]) {
-      if (rec.id !== bundleId && key !== bundleId) continue;
+      if (!isNamed(key, bundleId)) continue;
       found = true;
       await this.deactivateRecord(key, rec);
       if (this.disposed) return found;
-      this.statuses.set(key, {
-        id: rec.id,
-        name: rec.id,
-        displayName: rec.displayName,
-        kind: rec.kind,
-        version: rec.version,
-        trustTier: rec.trustTier,
-        state: 'disabled',
-        reason: UNLOADED,
-        hooks: [],
-      });
+    }
+    for (const [key, status] of this.statuses) {
+      if (isNamed(key, bundleId) && status.state !== 'quarantined') this.statuses.set(key, unloaded(status));
     }
     return found;
   }
 
-  async reload(): Promise<readonly BundleRuntimeStatusEntry[]> {
-    return this.serialize(() => this.performReload());
+  /** `isMeant` gets `kind:id`: of the installed ones, only these are loaded. */
+  async reload(isMeant: (key: string) => boolean = () => true): Promise<readonly BundleRuntimeStatusEntry[]> {
+    return this.serialize(() => this.performReload(isMeant));
   }
 
-  private async performReload(): Promise<readonly BundleRuntimeStatusEntry[]> {
+  private async performReload(isMeant: (key: string) => boolean): Promise<readonly BundleRuntimeStatusEntry[]> {
     if (this.disposed) {
       throw new Error('BundleActivationLoader has been disposed.');
     }
@@ -1231,6 +1237,16 @@ export class BundleActivationLoader {
     for (const receipt of installed) {
       if (this.disposed) break;
       const key = bundleMapKey(receipt.kind, receipt.id);
+      if (!isMeant(key)) continue;
+      if (this.unwanted?.has(key)) {
+        // One that still runs is ended by the unload itself.
+        if (!this.activeBundles.has(key)) {
+          this.statuses.set(key, unloaded(this.statuses.get(key) ?? {
+            id: receipt.id, name: receipt.id, displayName: receipt.name, kind: receipt.kind, version: receipt.version, trustTier: 'untrusted',
+          }));
+        }
+        continue;
+      }
 
       const setQuarantined = (reason: string): void => {
         this.statuses.set(key, {
@@ -1303,7 +1319,7 @@ export class BundleActivationLoader {
           trustTier: 'untrusted',
           state: 'quarantined',
           reason: manifestRead.ok
-            ? `Bundle manifest id/kind ("${manifestRead.manifest.id}"/${manifestRead.manifest.kind}) does not match installed receipt.`
+            ? isSomethingElse(manifestRead.manifest)
             : manifestRead.reason,
           hooks: [],
         });
@@ -1537,7 +1553,8 @@ export class BundleActivationLoader {
             version: prior.version,
             trustTier: prior.trustTier,
             state: 'error',
-            reason: `Reload failed (previous version preserved): ${errMsg}`,
+            reason: oldOneRuns(errMsg),
+            olderRuns: true,
             hooks: prior.kind === 'hook-pack' ? prior.bundle.hooks.map((h) => h.pattern) : [],
           });
         } else {

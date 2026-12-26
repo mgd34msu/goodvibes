@@ -14,7 +14,6 @@ interface SkillChange {
   readonly prevSha256: string | null;
   readonly nextSha256: string | null;
   readonly sourceTier?: string | null | undefined;
-  readonly actor: string;
   readonly reason?: string | undefined;
   readonly createdAt: number;
 }
@@ -60,7 +59,7 @@ export function SkillHistory({ client, news, skillId, project, name, isDbBacked,
               <div style={{ minWidth: 0 }}>
                 <span className="gv-pill">#{change.seq}</span>{' '}
                 <strong>{change.action}</strong>{' '}
-                <span className="gv-muted">by {change.actor} · {new Date(change.createdAt).toLocaleString()}</span>
+                <span className="gv-muted">{new Date(change.createdAt).toLocaleString()}</span>
                 {change.reason ? <div className="gv-muted" style={{ fontSize: 11 }}>{change.reason}</div> : null}
                 <div className="gv-muted gv-mono" style={{ fontSize: 10 }}>
                   {change.entryId} · {change.prevSha256?.slice(0, 8) ?? '∅'} → {change.nextSha256?.slice(0, 8) ?? '∅'}

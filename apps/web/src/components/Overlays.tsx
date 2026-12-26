@@ -19,6 +19,7 @@ import {
 import {
   getDaemonBootDiagnostics,
   runLocalDaemon,
+  startWithoutSecrets,
   type DaemonBootDiagnostics,
 } from '../lib/desktop-actions.ts';
 import {
@@ -61,6 +62,10 @@ export {
 
 const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
+);
+
+const DesktopAppUpdate = lazy(() =>
+  import('./DesktopAppUpdate.tsx').then((m) => ({ default: m.DesktopAppUpdate })),
 );
 
 export { ErrorBoundary, ToastStack, useModalPortalTarget, type ToastItem };
@@ -541,6 +546,8 @@ export function ConnectionGate(props: {
   const [stepUpModalOpen, setStepUpModalOpen] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
   const [bootDiagnostics, setBootDiagnostics] = useState<DaemonBootDiagnostics | null>(null);
+  const [askingToSetAside, setAskingToSetAside] = useState(false);
+  const setAsideIn = bootDiagnostics?.setAsideIn;
   const [startingDaemon, setStartingDaemon] = useState(false);
   const [restartingDaemon, setRestartingDaemon] = useState(false);
   const [refreshingDiagnostics, setRefreshingDiagnostics] = useState(false);
@@ -714,6 +721,9 @@ export function ConnectionGate(props: {
       onWaiting: (waiting) => {
         if (cancelled || !mountedRef.current) return;
         setBootDiagnostics((prev) => ({ logPath: prev?.logPath ?? '', lastError: null, tailLines: prev?.tailLines ?? [], daemonAlive: false, waiting }));
+        void getDaemonBootDiagnostics().then((diag) => {
+          if (!cancelled && mountedRef.current && diag?.setAsideIn) setBootDiagnostics((prev) => (prev?.waiting === diag.waiting ? diag : prev));
+        });
       },
       onReady: (ev) => {
         if (cancelled || !mountedRef.current) return;
@@ -1034,6 +1044,22 @@ export function ConnectionGate(props: {
               <Play size={13} /> {waiting ? 'Restart the Service' : startingDaemon ? 'Starting…' : 'Start the Service'}
             </button>
           )}
+          {waiting && setAsideIn && (
+            <button type="button" className="gv-btn" onClick={() => setAskingToSetAside(true)}>
+              Start without Passwords and Keys
+            </button>
+          )}
+          <ConfirmDialog
+            open={askingToSetAside && Boolean(waiting && setAsideIn)}
+            title="Start without your passwords and API keys?"
+            message={`You then enter them again. The files with the old ones are kept, in a folder in ${setAsideIn} whose name begins with “secrets.set-aside”.`}
+            confirmLabel="Start without Them"
+            onConfirm={() => {
+              setAskingToSetAside(false);
+              void startWithoutSecrets().then((problem) => { if (problem && mountedRef.current) setBootStatus(problem); });
+            }}
+            onCancel={() => setAskingToSetAside(false)}
+          />
           {mode !== 'relay' && (
             <input
               className="gv-input"
@@ -1164,6 +1190,8 @@ export function ConnectionGate(props: {
           ) : (
             <div className="gv-muted" style={{ fontSize: 12 }}>The log is empty.</div>
           )}
+          {/* A newer version may be what starts here, such as when the data was used by one already. */}
+          <Suspense fallback={null}><DesktopAppUpdate /></Suspense>
         </section>
       )}
       {scannerOpen && (

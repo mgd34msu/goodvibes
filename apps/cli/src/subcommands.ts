@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { isUnknownMethod, nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  aboutDeletingWorkflow,
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
   pastedSecret,
@@ -16,6 +17,7 @@ import {
   type ListedSchedule,
   type PermissionMode,
   type ProjectRecord,
+  type WorkflowUse,
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
@@ -31,6 +33,7 @@ import {
   watchEndOfService,
   type ServiceFile,
 } from '../../daemon/src/service-entry.ts';
+import { LinesTogether, takeTerminalLine } from './cli/pasted-lines.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { renewedEntry } from './renewed-entry.ts';
@@ -45,6 +48,7 @@ import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
 import { deleteLastCodePoint } from './tui/width.ts';
+import { isYes, isYesNo, NEEDS_YES_NO } from './yes-no.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 const TERMINAL_WORKFLOW_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -210,20 +214,35 @@ export async function confirmDestructiveCliAction(opts: {
   if (opts.yes) return true;
   if (opts.isTty && (opts.output ?? 'text') === 'text') {
     const inputStream = opts.stdin ?? process.stdin;
-    opts.out(`${opts.prompt} [y/N]: `);
+    const question = `${opts.prompt} [y/N]: `;
+    opts.out(question);
     const ans = await new Promise<string>((resolveAns) => {
+      const askAgain = (): void => opts.out(`${NEEDS_YES_NO}\n${question}`);
+      // Lines that are pasted together answer nothing, also when one of them is a y.
+      const linesTogether = new LinesTogether(inputStream, () => {
+        linesTogether.drop();
+        takeTerminalLine(inputStream);
+        opts.out('\n');
+        askAgain();
+      });
       const rl = createInterface({ input: inputStream, terminal: false });
       let done = false;
       const finish = (val: string): void => {
         if (done) return;
         done = true;
+        linesTogether.end();
         try { rl.close(); } catch { /* ignore */ }
         resolveAns(val);
       };
-      rl.once('line', (line) => finish(line));
+      rl.on('line', (line) => {
+        const typed = done ? undefined : linesTogether.take(line);
+        if (typed === undefined) return;
+        if (isYesNo(typed)) finish(typed);
+        else askAgain();
+      });
       rl.once('close', () => finish(''));
     });
-    if (/^(y|yes)$/i.test(ans.trim())) return true;
+    if (isYes(ans)) return true;
     opts.out('Cancelled.\n');
     return false;
   }
@@ -1388,8 +1407,27 @@ export async function handleExtendedSubcommand(input: {
       printVal({ runs: runs.map(({ run }) => run) });
       return 0;
     }
+    if (act === 'delete') {
+      const id = subArgs[1];
+      if (!id) {
+        return emitUsageError('Usage: goodvibes workflows delete <workflowId> [--yes]', output, out, errOut);
+      }
+      const use = await ensureModuleRpc<WorkflowUse>(client, 'mod-workflows', 'workflows.usedBy', { id }, { autoEnable: false });
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: sanitizeDisplayText([`Delete workflow "${id}"?`, ...aboutDeletingWorkflow(use)].join(' ')),
+      });
+      if (!confirmed) return 2;
+      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.delete', { id }, { autoEnable: false }));
+      return 0;
+    }
     if (act !== undefined && act !== 'list') {
-      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs]`, output, out, errOut);
+      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs|delete <workflowId>]`, output, out, errOut);
     }
     printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false }), 'workflows'));
     return 0;

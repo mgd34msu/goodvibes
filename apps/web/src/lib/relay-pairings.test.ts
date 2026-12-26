@@ -10,7 +10,8 @@ function databaseOf(kept: Map<IDBValidKey, unknown>) {
     getAll: () => request([...kept.values()]),
     add: (value: unknown, key: IDBValidKey) => { if (!kept.has(key)) kept.set(key, value); return request(key); },
     put: (value: unknown, key: IDBValidKey) => { kept.set(key, value); return request(key); },
-    clear: () => { kept.clear(); return request(undefined); },
+    getAllKeys: () => request([...kept.keys()]),
+    delete: (key: IDBValidKey) => { kept.delete(key); return request(undefined); },
   };
   return {
     open: () => {

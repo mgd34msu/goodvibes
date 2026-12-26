@@ -1230,8 +1230,8 @@ export function shownElsewhere(s: TuiSessionState): string | undefined {
 /** What is worked on for long, apart from replies. */
 export interface WaitingLine {
   readonly text: string;
-  /** The key that ends it now. */
-  readonly stops?: { readonly key: RunningKey; readonly run: () => void } | undefined;
+  /** The key that ends it now. `run` gives what is said when only the waiting for it ended. */
+  readonly stops?: { readonly key: RunningKey; readonly run: () => string | undefined } | undefined;
 }
 
 function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningCommand, others: number): WaitingLine {
@@ -1250,7 +1250,7 @@ function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningC
       ...(hasWaiting ? ['what you typed next waits'] : []),
       ...(others > 0 ? [`and ${others} more`] : []),
     ].join(' · '),
-    ...(key ? { stops: { key: { key, does: 'stop' }, run: stop } } : {}),
+    ...(key ? { stops: { key: { key, does: 'stop' }, run: () => { stop(); return undefined; } } } : {}),
   };
 }
 
@@ -1268,7 +1268,7 @@ export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
     ...(isEscFree ? {
       stops: {
         key: { key: 'esc', does: stopWaitingLabel(first).toLowerCase() },
-        run: () => { for (const callId of first.callIds) s.client.stopCall(callId); },
+        run: () => s.client.stopCalls(first.callIds),
       },
     } : {}),
   };
@@ -2281,6 +2281,8 @@ export function showNote(
     if (s.shownNotes.has(id)) return;
     s.shownNotes.add(id);
     appendTextToTranscript(s, text, isError);
+    // Said below by the key that ended the waiting, and now by the command that was waited for
+    if (s.statusMessage === text.trim()) s.statusMessage = undefined;
   }
   if (/\S/.test(text)) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
 }

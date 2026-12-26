@@ -8,7 +8,7 @@ import { useBegunUpdate } from '../lib/update-watch.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
-function WaitingCalls({ store }: { readonly store: ClientStore }) {
+function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readonly onNotify: Notify }) {
   const calls = useClientStore(store, (s) => (s.connection === 'connected' ? s.waitingCalls : undefined));
   const [hidden, setHidden] = useState<readonly string[]>([]);
   const [now, setNow] = useState(Date.now);
@@ -23,7 +23,15 @@ function WaitingCalls({ store }: { readonly store: ClientStore }) {
     <div key={work.name} className="gv-toast info" role="group" aria-label={work.name || 'Still working'}>
       <span>{waitingLine(work, 'connected', now)}</span>
       <span className="gv-row">
-        <button type="button" className="gv-btn" onClick={() => { for (const id of work.callIds) store.getClient()?.stopCall(id); }}>
+        <button
+          type="button"
+          className="gv-btn"
+          onClick={() => {
+            const said = store.getClient()?.stopCalls(work.callIds);
+            // As whoever made the call says it, so that it stands there once
+            if (said) onNotify(said, 'error');
+          }}
+        >
           {stopWaitingLabel(work)}
         </button>
         <button type="button" className="gv-icon-btn" aria-label="Hide" title="Hide. The work goes on." onClick={() => setHidden([...hidden, ...work.callIds])}>
@@ -43,5 +51,5 @@ export function AfterStart({ client, computer, store, onNotify }: {
 }) {
   useBegunUpdate(client, onNotify);
   useBegunCommits(client, computer, onNotify);
-  return <WaitingCalls store={store} />;
+  return <WaitingCalls store={store} onNotify={onNotify} />;
 }

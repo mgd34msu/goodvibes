@@ -78,7 +78,7 @@ function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpS
   void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id })
     .then(async (res) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      const servers = await readMcpServers(tui).catch(() => []);
+      const servers = await readMcpServers(tui).catch(() => wm.servers);
       if (tui.closed || tui.hostGen !== hostGen) return;
       const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
       // When it waits for running calls, its row says so.
@@ -418,7 +418,7 @@ export function handleMcpModalKey(
     void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: projectFolder(tui) })
       .then(async (imp) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const servers = await readMcpServers(tui).catch(() => []);
+        const servers = await readMcpServers(tui).catch(() => wm.servers);
         if (tui.closed || tui.hostGen !== hostGen) return;
         const count = imp?.imported?.length ?? 0;
         const warnings = imp?.warnings ?? [];
@@ -1070,12 +1070,11 @@ export function handlePermissionsModalKey(
       wm.neverRunDraft = '';
       if (pattern) {
         const hostGen = tui.hostGen;
-        void tui.client.call('permissions.neverRun.add', { pattern })
-          .then(async () => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const nr = await tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).catch(() => ({ patterns: wm.neverRun }));
+        void tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.add', { pattern })
+          .then(({ patterns }) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-              wm.neverRun = nr.patterns ?? [];
+              wm.neverRun = patterns;
+              wm.problems['never-run'] = undefined;
               wm.statusNotice = doneNotice(`Added hard-deny pattern "${pattern}"`);
               actions.renderNow();
             }
@@ -1147,6 +1146,7 @@ export function handlePermissionsModalKey(
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
           if (tui.activeSessionId === targetSessionId) {
             wm.exposures = [];
+            wm.problems.exposure = undefined;
             if (wm.tab === reqTab) wm.selectedIndex = 0;
           }
           wm.statusNotice = res.cleared ? doneNotice('Cleared untrusted external-content exposure.') : 'No active exposure to clear.';

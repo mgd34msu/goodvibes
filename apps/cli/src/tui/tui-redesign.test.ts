@@ -883,7 +883,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           if (method === 'permissions.neverRun.list') return { patterns: [...neverRun] };
           if (method === 'permissions.neverRun.add') {
             neverRun.push({ id: `nr-${neverRun.length + 1}`, pattern: String(params['pattern']), label: 'Custom' });
-            return { ok: true };
+            return { patterns: [...neverRun] };
           }
           if (method === 'exposure.list') return { sessionId: 'sess-1', exposures: [...exposures] };
           if (method === 'exposure.clear') { exposures = []; return { cleared: true }; }

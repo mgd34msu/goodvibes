@@ -58,7 +58,7 @@ import { canRemoveMcpField, isMcpSecret, isRemovedMcpField, mcpFieldText, mcpFor
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
 import { safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { NOT_LOADED, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 5. Two-Column MCP Workspace Modal
@@ -118,6 +118,8 @@ export function buildMcpWorkspaceModal(input: {
   readonly selectedIndex: number;
   readonly confirmRemoveId?: string | undefined;
   readonly statusNotice?: string | undefined;
+  /** The list could not be loaded, and the notice says why. */
+  readonly isNotLoaded?: boolean | undefined;
   readonly programSignIn?: ProgramSignInView | undefined;
   readonly codeDraft?: string | undefined;
   readonly form?: McpForm & { readonly editingId?: string | undefined; readonly focusedField: number } | undefined;
@@ -242,7 +244,7 @@ export function buildMcpWorkspaceModal(input: {
   const obstacleOf = (s: McpWorkspaceServerEntry): string | undefined =>
     mcpServerNeedLabel(s) ?? (s.status === 'connected' ? undefined : s.status);
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
+    ? [{ label: input.isNotLoaded ? NOT_LOADED : 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
     : filtered.map((s, idx) => {
         const obstacle = obstacleOf(s);
         return {
@@ -628,6 +630,7 @@ export function buildProvidersModal(input: {
   readonly showsEmail?: boolean | undefined;
   readonly refreshing?: boolean | undefined;
   readonly statusNotice?: string | undefined;
+  readonly isNotLoaded?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -670,7 +673,7 @@ export function buildProvidersModal(input: {
     };
   });
   if (rows.length === 0) {
-    rows.push({ label: 'No providers match the active filter.', muted: true });
+    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No providers match the active filter.', muted: true });
   }
 
   const hints: KitHint[] = input.mode === 'set-key'
@@ -965,6 +968,7 @@ export function buildDriversModal(input: {
   readonly drivers: readonly DriverModalEntry[];
   readonly selectedIndex: number;
   readonly statusNotice?: string | undefined;
+  readonly isNotLoaded?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -1025,7 +1029,7 @@ export function buildDriversModal(input: {
               ? [{ text: '' }, { text: 'Paused: live Antigravity execution is disabled until Google clarifies Terms of Service.', style: { fg: tokens.warning } }]
               : [{ text: '' }, { text: 'Press Enter to switch this session to this harness.', style: { fg: tokens.textFaint } }]),
           ]
-        : [{ text: 'No drivers registered.', style: { fg: tokens.textFaint } }]),
+        : input.isNotLoaded ? [] : [{ text: 'No drivers registered.', style: { fg: tokens.textFaint } }]),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
@@ -1082,6 +1086,8 @@ export function buildPermissionsModal(input: {
   readonly rules: readonly PermissionRuleEntry[];
   readonly neverRun: readonly NeverRunEntry[];
   readonly exposures: readonly ExposureEntry[];
+  /** Why one of the three could not be loaded. */
+  readonly problems?: Partial<Record<PermissionsTab, string | undefined>> | undefined;
   readonly selectedIndex: number;
   readonly addingNeverRun: boolean;
   readonly neverRunDraft: string;
@@ -1092,6 +1098,9 @@ export function buildPermissionsModal(input: {
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const problem = input.problems?.[input.tab];
+  const statusNotice = input.statusNotice ?? problem;
+  const countOf = (tab: PermissionsTab, list: readonly unknown[]): string => (input.problems?.[tab] ? '' : ` (${list.length})`);
   const currentListLen =
     input.tab === 'rules'
       ? input.rules.length
@@ -1136,11 +1145,13 @@ export function buildPermissionsModal(input: {
   if (rows.length === 0) {
     rows.push({
       label:
-        input.tab === 'rules'
-          ? 'No remembered permission rules.'
-          : input.tab === 'never-run'
-            ? 'No hard-deny never-run patterns configured.'
-            : 'Session has no untrusted external-content exposure.',
+        problem
+          ? NOT_LOADED
+          : input.tab === 'rules'
+            ? 'No remembered permission rules.'
+            : input.tab === 'never-run'
+              ? 'No hard-deny never-run patterns configured.'
+              : 'Session has no untrusted external-content exposure.',
       muted: true,
     });
   }
@@ -1168,9 +1179,9 @@ export function buildPermissionsModal(input: {
     frame.l,
     frame.top,
     [
-      { id: 'ptab:rules', label: `Rules (${input.rules.length})`, active: input.tab === 'rules' },
-      { id: 'ptab:never-run', label: `Never-Run (${input.neverRun.length})`, active: input.tab === 'never-run' },
-      { id: 'ptab:exposure', label: `Exposure (${input.exposures.length})`, active: input.tab === 'exposure' },
+      { id: 'ptab:rules', label: `Rules${countOf('rules', input.rules)}`, active: input.tab === 'rules' },
+      { id: 'ptab:never-run', label: `Never-Run${countOf('never-run', input.neverRun)}`, active: input.tab === 'never-run' },
+      { id: 'ptab:exposure', label: `Exposure${countOf('exposure', input.exposures)}`, active: input.tab === 'exposure' },
     ],
     frame.r,
   );
@@ -1183,7 +1194,7 @@ export function buildPermissionsModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
     const lines: InsetLine[] = [
-      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
+      ...(statusNotice ? [noticeLine(statusNotice, tokens), { text: '' }] : []),
     ];
     if (input.addingNeverRun) {
       lines.push(
@@ -1233,7 +1244,7 @@ export function buildPermissionsModal(input: {
           { text: '' },
           { text: 'Press c to explicitly clear session exposure.', style: { fg: tokens.brand } },
         );
-      } else {
+      } else if (!problem) {
         lines.push({ text: 'Clean session — no untrusted external content has been ingested.', style: { fg: tokens.success } });
       }
     }
@@ -1241,8 +1252,8 @@ export function buildPermissionsModal(input: {
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
+    if (statusNotice && curTop <= frame.bottom) {
+      const notice = noticeLine(statusNotice, tokens);
       frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }

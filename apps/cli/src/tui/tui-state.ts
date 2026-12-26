@@ -147,6 +147,8 @@ export type ActiveWorkspaceModal =
       readonly kind: 'compaction';
       readonly sessionId?: string | undefined;
       entries: readonly CompactionHistoryEntry[];
+      /** Why the list could not be loaded. The other screens have the same. */
+      problem?: string | undefined;
       selectedIndex: number;
     }
   | {
@@ -183,6 +185,7 @@ export type ActiveWorkspaceModal =
       codeDraft: string;
       programSignIn?: ProgramSignInView | undefined;
       servers: McpWorkspaceServerEntry[];
+      problem?: string | undefined;
       query: string;
       selectedIndex: number;
       confirmRemoveId?: string | undefined;
@@ -211,6 +214,7 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'providers';
       providers: ProviderModalEntry[];
+      problem?: string | undefined;
       query: string;
       filter: ProviderFilterTab;
       selectedIndex: number;
@@ -229,6 +233,7 @@ export type ActiveWorkspaceModal =
       readonly kind: 'drivers';
       readonly sessionId?: string | undefined;
       drivers: DriverModalEntry[];
+      problem?: string | undefined;
       selectedIndex: number;
       statusNotice?: string | undefined;
     }
@@ -250,6 +255,7 @@ export type ActiveWorkspaceModal =
       rules: PermissionRuleEntry[];
       neverRun: NeverRunEntry[];
       exposures: ExposureEntry[];
+      problems: Partial<Record<PermissionsTab, string | undefined>>;
       selectedIndex: number;
       addingNeverRun: boolean;
       neverRunDraft: string;
@@ -319,6 +325,7 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'modules';
       modules: ModuleModalEntry[];
+      problem?: string | undefined;
       query: string;
       selectedIndex: number;
       statusNotice?: string | undefined;

@@ -86,6 +86,7 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspace
 export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, servers: McpWorkspaceServerEntry[]): void {
   const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
   wm.servers = servers;
+  wm.problem = undefined;
   const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
   if (at !== -1) wm.selectedIndex = at;
 }

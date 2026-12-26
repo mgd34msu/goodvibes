@@ -54,6 +54,16 @@ export function activateSettingsEntry(
     chooseVersionEntry(tui, actions, wm, entry.id);
     return;
   }
+  if (entry.isNotRead) {
+    const { query, selectedIndex, topicIndex, focusRegion } = wm;
+    void actions.openWorkspaceModal('settings').then(() => {
+      const again = tui.activeWorkspaceModal;
+      if (again?.kind !== 'settings') return;
+      Object.assign(again, { query, selectedIndex, topicIndex, focusRegion });
+      actions.renderNow();
+    });
+    return;
+  }
   if (entry.id === DECISION_MODEL_ENTRY) {
     openDecisionModel(tui, actions, wm);
     return;

@@ -222,11 +222,11 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
     }
     case 'mcp':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
-      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
+      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'program-accounts':
@@ -245,7 +245,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
       const permMode = s.activeModeOverride ?? s.client.getState().permissionMode;
-      return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
     }
     case 'inspector':
       return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.emptyMessage}|${wm.statusNotice ?? ''}`;
@@ -352,6 +352,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       entries: wm.entries,
+      problem: wm.problem,
       selectedIndex: wm.selectedIndex,
       isLight,
       tokens,
@@ -399,7 +400,8 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       confirmRemoveId: wm.confirmRemoveId,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice ?? wm.problem,
+      isNotLoaded: wm.problem !== undefined,
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
       form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
@@ -444,7 +446,8 @@ function buildWorkspaceModalLayerUncached(
       programSignIn: wm.programSignIn,
       showsEmail: wm.showsEmail,
       refreshing: wm.refreshing,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice ?? wm.problem,
+      isNotLoaded: wm.problem !== undefined,
       isLight,
       tokens,
     });
@@ -456,7 +459,8 @@ function buildWorkspaceModalLayerUncached(
       rows,
       drivers: wm.drivers,
       selectedIndex: wm.selectedIndex,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice ?? wm.problem,
+      isNotLoaded: wm.problem !== undefined,
       isLight,
       tokens,
     });
@@ -516,6 +520,7 @@ function buildWorkspaceModalLayerUncached(
       rules: wm.rules,
       neverRun: wm.neverRun,
       exposures: wm.exposures,
+      problems: wm.problems,
       selectedIndex: wm.selectedIndex,
       addingNeverRun: wm.addingNeverRun,
       neverRunDraft: wm.neverRunDraft,
@@ -635,7 +640,8 @@ function buildWorkspaceModalLayerUncached(
       modules: wm.modules,
       query: wm.query,
       selectedIndex: wm.selectedIndex,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice ?? wm.problem,
+      isNotLoaded: wm.problem !== undefined,
       isLight,
       tokens,
     });

@@ -5208,13 +5208,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
             close: (code, reason) => {
               detachAndClose(code ?? 1008, reason ?? 'WebSocket outbox closed');
             },
-            // Always above highWaterBytes so frames spill and overflow maxPendingBytes on frame 2
+            // Always above highWaterBytes, so there is no room for the second frame
             getBufferedAmount: () => 32,
             readyState: 1,
           },
-          180,
-          undefined,
-          8,
+          { mostInMemory: 180, highWaterBytes: 8 },
         );
         outboxRef = outbox;
         handlers = hub.attach({

@@ -7,7 +7,7 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import { isLongerThan, jsonOf } from '@goodvibes/contracts/long-json';
-import { WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
+import { waitingFolder, WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { closeRunningBrowsers } from '@goodvibes/sandbox';
 import { describeStepUpRefusal } from '../opt-in-ports.ts';
@@ -281,10 +281,11 @@ export function createBunWebsocketHandler(
         get readyState() {
           return ws.readyState;
         },
-      }, undefined, (count) => {
-        for (let i = 0; i < count; i += 1) {
-          auth.incrementWsEventsDropped();
-        }
+      }, {
+        folder: waitingFolder(daemon.dataDir),
+        onDropped: (count) => {
+          for (let i = 0; i < count; i += 1) auth.incrementWsEventsDropped();
+        },
       });
       ws.data.outbox = outbox;
       auth.activeWsOutboxes.add(outbox);

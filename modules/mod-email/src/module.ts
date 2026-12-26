@@ -547,7 +547,9 @@ export function createEmailModule(
         }),
         handler: async (p) => {
           assertOwnerSession('email.expectations.add');
-          return getService().supervisor.addExpectation(p);
+          const expectation = getService().supervisor.addExpectation(p);
+          getService().mailsChanged();
+          return expectation;
         },
       });
       ctx.registerRpc({

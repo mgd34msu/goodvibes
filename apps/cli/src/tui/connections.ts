@@ -10,6 +10,7 @@ import {
   connectionKeyLine,
   connectionNameOf,
   connectionNameProblem,
+  keyLeftLine,
   typedModels,
   type Connection,
   type ConnectionInput,
@@ -105,6 +106,7 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
     const { screen } = this;
     if (screen.isSaving) return;
     screen.isSaving = true;
+    const before = screen.connection;
     this.say('Saving it and reading its models…');
     this.attempt(async () => {
       try {
@@ -116,7 +118,8 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
           const next = check.needsKey ? 'key' : check.problem === undefined ? 'test' : 'models';
           screen.selectedIndex = connectionView(connection, screen.from).rows.findIndex(({ id }) => id === next);
         }
-        const said = `Saved. ${connectionCheckLine(check, connection.models)}`;
+        const left = input.key === undefined ? keyLeftLine(before, connection) : undefined;
+        const said = `Saved. ${connectionCheckLine(check, connection.models)}${left ? ` ${left}` : ''}`;
         this.say(check.problem === undefined ? doneNotice(said) : failedNotice(said));
       } finally {
         screen.isSaving = false;

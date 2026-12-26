@@ -1,5 +1,5 @@
 import type { AttachmentRecord, MessageRecord } from '@goodvibes/contracts';
-import { LARGE_FILE_CHARS } from '@goodvibes/contracts/rpc-parts';
+import { STREAM_FILES_CHARS } from '@goodvibes/contracts/rpc-parts';
 
 /** The same for a file in whichever message it stands. */
 const keyOf = (file: Pick<AttachmentRecord, 'id' | 'name' | 'sizeBytes'>): string => `${file.id}/${file.sizeBytes}/${file.name}`;
@@ -7,8 +7,8 @@ const keyOf = (file: Pick<AttachmentRecord, 'id' | 'name' | 'sizeBytes'>): strin
 const isLeftOut = (file: AttachmentRecord): boolean => file.dataLeftOut === true;
 
 /**
- * The contents of large files. Over a relay or an event stream messages come without them (`dataLeftOut`), so that what
- * follows does not wait. Each is loaded once, and those of a message sent from here are here already.
+ * The contents of files that messages come without (`dataLeftOut`) because they are large together, so that what follows
+ * does not wait. Each is loaded once, and those of a message sent from here are here already.
  */
 export class LateFiles {
   private readonly contents = new Map<string, string>();
@@ -27,10 +27,9 @@ export class LateFiles {
   keep(params: unknown): void {
     const files = (params as { readonly attachments?: unknown } | null | undefined)?.attachments;
     if (!Array.isArray(files)) return;
-    for (const file of files as readonly AttachmentRecord[]) {
-      const data = file?.dataBase64;
-      if (typeof data === 'string' && data.length > LARGE_FILE_CHARS) this.contents.set(keyOf(file), data);
-    }
+    const sent = (files as readonly AttachmentRecord[]).filter((file) => typeof file?.dataBase64 === 'string');
+    if (sent.reduce((chars, file) => chars + file.dataBase64!.length, 0) <= STREAM_FILES_CHARS) return;
+    for (const file of sent) this.contents.set(keyOf(file), file.dataBase64!);
   }
 
   /** The messages with the contents that are here. `loadsRest`: gets the others, and tells when they have come. */

@@ -173,7 +173,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Payment cards with their CVV, stored encrypted, and purchases by the agent in the browser within the limit set per card',
     capabilities: [
       'payments.registerProfile', 'payments.listProfiles', 'payments.checkSpendCap', 'payments.recordPurchase',
-      'payments.budgetStatus', 'payments.removePurchase', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
+      'payments.budgetStatus', 'payments.removePurchase', 'payments.confirmPurchase', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
       'payments.standing.list', 'payments.deleteProfile', 'payments.card.set',
       'payments.card.status', 'payments.card.delete', 'payments.card.setSecurityCode', 'payments.checkout.extract',
       'payments.checkout.reprice', 'payments.checkout.fillCard', 'payments.checkout.submit',

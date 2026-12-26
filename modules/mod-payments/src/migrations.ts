@@ -155,6 +155,41 @@ const MOD_PAYMENTS_CHECKOUT_V2_DDL = `
   DROP TABLE IF EXISTS mod_payment_verifications;
 `;
 
+// What became of a purchase is shown in both apps, so it is said in plain words now.
+const PLAIN_NOTES: readonly (readonly [string, string])[] = [
+  ['Approved %', 'The user confirmed it.'],
+  ['Declined %', 'The user declined it.'],
+  ['Auto-approved under standing merchant rule %', 'The user\'s rule for the shop allowed it.'],
+  ['Cancelled', 'It was cancelled.'],
+  ['Session deleted', 'The session it belonged to was deleted.'],
+  ['Payment profile deleted', 'The card was deleted.'],
+  ['Owner aborted %', 'The user stopped it when the bank asked.'],
+  ['Owner confirmed external %', 'The user confirmed it with the bank.'],
+  ['Owner supplied one-time %', 'The user gave the CVV.'],
+  ['The user gave the CVV; %', 'The user gave the CVV.'],
+  ['Purchase window expired', 'It was not ordered in time.'],
+  ['Expired during boot %', 'It was not ordered in time.'],
+  ['Filling payment fields %', 'The card is being filled in.'],
+  ['Card fill error; %', 'The card could not be filled in. The agent can try again.'],
+  ['Filled: %', 'The card is filled in. The order was not sent yet.'],
+  ['Submitting order %', 'The order was sent. The shop has not answered yet.'],
+  ['Submit refused; %', 'The order was not sent. The agent can try again.'],
+  ['Daemon restarted while %', 'The order was sent, but GoodVibes ended before the shop answered.'],
+  ['Merchant reported payment failure: %', 'The shop did not take the payment.'],
+  ['Removed: %', 'The order was not placed.'],
+  ['Order confirmation detected %', 'The shop confirmed the order.'],
+  ['Post-submit page classified as "confirmed"%', 'The shop confirmed the order.'],
+  ['Bank/3DS %', 'The bank wants the user to confirm the payment.'],
+  ['Post-submit page classified as "verification_required"%', 'The bank wants the user to confirm the payment.'],
+];
+
+// An order that was sent when GoodVibes ended could be neither confirmed nor bought again after that. It is open until
+// somebody has looked in the shop.
+const REOPEN_CUT_OFF_ORDERS_SQL = `
+  UPDATE mod_payment_windows SET state = 'submitted', resolved_at = NULL
+  WHERE state = 'aborted_on_boot' AND id IN (SELECT window_id FROM mod_payment_ledger WHERE unconfirmed = 1);
+`;
+
 const WINDOW_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['amount_usd', 'REAL NOT NULL DEFAULT 0'],
   ['fx_rate_to_usd', 'REAL'],
@@ -197,6 +232,18 @@ export const MOD_PAYMENTS_CHECKOUT_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     checksumSource: MOD_PAYMENTS_CHECKOUT_V2_DDL,
     up(db: Database): void {
       db.exec(MOD_PAYMENTS_CHECKOUT_V2_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_payments_checkout_v3_open_orders_and_plain_notes',
+    checksumSource: `${REOPEN_CUT_OFF_ORDERS_SQL}\n${JSON.stringify(PLAIN_NOTES)}`,
+    up(db: Database): void {
+      const countsOpenOrders = db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_ledger)').all().some(({ name }) => name === 'unconfirmed');
+      if (countsOpenOrders) db.exec(REOPEN_CUT_OFF_ORDERS_SQL);
+      for (const [pattern, note] of PLAIN_NOTES) {
+        db.query('UPDATE mod_payment_windows SET resolution_note = ? WHERE resolution_note LIKE ?').run(note, pattern);
+      }
     },
   },
 ];

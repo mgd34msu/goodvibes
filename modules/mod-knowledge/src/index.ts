@@ -9,7 +9,7 @@ import {
   textPiece,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { rowsWithWord, runSchemaMigrations, searchedWords, type IndexedTexts } from '@goodvibes/kernel';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -266,25 +266,7 @@ function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
 const FINISHED_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'canceled', 'archived']);
 const WORK_PLAN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const WORK_PLAN_MAX_FINISHED = 200;
-const MAX_SEARCH_QUERY_CHARS = 2_000;
-const MAX_SEARCH_TERMS = 24;
-/** Thai, Lao, Burmese, Khmer, Japanese and Chinese. */
-const WRITTEN_WITHOUT_SPACES_RE = /[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
-
-function extractBoundedSearchTerms(query: string): string[] {
-  const bounded = query.length > MAX_SEARCH_QUERY_CHARS ? query.slice(0, MAX_SEARCH_QUERY_CHARS) : query;
-  const rawTerms = bounded.trim().split(/\s+/).filter(Boolean);
-  const seen = new Set<string>();
-  const terms: string[] = [];
-  for (const term of rawTerms) {
-    const lower = term.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    terms.push(term);
-    if (terms.length >= MAX_SEARCH_TERMS) break;
-  }
-  return terms;
-}
+const NODE_TEXTS: IndexedTexts = { table: 'mod_knowledge_nodes', index: 'mod_knowledge_fts', text: 'slug || char(10) || body' };
 
 function safeParseJsonRecord(raw: string | null): Record<string, unknown> | undefined {
   if (!raw) return undefined;
@@ -1564,7 +1546,7 @@ export class KnowledgeGraphStore {
     };
     const { clauses: ftsClauses, params: ftsFilterParams } = buildNodeFilterWhere('k', fullFilter);
     const ftsExtraWhere = ftsClauses.length > 0 ? ` AND ${ftsClauses.join(' AND ')}` : '';
-    const terms = extractBoundedSearchTerms(query);
+    const terms = searchedWords(query);
     if (terms.length > 0) {
       const ftsExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' OR ');
       try {
@@ -1639,7 +1621,7 @@ export class KnowledgeGraphStore {
     const offset = clampKnowledgeInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
     const { clauses, params } = buildNodeFilterWhere('', opts);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const terms = extractBoundedSearchTerms(opts.query ?? '');
+    const terms = searchedWords(opts.query ?? '');
     let rowIds: number[];
     let total: number;
     if (terms.length === 0) {
@@ -1648,7 +1630,7 @@ export class KnowledgeGraphStore {
         `SELECT rowid AS r FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
       ).all(...params, limit, offset).map((row) => row.r);
     } else {
-      const words = terms.map((term) => ({ folded: foldSearchText(term), rows: this.rowsWithWordInText(term) }));
+      const words = terms.map((term) => ({ folded: foldSearchText(term), rows: rowsWithWord(this.db, NODE_TEXTS, term) }));
       const byTitle: number[] = [];
       const byText: number[] = [];
       for (const row of this.db.query<{ r: number; title: string }, string[]>(
@@ -1671,27 +1653,15 @@ export class KnowledgeGraphStore {
     return { nodes: rowIds.flatMap((r) => byRowId.get(r) ?? []).map(rowToKnowledgeNode), total };
   }
 
-  /** The notes that have the word in their text, through the word index. */
-  private rowsWithWordInText(term: string): ReadonlySet<number> {
-    // The index knows whole words of letters and digits: it has none for "++" and can't look inside
-    // a sentence written without spaces.
-    if (!/[\p{L}\p{N}]/u.test(term) || WRITTEN_WITHOUT_SPACES_RE.test(term)) {
-      return new Set(this.db.query<{ r: number }, [string]>(
-        'SELECT rowid AS r FROM mod_knowledge_nodes WHERE instr(body, ?) > 0',
-      ).all(term).map((row) => row.r));
+  /** All nodes that hold every word of a query, in the order of `listNodes`, without those that are known already. */
+  idsWithWords(query: string, space: string | undefined, known: ReadonlySet<string>): string[] {
+    const ids: string[] = [];
+    for (let offset = 0, total = 1; offset < total; offset += MAX_KNOWLEDGE_LIST_ROWS) {
+      const page = this.listNodes({ query, space, limit: MAX_KNOWLEDGE_LIST_ROWS, offset, bodyChars: 0 });
+      ids.push(...page.nodes.map((node) => node.id));
+      total = page.total;
     }
-    const folded = foldSearchText(term);
-    // After a letter the word may go on; "c#" is looked up as the whole word "c"
-    const prefix = /[\p{L}\p{N}]$/u.test(term) ? '*' : '';
-    const match = [...new Set([term.toLowerCase(), folded])].map((word) => `"${word.replace(/"/g, '""')}"${prefix}`).join(' OR ');
-    const found = this.db.query<{ r: number }, [string]>(
-      'SELECT rowid AS r FROM mod_knowledge_fts WHERE mod_knowledge_fts MATCH ?',
-    ).all(match).map((row) => row.r);
-    if (/^[\p{L}\p{N}]+$/u.test(term)) return new Set(found);
-    // The index leaves symbols out, so the text itself has to show that they are there
-    return new Set(this.db.query<{ r: number; text: string }, [string]>(
-      `SELECT rowid AS r, slug || char(10) || body AS text FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))`,
-    ).all(JSON.stringify(found)).filter((row) => foldSearchText(row.text).includes(folded)).map((row) => row.r));
+    return ids.filter((id) => !known.has(id));
   }
 
   listSpaces(prefix?: string): string[] {
@@ -2410,12 +2380,21 @@ export function createKnowledgeModule(
             limit: MAX_KNOWLEDGE_SEARCH_HITS,
             signal: activeDisposeController.signal,
           })).filter((h) => !allowedSpace || h.node.space === allowedSpace);
-          const hits = found.slice(offset, offset + (parsed.limit ?? 8));
+          // After the best come all others that hold every word
+          const others = found.length < MAX_KNOWLEDGE_SEARCH_HITS
+            ? []
+            : activeStore.idsWithWords(parsed.query ?? '', effectiveSpace, new Set(found.map((h) => h.node.id)));
+          const total = found.length + others.length;
+          const end = offset + (parsed.limit ?? 8);
+          const nodes = [
+            ...found.slice(offset, end).map((h) => h.node),
+            ...others.slice(Math.max(0, offset - found.length), Math.max(0, end - found.length)).flatMap((id) => activeStore.getNode(id, { maxEdges: 1 })?.node ?? []),
+          ];
           const trustedSections: string[] = [];
           const untrustedLines: string[] = [];
           let roomLeft = room;
           let shown = 0;
-          for (const { node } of hits) {
+          for (const node of nodes) {
             const { text, isUntrusted } = entryText(node, 0, MAX_KNOWLEDGE_TOOL_BODY_CHARS, (next) => `The rest: id ${sanitizeToolProvenanceToken(node.id)}, offset ${next}.`);
             // An entry comes now, or with the next call.
             if (shown > 0 && text.length + 2 > roomLeft) break;
@@ -2424,20 +2403,18 @@ export function createKnowledgeModule(
             roomLeft -= text.length + 2;
             shown += 1;
           }
-          const areAll = found.length < MAX_KNOWLEDGE_SEARCH_HITS;
           if (shown === 0) {
-            const none = found.length > 0 ? `No more entries, ${areAll ? `there are ${found.length}` : `these were the ${found.length} best`}.` : 'No matching knowledge nodes.';
-            return { output: none, detail: '0 nodes' };
+            return { output: total > 0 ? `No more entries, there are ${total}.` : 'No matching knowledge nodes.', detail: '0 nodes' };
           }
           const next = offset + shown;
-          const place = `Entries ${offset + 1}-${next} of ${areAll ? '' : 'the best '}${found.length}, best match first.`;
+          const place = `Entries ${offset + 1}-${next} of ${total}, best match first.`;
           return {
             output: [
-              next < found.length ? `${place} The next ones: offset ${next}.` : place,
+              next < total ? `${place} The next ones: offset ${next}.` : place,
               ...(trustedSections.length > 0 ? [trustedSections.join('\n\n')] : []),
               ...(untrustedLines.length > 0 ? [untrustedBlock(untrustedLines.join('\n'))] : []),
             ].join('\n\n'),
-            detail: next === shown && shown === found.length ? `${shown} nodes` : `${offset + 1}-${next} of ${found.length} nodes`,
+            detail: shown === total ? `${shown} nodes` : `${offset + 1}-${next} of ${total} nodes`,
           };
         },
       });

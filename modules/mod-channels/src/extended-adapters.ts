@@ -13,6 +13,7 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { movedText, refusalOf, refusalSaid, serviceName, unreachableText } from './refusals.ts';
 
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
 export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];
@@ -71,6 +72,8 @@ const IRC_NICK_RE = /^[A-Za-z_][A-Za-z0-9_[\]\\`^{}|-]{0,31}$/;
 const IRC_CONTROL_RE = /[\r\n\0\x01-\x1f\x7f]/;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_IRC_MESSAGE_BYTES = 400;
+const IRC = serviceName('irc');
+const IRC_LEFT = `${IRC} ended the connection before the message was sent`;
 
 function assertNoIrcControlChars(value: string, label: string): string {
   if (IRC_CONTROL_RE.test(value)) {
@@ -388,7 +391,7 @@ export async function defaultIrcTlsTransport(
       if (/^ERROR\b/i.test(line)) {
         if (!sentPostWelcome) {
           socket.destroy();
-          finish({ delivered: false, protocolRejected: true, error: `IRC server error: ${line.slice(5).trim() || 'rejected'}` });
+          finish({ delivered: false, protocolRejected: true, error: refusalSaid(IRC, line.replace(/^ERROR\s*:?/i, '')) });
         }
         return;
       }
@@ -407,11 +410,7 @@ export async function defaultIrcTlsTransport(
       }
       if (code.startsWith('4') || code.startsWith('5')) {
         socket.destroy();
-        finish({
-          delivered: false,
-          protocolRejected: true,
-          error: `IRC server rejected delivery (${code}${detail ? `: ${detail}` : ''})`,
-        });
+        finish({ delivered: false, protocolRejected: true, error: refusalSaid(IRC, `${code} ${detail}`) });
       }
     };
 
@@ -420,7 +419,7 @@ export async function defaultIrcTlsTransport(
       rxBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       if (Buffer.byteLength(rxBuffer, 'utf8') > MAX_IRC_RX_BUFFER_BYTES) {
         socket.destroy();
-        finish({ delivered: false, protocolRejected: true, error: 'IRC server response exceeded buffer limit' });
+        finish({ delivered: false, protocolRejected: true, error: `${IRC} sent more than it should, so the message was not sent` });
         return;
       }
       let nlIdx = rxBuffer.indexOf('\n');
@@ -441,7 +440,7 @@ export async function defaultIrcTlsTransport(
         if (welcomed && sentPostWelcome) {
           finish({ delivered: true });
         } else {
-          finish({ delivered: false, error: 'IRC server closed connection before 001 welcome completed' });
+          finish({ delivered: false, error: IRC_LEFT });
         }
       }
     });
@@ -451,19 +450,19 @@ export async function defaultIrcTlsTransport(
         if (welcomed && sentPostWelcome) {
           finish({ delivered: true });
         } else {
-          finish({ delivered: false, error: 'IRC TLS connection closed before delivery completed' });
+          finish({ delivered: false, error: IRC_LEFT });
         }
       }
     });
 
     socket.on('timeout', () => {
       socket.destroy();
-      finish({ delivered: false, error: 'IRC TLS connection timed out' });
+      finish({ delivered: false, error: `${IRC} did not answer in time` });
     });
 
     socket.on('error', (err) => {
       socket.destroy();
-      finish({ delivered: false, error: err.message });
+      finish({ delivered: false, error: unreachableText(IRC, err) });
     });
   });
 }
@@ -523,25 +522,26 @@ async function resolveTieredTokenAndOrigin(
   return { token, pinnedOriginUrl, fromVault: false };
 }
 
+const serverMissing = (what: string, key: string): Error =>
+  new Error(
+    `The ${what} is only sent to its own server, and no server is saved for it. Save the server's address in the web app under Places, Channels, Extended Channels, or as the secret ${key}.`,
+  );
+
+const otherServer = (what: string, own: string, target: string): Error =>
+  new Error(`The ${what} belongs to ${own}, so it was not sent to ${target}. Change the address of this channel or the server that is saved for it.`);
+
 function assertServiceOriginPinned(
   targetBaseUrl: string,
   configuredOriginUrl: string | undefined,
   label: string,
-  configHint: string,
+  what: string,
+  key: string,
 ): void {
-  if (!configuredOriginUrl) {
-    throw new Error(
-      `Refusing to send ${label} token to unpinned origin: configure ${configHint} first`,
-    );
-  }
+  if (!configuredOriginUrl) throw serverMissing(what, key);
   const safeConfigured = assertSafeServiceBaseUrl(configuredOriginUrl, `${label} pinned origin`);
   const configuredParsed = new URL(safeConfigured);
   const targetParsed = new URL(targetBaseUrl);
-  if (targetParsed.origin !== configuredParsed.origin) {
-    throw new Error(
-      `Refusing to send ${label} token to mismatched origin "${targetParsed.origin}" (pinned origin is "${configuredParsed.origin}")`,
-    );
-  }
+  if (targetParsed.origin !== configuredParsed.origin) throw otherServer(what, configuredParsed.origin, targetParsed.origin);
 }
 
 async function executePinnedServiceRequest(opts: {
@@ -585,9 +585,15 @@ async function executePinnedServiceRequest(opts: {
       });
   if (resp.status >= 300 && resp.status < 400) {
     await resp.body?.cancel().catch(() => {});
-    throw new Error(`${opts.label} redirect rejected (HTTP ${resp.status})`);
+    throw new Error(movedText(`The ${opts.label}`, resp.status));
   }
   return resp;
+}
+
+async function resultOf(service: string, resp: Response): Promise<ExtendedSendResult> {
+  if (!resp.ok) return { delivered: false, error: (await refusalOf(service, resp)).text };
+  await resp.body?.cancel().catch(() => {});
+  return { delivered: true };
 }
 
 export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Promise<ExtendedSendResult> {
@@ -600,13 +606,8 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
       'MATRIX_HOMESERVER_URL',
     );
     ctx.addErrorSecret(accessToken);
-    if (!accessToken) throw new Error('MATRIX_ACCESS_TOKEN is not configured');
-    assertServiceOriginPinned(
-      homeserverUrl,
-      pinnedOriginUrl,
-      'Matrix homeserver',
-      'MATRIX_HOMESERVER_URL or channels.extended.configure({ matrixHomeserverUrl })',
-    );
+    if (!accessToken) throw new Error('MATRIX_ACCESS_TOKEN is missing');
+    assertServiceOriginPinned(homeserverUrl, pinnedOriginUrl, 'Matrix homeserver', 'Matrix token', 'MATRIX_HOMESERVER_URL');
     const txnId = `gv_${randomUUID().replace(/-/g, '')}`;
     const resp = await executePinnedServiceRequest({
       method: 'PUT',
@@ -621,8 +622,7 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
       fetchImpl: ctx.fetchImpl,
       dnsLookupFn: ctx.dnsLookupFn,
     });
-    await resp.body?.cancel().catch(() => {});
-    return resp.ok ? { delivered: true } : { delivered: false, error: `Matrix API HTTP ${resp.status}` };
+    return resultOf('Matrix', resp);
   }
 
   if (ctx.kind === 'teams') {
@@ -668,10 +668,9 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
         });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Teams redirect rejected (HTTP ${resp.status})`);
+      throw new Error(movedText('Teams', resp.status));
     }
-    await resp.body?.cancel().catch(() => {});
-    return resp.ok ? { delivered: true } : { delivered: false, error: `Teams API HTTP ${resp.status}` };
+    return resultOf('Teams', resp);
   }
 
   if (ctx.kind === 'mattermost') {
@@ -684,13 +683,8 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
         'MATTERMOST_SERVER_URL',
       );
       ctx.addErrorSecret(token);
-      if (!token) throw new Error('MATTERMOST_TOKEN is not configured');
-      assertServiceOriginPinned(
-        parsed.baseUrl,
-        pinnedOriginUrl,
-        'Mattermost server',
-        'MATTERMOST_SERVER_URL or channels.extended.configure({ mattermostServerUrl })',
-      );
+      if (!token) throw new Error('MATTERMOST_TOKEN is missing');
+      assertServiceOriginPinned(parsed.baseUrl, pinnedOriginUrl, 'Mattermost server', 'Mattermost token', 'MATTERMOST_SERVER_URL');
       const resp = await executePinnedServiceRequest({
         method: 'POST',
         baseUrl: parsed.baseUrl,
@@ -704,8 +698,7 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
         fetchImpl: ctx.fetchImpl,
         dnsLookupFn: ctx.dnsLookupFn,
       });
-      await resp.body?.cancel().catch(() => {});
-      return resp.ok ? { delivered: true } : { delivered: false, error: `Mattermost API HTTP ${resp.status}` };
+      return resultOf('Mattermost', resp);
     }
     const parsedUrl = assertSafePublicHttpsUrl(parsed.webhookUrl);
     const dest = ctx.fetchImpl === fetch || ctx.dnsLookupFn
@@ -728,10 +721,9 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
         });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Mattermost webhook redirect rejected (HTTP ${resp.status})`);
+      throw new Error(movedText('Mattermost', resp.status));
     }
-    await resp.body?.cancel().catch(() => {});
-    return resp.ok ? { delivered: true } : { delivered: false, error: `Mattermost webhook HTTP ${resp.status}` };
+    return resultOf('Mattermost', resp);
   }
 
   // IRC over TLS with strict CRLF injection rejection, host/port credential pinning & SSRF/DNS pinning across all resolved addresses
@@ -745,16 +737,10 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
   ctx.addErrorSecret(password);
   if (password !== undefined) {
     assertNoIrcControlChars(password, 'password');
-    if (!pinnedIrcOriginUrl) {
-      throw new Error(
-        'Refusing to send IRC_PASSWORD to unpinned IRC server: configure IRC_SERVER_URL or channels.extended.configure({ ircServerUrl }) first',
-      );
-    }
+    if (!pinnedIrcOriginUrl) throw serverMissing('IRC password', 'IRC_SERVER_URL');
     const pinnedIrc = parsePinnedIrcServerOrigin(pinnedIrcOriginUrl);
     if (parsedIrc.host !== pinnedIrc.host || parsedIrc.port !== pinnedIrc.port) {
-      throw new Error(
-        `Refusing to send IRC_PASSWORD to mismatched IRC server "ircs://${parsedIrc.host}:${parsedIrc.port}" (pinned server is "${pinnedIrc.canonicalOrigin}")`,
-      );
+      throw otherServer('IRC password', pinnedIrc.canonicalOrigin, `ircs://${parsedIrc.host}:${parsedIrc.port}`);
     }
   }
   const privmsgFrame = formatIrcPrivmsgFrame(parsedIrc.channel, ctx.text);
@@ -772,7 +758,7 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
     : { url: new URL(`https://${parsedIrc.host}:${parsedIrc.port}/`), addresses: [bareIrcHost] as readonly string[] };
   const addresses = resolved.addresses.length > 0 ? resolved.addresses : [bareIrcHost];
   const transport = ctx.ircTransport ?? defaultIrcTlsTransport;
-  let lastResult: ExtendedSendResult = { delivered: false, error: 'IRC TLS connection failed' };
+  let lastResult: ExtendedSendResult = { delivered: false, error: `${IRC} could not be reached` };
   for (const resolvedAddress of addresses) {
     const res = await transport({
       host: parsedIrc.host,

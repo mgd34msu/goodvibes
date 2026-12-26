@@ -6,6 +6,7 @@ export * from './ranking.ts';
 export * from './model-options.ts';
 export * from './connections.ts';
 export * from './channels.ts';
+export * from './purchases.ts';
 export * from './plugin-log.ts';
 export * from './program-accounts.ts';
 export * from './program-models.ts';
@@ -19,6 +20,7 @@ export * from './conversation-list.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
 export * from './mail-file.ts';
+export * from './mail-writing.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
 

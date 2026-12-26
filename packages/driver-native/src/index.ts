@@ -13,7 +13,7 @@ import {
 import { concludedAnswer, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
-import { type DnsLookupFn } from '@goodvibes/sandbox';
+import { NoAnswerError, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   getToolJsonSchema,
   type CoreToolDefinition,
@@ -2074,6 +2074,11 @@ export class NativeAgentDriver implements AgentDriver {
                       }
                       const redactedErr = new Error(safePrimaryMsg);
                       redactedErr.name = effectivePrimaryErr.name;
+                      if (effectivePrimaryErr instanceof NoAnswerError) {
+                        // The address in its sentence may be one kept as a secret.
+                        const { code } = effectivePrimaryErr;
+                        Object.assign(redactedErr, { code }, 'retryable' in effectivePrimaryErr ? { retryable: effectivePrimaryErr.retryable } : {});
+                      }
                       throw redactedErr;
                     }
                   }

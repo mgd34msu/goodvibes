@@ -842,7 +842,11 @@ async function fetchViaImap(config: ImapMailbox & {
       const readText = async (part: ImapPart): Promise<WrittenText | undefined> => {
         // The beginning of a mail that is only one text came with its headers.
         if (part === mail) return structure || isText ? readWhole(part, 'TEXT', start, FIRST_TEXT_BYTES) : { text: decodeMimeBody(start, encoding, charset) };
-        if (sectionFetchDisabled || io!.isClosed()) return undefined;
+        if (sectionFetchDisabled) return undefined;
+        // The server stopped sending or the connection broke off. The mails read so far are kept, and the next sync
+        // goes on with this one; as the very first it is kept without this text, so that it cannot hold up the others.
+        const notSent: WrittenText = { text: '', missing: 'refused' };
+        if (io!.isClosed()) return notSent;
         sectionFetchIdx += 1;
         const tag = `A4P${sectionFetchIdx}`;
         const asked = part.size > FIRST_TEXT_BYTES ? NEXT_TEXT_BYTES : FIRST_TEXT_BYTES;
@@ -854,12 +858,13 @@ async function fetchViaImap(config: ImapMailbox & {
           const piece = isOk ? readSectionPiece(chunks, part.section) : undefined;
           return piece && await readWhole(part, part.section, piece.bytes, asked);
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          // The connection broke off, which the next sync makes up for.
-          if (config.signal?.aborted || /closed unexpectedly|timed out|aborted/i.test(message)) throw err;
+          if (config.signal?.aborted) throw err;
           // An answer beyond the limits ends the connection; the other mails are kept with what came for them.
-          if (io!.isClosed() || /exceeded (?:size|max|buffer) limit|exceeds max buffer limit/i.test(message)) sectionFetchDisabled = true;
-          return undefined;
+          if (isImapBufferLimitError(err)) {
+            sectionFetchDisabled = true;
+            return undefined;
+          }
+          return io!.isClosed() ? notSent : undefined;
         }
       };
       const content = await readMailContent(mail, readText);

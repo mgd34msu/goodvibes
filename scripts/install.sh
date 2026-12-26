@@ -182,37 +182,85 @@ EOF
   if [ -f "${INSTALL_DIR}/goodvibes" ]; then
     OLD_VERSION="$("${INSTALL_DIR}/goodvibes" --version </dev/null 2>/dev/null | version_in || true)"
   fi
+  # An installation or update that was cut off, and was not finished by a start of the service since: what it has kept is
+  # the version it came from.
+  NOTE="${INSTALL_DIR}/.goodvibes-update.json"
+  UNFINISHED="$(noted from)"
+  if [ "$UNFINISHED" = "$(noted to)" ]; then
+    UNFINISHED=""
+  fi
+  LEFT_BEHIND="$(noted work | grep '^\.goodvibes-update-stage\.' || true)"
+  OLD_VERSION="${UNFINISHED:-$OLD_VERSION}"
   if [ "$OLD_VERSION" = "$NEW_VERSION" ]; then
     OLD_VERSION=""
   fi
 
-  for bin_name in goodvibes goodvibes-agent goodvibes-daemon; do
-    live="${INSTALL_DIR}/${bin_name}"
-    if [ -n "$OLD_VERSION" ] && [ -f "$live" ]; then
-      # A second name for the same file, so that the program is never missing.
-      rm -f "${live}.previous"
-      ln "$live" "${live}.previous" 2>/dev/null || cp -p "$live" "${live}.previous"
-      printf '%s\n' "$OLD_VERSION" > "${live}.previous.version"
-      chmod 0600 "${live}.previous.version"
-    fi
-  done
-  for bin_name in goodvibes goodvibes-agent goodvibes-daemon; do
-    mv -f "${STAGE_DIR}/${bin_name}" "${INSTALL_DIR}/${bin_name}"
-  done
-  for folder in web-dist sdk; do
-    if [ -d "${STAGE_DIR}/${folder}" ]; then
-      live="${INSTALL_DIR}/${folder}"
-      if [ -e "$live" ] || [ -L "$live" ]; then
-        if [ -n "$OLD_VERSION" ]; then
-          rm -rf "${live}.previous"
-          mv "$live" "${live}.previous"
-        else
-          mv "$live" "${WORK_DIR}/${folder}.old"
+  # From here on things only get other names, which takes a moment. The note says what is to be done: after a power cut the
+  # next start of the service finishes it (apps/daemon/src/program-places.ts).
+  trap '' HUP INT TERM
+  trap 'put_kept_back; rm -rf "$WORK_DIR"' EXIT
+  printf '{"from":"%s","to":"%s","at":%s000,"work":"%s"}\n' "${OLD_VERSION:-$NEW_VERSION}" "$NEW_VERSION" "$(date +%s)" "${WORK_DIR##*/}" > "${WORK_DIR}/note"
+  if [ -n "$OLD_VERSION" ] && [ -z "$UNFINISHED" ]; then
+    mkdir "${WORK_DIR}/before"
+    for name in goodvibes-daemon goodvibes goodvibes-agent web-dist sdk; do
+      for kept in "${name}.previous" "${name}.previous.version"; do
+        if [ -e "${INSTALL_DIR}/${kept}" ] || [ -L "${INSTALL_DIR}/${kept}" ]; then
+          mv "${INSTALL_DIR}/${kept}" "${WORK_DIR}/before/${kept}"
         fi
-      fi
-      mv "${STAGE_DIR}/${folder}" "$live"
+      done
+    done
+  fi
+  # What was unpacked has to be on the disk before it is used.
+  sync
+  mv -f "${WORK_DIR}/note" "$NOTE"
+  trap 'echo "GoodVibes ${NEW_VERSION} is only partly installed. Run the installer again." >&2' EXIT
+  if [ -n "$UNFINISHED" ] && [ -d "${INSTALL_DIR}/${LEFT_BEHIND}/before" ]; then
+    mv "${INSTALL_DIR}/${LEFT_BEHIND}/before" "${WORK_DIR}/before"
+  fi
+  # The program of the service first: if the power is cut now, it is the one that goes on.
+  for name in goodvibes-daemon goodvibes goodvibes-agent web-dist sdk; do
+    live="${INSTALL_DIR}/${name}"
+    if [ ! -e "${STAGE_DIR}/${name}" ]; then
+      continue
     fi
+    if [ -n "$OLD_VERSION" ] && [ ! -e "${live}.previous" ] && [ -f "$live" ]; then
+      # A second name for the same file, so that the program is never missing.
+      ln "$live" "${live}.previous" 2>/dev/null || {
+        cp -p "$live" "${WORK_DIR}/${name}"
+        sync
+        mv "${WORK_DIR}/${name}" "${live}.previous"
+      }
+    elif [ -d "$live" ] || [ -L "$live" ]; then
+      if [ -n "$OLD_VERSION" ] && [ ! -e "${live}.previous" ]; then
+        mv "$live" "${live}.previous"
+      else
+        mv "$live" "${WORK_DIR}/${name}"
+      fi
+    fi
+    mv -f "${STAGE_DIR}/${name}" "$live"
   done
+  if [ -n "$OLD_VERSION" ]; then
+    for name in goodvibes-daemon goodvibes goodvibes-agent; do
+      if [ -f "${INSTALL_DIR}/${name}.previous" ]; then
+        printf '%s\n' "$OLD_VERSION" > "${INSTALL_DIR}/${name}.previous.version"
+        chmod 0600 "${INSTALL_DIR}/${name}.previous.version"
+      fi
+    done
+  elif [ -n "$UNFINISHED" ]; then
+    # Back at the version that the cut-off update came from: the one before that is kept again.
+    for name in goodvibes-daemon goodvibes goodvibes-agent web-dist sdk; do
+      rm -rf "${INSTALL_DIR:?}/${name}.previous" "${INSTALL_DIR:?}/${name}.previous.version"
+    done
+    put_kept_back
+  fi
+  sync
+  rm -f "$NOTE"
+  if [ -n "$LEFT_BEHIND" ]; then
+    rm -rf "${INSTALL_DIR:?}/${LEFT_BEHIND}"
+  fi
+  trap 'rm -rf "$WORK_DIR"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
 
   for bin_name in goodvibes goodvibes-agent goodvibes-daemon; do
     tmp_link="${BIN_DIR}/${bin_name}.link.$$"
@@ -262,6 +310,25 @@ fetch() {
 
 free_kb() {
   df -Pk "$WORK_DIR" | awk 'NR == 2 { print $4 }'
+}
+
+# Puts back what was kept of the version before the one that is there.
+put_kept_back() {
+  for name in goodvibes-daemon goodvibes goodvibes-agent web-dist sdk; do
+    # The version of a program comes first: the program says whether it is still to be done.
+    for kept in "${name}.previous.version" "${name}.previous"; do
+      if [ -e "${WORK_DIR}/before/${kept}" ]; then
+        mv "${WORK_DIR}/before/${kept}" "${INSTALL_DIR}/${kept}"
+      fi
+    done
+  done
+}
+
+# What the note of an installation that was cut off says: a version, or the name of its work folder.
+noted() {
+  if [ -f "$NOTE" ]; then
+    sed -n "s/.*\"$1\":\"\([0-9A-Za-z._+-]*\)\".*/\1/p" "$NOTE"
+  fi
 }
 
 # `goodvibes 4.5.0` and the like.

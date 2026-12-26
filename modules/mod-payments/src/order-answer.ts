@@ -1,6 +1,7 @@
 import type { CheckoutBrowserEngine } from './fill-card.ts';
 import {
   extractMonetaryMinorValues,
+  formatMinorUnits,
   hasForeignCurrencyAmount,
   hasUnparseableMonetaryToken,
   stripInvisibleFormatChars,
@@ -16,9 +17,16 @@ export interface OrderAnswerTiming {
 
 export const ORDER_ANSWER_TIMING: OrderAnswerTiming = { settleMs: 3_000, maxMs: 20_000 };
 
+/** What became of an order, as the agent and the list of purchases say it. */
+export const ORDER_OUTCOMES = {
+  confirmed: 'The shop confirmed the order.',
+  failed: 'The shop did not take the payment.',
+  verification_required: 'The bank wants the user to confirm the payment.',
+  unclear: 'The shop\'s answer does not show whether it took the order.',
+} as const;
+
 export interface OrderReading {
   readonly status: 'confirmed' | 'failed' | 'verification_required';
-  readonly reason: string;
   /** Only an order number says so, which a page may show before the order is through. */
   readonly byOrderNumber?: boolean | undefined;
 }
@@ -53,19 +61,41 @@ export function readOrderAnswer(title: string, text: string): OrderReading | nul
     && !hasActiveVerificationChallenge
     && /thank\s+you\s+for\s+your\s+order|order\s+confirmed|your\s+order\s+(?:is|has\s+been)\s+(?:confirmed|placed|received)|receipt\s+emailed|purchase\s+complete/.test(combined);
   // A page that thanks for the order and also speaks of a failed payment shows neither for certain.
-  if (hasStrongConfirmation) return hasActivePaymentFailure ? null : { status: 'confirmed', reason: 'Order confirmation detected on merchant page.' };
-  if (hasActiveVerificationChallenge) {
-    return { status: 'verification_required', reason: 'Bank/3DS or verification challenge detected.' };
-  }
-  if (hasActivePaymentFailure) return { status: 'failed', reason: 'Merchant reported payment failure or decline.' };
+  if (hasStrongConfirmation) return hasActivePaymentFailure ? null : { status: 'confirmed' };
+  if (hasActiveVerificationChallenge) return { status: 'verification_required' };
+  if (hasActivePaymentFailure) return { status: 'failed' };
   const hasOrderRefConfirmation =
     !hasNegatedConfirmation
     && !hasFailureOrVerifyTitle
     && /order\s*(?:#|number)\s*[:#]?\s*[a-z0-9-]{2,}/.test(combined);
-  if (hasOrderRefConfirmation) {
-    return { status: 'confirmed', reason: 'Order confirmation detected on merchant page.', byOrderNumber: true };
+  return hasOrderRefConfirmation ? { status: 'confirmed', byOrderNumber: true } : null;
+}
+
+export const showsAmount = (text: string, amount: MinorUnits, currency: string): boolean =>
+  extractMonetaryMinorValues(stripInvisibleFormatChars(text), currency).includes(amount);
+
+// A list of orders says so in its address or its heading; other pages of a shop speak of orders as well.
+const ORDERS_PATH_RE = /order|purchase|bestell|commande|pedido|compra|ordin[ei]|acquist/i;
+const ORDERS_HEADING_RE = /\b(?:your|my|recent|past|previous|all|no)\s+(?:orders|purchases)\b|\b(?:order|purchase)\s+history\b|\b(?:meine|ihre|deine)\s+bestellungen\b|\b(?:mes|vos)\s+commandes\b|\b(?:mis|tus)\s+(?:pedidos|compras)\b|\bi\s+(?:miei|tuoi)\s+ordini\b/i;
+const SIGN_IN_RE = /\b(?:sign|log)[\s-]?in\b|\bpassword\b|\banmelden\b|\bpasswort\b|\bmot de passe\b|\bcontraseña\b/i;
+
+export interface OrderListReading {
+  readonly isMissing: boolean;
+  readonly reason: string;
+}
+
+export const ORDER_IS_MISSING: OrderListReading = { isMissing: true, reason: 'The order is not in the shop\'s list of orders.' };
+
+/** Reads by its wording whether the shop's list of orders lacks an order of this total, and if not, why. */
+export function readOrderList(page: { readonly url: string; readonly title: string; readonly text: string }, total: MinorUnits, currency: string): OrderListReading {
+  const shown = `${page.title}\n${page.text}`;
+  if (/\bloading\b|\bplease\s+wait\b|\bone\s+moment\b/i.test(shown)) return { isMissing: false, reason: 'The page is still loading.' };
+  if (SIGN_IN_RE.test(shown)) return { isMissing: false, reason: 'The page asks to sign in.' };
+  if (!page.text.trim() || !(ORDERS_PATH_RE.test(URL.parse(page.url)?.pathname ?? '') || ORDERS_HEADING_RE.test(shown))) {
+    return { isMissing: false, reason: 'The page does not show the shop\'s list of orders.' };
   }
-  return null;
+  if (showsAmount(shown, total, currency)) return { isMissing: false, reason: `The page shows ${formatMinorUnits(total, currency)}, so the order may be there.` };
+  return ORDER_IS_MISSING;
 }
 
 const STILL_WORKING_RE =

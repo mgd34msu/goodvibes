@@ -605,6 +605,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
+  readonly onMailsChanged?: (() => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
@@ -1265,6 +1266,7 @@ export function createDefaultOptInCatalog(deps: {
           },
         } : {}),
         onAccounts: deps.onEmailAccounts,
+        onMailsChanged: deps.onMailsChanged,
       }));
     }),
     entry('mod-calendar', async () => {

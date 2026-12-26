@@ -582,10 +582,12 @@ export function populateOptInCatalog(deps: {
       sink,
       live,
       channelReplies,
+      cutOffWork: daemonCtx.cutOffWork,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
+      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }); },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -1043,6 +1045,9 @@ export function populateOptInCatalog(deps: {
       return mailNotices.arrived(notice);
     },
     onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onMailsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;

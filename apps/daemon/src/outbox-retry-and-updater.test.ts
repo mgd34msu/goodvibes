@@ -1022,9 +1022,9 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
         },
         beforeTargetSwap: (targetPath) => {
           swappedOrder.push(targetPath);
-          // Fail AFTER `goodvibes` and `goodvibes-agent` have already been swapped!
-          if (targetPath === daemonPath) {
-            throw new Error('simulated EIO mid-swap on goodvibes-daemon');
+          // Fail AFTER `goodvibes-daemon` and `goodvibes` have already been swapped!
+          if (targetPath === agentPath) {
+            throw new Error('simulated EIO mid-swap on goodvibes-agent');
           }
         },
         fetchImpl: async (input) => {
@@ -1048,7 +1048,7 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
       expect(restartCalled).toBe(false);
       expect(updater.getStatus().paused).toBe(false);
       // Confirm 2 earlier targets really ran before failure triggered rollback
-      expect(swappedOrder).toEqual([cliPath, agentPath, daemonPath]);
+      expect(swappedOrder).toEqual([daemonPath, cliPath, agentPath]);
 
       // ALL 3 live binaries + web-dist MUST remain intact at v4.0.0
       expect(readFileSync(cliPath, 'utf8')).toBe('cli-v4.0.0');

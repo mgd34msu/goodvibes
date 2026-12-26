@@ -18,7 +18,6 @@ import {
   compileSafeRegex,
   ContainmentUnavailableError,
   endCommand,
-  explained,
   fetchSafePublicText,
   hasOsContainmentBackend,
   pinnedHttpRequestAnyAddress,
@@ -1977,7 +1976,7 @@ export function createBuiltinCoreTools(options?: {
       try {
         res = await fetchSafePublicText(input.url, { signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn, isOpenEnded: true });
       } catch (err) {
-        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer within ${(input.timeoutMs ?? 0) / 1000} s` };
+        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer from ${new URL(input.url).origin} within ${(input.timeoutMs ?? 0) / 1000} s.` };
         throw err;
       }
       const origin = new URL(res.finalUrl).origin;
@@ -2061,21 +2060,21 @@ export function createBuiltinCoreTools(options?: {
         const effectiveSignal = init.signal ?? searchSignal;
         const dest: ResolvedDestination = !useRealSearchTransport && !dnsLookupFn
           ? { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] }
-          : await explained(rawUrl, () => resolveSafePublicDestination(rawUrl, dnsLookupFn, { requireHttps: true }));
-        const resp = await explained(rawUrl, () => useRealSearchTransport
-          ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+          : await resolveSafePublicDestination(rawUrl, dnsLookupFn, { requireHttps: true });
+        const resp = useRealSearchTransport
+          ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
               method: init.method ?? 'GET',
               headers: init.headers,
               ...(init.body !== undefined ? { body: init.body } : {}),
               signal: effectiveSignal,
             })
-          : fetchImpl(dest.url.toString(), {
+          : await fetchImpl(dest.url.toString(), {
               method: init.method ?? 'GET',
               redirect: 'error',
               headers: init.headers,
               ...(init.body !== undefined ? { body: init.body } : {}),
               signal: effectiveSignal,
-            }));
+            });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
           throw new Error(`Search endpoint refused HTTP redirect (${resp.status})`);
@@ -2203,17 +2202,17 @@ export function createBuiltinCoreTools(options?: {
         endpointUrl.searchParams.set('q', input.query);
         endpointUrl.searchParams.set('format', 'json');
         ctx.exposure?.record(ctx.sessionId, 'web-search', parsedBase.origin);
-        const resp = await explained(endpointUrl, () => useRealSearchTransport
-          ? pinnedHttpRequestAnyAddress(endpointUrl, searxDest.addresses, {
+        const resp = useRealSearchTransport
+          ? await pinnedHttpRequestAnyAddress(endpointUrl, searxDest.addresses, {
               method: 'GET',
               headers: { accept: 'application/json' },
               signal: searchSignal,
             })
-          : fetchImpl(endpointUrl.toString(), {
+          : await fetchImpl(endpointUrl.toString(), {
               redirect: 'error',
               headers: { accept: 'application/json' },
               signal: searchSignal,
-            }));
+            });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
           return { ok: false, output: '', error: `SearXNG search refused HTTP redirect (${resp.status})` };

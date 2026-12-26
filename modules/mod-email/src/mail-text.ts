@@ -3,17 +3,19 @@ export const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 
 /** Why a text is not all there. */
 export type MissingText = 'too-long' | 'no-time' | 'refused';
+/** In the note of every text that another try can still bring. */
+export const SAYS_MISSING = ' is missing: the mail server ';
 const MISSING_TEXT_NOTE: Readonly<Record<MissingText, string>> = {
-  'too-long': 'is not shown: of a mail up to 4 MB of text are kept.',
-  'no-time': 'is missing: the mail server was too slow to send it.',
-  refused: 'is missing: the mail server did not send it.',
+  'too-long': ' is not shown: of a mail up to 4 MB of text are kept.',
+  'no-time': `${SAYS_MISSING}was too slow to send it.`,
+  refused: `${SAYS_MISSING}did not send it.`,
 };
 
 /** A text that is not all there says so at its end. */
 export function noteMissing(text: string, missing: MissingText | undefined): string {
   if (!missing) return text;
   const why = MISSING_TEXT_NOTE[missing];
-  return text.trim() ? `${text.trimEnd()}\n\n[The rest of this text ${why}]` : `[A text in this mail ${why}]`;
+  return text.trim() ? `${text.trimEnd()}\n\n[The rest of this text${why}]` : `[A text in this mail${why}]`;
 }
 
 /** The first 4 MB of a text, cut between two characters. */

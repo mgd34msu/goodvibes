@@ -1,7 +1,8 @@
 /** Where the files of received mails go on this computer: into the Downloads folder, or to the desktop's own app for them. */
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 
 /** What a file system takes as one name, with some room for a number. */
@@ -41,14 +42,27 @@ export async function saveToDownloads(name: string, bytes: Uint8Array): Promise<
   }
 }
 
-let openedDir: string | undefined;
-
-/** Put a file where the desktop's app can open it, and only this user, and return its path. */
-export async function writeToOpen(id: string, name: string, bytes: Uint8Array): Promise<string> {
-  openedDir ??= mkdtempSync(join(tmpdir(), 'goodvibes-files-'));
-  const folder = join(openedDir, id.replace(/\W/g, '_'));
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const path = join(folder, fileName(name));
-  await writeFile(path, bytes, { mode: 0o600 });
+/**
+ * Where a file lies for the desktop's app, and only for this user. It is put there the first time and stays, with what
+ * the user has changed in it since.
+ */
+export async function placeToOpen(
+  dataDir: string,
+  file: { readonly id: string; readonly filename: string },
+  read: () => Promise<Uint8Array>,
+): Promise<string> {
+  const folder = join(dataDir, 'opened-files', file.id.replace(/\W/g, '_'));
+  const path = join(folder, fileName(file.filename));
+  if (existsSync(path)) return path;
+  const bytes = await read();
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  // Under another name until it is whole
+  const arriving = join(folder, `${randomUUID()}.part`);
+  try {
+    await writeFile(arriving, bytes, { mode: 0o600, flag: 'wx' });
+    if (!existsSync(path)) renameSync(arriving, path);
+  } finally {
+    await rm(arriving, { force: true });
+  }
   return path;
 }

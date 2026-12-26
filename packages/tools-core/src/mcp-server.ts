@@ -81,6 +81,8 @@ export interface McpResourceTemplate {
 
 export interface OperatorMcpServerOptions {
   readonly tools: ToolRegistry;
+  /** Settles once `tools` has those that take a while to come up after a start. */
+  readonly whenToolsAreThere?: ((signal?: AbortSignal) => Promise<void>) | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
@@ -510,6 +512,7 @@ export class OperatorMcpServer {
     }
 
     if (method === 'tools/list') {
+      await this.options.whenToolsAreThere?.(ctx?.signal);
       const tools = this.options.tools.list().map(toolForModels).map((t) => ({
         name: t.name,
         description: t.description,
@@ -528,7 +531,12 @@ export class OperatorMcpServer {
       const resolvedReadOnlyRoots = wsResolution.readOnlyWorkspaceRoots;
       const resolvedProjectId = wsResolution.projectId;
       const rec = (params && typeof params === 'object' ? params : {}) as { name?: unknown; arguments?: unknown };
-      const toolName = typeof rec.name === 'string' ? ownToolName(rec.name, this.options.tools.list().map((t) => t.name)) : '';
+      const nameInRegistry = (): string => (typeof rec.name === 'string' ? ownToolName(rec.name, this.options.tools.list().map((t) => t.name)) : '');
+      let toolName = nameInRegistry();
+      if (toolName && !this.options.tools.get(toolName)) {
+        await this.options.whenToolsAreThere?.(ctx?.signal);
+        toolName = nameInRegistry();
+      }
       const tool = toolName ? this.options.tools.get(toolName) : undefined;
       if (!tool) {
         return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Unknown tool: ${toolName}`);

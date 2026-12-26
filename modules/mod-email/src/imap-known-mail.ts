@@ -32,8 +32,19 @@ export interface KnownMail {
 interface Connection {
   /** Send a command and return the tag its answer ends with. */
   readonly send: (command: string) => string;
+  /** `status`: `OK done`, `NO not now`. */
   readonly answerTo: (tag: string) => Promise<{ readonly isOk: boolean; readonly status: string; readonly chunks: readonly ImapResponseChunk[] }>;
   readonly end: () => void;
+}
+
+/** The mail server answered that it does not send something; the message is its reason. */
+class NotSentError extends Error {}
+
+/** What became of mails that were looked for. One that is in neither list is gone. */
+interface LookedFor<M, T> {
+  readonly found: ReadonlyMap<M, T>;
+  /** The mails the server could not say anything about, or did not send, with its reason. */
+  readonly refused: ReadonlyMap<M, string>;
 }
 
 async function signIn(mailbox: ImapMailbox): Promise<Connection> {
@@ -59,8 +70,8 @@ async function signIn(mailbox: ImapMailbox): Promise<Connection> {
     },
     answerTo: async (tag) => {
       const chunks = await io.readImapChunksUntilTag(tag);
-      const status = redactKnownValues(chunks[chunks.length - 1]?.line ?? '', [pass]);
-      return { isOk: /^\S+\s+OK\b/i.test(status), status, chunks };
+      const status = redactKnownValues(chunks[chunks.length - 1]?.line ?? '', [pass]).replace(/^\S+\s+/, '');
+      return { isOk: /^OK\b/i.test(status), status, chunks };
     },
     end: () => {
       if (!io.isClosed()) {
@@ -99,26 +110,39 @@ function otherMailboxes(listLines: readonly string[]): string[] {
 
 /**
  * Find mails and `read` each of them: in the inbox by its number, else by its Message-ID, in the other mailboxes too.
- * `read` returns nothing for a number the open mailbox does not have. A mail that is gone is missing from the answer.
+ * `read` returns nothing for a number the open mailbox does not have.
  */
 async function readKnownMails<M extends KnownMail, T>(
   mailbox: ImapMailbox,
   mails: readonly M[],
   read: (connection: Connection, uid: number, mail: M) => Promise<T | undefined>,
-): Promise<Map<M, T>> {
+): Promise<LookedFor<M, T>> {
   const found = new Map<M, T>();
+  const refused = new Map<M, string>();
   const connection = await signIn(mailbox);
   const ask = (command: string): ReturnType<Connection['answerTo']> => connection.answerTo(connection.send(command));
   const tryRead = async (uid: number, mail: M): Promise<void> => {
-    const answer = found.has(mail) ? undefined : await read(connection, uid, mail);
-    if (answer !== undefined) found.set(mail, answer);
+    if (found.has(mail)) return;
+    try {
+      const answer = await read(connection, uid, mail);
+      if (answer === undefined) return;
+      found.set(mail, answer);
+      refused.delete(mail);
+    } catch (err) {
+      if (!(err instanceof NotSentError)) throw err;
+      refused.set(mail, err.message);
+    }
   };
   const wanted = (): M[] => mails.filter((m) => !found.has(m) && m.messageId !== null && /^[\x20-\x7e]+$/.test(m.messageId));
+  /** Without this answer nobody knows whether the mails are there. */
+  const refuse = (unknown: readonly M[], status: string): void => {
+    for (const mail of unknown) refused.set(mail, status);
+  };
   const searchOpenMailbox = async (): Promise<void> => {
     for (const mail of wanted()) {
-      const { isOk, chunks } = await ask(`UID SEARCH HEADER Message-ID ${quoteImapString(mail.messageId!, 'Message-ID')}`);
-      if (!isOk) continue;
-      for (const { line } of chunks) {
+      const { isOk, status, chunks } = await ask(`UID SEARCH HEADER Message-ID ${quoteImapString(mail.messageId!, 'Message-ID')}`);
+      if (!isOk) refuse([mail], status);
+      else for (const { line } of chunks) {
         for (const uid of /^\*\s+SEARCH\b([\d\s]*)/i.exec(line)?.[1]?.match(/\d+/g) ?? []) await tryRead(Number(uid), mail);
       }
     }
@@ -129,14 +153,19 @@ async function readKnownMails<M extends KnownMail, T>(
       const { uidValidity } = parseImapSelectMetadata(inbox.chunks.map((c) => c.line));
       for (const mail of mails) if (mail.isNumberedBy(uidValidity ?? 0)) await tryRead(mail.uid, mail);
       await searchOpenMailbox();
+    } else {
+      refuse(mails, inbox.status);
     }
-    if (wanted().length === 0) return found;
+    if (wanted().length === 0) return { found, refused };
     const list = await ask('LIST "" "*"');
+    if (!list.isOk) refuse(wanted(), list.status);
     for (const name of otherMailboxes(inlineImapListChunks(list.chunks))) {
-      if ((await ask(`EXAMINE ${quoteImapString(name, 'mailbox')}`)).isOk) await searchOpenMailbox();
+      const { isOk, status } = await ask(`EXAMINE ${quoteImapString(name, 'mailbox')}`);
+      if (isOk) await searchOpenMailbox();
+      else refuse(wanted(), status);
       if (wanted().length === 0) break;
     }
-    return found;
+    return { found, refused };
   } finally {
     connection.end();
   }
@@ -146,9 +175,6 @@ async function readKnownMails<M extends KnownMail, T>(
 const PIECE_BYTES = 200 * 1024;
 /** So many pieces are asked for before the first of them is here; a server far away is then not waited for each time. */
 const PIECES_AHEAD = 4;
-
-/** The mail server answered that it does not send something. */
-class NotSentError extends Error {}
 
 /** A part of a mail; of one that is longer than `enough` bytes at least so many. */
 async function readSection({ send, answerTo }: Connection, uid: number, section: string, enough = Infinity): Promise<Buffer | undefined> {
@@ -162,7 +188,11 @@ async function readSection({ send, answerTo }: Connection, uid: number, section:
   askForNext();
   for (let piece = asked.shift(); piece; piece = asked.shift()) {
     const { isOk, status, chunks } = await answerTo(piece.tag);
-    if (!isOk) throw new NotSentError(`The mail server did not send the file: ${status.replace(/^\S+\s+/, '')}`);
+    if (!isOk) {
+      // The answers to the other pieces would be taken for those of the next mail.
+      for (const { tag } of asked) await answerTo(tag);
+      throw new NotSentError(status);
+    }
     const sent = readSectionPiece(chunks, section);
     if (!sent) return pieces.length === 0 ? undefined : Buffer.concat(pieces);
     // Some servers send all of it, whatever they were asked for
@@ -183,10 +213,12 @@ export async function fetchImapFile(
   mail: KnownMail,
   place: Extract<AttachmentPlace, { in: 'imap' }>,
 ): Promise<Buffer | undefined> {
-  const found = await readKnownMails(mailbox, [mail], async (connection, uid) => {
+  const { found, refused } = await readKnownMails(mailbox, [mail], async (connection, uid) => {
     const raw = await readSection(connection, uid, place.section);
     return raw && decodeTransferEncoding(raw, place.encoding);
   });
+  const reason = refused.get(mail);
+  if (reason !== undefined) throw new Error(`The mail server did not send the file: ${reason}`);
   return found.get(mail);
 }
 
@@ -197,19 +229,22 @@ function wasReadWrong(part: ImapPart): boolean {
 }
 
 /**
- * Stored mails as the mailbox has them now. Those that are gone are missing from the answer. A text is only fetched
- * where the stored one can be wrong: a mail that is a single plain text was always read whole.
+ * Stored mails as the mailbox has them now. Those that are gone are missing from the answer; about a refused one the
+ * server said nothing. A text is only fetched where the stored one can be wrong: a mail that is a single plain text was
+ * read whole, unless it says that something is missing.
  */
-export function readStoredImapMails<M extends KnownMail & { readonly isTextBroken: boolean }>(
+export async function readStoredImapMails<M extends KnownMail & { readonly isTextBroken: boolean }>(
   mailbox: ImapMailbox,
   mails: readonly M[],
-): Promise<Map<M, FoundMail>> {
-  return readKnownMails(mailbox, mails, async (connection, uid, { isTextBroken }) => {
+): Promise<Map<M, FoundMail | 'refused'>> {
+  const { found, refused } = await readKnownMails(mailbox, mails, async (connection, uid, { isTextBroken }): Promise<FoundMail | undefined> => {
     const { send, answerTo } = connection;
     const structureTag = send(`UID FETCH ${uid} (UID BODYSTRUCTURE)`);
     const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT CONTENT-TYPE)]<0.32768>)`);
-    const lines = inlineImapListChunks((await answerTo(structureTag)).chunks);
-    const header = (await answerTo(headerTag)).chunks.find((c) => c.literalBytes && /\bBODY\[HEADER\b/i.test(c.line))?.literalBytes;
+    const answers = [await answerTo(structureTag), await answerTo(headerTag)] as const;
+    for (const { isOk, status } of answers) if (!isOk) throw new NotSentError(status);
+    const lines = inlineImapListChunks(answers[0].chunks);
+    const header = answers[1].chunks.find((c) => c.literalBytes && /\bBODY\[HEADER\b/i.test(c.line))?.literalBytes;
     const at = lines.findIndex((line) => /^\*\s+\d+\s+FETCH\b.*\bBODYSTRUCTURE\b/i.test(line));
     const structure = at === -1 ? undefined : parseImapFetchItems(lines.slice(at, -1).join('')).bodyStructure;
     if (structure === undefined) return undefined;
@@ -236,4 +271,5 @@ export function readStoredImapMails<M extends KnownMail & { readonly isTextBroke
       attachments: attachmentsInImapMail(content),
     };
   });
+  return new Map<M, FoundMail | 'refused'>([...found, ...[...refused.keys()].map((mail) => [mail, 'refused'] as const)]);
 }

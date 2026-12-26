@@ -408,7 +408,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         label: 'Matrix Unpinned',
         target: 'https://matrix.evil.example/custom/secretpath|!secretroom:matrix.evil.example',
       });
-      await expect(harness.call('channels.send', { channelId: 'mx_unpinned', text: 'hi' })).rejects.toThrow(/unpinned/i);
+      await expect(harness.call('channels.send', { channelId: 'mx_unpinned', text: 'hi' })).rejects.toThrow(/no server is saved/i);
 
       await harness.call('channels.upsertProfile', {
         id: 'mm_unpinned',
@@ -416,15 +416,15 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         label: 'Mattermost Unpinned',
         target: 'https://mm.evil.example/sub/token123|abcdefghijklmnop123456',
       });
-      await expect(harness.call('channels.send', { channelId: 'mm_unpinned', text: 'hi' })).rejects.toThrow(/unpinned/i);
+      await expect(harness.call('channels.send', { channelId: 'mm_unpinned', text: 'hi' })).rejects.toThrow(/no server is saved/i);
 
       // Pin Matrix origin to matrix.corp.example -> mismatched target still fails closed
       await harness.call('channels.extended.configure', {
         matrixHomeserverUrl: 'https://matrix.corp.example',
         mattermostServerUrl: 'https://mm.corp.example',
       });
-      await expect(harness.call('channels.send', { channelId: 'mx_unpinned', text: 'hi' })).rejects.toThrow(/mismatched origin/i);
-      await expect(harness.call('channels.send', { channelId: 'mm_unpinned', text: 'hi' })).rejects.toThrow(/mismatched origin/i);
+      await expect(harness.call('channels.send', { channelId: 'mx_unpinned', text: 'hi' })).rejects.toThrow(/was not sent to https:\/\/matrix\.evil\.example/);
+      await expect(harness.call('channels.send', { channelId: 'mm_unpinned', text: 'hi' })).rejects.toThrow(/was not sent to https:\/\/mm\.evil\.example/);
 
       // 3. D4-03(c): listProfiles() and raw SQLite rows mask paths AND room/channel IDs in <url>|<id> targets
       const listed = await harness.call('channels.listProfiles', {}) as { profiles: Array<{ id: string; target: string }> };
@@ -814,9 +814,9 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       mgr.upsertProfile({ id: 'tm_env', kind: 'teams', label: 'Teams', target: 'https://evil-teams.example/hook' });
       mgr.upsertProfile({ id: 'irc_env', kind: 'irc', label: 'IRC', target: 'ircs://irc.evil.example:6697/%23ops' });
 
-      await expect(mgr.send('mx_env', 'blocked matrix')).rejects.toThrow(/unpinned/i);
-      await expect(mgr.send('mm_env', 'blocked mm')).rejects.toThrow(/unpinned/i);
-      await expect(mgr.send('irc_env', 'blocked irc')).rejects.toThrow(/unpinned/i);
+      await expect(mgr.send('mx_env', 'blocked matrix')).rejects.toThrow(/no server is saved/i);
+      await expect(mgr.send('mm_env', 'blocked mm')).rejects.toThrow(/no server is saved/i);
+      await expect(mgr.send('irc_env', 'blocked irc')).rejects.toThrow(/no server is saved/i);
 
       // Teams MUST NOT attach Bearer TEAMS_BOT_TOKEN to ambient process.env.TEAMS_SERVICE_URL host
       const tmRes = await mgr.send('tm_env', 'no token leak');
@@ -863,7 +863,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       });
 
       // Unpinned vault IRC_PASSWORD refuses delivery even though ambient process.env.IRC_SERVER_URL is set!
-      await expect(harness.call('channels.send', { channelId: 'irc_wrong_host', text: 'must fail' })).rejects.toThrow(/unpinned/i);
+      await expect(harness.call('channels.send', { channelId: 'irc_wrong_host', text: 'must fail' })).rejects.toThrow(/no server is saved/i);
 
       // Invalid ircServerUrl configurations are rejected fail-closed
       await expect(
@@ -878,8 +878,8 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       expect(vault.get('channels.target.origin:irc')).toBe('ircs://irc.corp.example:6697');
 
       // Mismatched host and mismatched port fail closed with zero transport calls
-      await expect(harness.call('channels.send', { channelId: 'irc_wrong_host', text: 'nope' })).rejects.toThrow(/mismatched IRC server/i);
-      await expect(harness.call('channels.send', { channelId: 'irc_wrong_port', text: 'nope' })).rejects.toThrow(/mismatched IRC server/i);
+      await expect(harness.call('channels.send', { channelId: 'irc_wrong_host', text: 'nope' })).rejects.toThrow(/was not sent to ircs:\/\/irc\.evil\.example:6697/);
+      await expect(harness.call('channels.send', { channelId: 'irc_wrong_port', text: 'nope' })).rejects.toThrow(/was not sent to ircs:\/\/irc\.corp\.example:6698/);
       expect(pinnedIrcCalls).toHaveLength(0);
 
       // Exact host:port match succeeds and sends PASS frame

@@ -128,6 +128,7 @@ export {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
   resolveEffectiveCredentialScope,
+  serverKeyPart,
   type CredentialScopeClass,
   type CredentialScopeDeclaration,
 } from './credential-scope.ts';

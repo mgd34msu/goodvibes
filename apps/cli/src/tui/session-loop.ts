@@ -75,7 +75,7 @@ import {
   openChangesModal,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
-import { keepMcpModalUpToDate, readMcpServers } from './modal-keys/loaders.ts';
+import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
   openPanelsWorkspaceModal,
@@ -113,6 +113,7 @@ import {
   type OscReplyEvent,
 } from './palette-probe.ts';
 import { openProgramAccounts } from './program-accounts.ts';
+import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
@@ -164,7 +165,7 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadContextUse } from './context-use.ts';
-import { openMailScreen } from './mail-screen.ts';
+import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
@@ -736,8 +737,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           isConnection?: boolean;
           defaultModels?: readonly string[];
         }>;
-      }>('providers.list', {}).catch(() => ({ providers: [] })),
-      tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
+      }>('providers.list', { waitForPlugins: false }).catch(() => ({ providers: [] })),
+      tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null),
       // A host of an older version has none, and through the relay they are not told.
       loadConnections((method, params) => tui.client.call(method, params)).catch(() => undefined),
     ]);
@@ -784,6 +785,28 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const screen = tui.activeWorkspaceModal;
     if (screen?.kind === 'providers') showProgramAccounts(tui, actions, screen);
     return [...own, ...entries, ...knownProgramAccounts(tui)];
+  };
+
+  /** An open list of models or providers follows the plugins that come up, change and go. */
+  const refreshOpenModelList = async (): Promise<void> => {
+    const { hostGen, activeWorkspaceModal: wm } = tui;
+    if (wm?.kind !== 'model' && wm?.kind !== 'providers') return;
+    const ticket = wm.loadTicket;
+    const isPast = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket;
+    if (wm.kind === 'model') {
+      const res = await tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null);
+      if (isPast() || !res?.models?.length) return;
+      const curModel = getActiveSession(tui).model;
+      wm.models = res.models.map((m) => mapRpcModelToEntry(m, curModel));
+      clampModelWorkspaceSelection(wm);
+    } else {
+      const providers = await loadProvidersForModal();
+      if (isPast()) return;
+      const selected = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
+      wm.providers = providers;
+      reconcileProviderSelection(wm, selected);
+    }
+    renderNow();
   };
 
   const openUrlInBrowserBestEffort = (url: string | undefined): void => {
@@ -976,6 +999,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'cluster',
     'work',
     'mail',
+    'purchases',
     'import',
   ]);
 
@@ -1118,6 +1142,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
+    if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
     if (kind === 'settings') {
@@ -1151,7 +1176,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showUsage' }).catch(() => null),
         tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {}).catch(() => null),
         tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
-        tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', {}).catch(() => null),
+        tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
         tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
         Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => {
           const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: option.key }).catch(() => null);
@@ -1588,8 +1613,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       }
       const curModel = getActiveSession(tui).model;
       const [catRes, provListRes] = await Promise.all([
-        tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
-        tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', {}).catch(() => null),
+        tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null),
+        tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
       const providerNames: Record<string, string> = {};
@@ -2257,6 +2282,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
       { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
+      { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Modal', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
@@ -2297,6 +2323,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
+    if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }
@@ -2680,6 +2707,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     closeModal,
     openWorkspaceModal,
     refreshPluginCommands,
+    refreshOpenModelList,
     openShortcutsModal,
     openApprovalDetailModal,
     applyAutonomyLevel,
@@ -2744,6 +2772,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
+    if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui, actions);
+    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');

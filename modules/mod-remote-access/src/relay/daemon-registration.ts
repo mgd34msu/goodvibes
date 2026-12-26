@@ -849,7 +849,8 @@ export class RelayDaemonRegistration {
         for await (const chunk of stream) {
           if (signal.aborted) return;
           if (chunk.byteLength === 0) continue;
-          waiting.push(chunk);
+          // In pieces of one frame each, so that no chunk is too large to be sent
+          for (let at = 0; at < chunk.byteLength; at += fullFrameBytes) waiting.push(chunk.subarray(at, at + fullFrameBytes));
           waitingBytes += chunk.byteLength;
           goOn();
           while (waitingBytes >= fullFrameBytes) {
@@ -918,7 +919,7 @@ export class RelayDaemonRegistration {
             }))),
           };
           encoded = encodeTunnelMessage(effectiveResp);
-        } else if (effectiveResp.kind === 'stream-data' || effectiveResp.kind === 'stream-open') {
+        } else if (effectiveResp.kind === 'stream-open') {
           pipe.inflightControllers.get(effectiveResp.id)?.abort();
           // Clear sendSignal so the terminal stream-close error frame is still delivered
           // instead of being dropped by waitForTurn() observing the self-aborted signal.

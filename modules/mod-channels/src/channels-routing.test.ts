@@ -2736,7 +2736,7 @@ describe('mod-channels', () => {
       } catch (err) {
         httpErr = err instanceof Error ? err.message : String(err);
       }
-      expect(httpErr).toBe('Channel delivery failed: HTTP 500');
+      expect(httpErr).toBe('Channel delivery failed: The webhook has a fault (HTTP 500): upstream err');
       expect(httpErr.match(/Channel delivery failed:/g)?.length).toBe(1);
       expect(mgrHttp.dlq.list()).toHaveLength(1);
       const httpHealth = mgrHttp.health.listAll().find((h) => h.channelId === wh.id);

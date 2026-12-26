@@ -81,6 +81,8 @@ export interface EmailTransportOptions {
   readonly onTriageNotice?: ((notice: InboundTriageNotice) => void) | undefined;
   /** Gets the connected accounts at the start, whenever they change, and when the module ends. */
   readonly onAccounts?: ((accounts: readonly EmailAccountRecord[]) => void) | undefined;
+  /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
+  readonly onMailsChanged?: (() => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
   readonly imapSocketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
@@ -313,7 +315,7 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
 
 export function isImapBufferLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /exceeded (?:max length|size limit|buffer limit)/i.test(msg);
+  return /exceeded (?:max length|size limit|buffer limit)|exceeds max buffer limit/i.test(msg);
 }
 
 export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {

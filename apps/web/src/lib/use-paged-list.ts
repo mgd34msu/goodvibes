@@ -18,11 +18,19 @@ export interface PagedList<T> extends ListPage<T> {
   readonly shownQuery: string;
   readonly hasMore: boolean;
   readonly setQuery: (query: string) => void;
-  /** Searches at once, for a search that is started with a button. Rejects when that fails. */
-  readonly search: (query: string) => Promise<void>;
+  /**
+   * Searches at once, for a search that is started with a button. Rejects when that fails. False when something else was
+   * asked for meanwhile, so that this is not what the list shows.
+   */
+  readonly search: (query: string) => Promise<boolean>;
   readonly loadMore: () => void;
-  /** Reads the list again, as far as it was shown. Rejects when that fails. */
-  readonly reload: () => Promise<void>;
+  /** Reads the list again, as far as it was shown. The answer is that of `search`. */
+  readonly reload: () => Promise<boolean>;
+}
+
+function withoutRepeats<T extends { readonly id: string }>(before: readonly T[], more: readonly T[]): readonly T[] {
+  const known = new Set(before.map((item) => item.id));
+  return [...before, ...more.filter((item) => !known.has(item.id))];
 }
 
 /** A list that the daemon hands out page by page, with a search field that looks through all of it. */
@@ -44,6 +52,9 @@ export function usePagedList<T extends { readonly id: string }>(
   latest.current = { client, readPage, onError };
   // Counts up whenever the list on its way is no longer the one that is wanted
   const generation = useRef(0);
+  /** How many rows are to be shown, which may be more than have come yet. */
+  const rowsWanted = useRef(LIST_PAGE_ROWS);
+  const reloading = useRef<{ gen: number; isAskedAgain: boolean; done: Promise<boolean> }>(undefined);
   const readingMore = useRef(false);
   const typingPause = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -59,47 +70,87 @@ export function usePagedList<T extends { readonly id: string }>(
     return generation.current;
   }, []);
 
-  const readFromStart = useCallback(async (limit: number): Promise<void> => {
+  const readFromStart = useCallback(async (): Promise<boolean> => {
     const gen = dropPending();
     const { client: from, readPage: read } = latest.current;
-    if (!from) return;
+    if (!from) return false;
     const wanted = queryRef.current.trim();
-    const page = await read(from, { query: wanted, limit, offset: 0 });
-    if (gen === generation.current) show({ ...page, query: wanted, read: page.items.length });
+    let next: typeof shown = { items: [], total: 0, query: wanted, read: 0 };
+    do {
+      const limit = Math.min(MAX_ROWS_PER_CALL, rowsWanted.current - next.read);
+      const page = await read(from, { query: wanted, limit, offset: next.read });
+      if (gen !== generation.current) return false;
+      const rowsRead = next.read + page.items.length;
+      next = {
+        items: withoutRepeats(next.items, page.items),
+        total: page.items.length > 0 ? page.total : rowsRead,
+        query: wanted,
+        read: rowsRead,
+      };
+    } while (next.read < Math.min(rowsWanted.current, next.total));
+    show(next);
+    return true;
   }, [dropPending, show]);
 
-  const reload = useCallback(
-    (): Promise<void> => readFromStart(Math.max(LIST_PAGE_ROWS, Math.min(MAX_ROWS_PER_CALL, shownRef.current.read))),
-    [readFromStart],
-  );
+  // The same list is read once at a time, and once more when it was asked for meanwhile
+  const reload = useCallback((): Promise<boolean> => {
+    const running = reloading.current;
+    if (running?.gen === generation.current) {
+      running.isAskedAgain = true;
+      return running.done;
+    }
+    const run = { gen: 0, isAskedAgain: false, done: Promise.resolve(false) };
+    const read = async (): Promise<boolean> => {
+      let isShown: boolean;
+      do {
+        run.isAskedAgain = false;
+        const reading = readFromStart();
+        run.gen = generation.current;
+        isShown = await reading;
+      } while (isShown && run.isAskedAgain);
+      return isShown;
+    };
+    reloading.current = run;
+    run.done = read().finally(() => {
+      if (reloading.current === run) reloading.current = undefined;
+    });
+    return run.done;
+  }, [readFromStart]);
 
-  const search = useCallback((next: string): Promise<void> => {
+  const search = useCallback((next: string): Promise<boolean> => {
+    rowsWanted.current = LIST_PAGE_ROWS;
     queryRef.current = next;
     setQueryText(next);
-    return readFromStart(LIST_PAGE_ROWS);
+    return readFromStart();
   }, [readFromStart]);
 
   const setQuery = useCallback((next: string): void => {
     dropPending();
+    rowsWanted.current = LIST_PAGE_ROWS;
     queryRef.current = next;
     setQueryText(next);
     typingPause.current = setTimeout(() => {
-      readFromStart(LIST_PAGE_ROWS).catch((err: unknown) => latest.current.onError(err));
+      readFromStart().catch((err: unknown) => latest.current.onError(err));
     }, TYPING_PAUSE_MS);
   }, [dropPending, readFromStart]);
 
   const loadMore = useCallback((): void => {
     const { client: from, readPage: read, onError: report } = latest.current;
     const before = shownRef.current;
-    if (!from || readingMore.current || before.read >= before.total) return;
+    if (!from || readingMore.current || before.read >= before.total || before.query !== queryRef.current.trim()) return;
+    rowsWanted.current = before.read + LIST_PAGE_ROWS;
+    const running = reloading.current;
+    if (running?.gen === generation.current) {
+      running.isAskedAgain = true;
+      return;
+    }
     const gen = generation.current;
     readingMore.current = true;
     read(from, { query: before.query, limit: LIST_PAGE_ROWS, offset: before.read }).then((page) => {
       if (gen !== generation.current) return;
-      const known = new Set(before.items.map((item) => item.id));
       const rowsRead = before.read + page.items.length;
       show({
-        items: [...before.items, ...page.items.filter((item) => !known.has(item.id))],
+        items: withoutRepeats(before.items, page.items),
         total: page.items.length > 0 ? page.total : rowsRead,
         query: before.query,
         read: rowsRead,
@@ -113,6 +164,7 @@ export function usePagedList<T extends { readonly id: string }>(
 
   useEffect(() => () => {
     dropPending();
+    rowsWanted.current = LIST_PAGE_ROWS;
     queryRef.current = '';
     setQueryText('');
     show({ items: [], total: 0, query: '', read: 0 });

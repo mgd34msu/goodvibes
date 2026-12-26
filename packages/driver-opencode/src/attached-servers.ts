@@ -62,7 +62,8 @@ class AttachedServer {
     const { authorization } = server.headers;
     this.settling = Promise.withResolvers();
     const over = new AbortController();
-    const socket = new WebSocket(url, authorization ? { headers: { authorization } } : {});
+    // Bun's sockets take headers. The type is that of a browser's, which do not.
+    const socket: WebSocket = Reflect.construct(WebSocket, [url, authorization ? { headers: { authorization } } : {}]);
     this.socket = socket;
     socket.onmessage = ({ data }: MessageEvent<unknown>) => {
       if (typeof data === 'string') void this.answer(socket, data, over.signal);

@@ -89,7 +89,8 @@ import type {
 } from './modals.ts';
 import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
-import type { MailScreen } from './modals/mail.ts';
+import type { Mail, MailScreen } from './modals/mail.ts';
+import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
@@ -101,6 +102,7 @@ import {
 import type { ChannelScreen } from './channel-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
+import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
@@ -130,6 +132,7 @@ export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
   | ConnectionScreen
   | ChannelScreen
+  | PurchaseScreen
   | ContractChangeScreen
   | {
       readonly kind: 'context';
@@ -365,6 +368,7 @@ export type ActiveWorkspaceModal =
     }
   | (MailScreen & {
       readonly kind: 'mail';
+      mails: PagedRows<Mail>;
       /** Goes up when something on it changes, which draws it again. */
       change: number;
       /** New mail is being fetched from the accounts. */
@@ -696,6 +700,7 @@ export interface TuiSessionActions {
   readonly closeModal: (picked: PickerItem | null) => void;
   readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
   readonly refreshPluginCommands?: (() => Promise<void>) | undefined;
+  readonly refreshOpenModelList?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;

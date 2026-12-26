@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
 import { redactKnownValues } from '@goodvibes/redaction';
+import { NoAnswerError } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 
 /**
@@ -192,6 +193,9 @@ export function extractErrorCodeFromBody(body: string): string | undefined {
   return undefined;
 }
 
+/** How a connection failed when trying again may help. */
+const WORTH_ANOTHER_TRY: ReadonlySet<string> = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND']);
+
 export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure {
   const message = err instanceof Error ? err.message : String(err);
   const statusCode = err instanceof ProviderHttpError
@@ -247,10 +251,10 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
   if (statusCode === undefined && err instanceof Error && err.name === 'TimeoutError') {
     return { category: 'timeout', retryable: true, message };
   }
-  if (
-    statusCode === undefined
-    && /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network|stream closed prematurely/i.test(message)
-  ) {
+  const isNetwork = err instanceof NoAnswerError
+    ? WORTH_ANOTHER_TRY.has(err.code)
+    : /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network|stream closed prematurely/i.test(message);
+  if (statusCode === undefined && isNetwork) {
     return { category: 'network', retryable: true, message };
   }
   return { category: 'unknown', statusCode, retryable: false, message };
@@ -337,7 +341,11 @@ export async function withRetry<T>(
       return await operation(attempt);
     } catch (err) {
       lastError = err;
-      if (attempt >= maxRetries) throw err;
+      if (attempt >= maxRetries) {
+        // The kernel would otherwise start the whole reply over, and with it every one of these tries.
+        if (attempt > 0 && err instanceof NoAnswerError) Object.assign(err, { retryable: false });
+        throw err;
+      }
       if (options.signal?.aborted) throw err;
       if (options.canRetry && !options.canRetry()) throw err;
 

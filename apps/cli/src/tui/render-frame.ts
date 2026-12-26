@@ -281,7 +281,7 @@ function computeWorkspaceModalCacheKey(
     case 'plugins':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
     case 'panels':
-      return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel ? keyOf(wm.renderedPanel) : 0}|${wm.statusNotice ?? ''}`;
     case 'hosts':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}:${h.label}:${h.url}:${h.tokenRef ?? ''}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}`;
     case 'mail':
@@ -687,6 +687,9 @@ function buildWorkspaceModalLayerUncached(
       loading: wm.loading,
       ...(wm.error ? { error: wm.error } : {}),
       scrollOffset: wm.scrollOffset,
+      onReach: (reach) => {
+        wm.reach = reach;
+      },
       selectedActionIndex: wm.selectedActionIndex,
       ...(wm.activeTabId ? { activeTabId: wm.activeTabId } : {}),
       formEditing: wm.formEditing,

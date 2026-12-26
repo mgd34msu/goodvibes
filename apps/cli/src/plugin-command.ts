@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { panelWithRows, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import {
@@ -37,7 +38,6 @@ import {
   type PluginPanelMetric,
   type PluginPanelProgress,
   type PluginPanelTab,
-  type PluginPanelTable,
 } from '@goodvibes/tools-core';
 import {
   buildPluginPackage,
@@ -226,7 +226,7 @@ export interface RenderedPluginPanelData {
     readonly sections?: readonly RenderedPluginPanelSection[] | undefined;
     readonly actions?: readonly RenderedPluginPanelAction[] | undefined;
     readonly metrics?: readonly PluginPanelMetric[] | undefined;
-    readonly table?: PluginPanelTable | undefined;
+    readonly table?: PanelTablePart | undefined;
     readonly markdown?: string | undefined;
     readonly progress?: readonly PluginPanelProgress[] | undefined;
     readonly form?: PluginPanelForm | undefined;
@@ -272,6 +272,19 @@ export function formatPluginPanelList(
     `${commandPrefix} <page> shows one, ${commandPrefix} <page> <action> does one of its actions.`,
     '',
   ].join('\n');
+}
+
+/** The panel with every row of its table. */
+async function renderWholePanel(
+  rpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>,
+  params: { readonly panelId: string; readonly width: number; readonly height: number },
+): Promise<RenderedPluginPanelData> {
+  for (;;) {
+    const panel = await rpc<RenderedPluginPanelData>('plugins.renderPanel', params);
+    const whole = await panelWithRows(panel, Infinity, (request) => rpc<PanelRowsAnswer>('plugins.panelRows', { ...request }));
+    // Without it, the plugin was loaded again in between
+    if (whole) return whole;
+  }
 }
 
 export function formatRenderedPluginPanel(
@@ -689,11 +702,7 @@ export async function handlePluginSubcommand(input: {
 
     if (!actionId) {
       try {
-        const rendered = await runDaemonSession((rpc) => rpc<RenderedPluginPanelData>('plugins.renderPanel', {
-          panelId,
-          width,
-          height,
-        }));
+        const rendered = await runDaemonSession((rpc) => renderWholePanel(rpc, { panelId, width, height }));
         emit({ ok: true, ...rendered }, formatRenderedPluginPanel(rendered, 'goodvibes plugin panel'));
         return 0;
       } catch (err) {
@@ -716,11 +725,7 @@ export async function handlePluginSubcommand(input: {
         });
         let panelRes: RenderedPluginPanelData | undefined;
         try {
-          panelRes = await rpc<RenderedPluginPanelData>('plugins.renderPanel', {
-            panelId,
-            width,
-            height,
-          });
+          panelRes = await renderWholePanel(rpc, { panelId, width, height });
         } catch {
           // Panel may have been unregistered or closed by the action itself
         }

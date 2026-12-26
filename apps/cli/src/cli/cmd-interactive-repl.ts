@@ -93,7 +93,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { withMentionedFiles } from '../mentioned-files.ts';
+import { findFilesHere, withMentionedFiles, type FilePage } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
@@ -676,11 +676,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const queuedAccessibleLines: Array<{ readonly line: string; readonly askedThen?: string | null | undefined }> = [];
     let processingAccessibleLine = false;
 
+    // The whole list, not a first part of it: what is printed here isn't added to later.
+    const listFiles = (query: string): Promise<FilePage> =>
+      findFilesHere(activeClient, folderHereOf(state.activeSessionId), { query, limit: 25, wait: true }, new AbortController().signal);
     const completer = createInlineLineCompleter({
-      getCwd: () => folderHereOf(state.activeSessionId),
+      ...(parsed.sshTarget ? {} : { findFiles: listFiles }),
       commands,
       slashMap,
-      sshActive: Boolean(parsed.sshTarget),
       getApprovals: () => activeClient.getState().approvals,
     });
 

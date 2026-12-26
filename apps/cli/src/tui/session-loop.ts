@@ -1587,7 +1587,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Bookmarks',
           description: 'The replies and pieces of code you saved: find, copy or remove them.',
           kind: 'action',
-          value: String(tui.bookmarks.list().length),
+          value: tui.bookmarks.problem() === undefined ? String(tui.bookmarks.list().length) : "Can't be read",
         },
         {
           id: 'open:mail',
@@ -3417,6 +3417,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
+    const problems = [tui.foldStore.problem(), ...tui.keybindings.problems()].flatMap((problem) => problem ? [sanitizeDisplayText(problem)] : []);
+    if (problems.length > 0) appendTextToTranscript(tui, problems.join('\n'), true);
     renderNow();
     void forgetDeletedSessions(tui);
 

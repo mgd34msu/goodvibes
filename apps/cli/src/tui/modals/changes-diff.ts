@@ -25,7 +25,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { diffRows, maxDiffScroll } from './diff-pane.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { failedNotice, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 3. Two-Column Changes / Diff Review Modal
@@ -390,6 +390,8 @@ export function filterBookmarks(items: readonly BookmarkRecord[], query: string)
 
 export function buildBookmarksModal(input: {
   readonly items: readonly BookmarkRecord[];
+  /** Said when they can't be read. */
+  readonly problem?: string | undefined;
   readonly query: string;
   readonly selectedIndex: number;
   readonly cols: number;
@@ -421,6 +423,11 @@ export function buildBookmarksModal(input: {
         hitId: `bookmark:${idx}`,
         of: b.key,
       }));
+  if (input.problem !== undefined) {
+    const p = inset(frame.canvas, frame.l, bodyTop, frame.r - frame.l + 1, Math.max(3, frame.bottom - bodyTop + 1));
+    insetLines(frame.canvas, p, p.l, p.top, [noticeLine(failedNotice(input.problem), tokens)]);
+    return finishModal(frame);
+  }
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (twoCol) {

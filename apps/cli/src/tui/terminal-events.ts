@@ -215,17 +215,28 @@ function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyI
 function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
   const named = (blk: PaintedWorkTreeBlock): string =>
     (blk.table ? 'the whole table' : blk.code ? 'all of the code' : `"${blk.rawContent.split('\n')[0] ?? ''}"`);
+  /** A full disk, for example, is said and ends nothing. */
+  const onDisk = (what: string, write: () => void): void => {
+    try {
+      write();
+    } catch (err) {
+      actions.setTransientStatus(`${what} could not be saved: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
   if (action.bookmarkBlock) {
     const blk = action.bookmarkBlock;
-    const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
-    if (res.bookmarked) withBlockText(tui, blk, (text) => { tui.bookmarks.saveToFile(text, 'txt', blk.id); });
-    actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
+    onDisk('The bookmark', () => {
+      const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
+      actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
+      if (!res.bookmarked) return;
+      withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', blk.id); }));
+    });
   } else if (action.saveBlock) {
     const blk = action.saveBlock;
-    withBlockText(tui, blk, (text) => {
+    withBlockText(tui, blk, (text) => onDisk('It', () => {
       const outPath = tui.bookmarks.saveToFile(text, blk.table ? 'md' : 'txt');
       actions.setTransientStatus(`Saved ${named(blk)} to ${outPath}`);
-    });
+    }));
   } else if (action.copyBlock) {
     const blk = action.copyBlock;
     withBlockText(tui, blk, (text) => {

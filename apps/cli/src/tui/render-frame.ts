@@ -212,7 +212,7 @@ function computeWorkspaceModalCacheKey(
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();
-      return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}|${s.bookmarks.problem() ?? ''}`;
     }
     case 'mcp':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
@@ -377,6 +377,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       items: s.bookmarks.list(),
+      problem: s.bookmarks.problem(),
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       isLight,

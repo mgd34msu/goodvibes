@@ -660,10 +660,14 @@ export function handleBookmarksModalKey(
         actions.renderNow();
         return;
       }
-      tui.bookmarks.remove(item.key);
+      try {
+        tui.bookmarks.remove(item.key);
+        actions.setTransientStatus(`Removed bookmark "${item.label}"`);
+      } catch (err) {
+        actions.setTransientStatus(`"${item.label}" could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       const nextFiltered = filterBookmarks(tui.bookmarks.list(), wm.query);
       wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-      actions.setTransientStatus(`Removed bookmark "${item.label}"`);
       actions.renderNow();
     }
   } else if (ev.name === 'backspace') {

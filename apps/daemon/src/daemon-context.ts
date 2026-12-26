@@ -111,6 +111,7 @@ import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
+import type { SessionWaits } from './session-waits.ts';
 import type { WorkflowCalls } from './workflow-calls.ts';
 
 export interface OptInModuleEntry {
@@ -578,6 +579,7 @@ export interface DaemonContext {
   readonly lentDevices: LentDevices;
   readonly deviceRequests: DeviceRequests;
   readonly workflowCalls: WorkflowCalls;
+  readonly sessionWaits: SessionWaits;
   readonly failedBootModules: Map<string, string>;
   readonly activePreviewTunnels: Set<PreviewTunnelSession>;
   readonly activeRemotePowerIds: Map<string, string>;

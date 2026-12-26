@@ -83,6 +83,7 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, l
       {runs.items.map((r) => {
         const workflow = workflows.find(({ id }) => id === r.workflowId) ?? r.deletedWorkflow;
         const stepName = (id: string): string => workflow?.steps.find((step) => step.id === id)?.name ?? id;
+        const waitsForYou = r.status === 'waiting_approval' || (r.status === 'running' && Boolean(r.pendingApprovals?.length));
         return (
           <div key={r.runId} className="gv-card" data-row={r.runId} style={{ padding: 8, gap: 6, fontSize: 12 }}>
             <div className="gv-row-between">
@@ -90,8 +91,8 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, l
                 <strong>{workflow?.name ?? r.workflowId}</strong>{r.deletedWorkflow && ' (deleted)'} · {new Date(r.startedAt).toLocaleString()}
               </span>
               <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
-                <span className={`gv-pill ${r.status === 'waiting_approval' || r.waitsOn ? 'gv-pill-warn' : ''}`}>
-                  {r.status === 'waiting_approval' ? 'waits for you' : r.status === 'running' && r.waitsOn ? 'waits' : r.status}
+                <span className={`gv-pill ${waitsForYou || r.waitsOn ? 'gv-pill-warn' : ''}`}>
+                  {waitsForYou ? 'waits for you' : r.status === 'running' && r.waitsOn ? 'waits' : r.status}
                 </span>
                 {CAN_BE_CANCELLED.has(r.status) && (
                   <button type="button" className="gv-btn gv-btn-danger" disabled={isBusy} onClick={() => void act('workflows.cancel', { runId: r.runId }, `Cancelled "${workflow?.name ?? r.workflowId}"`)}>

@@ -50,7 +50,9 @@ const KINDS: Readonly<Record<string, string>> = { tool: 'a tool runs', approval:
 const ABOVE_RUNS = 3;
 
 const timeOf = (at: number): string => new Date(at).toLocaleString();
-const wordsOf = ({ status, waitsOn }: WorkflowRun): string => (status === 'running' && waitsOn ? waitsOn : stateWords(status));
+const wordsOf = ({ status, waitsOn, pendingApprovals = [] }: WorkflowRun): string => (
+  status !== 'running' ? stateWords(status) : pendingApprovals.length > 0 ? stateWords('waiting_approval') : waitsOn ?? stateWords(status)
+);
 
 export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   readonly name = 'Workflows';

@@ -20,6 +20,11 @@ export async function changeProgramAccount(call: ProgramRpcCall, program: Progra
   return await call('drivers.accounts.change', { ...programParams(program), change }) as ProgramAccountSettings;
 }
 
+/** What is said once a change is saved. `account` is what the service made of it. */
+export function accountSavedLine({ name, isOn, problem }: ProgramAccountSettings): string {
+  return isOn && problem ? `Saved. ${name} cannot be used. ${problem}` : `Saved. It counts from the next message with ${name}.`;
+}
+
 export async function resetProgramAccount(call: ProgramRpcCall, program: ProgramRef): Promise<void> {
   await call('drivers.accounts.reset', programParams(program));
 }

@@ -30,10 +30,10 @@ const WORK_SIGNAL_KINDS: readonly WorkSignalKind[] = [
 ];
 
 const DEFAULT_CATEGORY_LABELS: Record<WorkSignalKind, { readonly singular: string; readonly plural: string }> = {
-  activeTurns: { singular: 'active turn', plural: 'active turns' },
-  activeRemoteSessions: { singular: 'active remote session', plural: 'active remote sessions' },
-  activeClusterWork: { singular: 'active cluster job', plural: 'active cluster jobs' },
-  activeSchedules: { singular: 'active scheduled run', plural: 'active scheduled runs' },
+  activeTurns: { singular: 'chat at work', plural: 'chats at work' },
+  activeRemoteSessions: { singular: 'device connected', plural: 'devices connected' },
+  activeClusterWork: { singular: 'piece of work for another machine', plural: 'pieces of work for other machines' },
+  activeSchedules: { singular: 'schedule running', plural: 'schedules running' },
 };
 
 function makeCategory(): CategoryState {

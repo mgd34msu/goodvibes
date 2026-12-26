@@ -2716,10 +2716,10 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
   return defineModule({
     manifest: {
       id: 'core-secrets',
-      name: 'Encrypted Secrets Store',
+      name: 'Keys and Passwords',
       version: '4.4.0',
       kind: 'core',
-      description: 'AES-256-GCM encrypted at-rest credential store with scope-registry enforcement',
+      description: 'The keys, tokens and passwords GoodVibes uses, stored encrypted on this computer',
       capabilities: ['secrets.set', 'secrets.list', 'secrets.has', 'secrets.delete'],
     },
     setup(ctx) {

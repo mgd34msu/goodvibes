@@ -29,7 +29,6 @@ import { AcpAgentDriver, type AcpDriverOptions, type AcpSpawnFn } from './index.
  */
 
 export const MAX_ACP_REGISTRY_MANIFEST_BYTES = 2 * 1024 * 1024;
-export const MAX_ACP_REGISTRY_ENTRIES = 256;
 
 const VALID_ACP_AGENT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const UNSAFE_ACP_AGENT_IDS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -126,7 +125,7 @@ export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = O
     binary: 'gemini',
     args: Object.freeze(['--experimental-acp']),
     addDirFlag: '--include-directories',
-    description: 'Google Gemini CLI coding harness running over ACP stdio',
+    description: "Google's coding agent for the terminal",
     homepage: 'https://github.com/google-gemini/gemini-cli',
     source: 'first-party',
     capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: false, usageProbe: true }),
@@ -139,7 +138,7 @@ export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = O
     binary: 'aider',
     args: Object.freeze(['--acp']),
     addDirFlag: '--add-dir',
-    description: 'Aider pair-programming harness running over ACP stdio',
+    description: 'An open-source agent for programming in pairs',
     homepage: 'https://aider.chat',
     source: 'first-party',
     capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: false, usageProbe: true }),
@@ -152,7 +151,7 @@ export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = O
     binary: 'goose',
     args: Object.freeze(['acp']),
     addDirFlag: '--add-dir',
-    description: 'Block Goose autonomous developer agent running over ACP stdio',
+    description: 'An open-source coding agent, begun at Block',
     homepage: 'https://block.github.io/goose',
     source: 'first-party',
     capabilities: Object.freeze({ streaming: true, tools: true, steer: true, rollback: false, usageProbe: true }),
@@ -163,10 +162,16 @@ function asPlainRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+/** Why an agent can't be added. */
+const NO_COMMAND = 'It has no command that starts it.';
+const UNREADABLE = 'It is not written as in such a list.';
+const NAMELESS = 'one without a name';
+const notAllowed = (id: string): string => `The managed policy of this computer (allowedAcpAgents) doesn't allow "${id}".`;
+
 function normalizeAgentId(raw: string): string {
   const normalized = raw.trim().toLowerCase();
   if (!normalized || UNSAFE_ACP_AGENT_IDS.has(normalized) || !VALID_ACP_AGENT_ID_RE.test(normalized)) {
-    throw new AcpHostError('spawn', `Invalid ACP agent ID "${raw}": must match [a-z0-9][a-z0-9._-]{0,63}`);
+    throw new Error(`"${raw}" can't be the short name of an agent. It takes up to 64 small letters, digits, dots, dashes and underscores, and begins with a letter or a digit.`);
   }
   return normalized;
 }
@@ -175,7 +180,7 @@ function validateAddDirFlag(raw: string | false | undefined): string | false | u
   if (raw === undefined || raw === false) return raw;
   const trimmed = raw.trim();
   if (!trimmed || !trimmed.startsWith('-') || /\s|[\x00-\x1f\x7f]/.test(trimmed)) {
-    throw new AcpHostError('spawn', `Invalid ACP addDirFlag "${raw}"`);
+    throw new Error(`Its option for more folders, "${raw}", is none: it begins with a dash and has no spaces.`);
   }
   return trimmed;
 }
@@ -184,13 +189,13 @@ function extractCommandTuple(input: AcpRegistryEntryInput): { readonly binary: s
   if (input.command && input.command.length > 0) {
     const cleaned = input.command.map((tok) => (typeof tok === 'string' ? tok.trim() : '')).filter(Boolean);
     if (cleaned.length === 0 || !cleaned[0]) {
-      throw new AcpHostError('spawn', `ACP agent "${input.id}" command must be non-empty`);
+      throw new Error(NO_COMMAND);
     }
     return { binary: cleaned[0], args: cleaned.slice(1) };
   }
   const bin = typeof input.binary === 'string' ? input.binary.trim() : '';
   if (!bin) {
-    throw new AcpHostError('spawn', `ACP agent "${input.id}" must specify a non-empty binary or command`);
+    throw new Error(NO_COMMAND);
   }
   const args = (input.args ?? []).map((tok) => (typeof tok === 'string' ? tok : '')).filter((tok) => tok.length > 0);
   return { binary: bin, args };
@@ -223,11 +228,11 @@ function packageCommand(distribution: Record<string, unknown>): string[] | undef
 function parseManifestEntry(raw: unknown): AcpRegistryEntryInput | { readonly invalidId: string; readonly reason: string } {
   const rec = asPlainRecord(raw);
   if (!rec) {
-    return { invalidId: '<non-object>', reason: 'Registry entry must be a JSON object' };
+    return { invalidId: NAMELESS, reason: UNREADABLE };
   }
   const rawId = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
   if (!rawId) {
-    return { invalidId: '<missing-id>', reason: 'Registry entry missing string "id"' };
+    return { invalidId: NAMELESS, reason: 'The list gives it no short name ("id").' };
   }
   const displayName = typeof rec['displayName'] === 'string' && rec['displayName'].trim()
     ? rec['displayName'].trim()
@@ -238,7 +243,7 @@ function parseManifestEntry(raw: unknown): AcpRegistryEntryInput | { readonly in
   let command: string[] | undefined;
   if (Array.isArray(rawCommand)) {
     if (!rawCommand.every((item): item is string => typeof item === 'string' && item.trim().length > 0)) {
-      return { invalidId: rawId, reason: 'Registry entry "command" must be a non-empty array of non-empty strings' };
+      return { invalidId: rawId, reason: 'Its "command" is not a list of words.' };
     }
     command = rawCommand.map((item) => item.trim());
   }
@@ -246,7 +251,7 @@ function parseManifestEntry(raw: unknown): AcpRegistryEntryInput | { readonly in
   let args: string[] | undefined;
   if (rec['args'] !== undefined) {
     if (!Array.isArray(rec['args']) || !rec['args'].every((item): item is string => typeof item === 'string')) {
-      return { invalidId: rawId, reason: 'Registry entry "args" must be an array of strings' };
+      return { invalidId: rawId, reason: 'Its "args" are not a list of words.' };
     }
     args = [...rec['args']];
   }
@@ -258,7 +263,7 @@ function parseManifestEntry(raw: unknown): AcpRegistryEntryInput | { readonly in
         invalidId: rawId,
         reason: distribution
           ? 'It is only offered as a download. Install it yourself, then add it by its command.'
-          : 'Registry entry must include "command" or "binary"',
+          : NO_COMMAND,
       };
     }
   }
@@ -309,10 +314,7 @@ export class DynamicAcpRegistry {
     const { binary, args } = extractCommandTuple(input);
     const policy = this.getEffectivePolicy();
     if (!isAcpAgentAllowed(policy, id)) {
-      throw new AcpHostError(
-        'spawn',
-        `ACP agent "${id}" is blocked by ManagedPolicy.allowedAcpAgents`,
-      );
+      throw new Error(notAllowed(id));
     }
     const addDirFlag = validateAddDirFlag(input.addDirFlag);
     const displayName = input.displayName.trim() || id;
@@ -381,7 +383,7 @@ export class DynamicAcpRegistry {
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      throw new AcpHostError('initialize', `ACP registry fetch failed with HTTP ${resp.status}`);
+      throw new Error(`The list could not be loaded. The server answered with HTTP ${resp.status}.`);
     }
     const rawJson = await readBoundedJsonStrict(resp, MAX_ACP_REGISTRY_MANIFEST_BYTES, 'ACP registry manifest');
     const rawEntries: unknown[] = Array.isArray(rawJson)
@@ -389,15 +391,8 @@ export class DynamicAcpRegistry {
       : asPlainRecord(rawJson) && Array.isArray((rawJson as Record<string, unknown>)['agents'])
         ? ((rawJson as Record<string, unknown>)['agents'] as unknown[])
         : (() => {
-            throw new AcpHostError('initialize', 'ACP registry manifest must be a JSON array or { agents: [...] } object');
+            throw new Error('There is no list of agents at this address.');
           })();
-
-    if (rawEntries.length > MAX_ACP_REGISTRY_ENTRIES) {
-      throw new AcpHostError(
-        'initialize',
-        `ACP registry manifest exceeds maximum ${MAX_ACP_REGISTRY_ENTRIES} entries`,
-      );
-    }
 
     const accepted: AcpRegistryAgentDescriptor[] = [];
     const rejected: AcpRegistryRejectedEntry[] = [];
@@ -443,7 +438,7 @@ export class DynamicAcpRegistry {
     }
     const policy = this.getEffectivePolicy();
     if (!isAcpAgentAllowed(policy, entry.id)) {
-      throw new AcpHostError('spawn', `ACP agent "${entry.id}" is blocked by ManagedPolicy.allowedAcpAgents`);
+      throw new AcpHostError('spawn', notAllowed(entry.id));
     }
     const workspaceBinds = partitionWorkspaceBinds(
       launchOpts.cwd,

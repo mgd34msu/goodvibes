@@ -105,6 +105,10 @@ const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
 ]);
 
 /** An empty cursor asks for the first page, like none. */
+const NEVER_RUN_HAS_ITS_OWN = 'The never-run list is changed rule by rule, in Settings under Permissions.';
+const CHAT_HAS_ITS_OWN = 'What is set for a chat is changed in that chat.';
+const keptByGoodVibes = (key: string): string => `GoodVibes keeps ${key} itself, so it can't be changed here.`;
+
 const OutboxPageInputSchema = z.object({
   limit: z.number().int().min(1).max(200).optional(),
   cursor: z.string().regex(/^(?:\d{1,16}\.\d{1,16})?$/).optional(),
@@ -604,7 +608,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'decision.calibration',
     riskClass: 'admin',
-    description: 'Inspect configured System One / Jev decision model target and local calibration status',
+    description: 'Show which decision model is set and what is known about how well it does',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       await reloadCalibrationIfDiskChanged().catch(() => false);
@@ -625,7 +629,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'calibration.reload',
     riskClass: 'admin',
-    description: 'Reload System One / Jev calibration files from disk into the live PolicyGate without restarting the daemon',
+    description: 'Read the calibration files of the decision model again',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       await refreshJudgmentAndCalibration();
@@ -645,7 +649,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'decision.drift',
     riskClass: 'read',
-    description: 'Summarize recent System One decision log entries and owner override rates',
+    description: 'Show how the last decisions of the decision model went and how often you decided otherwise',
     inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
     handler: async (p) => computeDecisionDrift(p?.limit ?? 100),
   });
@@ -783,8 +787,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (live.remoteAccessService) {
         void live.remoteAccessService.dispatchPush({
           deviceId: p.deviceId,
-          title: `Phone command: ${p.command}`,
-          body: `Command ${p.command} dispatched to ${p.deviceId}`,
+          title: 'The agent asks this phone for something',
+          body: 'Open GoodVibes to answer it.',
           data: {
             kind: 'phone.command',
             commandId,
@@ -1039,16 +1043,16 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ key: z.string().min(1) }),
     handler: async (p) => {
       if (p.key === 'permissions.neverRun') {
-        throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
+        throw new Error(NEVER_RUN_HAS_ITS_OWN);
       }
       if (p.key.startsWith('session.overrides.')) {
-        throw new Error('session.overrides.* must be updated via session.setOverrides');
+        throw new Error(CHAT_HAS_ITS_OWN);
       }
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
-        throw new Error('session.ceiling.* is daemon-managed and cannot be deleted directly');
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {
-        throw new Error(`${p.key} is daemon-managed and cannot be deleted directly`);
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (p.key === 'modules.enabled') {
         let remoteAccessDisabled = false;
@@ -1335,7 +1339,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         valueToStore = canonicalMap;
       }
       if (p.key === 'permissions.neverRun') {
-        throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
+        throw new Error(NEVER_RUN_HAS_ITS_OWN);
       }
       if (p.key === 'model.default' || isProgramChoiceKey(p.key)) {
         if (p.value !== null && typeof p.value !== 'string') {
@@ -1398,13 +1402,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'decision.fallbacks[].baseUrl', ONLY_TO_SAVE)));
       }
       if (p.key.startsWith('session.overrides.')) {
-        throw new Error('session.overrides.* must be updated via session.setOverrides');
+        throw new Error(CHAT_HAS_ITS_OWN);
       }
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
-        throw new Error('session.ceiling.* is daemon-managed and cannot be modified directly');
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {
-        throw new Error(`${p.key} is daemon-managed and cannot be modified directly`);
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {
         throw new Error('embeddings.allowInsecureHttpApiKey must be a boolean');

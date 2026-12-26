@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   DriverIdSchema,
+  firstChars,
   GuestAccessRoleSchema,
   PermissionModeSchema,
   type DriverId,
@@ -13,7 +14,7 @@ import {
   type RoomParticipantRole,
   type RoomRecord,
 } from '@goodvibes/contracts';
-import type { ShareLinkRecord, ShareLinkStore } from '@goodvibes/mod-remote-access';
+import type { ShareLinkRecord, ShareLinkRejectReason, ShareLinkStore } from '@goodvibes/mod-remote-access';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -46,6 +47,14 @@ import {
 } from './http/shared.ts';
 
 const SHARE_REDEEM_MAX_BODY_BYTES = 16 * 1024;
+const WHY_NOT_OPENED: Readonly<Record<ShareLinkRejectReason, string>> = {
+  not_found: 'This link leads nowhere. It is not whole, or it is from another computer.',
+  revoked: 'This link no longer works, as it was taken back.',
+  expired: 'This link no longer works, as its time is over.',
+  exhausted: 'This link was opened as often as it allows. Make a new one.',
+  passcode_required: 'This chat was shared with a passcode.',
+  invalid_passcode: 'That passcode is wrong. Try again.',
+};
 const MAX_ROOM_MESSAGES_RETURNED = 500;
 const MENTION_REGEX = /@([a-zA-Z0-9._-]{1,64})/g;
 
@@ -186,7 +195,7 @@ function callerToParticipantIdentity(caller: AuthPrincipal | undefined): {
     return {
       principalId: `guest:${caller.shareId}`,
       kind: 'guest',
-      displayName: `Guest (${caller.shareId.slice(0, 10)})`,
+      displayName: `By link ${firstChars(caller.shareId, 10)}`,
       role: caller.role,
     };
   }
@@ -461,7 +470,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           : 401;
       return withCors(
         Response.json(
-          { ok: false, code: `SHARE_${redeemed.reason.toUpperCase()}`, reason: redeemed.reason, message: `Share link rejected (${redeemed.reason})` },
+          { ok: false, code: `SHARE_${redeemed.reason.toUpperCase()}`, reason: redeemed.reason, message: WHY_NOT_OPENED[redeemed.reason] },
           { status, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
         ),
       );

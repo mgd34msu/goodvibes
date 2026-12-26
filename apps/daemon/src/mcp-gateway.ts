@@ -1056,14 +1056,14 @@ export class McpUpstreamGateway {
       });
       if (!gate.allowed) {
         return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${gate.reason}` }, { status: 403 }),
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `This page may not be shown: ${gate.reason}` }, { status: 403 }),
         );
       }
       if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
         const rewrittenUri = gate.updatedInput['uri'];
         if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim().toLowerCase().startsWith('ui://')) {
           return helpers.withCors(
-            Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Invalid updatedInput uri for MCP App resource' }, { status: 400 }),
+            Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'A hook gave this page an address it can\'t load.' }, { status: 400 }),
           );
         }
         effectiveUri = rewrittenUri.trim();
@@ -1086,7 +1086,7 @@ export class McpUpstreamGateway {
       });
       if (decision.action !== 'allow') {
         return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${decision.reason}` }, { status: 403 }),
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `This page may not be shown: ${decision.reason}` }, { status: 403 }),
         );
       }
     }

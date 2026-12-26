@@ -11,7 +11,7 @@ import {
   matchesModelNeverName,
   shellQuoteArgv,
 } from './product-reach-paths.ts';
-import type { CompiledNeverRunPattern } from './policy-types.ts';
+import { neverRunAtAll, type CompiledNeverRunPattern } from './policy-types.ts';
 import { unquoteShellRuleWord } from './command-expansion.ts';
 
 const INLINE_CODE_TOOLS: ReadonlySet<string> = new Set(['python_ptc', 'repl']);
@@ -602,7 +602,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
               ? /['"][^'"]*[wa+x][^'"]*['"]/.test(modeArg)
               : /O_WRONLY|O_RDWR|O_APPEND|O_TRUNC|O_CREAT/.test(modeArg);
         if (isWriteMode && resolvedPath.kind === 'string' && RAW_BLOCK_DEV_RE.test(resolvedPath.value)) {
-          directNeverRunReasons.add('Blocked by never-run hard safety rail: writing directly to a raw block device.');
+          directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
         }
         continue;
       }
@@ -612,7 +612,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
       ) {
         const resolvedPath = resolveInlineExpr(stripKwargPrefix(rawArgs[0]!).expr, bindings);
         if (resolvedPath.kind === 'string' && RAW_BLOCK_DEV_RE.test(resolvedPath.value)) {
-          directNeverRunReasons.add('Blocked by never-run hard safety rail: writing directly to a raw block device.');
+          directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
         }
         continue;
       }
@@ -762,7 +762,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
     const pathWriteDevRe = /\b(?:Path|PurePath|PosixPath)\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.\s*write_(?:bytes|text)\s*\(/g;
     while ((m = pathWriteDevRe.exec(src)) !== null) {
       if (RAW_BLOCK_DEV_RE.test(m[1]!)) {
-        directNeverRunReasons.add('Blocked by never-run hard safety rail: writing directly to a raw block device.');
+        directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
       }
     }
   }
@@ -770,7 +770,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
   // 6. Check extracted shell commands for remote pipe-to-shell (`curl ... | sh`, `wget ... | bash`)
   for (const cmd of commands) {
     if (cmd.includes('|') && lineHasOrderedMatch(cmd, CURL_WGET_RE, PIPE_SHELL_RE)) {
-      directNeverRunReasons.add('Blocked by never-run hard safety rail: piping remote script directly into shell inside inline code.');
+      directNeverRunReasons.add(neverRunAtAll('code that runs a script straight from the internet'));
     }
   }
 
@@ -797,7 +797,7 @@ export function checkInlineCodeAgainstCustomNeverRun(
   for (const { re, pattern, label } of activeCustomNeverRun) {
     for (const text of forms) {
       if (re.test(text)) {
-        return `Blocked by ${label} (matched inside inline code).`;
+        return `Blocked by ${label}: this code does it.`;
       }
       const ruleTokens = pattern
         .trim()
@@ -814,14 +814,14 @@ export function checkInlineCodeAgainstCustomNeverRun(
         for (let wi = 0; wi < words.length; wi += 1) {
           if (basename(words[wi]!) !== ruleProg) continue;
           if (ruleArgs.length === 0) {
-            return `Blocked by ${label} (matched inside inline code).`;
+            return `Blocked by ${label}: this code does it.`;
           }
           let need = 0;
           for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
             if (words[look] === ruleArgs[need]) need += 1;
           }
           if (need === ruleArgs.length) {
-            return `Blocked by ${label} (matched inside inline code).`;
+            return `Blocked by ${label}: this code does it.`;
           }
         }
       }

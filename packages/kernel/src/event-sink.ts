@@ -588,7 +588,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             ...(a.detail !== null ? { detail: a.detail } : {}),
             ...readApprovalExtra(a.extra_json),
             status: 'denied',
-            decisionReason: 'Interrupted by daemon restart',
+            decisionReason: 'GoodVibes started again before you answered',
             createdAt: a.created_at,
             resolvedAt: now,
           },
@@ -742,7 +742,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ).run(this.runtimeEpoch).changes;
       // Prior-epoch `process_bound` running rows transition to `unknown` so external side effects are never blindly replayed
       const unknown = this.db.query(
-        "UPDATE outbox SET status = 'unknown', last_error = 'Interrupted by daemon restart (outcome unknown)' WHERE status = 'running' AND replay_class != 'replay_safe' AND (owner_epoch IS NULL OR owner_epoch < ?)",
+        "UPDATE outbox SET status = 'unknown', last_error = 'GoodVibes ended in the middle of it, so it is not known whether it went through.' WHERE status = 'running' AND replay_class != 'replay_safe' AND (owner_epoch IS NULL OR owner_epoch < ?)",
       ).run(this.runtimeEpoch).changes;
       return { requeued, unknown };
     })();
@@ -1925,7 +1925,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (this.closed) return false;
     if (resolution === 'abandon') {
       const res = this.db.query(
-        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = 'Abandoned after unknown daemon restart outcome' WHERE id = ? AND status = 'unknown'",
+        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = 'You dropped it without knowing whether it went through.' WHERE id = ? AND status = 'unknown'",
       ).run(id);
       if (res.changes > 0) {
         this.db.query(

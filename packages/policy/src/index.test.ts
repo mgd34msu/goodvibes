@@ -357,7 +357,7 @@ describe('@goodvibes/policy', () => {
       mode: 'jev-decides',
     });
     expect(withheld.action).toBe('ask');
-    expect(withheld.reason).toContain('withheld');
+    expect(withheld.reason).toContain("the decision model wasn't asked");
     expect(portCalls).toBe(0);
   });
 });

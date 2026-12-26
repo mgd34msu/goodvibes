@@ -5851,7 +5851,7 @@ describe('origin and transport security', () => {
 
       const haMismatch = await callRpc(daemon.url, daemon.token, 'ha.states', {});
       expect(haMismatch.ok).toBe(false);
-      expect(haMismatch.message ?? '').toMatch(/vault token requires a pinned URL/i);
+      expect(haMismatch.message ?? '').toMatch(/no address with it/);
 
       const voiceMismatch = await callRpc(daemon.url, daemon.token, 'voice.synthesize', {
         text: 'Hello vault check',

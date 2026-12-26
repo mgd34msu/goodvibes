@@ -322,7 +322,8 @@ export function createBunWebsocketHandler(
         auth.activeDeviceWsEntries.add(deviceWsEntry);
         const remoteSignalId = `ws_${principal.deviceId}_${randomUUID().slice(0, 8)}`;
         ws.data.remotePowerSignalId = remoteSignalId;
-        const remoteReason = `Remote device session: ${principal.deviceId}`;
+        const deviceName = live.remoteAccessService?.getDevice(principal.deviceId)?.name;
+        const remoteReason = `Connected: ${deviceName ?? (peerWs ? 'a linked computer' : 'one of your devices')}`;
         activeRemotePowerIds.set(remoteSignalId, remoteReason);
         if (live.powerManager) {
           void live.powerManager.setWorkSignal({

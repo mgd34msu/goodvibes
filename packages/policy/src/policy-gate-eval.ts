@@ -16,6 +16,7 @@ import { shellQuoteArgv } from './product-reach-paths.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
+  neverRunAtAll,
   SEMANTIC_CACHE_MAX,
   SEMANTIC_CACHE_TTL_MS,
   type CompiledNeverRunPattern,
@@ -152,16 +153,16 @@ function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | 
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { cwd, programs, assignments } of walkedByCwd) {
     if (hasCatastrophicRmInPrograms(programs, cwd, assignments, command) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
-      return 'Blocked by never-run hard safety rail: catastrophic recursive deletion of root or home directory.';
+      return neverRunAtAll('deleting the whole system or your home folder');
     }
     const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
     if (catastrophicSysOp) {
-      return `Blocked by never-run hard safety rail: ${catastrophicSysOp}.`;
+      return neverRunAtAll(catastrophicSysOp);
     }
     for (const candidate of cmdCandidates) {
       const chmodOp = hasCatastrophicChmod(candidate, cwd);
       if (chmodOp) {
-        return `Blocked by never-run hard safety rail: ${chmodOp}.`;
+        return neverRunAtAll(chmodOp);
       }
     }
   }
@@ -192,19 +193,19 @@ function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | 
         hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments, trimmedSub)
         || hasCatastrophicRm(trimmedSub, baseCwd)
       ) {
-        return 'Blocked by never-run hard safety rail: catastrophic recursive deletion of root or home directory.';
+        return neverRunAtAll('deleting the whole system or your home folder');
       }
       const subSysOp = hasCatastrophicSystemOpInPrograms(subWalked.programs, baseCwd, subWalked.assignments);
       if (subSysOp) {
-        return `Blocked by never-run hard safety rail: ${subSysOp}.`;
+        return neverRunAtAll(subSysOp);
       }
       const subChmodOp = hasCatastrophicChmod(trimmedSub, baseCwd);
       if (subChmodOp) {
-        return `Blocked by never-run hard safety rail: ${subChmodOp}.`;
+        return neverRunAtAll(subChmodOp);
       }
       for (const { test, label } of BUILTIN_NEVER_RUN_PATTERNS) {
         if (test(trimmedSub)) {
-          return `Blocked by never-run hard safety rail: ${label}.`;
+          return neverRunAtAll(label);
         }
       }
       return undefined;
@@ -376,7 +377,7 @@ function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | 
   }
   for (const { test, label } of BUILTIN_NEVER_RUN_PATTERNS) {
     if (cmdCandidates.some((c) => test(c))) {
-      return `Blocked by never-run hard safety rail: ${label}.`;
+      return neverRunAtAll(label);
     }
   }
   return undefined;
@@ -421,7 +422,7 @@ function checkOwnNeverRun(
         }
         // Fail closed if the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`)
         if (prog.words.slice(1).some((w) => w.built)) {
-          return `Blocked by ${label}: dynamic argument to "${prog.program}" cannot be verified against owner never-run rule.`;
+          return `Blocked by ${label}: what "${prog.program}" gets here is only known when it runs.`;
         }
       }
       // Word-window matching inside non-shell embedded code snippets (e.g. `subprocess.run(["npm", "publish", "--access=public"])`)
@@ -437,7 +438,7 @@ function checkOwnNeverRun(
             if (words[look] === ruleArgs[need]) need += 1;
           }
           if (need === ruleArgs.length) {
-            return `Blocked by ${label} (matched inside embedded script/code).`;
+            return `Blocked by ${label}: a script or code in this command does it.`;
           }
         }
       }
@@ -449,7 +450,7 @@ function checkOwnNeverRun(
     astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
   }
   if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
-    return `Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules${astUnread ? ` (${astUnread})` : ''}.`;
+    return `Part of this command is only known when it runs${astUnread ? ` (${astUnread})` : ''}, so it can't be checked against your never-run rules.`;
   }
   return undefined;
 }
@@ -472,6 +473,25 @@ function runsLikeMax(modelUnavailableReason: string): PolicyDecision {
     modelUnavailableReason,
   };
 }
+
+const WHAT_IT_DOES: Readonly<Record<RiskClass, string>> = {
+  read: 'it reads something',
+  write: 'it changes something',
+  exec: 'it runs a command or code',
+  network: 'it goes to the internet',
+  admin: 'it changes settings or access',
+};
+
+const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
+  once: '',
+  session: ' for this chat',
+  workspace: ' for this project',
+  always: ' for all projects',
+};
+
+const youSaid = (rule: RememberedRule): string => `You ${rule.action === 'deny' ? 'ruled this out' : 'allowed this'}${WHERE_YOU_SAID_SO[rule.scope]}.`;
+
+const lostForGood = (what: string): string => `What this deletes or overwrites can't be brought back: ${what}.`;
 
 /** The tools of an `--ssh` session, and the one for registered SSH hosts. */
 export const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
@@ -507,7 +527,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (isModelNeverCapability(req.toolName, req.rawInput)) {
     return {
       action: 'deny',
-      reason: `Blocked by MODEL_NEVER policy: "${req.toolName}" requires direct owner action.`,
+      reason: `Only you can do this, not the agent: "${req.toolName}".`,
       decidedBy: 'rule',
     };
   }
@@ -523,7 +543,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     if (result.modelNeverCalls.length > 0) {
       return {
         action: 'deny',
-        reason: `Blocked by MODEL_NEVER policy: "${req.toolName}" inline code invokes "${result.modelNeverCalls[0]}" which requires direct owner action.`,
+        reason: `Only you can do this, not the agent: "${result.modelNeverCalls[0]}", which this code calls.`,
         decidedBy: 'rule',
       };
     }
@@ -533,7 +553,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (req.rawCommandUnverifiable) {
     return {
       action: 'deny',
-      reason: `Blocked unverifiable command input: ${req.rawCommandUnverifiable}`,
+      reason: `It can't be checked what this would do, so it was not run: ${req.rawCommandUnverifiable}`,
       decidedBy: 'rule',
     };
   }
@@ -562,7 +582,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   ) {
     return {
       action: 'deny',
-      reason: `Managed policy (${ctx.managedPolicy.organization}) requires OS sandbox containment for execution; unsandboxed execution is blocked.`,
+      reason: `The managed policy of this computer (${ctx.managedPolicy.organization}) lets commands run only in the sandbox, and this one would run outside it.`,
       decidedBy: 'rule',
     };
   }
@@ -572,7 +592,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     const who = req.turnInputParty.who ? ` (${req.turnInputParty.who})` : '';
     return {
       action: 'deny',
-      reason: `Non-owner session${who} is restricted to read-only operations; blocked ${req.toolName} (${effectiveRiskClass}).`,
+      reason: `This work was not started by you${who}, so it may only read. "${req.toolName}" was not run.`,
       decidedBy: 'rule',
     };
   }
@@ -636,7 +656,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
         if (result.hasDynamicShellExec) {
           return {
             action: 'deny',
-            reason: `Blocked by never-run safety rail: opaque dynamic shell execution inside "${req.toolName}" cannot be verified against owner never-run rules.`,
+            reason: "This code runs a command that is only known when it runs, so it can't be checked against your never-run rules.",
             decidedBy: 'rule',
           };
         }
@@ -650,18 +670,18 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   //     so an explicit `deny` rule is never downgraded into a user-approvable `ask`. YOLO skips the saved ones, but
   //     not the tools turned off for this session (`--disallowed-tools`).
   if (ctx.matchTool(req, 'deny', 'session')) {
-    return { action: 'deny', reason: `The user turned off "${req.toolName}" for this session.`, decidedBy: 'memory' };
+    return { action: 'deny', reason: `"${req.toolName}" is turned off for this chat.`, decidedBy: 'memory' };
   }
   if (req.mode !== 'yolo') {
     const memDeny = ctx.matchKept(req, deletions.paths, 'deny') ?? ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
     if (memDeny) {
-      return { action: 'deny', reason: `Matched remembered ${memDeny.scope} deny rule for ${req.toolName}.`, decidedBy: 'memory' };
+      return { action: 'deny', reason: youSaid(memDeny), decidedBy: 'memory' };
     }
     const packDeny = ctx.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds });
     if (packDeny) {
       return {
         action: 'deny',
-        reason: packDeny.reason || `Blocked by policy pack "${packDeny.packId}" deny rule for ${req.toolName}.`,
+        reason: packDeny.reason || `The policy pack "${packDeny.packId}" does not allow this.`,
         decidedBy: 'rule',
       };
     }
@@ -690,7 +710,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (req.mode !== 'plan' && req.turnInputParty?.party !== 'other') {
     const kept = ctx.matchKept(req, deletions.paths, 'allow');
     if (kept) {
-      return { action: 'allow', reason: `Matched remembered ${kept.scope} decision for ${req.toolName}.`, decidedBy: 'memory' };
+      return { action: 'allow', reason: youSaid(kept), decidedBy: 'memory' };
     }
   }
 
@@ -735,8 +755,8 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     const rule: PolicyDecision = {
       action: mustDeny ? 'deny' : 'ask',
       reason: isNonOwner
-        ? `Non-owner session cannot access GoodVibes internals: ${productReach.reason ?? 'Action reaches GoodVibes state.'}`
-        : `Product-reach guard: ${productReach.reason ?? 'Action reaches GoodVibes internals and requires explicit owner confirmation.'}`,
+        ? `It may reach GoodVibes' own files, and this work was not started by you.${productReach.reason ? ` ${productReach.reason}` : ''}`
+        : `It may reach GoodVibes' own files.${productReach.reason ? ` ${productReach.reason}` : ''}`,
       decidedBy: 'rule',
       reachesProduct: true,
       ...(!mustDeny ? { hardBoundary: true } : {}),
@@ -750,12 +770,12 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     for (const { test, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
       if (plainCandidates.some((c) => test(c))) {
         if (req.mode === 'yolo') {
-          return { action: 'allow', reason: `Allowed in YOLO mode (${label}).`, decidedBy: 'rule' };
+          return { action: 'allow', reason: `Runs at YOLO (${label}).`, decidedBy: 'rule' };
         }
         if (req.mode === 'plan') {
-          return { action: 'deny', reason: `Requires confirmation: ${label}.`, decidedBy: 'rule' };
+          return { action: 'deny', reason: `Not in Plan mode: ${label}.`, decidedBy: 'rule' };
         }
-        const answer = held({ action: 'ask', reason: `Requires confirmation: ${label}.`, decidedBy: 'rule', hardBoundary: true }, label);
+        const answer = held({ action: 'ask', reason: `It can do a lot of harm: ${label}.`, decidedBy: 'rule', hardBoundary: true }, label);
         if (answer) return answer;
       }
     }
@@ -773,7 +793,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     if (req.turnInputParty?.party === 'other') {
       return {
         action: 'deny',
-        reason: 'Non-owner session cannot access sensitive credential or key files.',
+        reason: 'It uses a file that usually holds passwords or keys, and this work was not started by you.',
         decidedBy: 'rule',
       };
     }
@@ -781,13 +801,13 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
       if (req.mode === 'plan') {
         return {
           action: 'deny',
-          reason: 'Accessing a sensitive credential or key file requires approval.',
+          reason: 'Not in Plan mode: it uses a file that usually holds passwords or keys.',
           decidedBy: 'rule',
         };
       }
       const answer = held({
         action: 'ask',
-        reason: 'Accessing a sensitive credential or key file requires approval.',
+        reason: 'It uses a file that usually holds passwords or keys.',
         decidedBy: 'rule',
         hardBoundary: true,
       }, 'it uses a file that usually holds passwords or keys');
@@ -822,13 +842,13 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
       if (req.mode === 'plan') {
         return {
           action: 'deny',
-          reason: `Modifying auto-execution file "${runByItselfTarget}" is blocked in Plan mode.`,
+          reason: `Not in Plan mode: it changes "${runByItselfTarget}", which runs by itself later.`,
           decidedBy: 'rule',
         };
       }
       const answer = held({
         action: 'ask',
-        reason: `Modifying auto-execution file "${runByItselfTarget}" installs code that runs automatically outside the gate; confirm with owner.`,
+        reason: `It changes "${runByItselfTarget}", which runs by itself later without you being asked.`,
         decidedBy: 'rule',
         hardBoundary: true,
       }, `it changes "${runByItselfTarget}", which runs by itself later`);
@@ -847,11 +867,11 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
           if (req.mode === 'plan') {
             return {
               action: 'deny',
-              reason: `Blocked in Plan mode: ${opaqueReason}.`,
+              reason: `Not in Plan mode: ${opaqueReason}.`,
               decidedBy: 'rule',
             };
           }
-          const answer = held({ action: 'ask', reason: `Confirm ${opaqueReason}.`, decidedBy: 'rule', hardBoundary: true }, opaqueReason);
+          const answer = held({ action: 'ask', reason: `It can't be told where this would act: ${opaqueReason}.`, decidedBy: 'rule', hardBoundary: true }, opaqueReason);
           if (answer) return answer;
         }
       }
@@ -868,32 +888,30 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
       if (planPackAsk) {
         return {
           action: 'ask',
-          reason: planPackAsk.reason || `Policy pack "${planPackAsk.packId}" requires confirmation for ${req.toolName}.`,
+          reason: planPackAsk.reason || `The policy pack "${planPackAsk.packId}" has you confirm this.`,
           decidedBy: 'rule',
           hardBoundary: true,
         };
       }
       return {
         action: 'allow',
-        reason: effectiveRiskClass === 'read'
-          ? 'Read-only operation allowed in Plan mode.'
-          : 'Read-only inspection command allowed in Plan mode.',
+        reason: 'It only reads.',
         decidedBy: 'rule',
       };
     }
-    return { action: 'deny', reason: `Tool "${req.toolName}" (${effectiveRiskClass}) is blocked in Plan mode.`, decidedBy: 'rule' };
+    return { action: 'deny', reason: `Not in Plan mode: ${WHAT_IT_DOES[effectiveRiskClass]}.`, decidedBy: 'rule' };
   }
 
   // 3. YOLO mode allows everything that passed hard-deny & product-reach rails.
   if (req.mode === 'yolo') {
-    return { action: 'allow', reason: 'Allowed in YOLO mode.', decidedBy: 'rule' };
+    return { action: 'allow', reason: 'Runs at YOLO.', decidedBy: 'rule' };
   }
 
   // 3b. Deterministic hard-boundary rails hoisted to ALL non-YOLO modes (`just-vibes`, `ask`, `jev-decides`):
   //     security monotonicity requires `ask`/`jev-decides` (and remembered allow rules) to NEVER be looser than `just-vibes`.
   if (effectiveRiskClass === 'admin' && !noticed) {
     const answer = held(
-      { action: 'ask', reason: 'Admin action requires confirmation.', decidedBy: 'rule', hardBoundary: true },
+      { action: 'ask', reason: 'It changes settings or access.', decidedBy: 'rule', hardBoundary: true },
       'it is an administration action',
     );
     if (answer) return answer;
@@ -902,7 +920,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (unrecoverableFileOp) {
     const answer = held({
       action: 'ask',
-      reason: `Confirm ${unrecoverableFileOp} (unrecoverable deletion rail).`,
+      reason: lostForGood(unrecoverableFileOp),
       decidedBy: 'rule',
       hardBoundary: true,
     }, unrecoverableFileOp);
@@ -916,7 +934,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
         if (unrecoverable) {
           const answer = held({
             action: 'ask',
-            reason: `Confirm ${unrecoverable} (unrecoverable deletion rail).`,
+            reason: lostForGood(unrecoverable),
             decidedBy: 'rule',
             hardBoundary: true,
           }, unrecoverable);
@@ -926,7 +944,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
         if (catastrophicSysOp) {
           const answer = held({
             action: 'ask',
-            reason: `Confirm ${catastrophicSysOp}.`,
+            reason: `It can do a lot of harm: ${catastrophicSysOp}.`,
             decidedBy: 'rule',
             hardBoundary: true,
           }, catastrophicSysOp);
@@ -934,13 +952,13 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
         }
         if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
           const detail = walked.tooDeep
-            ? 'command nested too deeply to inspect'
+            ? 'it has too many commands inside each other'
             : walked.scriptTooLarge
-              ? 'referenced script exceeds inspection size limit'
+              ? 'the script it runs is too big'
               : walked.unreadReasons[0]!;
           const answer = held({
             action: 'ask',
-            reason: `Confirm uninspectable command (${detail}).`,
+            reason: `Part of this command could not be read: ${detail}.`,
             decidedBy: 'rule',
             hardBoundary: true,
           }, `part of the command could not be read (${detail})`);
@@ -953,32 +971,32 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   // 3b2. Volatile policy-pack ASK rules enforce explicit confirmation even in Just-Vibes mode.
   const packAsk = ctx.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
   if (packAsk) {
-    const reason = packAsk.reason || `Policy pack "${packAsk.packId}" requires confirmation for ${req.toolName}.`;
+    const reason = packAsk.reason || `The policy pack "${packAsk.packId}" has you confirm this.`;
     const answer = held({ action: 'ask', reason, decidedBy: 'rule', hardBoundary: true }, reason);
     if (answer) return answer;
   }
 
   // 3c. Just-Vibes mode allows remaining workspace actions.
   if (req.mode === 'just-vibes') {
-    return { action: 'allow', reason: 'Workspace action allowed in Just vibes mode.', decidedBy: 'rule' };
+    return { action: 'allow', reason: 'Runs at Max.', decidedBy: 'rule' };
   }
 
   // 4. Read-only tools are always low-risk when not touching sensitive paths.
   if (effectiveRiskClass === 'read' && !noticed) {
-    return { action: 'allow', reason: 'Safe read-only workspace operation.', decidedBy: 'rule' };
+    return { action: 'allow', reason: 'It only reads.', decidedBy: 'rule' };
   }
 
   // 5. Remembered user approval rules (never allow-fast-path when polymorphic rawInput carries a differing secondary command)
   const mem = ctx.matchMemory(req, undefined, { cmdCandidates, candidateCwds });
   if (mem && (mem.action === 'deny' || !hasSecondaryDifferingCommand)) {
-    return { action: mem.action, reason: `Matched remembered ${mem.scope} decision for ${req.toolName}.`, decidedBy: 'memory' };
+    return { action: mem.action, reason: youSaid(mem), decidedBy: 'memory' };
   }
   if (!hasSecondaryDifferingCommand) {
     const packAllow = ctx.matchPolicyPackRules(req, 'allow', { cmdCandidates, candidateCwds });
     if (packAllow) {
       return {
         action: 'allow',
-        reason: packAllow.reason || `Matched trusted policy pack "${packAllow.packId}" allow rule for ${req.toolName}.`,
+        reason: packAllow.reason || `The policy pack "${packAllow.packId}" allows this.`,
         decidedBy: 'rule',
       };
     }
@@ -986,12 +1004,12 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
 
   // 6. Ask mode asks the user directly.
   if (req.mode === 'ask') {
-    return { action: 'ask', reason: `Confirm ${req.toolName} (${effectiveRiskClass}).`, decidedBy: 'rule' };
+    return { action: 'ask', reason: `At Low you confirm this: ${WHAT_IT_DOES[effectiveRiskClass]}.`, decidedBy: 'rule' };
   }
 
   // 7. Jev decides mode: safe read-only shell commands pass fast, otherwise consult semantic JevEvaluator (fail-ask).
   if (effectiveRiskClass === 'exec' && allCommandsReadOnly && !noticed) {
-    return { action: 'allow', reason: 'Read-only inspection command approved by Jev fast-path.', decidedBy: 'rule' };
+    return { action: 'allow', reason: 'It only reads.', decidedBy: 'rule' };
   }
 
   if (ctx.jev) {
@@ -1106,7 +1124,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   // Only for what isn't the owner's work, or where an organisation's limit rules out Max.
   return {
     action: 'ask',
-    reason: `No decision model is set; confirm ${req.toolName} (${effectiveRiskClass}).`,
+    reason: `No decision model is set up, so you confirm this: ${WHAT_IT_DOES[effectiveRiskClass]}.`,
     decidedBy: 'jev',
     hardBoundary: true,
     modelUnavailableReason: 'unconfigured',

@@ -302,7 +302,7 @@ describe('product-reach, never-run, commandPrefix, non-owner & source-screening 
       ];
 
       for (const cmd of catastrophicCommands) {
-        expect(gate.checkNeverRun(cmd, ws), `checkNeverRun must deny: ${cmd}`).toContain('never-run');
+        expect(gate.checkNeverRun(cmd, ws), `checkNeverRun must deny: ${cmd}`).toContain('never run');
         const dec = await gate.evaluate({
           sessionId: 's-yolo-catastrophic',
           workspaceRoot: ws,

@@ -33,7 +33,7 @@ import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, ty
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
 
-import { extendedRoute, isExtendedChannelKind, registerExtendedChannelRpcs, validateExtendedChannelTarget, type ExtendedChannelKind } from './extended-adapters.ts';
+import { extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs,validateExtendedChannelTarget, type ExtendedChannelKind } from './extended-adapters.ts';
 import type { IrcTransportFn } from './irc.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
@@ -248,10 +248,19 @@ function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   return isUrlKey ? EXTERNAL_URL_SECRET_REF_RE.test(value) : UNRESOLVED_SECRET_REF_RE.test(value);
 }
 
+/** A saved token only goes to an address that was saved with it, never to one from the environment. */
+const NO_HOME_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
+
+const notReadFromManager = (key: string): Error => new Error(`${key} points to an entry in a password manager, and that entry could not be read.`);
+
+const CHANNEL_IS_GONE = 'This channel no longer exists.';
+
+const switchedOff = ({ label }: { readonly label: string }): Error => new Error(`The channel "${label}" is switched off.`);
+
 function assertValidTelegramToken(token: string): string {
   const clean = token.trim();
   if (!TELEGRAM_TOKEN_RE.test(clean)) {
-    throw new Error('TELEGRAM_BOT_TOKEN format is invalid (expected <bot_id>:<secret>)');
+    throw new Error('The saved Telegram token is not one. BotFather gives it out as a number, a colon and a long word.');
   }
   return clean;
 }
@@ -357,27 +366,21 @@ function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
 
 function validateChannelTarget(kind: ChannelKind, raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) throw new Error('Channel target cannot be empty');
+  if (!trimmed) throw new Error('Say which channel it is.');
   if (isExtendedChannelKind(kind)) return validateExtendedChannelTarget(kind, trimmed);
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
   if (kind === 'whatsapp') {
-    if (hasScheme) {
-      throw new Error('WhatsApp channel target must be "<phoneNumberId>:<senderPhone|*>", not a URL.');
-    }
-    const parts = trimmed.split(':');
-    if (parts.length !== 2) {
-      throw new Error('WhatsApp channel target must be "<phoneNumberId>:<senderPhone|*>".');
-    }
-    const phoneId = parts[0]!.trim();
-    const sender = parts[1]!.trim();
-    if (!phoneId || !sender) {
-      throw new Error('WhatsApp channel target must specify both non-empty phoneNumberId and sender (or "*").');
+    const parts = hasScheme ? [] : trimmed.split(':');
+    const phoneId = parts[0]?.trim();
+    const sender = parts[1]?.trim();
+    if (parts.length !== 2 || !phoneId || !sender) {
+      throw new Error('Write the ID of your WhatsApp number, a colon and the phone number that may write to it, or * for any number.');
     }
     return `${phoneId}:${sender}`;
   }
   if (kind === 'homeassistant') {
     if (hasScheme) {
-      throw new Error('Home Assistant channel target must be a notify service slug (e.g. "persistent_notification" or "notify.mobile_app"), not a URL.');
+      throw new Error('Write the name of the notification in Home Assistant, such as persistent_notification or notify.mobile_app_my_phone, not an address.');
     }
     return trimmed;
   }
@@ -386,21 +389,21 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     let parsed: URL;
     try {
       parsed = new URL(trimmed);
-    } catch (err) {
-      throw new Error(`Invalid channel URL: ${maskChannelTarget(err instanceof Error ? err.message : String(err))}`);
+    } catch {
+      throw new Error('That is no address. It begins with https://.');
     }
     if (requiresHttpsUrlTarget(kind)) {
       if (parsed.protocol !== 'https:') {
-        throw new Error(`Channel target for "${kind}" must use https:// (got ${parsed.protocol})`);
+        throw new Error('This address has to begin with https://.');
       }
     } else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error(`Channel target must use http:// or https:// (got ${parsed.protocol})`);
+      throw new Error('This address has to begin with https:// or http://.');
     }
     if (parsed.username || parsed.password) {
-      throw new Error('Refused URL with embedded credentials');
+      throw new Error('This address has a name or password in it. Leave them out.');
     }
     if (isRestrictedHost(parsed.hostname)) {
-      throw new Error(`Blocked restricted channel host: ${parsed.hostname}`);
+      throw new Error(`GoodVibes does not send to ${parsed.hostname}: it is on this computer or in its own network.`);
     }
     return parsed.toString();
   }
@@ -538,7 +541,7 @@ export class ChannelManager implements MessageTaker {
         return resolvedRef;
       }
     }
-    throw new Error(`Secret "${key}" is an external secret reference and could not be resolved asynchronously`);
+    throw notReadFromManager(key);
   }
 
   private async lookupVaultSecretAsync(key: string): Promise<string | undefined> {
@@ -575,7 +578,7 @@ export class ChannelManager implements MessageTaker {
     if (!this.options?.vaultSecretResolverAsync && !this.options?.secretResolverAsync) {
       const syncVal = this.lookupSecret(key);
       if (syncVal && isUnresolvedSecretRef(syncVal, URL_SECRET_KEYS.has(key))) {
-        throw new Error(`Secret "${key}" is an external secret reference and could not be resolved asynchronously`);
+        throw notReadFromManager(key);
       }
       return syncVal;
     }
@@ -665,7 +668,7 @@ export class ChannelManager implements MessageTaker {
   }): ChannelProfile {
     const id = input.id !== undefined ? validateChannelId(input.id) : `ch_${randomUUID().slice(0, 10)}`;
     const label = input.label.trim();
-    if (!label) throw new Error('Channel label cannot be empty');
+    if (!label) throw new Error('Give the channel a name.');
     const enabled = input.enabled ?? true;
     let existing: ChannelProfile | undefined;
     let existingTargetUnreadable = false;
@@ -686,8 +689,8 @@ export class ChannelManager implements MessageTaker {
       if (!existing || existingTargetUnreadable) {
         throw new Error(
           rawInputTarget && isMaskedChannelTarget(rawInputTarget)
-            ? 'Refused masked [REDACTED] channel target; provide the full channel target URL or identifier.'
-            : 'Channel target cannot be empty',
+            ? 'The secret part of this address is hidden. Enter the whole address.'
+            : 'Say which channel it is.',
         );
       }
       validatedTarget = existing.kind === input.kind
@@ -867,7 +870,7 @@ export class ChannelManager implements MessageTaker {
     const secretStore = this.options?.secretStore;
     const secretTarget = secretStore?.get(`channels.target.${r.id}`);
     if (secretTarget === undefined && /\[REDACTED(?:_WEBHOOK)?\]/.test(r.target)) {
-      throw new Error(`Encrypted target secret missing for channel "${r.id}"; re-register the channel profile.`);
+      throw new Error(`The secret address of the channel "${r.label}" is no longer saved. Enter it again.`);
     }
     return this.toProfile(r, secretTarget ?? r.target);
   }
@@ -911,7 +914,7 @@ export class ChannelManager implements MessageTaker {
   /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */
   createAccountCode(channelId: string): { readonly channelId: string; readonly code: string } {
     const r = this.readProfileRow(channelId);
-    if (!r) throw new Error(`Unknown channel profile: ${channelId}`);
+    if (!r) throw new Error(CHANNEL_IS_GONE);
     if (!isAccountRequired(r.kind, r.target)) {
       throw new Error(`Channel "${r.label}" needs no code: codes are for Slack and Discord channels, and for WhatsApp channels that accept any number.`);
     }
@@ -1439,8 +1442,8 @@ export class ChannelManager implements MessageTaker {
     readonly fromReview?: true | undefined;
   }): ChannelInboundMessage {
     const profile = this.getRawProfile(input.channelId);
-    if (!profile) throw new Error(`Unknown channel profile: ${input.channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile) throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
 
     const checksAccount = needsKnownAccount(profile.kind, profile.target);
     const code = checksAccount && profile.accountCode && accountCodeIn(input.content) === profile.accountCode
@@ -1527,13 +1530,13 @@ export class ChannelManager implements MessageTaker {
   ): Promise<ChannelInboundMessage[]> {
     if (this.disposed) return [];
     const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile || profile.kind !== 'telegram') throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     const gen = this.telegramPollGen.get(channelId) ?? 0;
     const isCurrent = (): boolean => !this.disposed && (this.telegramPollGen.get(channelId) ?? 0) === gen;
     const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
     if (!isCurrent()) return [];
-    if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is not configured');
+    if (!rawToken) throw noTokenSaved('Telegram', 'TELEGRAM_BOT_TOKEN');
     const token = assertValidTelegramToken(rawToken);
     const botId = this.setTelegramBot(token);
     const { sharing } = this.options ?? {};
@@ -1854,8 +1857,8 @@ export class ChannelManager implements MessageTaker {
         throw new Error('This message was already approved or rejected.');
       }
       const profile = this.getRawProfile(pending.channelId);
-      if (!profile) throw new Error(`Unknown channel profile: ${pending.channelId}`);
-      if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+      if (!profile) throw new Error(CHANNEL_IS_GONE);
+      if (!profile.enabled) throw switchedOff(profile);
     }
     const review = this.delegatedReviews.resolve(id, decision);
     this.onChanged?.();
@@ -1881,7 +1884,7 @@ export class ChannelManager implements MessageTaker {
   ): { readonly review: DelegatedReviewRecord; readonly dispatched?: ChannelInboundMessage | undefined } {
     const waiting = this.waiting.undecided().find((message) => message.id === id);
     const profile = waiting && this.getRawProfile(waiting.record.channelId);
-    if (decision === 'approved' && profile?.enabled === false) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (decision === 'approved' && profile?.enabled === false) throw switchedOff(profile);
     const waitingId = this.waiting.decide(id, decision === 'approved');
     if (!waiting || waitingId === undefined) throw new Error('This message was already approved or rejected.');
     this.onChanged?.();
@@ -1904,8 +1907,8 @@ export class ChannelManager implements MessageTaker {
   ): void {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile || profile.kind !== 'telegram') throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     this.stopTelegramPolling(channelId, { persistStopped: false });
     this.persistListenerSettings(channelId, {
       allowedSenderIds: opts?.allowedSenderIds,
@@ -2052,8 +2055,8 @@ export class ChannelManager implements MessageTaker {
     options?: { readonly resolvedAppSecret?: string | undefined },
   ): ChannelInboundMessage[] {
     const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'whatsapp') throw new Error(`Unknown whatsapp channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile || profile.kind !== 'whatsapp') throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     const appSecret =
       options?.resolvedAppSecret?.trim()
       || this.lookupSecret('WHATSAPP_APP_SECRET')
@@ -2085,8 +2088,8 @@ export class ChannelManager implements MessageTaker {
     options?: { readonly resolvedAppSecret?: string | undefined },
   ): Promise<ChannelInboundMessage[]> {
     const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'whatsapp') throw new Error(`Unknown whatsapp channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile || profile.kind !== 'whatsapp') throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     let appSecret = options?.resolvedAppSecret?.trim();
     if (appSecret) {
       if (isUnresolvedSecretRef(appSecret)) {
@@ -2150,10 +2153,10 @@ export class ChannelManager implements MessageTaker {
   ): Promise<void> {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'slack') throw new Error(`Unknown slack channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile || profile.kind !== 'slack') throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     if (/^https?:\/\//i.test(profile.target)) {
-      throw new Error(`Slack channel "${channelId}" target must be a Slack channel ID (not a webhook URL) for Socket Mode`);
+      throw new Error(`"${profile.label}" is saved with a webhook address, which can only send. To read what is written there, enter the ID of the Slack channel instead.`);
     }
     const maybeToken = this.resolveSecretSyncOrAsync('SLACK_APP_TOKEN');
     let appToken: string | undefined;
@@ -2165,11 +2168,11 @@ export class ChannelManager implements MessageTaker {
       if (this.disposed || this.slackStartGen.get(channelId) !== gen) return;
     } else {
       appToken = maybeToken;
-      if (!appToken) throw new Error('SLACK_APP_TOKEN is not configured');
+      if (!appToken) throw noTokenSaved('the Slack app', 'SLACK_APP_TOKEN');
       this.stopSlackSocketMode(channelId, { persistStopped: false });
       gen = this.bumpStartGen(this.slackStartGen, channelId);
     }
-    if (!appToken) throw new Error('SLACK_APP_TOKEN is not configured');
+    if (!appToken) throw noTokenSaved('the Slack app', 'SLACK_APP_TOKEN');
     // Saved before the client starts, so the first message already meets it.
     this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     const missed = this.watchForMissed(profile, sessionId?.trim() || undefined);
@@ -2254,10 +2257,10 @@ export class ChannelManager implements MessageTaker {
   ): Promise<void> {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'discord') throw new Error(`Unknown discord channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile || profile.kind !== 'discord') throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     if (/^https?:\/\//i.test(profile.target) || !/^\d{1,32}$/.test(profile.target.trim())) {
-      throw new Error(`Discord channel "${channelId}" target must be a numeric Discord channel ID (not a webhook URL) for Gateway mode`);
+      throw new Error(`To read what is written in "${profile.label}", enter the ID of the Discord channel, which is a long number. A webhook address can only send.`);
     }
     const maybeToken = this.resolveSecretSyncOrAsync('DISCORD_BOT_TOKEN');
     let botToken: string | undefined;
@@ -2269,11 +2272,11 @@ export class ChannelManager implements MessageTaker {
       if (this.disposed || this.discordStartGen.get(channelId) !== gen) return;
     } else {
       botToken = maybeToken;
-      if (!botToken) throw new Error('DISCORD_BOT_TOKEN is not configured');
+      if (!botToken) throw noTokenSaved('Discord', 'DISCORD_BOT_TOKEN');
       this.stopDiscordGateway(channelId, { persistStopped: false });
       gen = this.bumpStartGen(this.discordStartGen, channelId);
     }
-    if (!botToken) throw new Error('DISCORD_BOT_TOKEN is not configured');
+    if (!botToken) throw noTokenSaved('Discord', 'DISCORD_BOT_TOKEN');
     this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     const missed = this.watchForMissed(profile, sessionId || undefined);
     const gw = new DiscordGatewayClient({
@@ -2367,10 +2370,10 @@ export class ChannelManager implements MessageTaker {
       configuredServerUrl = this.lookupEnvSecret('NTFY_SERVER_URL');
     }
     if (token && isUnresolvedSecretRef(token)) {
-      throw new Error('Secret "NTFY_ACCESS_TOKEN" is an external secret reference and could not be resolved asynchronously');
+      throw notReadFromManager('NTFY_ACCESS_TOKEN');
     }
     if (configuredServerUrl && isUnresolvedSecretRef(configuredServerUrl, true)) {
-      throw new Error('Secret "NTFY_SERVER_URL" is an external secret reference and could not be resolved asynchronously');
+      throw notReadFromManager('NTFY_SERVER_URL');
     }
     return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl);
   }
@@ -2453,8 +2456,8 @@ export class ChannelManager implements MessageTaker {
   async startNtfySubscriber(channelId: string, sessionId?: string): Promise<void> {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'ntfy') throw new Error(`Unknown ntfy channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile || profile.kind !== 'ntfy') throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     this.stopNtfySubscriber(channelId, { persistStopped: false });
     const gen = this.bumpStartGen(this.ntfyStartGen, channelId);
     const accessToken = (this.options?.vaultSecretResolverAsync || this.options?.secretResolverAsync)
@@ -2619,8 +2622,8 @@ export class ChannelManager implements MessageTaker {
       throw new Error('ChannelManager has been disposed');
     }
     const profile = this.getRawProfile(channelId);
-    if (!profile) throw new Error(`Unknown channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
+    if (!profile) throw new Error(CHANNEL_IS_GONE);
+    if (!profile.enabled) throw switchedOff(profile);
     const errorSecrets = extractTargetSecrets(profile.target);
     const addErrorSecret = (secret: string | undefined): void => {
       const trimmed = secret?.trim();
@@ -2634,7 +2637,7 @@ export class ChannelManager implements MessageTaker {
         if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
         return delivery;
       }
-      const error = delivery.error ? maskChannelTarget(delivery.error, errorSecrets) : 'Channel endpoint rejected delivery';
+      const error = delivery.error ? maskChannelTarget(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
       const { rest = text, triedAt, isStopped, isCutShort } = delivery;
       const undelivered = { ...delivery, error };
       if (isStopped) return undelivered;
@@ -2657,9 +2660,9 @@ export class ChannelManager implements MessageTaker {
       return undelivered;
     };
     const notTried = (err: unknown): Error =>
-      new Error(`Channel delivery failed: ${record({ delivered: false, error: err instanceof Error ? err.message : String(err) }).error}`);
+      new Error(`The message was not sent: ${record({ delivered: false, error: err instanceof Error ? err.message : String(err) }).error}`);
     const finalize = (delivery: Delivery): Delivery => {
-      if (!delivery.delivered && opts.throwOnUndelivered && delivery.triedAt === undefined) throw new Error(`Channel delivery failed: ${delivery.error}`);
+      if (!delivery.delivered && opts.throwOnUndelivered && delivery.triedAt === undefined) throw new Error(`The message was not sent: ${delivery.error}`);
       return delivery;
     };
 
@@ -2702,7 +2705,7 @@ export class ChannelManager implements MessageTaker {
       if (profile.kind === 'telegram' && !isUrl) {
         const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
         addErrorSecret(rawToken);
-        if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is missing');
+        if (!rawToken) throw noTokenSaved('Telegram', 'TELEGRAM_BOT_TOKEN');
         const token = assertValidTelegramToken(rawToken);
         addErrorSecret(token);
         const telegramChatId = parseTelegramTarget(profile.target).chatId;
@@ -2719,7 +2722,7 @@ export class ChannelManager implements MessageTaker {
       } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
         addErrorSecret(token);
-        if (!token) throw new Error('SLACK_BOT_TOKEN is missing');
+        if (!token) throw noTokenSaved('the Slack bot', 'SLACK_BOT_TOKEN');
         const channel = profile.target.trim();
         const messageId = (ts: string): string => slackMessageId(channel, { ts })!;
         // Slack gives it back only to an app, which a token of another kind may not be.
@@ -2751,10 +2754,10 @@ export class ChannelManager implements MessageTaker {
       } else if (profile.kind === 'discord' && !isUrl) {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
         addErrorSecret(token);
-        if (!token) throw new Error('DISCORD_BOT_TOKEN is missing');
+        if (!token) throw noTokenSaved('Discord', 'DISCORD_BOT_TOKEN');
         const safeChan = profile.target.trim();
         if (!/^\d{1,32}$/.test(safeChan)) {
-          throw new Error('Invalid Discord channel ID: expected a 1-32 digit numeric snowflake');
+          throw new Error('The ID of a Discord channel is a long number. Copy it in Discord with a right click on the channel.');
         }
         route = {
           service,
@@ -2777,12 +2780,12 @@ export class ChannelManager implements MessageTaker {
       } else if (profile.kind === 'whatsapp') {
         const accessToken = await this.lookupSecretAsync('WHATSAPP_ACCESS_TOKEN');
         addErrorSecret(accessToken);
-        if (!accessToken) throw new Error('WHATSAPP_ACCESS_TOKEN is missing');
+        if (!accessToken) throw noTokenSaved('WhatsApp', 'WHATSAPP_ACCESS_TOKEN');
         // Target format: `<phoneNumberId>:<recipientPhone>` (wildcard '*' is strictly inbound-only)
         const [phoneNumberId, rawTo] = profile.target.split(':');
         const to = rawTo?.trim();
         if (!phoneNumberId || !to || to === '*' || !/^\d{5,20}$/.test(normalizeWhatsAppPhone(to))) {
-          throw new Error('WhatsApp outbound target must be "<phoneNumberId>:<recipientPhone>" (wildcard "*" is inbound-only)');
+          throw new Error('This WhatsApp channel takes messages from any number, so there is none to send this to.');
         }
         route = {
           service,
@@ -2851,9 +2854,7 @@ export class ChannelManager implements MessageTaker {
         } else if (vaultHaToken) {
           const vaultHaUrl = await this.lookupFirstVaultSecretAsync(haUrlKeys);
           if (!vaultHaUrl) {
-            throw new Error(
-              'Refused Home Assistant delivery: vault token requires a pinned URL via ha.configure or vault HOME_ASSISTANT_URL/HOMEASSISTANT_URL/HA_URL (will not send vault token to process.env URL)',
-            );
+            throw new Error(NO_HOME_ADDRESS_SAVED);
           }
           rawHaUrl = vaultHaUrl;
           haToken = vaultHaToken;
@@ -2880,9 +2881,7 @@ export class ChannelManager implements MessageTaker {
             haToken = resolvedTokenFromAsync;
             rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys)) ?? resolvedUrlFromAsync;
             if (!rawHaUrl) {
-              throw new Error(
-                'Refused Home Assistant delivery: resolved token requires a pinned URL via ha.configure or vault/resolver HOME_ASSISTANT_URL/HOMEASSISTANT_URL/HA_URL (will not send resolved token to process.env URL)',
-              );
+              throw new Error(NO_HOME_ADDRESS_SAVED);
             }
           } else {
             rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys))
@@ -2894,7 +2893,7 @@ export class ChannelManager implements MessageTaker {
         addErrorSecret(haToken);
         if (!rawHaUrl || !haToken) {
           throw new Error(
-            'HOME_ASSISTANT_URL/HOMEASSISTANT_URL/HA_URL (or ha.configure baseUrl) and HOME_ASSISTANT_TOKEN/HOMEASSISTANT_TOKEN/HA_TOKEN/HOME_ASSISTANT_ACCESS_TOKEN/HOMEASSISTANT_ACCESS_TOKEN/HA_ACCESS_TOKEN are required for Home Assistant channel delivery',
+            'Home Assistant is not set up yet. Enter its address and token under Personal, Home Assistant.',
           );
         }
         const haDest = fetchImpl === fetch || this.options?.dnsLookupFn
@@ -2906,7 +2905,7 @@ export class ChannelManager implements MessageTaker {
             : isRestrictedHost(haDest.url.hostname) && !isCloudMetadataHost(haDest.url.hostname);
           if (!isPrivateTarget) {
             throw new Error(
-              `Refusing to send Home Assistant Bearer token over cleartext http:// to public host "${haDest.url.hostname}"; use https://`,
+              `${haDest.url.hostname} is on the internet, so the address of Home Assistant has to begin with https://.`,
             );
           }
         }
@@ -2920,7 +2919,7 @@ export class ChannelManager implements MessageTaker {
         } else {
           const serviceName = target.replace(/^notify\./, '');
           if (!/^[a-z0-9_]+$/.test(serviceName)) {
-            throw new Error('Invalid Home Assistant notify service name: expected lowercase slug [a-z0-9_]+');
+            throw new Error('The name of a notification in Home Assistant has only small letters, digits and underscores, such as notify.mobile_app_my_phone.');
           }
           endpoint = `${safeHaBase}/api/services/notify/${serviceName}`;
         }
@@ -2999,7 +2998,7 @@ export class ChannelManager implements MessageTaker {
       throw new Error('This message was already sent, or it is no longer kept.');
     }
     const profile = this.getRawProfile(item.channelId);
-    if (!profile) throw new Error(`Channel "${item.channelId}" no longer exists`);
+    if (!profile) throw new Error(CHANNEL_IS_GONE);
     if (hashChannelTarget(profile.target) !== item.originalTargetHash && !options?.toCurrent) {
       throw new Error(
         `Refused DLQ replay for "${dlqId}": destination target for channel "${item.channelId}" changed since original failure. Pass toCurrent: true to confirm sending to the new destination.`,

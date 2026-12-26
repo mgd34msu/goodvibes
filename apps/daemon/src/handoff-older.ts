@@ -23,12 +23,10 @@ import {
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
-import { doInSteps, Pace } from '@goodvibes/sandbox';
+import { Pace } from '@goodvibes/sandbox';
 import { execHardenedGit, packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { ChatEntrySchema, isGone, MOVE_NOTE, movedRecord, type ChatEntry, type ChatToRead } from './chat-file.ts';
 import { putOnTheWay } from './chat-on-the-way.ts';
-import { cleanMessageInSteps } from './clean-messages.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import {
   containment,
@@ -120,10 +118,8 @@ export async function chatForOlder(
     readonly includeGit: boolean;
     readonly signal?: AbortSignal | undefined;
   },
-  ctx: ExportRedactionContext,
 ): Promise<OlderChat> {
   const { sink, dataDir } = daemon;
-  const clean = (text: string): string => redactExportText(text, ctx);
   const all = sink.listSessions();
   const sessions = handoffTree(all, sessionId, MAX_HANDOFF_SUBAGENT_DEPTH);
   const [root] = sessions;
@@ -161,20 +157,17 @@ export async function chatForOlder(
       if (known) known.times += 1;
       else attached.set(storedAs, { sessionId: session.id, name, sizeBytes, times: 1 });
     }
-    const messages: MessageRecord[] = [];
     for (const message of written) {
-      const cleaned = await doInSteps(cleanMessageInSteps(message, ctx));
-      if (!take(bytesOf(cleaned) + 1)) {
+      if (!take(bytesOf(message) + 1)) {
         throw new Error('This chat is too long for GoodVibes on the other computer, which is older and takes 64 MB at most. Update it there, then move the chat again.');
       }
-      messages.push(cleaned);
       await goOn();
     }
     const node = {
-      session: movedRecord(daemon, session, ctx),
-      messages,
-      contextEdits: toHandoffContextEdits(daemon.pendingContextEdits.get(session.id), ctx),
-      queued: waiting.map((q) => ({ ...q, content: clean(q.content) })),
+      session: movedRecord(daemon, session),
+      messages: written,
+      contextEdits: toHandoffContextEdits(daemon.pendingContextEdits.get(session.id)),
+      queued: waiting,
       security: collectSecurityStateForSession(daemon, session.id),
       subagents: [],
     };
@@ -198,8 +191,7 @@ export async function chatForOlder(
   for (const { id } of sessions) {
     const keptNotes: SessionNote[] = [];
     for (const note of sink.listNotes(id).filter((one) => !one.id.startsWith(MOVE_NOTE)).reverse()) {
-      const kept = { ...note, text: clean(note.text) };
-      if (fitsShown(bytesOf(kept) + 1)) keptNotes.unshift(kept);
+      if (fitsShown(bytesOf(note) + 1)) keptNotes.unshift(note);
       else notesLeft += 1;
     }
     if (keptNotes.length > 0) notes[id] = keptNotes;
@@ -208,7 +200,7 @@ export async function chatForOlder(
       if (turnId === undefined) continue;
       for (const { callId, output, page } of tools ?? []) {
         for (const kept of sink.getToolOutputs(id, turnId, [...(output ? [callId] : []), ...(page ? [pageRecordOf(callId)] : [])])) {
-          const one = { turnId, callId: kept.callId, text: clean(kept.text) };
+          const one = { turnId, callId: kept.callId, text: kept.text };
           if (fitsShown(bytesOf(one) + 1)) outputs.push(one);
           else outputsLeft += 1;
         }
@@ -226,7 +218,7 @@ export async function chatForOlder(
   readParts: for (const { id } of sessions) {
     const turnIds = new Set(messagesOf.get(id)!.map((m) => m.turnId));
     const moved: MovedPart[] = [];
-    for (const part of partsToMove(sink, id, turnIds, clean)) {
+    for (const part of partsToMove(sink, id, turnIds)) {
       modelBytes += bytesOf(part) + 1;
       if (modelBytes > roomForModel) break readParts;
       moved.push(part);
@@ -238,7 +230,7 @@ export async function chatForOlder(
   const hasModel = take(modelBytes, roomForModel);
   if (!hasModel) behind.push('what the model was given besides the messages');
 
-  const described = await describeHandoffFolders(daemon, sessions, { includeGit, cleanText: clean });
+  const described = await describeHandoffFolders(daemon, sessions, { includeGit });
   const { folders, packed, bytes: gitBytes } = await packForOlder(daemon, described, { maxBytes: Math.floor(left * 3 / 4), at: root.createdAt });
   left -= gitBytes;
   const warnings = [...new Set([...described.warnings, ...[...packed.values()].flatMap((one) => one.warnings)])];

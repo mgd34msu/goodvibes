@@ -128,19 +128,32 @@ def why_not_read(params, err):
     return "Path " + name + ' escapes workspace root "' + ROOT + '"'
   return str(err)
 
-def text_of(data):
+def decoded(data):
+  # A text and its encoding. In a "mixed" one, a byte that is no text is a character of its own.
   try:
-    return data.decode("utf-8")
+    return data.decode("utf-8"), "utf-8"
   except UnicodeDecodeError:
     pass
-  if len(data) % 2 == 0 and data[:2] in UTF_16:
-    return data.decode(UTF_16[data[:2]], "surrogatepass")
   text = data.decode("utf-8", "surrogateescape")
   if re.search("[^\x00-\x7f\udc80-\udcff]", text):
-    return re.sub("[\udc80-\udcff]", "\ufffd", text)
+    return text, "mixed"
   if re.search("[\udc80-\udc9f]", text):
-    return data.decode("cp1252", "surrogateescape").translate({0xdc00 + odd: odd for odd in (0x81, 0x8d, 0x8f, 0x90, 0x9d)})
-  return data.decode("latin-1")
+    return data.decode("cp1252", "surrogateescape").translate({0xdc00 + odd: odd for odd in (0x81, 0x8d, 0x8f, 0x90, 0x9d)}), "cp1252"
+  return data.decode("latin-1"), "latin-1"
+
+def text_of(data):
+  if len(data) % 2 == 0 and data[:2] in UTF_16:
+    return data.decode(UTF_16[data[:2]], "surrogatepass")
+  text, encoding = decoded(data)
+  return re.sub("[\udc80-\udcff]", "\ufffd", text) if encoding == "mixed" else text
+
+def whole_characters(data):
+  # How many bytes of a UTF-8 text there are without the part of a character it ends with.
+  lead = len(data) - 1
+  while lead > len(data) - 4 and lead > 0 and data[lead] & 0xc0 == 0x80:
+    lead -= 1
+  first = data[lead] if data else 0
+  return lead if lead + (4 if first >= 0xf0 else 3 if first >= 0xe0 else 2 if first >= 0xc0 else 1) > len(data) else len(data)
 
 def holds_text(data):
   if b"\0" not in data or not CONTROLS.search(data) or (len(data) % 2 == 0 and data[:2] in UTF_16):
@@ -156,11 +169,7 @@ def begins_as_text(head, is_all):
   if head[:2] in UTF_16:
     return "\0" not in head.decode(UTF_16[head[:2]], "replace")
   if not is_all:
-    lead = len(head) - 1
-    while lead > len(head) - 4 and lead > 0 and head[lead] & 0xc0 == 0x80:
-      lead -= 1
-    if lead + (4 if head[lead] >= 0xf0 else 3 if head[lead] >= 0xe0 else 2 if head[lead] >= 0xc0 else 1) > len(head):
-      head = head[:lead]
+    head = head[:whole_characters(head)]
   if b"\0" in head:
     return False
   try:

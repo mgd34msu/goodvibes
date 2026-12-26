@@ -71,6 +71,8 @@ export {
   compileSafeRegex,
   SafeRegex,
 } from './safe-regex.ts';
+export { beforeIn, PatternScan } from './pattern-scan.ts';
+export { compileSearchPattern, isInSet, type NeededText, type PatternStep, type SearchPattern } from './search-pattern.ts';
 export {
   bundledPublicSuffixRules,
   isPublicSuffix,
@@ -91,6 +93,7 @@ export {
   FORBIDDEN_SYSTEM_ROOTS,
   isCaseInsensitivePlatform,
   isGoodVibesDatabaseFile,
+  isInOneOf,
   isPathAtOrInside,
   isPathEqual,
   isV4GoodVibesWorktreePath,
@@ -102,7 +105,7 @@ export {
   startIn,
 } from './paths.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
-export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
+export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,
@@ -175,7 +178,7 @@ export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';
-export { withoutHook, withoutPersonalHooks } from './git-identity.ts';
+export { gitIgnoreFolder, withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { doAtOnce, doInSteps, Pace, rest, STEP_MS } from './pace.ts';

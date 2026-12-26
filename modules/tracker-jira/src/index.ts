@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   cantBe,
   cantBeRead,
+  chatsOf,
   defineModule,
   firstChars,
   type GoodVibesModule,
@@ -323,34 +324,11 @@ export function createJiraTrackerModule(
       capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
     },
     setup(ctx) {
-      const isVerifiedSession = (sid: string): boolean =>
-        Boolean(options?.isKnownSession?.(sid));
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Jira credentials.`,
-          );
-        }
-        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'your Jira account');
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
-        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
+        if (options?.isKnownSession?.(sid) === false) return;
         options?.exposure?.record(sid, 'jira', origin);
         options?.taintLedger?.recordRead(sid, 'jira', origin, text);
       };
@@ -365,7 +343,7 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('jira.issues.search', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p);
           if (issues.length > 0) {
             const summary = issues
@@ -388,7 +366,7 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('jira.issues.create', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.createIssue(p);
         },
       });
@@ -403,7 +381,7 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).refine(({ transitionId, to }) => (transitionId ?? to) !== undefined, 'Name the status the issue goes to.'),
         handler: async (p) => {
-          assertOwnerSession('jira.issues.transition', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.transitionIssue(p);
         },
       });
@@ -418,34 +396,13 @@ export function createJiraTrackerModule(
         }),
         activityLabel: () => 'Searching Jira issues',
         execute: async (i, toolCtx) => {
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused jira_issues: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused jira_issues: non-owner / peer-exposed session cannot access owner Jira credentials.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused jira_issues: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const p = i as { jql: string; maxResults?: number; cursor?: string };
           const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)') + sayMorePages(page);
-          if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `jira:${p.jql.trim().slice(0, 80)}`, output);
-          }
+          recordRead(chat.sessionId, `jira:${p.jql.trim().slice(0, 80)}`, output);
           return { output, detail: `${issues.length} issues` };
         },
       });

@@ -972,7 +972,7 @@ export {
 } from './exact-json.ts';
 export { dropLinkTracking, readHistoryUrl } from './links.ts';
 export { cleanLogOutput, hideInLogs } from './log-output.ts';
-export { TextCleaner } from './text-cleaner.ts';
+export { TextCleaner, type CleanedPlace } from './text-cleaner.ts';
 export {
   CardMaterialRedactor,
   safeDecodePercent,

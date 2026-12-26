@@ -251,13 +251,13 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
 
   const getEcosystemDir = (): string => {
     if (typeof daemon.dataDir !== 'string' || daemon.dataDir.trim().length === 0) {
-      throw new Error('Daemon dataDir is not configured.');
+      throw new Error('GoodVibes was started without a folder for its data, so it can keep no plugins.');
     }
     return join(daemon.dataDir, 'ecosystem');
   };
   const getTrustStore = (): PluginTrustStore => {
     if (typeof daemon.dataDir !== 'string' || daemon.dataDir.trim().length === 0) {
-      throw new Error('Daemon dataDir is not configured.');
+      throw new Error('GoodVibes was started without a folder for its data, so it can keep no plugins.');
     }
     return new PluginTrustStore(join(daemon.dataDir, 'plugin-trust.json'));
   };

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalQuestion, AttachmentRecord, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
@@ -13,6 +13,7 @@ import {
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   hasHarnessWritePayload,
+  idsOfTurns,
   isRateLimitOrQuotaError,
   openCodeDirs,
   partitionWorkspaceBinds,
@@ -37,6 +38,8 @@ import {
   doneOrAborted,
   orAborted,
   watchReply,
+  withAdded,
+  type AddedMessagesQuestion,
   type AgentDriver,
   type DriverBackgroundWork,
   type DriverChoice,
@@ -49,6 +52,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type KnownPosition,
   type ProgramQuestion,
   type ProgramRecordFolders,
   type StoredConversations,
@@ -61,11 +65,12 @@ import {
   type spawnContainedProcess,
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
+import { hasGoneOn, readAddedLater, readAddedV1, readNewestMessageV1 } from './added-messages.ts';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
 import { openedOrAborted, QUIET_LIMIT_MS, readData, type OpenCodeEvent } from './event-stream.ts';
 import { joinGivenServer, missingServersNote, type GivenServerConversation } from './given-mcp.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
-import { openCodeMessage, type OpenCodeMessage } from './message-pages.ts';
+import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
@@ -322,7 +327,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
     if (!baseUrl && !server && !resolveHarnessBinary(binaryPath ?? 'opencode', { env })) {
       throw new ProgramNotInstalledError('OpenCode is not installed.');
     }
-    return openCodeConversations(await this.openServer(signal));
+    const running = await this.openServer(signal);
+    return { ...openCodeConversations(running), readAdded: (question) => readAddedLater(running, question) };
+  }
+
+  async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
+    if (this.options.server || this.options.baseUrl) return true;
+    return hasGoneOn(resolve(openCodeDirs(this.env).data, this.env['OPENCODE_DB'] || 'opencode.db'), left.sessionId, known);
   }
 
   /** A server for requests that belong to no conversation: the user's own where there is one. */
@@ -683,7 +694,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let rewindPoints: Array<DriverTurnPoint & { readonly completedBefore: number }> = reopened
       ? (sessionOpts.resumeTurns ?? []).map((turn) => ({ ...turn, completedBefore: 0 }))
       : [];
-    for (const { nativeId, writtenIds = [] } of rewindPoints) for (const id of [nativeId, ...writtenIds]) userMessageIds.add(id);
+    for (const id of idsOfTurns(rewindPoints)) userMessageIds.add(id);
+    /** OpenCode's messages this server has told of, and whether those are all of GoodVibes' own since `known`. */
+    const shownReplies = new Set<string>();
+    let knowsReplies = !reopened;
+    /** How far GoodVibes has the conversation; what came after that it has only in part. */
+    let known: KnownPosition | undefined = reopened ? sessionOpts.resumeKnown : { at: 0 };
     let turnState: OpenCodeTurnState | null = null;
     let lastPromptedWith: OpenCodeTurnState['promptedWith'];
     /** What the next turn starts with: it has shown a reply OpenCode began by itself already. */
@@ -1014,6 +1030,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (replyId && turnState) {
           if (replyId !== turnState.lastReplyId) turnState.unanswered = undefined;
           turnState.lastReplyId = replyId;
+          shownReplies.add(replyId);
         }
         if (ofMessage && summaries.has(ofMessage)) {
           const stepId = firstNonEmptyString(partRec?.['id']);
@@ -1649,7 +1666,27 @@ export class OpenCodeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !childExitAbort.signal.aborted,
       commands: () => commands,
-      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints }),
+      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known }),
+      readAdded: async (signal) => {
+        // A server the user runs tells of it itself.
+        if (inGiven || !known || closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
+        return readAddedV1({
+          server,
+          conversationId: remoteSessionId,
+          sessionId: sessionOpts.sessionId,
+          cwd: sessionOpts.cwd,
+          known,
+          isKnown: (id) => userMessageIds.has(id) || shownReplies.has(id),
+          knowsReplies,
+          signal: AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal]),
+        });
+      },
+      noteAdded: (turns, position) => {
+        rewindPoints = withAdded(rewindPoints, turns, (turn, next) => ({ ...turn, completedBefore: next?.completedBefore ?? completedTurns }));
+        for (const id of idsOfTurns(turns)) userMessageIds.add(id);
+        known = position;
+        knowsReplies = true;
+      },
       // A helper can go on after the reply that started it. OpenCode names the sessions at work.
       hasBackgroundWork: async () => !closed
         && (ownReplies.hasReply || (!childExitAbort.signal.aborted && (await readWork()).length > 0)),
@@ -2231,6 +2268,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
           rewindPoints = [...pointsInCopy(rewindPoints.slice(0, index), earlier.messageIds)];
           for (const id of earlier.messageIds.values()) userMessageIds.add(id);
           completedTurns = first.completedBefore;
+          const { cwd } = sessionOpts;
+          const newest = await readNewestMessageV1({ server, conversationId: remoteSessionId, cwd, signal: sessionAbort.signal }).catch(() => undefined);
+          if (newest) known = positionOf(newest.info);
           return true;
         } catch {
           return false;

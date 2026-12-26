@@ -50,10 +50,22 @@ export async function readNewestMessage(server: OpenCodeServer, sessionId: strin
   return (await readList(server, `${sessionPath(sessionId)}/message?order=desc&limit=1`, signal))?.[0];
 }
 
-/** The newest messages of the user, the newest first. The first servers of OpenCode 2 look for them only among the newest of all. */
-export async function readNewestOfUser(server: OpenCodeServer, sessionId: string, signal: AbortSignal): Promise<readonly Fields[]> {
-  const messages = await readList(server, `${sessionPath(sessionId)}/message?type=user&order=desc&limit=${MESSAGES_PER_PAGE}`, signal) ?? [];
-  return messages.filter(({ type }) => type === 'user');
+/** Undefined when the server no longer has it. */
+export async function readV2Message(server: OpenCodeServer, sessionId: string, id: string, signal: AbortSignal): Promise<Fields | undefined> {
+  const { data } = record(await readAnswer(server, `${sessionPath(sessionId)}/message/${encodeSafePathSegment(id, 'messageId')}`, signal));
+  return data === undefined ? undefined : record(data);
+}
+
+/** All messages by pages, the newest first; undefined for a page the server does not give, which is the last then. */
+async function* newestMessages(server: OpenCodeServer, sessionId: string, signal: AbortSignal): AsyncGenerator<readonly Fields[] | undefined> {
+  for (let page = 'order=desc'; ;) {
+    const answer = await readAnswer(server, `${sessionPath(sessionId)}/message?limit=${MESSAGES_PER_PAGE}&${page}`, signal);
+    const messages = answer === undefined ? undefined : records(record(answer)['data']);
+    yield messages;
+    const { next } = record(record(answer)['cursor']);
+    if (!messages?.length || typeof next !== 'string') return;
+    page = new URLSearchParams({ cursor: next }).toString();
+  }
 }
 
 /** The messages from the one with this id on, the oldest first; all without an id, none when it is not there. */
@@ -64,18 +76,28 @@ export async function readV2MessagesFrom(
   signal: AbortSignal,
 ): Promise<readonly Fields[]> {
   const found: Fields[] = [];
-  for (let page = 'order=desc'; ;) {
-    const answer = record(await readAnswer(server, `${sessionPath(sessionId)}/message?limit=${MESSAGES_PER_PAGE}&${page}`, signal));
-    const messages = records(answer['data']);
+  for await (const page of newestMessages(server, sessionId, signal)) {
+    const messages = page ?? [];
     const at = from === undefined ? -1 : messages.findIndex(({ id }) => id === from);
     found.push(...(at < 0 ? messages : messages.slice(0, at + 1)));
-    if (at >= 0) break;
-    const { next } = record(answer['cursor']);
-    if (messages.length === 0 || typeof next !== 'string') {
-      if (from !== undefined) return [];
-      break;
-    }
-    page = new URLSearchParams({ cursor: next }).toString();
+    if (at >= 0) return found.reverse();
+  }
+  return from === undefined ? found.reverse() : [];
+}
+
+/** The messages after the newest one `isEnd` picks, the oldest first; all when it picks none. */
+export async function readV2MessagesAfter(
+  server: OpenCodeServer,
+  sessionId: string,
+  isEnd: (message: Fields) => boolean,
+  signal: AbortSignal,
+): Promise<readonly Fields[]> {
+  const found: Fields[] = [];
+  for await (const messages of newestMessages(server, sessionId, signal)) {
+    if (!messages) throw new Error('OpenCode did not give all messages of the conversation.');
+    const end = messages.findIndex(isEnd);
+    found.push(...(end < 0 ? messages : messages.slice(0, end)));
+    if (end >= 0) break;
   }
   return found.reverse();
 }

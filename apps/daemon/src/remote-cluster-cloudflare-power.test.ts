@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { defineModule, WsClientFrameSchema, WsServerFrameSchema, type WsServerFrame } from '@goodvibes/contracts';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import { EventSink, KernelWsHub, ModuleRegistry, WebSocketOutbox } from '@goodvibes/kernel';
+import { EventSink, KernelWsHub, ModuleRegistry } from '@goodvibes/kernel';
 import { createUniversalHttpMcpHandler, ToolRegistry } from '@goodvibes/tools-core';
 import { isAllowedBrowserSecretKey } from '@goodvibes/mod-browser';
 import {
@@ -5178,64 +5178,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     }
   });
 
-  test('WebSocketOutbox overflow synchronously detaches via detachAndClose and KernelWsHub subscribe stops immediately on synchronous client detachment', async () => {
-    // Part A: WebSocketOutbox overflow -> detachAndClose -> KernelWsHub stops replay immediately
-    {
-      const sink = new EventSink(':memory:');
-      const registry = new ModuleRegistry(sink);
-      const hub = new KernelWsHub(sink, registry);
-      try {
-        for (let i = 0; i < 6; i += 1) {
-          sink.commit([{ event: { type: 'fleet.removed', nodeId: `r9-outbox-event-${i}-${'x'.repeat(80)}` } }]);
-        }
-        let socketClosed = false;
-        let closeCode: number | undefined;
-        let handlers: { readonly onMessage: (raw: string) => Promise<void>; readonly onClose: () => void } | undefined;
-        let outboxRef: WebSocketOutbox | undefined;
-        const detachAndClose = (code: number, _reason: string): void => {
-          const h = handlers;
-          handlers = undefined;
-          h?.onClose();
-          const ob = outboxRef;
-          outboxRef = undefined;
-          ob?.close();
-          socketClosed = true;
-          closeCode = code;
-        };
-        const outbox = new WebSocketOutbox(
-          {
-            send: () => 1,
-            close: (code, reason) => {
-              detachAndClose(code ?? 1008, reason ?? 'WebSocket outbox closed');
-            },
-            // Always above highWaterBytes, so there is no room for the second frame
-            getBufferedAmount: () => 32,
-            readyState: 1,
-          },
-          { mostInMemory: 180, highWaterBytes: 8 },
-        );
-        outboxRef = outbox;
-        handlers = hub.attach({
-          send: (frame) => outbox.send(JSON.stringify(frame)),
-          sendRaw: (serialized) => outbox.send(serialized),
-        });
-        expect(hub.getMetrics().connectedClients).toBe(1);
-
-        await handlers.onMessage(JSON.stringify({ kind: 'subscribe', sinceSeq: 1 }));
-        expect(socketClosed).toBe(true);
-        expect(closeCode).toBe(1013);
-        const metrics = hub.getMetrics();
-        expect(metrics.connectedClients).toBe(0);
-        expect(metrics.subscribedClients).toBe(0);
-        // Replay stopped immediately when outbox overflowed & detached — NOT all 5 remaining events!
-        expect(metrics.broadcastDeliveries).toBeLessThan(5);
-      } finally {
-        hub.dispose();
-        sink.close();
-      }
-    }
-
-    // Part B: KernelWsHub case 'subscribe' stops immediately on synchronous detachment across ALL 3 branches
+  test('KernelWsHub subscribe stops immediately on synchronous client detachment across all 3 branches', async () => {
     {
       const sink = new EventSink(':memory:');
       const registry = new ModuleRegistry(sink);

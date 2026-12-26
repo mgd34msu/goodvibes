@@ -5,6 +5,7 @@
 import type { ApprovalScope, AutonomyLevel, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { GateCalibrationRecord } from './gate-calibration-record.ts';
 import type { TurnInputParty } from './product-reach.ts';
+import type { TemporaryFolders } from './shell-ast/temporary-folder.ts';
 import type { OwnerApproval, TaintFinding } from './taint/index.ts';
 
 export const neverRunAtAll = (what: string): string => `This is never run, at any permission level: ${what}.`;
@@ -41,6 +42,8 @@ export interface PolicyRequest {
    * there, from the workspace on. What the user allowed counts for that place, as it does here behind a link.
    */
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
+  /** What the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that isn't known. */
+  readonly temporaryFolders?: ((isSandboxed: boolean) => TemporaryFolders | undefined) | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly rawCommandUnverifiable?: string | undefined;
   /** Whose work the action is part of. Levels act as chosen only for the owner's, whether they are watching or a schedule started it. */

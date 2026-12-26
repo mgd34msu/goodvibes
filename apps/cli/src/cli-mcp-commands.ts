@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { isUnknownMethod, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isRefused, isUnknownMethod, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   mcpServerAfterCallsLine,
@@ -42,7 +42,7 @@ import {
   loadPersistedPolicyState,
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
-import { handleMcpAddCommand } from './cli-mcp-add.ts';
+import { handleMcpAddCommand, readSecrets, type Secret } from './cli-mcp-add.ts';
 import {
   mcpImportText,
   mcpRemovalText,
@@ -537,6 +537,7 @@ export async function handleMcpServeCommand(input: {
           mode: mcpMode,
           goodvibesHomes: [dataDir],
           sandboxed: hasOsContainmentBackend(),
+          temporaryFolders: req.temporaryFolders,
           rawInput: argsRec,
           ...(cmd ? { command: cmd } : {}),
           ...(targetPaths.length > 0 ? { targetPaths } : {}),
@@ -937,7 +938,7 @@ export async function handleMcpSubcommand(input: {
     }
 
     const startUsage =
-      'Usage: goodvibes mcp oauth <serverId> [serverUrl] [redirectUri] [--allow-http] [--allow-private-host] | goodvibes mcp oauth complete <state> <code> [iss]';
+      'Usage: goodvibes mcp oauth <serverId> [serverUrl] [redirectUri] [--client-id <ID> [--client-secret]] [--allow-http] [--allow-private-host] | goodvibes mcp oauth complete <state> <code> [iss]';
     const serverName = oauthAction;
     if (!serverName) {
       return emitUsageError(startUsage, parsed.output, out, errOut);
@@ -953,14 +954,22 @@ export async function handleMcpSubcommand(input: {
     }
     let allowHttp = false;
     let allowPrivateHost = false;
+    let clientId: string | undefined;
+    let clientSecret: Secret | undefined;
     const startPositionals: string[] = [];
-    for (const rawArg of parsed.subArgs.slice(2)) {
-      const arg = rawArg.trim();
+    const startArgs = parsed.subArgs.slice(2);
+    for (let i = 0; i < startArgs.length; i += 1) {
+      const arg = startArgs[i]!.trim();
       if (!arg) continue;
       if (arg === '--allow-http') {
         allowHttp = true;
       } else if (arg === '--allow-private-host') {
         allowPrivateHost = true;
+      } else if (arg === '--client-id' || arg.startsWith('--client-id=')) {
+        clientId = (arg === '--client-id' ? startArgs[++i] : arg.slice('--client-id='.length))?.trim();
+        if (!clientId) return emitUsageError(`Missing value for --client-id. ${startUsage}`, parsed.output, out, errOut);
+      } else if (arg === '--client-secret' || arg.startsWith('--client-secret=')) {
+        clientSecret = { label: 'the client secret', value: arg.slice('--client-secret='.length) || undefined };
       } else if (arg.startsWith('-')) {
         return emitUsageError(`Unknown option "${arg}". ${startUsage}`, parsed.output, out, errOut);
       } else {
@@ -974,6 +983,16 @@ export async function handleMcpSubcommand(input: {
         out,
         errOut,
       );
+    }
+    if (clientSecret && !clientId) {
+      return emitUsageError(`--client-secret belongs to a client ID; give that with --client-id. ${startUsage}`, parsed.output, out, errOut);
+    }
+    if (clientSecret && !clientSecret.value) {
+      const problem = await readSecrets([clientSecret], { parsed, isTty, stdin: input.stdin, stdinText: input.stdinText, out });
+      if (problem === 'stopped') return 130;
+      if (problem) return emitUsageError(`${problem.problem} ${startUsage}`, parsed.output, out, errOut);
+    } else if (clientSecret) {
+      errOut('Warning: a client secret in the command itself stays in the history of your shell, and other programs can read it. Give --client-secret without the value: you are asked for it, or give it with --stdin.\n');
     }
     const parseHttpUrl = (raw: string): string | null => {
       try {
@@ -1036,8 +1055,15 @@ export async function handleMcpSubcommand(input: {
       id: serverName,
       serverUrl,
       redirectUri,
+      ...(clientId ? { clientId } : {}),
+      ...(clientSecret?.value ? { clientSecret: clientSecret.value } : {}),
       ...(allowHttp ? { allowHttp: true } : {}),
       ...(allowPrivateHost ? { allowPrivateHost: true } : {}),
+    }).catch((err: unknown) => {
+      if (!(err instanceof Error)) throw err;
+      if (isRefused(err, 'NEEDS_CLIENT_ID')) throw new Error(`${err.message} That is: goodvibes mcp oauth ${serverName} --client-id <ID> --client-secret`);
+      if (allowHttp || !serverUrl.startsWith('http:')) throw err;
+      throw new Error(`${err.message}\nFor a server on this computer add --allow-http, and for one in your own network --allow-private-host as well.`);
     });
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ ok: true, id: serverName, serverName, serverUrl, redirectUri, ...res }, null, 2)}\n`);

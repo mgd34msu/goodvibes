@@ -19,6 +19,7 @@ import {
   SharedQuestion,
   SignInFlows,
   spawnExternalProgram,
+  type AddedMessagesQuestion,
   type AgentDriver,
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
@@ -33,6 +34,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { hasGoneOn } from './added-turns.ts';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
@@ -332,6 +334,10 @@ export class CodexAgentDriver implements AgentDriver {
       throw err;
     }
     return new CodexStoredConversations(server, end);
+  }
+
+  mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
+    return hasGoneOn(this.folder, left.sessionId, known);
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {

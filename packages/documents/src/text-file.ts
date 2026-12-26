@@ -2,105 +2,108 @@
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { endThread, startThread } from '@goodvibes/sandbox';
-import { MAX_DOCUMENT_BYTES } from './archive.ts';
+import { freeMemory } from '@goodvibes/sandbox';
+import { inMediaWorker } from './media-worker.ts';
 import { officeKindOf } from './office-text.ts';
 import type { OfficeKind } from './office.ts';
-import type { OfficeTextAnswer, OfficeTextRequest } from './office-text-worker-entry.ts';
 import { writeWhole } from './whole-files.ts';
 
-const TIMEOUT_MS = 15_000;
 const RETRY_AFTER_MS = 1_000;
-/** A large file takes much memory while it is read. */
-const MAX_AT_ONCE = 2;
 const MAX_REMEMBERED = 1024;
-const BUNDLED_WORKER = '/$bunfs/root/packages/documents/src/office-text-worker-entry.js';
+/** A file takes up about this many times its unpacked size while it is read. */
+const IN_MEMORY = 6;
 
 class RejectedDocument extends Error {}
 
-const running = new Map<string, Promise<string | undefined>>();
-const waiting: Array<() => void> = [];
-let active = 0;
-/** Files that gave no text, with the time from which they may be tried again. */
-const failed = new Map<string, number>();
+/** A file that is being read, for as long as somebody waits for its text. */
+interface Reading {
+  readonly text: Promise<string | undefined>;
+  readonly end: AbortController;
+  waiting: number;
+}
+
+const running = new Map<string, Reading>();
+/** Files that gave no text: why, and from when on they may be tried again. */
+const failed = new Map<string, { readonly why: string; readonly again: number }>();
 /** Word and Excel files whose text was made by a version that still wrote reading aids into it. */
 const outdated = new Set<string>();
 
-function workerFile(): string | URL {
-  return import.meta.url.includes('/$bunfs/') && existsSync(BUNDLED_WORKER)
-    ? BUNDLED_WORKER
-    : new URL('./office-text-worker-entry.ts', import.meta.url);
+async function readText(kind: OfficeKind, file: string | Uint8Array, signal: AbortSignal | undefined): Promise<string> {
+  const read = await inMediaWorker('officeText', { kind, file, maxUnpackedBytes: Math.floor(freeMemory() / IN_MEMORY) }, signal);
+  if ('problem' in read) throw new RejectedDocument(read.problem);
+  return read.text;
 }
 
-async function readText(request: OfficeTextRequest): Promise<string> {
-  const worker = startThread(workerFile());
-  let timer: ReturnType<typeof setTimeout> | undefined;
+async function extract(path: string, kind: OfficeKind, textPath: string, signal: AbortSignal): Promise<string | undefined> {
   try {
-    return await new Promise<string>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('The document took too long to read')), TIMEOUT_MS);
-      worker.onmessage = ({ data }: MessageEvent<OfficeTextAnswer>) => {
-        if ('text' in data) resolve(data.text);
-        else reject(data.isRejected ? new RejectedDocument(data.error) : new Error(data.error));
-      };
-      worker.onerror = (event) => reject(new Error(event.message || 'The document could not be read'));
-      worker.postMessage(request);
-    });
-  } finally {
-    clearTimeout(timer);
-    endThread(worker);
-  }
-}
-
-async function inTurn<T>(work: () => Promise<T>): Promise<T> {
-  if (active >= MAX_AT_ONCE) await new Promise<void>((resolve) => { waiting.push(resolve); });
-  else active += 1;
-  try {
-    return await work();
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else active -= 1;
-  }
-}
-
-async function extract(path: string, kind: OfficeKind, textPath: string): Promise<string | undefined> {
-  try {
-    if ((await stat(path)).size > MAX_DOCUMENT_BYTES) return undefined;
-    await writeWhole(textPath, await readText({ file: path, kind }));
+    if ((await stat(path)).size > freeMemory()) throw new Error('There is not enough free memory to open it.');
+    await writeWhole(textPath, await readText(kind, path, signal));
+    failed.delete(path);
     return textPath;
   } catch (err) {
+    if (signal.aborted) return undefined;
     const oldest = failed.keys().next();
     if (failed.size >= MAX_REMEMBERED && !oldest.done) failed.delete(oldest.value);
-    failed.set(path, err instanceof RejectedDocument ? Infinity : Date.now() + RETRY_AFTER_MS);
+    const why = err instanceof Error ? err.message : String(err);
+    failed.set(path, { why, again: err instanceof RejectedDocument ? Infinity : Date.now() + RETRY_AFTER_MS });
     return undefined;
   }
 }
 
-/** The text of a `.docx`, `.xlsx` or `.pptx` that is not kept as a file; `undefined` when there is none. */
-export async function officeTextIn(name: string, bytes: Uint8Array): Promise<string | undefined> {
+/**
+ * The text of a `.docx`, `.xlsx` or `.pptx` that is not kept as a file; `undefined` for another kind of file. Fails with the
+ * reason when there is none, and as soon as `signal` says stop.
+ */
+export async function officeTextIn(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<string | undefined> {
   const kind = officeKindOf(name);
-  if (!kind || bytes.byteLength > MAX_DOCUMENT_BYTES) return undefined;
-  return inTurn(() => readText({ file: bytes, kind })).catch(() => undefined);
+  return kind && readText(kind, bytes, signal);
 }
 
-/** The file with the text of a `.docx`, `.xlsx` or `.pptx`, made if it is not there; `undefined` when there is none. */
-export async function officeTextFile(path: string): Promise<string | undefined> {
+function beginReading(path: string, kind: OfficeKind, textPath: string): Reading {
+  const end = new AbortController();
+  const text = extract(path, kind, textPath, end.signal).then((made) => {
+    if (running.get(path) === reading) running.delete(path);
+    if (end.signal.aborted) return undefined;
+    // A text from before is still better than none.
+    const kept = made ?? (outdated.has(path) && existsSync(textPath) ? textPath : undefined);
+    outdated.delete(path);
+    return kept;
+  });
+  const reading: Reading = { text, end, waiting: 0 };
+  running.set(path, reading);
+  return reading;
+}
+
+/**
+ * The file with the text of a `.docx`, `.xlsx` or `.pptx`, made if it is not there; `undefined` when there is none. That takes
+ * as long as it takes. It fails as soon as `signal` says stop, and the reading ends with the last who waits for it.
+ */
+export async function officeTextFile(path: string, signal?: AbortSignal): Promise<string | undefined> {
   const kind = officeKindOf(path);
   if (!kind) return undefined;
   const textPath = `${path}.txt`;
   if (existsSync(textPath) && !outdated.has(path)) return textPath;
-  if ((failed.get(path) ?? 0) > Date.now()) return undefined;
-  const known = running.get(path);
-  if (known) return known;
-  const made = inTurn(() => extract(path, kind, textPath)).then((text) => {
-    // A text from before is still better than none.
-    const kept = text ?? (outdated.has(path) && existsSync(textPath) ? textPath : undefined);
-    outdated.delete(path);
-    return kept;
-  }).finally(() => running.delete(path));
-  running.set(path, made);
-  return made;
+  if ((failed.get(path)?.again ?? 0) > Date.now()) return undefined;
+  signal?.throwIfAborted();
+  const reading = running.get(path) ?? beginReading(path, kind, textPath);
+  const stopped = Promise.withResolvers<never>();
+  const stop = (): void => stopped.reject(signal?.reason);
+  signal?.addEventListener('abort', stop, { once: true });
+  reading.waiting += 1;
+  try {
+    return await Promise.race([reading.text, stopped.promise]);
+  } finally {
+    signal?.removeEventListener('abort', stop);
+    reading.waiting -= 1;
+    if (reading.waiting === 0 && running.get(path) === reading) {
+      running.delete(path);
+      reading.end.abort();
+    }
+  }
 }
+
+/** Why `officeTextFile` gave no text for this file. */
+export const whyNoOfficeText = (path: string): string | undefined => failed.get(path)?.why;
 
 /**
  * Makes the texts of the Word and Excel files in this folder anew, once: earlier versions wrote the reading aids of
@@ -114,6 +117,6 @@ export async function renewOfficeTexts(folder: string): Promise<void> {
   const files = [...names].filter((name) => /\.(?:docx|xlsx)$/i.test(name) && names.has(`${name}.txt`)).map((name) => join(folder, name));
   for (const file of files) outdated.add(file);
   for (const file of files) await officeTextFile(file);
-  // What was only too slow just now is tried again after the next start.
-  if (files.every((file) => (failed.get(file) ?? Infinity) === Infinity)) await writeFile(done, '', { mode: 0o600 });
+  // What only could not be read just now is tried again after the next start.
+  if (files.every((file) => (failed.get(file)?.again ?? Infinity) === Infinity)) await writeFile(done, '', { mode: 0o600 });
 }

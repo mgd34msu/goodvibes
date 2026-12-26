@@ -263,6 +263,7 @@
       "name": "@goodvibes/mod-cluster",
       "version": "4.4.0",
       "dependencies": {
+        "@goodvibes/client-runtime": "workspace:*",
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -400,6 +401,7 @@
       "name": "@goodvibes/mod-peer-links",
       "version": "4.4.0",
       "dependencies": {
+        "@goodvibes/client-runtime": "workspace:*",
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/redaction": "workspace:*",

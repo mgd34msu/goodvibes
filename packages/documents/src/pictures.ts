@@ -1,5 +1,6 @@
 /** Makes a PNG or JPEG of a picture that is not taken as it is, or that lies on its side. */
 import { inMediaWorker } from './media-worker.ts';
+import { isLost, namedPages, type LostPage } from './pages.ts';
 import { doesWebpMove, isPhoto, orientationOf, pictureTypeOf } from './picture-types.ts';
 import { turned } from './turned-pictures.ts';
 
@@ -9,6 +10,9 @@ export interface Picture {
   readonly mimeType: string;
   readonly bytes: Uint8Array;
 }
+
+/** A page of a file that has several, or why it can't be shown. */
+export type PicturePage = Picture | LostPage;
 
 export interface PictureLimits {
   /** What can stay as it is beside PNG and JPEG. Without GIF, no picture that moves is taken. */
@@ -30,7 +34,7 @@ function isSeeThrough({ mimeType, bytes }: Picture): boolean {
 const png = async (image: Bun.Image): Promise<Picture> => ({ mimeType: 'image/png', bytes: await image.png().bytes() });
 const jpeg = async (image: Bun.Image): Promise<Picture> => ({ mimeType: 'image/jpeg', bytes: await image.jpeg({ quality: 90 }).bytes() });
 
-async function converted(type: string | undefined, bytes: Uint8Array, signal?: AbortSignal): Promise<readonly Picture[]> {
+async function converted(type: string | undefined, bytes: Uint8Array, signal?: AbortSignal): Promise<readonly PicturePage[]> {
   if (type === 'image/webp' || type === 'image/gif' || type === 'image/bmp') {
     const picture = await turned(new Bun.Image(bytes), orientationOf(type, bytes)).then(isPhoto(type, bytes) ? jpeg : png).catch(() => undefined);
     if (picture) return [picture];
@@ -68,26 +72,40 @@ export interface EncodedPicture {
 }
 
 /** Like `picturesWithin`, for a picture in base64. */
-export async function encodedPictures(dataBase64: string, limits: PictureLimits, signal?: AbortSignal): Promise<readonly EncodedPicture[]> {
+export async function encodedPictures(dataBase64: string, limits: PictureLimits, signal?: AbortSignal): Promise<ReadonlyArray<EncodedPicture | LostPage>> {
   const bytes = Buffer.from(dataBase64, 'base64');
   const pictures = await picturesWithin(bytes, limits, signal);
-  return pictures.map((picture) => ({
+  return pictures.map((picture) => (isLost(picture) ? picture : {
     mimeType: picture.mimeType,
     dataBase64: picture.bytes === bytes ? dataBase64 : Buffer.from(picture.bytes).toString('base64'),
   }));
 }
 
-/** The picture in a kind and size that is taken: more than one when the file has pages. Fails when it cannot be read. */
-export async function picturesWithin(bytes: Uint8Array, limits: PictureLimits, signal?: AbortSignal): Promise<readonly Picture[]> {
+/** Why there is nothing to show. */
+function problemOf(lost: readonly LostPage[]): string {
+  const problems = [...new Set(lost.map(({ problem }) => problem))];
+  if (problems.length <= 1) return problems[0] ?? 'There is no picture in it.';
+  return problems.map((problem) => {
+    const pages = namedPages(lost.flatMap((page, i) => (page.problem === problem ? [i + 1] : [])));
+    return `P${pages.slice(1)}: ${problem}`;
+  }).join(' ');
+}
+
+/**
+ * The picture in a kind and size that is taken: more than one when the file has pages, with the reason in the place of a
+ * page that can't be shown. Fails when none can.
+ */
+export async function picturesWithin(bytes: Uint8Array, limits: PictureLimits, signal?: AbortSignal): Promise<readonly PicturePage[]> {
   const type = pictureTypeOf(bytes);
   const alsoTakes = limits.isDrawnAnew ? [] : limits.alsoTakes ?? [];
   const isTaken = type === 'image/png' || type === 'image/jpeg'
     || (type === 'image/gif' && alsoTakes.includes(type))
     || (type === 'image/webp' && alsoTakes.includes(type) && (!doesWebpMove(bytes) || alsoTakes.includes('image/gif')));
   const pictures = isTaken ? [{ mimeType: type, bytes }] : await converted(type, bytes, signal);
-  return Promise.all(pictures.map((picture) => within(picture, limits).catch(() => {
-    if (limits.isDrawnAnew) throw new Error('It is damaged.');
+  const pages = await Promise.all(pictures.map((picture): PicturePage | Promise<PicturePage> => (isLost(picture) ? picture
     // The provider may still read it.
-    return picture;
-  })));
+    : within(picture, limits).catch(() => (limits.isDrawnAnew ? { problem: 'It is damaged.' } : picture)))));
+  const lost = pages.filter(isLost);
+  if (lost.length === pages.length) throw new Error(problemOf(lost));
+  return pages;
 }

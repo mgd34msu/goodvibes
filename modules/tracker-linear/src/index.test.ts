@@ -209,10 +209,10 @@ describe('tracker-linear', () => {
 
     await expect(
       rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Hijack', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     await expect(
       rpcs.get('linear.issues.list')!({ teamKey: 'ENG', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     expect(exposed.has('sess-forged')).toBe(false);
     expect(taintReads).toEqual([]);
     expect(fetchCalls).toBe(0);
@@ -220,7 +220,7 @@ describe('tracker-linear', () => {
     callerSid = 'sess-exposed';
     await expect(
       rpcs.get('linear.issues.update')!({ id: 'i-1', title: 'Mismatch', sessionId: 'sess-clean' }),
-    ).rejects.toThrow(/does not match caller session/i);
+    ).rejects.toThrow(/only act in its own name/);
     expect(fetchCalls).toBe(0);
   });
 

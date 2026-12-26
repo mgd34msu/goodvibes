@@ -19,6 +19,10 @@
       "types": "./src/pdf.ts",
       "default": "./src/pdf.ts"
     },
+    "./pages": {
+      "types": "./src/pages.ts",
+      "default": "./src/pages.ts"
+    },
     "./pictures": {
       "types": "./src/pictures.ts",
       "default": "./src/pictures.ts"

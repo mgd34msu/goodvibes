@@ -456,7 +456,7 @@ describe('mod-voice', () => {
         ids.push(started.captureId);
       }
       // 5th concurrent capture MUST be rejected
-      await expect(voiceSvc.startCapture({ backend: 'arecord' })).rejects.toThrow(/Maximum concurrent voice capture sessions \(4\)/i);
+      await expect(voiceSvc.startCapture({ backend: 'arecord' })).rejects.toThrow('4 recordings run already. End one of them first.');
 
       // Cancelling one frees a slot
       expect(await voiceSvc.cancelCapture(ids[0]!)).toBe(true);

@@ -330,7 +330,7 @@ for await (const chunk of Bun.stdin.stream()) {
       searxngNonJson = true;
       const badJsonRes = await reg.get('web_search')!.execute({ query: 'non-json-query' }, ctx);
       expect(badJsonRes.ok).toBe(false);
-      expect(badJsonRes.error).toMatch(/invalid non-JSON/i);
+      expect(badJsonRes.error).toStartWith('SearXNG answered, but not with results');
 
       // 6. bg_exec: finished jobs do NOT consume the 8-process concurrency cap, injected env is honored, and exposed sessions stay contained
       const bgTool = reg.get('bg_exec')!;

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   cantBe,
   cantBeRead,
+  chatsOf,
   defineModule,
   type GoodVibesModule,
   hasLineBreak,
@@ -543,34 +544,11 @@ export function createGitLabForgeModule(
       capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
     },
     setup(ctx) {
-      const isVerifiedSession = (sid: string): boolean =>
-        Boolean(options?.isKnownSession?.(sid));
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner GitLab credentials.`,
-          );
-        }
-        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'your GitLab account');
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
-        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
+        if (options?.isKnownSession?.(sid) === false) return;
         options?.exposure?.record(sid, 'gitlab', origin);
         options?.taintLedger?.recordRead(sid, 'gitlab', origin, text);
       };
@@ -585,7 +563,7 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('gitlab.mrs.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: mergeRequests, nextCursor } = await service.until(call?.signal).pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor);
           if (mergeRequests.length > 0) {
             const summary = mergeRequests
@@ -609,7 +587,7 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('gitlab.mrs.create', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.createMergeRequest(p);
         },
       });
@@ -623,7 +601,7 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('gitlab.pipelines.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const pipelines = await service.until(call?.signal).listPipelineChecks(p.projectPath, p.ref);
           if (pipelines.length > 0) {
             const summary = pipelines
@@ -645,7 +623,7 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('gitlab.issues.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.projectPath, p.state ?? 'opened', p.cursor);
           if (issues.length > 0) {
             const summary = issues
@@ -670,35 +648,14 @@ export function createGitLabForgeModule(
           return `Listing GitLab MRs${projectPath ? ` (${projectPath})` : ''}`.slice(0, 120);
         },
         execute: async (i, toolCtx) => {
-          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused gitlab_mrs: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
-            return {
-              output: 'Refused gitlab_mrs: non-owner / peer-exposed session cannot access owner GitLab credentials.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused gitlab_mrs: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const p = i as { projectPath?: string; state?: GitLabMergeRequestState; cursor?: string };
           const { projectPath } = await nameRepository('gitlab', p, ['projectPath'], toolCtx.cwd, options?.findRepository);
           const page = await service.until(toolCtx.signal).pageOfMergeRequests(projectPath, p.state ?? 'opened', p.cursor ?? '');
           const mrs = page.items;
           const output = (mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)') + sayMorePages(page);
-          if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `gitlab:${projectPath.trim()}`, output);
-          }
+          recordRead(chat.sessionId, `gitlab:${projectPath.trim()}`, output);
           return { output, detail: `${mrs.length} MRs` };
         },
       });

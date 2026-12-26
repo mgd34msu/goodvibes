@@ -1,10 +1,11 @@
 /** What Claude Code has stored of its conversations, to go on with one that was cut off and to import others. */
 import { existsSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
-import type { StoredConversation, StoredConversations } from '@goodvibes/driver-core';
+import { idsOfTurns, type AddedMessages, type KnownPosition, type StoredConversation, type StoredConversations } from '@goodvibes/driver-core';
 import { endThread, rest, startThread } from '@goodvibes/sandbox';
 import { asPlainRecord, plainRecords } from './approval-guard.ts';
 import type { HistoryAnswer, HistoryQuestions } from './history-worker-entry.ts';
+import type { ClaudeAdditionsQuestion } from './stored-conversation.ts';
 
 export interface ClaudeStoredMessage {
   readonly type: string;
@@ -12,6 +13,8 @@ export interface ClaudeStoredMessage {
   readonly isQueuedCommand: boolean;
   readonly model: unknown;
   readonly content: unknown;
+  /** When it was written; 0 when it does not say. */
+  readonly at: number;
 }
 
 const BUNDLED_WORKER = '/$bunfs/root/packages/driver-claude-code/src/history-worker-entry.js';
@@ -32,6 +35,7 @@ function storedMessage(value: unknown): ClaudeStoredMessage | undefined {
     isQueuedCommand: entry['isQueuedCommand'] === true,
     model: message['model'],
     content: message['content'],
+    at: Date.parse(String(entry['timestamp'])) || 0,
   };
 }
 
@@ -73,13 +77,23 @@ export async function readClaudeHistory(
 export function claudeStoredConversations(env: Readonly<Record<string, string>>): StoredConversations {
   return {
     list: ({ cwd, cursor, limit }) => askWorker('list', { cwd, offset: Number(cursor ?? 0) || 0, limit }, env),
-    read: async ({ id, cwd }) => {
-      const messages: StoredConversation['messages'][number][] = [];
-      const about = await askWorker('conversation', { sessionId: id, cwd }, env, (part) => { messages.push(...part); });
-      return { ...about, messages };
-    },
+    read: ({ id, cwd }) => withMessages('conversation', { sessionId: id, cwd }, env),
+    readAdded: ({ cwd, left: { sessionId, turns }, known }) => readClaudeAdditions({ sessionId, cwd, known, ours: [...idsOfTurns(turns)] }, env),
     close: async () => {},
   };
+}
+
+export const readClaudeAdditions = (question: ClaudeAdditionsQuestion, env: Readonly<Record<string, string>>): Promise<AddedMessages> =>
+  withMessages('added', question, env);
+
+async function withMessages<K extends 'conversation' | 'added'>(
+  kind: K,
+  request: HistoryQuestions[K]['ask'],
+  env: Readonly<Record<string, string>>,
+): Promise<HistoryQuestions[K]['answer'] & Pick<StoredConversation, 'messages'>> {
+  const messages: StoredConversation['messages'][number][] = [];
+  const about = await askWorker(kind, request, env, (part) => { messages.push(...part); });
+  return { ...about, messages };
 }
 
 /** What Claude Code writes behind a stopped reply: a mark, and before a tool's mark the refusal of that tool. */
@@ -182,16 +196,21 @@ function messageIn(line: string): { readonly message: ClaudeStoredMessage; reado
   return { message, isAside: ASIDES.some((name) => entry?.[name] === true) };
 }
 
-/** Whether the conversation went on in another program after the newest of the messages this one knows. */
-export async function hasUnseenMessages(transcript: string, known: ReadonlySet<string>): Promise<boolean> {
-  if (known.size === 0) return false;
+/** Whether there is anything behind the place up to which GoodVibes has the conversation. `alsoKnown`: messages it has seen besides. */
+export const hasGoneOn = (transcript: string, { lastId, at }: KnownPosition, alsoKnown?: ReadonlySet<string>): Promise<boolean> =>
+  hasUnseenMessages(transcript, (message) => (
+    message.uuid === lastId || alsoKnown?.has(message.uuid) === true || (lastId === undefined && message.at <= at)
+  ));
+
+/** Whether the conversation went on in another program after the newest of the messages this one knows, which `isKnown` is asked for. */
+export async function hasUnseenMessages(transcript: string, isKnown: (message: ClaudeStoredMessage) => boolean): Promise<boolean> {
   const newer: ClaudeStoredMessage[] = [];
   const file = await open(transcript, 'r');
   try {
     for await (const line of linesFromEnd(file)) {
       const found = messageIn(line);
       if (!found) continue;
-      if (known.has(found.message.uuid)) return beforeStop(newer.toReversed()).length > 0;
+      if (isKnown(found.message)) return beforeStop(newer.toReversed()).length > 0;
       if (!found.isAside) newer.push(found.message);
     }
     return false;

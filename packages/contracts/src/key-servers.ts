@@ -9,10 +9,14 @@ type ReadKey = (name: string) => string | undefined;
 interface Destination {
   /** The name under which the address is entered. */
   readonly address: string;
+  /** The name under which a form of the app saves it instead. It counts when nothing stands under `address`. */
+  readonly fromForm?: string | undefined;
   /** Where the calls go without one. */
   readonly usual?: string | undefined;
   /** Up to 4.4 the key went there whatever stood under `address`. */
   readonly wentToUsual?: true | undefined;
+  /** Its address begins with ircs:// and not with https:// or http://. */
+  readonly isIrc?: true | undefined;
 }
 
 const GITHUB: Destination = { address: 'GITHUB_API_BASE', usual: 'https://api.github.com', wentToUsual: true };
@@ -27,6 +31,11 @@ const SENT_TO: ReadonlyMap<string, Destination> = new Map([
   ['AZURE_DEVOPS_PAT', { address: 'AZURE_DEVOPS_API_BASE', usual: 'https://dev.azure.com' }],
   ['LINEAR_API_KEY', { address: 'LINEAR_API_URL', usual: 'https://api.linear.app/graphql' }],
   ['JIRA_API_TOKEN', { address: 'JIRA_BASE_URL' }],
+  ['MATRIX_ACCESS_TOKEN', { address: 'MATRIX_HOMESERVER_URL', fromForm: 'channels.target.origin:matrix' }],
+  ['TEAMS_BOT_TOKEN', { address: 'TEAMS_SERVICE_URL', fromForm: 'channels.target.origin:teams', usual: 'https://smba.trafficmanager.net' }],
+  ['MATTERMOST_TOKEN', { address: 'MATTERMOST_SERVER_URL', fromForm: 'channels.target.origin:mattermost' }],
+  ['IRC_PASSWORD', { address: 'IRC_SERVER_URL', fromForm: 'channels.target.origin:irc', isIrc: true }],
+  ['NTFY_ACCESS_TOKEN', { address: 'NTFY_SERVER_URL' }],
 ]);
 
 export const KEYS_FOR_SERVERS: readonly string[] = [...SENT_TO.keys()];
@@ -38,30 +47,40 @@ const LINE_BREAK_RE = /[\r\n\0]/;
 /** Such as `op://…`, which stands for a key that is kept elsewhere. */
 const REFERENCE_RE = /(?:^|[\s=,;:'"])(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
 
-const canBeAddress = (text: string): boolean => (/^https?:/i.test(text) ? URL.canParse(text) : REFERENCE_RE.test(text));
+function canBeAddress(text: string, { isIrc }: Pick<Destination, 'isIrc'>): boolean {
+  const scheme = /^(https?|ircs?):/i.exec(text)?.[1]?.toLowerCase();
+  if (scheme === undefined) return REFERENCE_RE.test(text);
+  return (isIrc ? scheme === 'ircs' : scheme.startsWith('http')) && URL.canParse(text.replace(/^ircs/i, 'https'));
+}
 
 /** For what is about to be saved: refuses what can't be the address of a server, so that the one before stays in force. */
 export function assertAddresses(changes: SecretChanges): void {
-  for (const { address } of SENT_TO.values()) {
-    const typed = changes[address]?.trim();
-    if (typed && !canBeAddress(typed)) throw new SignInNeededError(hasToLookLike(address));
+  for (const to of SENT_TO.values()) {
+    for (const name of [to.address, to.fromForm]) {
+      const typed = name && changes[name]?.trim();
+      if (typed && !canBeAddress(typed, to)) throw new SignInNeededError(hasToLookLike(to.address));
+    }
   }
 }
 
 /** `https://github.com` for `https://api.github.com/`. A reference to a password manager stays as it is. */
-function serverIn(address: string): string {
-  const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `https://${address}`;
+function serverIn(address: string, { isIrc }: Pick<Destination, 'isIrc'>): string {
+  const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `${isIrc ? 'ircs' : 'https'}://${address}`;
+  if (isIrc) return url;
   if (!/^https?:/i.test(url) || !URL.canParse(url)) return address;
   const { protocol, host } = new URL(url);
   const name = host.replace(/\.(?=:|$)/, '');
   return `${protocol}//${name.replace(/^(?:api|www)\.(?=(?:github\.com|gitlab\.com|bitbucket\.org|linear\.app|[^.]+\.ghe\.com)$)/, '')}`;
 }
 
+const addressIn = ({ address, fromForm }: Destination, read: ReadKey): string | undefined =>
+  read(address)?.trim() || (fromForm && read(fromForm)?.trim()) || undefined;
+
 /** The server that a key goes to with the address that `read` finds. Undefined without one, and for every other key. */
 function serverOfKey(key: string, read: ReadKey): string | undefined {
   const to = SENT_TO.get(key);
-  const address = to && (read(to.address)?.trim() || to.usual);
-  return address ? serverIn(address) : undefined;
+  const address = to && (addressIn(to, read) ?? to.usual);
+  return address ? serverIn(address, to) : undefined;
 }
 
 /**
@@ -72,7 +91,7 @@ function serverOfOlderKey(key: string, saved: ReadKey, env: ReadKey): string | u
   const to = SENT_TO.get(key);
   if (to === undefined) return undefined;
   if (to.wentToUsual) return serverOfKey(key, () => undefined);
-  return !saved(to.address)?.trim() && env(to.address)?.trim() ? NOT_KNOWN : serverOfKey(key, saved);
+  return !addressIn(to, saved) && env(to.address)?.trim() ? NOT_KNOWN : serverOfKey(key, saved);
 }
 
 /** For which server each key is that was saved without a note of it. */
@@ -87,11 +106,12 @@ export function noteAfter(
   key: string,
   { isNew, note, before, after, env }: { readonly isNew: boolean; readonly note: string | undefined; readonly before: ReadKey; readonly after: ReadKey; readonly env: ReadKey },
 ): string | undefined {
-  const inForce = (): string | undefined => serverOfKey(key, (name) => after(name)?.trim() || env(name));
+  const to = SENT_TO.get(key);
+  const saved = to && addressIn(to, after);
+  const inForce = (): string | undefined => (saved === undefined ? serverOfKey(key, env) : serverIn(saved, to));
   if (isNew) return note ?? inForce();
   const kept = note ?? serverOfOlderKey(key, before, env);
-  const address = SENT_TO.get(key)?.address;
-  const isSavedNow = address !== undefined && Boolean(after(address)?.trim()) && after(address) !== before(address);
+  const isSavedNow = to !== undefined && saved !== undefined && saved !== addressIn(to, before);
   return kept || (isSavedNow ? inForce() : kept);
 }
 
@@ -148,13 +168,13 @@ export function usableKey(entered: string | undefined, name: string): string {
 
 /** The token that is in force for a service and the address it goes to. Refuses when the two don't belong together. */
 export function signInFor(tokenKey: string, entered: EnteredKeys): { readonly token: string; readonly isSaved: boolean; readonly address: string } {
-  const { address: addressKey = '', usual } = SENT_TO.get(tokenKey) ?? {};
+  const { address: addressKey = '', usual, isIrc } = SENT_TO.get(tokenKey) ?? {};
   const token = readEntered(tokenKey, entered);
   const address = readEntered(addressKey, entered);
   const inForce = address.value?.trim() || usual;
   if (inForce === undefined) throw new SignInNeededError(notEntered(addressKey));
   const usable = usableKey(token.value, tokenKey);
-  if (!canBeAddress(inForce)) throw new SignInNeededError(hasToLookLike(addressKey));
+  if (!canBeAddress(inForce, { isIrc })) throw new SignInNeededError(hasToLookLike(addressKey));
   const problem = whyNotSent(tokenKey, token, address, entered);
   if (problem !== undefined) throw new SignInNeededError(problem);
   return { token: usable, isSaved: token.isSaved, address: inForce };

@@ -7,8 +7,15 @@ const LINKS_KIND = 'message.links';
 const PASS_KIND = 'message.pass';
 
 const NodeIdsSchema = z.array(z.string().min(1).max(256)).max(256);
-/** The machines one is linked with, and those that may be linked again in a moment. */
-const LinksSchema = z.object({ linked: NodeIdsSchema, awaited: NodeIdsSchema });
+/**
+ * The machines one is linked with, and those that may be linked again in a moment. `earlier` are those of the linked ones
+ * that have an earlier version, which don't speak over a third machine, and whether each leads the group by its own words.
+ */
+const LinksSchema = z.object({
+  linked: NodeIdsSchema,
+  awaited: NodeIdsSchema,
+  earlier: z.array(z.object({ nodeId: z.string().min(1).max(256), leads: z.boolean().optional() })).max(256).optional(),
+});
 type Links = z.infer<typeof LinksSchema>;
 const PassSchema = z.object({ to: z.string().min(1).max(256), from: z.string().min(1).max(256).optional(), kind: z.string().max(64), payload: z.unknown() });
 
@@ -17,6 +24,8 @@ export interface MeshPathsPort {
   found(nodeId: string): void;
   /** There is none any more. */
   lost(nodeId: string): void;
+  /** That machine has an earlier version, as one that is linked with it says. */
+  isEarlier(nodeId: string): void;
 }
 
 export class MeshPaths {
@@ -89,7 +98,15 @@ export class MeshPaths {
     if (!this.told.has(env.senderId)) this.tellLinks();
     if (env.kind === LINKS_KIND) {
       const links = LinksSchema.safeParse(env.payload).data;
-      if (links) this.change(() => { this.links.set(env.senderId, links); }, links.linked);
+      if (!links) return undefined;
+      const { leads } = this.svc.earlier;
+      const earlier = links.earlier ?? [];
+      for (const { nodeId, leads: isLeading } of earlier) {
+        leads.told(nodeId, env.senderId, isLeading);
+        this.port.isEarlier(nodeId);
+      }
+      leads.toldNoMore(env.senderId, earlier.map(({ nodeId }) => nodeId));
+      this.change(() => { this.links.set(env.senderId, links); }, links.linked);
       return undefined;
     }
     if (env.kind !== PASS_KIND) return env;
@@ -107,6 +124,7 @@ export class MeshPaths {
   lostLink(nodeId: string): void {
     this.told.delete(nodeId);
     this.port.lost(nodeId);
+    this.svc.earlier.leads.toldNoMore(nodeId);
     // Whatever went over it is gone, too.
     for (const other of this.links.get(nodeId)?.linked ?? []) if (!this.isLinked(other) && other !== this.svc.group.nodeId) this.port.lost(other);
     this.tellLinks();
@@ -146,13 +164,19 @@ export class MeshPaths {
   }
 
   /** Tells every linked machine which others are linked here. With two machines there is nothing to say. */
-  private tellLinks(): void {
+  tellLinks(): void {
     if (this.isDisposed) return;
+    const { earlier } = this.svc;
     const others = this.svc.group.listMembers().filter((m) => !m.revoked && m.nodeId !== this.svc.group.nodeId).map((m) => m.nodeId);
     const linked = others.filter((nodeId) => this.isLinked(nodeId));
     const awaited = others.filter((nodeId) => !linked.includes(nodeId) && this.svc.mayPeerConnect(nodeId));
     for (const nodeId of linked) {
-      const links: Links = { linked: linked.filter((other) => other !== nodeId), awaited };
+      const those = linked.filter((other) => other !== nodeId);
+      const links: Links = {
+        linked: those,
+        awaited,
+        earlier: those.filter((other) => earlier.isEarlier(other)).map((other) => ({ nodeId: other, leads: earlier.leads.isLeading(other) })),
+      };
       const text = JSON.stringify(links);
       const before = this.told.get(nodeId);
       this.told.set(nodeId, text);

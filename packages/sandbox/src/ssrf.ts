@@ -887,7 +887,7 @@ export async function pinnedHttpRequestAnyAddress(
 }
 
 interface SafePublicOptions {
-  readonly signal?: AbortSignal | undefined;
+  readonly signal: AbortSignal;
   readonly headers?: Record<string, string> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -909,27 +909,27 @@ const MOST_REDIRECTS = 20;
  * (when using the real transport), manual redirect re-validation, cross-origin credential stripping
  * and redirect loop detection. The body is not read yet, and `url` is where it comes from in the end.
  */
-export async function openSafePublic(rawUrl: string, options?: SafePublicOptions): Promise<{ readonly url: string; readonly response: Response }> {
-  const fetchFn = options?.fetchImpl ?? fetch;
+export async function openSafePublic(rawUrl: string, options: SafePublicOptions): Promise<{ readonly url: string; readonly response: Response }> {
+  const { signal } = options;
+  const fetchFn = options.fetchImpl ?? fetch;
   const usePinnedRealSocket = fetchFn === fetch;
 
   const resolveDest = async (target: string): Promise<ResolvedDestination> => {
-    if (options?.dnsLookupFn) {
+    if (options.dnsLookupFn) {
       return resolveSafePublicDestination(target, options.dnsLookupFn, { requireHttps: options.requireHttps });
     }
     if (!usePinnedRealSocket) {
-      const parsed = options?.requireHttps ? assertSafePublicHttpsUrl(target) : assertSafePublicHttpUrl(target);
+      const parsed = options.requireHttps ? assertSafePublicHttpsUrl(target) : assertSafePublicHttpUrl(target);
       return { url: parsed, addresses: [] };
     }
-    return resolveSafePublicDestination(target, undefined, { requireHttps: options?.requireHttps });
+    return resolveSafePublicDestination(target, undefined, { requireHttps: options.requireHttps });
   };
 
-  const signal = options?.signal ?? AbortSignal.timeout(15_000);
   const lookUp = (target: string): Promise<ResolvedDestination> => withinLimit(resolveDest(target), signal);
   let current = await lookUp(rawUrl);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
-  let activeHeaders: Record<string, string> = { ...(options?.isPacked ? {} : { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` }), ...(options?.headers ?? {}) };
+  let activeHeaders: Record<string, string> = { ...(options.isPacked ? {} : { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` }), ...options.headers };
 
   for (let hop = 0; hop <= MOST_REDIRECTS; hop += 1) {
     const { url, addresses } = current;
@@ -938,8 +938,8 @@ export async function openSafePublic(rawUrl: string, options?: SafePublicOptions
           method: 'GET',
           headers: activeHeaders,
           signal,
-          isOpenEnded: options?.isOpenEnded,
-          isPacked: options?.isPacked,
+          isOpenEnded: options.isOpenEnded,
+          isPacked: options.isPacked,
         })
       : await fetchFn(url.toString(), {
           method: 'GET',
@@ -947,7 +947,7 @@ export async function openSafePublic(rawUrl: string, options?: SafePublicOptions
           headers: activeHeaders,
           signal,
         });
-    options?.onAnswer?.(url.toString());
+    options.onAnswer?.(url.toString());
 
     if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {
       const location = resp.headers.get('location');
@@ -969,16 +969,6 @@ export async function openSafePublic(rawUrl: string, options?: SafePublicOptions
     return { url: url.toString(), response: resp };
   }
   throw new Error(`Too many HTTP redirects (max ${MOST_REDIRECTS})`);
-}
-
-/** The same with the beginning of the body as text. */
-export async function fetchSafePublicText(
-  rawUrl: string,
-  options?: SafePublicOptions & { readonly maxBytes?: number | undefined },
-): Promise<{ readonly status: number; readonly ok: boolean; readonly finalUrl: string; readonly text: string; readonly truncated: boolean }> {
-  const { url, response } = await openSafePublic(rawUrl, options);
-  const { text, truncated } = await readBoundedTextStream(response, options?.maxBytes ?? 256 * 1024);
-  return { status: response.status, ok: response.ok, finalUrl: url, text, truncated };
 }
 
 export type PinnedHttpsFetchImpl = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;

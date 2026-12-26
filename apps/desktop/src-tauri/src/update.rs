@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::hosts::ShownHost;
@@ -155,7 +155,7 @@ pub fn answer_without_window() {
             std::process::exit(0);
         }
         Some("--service") => {
-            let mut service = Command::new(own_service().unwrap_or_default());
+            let mut service = outside::command_of_service(own_service().unwrap_or_default());
             service.args(args);
             #[cfg(unix)]
             let why = std::os::unix::process::CommandExt::exec(&mut service).to_string();
@@ -254,8 +254,7 @@ pub(crate) fn update_app(
         Ok(only) => only,
     };
     let could_not = |why: String| format!("The desktop app can't be updated: {why}");
-    // It is in the AppImage as this app is, so it gets the same environment.
-    let mut service = Command::new(own_service().unwrap_or_default());
+    let mut service = outside::command_of_service(own_service().unwrap_or_default());
     service.arg("--update-app");
     if is_look_only {
         service.arg("look");

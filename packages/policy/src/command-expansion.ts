@@ -35,6 +35,7 @@ import {
   GIT_READONLY_SAFE_BOOL_SHORT_CHARS,
 } from './shell-ast/option-flag-specs.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
+import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
@@ -723,6 +724,7 @@ export function expandCommandPathsForSensitiveCheck(
   commands: readonly string[],
   workspaceRoot: string,
   rawInput?: Readonly<Record<string, unknown>>,
+  knownFolders?: KnownFolders,
 ): string[] {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const rawExtracted = extractRawInputPaths(rawInput);
@@ -759,7 +761,7 @@ export function expandCommandPathsForSensitiveCheck(
   };
   for (const cmd of commands) {
     for (const startBase of baseDirs) {
-      const walked = walkShellCommand(cmd, { cwd: startBase, readScripts: true });
+      const walked = walkShellCommand(cmd, { cwd: startBase, readScripts: true, knownFolders });
       const assignedMap = buildShellAssignedVarMap(
         collectCombinedShellAssignments(walked.assignments, walked.programs),
         process.env,

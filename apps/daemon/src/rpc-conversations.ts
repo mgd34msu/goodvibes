@@ -9,7 +9,6 @@ import {
   type ModuleContext,
 } from '@goodvibes/contracts';
 import type { DaemonContext } from './daemon-context.ts';
-import { ProgramConversations } from './program-conversations.ts';
 
 const PROGRAM = {
   driverId: DriverIdSchema,
@@ -25,7 +24,7 @@ const CONVERSATION = {
 
 /** The conversations other programs have: listing them, importing some, deleting one. */
 export function registerConversationRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
-  const conversations = new ProgramConversations(daemon);
+  const conversations = daemon.programConversations;
 
   ctx.registerRpc({
     method: 'conversations.programs',

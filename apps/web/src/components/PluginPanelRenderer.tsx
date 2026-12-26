@@ -455,25 +455,16 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlError(null);
 
     const fetchText = async (address: string): Promise<string> => {
-      if (!isRelayTransport) {
-        const resp = await fromService(fetch(address, {
-          method: 'GET',
-          headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
-          ...(abort ? { signal: abort.signal } : {}),
-        }), abort?.signal);
-        const text = await fromService(resp.text(), abort?.signal);
-        if (!resp.ok) throw refusal(resp.status, text);
-        return text;
-      }
-      const tunnel = client.getRelayTunnel?.();
-      if (!tunnel || !tunnel.isConnected) throw new NotReachedError();
-      const resp = await tunnel.request({
+      const tunnel = isRelayTransport ? client.getRelayTunnel?.() : undefined;
+      if (isRelayTransport && !tunnel?.isConnected) throw new NotReachedError();
+      const init: RequestInit = {
         method: 'GET',
-        path: address,
-        headers: activeBearerToken ? { authorization: `Bearer ${activeBearerToken}` } : {},
-      });
-      const text = new TextDecoder('utf-8', { fatal: false }).decode(resp.body);
-      if (resp.status < 200 || resp.status >= 300) throw refusal(resp.status, text);
+        headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
+        ...(abort ? { signal: abort.signal } : {}),
+      };
+      const resp = await fromService(tunnel ? tunnel.fetch(address, init) : fetch(address, init), abort?.signal);
+      const text = await fromService(resp.text(), abort?.signal);
+      if (!resp.ok) throw refusal(resp.status, text);
       return text;
     };
 

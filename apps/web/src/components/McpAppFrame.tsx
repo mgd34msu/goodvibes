@@ -308,10 +308,11 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   useSurroundings(room, (change) => { if (due.current.isReady) void bridge.current?.tell('ui/notifications/host-context-changed', change); });
 
   useEffect(() => {
-    if (!mustFetch) return undefined;
+    // It is there already when its tab is opened again.
+    if (!mustFetch || html !== undefined) return undefined;
     const gone = new AbortController();
     const call: ProgramRpcCall = client && !isByPerson ? quietly(client) : callWithStepUp;
-    void call('mcp.apps.readResource', { ...at, uri }).then(async (answer) => {
+    void call('mcp.apps.readResource', { ...at, uri }, { signal: gone.signal }).then(async (answer) => {
       if (gone.signal.aborted) return;
       const found = htmlOf(answer);
       if (found === undefined) throw new Error('The MCP server gave no page that can be shown.');

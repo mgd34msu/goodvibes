@@ -1,6 +1,8 @@
 import {
+  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
   isLoopbackRelayHost,
   RELAY_CODE_HEADER,
+  RELAY_IN_PIECES_HEADER,
   RELAY_VIA_HEADER,
   validateRelayUrlSyntax,
 } from '@goodvibes/relay-protocol';
@@ -15,7 +17,9 @@ import type * as ModSkills from '@goodvibes/mod-skills';
 import type * as ModWorkflows from '@goodvibes/mod-workflows';
 
 export {
+  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
   RELAY_CODE_HEADER,
+  RELAY_IN_PIECES_HEADER,
   RELAY_VIA_HEADER,
 };
 

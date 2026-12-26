@@ -974,7 +974,7 @@ describe('setup signals and budget cancel', () => {
     journal.save(
       localBinding,
       {
-        command: { requestId: 'req-\u202e-spoof', inputId: 'inp-1', text: 'test' },
+        command: { requestId: 'req-\u202e-spoof', inputId: 'inp-1', text: 'a \u202espoof' },
         state: 'blocked',
         sessionId: 'sess-\u202e-spoof',
         reason: 'semantic',
@@ -991,7 +991,7 @@ describe('setup signals and budget cancel', () => {
       standaloneDaemonOptions: { dataDir },
     });
     expect(statusCode).toBe(1);
-    expect(statusText).toContain('req--spoof');
+    expect(statusText).toContain('Its message: a spoof');
     expect(statusText).not.toContain('\u202e');
 
     let resumeErr = '';
@@ -1003,7 +1003,7 @@ describe('setup signals and budget cancel', () => {
       standaloneDaemonOptions: { dataDir },
     });
     expect(resumeCode).toBe(1);
-    expect(resumeErr).toContain('req--spoof');
+    expect(resumeErr).toContain('was refused (semantic)');
     expect(resumeErr).not.toContain('\u202e');
 
     let cancelText = '';
@@ -1015,7 +1015,7 @@ describe('setup signals and budget cancel', () => {
       standaloneDaemonOptions: { dataDir },
     });
     expect(cancelCode).toBe(0);
-    expect(cancelText).toContain('req--spoof');
+    expect(cancelText).toContain('is forgotten');
     expect(cancelText).not.toContain('\u202e');
   });
 

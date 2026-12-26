@@ -1761,7 +1761,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const { nodes } = await readKnowledge((method, params) => callWithAutoEnable(ctx, 'mod-knowledge', method, params), query, 0);
         if (nodes.length === 0) { ctx.write('No entries found.\n'); return; }
-        for (const n of nodes) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
+        for (const n of nodes) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)}\n`);
       },
     }),
     defineCommand({

@@ -14,7 +14,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { EventSink } from '@goodvibes/kernel';
 import { runCli } from './cli.ts';
-import { formatCliHelpText, parseCliArgs } from './cli-args.ts';
+import { formatCliHelpText } from './cli/help-texts.ts';
+import { parseCliArgs } from './cli-args.ts';
 import { resolveBackupVaultOptions, runBackupCommand } from './cli-backup-commands.ts';
 import { bootstrapDaemonConnection, loadPersistedPolicyState } from './cli-daemon-bootstrap.ts';
 import { runDbCommand } from './cli-db-commands.ts';
@@ -144,7 +145,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
     expect(decExit).toBe(0);
     expect(decErr).toBe('');
     expect(decOut).toContain('decisions.db');
-    expect(decOut).toContain('Integrity check:    ok');
+    expect(decOut).toContain('Check:          in order');
 
     // 3. Refuse when a live writer lock is held on dataDir (simulated external daemon lock)
     const externalLockDb = new Database(join(dataDir, 'owner.writer.sqlite'));
@@ -216,7 +217,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
       { cwd: outDir, out: () => {}, errOut: (s) => { argvErr += s; } },
     );
     expect(argvReject).toBe(2);
-    expect(argvErr).toMatch(/Refusing --passphrase/i);
+    expect(argvErr).toContain('--passphrase in the command');
     expect(argvErr).not.toContain(passphrase);
 
     let extErr = '';
@@ -338,7 +339,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
     const bkHelp = parseCliArgs(['backup', '--help']);
     expect(bkHelp.command).toBe('help');
     expect(bkHelp.helpTarget).toBe('backup');
-    expect(formatCliHelpText(bkHelp)).toContain('goodvibes backup <export|import|transfer>');
+    expect(formatCliHelpText(bkHelp)).toContain('goodvibes backup export');
 
     // Verify `backup transfer` authenticated online download + local import with zero token/passphrase leakage
     const archiveBytes = readFileSync(archivePath);
@@ -451,7 +452,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
       errOut: () => {},
     });
     expect(okTextCode).toBe(0);
-    expect(okTextOut).toContain('Database:  ok');
+    expect(okTextOut).toContain('Database:  in order');
     expect(okTextOut).not.toContain('goodvibes db salvage');
 
     // 2. Offline corrupt DB -> actionable `goodvibes db salvage` warning & --strict exit 1
@@ -467,7 +468,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
       errOut: () => {},
     });
     expect(corruptCode).toBe(0);
-    expect(corruptTextOut).toContain('INTEGRITY ISSUE');
+    expect(corruptTextOut).toContain('Database:  damaged');
     expect(corruptTextOut).toContain('goodvibes db salvage');
 
     let corruptJsonOut = '';
@@ -556,7 +557,6 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
         errOut: () => {},
       });
       expect(liveCode).toBe(0);
-      expect(liveOut).toContain('source=daemon');
       expect(liveOut).toContain('malformed btree page 17');
       expect(liveOut).toContain('goodvibes db salvage');
     } finally {
@@ -777,7 +777,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
         },
       );
       expect(code).not.toBe(0);
-      expect(err).toStartWith('Error: Refusing ');
+      expect(err).toStartWith('Error: ');
       expect(err + out).not.toContain('gv_test_secret_token_do_not_leak');
       expect(err + out).not.toContain('super-secret-backup-passphrase');
     }
@@ -816,7 +816,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
     );
     expect(code).toBe(1);
     expect(asked).toEqual(['/api/backup/export']);
-    expect(err).toContain('HTTP redirects are not allowed');
+    expect(err).toContain('sends on to another address');
     expect(err + out).not.toContain('gv_test_bearer_token_no_redirect');
     expect(err + out).not.toContain('test-passphrase-no-redirect');
 

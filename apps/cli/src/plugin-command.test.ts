@@ -403,7 +403,7 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
       pinnedRequestImpl: async () => new Response('', { status: 302, headers: { location: 'http://127.0.0.1/secret' } }),
     });
     expect(redirCode).toBe(1);
-    expect(JSON.parse(out3).error).toContain('redirects are not allowed');
+    expect(JSON.parse(out3).error).toContain('sends on to another one');
 
     // 4. Custom `fetchImpl` injection continues to work cleanly for unit tests
     let out4 = '';

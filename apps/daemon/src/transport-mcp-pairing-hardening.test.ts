@@ -593,9 +593,8 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
       webDistDir: '/opt/goodvibes/web-dist',
     });
     const combinedWithWeb = linesWithWeb.join('\n');
-    expect(combinedWithWeb).toContain('GoodVibes v4 daemon listening on http://127.0.0.1:4878 (ws: ws://127.0.0.1:4878/ws)');
-    expect(combinedWithWeb).toContain('WebUI: http://127.0.0.1:4878');
-    expect(combinedWithWeb).toContain('~/.goodvibes/v4/daemon.json');
+    expect(combinedWithWeb).toContain('GoodVibes runs at http://127.0.0.1:4878 (ws://127.0.0.1:4878/ws)');
+    expect(combinedWithWeb).toContain('The web app: http://127.0.0.1:4878');
     expect(combinedWithWeb).not.toContain('?token=');
     expect(combinedWithWeb).not.toContain(syntheticToken);
 

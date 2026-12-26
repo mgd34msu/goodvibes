@@ -965,7 +965,7 @@ describe('mcp serve policy and cancel', () => {
       },
     });
     expect(relayExit).toBe(0);
-    expect(relayOut).toContain('relay server listening on ws://127.0.0.1:');
+    expect(relayOut).toContain('The relay runs at ws://127.0.0.1:');
     expect(healthCheckOk).toBe(true);
   });
 });

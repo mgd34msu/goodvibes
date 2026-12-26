@@ -113,7 +113,7 @@ export function buildHostsModal(input: {
   const focused = filtered[clamped];
 
   const hints = input.mode === 'form'
-    ? [['↑↓/tab', 'field'], ['←→', 'other value'],['⏎', 'save'], ['esc', 'back']] as const
+    ? [['↑↓/tab', 'field'], ['←→', 'other value'], ['⏎', 'save'], ['esc', 'back']] as const
     : input.confirmRemoveId
       ? [['y/⏎', 'confirm remove'], ['n/esc', 'cancel']] as const
       : [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'add'], ['ctrl+d', 'remove'], ['ctrl+r', 'refresh'], ['esc', 'close']] as const;

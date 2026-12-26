@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { actingChat, type ActingChat, defineModule, type GoodVibesModule, RefusedError, unrefTimer } from '@goodvibes/contracts';
+import { actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, RefusedError, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -279,9 +279,6 @@ function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   if (/[\r\n\0]/.test(value)) return true;
   return isUrlKey ? EXTERNAL_URL_SECRET_REF_RE.test(value) : UNRESOLVED_SECRET_REF_RE.test(value);
 }
-
-/** A saved token only goes to an address that was saved with it, never to one from the environment. */
-const NO_HOME_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
 
 const notReadFromManager = (key: string): Error => new Error(`${key} is only a reference to where it is kept, such as in a password manager, and could not be read there. Put the reference right or enter what it stands for.`);
 
@@ -662,7 +659,7 @@ export class ChannelManager implements MessageTaker {
 
   private async savedForAsync(key: string, serverKey: string): Promise<string | undefined> {
     const isFor = this.options?.secretStore?.savedFor?.(key);
-    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : undefined;
+    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : isFor;
   }
 
   readonly savedSecrets: SavedSecrets = {
@@ -697,22 +694,6 @@ export class ChannelManager implements MessageTaker {
       return syncVal;
     }
     return this.lookupSecretAsync(key);
-  }
-
-  private async lookupFirstVaultSecretAsync(keys: readonly string[]): Promise<string | undefined> {
-    for (const key of keys) {
-      const val = await this.lookupVaultSecretAsync(key);
-      if (val) return val;
-    }
-    return undefined;
-  }
-
-  private async lookupFirstEnvSecretAsync(keys: readonly string[]): Promise<string | undefined> {
-    for (const key of keys) {
-      const val = await this.lookupEnvSecretAsync(key);
-      if (val) return val;
-    }
-    return undefined;
   }
 
   private hasSessionsTable(): boolean {
@@ -3264,73 +3245,18 @@ export class ChannelManager implements MessageTaker {
           isThere: (message, id, since) => hasArrivedOnNtfy(asked(ntfyMessageId, message, id, since), accessToken, profile.target),
         };
       } else if (profile.kind === 'homeassistant') {
-        const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;
-        const haUrlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
-        const haTokenKeys = [
-          'HOME_ASSISTANT_TOKEN',
-          'HOMEASSISTANT_TOKEN',
-          'HA_TOKEN',
-          'HOME_ASSISTANT_ACCESS_TOKEN',
-          'HOMEASSISTANT_ACCESS_TOKEN',
-          'HA_ACCESS_TOKEN',
-        ] as const;
-        const vaultHaToken = await this.lookupFirstVaultSecretAsync(haTokenKeys);
-        let rawHaUrl: string | undefined;
-        let haToken: string | undefined;
-        if (persistedHaUrl) {
-          rawHaUrl = persistedHaUrl;
-          haToken = vaultHaToken;
-          if (!haToken && !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-            for (const key of haTokenKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                haToken = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-          }
-          if (!haToken) {
-            haToken = await this.lookupFirstEnvSecretAsync(haTokenKeys);
-          }
-        } else if (vaultHaToken) {
-          const vaultHaUrl = await this.lookupFirstVaultSecretAsync(haUrlKeys);
-          if (!vaultHaUrl) {
-            throw new Error(NO_HOME_ADDRESS_SAVED);
-          }
-          rawHaUrl = vaultHaUrl;
-          haToken = vaultHaToken;
-        } else {
-          let resolvedTokenFromAsync: string | undefined;
-          let resolvedUrlFromAsync: string | undefined;
-          if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-            for (const key of haTokenKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                resolvedTokenFromAsync = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-            for (const key of haUrlKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                resolvedUrlFromAsync = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-          }
-          if (resolvedTokenFromAsync) {
-            haToken = resolvedTokenFromAsync;
-            rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys)) ?? resolvedUrlFromAsync;
-            if (!rawHaUrl) {
-              throw new Error(NO_HOME_ADDRESS_SAVED);
-            }
-          } else {
-            rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys))
-              ?? resolvedUrlFromAsync
-              ?? (await this.lookupFirstEnvSecretAsync(haUrlKeys));
-            haToken = await this.lookupFirstEnvSecretAsync(haTokenKeys);
-          }
-        }
+        const { secretResolverAsync, vaultSecretResolverAsync } = this.options ?? {};
+        const { address: rawHaUrl, token: haToken } = await homeAssistantSignIn({
+          address: this.options?.resolveHomeAssistantBaseUrl?.()?.trim(),
+          readSaved: (name) => this.lookupVaultSecretAsync(name),
+          readEither: vaultSecretResolverAsync || !secretResolverAsync ? undefined : async (name) => {
+            const found = (await secretResolverAsync(name))?.trim();
+            return found ? this.resolveExternalRefOrThrow(name, found) : undefined;
+          },
+          readEnv: (name) => this.lookupEnvSecretAsync(name),
+          env: process.env,
+          savedFor: (name) => this.savedForAsync(name, 'HOME_ASSISTANT_URL'),
+        });
         addErrorSecret(haToken);
         if (!rawHaUrl || !haToken) {
           throw new Error(

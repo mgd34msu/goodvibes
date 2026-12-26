@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { addressNotSaved, cantBeRead, fileText, firstChars, unrefTimer, type FoundFile, type PdfQuestion } from '@goodvibes/contracts';
+import { addressNotSaved, cantBeRead, fileText, firstChars, unrefTimer, whyNotSent, type FoundFile, type PdfQuestion } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 
@@ -716,6 +716,10 @@ export class EmailService {
         if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
         return null;
       }
+      const problem = whyNotSent(
+        passKey, { value: vaultPass.value, isSaved: true }, { value: vaultHost.value, isSaved: true }, { env, savedFor: this.transport?.serverOfToken },
+      );
+      if (problem !== undefined) throw new Error(problem);
       const vaultUser = await this.lookupVaultDetailedAsync(userKey);
       const foundUser = vaultUser.present ? vaultUser : await this.lookupEnvDetailedAsync(userKey);
       if (foundUser.present && !foundUser.value) throw new Error(cantBeRead(userKey));

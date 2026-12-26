@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import { placesOfOlderKeys } from '@goodvibes/contracts';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 
 /**
@@ -28,9 +29,25 @@ export function saveWithKeys(db: Database, saveRest: () => void, saveKeys: () =>
  * saved them so, also when it came back in between, and a key without it would go along to whatever address comes next.
  */
 export function noteWhatKeysAreFor(secrets: EncryptedSecretsStore, places: Readonly<Record<string, string | undefined>>): void {
+  orAtNextStart(() => { secrets.noteFor(places); });
+}
+
+function orAtNextStart(note: () => void): void {
   try {
-    secrets.noteFor(places);
+    note();
   } catch (err) {
     console.warn(`[goodvibes-daemon] For which addresses the stored keys are is noted at the next start: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/**
+ * The same for the keys whose address is saved under a name beside them. That of Home Assistant stood in a table up to
+ * 4.4 and is put beside its token here.
+ */
+export async function noteServersOfKeys(db: Database, secrets: EncryptedSecretsStore): Promise<void> {
+  const { addressToCarry, SAVED_ADDRESS } = await import('@goodvibes/mod-homeassistant/saved-address');
+  const home = addressToCarry(db, secrets.get(SAVED_ADDRESS));
+  const saved = (name: string): string | undefined => (name === SAVED_ADDRESS && home ? home : secrets.get(name));
+  noteWhatKeysAreFor(secrets, placesOfOlderKeys(saved, (name) => process.env[name]));
+  if (home) orAtNextStart(() => { secrets.setAll({ [SAVED_ADDRESS]: home }); });
 }

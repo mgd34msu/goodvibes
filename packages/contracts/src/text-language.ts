@@ -1,7 +1,9 @@
 /**
  * The language a text is written in, by its script and by the words, letters and endings each language uses most. It is
- * asked for each text a speech service speaks, so it costs well under a millisecond and needs nobody else.
+ * asked for each text that is read aloud, so it costs well under a millisecond and needs nobody else. The web app loads it
+ * when its browser speaks, so it stands apart from the schemas.
  */
+import { speechLanguage } from './speech-language.ts';
 
 /** Scripts of one language. Chinese characters are also in Japanese texts, which have others of their own beside them. */
 const SCRIPT_LANGUAGES: Readonly<Record<string, string>> = {
@@ -135,6 +137,7 @@ const WORDS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     su: 'jeung dina nu anu ka ti di ieu éta teu henteu tina pikeun sareng geus parantos tiasa abdi kuring anjeun manéhna urang lamun tapi ogé '
       + 'sadaya kabéh ayeuna dieu isukan anyar nyaéta sabab',
     zu: 'futhi ukuthi manje konke zonke ngoba noma uma kanye lapha namhlanje kusasa kodwa kakhulu wena mina entsha ukuze yebo cha',
+    xh: 'kwaye ukuba ngoku konke zonke okanye kunye apha namhlanje ngomso kodwa kakhulu wena mna entsha ukuze hayi enkosi emva phambi ukusuka',
   },
   Cyrillic: {
     ru: 'и в не на что я с он а как это по но к у за из от все его то же вы ты мы она они так было есть для быть если уже или ещё еще до вас мне '
@@ -278,17 +281,61 @@ function languageOf(text: string, used: readonly string[]): string | undefined {
   return used.find((language) => (scores.get(language) ?? 0) >= best[1] * NEARLY || alike?.includes(language)) ?? best[0];
 }
 
-/** Whether a language is written in the letters of this one, so that an English voice can at least spell it. */
-export function isLatinLanguage(language: string): boolean {
-  return language in WORDS['Latin']!;
-}
-
 /**
  * The language of a text in two or three letters, or nothing when the text doesn't tell. `used` are the languages the
  * person uses: between two that are nearly as likely, one of those is taken.
  */
-export function textLanguage(text: string, used: readonly string[] = []): string | undefined {
+function textLanguage(text: string, used: readonly string[] = []): string | undefined {
   const plain = text.slice(0, MAX_LOOKED_AT).normalize('NFC')
     .replace(PROGRAM_WORD_RE, (word) => (/[\d_/\\@#+]|\p{L}[.:]\p{L}|\p{Ll}\p{Lu}|^\p{Lu}{2,5}[.:]*$/u.test(word) ? ' ' : word));
   return languageOf(plain.replace(QUOTE_RE, ' '), used) ?? languageOf(plain, used);
+}
+
+/** So long a sentence tells its language by itself, whatever stands around it. */
+const TELLING_CHARS = 60;
+
+export interface SpokenLanguage {
+  /** With a country: "de-AT". */
+  readonly tag: string;
+  /** The text doesn't tell its language ("OK"): this is one of the person's. */
+  readonly isAssumed: boolean;
+}
+
+/** "de" of "de-AT". */
+export function languageOfTag(tag: string): string {
+  return tag.split('-', 1)[0]!;
+}
+
+/** "Persian" for "fa-IR". */
+export function languageName(tag: string): string {
+  return new Intl.DisplayNames(['en'], { type: 'language' }).of(languageOfTag(tag)) ?? tag;
+}
+
+/**
+ * The language to speak a piece of a message in. `message` is what is spoken up to the end of the piece, so that the voice
+ * doesn't change with every short sentence. `ofPerson` are the languages the person uses, first the chosen one: they give
+ * the country, and the language when the text doesn't tell.
+ */
+export function spokenLanguage(text: string, message: string, ofPerson: readonly string[]): SpokenLanguage {
+  const used = ofPerson.map(languageOfTag);
+  // What `spokenText` puts in place of code says nothing about the message
+  const read = (part: string, known: readonly string[]): string | undefined => textLanguage(part.replace(/\((?:code|key) omitted\)/g, ' '), known);
+  const ofMessage = read(message, used);
+  const ofText = message === text ? ofMessage : read(text, ofMessage ? [ofMessage, ...used] : used);
+  const isTelling = ofText !== undefined && (text.length >= TELLING_CHARS || !(ofText in WORDS['Latin']!));
+  const language = isTelling ? ofText : ofMessage ?? ofText;
+  if (!language) return { tag: ofPerson[0] ?? 'en-US', isAssumed: true };
+  return { tag: ofPerson.find((tag) => languageOfTag(tag) === language) ?? speechLanguage(language) ?? 'en-US', isAssumed: false };
+}
+
+/** Languages so near to each other that a voice of the second one reads the first one well. */
+const READ_BY: Readonly<Record<string, string>> = { bs: 'hr', xh: 'zu' };
+
+/** The voice for a language: one of its country, else of the language, else of the one next to it. `tagOf` gives the language of a voice. */
+export function voiceForLanguage<T>(voices: readonly T[], tagOf: (voice: T) => string | undefined, tag: string): T | undefined {
+  const languages = voices.map(tagOf);
+  const next = READ_BY[languageOfTag(tag)];
+  const of = (language: string): number => languages.findIndex((known) => known !== undefined && languageOfTag(known) === language);
+  const found = [languages.indexOf(tag), of(languageOfTag(tag)), next ? of(next) : -1].find((at) => at >= 0);
+  return found === undefined ? undefined : voices[found];
 }

@@ -12,7 +12,8 @@ import { startDaemon } from '@goodvibes/daemon';
 import { runContained, spawnContainedProcess } from '@goodvibes/sandbox';
 import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { sshToolProgram, SshToolShimClient, parseSshTarget } from './ssh-remote.ts';
+import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
+import { installSshToolOverrides, sshToolProgram, SshToolShimClient, parseSshTarget } from './ssh-remote.ts';
 import { CURSOR_MARKER, InlineViewportRenderer } from './tui/accessible.ts';
 import { safeTerminalLink as sanitizeSafeTerminalLink } from './tui/ansi-sanitize.ts';
 import {
@@ -693,17 +694,20 @@ describe('inline renderer and paste', () => {
     );
     await client.start();
     try {
+      const registry = new ToolRegistry();
+      registry.registerAll(createBuiltinCoreTools());
+      installSshToolOverrides(registry, client);
+      const run = (tool: string, input: unknown) =>
+        registry.get(tool)!.execute(input, { sessionId: 's-ssh', workspaceRoot: remoteDir, signal: new AbortController().signal });
       // Writing to a FIFO with no reader MUST reject immediately (never hang!)
-      await expect(client.invokeTool('write', { path: 'hang.fifo', content: 'boom' })).rejects.toThrow(/non-regular|symlink/i);
-      // Writing to a symlink MUST reject
-      await expect(client.invokeTool('write', { path: 'escape-link.txt', content: 'boom' })).rejects.toThrow(/symlink|outside|escaped/i);
-      // Writing a normal regular file succeeds
-      const ok = await client.invokeTool('write', { path: 'normal.txt', content: 'safe content' }) as { ok: boolean };
-      expect(ok.ok).toBe(true);
+      expect((await run('write', { path: 'hang.fifo', content: 'boom' })).error).toBe('"hang.fifo" is not a regular file.');
+      // Writing to a symlink out of the workspace MUST reject
+      expect((await run('write', { path: 'escape-link.txt', content: 'boom' })).ok).toBe(false);
+      expect(readFileSync(outsideFile, 'utf8')).toBe('outside');
+      // Normal files are written and edited
+      expect((await run('write', { path: 'normal.txt', content: 'safe content' })).ok).toBe(true);
       expect(readFileSync(join(remoteDir, 'normal.txt'), 'utf8')).toBe('safe content');
-      // Editing regular file succeeds via shared write_regular_file guard
-      const edited = await client.invokeTool('edit', { path: 'normal.txt', oldString: 'safe', newString: 'verified' }) as { ok: boolean };
-      expect(edited.ok).toBe(true);
+      expect((await run('edit', { path: 'normal.txt', target: 'safe', replacement: 'verified' })).ok).toBe(true);
       expect(readFileSync(join(remoteDir, 'normal.txt'), 'utf8')).toBe('verified content');
     } finally {
       await client.close();

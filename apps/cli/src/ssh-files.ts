@@ -324,15 +324,15 @@ def read_path(full, given):
     os.close(fd)
 `.trim();
 
-/** So much is fetched at once, more the quicker it comes. The first piece of a file comes with the answer that says what it is. */
-const SMALLEST_PIECE = 64 * 1024;
+/** So much is fetched or sent at once, more the quicker it goes. The first piece of a file comes with the answer that says what it is. */
+export const SMALLEST_PIECE = 64 * 1024;
 const LARGEST_PIECE = 1024 * 1024;
 const PIECES_AT_ONCE = 4;
 /** What was fetched last stays this long, as a document is often read in parts. */
 const KEPT_MS = 5 * 60_000;
 const MOST_TRIES = 3;
 
-interface FoundFile {
+export interface FoundFile {
   readonly isFolder?: false | undefined;
   /** The first bytes in base64. */
   readonly head: string;
@@ -412,54 +412,73 @@ export async function throughLinks<Params extends FileParams>(ask: (params: File
 
 type ReadThere = (params: FileParams, signal: AbortSignal | undefined) => Promise<unknown>;
 
-class ChangedFile extends Error {}
-
-/** All of a file, or a `ChangedFile` when it is written to meanwhile. */
-async function fetchFile(ask: (part: { readonly from: number; readonly length: number }) => Promise<unknown>, { head, sizeBytes }: FoundFile, onFetched: (count: number) => void): Promise<Buffer> {
-  const bytes = Buffer.allocUnsafe(sizeBytes);
-  let next = Math.min(bytes.write(head, 'base64'), sizeBytes);
-  let fetched = next;
+/** Has all from `start` on carried over in pieces, some of them at once. `onDone` hears how much is there. */
+export async function inPieces(start: number, sizeBytes: number, carry: (from: number, length: number) => Promise<void>, onDone: (count: number) => void): Promise<void> {
+  let next = start;
+  let done = start;
   let size = SMALLEST_PIECE;
-  const fetchPieces = async (): Promise<void> => {
+  const carryPieces = async (): Promise<void> => {
     while (next < sizeBytes) {
       const from = next;
       const length = Math.min(size, sizeBytes - from);
       next += length;
-      const askedAt = performance.now();
-      const { data } = await ask({ from, length }) as { readonly data?: string | undefined };
-      if (data === undefined || Buffer.byteLength(data, 'base64') !== length) throw new ChangedFile();
-      bytes.write(data, from, 'base64');
-      const tookMs = performance.now() - askedAt;
+      const startedAt = performance.now();
+      await carry(from, length);
+      const tookMs = performance.now() - startedAt;
       size = tookMs < 200 ? Math.min(size * 2, LARGEST_PIECE) : tookMs > 500 ? Math.max(size / 2, SMALLEST_PIECE) : size;
-      fetched += length;
-      if (fetched < sizeBytes) onFetched(fetched);
+      done += length;
+      if (done < sizeBytes) onDone(done);
     }
   };
   try {
-    await Promise.all(Array.from({ length: PIECES_AT_ONCE }, fetchPieces));
-    return bytes;
+    await Promise.all(Array.from({ length: PIECES_AT_ONCE }, carryPieces));
   } finally {
-    // When one piece failed, the others need not come.
+    // When one piece failed, the others need not go.
     next = sizeBytes;
   }
+}
+
+export class WrittenMeanwhile extends Error {}
+
+/** All of a file, or a `WrittenMeanwhile` when that happens to it. */
+export async function fetchFile(ask: (part: { readonly from: number; readonly length: number }) => Promise<unknown>, { head, sizeBytes }: Pick<FoundFile, 'head' | 'sizeBytes'>, onFetched: (count: number) => void): Promise<Buffer<ArrayBuffer>> {
+  const bytes = Buffer.allocUnsafe(sizeBytes);
+  await inPieces(Math.min(bytes.write(head, 'base64'), sizeBytes), sizeBytes, async (from, length) => {
+    const { data } = await ask({ from, length }) as { readonly data?: string | undefined };
+    if (data === undefined || Buffer.byteLength(data, 'base64') !== length) throw new WrittenMeanwhile();
+    bytes.write(data, from, 'base64');
+  }, onFetched);
+  return bytes;
+}
+
+/** The content of the file that was fetched or saved last. */
+export interface KeptFile {
+  /** `state`: what the other computer calls the state it has the file in. */
+  readonly get: (path: string, state: string) => Buffer<ArrayBuffer> | undefined;
+  readonly keep: (path: string, state: string, bytes: Buffer<ArrayBuffer>) => void;
+}
+
+export function keepFile(): KeptFile {
+  let kept: { readonly key: string; readonly bytes: Buffer<ArrayBuffer>; readonly timer: ReturnType<typeof setTimeout> } | undefined;
+  const forget = (): void => {
+    clearTimeout(kept?.timer);
+    kept = undefined;
+  };
+  return {
+    get: (path, state) => (kept?.key === `${state} ${path}` ? kept.bytes : undefined),
+    keep: (path, state, bytes) => {
+      forget();
+      const timer = setTimeout(forget, KEPT_MS);
+      unrefTimer(timer);
+      kept = { key: `${state} ${path}`, bytes, timer };
+    },
+  };
 }
 
 type RemoteReader = (input: ReadInput, ctx: Pick<ToolExecutionContext, 'signal' | 'onProgress'>, judged: JudgedCall) => Promise<ToolRunOutput>;
 
 /** `readThere` asks the program on the other computer, which `destination` names. */
-export function createRemoteReader(readThere: ReadThere, destination: string): RemoteReader {
-  let kept: { readonly key: string; readonly bytes: Buffer; readonly timer: ReturnType<typeof setTimeout> } | undefined;
-  const forget = (): void => {
-    clearTimeout(kept?.timer);
-    kept = undefined;
-  };
-  const keep = (key: string, bytes: Buffer): void => {
-    forget();
-    const timer = setTimeout(forget, KEPT_MS);
-    unrefTimer(timer);
-    kept = { key, bytes, timer };
-  };
-
+export function createRemoteReader(readThere: ReadThere, destination: string, kept: KeptFile): RemoteReader {
   const read: RemoteReader = async (input, { signal, onProgress }, judged) => {
     const { path } = input;
     const range = rangeOf(input);
@@ -472,20 +491,20 @@ export function createRemoteReader(readThere: ReadThere, destination: string): R
       const { sizeBytes, state } = found;
       let isChanged = false;
       const whole = async (): Promise<Buffer> => {
-        const key = `${state} ${path}`;
-        if (kept?.key !== key) {
-          const progress = onProgress && paceProgress(onProgress);
-          const say = (count: number): void => progress?.said(`Fetched ${fileSizeText(count)} of ${fileSizeText(sizeBytes)} from ${destination}`);
-          try {
-            keep(key, await fetchFile((part) => readThere({ ...params, ...part, state }, signal), found, say));
-          } catch (err) {
-            isChanged = err instanceof ChangedFile;
-            throw isChanged ? new Error(`It was written to on ${destination} each time it was fetched. Read it again when nothing writes to it any more.`) : err;
-          } finally {
-            progress?.end();
-          }
+        const known = kept.get(path, state);
+        if (known) return known;
+        const progress = onProgress && paceProgress(onProgress);
+        const say = (count: number): void => progress?.said(`Fetched ${fileSizeText(count)} of ${fileSizeText(sizeBytes)} from ${destination}`);
+        try {
+          const bytes = await fetchFile((part) => readThere({ ...params, ...part, state }, signal), found, say);
+          kept.keep(path, state, bytes);
+          return bytes;
+        } catch (err) {
+          isChanged = err instanceof WrittenMeanwhile;
+          throw isChanged ? new Error(`It was written to on ${destination} each time it was fetched. Read it again when nothing writes to it any more.`) : err;
+        } finally {
+          progress?.end();
         }
-        return kept!.bytes;
       };
       const shown = await showFile(input, {
         head: Buffer.from(found.head, 'base64').subarray(0, HEAD_BYTES),

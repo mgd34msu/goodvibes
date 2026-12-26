@@ -41,10 +41,10 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { fileAsItWas } from './file-as-it-was.ts';
-export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+export { openFolder, openInPlace, openOrMakeFolder, putWholeIn, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
-export { freeMemory, roomForGrowing } from './free-memory.ts';
+export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile } from './public-file.ts';
 export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
@@ -213,8 +213,8 @@ export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';
 export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
-export { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
-export { forgetOpenFile, makeOpenFile } from './open-file.ts';
+export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
+export { forgetOpenFile } from './open-file.ts';
 export {
   canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
   stillRunning, withChildren, type SeenProcess,

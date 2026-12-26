@@ -4,6 +4,7 @@
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
+import { lockLimitsOf, NO_LIMIT, numberOf } from './lock-limit.ts';
 import { childrenOnMac, sessionOnMac } from './mac-processes.ts';
 import { HELPER } from './mount-helper.ts';
 import { openFileIn, openFileOf } from './open-file.ts';
@@ -167,7 +168,7 @@ export async function readUntold(startedSince: number): Promise<SeenProcess[]> {
     && !/^\/(?:System|Library|usr\/libexec|usr\/sbin)\//.test(variables));
 }
 
-/** By the id of a program, who has its open file open. */
+/** By the id of a program, who carries its number or has its file open. */
 type Holders = ReadonlyMap<string, ReadonlySet<number>>;
 
 /** On macOS, who has these empty files of this user open, by the file itself and not only by its name. */
@@ -199,7 +200,7 @@ export interface SeenWithHolders {
   readonly holders: Holders;
 }
 
-/** Every process of this user, and which of them have the files of the programs with these ids open. */
+/** Every process of this user, and which of them were started by the programs with these ids, also without their variables. */
 export async function readWithHolders(ids: readonly string[]): Promise<SeenWithHolders> {
   if (ids.length === 0) return { seen: await readProcesses(), holders: new Map() };
   if (process.platform === 'darwin') {
@@ -208,7 +209,8 @@ export async function readWithHolders(ids: readonly string[]): Promise<SeenWithH
   }
   const seen = await readProcesses();
   const holders = new Map(ids.map((id) => [id, new Set<number>()]));
-  for (const { pid } of seen) holders.get(openFileIn(pid, ids) ?? '')?.add(pid);
+  const byNumber = new Map([...holders].map(([id, pids]) => [numberOf(id), pids]));
+  for (const { pid } of seen) (byNumber.get(lockLimitsOf(pid)?.own ?? NO_LIMIT) ?? holders.get(openFileIn(pid, ids) ?? ''))?.add(pid);
   return { seen, holders };
 }
 

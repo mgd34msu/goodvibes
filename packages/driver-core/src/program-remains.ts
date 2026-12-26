@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { PROGRAM_NAMES, unrefTimer, type DriverId } from '@goodvibes/contracts';
 import {
-  detectLinuxCgroupAvailability, forgetOpenFile, hasVariable, isInUnit, makeOpenFile, mayEnd, readUntold, readWithHolders, signalProcesses,
+  carriedWith, detectLinuxCgroupAvailability, forgetOpenFile, hasVariable, isInUnit, mayEnd, readUntold, readWithHolders, signalProcesses,
   stillRunning, withChildren, type ProgramMark, type SeenProcess,
 } from '@goodvibes/sandbox';
 import { runCommand } from './run-command.ts';
@@ -44,24 +44,24 @@ export interface ProgramIdentity {
 export interface ProgramLaunch extends ProgramIdentity {
   readonly env: Readonly<Record<string, string>>;
   /** Goes before the program's own command line. */
-  readonly launcher?: readonly string[] | undefined;
+  readonly launcher?: { readonly argv: readonly string[]; readonly mark: ProgramMark } | undefined;
 }
 
 /**
- * Arguments: the text of WATCH, the id, the scope or nothing, the file to keep open or nothing, then the program with
- * its arguments. The shell starts the watcher as nobody's child and then becomes the program. It gives no variable a
- * value, since the program would inherit it. Descriptor 3 is the daemon's pipe.
+ * Arguments: the text of WATCH, the id, the scope or nothing, what the program carries beside the id, then the program
+ * with its arguments. The shell starts the watcher as nobody's child and then becomes the program. It gives no variable
+ * a value, since the program would inherit it. Descriptor 3 is the daemon's pipe, and 4 the program's open file if it has one.
  */
 const LAUNCH = `
-( export ${WATCHES}="$2"; unset ${ID}; exec /bin/sh -c "$1" ${WATCHER_NAME} "$2" "$3" "$$" "$4" <&3 3<&- >/dev/null 2>&1 & )
-if [ -n "$4" ]; then exec 3<"$4"; else exec 3<&-; fi
+( export ${WATCHES}="$2"; unset ${ID}; exec /bin/sh -c "$1" ${WATCHER_NAME} "$2" "$3" "$$" "$4" <&3 3<&- 4<&- >/dev/null 2>&1 & )
+if { true <&4; } 2>/dev/null; then exec 3<&4 4<&-; else exec 3<&-; fi
 shift 4
 exec "$@"`;
 
 /**
- * Arguments: the id, the scope or nothing, the program's process group, and the file it keeps open or nothing. This
- * shell is in that group too, so the number cannot become another group's meanwhile. A line from the daemon says that
- * there is nothing to do; the end of the pipe without one says that the daemon is gone.
+ * Arguments: the id, the scope or nothing, the program's process group, and what it carries beside the id: a number, or
+ * the path of an open file. This shell is in that group too, so the group's number cannot become another's meanwhile. A
+ * line from the daemon says that there is nothing to do; the end of the pipe without one says that the daemon is gone.
  */
 const WATCH = `
 trap '' HUP INT TERM
@@ -69,7 +69,13 @@ IFS= read -r said && exit 0
 [ -n "$2" ] && systemctl --user --no-block stop "$2" && exit 0
 started() {
   if [ -r /proc/self/environ ]; then
-    { grep -lszxF "${ID}=$1" /proc/[0-9]*/environ; [ -n "$2" ] && ls -l /proc/[0-9]*/fd/3 | grep -F "/\${2##*/}"; } | cut -d/ -f3 | sort -u
+    {
+      grep -lszxF "${ID}=$1" /proc/[0-9]*/environ
+      case "$2" in
+        /*) ls -l /proc/[0-9]*/fd/3 | grep -F "/\${2##*/}" ;;
+        *) grep -lsE "^Max file locks +$2 " /proc/[0-9]*/limits ;;
+      esac
+    } | cut -d/ -f3 | sort -u | grep -vxF "$$" # This shell carries the number too
   else
     [ -f "$2" ] && [ -O "$2" ] && [ ! -L "$2" ] && [ ! -s "$2" ] && /usr/sbin/lsof -nPw -t -- "$2"
     ps -xwwE -o pid=,command= | while read -r pid rest; do
@@ -79,7 +85,7 @@ started() {
 }
 for signal in TERM KILL; do
   for pid in $(started "$1" "$4"); do kill -s "$signal" "$pid"; done
-  [ "$signal" = KILL ] && [ -n "$4" ] && rm -f "$4"
+  case "$signal $4" in "KILL /"*) rm -f "$4" ;; esac
   # The last one ends this shell too
   kill -s "$signal" -- "-$3"
   sleep ${GRACE_SECONDS}
@@ -119,8 +125,7 @@ export function programLaunch(driverId: DriverId, env: Readonly<Record<string, s
     id,
     unit,
     env: { ...env, [ID]: id },
-    // Nothing leaves a scope.
-    launcher: [...scope, '/bin/sh', '-c', launch, 'goodvibes', WATCH, id, unit ?? '', (unit ? undefined : makeOpenFile(id)) ?? ''],
+    launcher: { argv: [...scope, '/bin/sh', '-c', launch, 'goodvibes', WATCH, id, unit ?? '', carriedWith(id)], mark: { [ID]: id } },
   };
 }
 

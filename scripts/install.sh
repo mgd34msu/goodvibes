@@ -183,6 +183,7 @@ EOF
   if [ -f "${INSTALL_DIR}/goodvibes" ]; then
     OLD_VERSION="$("${INSTALL_DIR}/goodvibes" --version </dev/null 2>/dev/null | version_in || true)"
   fi
+  expect_readable_data "$OLD_VERSION"
   # An installation or update that was cut off, and was not finished by a start of the service since: what it has kept is
   # the version it came from.
   NOTE="${INSTALL_DIR}/.goodvibes-update.json"
@@ -350,6 +351,75 @@ expect_room() {
     echo "Not enough space on the disk: GoodVibes needs $((needed_kb / 1024)) MB more in ${INSTALL_DIR}, and $(($(free_kb) / 1024)) MB are free. Nothing was changed." >&2
     exit 1
   fi
+}
+
+# Ends here when a newer version has used the data, which the one to be installed can't read then. "$1" is the one that is
+# installed now.
+expect_readable_data() {
+  data="${GOODVIBES_HOME:-$HOME/.goodvibes/v4}"
+  if [ ! -f "${data}/goodvibes.db" ]; then
+    return
+  fi
+  copy="${data}/goodvibes.db.rollback-backup"
+  if is_older "$NEW_VERSION" 4.5.0; then
+    # These can't say it themselves. Each minor version has changed how the data is stored.
+    used_by="$(said_in "${data}/lifecycle.json" lastStartedVersion)"
+    tried="$(said_in "${copy}.json" toVersion)"
+    if [ -n "$tried" ] && is_older "${used_by:-0.0.0}" "$tried"; then
+      used_by="$tried"
+    fi
+    if [ -z "$used_by" ] || ! is_older "$(minor_of "$NEW_VERSION")" "$(minor_of "$used_by")"; then
+      return
+    fi
+  else
+    used_by="$("${STAGE_DIR}/goodvibes" db check --json </dev/null 2>/dev/null | sed -n 's/.*"usedBy":"\([^"]*\)".*/\1/p')"
+    if [ -z "$used_by" ]; then
+      return
+    fi
+  fi
+  command="curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/install.sh | sh"
+  case "$used_by" in
+    [0-9]*)
+      echo "Your data was last used by GoodVibes ${used_by}. ${NEW_VERSION} is older and can't read it. Nothing was changed." >&2
+      if [ "$VERSION" = "latest" ]; then
+        echo "To install ${used_by}: ${command} -s -- --version v${used_by}" >&2
+      else
+        echo "To install the newest version: ${command}" >&2
+      fi
+      ;;
+    *)
+      echo "Your data was last used by a later version of GoodVibes than ${NEW_VERSION}, which can't read it. Nothing was changed." >&2
+      if [ "$VERSION" != "latest" ]; then
+        echo "To install the newest version: ${command}" >&2
+      fi
+      ;;
+  esac
+  # Only the version that has changed the data can put it back.
+  if [ -f "$copy" ] && [ -n "$1" ] && [ "$(said_in "${copy}.json" toVersion)" = "$1" ] && ! is_older "$1" 4.5.0 &&
+    ! is_older "$NEW_VERSION" "$(said_in "${copy}.json" fromVersion)"; then
+    echo "To go back to the data from before the update to $1: goodvibes service stop, then goodvibes db restore, then this installation again." >&2
+  fi
+  exit 1
+}
+
+# What a file with JSON says for this name.
+said_in() {
+  if [ -f "$1" ]; then
+    sed -n "s/.*\"$2\" *: *\"\([0-9A-Za-z._+-]*\)\".*/\1/p" "$1"
+  fi
+}
+
+minor_of() {
+  printf '%s\n' "$1" | cut -d . -f 1,2
+}
+
+# Whether the first version is older than the second one.
+is_older() {
+  printf '%s %s\n' "$1" "$2" | awk '{
+    split($1, one, /[.+-]/); split($2, other, /[.+-]/)
+    for (i = 1; i <= 3; i++) if (one[i] + 0 != other[i] + 0) exit !(one[i] + 0 < other[i] + 0)
+    exit 1
+  }'
 }
 
 # Puts back what was kept of the version before the one that is there.

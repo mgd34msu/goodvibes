@@ -1,0 +1,174 @@
+/** What a file has besides its content goes along when a new one takes its place: its group, its access list and its attributes. */
+import { fchmodSync, fchownSync, fstatSync } from 'node:fs';
+import { dlopen, FFIType } from 'bun:ffi';
+import { LIBRARIES } from './connection-checks.ts';
+
+const ACCESS_LIST = 'system.posix_acl_access';
+/** These say something about the content, which is another one now. */
+const ABOUT_CONTENT = new Set(['security.capability', 'security.ima', 'security.evm']);
+/** The most Linux has of either: the names of all attributes of a file, or the value of one. */
+const MOST_BYTES = 64 * 1024;
+
+const { i32, u32, u64, ptr } = FFIType;
+const named = (name: string): Buffer => Buffer.from(`${name}\0`);
+
+interface Attributes {
+  readonly names: (fd: number) => readonly string[];
+  readonly get: (fd: number, name: string) => Buffer | undefined;
+  readonly set: (fd: number, name: string, value: Buffer) => boolean;
+  readonly remove: (fd: number, name: string) => boolean;
+}
+
+function attributesOf(library: string): Attributes {
+  const { symbols } = dlopen(library, {
+    flistxattr: { args: [i32, ptr, u64], returns: i32 },
+    fgetxattr: { args: [i32, ptr, ptr, u64], returns: i32 },
+    fsetxattr: { args: [i32, ptr, ptr, u64, i32], returns: i32 },
+    fremovexattr: { args: [i32, ptr], returns: i32 },
+  });
+  const room = Buffer.alloc(MOST_BYTES);
+  return {
+    names: (fd) => {
+      const length = symbols.flistxattr(fd, room, MOST_BYTES);
+      return length > 0 ? room.toString('utf8', 0, length - 1).split('\0') : [];
+    },
+    get: (fd, name) => {
+      const length = symbols.fgetxattr(fd, named(name), room, MOST_BYTES);
+      return length < 0 ? undefined : Buffer.from(room.subarray(0, length));
+    },
+    // An empty one has no place in memory that could be named.
+    set: (fd, name, value) => symbols.fsetxattr(fd, named(name), value.length > 0 ? value : room, BigInt(value.length), 0) === 0,
+    remove: (fd, name) => symbols.fremovexattr(fd, named(name)) === 0,
+  };
+}
+
+/** What macOS keeps. `copy` gives whether it could be done. */
+interface MacCalls {
+  readonly hasAccessList: (fd: number) => boolean;
+  readonly copy: (from: number, to: number, what: 'accessList' | 'attributes') => boolean;
+  /** When it was made, and whether Finder hides it. */
+  readonly copyFacts: (from: number, to: number) => void;
+}
+
+function macCallsOf(library: string): MacCalls {
+  const { symbols } = dlopen(library, {
+    fcopyfile: { args: [i32, i32, ptr, u32], returns: i32 },
+    acl_get_fd: { args: [i32], returns: ptr },
+    acl_free: { args: [ptr], returns: i32 },
+    fgetattrlist: { args: [i32, ptr, ptr, u64, u32], returns: i32 },
+    fsetattrlist: { args: [i32, ptr, ptr, u64, u32], returns: i32 },
+    fchflags: { args: [i32, u32], returns: i32 },
+  });
+  const [madeAt, flags] = [0x200, 0x40000];
+  // `struct attrlist`, whose first number is always 5
+  const listOf = (wanted: number): Uint32Array => new Uint32Array([5, wanted, 0, 0, 0, 0]);
+  const [notSaved, hidden] = [0x1, 0x8000];
+  return {
+    hasAccessList: (fd) => {
+      const list = symbols.acl_get_fd(fd);
+      if (list !== null) symbols.acl_free(list);
+      return list !== null;
+    },
+    copy: (from, to, what) => symbols.fcopyfile(from, to, null, what === 'accessList' ? 1 : 4) === 0,
+    copyFacts: (from, to) => {
+      // Its length, the time in seconds and nanoseconds, and the flags
+      const facts = new Uint32Array(6);
+      if (symbols.fgetattrlist(from, listOf(madeAt | flags), facts, 24n, 0) !== 0) return;
+      symbols.fsetattrlist(to, listOf(madeAt), facts.subarray(1, 5), 16n, 0);
+      const kept = facts[5]! & (notSaved | hidden);
+      if (kept !== 0) symbols.fchflags(to, kept);
+    },
+  };
+}
+
+/** From the library of this system, once. Undefined where it can't be loaded. */
+function once<T>(load: (library: string) => T): () => T | undefined {
+  let loaded: T | null | undefined;
+  return () => {
+    if (loaded !== undefined) return loaded ?? undefined;
+    loaded = null;
+    for (const library of LIBRARIES) {
+      try {
+        loaded = load(library);
+        return loaded;
+      } catch {
+        // Not the library of this system.
+      }
+    }
+    return undefined;
+  };
+}
+
+const attributes = once(attributesOf);
+const macCalls = once(macCallsOf);
+
+function gives(fd: number, uid: number, gid: number): boolean {
+  try {
+    fchownSync(fd, uid, gid);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** An access list for a file whose group is another one now: that one gets no rights by it, and all others none that the old group didn't have. */
+function withoutGroup(list: Buffer): Buffer {
+  const changed = Buffer.from(list);
+  const [ofGroup, most, ofOthers] = [0x04, 0x10, 0x20];
+  // After its version, each entry has a kind, rights, and the number of a user or a group.
+  const entries = Array.from({ length: Math.floor((list.length - 4) / 8) }, (_, i) => ({ kind: list.readUInt16LE(4 + 8 * i), rightsAt: 6 + 8 * i }));
+  // What a group is given counts only as far as the list lets anybody but the owner have it.
+  const groupHad = entries.reduce((rights, { kind, rightsAt }) => (kind === ofGroup || kind === most ? rights & list.readUInt16LE(rightsAt) : rights), 0o7);
+  for (const { kind, rightsAt } of entries) {
+    if (kind === ofGroup) changed.writeUInt16LE(0, rightsAt);
+    if (kind === ofOthers) changed.writeUInt16LE(list.readUInt16LE(rightsAt) & groupHad, rightsAt);
+  }
+  return changed;
+}
+
+/** Gives the access list on. False when the new file can't have the same one. */
+function giveAccessList(from: number, to: number, keepsGroup: boolean): 'given' | 'none' | 'lost' {
+  if (process.platform === 'darwin') {
+    const calls = macCalls();
+    if (!calls) return 'lost';
+    return !calls.hasAccessList(from) && !calls.hasAccessList(to) ? 'none' : calls.copy(from, to, 'accessList') ? 'none' : 'lost';
+  }
+  const calls = attributes();
+  // Then nobody can say whether there is one.
+  if (!calls) return 'none';
+  const list = calls.get(from, ACCESS_LIST);
+  if (list) return calls.set(to, ACCESS_LIST, keepsGroup ? list : withoutGroup(list)) ? 'given' : 'lost';
+  // One that the folder gives to each new file in it
+  return calls.get(to, ACCESS_LIST) === undefined || calls.remove(to, ACCESS_LIST) ? 'none' : 'lost';
+}
+
+/**
+ * Gives a new file, which nobody else can open yet, what the one has whose place it takes. What only its owner or the
+ * administrator could give stays behind, but nobody gets more rights by that. What makes a program run as somebody else
+ * is never given on.
+ */
+export function carryOver(from: number, to: number): void {
+  const [had, has] = [fstatSync(from), fstatSync(to)];
+  if (had.uid !== has.uid) gives(to, had.uid, had.gid);
+  const now = fstatSync(to);
+  const keepsGroup = had.gid === now.gid || gives(to, now.uid, had.gid);
+  if (process.platform === 'darwin') {
+    macCalls()?.copy(from, to, 'attributes');
+    macCalls()?.copyFacts(from, to);
+  } else {
+    const calls = attributes();
+    for (const name of calls?.names(from) ?? []) {
+      const value = name === ACCESS_LIST || ABOUT_CONTENT.has(name) ? undefined : calls?.get(from, name);
+      if (value) calls?.set(to, name, value);
+    }
+  }
+  const list = giveAccessList(from, to, keepsGroup);
+  if (list === 'given') return;
+  const [owner, group, others] = [had.mode & 0o700, had.mode & 0o070, had.mode & 0o007];
+  const mode = list === 'lost' ? owner : keepsGroup ? owner | group | others : owner | (others & (group >> 3));
+  try {
+    fchmodSync(to, mode);
+  } catch {
+    // Ignore on filesystems without POSIX fchmod
+  }
+}

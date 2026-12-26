@@ -1,6 +1,7 @@
 /** A program GoodVibes has started, with everything that program has started. */
 import { randomUUID } from 'node:crypto';
-import { forgetOpenFile, startWithOpenFile } from './open-file.ts';
+import { canGiveNumbers, numberOf, startWithNumber } from './lock-limit.ts';
+import { forgetOpenFile, openFileOf, startWithOpenFile } from './open-file.ts';
 import { canReadProcesses, hasVariable, readWithHolders, withChildren, type SeenProcess, type SeenWithHolders } from './processes.ts';
 
 /** A process that was started with `detached: true`, so that it leads a process group and a session of its own from the start. */
@@ -13,16 +14,26 @@ export interface OwnGroupProcess {
 
 export const hasEnded = ({ exitCode, signalCode }: Pick<OwnGroupProcess, 'exitCode' | 'signalCode'>): boolean => exitCode !== null || signalCode !== null;
 
-/** Goes into the environment of a program, and everything it starts inherits it. The value also names its open file. */
+/** Goes into the environment of a program, and everything it starts inherits it. The value also makes its number, or names its open file. */
 export type ProgramMark = Readonly<Record<string, string>>;
 
 /** For a command. In a sandbox of bubblewrap it needs none: what is in there ends with it by itself. */
 export const markForCommand = ({ sandboxedWithBwrap }: { readonly sandboxedWithBwrap: boolean }): ProgramMark =>
   (sandboxedWithBwrap || !canReadProcesses ? {} : { GOODVIBES_COMMAND_ID: randomUUID() });
 
-/** Starts a command with its mark; `start` gets the descriptors that go to it beside the usual three. */
-export const startMarked = <T>(mark: ProgramMark, start: (descriptors: readonly number[]) => T): T =>
-  startWithOpenFile(Object.values(mark)[0], start);
+/**
+ * Starts a command with its mark, at once; `start` gets the descriptors that go to it beside the others. A program can lose
+ * its variables, and on macOS the system hides those of its own programs. So it carries something else too: a number, or
+ * where that can't be, an open file.
+ */
+export function startMarked<T>(mark: ProgramMark, start: (descriptors: readonly number[]) => T): T {
+  const id = Object.values(mark)[0];
+  if (id === undefined) return start([]);
+  return canGiveNumbers() ? startWithNumber(id, () => start([])) : startWithOpenFile(id, start);
+}
+
+/** What a program with this id carries, for a shell that looks for it: its number, or the path of its open file. */
+export const carriedWith = (id: string): string => (canGiveNumbers() ? String(numberOf(id)) : openFileOf(id));
 
 /** The marks of those of which something is still looked for. */
 const lookedFor = new Set<string>();
@@ -35,8 +46,7 @@ export function keepMark(mark: ProgramMark): void {
 export function forgetMark(mark: ProgramMark): void {
   for (const id of Object.values(mark)) {
     lookedFor.delete(id);
-    // On Linux it was gone at once.
-    if (process.platform !== 'linux') void forgetOpenFile(id);
+    void forgetOpenFile(id);
   }
 }
 

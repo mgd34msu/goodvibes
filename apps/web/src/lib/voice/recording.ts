@@ -15,6 +15,11 @@ import { selectSupportedAudioMimeType } from './wake-settings.ts';
 const PIECE_MS = 250;
 /** Of the sound goes into one call at most. */
 const PIECE_BYTES = 1_000_000;
+/**
+ * Pieces don't wait for the answer to the one before: what was said last would be lost with a page that is closed on a
+ * slow line. After 8 s without an answer the line may be gone, and what comes then goes as one piece.
+ */
+const MOST_ON_THE_WAY = 8_000 / PIECE_MS;
 /** Enough for speech, and small on the line. */
 const BITS_PER_SECOND = 64_000;
 /** Quieter than this is no speech, in a sound from 0 to 1. */
@@ -145,6 +150,17 @@ interface SoundPart {
   isOver: boolean;
 }
 
+/** What of a part is on its way to the service. */
+interface Way {
+  /** So many have no answer yet. */
+  pieces: number;
+  /** So many bytes are there. */
+  received: number;
+  /** One came before the one it follows, so the service has not taken it. */
+  isPieceMissing: boolean;
+  failure: { readonly why: unknown } | undefined;
+}
+
 /** A recording on its way to the service. */
 export class SentRecording {
   readonly id = `dict_${crypto.randomUUID()}`;
@@ -191,31 +207,53 @@ export class SentRecording {
 
   private async send(): Promise<void> {
     for (let index = 0; ; index += 1) {
-      for (let offset = 0; ;) {
+      let offset = 0;
+      const way: Way = { pieces: 0, received: 0, isPieceMissing: false, failure: undefined };
+      for (;;) {
+        if (way.failure) throw way.failure.why;
+        if (way.isPieceMissing && way.pieces === 0) {
+          offset = way.received;
+          way.isPieceMissing = false;
+        }
         const part = this.parts[index];
         const sound = new Blob(part?.pieces);
-        if (part && sound.size > offset) {
-          const piece: RecordingPiece = {
+        // The first piece begins the recording, so no other may be there before it
+        if (part && sound.size > offset && !way.isPieceMissing && way.pieces < (this.isAnythingSent ? MOST_ON_THE_WAY : 1)) {
+          const end = Math.min(sound.size, offset + PIECE_BYTES);
+          this.sendPiece(way, end, {
             recordingId: this.id,
             part: index,
             offset,
             mimeType: part.mimeType,
-            dataBase64: await blobAsBase64(sound.slice(offset, offset + PIECE_BYTES), 'The recording'),
+            dataBase64: await blobAsBase64(sound.slice(offset, end), 'The recording'),
             durationMs: Math.round(part.durationMs),
             language: this.language,
-          };
-          ({ received: offset } = await callUntilAnswered<{ readonly received: number }>(this.client, 'voice.recordings.add', piece));
-          this.isAnythingSent = true;
-        } else if (part?.isOver) {
+          });
+          offset = end;
+        } else if (way.pieces === 0 && part?.isOver) {
           part.pieces = [];
           break;
-        } else if (this.isOver) {
+        } else if (way.pieces === 0 && this.isOver) {
           return;
         } else {
           await new Promise<void>((resolve) => { this.wake = resolve; });
         }
       }
     }
+  }
+
+  private sendPiece(way: Way, end: number, piece: RecordingPiece): void {
+    way.pieces += 1;
+    void callUntilAnswered<{ readonly received: number }>(this.client, 'voice.recordings.add', piece).then(({ received }) => {
+      this.isAnythingSent = true;
+      way.received = Math.max(way.received, received);
+      if (received < end) way.isPieceMissing = true;
+    }, (why: unknown) => {
+      way.failure ??= { why };
+    }).finally(() => {
+      way.pieces -= 1;
+      this.wake();
+    });
   }
 
   /**

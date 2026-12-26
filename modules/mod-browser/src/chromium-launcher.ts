@@ -35,7 +35,7 @@ import {
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
 import { endBrowser, endLeftBrowser, endLeftBrowsers, starterArgument } from './left-browser.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export interface ManagedChromiumOptions {
   readonly executablePath?: string | undefined;
@@ -898,7 +898,7 @@ export async function diagnoseLaunchFailure(
     try {
       const run = await browserLaunchCauseBattery.run(
         judgmentPort,
-        { stderr: stderr.slice(0, 2_000) },
+        { stderr: firstChars(stderr, 2_000) },
         { site: 'mod-browser.launch-cause', signal: controller.signal },
       );
       if (run.readings.cause.outcome === 'act') {
@@ -912,7 +912,7 @@ export async function diagnoseLaunchFailure(
       clearTimeout(timer);
     }
   }
-  return { cause: 'other', summary: stderr.trim().slice(0, 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary: firstChars(stderr.trim(), 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
 }
 
 export async function diagnoseProvisionFailure(
@@ -939,7 +939,7 @@ export async function diagnoseProvisionFailure(
     try {
       const run = await browserProvisionFailureBattery.run(
         judgmentPort,
-        { stderr: stderr.slice(0, 2_000) },
+        { stderr: firstChars(stderr, 2_000) },
         { site: 'mod-browser.provision-failure', signal: controller.signal },
       );
       if (run.readings.cause.outcome === 'act') {
@@ -949,7 +949,7 @@ export async function diagnoseProvisionFailure(
       clearTimeout(timer);
     }
   }
-  return { cause: 'other', summary: stderr.trim().slice(0, 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary: firstChars(stderr.trim(), 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
 }
 
 /**

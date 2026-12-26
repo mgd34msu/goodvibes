@@ -6,6 +6,7 @@ import {
 } from '@goodvibes/client-runtime/sandbox-html';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { redactExportText } from '@goodvibes/redaction';
+import { requestHeld } from '@goodvibes/sandbox';
 import {
   buildDefaultExportRedactionContext,
   getPrincipalRedactionContext,
@@ -297,21 +298,11 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     const targetHost = validation.target.host.includes(':')
       ? `[${validation.target.host}]`
       : validation.target.host;
-    const targetUrl = `http://${targetHost}:${validation.target.port}${trimmedPath}`;
-    // A dev server that builds first may be silent for minutes. The connection breaks when it ends, and the signal when
-    // the page is closed. Without `timeout: false` Bun gives up after five minutes.
-    const request: RequestInit & { readonly timeout: false } = {
-      method: 'GET',
-      redirect: 'manual',
-      signal: req.signal,
-      timeout: false,
-      headers: {
-        accept: req.headers.get('accept') ?? '*/*',
-        'accept-encoding': 'identity',
-      },
-    };
+    const targetUrl = new URL(`http://${targetHost}:${validation.target.port}${trimmedPath}`);
     try {
-      const upstream = await fetch(targetUrl, request);
+      // A dev server that builds first may be silent for minutes. The connection breaks when it ends, and the signal
+      // when the page is closed.
+      const upstream = await requestHeld(targetUrl, { headers: { accept: req.headers.get('accept') ?? '*/*' }, signal: req.signal });
       if (req.signal.aborted || live.daemonStopped || sink.isClosed()) {
         void upstream.body?.cancel().catch(() => {});
         return withPreviewSandbox(new Response(req.signal.aborted ? 'Client Closed Request' : 'Service Unavailable', { status: req.signal.aborted ? 499 : 503 }));
@@ -357,9 +348,9 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         return withPreviewSandbox(new Response('Client Closed Request', { status: 499 }));
       }
       const place = `${targetHost}:${validation.target.port}`;
-      const isRefused = err instanceof Error && 'code' in err && err.code === 'ConnectionRefused';
+      const isRefused = err instanceof Error && 'code' in err && err.code === 'ECONNREFUSED';
       const why = err instanceof Error ? err.message : String(err);
-      const message = isRefused ? `Nothing answers at ${place}. Is the dev server running?` : `The dev server at ${place} gave no answer: ${why}`;
+      const message = isRefused ? `Nothing answers at ${place}. Is the dev server running?` : `No page came from the dev server. ${why}`;
       // A browser that opens the page itself shows the answer as it is.
       if (req.headers.get('accept')?.includes('text/html')) return withPreviewSandbox(new Response(message, { status: 502 }));
       return withPreviewSandbox(Response.json({ ok: false, code: 'PREVIEW_UPSTREAM_ERROR', message }, { status: 502 }));

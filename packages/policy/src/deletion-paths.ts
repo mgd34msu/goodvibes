@@ -4,6 +4,7 @@
  */
 
 import { existsSync } from 'node:fs';
+import { firstChars } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { deletionsInCode } from './code-deletions.ts';
@@ -53,7 +54,7 @@ const notRun = (why: string): string => `Not run: a deletion has to name the act
 const ROOT_OR_HOME = 'Blocked by never-run hard safety rail: deleting the root or home directory.';
 const HIDDEN = notRun("This command doesn't show which paths it deletes. List them first, then delete them by name with rm.");
 const GIT_CLEAN = notRun('List what this deletes with `git clean -n` and the same options, then delete those paths by name.');
-const quoted = (raw: string): string => `\`${raw.length > 80 ? `${raw.slice(0, 80)}…` : raw}\``;
+const quoted = (raw: string): string => `\`${raw.length > 80 ? `${firstChars(raw, 80)}…` : raw}\``;
 const isWildcard = (raw: string): string =>
   notRun(`${quoted(raw)} is a wildcard. List what it matches, then delete those paths by name, in quotes.`);
 const isUnknown = (raw: string): string =>

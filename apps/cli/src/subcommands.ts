@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
@@ -18,7 +18,15 @@ import {
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
-import { freeEndedService, LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import {
+  LAUNCHD_LABEL,
+  lifeOfService,
+  resolveServiceFilePath,
+  SYSTEMD_UNIT,
+  systemdCommand,
+  systemdVariable,
+  watchEndOfService,
+} from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -27,6 +35,7 @@ import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
 import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
+import { MODE_MEANINGS } from './tui/setting-switches.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
@@ -84,20 +93,6 @@ function escapeXml(value: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
 }
-
-function escapeSystemdValue(value: string): string {
-  if (/[\x00-\x1f\x7f]/.test(value)) {
-    throw new Error('A path in the service file contains invalid control characters');
-  }
-  const escaped = value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/%/g, '%%');
-  return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
-}
-
-/** Only in a command does `$` stand for a variable. */
-const escapeSystemdExecArg = (value: string): string => escapeSystemdValue(value).replace(/\$/g, () => '$$');
 
 function isDedicatedDaemonBinary(binPath: string): boolean {
   const base = basename(binPath).toLowerCase();
@@ -171,9 +166,6 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '',
     ].join('\n');
   }
-  const execStart = dedicatedDaemon
-    ? escapeSystemdExecArg(binPath)
-    : `${escapeSystemdExecArg(binPath)} daemon`;
   return [
     '[Unit]',
     'Description=GoodVibes v4 Local Daemon',
@@ -182,8 +174,8 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '[Service]',
     'Type=simple',
     'Environment=GOODVIBES_SUPERVISED=1',
-    ...(home ? [`Environment=${escapeSystemdValue(`GOODVIBES_HOME=${home}`)}`] : []),
-    `ExecStart=${execStart}`,
+    ...(home ? [systemdVariable('GOODVIBES_HOME', home)] : []),
+    `ExecStart=${systemdCommand(dedicatedDaemon ? [binPath] : [binPath, 'daemon'])}`,
     'Restart=on-failure',
     ...lifeOfService(kind),
     '',
@@ -374,8 +366,9 @@ export async function handleServiceSubcommand(
     };
     await doneOrLater();
     if (!isDone) errOut('Waiting until GoodVibes has stored everything and ended…\n');
+    const watch = watchEndOfService((line) => errOut(`${line}\n`));
     for (; !isDone; await doneOrLater()) {
-      if (kind === 'systemd') await freeEndedService((line) => errOut(`${line}\n`));
+      if (kind === 'systemd') await watch();
     }
     return job;
   };
@@ -654,12 +647,12 @@ export async function handleExtendedSubcommand(input: {
           .filter((d) => d.id === 'native' || d.installed)
           .map((d) => ({
             id: d.id,
-            label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
-            category: d.authenticated ? 'Ready' : 'Installed',
+            label: d.id === 'native' ? 'GoodVibes (recommended)' : nameOfProgram(d.id),
+            category: d.authenticated ? 'Signed in' : 'Installed',
             detail: d.id === snap.defaultDriver ? 'current' : undefined,
           }));
         const pickedDriver = await invokeSetupPicker({
-          title: 'GoodVibes Quick Setup (1/2) — Default Driver',
+          title: 'GoodVibes Quick Setup (1/2) — Who Answers in Your Chats',
           items: driverChoices,
           out,
           accessible: effectiveAccessible,
@@ -674,10 +667,10 @@ export async function handleExtendedSubcommand(input: {
           const pickedMode = await invokeSetupPicker({
             title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
             items: [
-              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Policy', detail: 'System One decision model' },
-              { id: 'ask', label: 'ask', category: 'Policy', detail: 'Prompt on writes, commands, and network' },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Run everything but purchases without asking' },
-              { id: 'plan', label: 'plan', category: 'Policy', detail: 'Read-only planning mode' },
+              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: MODE_MEANINGS['jev-decides'] },
+              { id: 'ask', label: 'ask', category: 'Mode', detail: MODE_MEANINGS.ask },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: MODE_MEANINGS['just-vibes'] },
+              { id: 'plan', label: 'plan', category: 'Mode', detail: MODE_MEANINGS.plan },
             ],
             out,
             accessible: effectiveAccessible,
@@ -715,17 +708,17 @@ export async function handleExtendedSubcommand(input: {
       configuredProviders,
       installedDrivers,
       nextSteps: configuredProviders.length === 0
-        ? ['Run `goodvibes auth set OPENAI_API_KEY --stdin` (or omit the value on a TTY for a hidden prompt) to configure GoodVibes Native.']
-        : ['GoodVibes is ready. Launch `goodvibes` for TUI or `goodvibes web` for the WebUI.'],
+        ? ['GoodVibes needs the key of a provider to answer itself, such as `goodvibes auth set OPENAI_API_KEY`. It asks for the key without showing it.']
+        : ['GoodVibes is ready. Open it with `goodvibes` here, or with `goodvibes web` in the browser.'],
     };
     if (output === 'json') printVal(summary);
     else {
       out([
         'GoodVibes v4 Setup Check:',
-        `  Default Driver:       ${sanitizeDisplayText(summary.defaultDriver)}`,
-        `  Permission Mode:      ${sanitizeDisplayText(summary.permissionMode)}`,
-        `  Installed Drivers:    ${installedDrivers.map(sanitizeDisplayText).join(', ') || 'native'}`,
-        `  Configured Providers: ${configuredProviders.map(sanitizeDisplayText).join(', ') || '(none yet)'}`,
+        `  Answers in your chats:   ${sanitizeDisplayText(nameOfProgram(summary.defaultDriver))}`,
+        `  Permission mode:         ${sanitizeDisplayText(summary.permissionMode)}`,
+        `  Programs installed:      ${installedDrivers.map((id) => sanitizeDisplayText(nameOfProgram(id))).join(', ') || nameOfProgram('native')}`,
+        `  Providers ready for use: ${configuredProviders.map(sanitizeDisplayText).join(', ') || 'none yet'}`,
         ...summary.nextSteps.map((s) => `  Next: ${s}`),
         '',
       ].join('\n'));
@@ -1397,7 +1390,11 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes channels send <channelId> <text>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') }));
+      const sent = await ensureModuleRpc<{ readonly delivered?: boolean; readonly error?: string }>(
+        client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') },
+      );
+      if (sent.delivered === false) throw new Error(sent.error ?? 'It was not delivered.');
+      printVal(sent);
       return 0;
     }
     if (act !== undefined && act !== 'list') {

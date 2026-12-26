@@ -8,6 +8,7 @@ import {
   type SelectionSetNode,
 } from 'graphql';
 import { z } from 'zod';
+import { firstChars } from '@goodvibes/contracts';
 import {
   assertWithinWorkspace,
   ContainmentUnavailableError,
@@ -50,7 +51,7 @@ export const MAX_REPL_HISTORY_ERROR_CHARS = 4_096;
 function truncateHistoryField(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const omitted = value.length - maxChars;
-  return `${value.slice(0, maxChars)}… [truncated ${omitted} chars]`;
+  return `${firstChars(value, maxChars)}… [truncated ${omitted} chars]`;
 }
 
 function estimateJsonBytesWithinLimit(value: unknown, limitBytes: number): boolean {
@@ -939,7 +940,7 @@ export function createReplTool(
       if (input.mode === 'history') return { label: 'Reading REPL history' };
       const rt = input.runtime ?? 'javascript';
       const expr = input.expression ?? '';
-      const preview = expr.replace(/\s+/g, ' ').trim().slice(0, 60);
+      const preview = firstChars(expr.replace(/\s+/g, ' ').trim(), 60);
       let command: string | undefined;
       if (rt !== 'graphql' && expr.length > 0) {
         if (rt === 'python') {

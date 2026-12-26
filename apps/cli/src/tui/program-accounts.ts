@@ -540,7 +540,7 @@ function modelsView(screen: ProgramAccountsScreen, account: ProgramAccountSettin
       ...(list?.models ?? []).filter(({ id, displayName }) => isFound(screen.search, id, displayName)).map(({ id, displayName }): Row => ({
         id: `model:${id}`,
         label: displayName,
-        right: [favourites?.includes(id) ? 'favourite' : '', hidden?.includes(id) ? 'hidden' : '', own?.some((model) => model.id === id) ? 'yours' : ''].filter(Boolean).join(', '),
+        right: [favourites?.includes(id) ? 'favorite' : '', hidden?.includes(id) ? 'hidden' : '', own?.some((model) => model.id === id) ? 'yours' : ''].filter(Boolean).join(', '),
         isMuted: hidden?.includes(id) === true,
         run: (visit) => visit.open({ at: 'model', account, model: id }),
       })),
@@ -579,7 +579,7 @@ function modelView(screen: ProgramAccountsScreen, account: ProgramAccountSetting
     title: `${account.name}: ${name}`,
     lines: name === id ? [] : [{ text: id }],
     rows: [
-      { id: 'favourite', label: 'Favourite', right: isFavourite ? 'yes' : 'no', run: save({ favourites: toggled(wanted.favourites, id) }) },
+      { id: 'favourite', label: 'Favorite', right: isFavourite ? 'yes' : 'no', run: save({ favourites: toggled(wanted.favourites, id) }) },
       { id: 'up', label: 'Move up', run: move(-1) },
       { id: 'down', label: 'Move down', run: move(1) },
       ...(mine

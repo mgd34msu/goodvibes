@@ -7,9 +7,9 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { assertLeadsWhereAdded, assertWithinWorkspace, compileSafeRegex, openInPlace, resolvePathThroughSymlinks, runStatements, type SafeRegex } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition } from '../index.ts';
+import { firstChars } from '@goodvibes/contracts';
 import {
   isSensitiveWorkspaceFilePath,
-  sliceUtf16SafeStart,
 } from '../sensitive-files.ts';
 import { chunkCodeFile, chunkedRevision, OLD_CHUNKING_SQL } from './chunking.ts';
 import {
@@ -1195,7 +1195,7 @@ export class CodeIndexStore {
       };
     }
 
-    const boundedQuery = sliceUtf16SafeStart(query, MAX_EMBED_QUERY_CHARS);
+    const boundedQuery = firstChars(query, MAX_EMBED_QUERY_CHARS);
     const [queryVec] = await provider.embedBatch([boundedQuery], options?.signal);
     if (this.epoch !== startEpoch || !this.db) {
       throw new Error('CodeIndexStore was closed during search.');
@@ -1294,7 +1294,7 @@ export class CodeIndexStore {
       }
       const lines = readFileSync(fd, 'utf8').split('\n');
       const sliced = lines.slice(Math.max(0, startLine - 1), endLine).join('\n');
-      return sliceUtf16SafeStart(sliced, maxChars);
+      return firstChars(sliced, maxChars);
     } catch {
       return undefined;
     } finally {
@@ -1376,7 +1376,7 @@ export class CodeIndexStore {
       }
       const fullSnippet = this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES)
         ?? `${c.path}:${c.symbol}`;
-      const snippet = sliceUtf16SafeStart(fullSnippet, 600);
+      const snippet = firstChars(fullSnippet, 600);
       const hay = `${c.path} ${c.symbol} ${fullSnippet}`.toLowerCase();
       let overlap = 0;
       for (const t of terms) {
@@ -1602,7 +1602,7 @@ export function createCodebaseTools(
       query: z.string().min(1).describe('Natural language or symbol query'),
       limit: z.number().int().positive().max(50).optional().describe('Maximum results (default 10)'),
     }),
-    describeActivity: (input) => ({ label: `Searching codebase: ${input.query.slice(0, 48)}` }),
+    describeActivity: (input) => ({ label: `Searching codebase: ${firstChars(input.query, 48)}` }),
     async execute(input, ctx) {
       const { output, summary } = await runCodebaseSearchForContext(storeOrResolver, ctx, input.query, input.limit);
       return { ok: true, output, summary };

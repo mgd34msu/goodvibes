@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { fileText, unrefTimer, type PdfQuestion } from '@goodvibes/contracts';
+import { fileText, firstChars, unrefTimer, type PdfQuestion } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 
@@ -1958,7 +1958,7 @@ export class EmailService {
     readonly sampleCount: number;
   }> {
     const sent = this.list('sent', Math.max(1, Math.min(20, sampleLimit)));
-    const samples = sent.map((m) => m.body).join('\n—\n').slice(0, 4_000);
+    const samples = firstChars(sent.map((m) => m.body).join('\n—\n'), 4_000);
     const port = this.transport?.judgmentPort?.();
     if (port && samples.trim() && !this.disposed) {
       const controller = new AbortController();
@@ -2009,7 +2009,7 @@ export class EmailService {
       try {
         const run = await imapRefusalReadingBattery.run(
           port,
-          { response: responseLine.slice(0, 1000) },
+          { response: firstChars(responseLine, 1000) },
           { site: 'mod-email.imap-refusal', signal: controller.signal },
         );
         if (run.readings.cause.outcome === 'act') {

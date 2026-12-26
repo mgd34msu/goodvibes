@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   defineModule,
   DriverIdSchema,
+  firstChars,
   type DriverId,
   type FleetNodeRecord,
   type GoodVibesModule,
@@ -297,7 +298,7 @@ export class FleetCoordinator {
   }
 
   private controlFailureMessage(err: unknown): string {
-    return (err instanceof Error ? err.message : String(err)).slice(0, MAX_CONTROL_FAILURE_CHARS);
+    return firstChars(err instanceof Error ? err.message : String(err), MAX_CONTROL_FAILURE_CHARS);
   }
 
   private resolveSessionNodeSessionId(node: {
@@ -816,7 +817,7 @@ export class FleetCoordinator {
       && !inControlCriticalSection
       && effectiveState === 'running'
       && (input.state === 'running' || input.status === 'running');
-    const label = input.label.slice(0, MAX_FLEET_LABEL_CHARS);
+    const label = firstChars(input.label, MAX_FLEET_LABEL_CHARS);
 
     const preserveApprovalAttention =
       prevMeta?.state === 'awaiting-approval' && effectiveState === 'awaiting-approval';
@@ -2081,7 +2082,7 @@ export class FleetCoordinator {
       return undefined;
     }
     meta.controlFailure = undefined;
-    meta.activity = { kind: 'phase', text: `Steered: ${cleanMessage.slice(0, 80)}`, at: Date.now() };
+    meta.activity = { kind: 'phase', text: `Steered: ${firstChars(cleanMessage, 80)}`, at: Date.now() };
     return this.project(latestRecord);
   }
 

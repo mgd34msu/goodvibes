@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText, redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
@@ -94,7 +95,7 @@ export function sanitizeTelemetryAttributes(
     } else if (typeof v === 'boolean') {
       out[k] = v;
     } else if (typeof v === 'string') {
-      out[k] = v.slice(0, 128);
+      out[k] = firstChars(v, 128);
     }
   }
   return out;
@@ -142,7 +143,7 @@ function toOtlpAttributes(
         ? { key, value: { intValue: String(val) } }
         : { key, value: { doubleValue: val } };
     }
-    return { key, value: { stringValue: redactLogText(val, redactionContext).slice(0, 128) } };
+    return { key, value: { stringValue: firstChars(redactLogText(val, redactionContext), 128) } };
   });
 }
 
@@ -205,7 +206,7 @@ export function buildOtlpTracesPayload(
                 traceId: normalizeTraceId(sp.traceId) ?? generateTraceId(),
                 spanId: normalizeSpanId(sp.spanId) ?? generateSpanId(),
                 ...(parentSpanId ? { parentSpanId } : {}),
-                name: redactLogText(sp.name, redactionContext).slice(0, 128),
+                name: firstChars(redactLogText(sp.name, redactionContext), 128),
                 kind: 1,
                 startTimeUnixNano: formatEpochMsAsUnixNano(startClamped),
                 endTimeUnixNano: formatEpochMsAsUnixNano(endClamped),

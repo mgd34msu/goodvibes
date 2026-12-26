@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { unrefTimer, type AttachmentRecord, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { firstChars, unrefTimer, type AttachmentRecord, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText } from '@goodvibes/redaction';
@@ -431,7 +431,7 @@ export class ExternalProtocolsHandler {
     }
     const created = this.daemon.engine.createSession({
       projectId: project.id,
-      title: opts.title.slice(0, 120),
+      title: firstChars(opts.title, 120),
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.driverId ? { driverId: opts.driverId } : {}),
     });
@@ -1076,7 +1076,7 @@ export class ExternalProtocolsHandler {
       sessionId: sessionIdParam,
       projectId: projectIdParam,
       model,
-      title: `API Chat: ${prompt.slice(0, 48)}`,
+      title: `API Chat: ${firstChars(prompt, 48)}`,
       driverId: 'native',
     });
     if (!sessionRes.ok) {
@@ -1226,7 +1226,7 @@ export class ExternalProtocolsHandler {
         sessionId: sessionIdParam,
         projectId: projectIdParam,
         model,
-        title: `Run: ${(prompt || waitForSignal || 'scheduled').slice(0, 48)}`,
+        title: `Run: ${firstChars(prompt || waitForSignal || 'scheduled', 48)}`,
       });
       if (!sessionRes.ok) {
         return helpers.withCors(
@@ -1512,7 +1512,7 @@ export class ExternalProtocolsHandler {
         sessionId: sessionIdParam,
         projectId: projectIdParam,
         model: modelParam,
-        title: `A2A Task: ${prompt.slice(0, 48)}`,
+        title: `A2A Task: ${firstChars(prompt, 48)}`,
       });
       if (!sessionRes.ok) {
         return a2aError(-32000, sessionRes.message, sessionRes.status);

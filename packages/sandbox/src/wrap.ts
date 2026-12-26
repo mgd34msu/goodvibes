@@ -826,8 +826,8 @@ export function wrapContainedCommand(
       const isInsideSensitiveDirCover = (candidate: string): boolean => isInOneOf(candidate, sensitiveDirCoverSet);
 
       const overlayDirs = new Map<string, string | null>();
-      // Folders on the way to something protected that exist, as everything on that way does: a mount of the folder on
-      // itself is enough to keep it from being moved away.
+      // Folders on the way to something that is read-only for this command, which all exist: a mount of the folder on itself
+      // is enough to keep it from being moved away.
       const foldersOnTheWay = new Set<string>();
       const coveredSensitiveTargets = new Set<string>(sensitiveTargetSet);
       const isSensitivePathOrTarget = (candidate: string): boolean => {
@@ -902,12 +902,13 @@ export function wrapContainedCommand(
 
         // Every folder on the way has to be a mount of its own, so that `mv <folder> <folder>.moved` fails. Where the
         // next step is missing or a link, the folder is replaced: a mount on that step would create it for real, or
-        // would not be possible. That goes for the writable root (such as the home folder) too. So is the folder of a
-        // protected file: a new file that another program puts in its place would not be protected. In the project, what is
-        // made has to be there for everybody at once, so it isn't where no helper can see to that, nor for a file that
-        // is only read-only for this one command.
+        // would not be possible. That goes for the writable root (such as the home folder) too. So are all folders on the
+        // way to something protected: when another program puts a new file or folder in the place of one with a mount on
+        // it, the kernel takes that mount away. In the project, what is made has to be there for everybody at once, so it
+        // isn't where no helper can see to that, nor for what is only read-only for this one command.
+        const isAlwaysReplaced = isSensitive && (!isInProject(parentOfTarget) || canWatch());
         const canNotBeCovered = (st: ReturnType<typeof pathEntryLstat>): boolean =>
-          !st || st.isSymbolicLink() || (st.isFile() && (!isInProject(parentOfTarget) || (isSensitive && canWatch())));
+          isAlwaysReplaced || !st || st.isSymbolicLink() || (st.isFile() && !isInProject(parentOfTarget));
         let nextStep = targetSt;
         for (const anc of ancestors) {
           const ancSt = pathEntryLstat(anc);
@@ -1274,9 +1275,13 @@ export function wrapContainedCommand(
       const watched = helper?.canWatch && standIns ? [...gitViews.flatMap((view) => view.watched), ...standIns.watched()] : [];
       // A cover in a folder that is replaced stays: no other program gets at that folder.
       const sharedCovers = helper?.canWatch
-        ? covers.flatMap(({ kind, source, path }) => {
-            const root = overlayDirs.has(dirname(path)) ? undefined : [...writableBoundRoots].find((folder) => isPathStrictlyInside(path, folder));
-            return root && pathEntryLstat(path) ? [{ path, root, isReadable: kind === 'ro-bind' && source !== '/dev/null' }] : [];
+        ? [
+            ...covers.map(({ kind, source, path }) => ({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' })),
+            // Until the command ends it can only read a new one: which folders are in it and what has to be closed isn't known.
+            ...boundGitFolders.map(({ path }) => ({ path, isReadable: true })),
+          ].flatMap((cover) => {
+            const root = overlayDirs.has(dirname(cover.path)) ? undefined : [...writableBoundRoots].find((folder) => isPathStrictlyInside(cover.path, folder));
+            return root && pathEntryLstat(cover.path) ? [{ ...cover, root }] : [];
           })
         : [];
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers);

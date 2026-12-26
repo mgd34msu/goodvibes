@@ -1,3 +1,4 @@
+import { lastChars } from '@goodvibes/contracts';
 import type {
   AgentRunRecord,
   ApprovalRecord,
@@ -1604,7 +1605,7 @@ export function applySessionEvent(
         return state;
       }
       const prev = getOwn(state.ptyOutputById, ev.ptyId) ?? '';
-      const next = (prev + ev.chunk).slice(-64 * 1024);
+      const next = lastChars(prev + ev.chunk, 64 * 1024);
       const prevTotal = getOwn(state.ptyTotalLenById, ev.ptyId) ?? 0;
       const nextOut = deleteOwnRecordEntry(state.ptyOutputById, ev.ptyId);
       const nextLen = deleteOwnRecordEntry(state.ptyTotalLenById, ev.ptyId);

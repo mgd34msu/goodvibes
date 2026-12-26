@@ -86,7 +86,7 @@ export function ProgramAccountModels(props: {
           <div key={id} className="gv-row-between" style={{ gap: 8 }}>
             <span className="gv-truncate" title={id} style={isHidden ? { opacity: 0.5 } : undefined}>{displayName}</span>
             <span className="gv-row" style={{ flexShrink: 0, gap: 2 }}>
-              <button type="button" className="gv-icon-btn" aria-pressed={isFavourite} aria-label={`Favourite: ${displayName}`} title={isFavourite ? 'No longer a favourite' : 'Make it a favourite'} disabled={isSaving} onClick={() => void save({ favourites: toggled(wanted.favourites, id) })}>
+              <button type="button" className="gv-icon-btn" aria-pressed={isFavourite} aria-label={`Favorite: ${displayName}`} title={isFavourite ? 'No longer a favorite' : 'Make it a favorite'} disabled={isSaving} onClick={() => void save({ favourites: toggled(wanted.favourites, id) })}>
                 <Star size={14} {...(isFavourite ? { fill: 'currentColor' } : {})} />
               </button>
               <button type="button" className="gv-icon-btn" aria-label={`Move up: ${displayName}`} disabled={isSaving || needle !== ''} onClick={() => move(id, -1)}>

@@ -10,7 +10,7 @@ import {
   type NoiseSuppressionStage,
 } from './noise-suppression.ts';
 import { Loudness, SILENCE_RMS } from './recordings.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export type RecorderBackendKind = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
 
@@ -516,7 +516,7 @@ export class PushToTalkSession {
               if (done || this.cancelled) break;
               if (value && this.stderrText.length < 16_384) {
                 this.stderrText += decoder.decode(value, { stream: true });
-                if (this.stderrText.length > 16_384) this.stderrText = this.stderrText.slice(0, 16_384);
+                if (this.stderrText.length > 16_384) this.stderrText = firstChars(this.stderrText, 16_384);
               }
             }
           } catch { /* closed */ } finally {

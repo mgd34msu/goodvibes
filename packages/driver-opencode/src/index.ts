@@ -76,7 +76,7 @@ import { openCodeConversations, type RunningOpenCode } from './stored-conversati
 import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
 import { takeBack } from './take-back.ts';
 import { watchReply } from './reply-watch.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
   allocateLoopbackPort,
@@ -688,7 +688,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         return;
       }
       const message = asRecord(rec['data'])?.['message'];
-      turnState.error = (typeof message === 'string' && message ? message : name).slice(0, 300);
+      turnState.error = firstChars(typeof message === 'string' && message ? message : name, 300);
     };
     /** Takes a part of a message of the user's side. Not each of them is from GoodVibes: the user can write in OpenCode as well. */
     const noteUserPart = (messageId: string, part: Record<string, unknown>): void => {
@@ -1028,11 +1028,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               safeInvokeCallback(() => {
-                callbacks.onToolResult(callId, 'done', rawOutput?.slice(0, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
+                callbacks.onToolResult(callId, 'done', rawOutput === undefined ? undefined : firstChars(rawOutput, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
               });
             } else if (st === 'error' || st === 'failed') {
               const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';
-              const errText = rawErr.slice(0, 200);
+              const errText = firstChars(rawErr, 200);
               safeInvokeCallback(() => {
                 callbacks.onToolResult(callId, 'error', errText, errText, { kind: 'text', text: rawErr });
               });
@@ -2005,7 +2005,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             await eventBusPromise.catch(() => {});
             noteNotTaken();
             const errBody = await readBoundedTextStrict(resp, 8 * 1024, 'OpenCode error').catch(() => '');
-            const detail = errBody.slice(0, 300);
+            const detail = firstChars(errBody, 300);
             const prefix = resp.status === 429 || isRateLimitOrQuotaError(detail)
               ? 'OpenCode rate/quota limit reached: '
               : '';

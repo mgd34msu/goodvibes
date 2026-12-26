@@ -751,7 +751,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       await controller!.openWorkspaceModal('model');
       const modelFrame1 = controller!.getLastFrame()!;
       const gridText1 = modelFrame1.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-      expect(gridText1).toContain('Model Workspace');
+      expect(gridText1).toContain('✦ Models');
       expect(gridText1).toContain('group: provider');
 
       controller!.feedInput('\x07'); // Ctrl+G cycles groupBy (bare 'g' types into search bar!)
@@ -761,7 +761,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       // Standalone Esc MUST close modal immediately (never swallowed)
       controller!.feedInput('\x1b');
       const afterEscText = controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-      expect(afterEscText).not.toContain('Model Workspace');
+      expect(afterEscText).not.toContain('✦ Models');
 
       // 2. Open Changes modal with real computeSemanticDiff chip and cycle scope with `v`
       await controller!.openWorkspaceModal('changes');

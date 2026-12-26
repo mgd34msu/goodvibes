@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
+import { fileSizeText, lastChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { endWholeProgram, markedLaunch, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
@@ -1167,7 +1167,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const how = proc.signalCode
       ? `it was ended by ${proc.signalCode}`
       : exitCode === undefined ? 'it closed its output' : `it ended with exit code ${exitCode}`;
-    const said = withoutOwnKeys(this.lastErrorOutput, this.config).slice(-MAX_SAID_AT_END).trim().split('\n').slice(-3).join(' ').trim();
+    const said = lastChars(withoutOwnKeys(this.lastErrorOutput, this.config), MAX_SAID_AT_END).trim().split('\n').slice(-3).join(' ').trim();
     return said ? `${how}: ${said}` : how;
   }
 

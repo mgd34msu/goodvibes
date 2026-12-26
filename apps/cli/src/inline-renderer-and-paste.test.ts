@@ -610,7 +610,7 @@ describe('inline renderer and paste', () => {
 
     // `beta` MUST remain in the list and error MUST be surfaced!
     expect(gridText()).toContain('beta');
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('MCP remove failed: remove boom');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('"beta" could not be removed: remove boom');
 
     // Now allow remove to succeed
     failRemove = false;
@@ -620,7 +620,7 @@ describe('inline renderer and paste', () => {
 
     expect(gridText()).not.toContain('● beta');
     expect(gridText()).toContain('● alpha');
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('Removed MCP server "beta"');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('Removed the MCP server "beta"');
 
     ctrl!.exit();
     await loopPromise;

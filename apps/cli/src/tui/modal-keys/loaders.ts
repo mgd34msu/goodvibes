@@ -182,7 +182,7 @@ export function callAutoEnableRpc<T>(
 /** Asks a module, and turns it on first when it is off. */
 export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask: () => Promise<T>): Promise<T> {
   if (tui.deps.sshActive) {
-    throw new Error(`Module "${moduleId}" is disabled while --ssh remote-only isolation is active.`);
+    throw new Error(`The module ${moduleId} cannot be used while GoodVibes works over --ssh.`);
   }
   try {
     return await ask();
@@ -423,8 +423,8 @@ async function readResourceInspector(
               s.description || 'It has no description.',
               '',
               `ID: ${s.id}`,
-              `Status: ${reviewState} · ${enabled ? 'enabled' : 'disabled'}`,
-              'Enter: read · Ctrl+T: toggle on/off · Ctrl+A: approve · Ctrl+X: reject',
+              `Status: ${reviewState}, ${enabled ? 'on' : 'off'}`,
+              'Enter: read · Ctrl+T: turn on or off · Ctrl+A: approve · Ctrl+X: reject',
             ],
           };
         }),
@@ -513,8 +513,8 @@ async function readResourceInspector(
       const list = Array.isArray(res?.profiles) ? res.profiles : [];
       const { projects } = tui.client.getState();
       return {
-        title: 'Messaging Channels',
-        emptyMessage: 'No messaging channels configured.',
+        title: 'Channels',
+        emptyMessage: 'No channel is set up yet.',
         ...(list.length > 0 ? { primaryHint: 'project and more' } : {}),
         items: list.map((channel) => channelItem(channel, projects)),
       };
@@ -548,15 +548,15 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ pages?: Array<{ pageId: string; title: string; url: string }> }>(tui, 'mod-browser', 'browser.list', {}).catch(otherwise({ pages: [] }));
       const list = Array.isArray(res?.pages) ? res.pages : [];
       return {
-        title: 'Browser Pages',
-        emptyMessage: 'No open browser pages. Use /browser open <url>.',
-        deleteHint: 'close page',
+        title: 'Pages in the Browser',
+        emptyMessage: 'No page is open. The agent opens them here, and you do with /browser open <address>.',
+        deleteHint: 'close it',
         items: list.map((p) => ({
           id: p.pageId,
           label: p.title || p.pageId,
           desc: p.url,
           status: 'ok' as const,
-          detailLines: [`URL: ${p.url}`, `Page ID: ${p.pageId}`, '', 'Press Ctrl+D to close this browser page.'],
+          detailLines: [`Address: ${p.url}`, `ID: ${p.pageId}`, '', 'Press Ctrl+D to close this page.'],
         })),
       };
     }
@@ -564,15 +564,15 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ nodes?: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(tui, 'mod-cluster', 'cluster.listNodes', {}).catch(otherwise({ nodes: [] }));
       const list = Array.isArray(res?.nodes) ? res.nodes : [];
       return {
-        title: 'Cluster Nodes',
-        emptyMessage: 'No cluster worker nodes registered.',
+        title: 'Cluster',
+        emptyMessage: 'No other computer works for this one yet.',
         items: list.map((n) => ({
           id: n.id,
           label: n.label || n.id,
           desc: n.id,
           right: `load ${n.loadScore}`,
           status: n.online ? (n.draining ? ('warn' as const) : ('ok' as const)) : ('off' as const),
-          detailLines: [`Status: ${n.online ? (n.draining ? 'online (draining)' : 'online') : 'stale'}`, `Load score: ${n.loadScore}`, `ID: ${n.id}`],
+          detailLines: [n.online ? (n.draining ? 'Takes no new work' : 'Online') : 'Not heard of lately', `Load: ${n.loadScore}`, `ID: ${n.id}`],
         })),
       };
     }
@@ -580,7 +580,7 @@ async function readResourceInspector(
       if (tui.deps.sshActive) {
         return {
           title: 'Git Worktrees',
-          emptyMessage: 'Local Git worktrees are disabled while --ssh is active.',
+          emptyMessage: 'The worktrees of this computer cannot be used while GoodVibes works over --ssh.',
           items: [],
         };
       }
@@ -609,16 +609,16 @@ async function readResourceInspector(
       const page = await readContractItems(tui, '').catch(otherwise({ items: [], nextCursor: undefined }));
       return {
         title: 'Work Contracts',
-        emptyMessage: 'No autonomous work contracts yet. Use /work create <title> :: <goal>.',
-        primaryHint: 'open contract',
+        emptyMessage: 'There are no work contracts yet. /work create <title> :: <goal> makes one.',
+        primaryHint: 'open it',
         ...page,
       };
     }
     case 'checkpoints': {
       const cps = tui.client.getState().checkpointsBySession[tui.activeSessionId] ?? [];
       return {
-        title: 'Git Checkpoints',
-        emptyMessage: 'No checkpoints in active session. Run /checkpoint to save one.',
+        title: 'Checkpoints',
+        emptyMessage: 'This chat has no checkpoints yet. In a Git repository GoodVibes keeps one with every message you send, and /checkpoint keeps one now.',
         primaryHint: 'restore',
         items: cps.map((cp) => ({
           id: cp.id,
@@ -626,7 +626,7 @@ async function readResourceInspector(
           desc: cp.commitSha.slice(0, 8),
           right: safeFormatIsoTime(cp.createdAt),
           status: 'ok' as const,
-          detailLines: [`Commit: ${cp.commitSha}`, `Ref: ${cp.refName}`, `ID: ${cp.id}`, '', 'Press Enter to restore workspace to this checkpoint.'],
+          detailLines: [`Commit: ${cp.commitSha}`, `Ref: ${cp.refName}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.'],
         })),
       };
     }

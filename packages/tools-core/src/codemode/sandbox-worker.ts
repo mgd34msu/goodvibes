@@ -1,5 +1,5 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
@@ -101,7 +101,7 @@ const WHOLE_VALUE_LIMITS = { maxStringChars: 10 * 1024 * 1024, maxTotalChars: 20
 
 function clipError(text: string): string {
   if (text.length <= CODEMODE_MAX_ERROR_CHARS) return text;
-  return `${text.slice(0, CODEMODE_MAX_ERROR_CHARS - 64)}\n[${text.length - CODEMODE_MAX_ERROR_CHARS + 64} more characters]`;
+  return `${firstChars(text, CODEMODE_MAX_ERROR_CHARS - 64)}\n[${text.length - CODEMODE_MAX_ERROR_CHARS + 64} more characters]`;
 }
 
 function formatDumpedError(dumped: unknown): string {

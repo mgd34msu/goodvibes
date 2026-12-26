@@ -1,4 +1,5 @@
 import { extname } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
@@ -1186,7 +1187,7 @@ export function nearestWindows(content: string, find: string, count = 3): NearWi
       startOffset,
       endOffset,
       score,
-      preview: content.slice(startOffset, endOffset).slice(0, 240),
+      preview: firstChars(content.slice(startOffset, endOffset), 240),
     });
   }
   candidates.sort((a, b) => b.score - a.score);

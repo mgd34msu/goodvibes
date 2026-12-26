@@ -9,6 +9,7 @@ import {
   yesNo,
   type JudgmentPort,
 } from '@goodvibes/judgment';
+import { firstChars, lastChars } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
 import {
@@ -942,12 +943,12 @@ function clipHeadTail(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const marker = '\n...[clipped]...\n';
   if (maxChars <= marker.length + 2) {
-    return text.slice(0, maxChars);
+    return firstChars(text, maxChars);
   }
   const avail = maxChars - marker.length;
   const head = Math.ceil(avail / 2);
   const tail = avail - head;
-  return `${text.slice(0, head)}${marker}${tail > 0 ? text.slice(text.length - tail) : ''}`;
+  return `${firstChars(text, head)}${marker}${lastChars(text, tail)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,7 +1149,7 @@ export function buildJudgedViews(
 
   const sourceLines = sourceMessages.map((m, idx) => {
     const toolsSummary = m.toolCalls && m.toolCalls.length > 0
-      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${t.arguments.slice(0, 120)})`).join(', ')}]`
+      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${firstChars(t.arguments, 120)})`).join(', ')}]`
       : '';
     return `#${idx + 1} [${m.role}${m.toolName ? `:${m.toolName}` : ''}] ${clipHeadTail(`${m.content}${toolsSummary}`, perEntryCap)}`;
   });
@@ -1874,7 +1875,7 @@ export async function distillConversation(
     // One that was too long to be read is not read by the way of its summary either.
     const body = i < readCount ? text : clipHeadTail(text, MAX_UNREAD_CHARS);
     const toolsSuffix = m.toolCalls && m.toolCalls.length > 0
-      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${t.arguments.slice(0, 300)})`).join(', ')}]`
+      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${firstChars(t.arguments, 300)})`).join(', ')}]`
       : '';
     return `[${m.role}${m.toolName ? `:${m.toolName}` : ''}] ${body}${toolsSuffix}`;
   });
@@ -2571,7 +2572,7 @@ export class CompactionManager {
             tokensAfterEstimate: tokensAfter,
             before: input.messages,
             lineage: {
-              originalTask: input.messages.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
+              originalTask: input.messages.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(m.content, 200))[0] ?? null,
               entries: this._lastCommit?.lineage ?? [],
             },
           });

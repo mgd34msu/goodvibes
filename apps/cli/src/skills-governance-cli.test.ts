@@ -281,8 +281,8 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       expect(initialScreen).toContain('Filter skills');
       expect(initialScreen).toContain('Draft Ops');
       expect(initialScreen).toContain('draft-ops, all projects');
-      expect(initialScreen).toContain('Status: draft · disabled');
-      expect(initialScreen).toContain('Ctrl+T: toggle on/off');
+      expect(initialScreen).toContain('Status: draft, off');
+      expect(initialScreen).toContain('Ctrl+T: turn on or off');
 
       // Enter previews disabled/draft skill using allowUnapproved: true
       ctrl!.feedInput('\x1b[20~\r'); // F9 in between: a press of its own, not the Enter that opened this
@@ -294,22 +294,22 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       ctrl!.feedInput('\x14');
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['enabled'] === true)).toBe(true);
-      expect(gridText(ctrl!)).toContain('Draft Ops: enabled');
-      expect(gridText(ctrl!)).toContain('Status: draft · enabled');
+      expect(gridText(ctrl!)).toContain('Draft Ops: on');
+      expect(gridText(ctrl!)).toContain('Status: draft, on');
 
       // Ctrl+A (\x01) approves skill and refreshes list
       ctrl!.feedInput('\x01');
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['reviewState'] === 'approved')).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: approved');
-      expect(gridText(ctrl!)).toContain('Status: approved · enabled');
+      expect(gridText(ctrl!)).toContain('Status: approved, on');
 
       // Ctrl+X (\x18) rejects skill and refreshes list
       ctrl!.feedInput('\x18');
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['reviewState'] === 'rejected')).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: rejected');
-      expect(gridText(ctrl!)).toContain('Status: rejected · enabled');
+      expect(gridText(ctrl!)).toContain('Status: rejected, on');
 
       ctrl!.exit();
       await loop;

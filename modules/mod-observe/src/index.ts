@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { homedir, platform, release, userInfo } from 'node:os';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DecisionLog } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
@@ -366,7 +366,7 @@ export class ObserveService {
       traceId: validTraceId,
       spanId: validSpanId,
       ...(validParentSpanId ? { parentSpanId: validParentSpanId } : {}),
-      name: redactLogText(input.name, redactionCtx).slice(0, 128),
+      name: firstChars(redactLogText(input.name, redactionCtx), 128),
       kind: input.kind,
       startTimeMs,
       endTimeMs,

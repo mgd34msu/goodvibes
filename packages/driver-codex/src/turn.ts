@@ -1,6 +1,6 @@
 /** One reply of Codex, from the message to its end, put together from the notices about it. */
 import { randomUUID } from 'node:crypto';
-import { signInNeededText } from '@goodvibes/contracts';
+import { firstChars, signInNeededText } from '@goodvibes/contracts';
 import {
   isRateLimitOrQuotaError,
   readTaskList,
@@ -116,7 +116,7 @@ export class CodexTurn {
       case 'item/mcpToolCall/progress': {
         const { itemId, message } = params;
         if (typeof itemId === 'string' && typeof message === 'string' && message) {
-          this.tell((callbacks) => { callbacks.onToolProgress?.(itemId, message.replace(/\s+/g, ' ').slice(0, 200)); });
+          this.tell((callbacks) => { callbacks.onToolProgress?.(itemId, firstChars(message.replace(/\s+/g, ' '), 200)); });
         }
         return;
       }

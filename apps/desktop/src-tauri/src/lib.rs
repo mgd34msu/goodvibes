@@ -85,7 +85,7 @@ use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
 use routes::extract_host_id_from_hash_route;
-use saved_files::{forget_files_of, save_piece, SavedPiece};
+use saved_files::{clear_unfinished, forget_files_of, note_of_files, read_note, save_piece, SavedPiece};
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use single_instance::SingleInstanceGuard;
 use window_state::{
@@ -301,7 +301,7 @@ async fn save_file_piece(
         .or_else(|_| places.home_dir().map(|home| home.join("Downloads")))
         .map_err(|e| format!("The Downloads folder was not found: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        save_piece(&folder, window.label(), file, &name, &piece, is_last)
+        save_piece(&folder, &note_of_files(), window.label(), file, &name, &piece, is_last)
     })
     .await
     .map_err(|e| format!("Failed to join save file task: {e}"))?
@@ -724,6 +724,11 @@ pub fn run() {
                 if let Ok(mut guard) = app.state::<SingleInstanceGuard>().0.lock() {
                     *guard = Some(handle);
                 }
+            }
+
+            let unfinished = read_note(&note_of_files());
+            if !unfinished.is_empty() {
+                std::thread::spawn(move || clear_unfinished(&unfinished, &note_of_files()));
             }
 
             // Auto-start local daemon on a background thread so UI creation never blocks on TCP health probes

@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
@@ -49,7 +50,7 @@ function messageOf(err: unknown): string {
 export function reasonIn(output: string): string | undefined {
   const lines = Bun.stripANSI(output).split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
   const said = lines.find((line) => /^(?:\w*error|fatal)\b[^:]*:/i.test(line)) ?? lines.at(-1);
-  return said?.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, '').slice(0, 300);
+  return said === undefined ? undefined : firstChars(said.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, ''), 300);
 }
 
 /** The data folder, unless a service runs on it. */

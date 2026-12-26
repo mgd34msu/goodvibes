@@ -10,7 +10,7 @@ import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
 import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
-import { unrefTimer, type ListPage } from '@goodvibes/contracts';
+import { firstChars, unrefTimer, type ListPage } from '@goodvibes/contracts';
 
 export type PaymentEntryTransport = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' | 'agent-tool';
 
@@ -299,7 +299,7 @@ export class PurchaseWindowManager {
 
   recordJournal(windowId: string, sessionId: string, phase: string, detail: string): CheckoutJournalEntry {
     const id = `pjn_${randomUUID().slice(0, 10)}`;
-    const safeDetail = this.withoutCards(detail, sessionId).slice(0, 500);
+    const safeDetail = firstChars(this.withoutCards(detail, sessionId), 500);
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_payment_checkout_journal (id, window_id, session_id, phase, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',

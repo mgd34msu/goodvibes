@@ -1728,7 +1728,7 @@ describe('H5 standalone PhoneNodeView 403 fallback', () => {
       expect(doc.body.textContent).toContain('Approved');
       expect(doc.body.textContent).toContain('Draft');
       expect(doc.body.textContent).toContain('Disabled');
-      expect(doc.body.textContent).toContain('workspace');
+      expect(doc.body.textContent).toContain('Kept in GoodVibes');
 
       // Preview passes allowUnapproved: true
       const previewBtns = doc.body.querySelectorAll('button').filter((b) => b.textContent.includes('Preview'));

@@ -70,8 +70,10 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 - **Pull Requests and Issues**: Those of the open project, with the checks of its branch, at GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps. Open or review one, make a new one, enter the token for the service, or look at another repository.
 - **Board**: What is to be done, being done and finished. Put a card on it, or a pull request or an issue, move it to another column, and take one or give it back.
 - **Proposed Skills**: What GoodVibes would like to keep as a skill. Read it, take it or turn it down.
-- **Remote Access**: Pair a phone or another computer with a code to scan, rename or remove those that are paired, stop lending a device to the agent, and [reach this computer through a relay](web-desktop-and-remote.md).
+- **Remote Access**: Pair a phone or another computer with a code to scan, rename or remove those that are paired, stop lending a device to the agent, and [reach this computer through a relay](web-desktop-and-remote.md). It also lists your passkeys, which you remove there and make in the web app, and the keys other programs reach GoodVibes with: make one, which is shown once, put a new one in its place, or end it.
+- **Tailscale**: Open GoodVibes to the devices of your Tailscale network, see everything on this computer that is open to them, and close one address at a time.
 - **Linked Computers**: Other computers with GoodVibes that chats can move to. Link one, enter its token, or end the link.
+- **Measurements**: Send how long replies and tools took and how many tokens they used to a program of yours that takes OpenTelemetry, with its address and key, or save them as a file.
 - **Speech Services**: What writes down speech and reads answers aloud in the web app. Enter the key of a service, choose the one that reads, and name its voice.
 
 ### More Slash Commands

@@ -1,12 +1,6 @@
 /** Makes a passkey in this browser and has the service keep its public half. */
 import { isRefused, relayBase64UrlDecode, relayBase64UrlEncode, type ProgramRpcCall } from '@goodvibes/client-runtime';
-
-export interface Passkey {
-  readonly credentialId: string;
-  readonly label: string;
-  readonly createdAt?: number | undefined;
-  readonly revokedAt?: number | undefined;
-}
+import type { Passkey } from '@goodvibes/client-runtime/own-keys';
 
 interface Registration {
   readonly challenge: string;

@@ -253,6 +253,8 @@ export type WorkspaceModalKind =
   | 'proposals'
   | 'remote'
   | 'linked'
+  | 'tailscale'
+  | 'measurements'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;

@@ -45,6 +45,12 @@ process.on('message', (message) => {
 });
 `;
 
+/**
+ * A file that brings the process down is told of at once: Linux would write down everything the process had in memory first,
+ * the file too, and that takes more than a minute.
+ */
+const WITHOUT_CRASH_FILE = process.platform === 'win32' ? [] : ['/bin/sh', '-c', 'ulimit -c 0; exec "$@"', 'sh'];
+
 interface Job {
   readonly start: () => void;
   /** Ends the reading; what it has read so far is lost. */
@@ -133,7 +139,7 @@ class ReadingProcess {
   private ending: ReturnType<typeof setTimeout> | undefined;
 
   constructor() {
-    this.process = Bun.spawn([process.execPath, '-e', HOST], {
+    this.process = Bun.spawn([...WITHOUT_CRASH_FILE, process.execPath, '-e', HOST], {
       // It gets nothing of what GoodVibes knows, only the file. A compiled program is a Bun as well when it is told so.
       env: { BUN_BE_BUN: '1' },
       cwd: '/',

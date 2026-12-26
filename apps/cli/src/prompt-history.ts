@@ -6,6 +6,7 @@ import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import { constants, createReadStream, lstatSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
 import {
   assertNotSymlinkOrDir, ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivatePartsAside, writePrivateTextAtomic,
@@ -36,7 +37,7 @@ export class LongPrompt {
   constructor(private readonly path: string, readonly begin: string, readonly lines: number) {}
 
   static of(path: string, text: string, lines = countLineBreaks(text) + 1): LongPrompt {
-    return new LongPrompt(path, text.slice(0, BEGIN_CHARS), lines);
+    return new LongPrompt(path, firstChars(text, BEGIN_CHARS), lines);
   }
 
   /** Whether it is certain, without reading it, that it has more characters. */

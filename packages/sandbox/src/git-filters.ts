@@ -1,6 +1,7 @@
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import {
   ContainmentUnavailableError,
   detectBubblewrapPath,
@@ -264,14 +265,13 @@ function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): s
   const failed = /^fatal: (.+): (?:clean|smudge) filter '?(.+?)'? failed$/m.exec(stderr);
   if (!failed) return stderr;
   // The filter speaks first. Then Git repeats the whole command, which says nothing to anybody.
-  const said = stderr
+  const said = firstChars(stderr
     .slice(0, stderr.search(/^(?:fatal: |error: .*(?:filter|subprocess|cannot run ))/m))
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line && !/^(?:warning: |Preparing worktree )/.test(line))
     .slice(-3)
-    .join(' ')
-    .slice(0, 400);
+    .join(' '), 400);
   const reason = reasons.get(failed[2]!) ?? (said ? `it failed: ${said}` : 'it failed.');
   return `${failed[1]!} goes through the filter "${failed[2]!}" of this repository, and ${reason}`;
 }

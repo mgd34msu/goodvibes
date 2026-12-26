@@ -97,6 +97,11 @@ export class ChannelReplies {
     return undefined;
   }
 
+  /** A message from this chat reaches no session: the chat is told why. */
+  tellNotTaken(chat: Chat, why: string): void {
+    this.say(chat, `[GoodVibes] ${why}`, '', '');
+  }
+
   /** The reply to this message was cut off by a restart and does not go on: the chat that waits for it is told. */
   tellCutOff(sessionId: string, messageId: string, turnId: string): void {
     const chat = this.chatOf(sessionId, messageId);

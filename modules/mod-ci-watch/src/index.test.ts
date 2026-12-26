@@ -217,6 +217,35 @@ describe('mod-ci-watch', () => {
     }
   });
 
+  test('each failed run is told once, also without a pending state in between and over a restart', () => {
+    const db = new Database(':memory:');
+    try {
+      let svc = new CiWatchService(undefined, db);
+      svc.add('acme', 'app', 'main', { autoRetire: false });
+      const isTold = (run: number, attempt: number, commit: string, name = 'test'): boolean => svc.ingestWebhookCheckEvent({
+        forge: 'github',
+        owner: 'acme',
+        repo: 'app',
+        ref: 'main',
+        commit,
+        checks: [{ name, status: 'completed', conclusion: 'failure', commit, run: { id: `run ${run}`, attempt } }],
+      }).newlyFailing.length === 1;
+      expect(isTold(1, 1, 'a')).toBe(true);
+      expect(isTold(1, 1, 'a', 'its suite')).toBe(false);
+      expect(isTold(2, 1, 'a', 'lint')).toBe(false);
+      expect(isTold(1, 2, 'a')).toBe(true);
+      expect(isTold(2, 2, 'a', 'lint')).toBe(false);
+      expect(isTold(3, 1, 'b')).toBe(true);
+      svc.dispose();
+      svc = new CiWatchService(undefined, db);
+      expect(isTold(3, 1, 'b')).toBe(false);
+      expect(isTold(4, 1, 'c')).toBe(true);
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
   test('incremental webhook adds and clears failing checks and hands the failing target to onFailure', async () => {
     const db = new Database(':memory:');
     try {

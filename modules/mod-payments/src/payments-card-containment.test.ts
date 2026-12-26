@@ -392,8 +392,11 @@ describe('mod-payments', () => {
     mgr.cancelWindow(wAmb1.id);
     mgr.cancelWindow(wAmb2.id);
 
-    // Simulate crash during filling + stale expired window
+    // A crash while the card is filled in leaves the approval; one after the order was sent does not
     mgr.transitionWindow(w1.id, 'filling', 'Filling card form');
+    expect(mgr.runRecoverySweep().abortedInFlightIds).toEqual([]);
+    expect(mgr.getWindow(w1.id)?.state).toBe('approved');
+    mgr.transitionWindow(w1.id, 'submitted', 'Sending the order');
     const w2 = mgr.openWindow({
       sessionId: 'sess-2',
       profileId: 'pay_1',

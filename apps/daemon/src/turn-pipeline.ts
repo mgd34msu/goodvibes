@@ -69,7 +69,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, shortenAgentText } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type {
@@ -721,6 +721,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           prompt: hctx.prompt.slice(0, 500),
         });
         const preTurnContextParts: string[] = [];
+        // The agent of a contract's attempt reads in its own chat why its last result was refused.
+        const refused = live.contractsEngine?.refusedResultOf(hctx.sessionId);
+        if (refused) preTurnContextParts.push(refused.prompt);
         if (res?.additionalContext && res.additionalContext.length > 0) {
           preTurnContextParts.push(res.additionalContext.join('\n'));
         }
@@ -994,11 +997,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (!isDescendant) {
           throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
         }
-        const capDelegateOutput = (raw: string): string => {
-          if (raw.length <= 32 * 1024) return raw;
-          const head = raw.slice(0, 18 * 1024);
-          const tail = raw.slice(raw.length - 12 * 1024);
-          return `${head}\n\n... [${raw.length - 30 * 1024} chars omitted] ...\n\n${tail}`;
+        /** The answer the waiting agent gets. One whose machine was lost may still finish. */
+        const answerOf = (status: string, text: string): string => {
+          const content = shortenAgentText(text);
+          return status === 'timeout' || status === 'cancelled' ? content
+            : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content;
         };
         const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
           if (live.daemonStopped || sink.isClosed()) {
@@ -1016,7 +1019,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 : last?.deliveryState === 'cancelled'
                   ? 'cancelled'
                   : 'completed';
-            return { content: capDelegateOutput(lastReplyText(sink, req.childSessionId)), status };
+            return { content: shortenAgentText(lastReplyText(sink, req.childSessionId)), status };
           } catch {
             return { content: '', status: 'cancelled' };
           }
@@ -1033,12 +1036,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         };
         if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
           const last = readLastAssistant();
-          return {
-            sessionId: child.id,
-            status: child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status,
-            content: last.content,
-            ...resolveChildWorktreeMeta(),
-          };
+          const status = child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
+          return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
         }
         if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
           return {
@@ -1067,7 +1066,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 narrowSessionCeiling(req.parentSessionId, child.id);
               } catch { /* ignore if sink closed during shutdown */ }
             }
-            resolveWait({ ...res, content: capDelegateOutput(res.content), ...resolveChildWorktreeMeta() });
+            resolveWait({ ...res, content: answerOf(res.status, res.content), ...resolveChildWorktreeMeta() });
           };
           const onAbort = (): void => {
             finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });

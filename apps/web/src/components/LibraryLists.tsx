@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { Trash2 } from 'lucide-react';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
 
 export interface KnowledgeNode { readonly id: string; readonly title: string; readonly body: string; readonly revision: number }
 export interface BookmarkItem { readonly id: string; readonly title: string; readonly url: string; readonly tags: readonly string[] }

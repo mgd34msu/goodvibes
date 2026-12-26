@@ -87,6 +87,8 @@ export interface ClientRuntimeState {
   readonly activityBySession?: Readonly<Record<string, ProgramActivity>> | undefined;
   /** How often each work contract changed since this client connected; a screen that shows it loads it again. */
   readonly contractChanges?: Readonly<Record<string, number>> | undefined;
+  /** The same for the messaging channels. */
+  readonly channelChanges?: number | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -1027,6 +1029,8 @@ export function applySessionEvent(
         ...state,
         contractChanges: setOwnRecordEntry(state.contractChanges ?? {}, ev.contractId, (getOwn(state.contractChanges, ev.contractId) ?? 0) + 1),
       };
+    case 'channels.updated':
+      return { ...state, channelChanges: (state.channelChanges ?? 0) + 1 };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.

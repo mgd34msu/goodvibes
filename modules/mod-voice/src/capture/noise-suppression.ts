@@ -232,11 +232,12 @@ export function computePcmRms(samples: Float32Array): number {
   return Math.sqrt(sumSq / samples.length);
 }
 
-/** Encode mono 16-bit signed PCM frames (int16-scale Float32Array) into a standard RIFF WAVE buffer. */
-export function encodePcm16ToWav(samples: Float32Array, sampleRate = CAPTURE_SAMPLE_RATE): Buffer {
+const WAV_HEADER_BYTES = 44;
+
+/** What stands before mono 16-bit signed PCM in a RIFF WAVE file. */
+export function wavHeader(dataBytes: number, sampleRate: number): Buffer {
   const validRate = validateCaptureSampleRate(sampleRate);
-  const dataBytes = samples.length * 2;
-  const buf = Buffer.alloc(44 + dataBytes);
+  const buf = Buffer.alloc(WAV_HEADER_BYTES);
   buf.write('RIFF', 0);
   buf.writeUInt32LE(36 + dataBytes, 4);
   buf.write('WAVE', 8);
@@ -250,9 +251,17 @@ export function encodePcm16ToWav(samples: Float32Array, sampleRate = CAPTURE_SAM
   buf.writeUInt16LE(16, 34); // Bits per sample
   buf.write('data', 36);
   buf.writeUInt32LE(dataBytes, 40);
+  return buf;
+}
+
+/** Encode mono 16-bit signed PCM frames (int16-scale Float32Array) into a standard RIFF WAVE buffer. */
+export function encodePcm16ToWav(samples: Float32Array, sampleRate = CAPTURE_SAMPLE_RATE): Buffer {
+  const dataBytes = samples.length * 2;
+  const buf = Buffer.alloc(WAV_HEADER_BYTES + dataBytes);
+  wavHeader(dataBytes, sampleRate).copy(buf);
   for (let i = 0; i < samples.length; i += 1) {
     const clamped = Math.max(-32_768, Math.min(32_767, Math.round(samples[i] ?? 0)));
-    buf.writeInt16LE(clamped, 44 + i * 2);
+    buf.writeInt16LE(clamped, WAV_HEADER_BYTES + i * 2);
   }
   return buf;
 }

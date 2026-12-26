@@ -1,0 +1,106 @@
+/** Which failed runs of a watched branch are known, so that each failure is told and repaired once, and a new one is noticed. */
+import type { RunOfCheck } from '@goodvibes/sandbox';
+
+/** A run that has failed, as far as it is known. */
+export interface FailedRun {
+  readonly id: string;
+  readonly commit?: string | undefined;
+  /** The try of it that failed. For a GitLab pipeline that is the time it ended, not known while only jobs of it have failed. */
+  readonly attempt?: number | string | undefined;
+  /** What tells this try apart from the first one. */
+  readonly again?: string | undefined;
+  /** Its failed jobs by name. */
+  readonly jobs?: Readonly<Record<string, number>> | undefined;
+  /** Which failure of the branch this try is a part of. */
+  readonly round: number;
+}
+
+interface FailedCheck {
+  readonly run?: RunOfCheck | undefined;
+  readonly commit?: string | undefined;
+}
+
+const MAX_FAILED_RUNS = 20;
+const MAX_JOBS_PER_RUN = 200;
+
+/** Whether a check comes from a later try of a run than the one that is known to have failed. */
+function isLaterTry({ attempt, job }: RunOfCheck, known: FailedRun): boolean {
+  if (attempt !== undefined) {
+    if (known.attempt === undefined) return false;
+    return typeof attempt === 'number' && typeof known.attempt === 'number' ? attempt > known.attempt : attempt !== known.attempt;
+  }
+  if (!job) return false;
+  if (job.endedAt !== undefined && typeof known.attempt === 'number') return job.endedAt > known.attempt;
+  const before = known.jobs?.[job.name];
+  return before !== undefined && job.id > before;
+}
+
+function withCheck(known: FailedRun | undefined, run: RunOfCheck, commit: string | undefined, round: number): FailedRun {
+  const isLater = known !== undefined && isLaterTry(run, known);
+  const before = isLater ? undefined : known;
+  const { job } = run;
+  const jobs = before?.jobs ?? {};
+  const isNoted = !job || (jobs[job.name] ?? 0) >= job.id || Object.keys(jobs).length >= MAX_JOBS_PER_RUN;
+  return {
+    id: run.id,
+    commit: known?.commit ?? commit,
+    attempt: before?.attempt ?? run.attempt,
+    again: isLater ? String(known.attempt ?? job?.id ?? run.attempt) : before?.again,
+    jobs: isNoted ? jobs : { ...jobs, [job.name]: job.id },
+    round: before?.round ?? round,
+  };
+}
+
+/**
+ * Whether one of these failed checks is a new failure: a run of a new commit, or another try of a known run. Of several
+ * runs that were started again together, the first one tells. Where a check does not say which run it is of, it is a new
+ * failure when the branch was not failing before.
+ */
+export function noteFailures(
+  known: readonly FailedRun[],
+  failed: readonly FailedCheck[],
+  wasFailing: boolean,
+): { readonly isNew: boolean; readonly runs: readonly FailedRun[] } {
+  const runs = new Map(known.map((run) => [run.id, run]));
+  const commits = new Set(known.map(({ commit }) => commit));
+  const last = known.at(-1);
+  const round = Math.max(0, ...known.map((run) => run.round));
+  /** A run whose commit is not known may be of a newer one than the last. The forge tells when it is asked. */
+  const isOpen = (commit: string | undefined): boolean =>
+    wasFailing && last !== undefined && (commit === undefined || last.commit === undefined);
+
+  const isNew = failed.some(({ run, commit }) => {
+    const before = run && runs.get(run.id);
+    if (run && before) return isLaterTry(run, before) && (!wasFailing || before.round === round);
+    if (!wasFailing) return true;
+    return run !== undefined && last !== undefined && !isOpen(commit) && !commits.has(commit);
+  });
+  for (const { run, commit } of failed) {
+    const before = run && runs.get(run.id);
+    if (!run || (!before && !isNew && isOpen(commit))) continue;
+    runs.delete(run.id);
+    runs.set(run.id, withCheck(before, run, commit, isNew ? round + 1 : round));
+  }
+  return { isNew, runs: [...runs.values()].slice(-MAX_FAILED_RUNS) };
+}
+
+/** The failed jobs that are known of the present try of a pipeline that has not ended yet. */
+export function failedJobsOf(known: readonly FailedRun[], runId: string): readonly string[] {
+  const run = known.find(({ id }) => id === runId);
+  return run && run.attempt === undefined ? Object.keys(run.jobs ?? {}) : [];
+}
+
+export function parseFailedRuns(raw: string | null | undefined): readonly FailedRun[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter(isFailedRun) : [];
+  } catch {
+    return [];
+  }
+}
+
+function isFailedRun(value: unknown): value is FailedRun {
+  return typeof value === 'object' && value !== null
+    && 'id' in value && typeof value.id === 'string' && 'round' in value && typeof value.round === 'number';
+}

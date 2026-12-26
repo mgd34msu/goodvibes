@@ -26,6 +26,39 @@ function escapeSbplString(value: string): string {
 }
 
 /**
+ * Sets the scene for a command, in its sandbox. A shell gives up at a program that it finds in a closed folder on `PATH`, and
+ * doesn't go on to the next folder, so such folders are left out. Opening one is what tells: its rights say nothing here.
+ */
+const SEATBELT_START = `export GIT_CONFIG_GLOBAL="$1"
+gv_git=$2 gv_programs=$3 gv_path= gv_less=
+shift 3
+IFS=:
+set -f
+gv_opens() { { true < "$1"; } 2> /dev/null; }
+gv_is_of_use() {
+  case $1 in /*) ;; *) return 0 ;; esac
+  if [ ! -d "$1" ] || gv_opens "$1"; then return 0; fi
+  for gv_program in $gv_programs; do
+    if [ "\${gv_program%/*}" = "\${1%/}" ] && gv_opens "$gv_program"; then return 0; fi
+  done
+  return 1
+}
+for gv_folder in $PATH; do
+  if gv_is_of_use "$gv_folder"; then gv_path=$gv_path:$gv_folder; else gv_less=1; fi
+done
+if [ "$gv_less" ]; then PATH=\${gv_path#:}; fi
+if [ "$gv_git" ]; then PATH=$gv_git:$PATH; fi
+export PATH
+exec "$@"`;
+
+/**
+ * What stands before a command in its sandbox: its own Git settings (Git gives up when it can't open the person's), the
+ * folder of its `git`, and the programs that are shown without the folder they lie in.
+ */
+export const seatbeltStart = (gitSettings: string, gitFolder: string | undefined, programs: readonly string[]): readonly string[] =>
+  ['/bin/sh', '-c', SEATBELT_START, 'sh', gitSettings, gitFolder ?? '', programs.join(':')];
+
+/**
  * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
  * - denies reading `$HOME` broadly (only allowing explicit toolchain subpaths + `cwd`)
  * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a dedicated

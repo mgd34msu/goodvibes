@@ -2,7 +2,7 @@ import { checkEachFixture, decisionHeader, fixtureCheck, NONE, type NamedDecisio
 import { askAs, recordAction, recordReadings, type CallOptions, type PatternHeader, type PatternName } from '../batteries/asking.ts';
 import { choice, noul, type EntryType, type JsonValue, type JudgmentPort, type JudgmentResult, type Question } from '../port/types.ts';
 import { estimateTokens, LIMITS } from '../port/limits.ts';
-import { JudgmentContextLimitError, JudgmentError } from '../port/errors.ts';
+import { isTooLongToRead, JudgmentError } from '../port/errors.ts';
 import { assertBand, type ConfidenceBand, type Outcome, type YesNoBand } from '../readings/bands.ts';
 import { readChoice, readYesNo, type ChoiceReading, type YesNoReading } from '../readings/readings.ts';
 import type { Candidate } from './rerank.ts';
@@ -228,10 +228,11 @@ async function askSelection(port: JudgmentPort, request: SelectionRequest, parti
   let result: JudgmentResult<Record<string, Question>>;
   try { result = await askAs(port, header, request.pattern, state, questions, request.options); }
   catch (error) {
-    // Endpoint tokenization can exceed estimates for dense source and JSON.
-    // Retry only this explicit refusal, preserving the full shared evidence and
-    // every candidate. A comparison that cannot shrink must fail, not recurse.
-    if (!(error instanceof JudgmentContextLimitError) || !partitionOnOverflow || candidates.length < 2) throw error;
+    // Endpoint tokenization can exceed estimates for dense source and JSON, and
+    // some models read less than the estimates count on. Retry only this explicit
+    // refusal, preserving the full shared evidence and every candidate. A
+    // comparison that cannot shrink must fail, not recurse.
+    if (!isTooLongToRead(error) || !partitionOnOverflow || candidates.length < 2) throw error;
     const middle = Math.ceil(candidates.length / 2);
     return selectGroups(port, request, [candidates.slice(0, middle), candidates.slice(middle)], parallel);
   }

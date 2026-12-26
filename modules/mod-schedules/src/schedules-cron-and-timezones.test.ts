@@ -919,11 +919,13 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
   });
 
   test('a schedule whose clock changes runs each of its times once', async () => {
-    const runsOf = async (cron: string, zone: string, lastSlotKey: string, updatedAt: string, untilAt: string): Promise<string[]> => {
+    const runsOf = async (cron: string, zone: string, lastSlotKey: string | null, updatedAt: string, untilAt: string): Promise<string[]> => {
       const db = new Database(':memory:');
       const store = new ScheduleStore(db);
       const { id } = store.create({ name: 'Backup', cron, prompt: 'Back up' });
-      db.query('UPDATE mod_schedules SET last_fired_slot_key = ? WHERE id = ?').run(lastSlotKey, id);
+      db.query('UPDATE mod_schedules SET last_fired_slot_key = ?, created_at = ? WHERE id = ?')
+        .run(lastSlotKey, Date.parse('2027-01-11T06:00:00Z'), id);
+      store.settleClocks(undefined);
       const ran: string[] = [];
       let nowMs = Date.parse(updatedAt);
       const ticker = new ScheduleTicker(store, {
@@ -946,6 +948,8 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
     // Daily at 9:00, last run by UTC
     expect(await runsOf('0 9 * * *', 'America/New_York', '2027-01-12T09:00@UTC', '2027-01-12T10:00:00Z', '2027-01-14T00:00:00Z')).toEqual(['01-13T14:00']);
     expect(await runsOf('0 9 * * *', 'Asia/Tokyo', '2027-01-11T09:00@UTC', '2027-01-12T06:00:00Z', '2027-01-14T00:01:00Z')).toEqual(['01-12T06:00', '01-13T00:00', '01-14T00:00']);
+    // Made at 6:00 UTC by a version that didn't say which clock it goes by, and not run yet
+    expect(await runsOf('0 9 * * *', 'Asia/Tokyo', null, '2027-01-11T07:00:00Z', '2027-01-12T00:01:00Z')).toEqual(['01-11T07:00', '01-12T00:00']);
     // Hourly: the clocks differ by more than the hour between two runs
     expect(await runsOf('0 * * * *', 'America/New_York', '2027-01-12T09:00@UTC', '2027-01-12T09:20:00Z', '2027-01-12T12:01:00Z')).toEqual(['01-12T10:00', '01-12T11:00', '01-12T12:00']);
   });

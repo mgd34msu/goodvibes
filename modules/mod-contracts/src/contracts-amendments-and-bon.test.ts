@@ -881,7 +881,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('Round-5 audit regression: amendContract transitions failed status back to running so maxFixRounds=0 contracts can be re-verified', () => {
+  test('a failed contract without fix rounds can be verified again once it has been changed', () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-r5-'));
     try {
@@ -913,14 +913,14 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         }),
       ).toThrow(/exhausted its fix-round budget/);
 
-      // Amending the failed contract resets fix_rounds=0 AND transitions status 'failed' -> 'running'
+      // The change gives it new rounds. Nothing works on it yet.
       eng.amendContract({
         contractId: c.id,
         instruction: 'Allow deliverable generation after clarification',
         add: ['Deliverable contains summary line'],
       });
       const afterAmend = eng.getContractDetail(c.id)!.contract;
-      expect(afterAmend.status).toBe('running');
+      expect(afterAmend.status).toBe('stopped');
       expect(afterAmend.fixRounds).toBe(0);
 
       // Re-verification now succeeds once the artifact is present

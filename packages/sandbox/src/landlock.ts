@@ -15,6 +15,7 @@ import {
   FORBIDDEN_SYSTEM_ROOTS,
   isPathAtOrInside,
   isPathEqual,
+  isInOneOf,
   isPathStrictlyInside,
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePath,
@@ -25,13 +26,13 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
-import type { SharedTmp } from './session-folder.ts';
+import { showWay, type SharedTmp } from './session-folder.ts';
 
 /** Linux takes no single argument of 128 KiB or more. */
 const MAX_CONFIG_BYTES = 128 * 1024;
 
 const LANDLOCK_BUN_LAUNCHER = [
-  'import { constants, fstatSync } from "node:fs";',
+  'import { constants, fstatSync, realpathSync, statSync } from "node:fs";',
   'import { dlopen, FFIType, ptr } from "bun:ffi";',
   'const rawCfg = process.argv[1];',
   'const cmd = process.argv.slice(2);',
@@ -128,6 +129,19 @@ const LANDLOCK_BUN_LAUNCHER = [
   '    }',
   '  }',
   '}',
+  '// A shell gives up at a program that it finds in a closed folder on PATH, and does not go on to the next one.',
+  'const has = new Set([...(cfg.ro || []), ...(cfg.rw || [])]);',
+  'const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };',
+  'const holds = new Set([...has].filter(isFile).map((path) => path.slice(0, path.lastIndexOf("/"))));',
+  'const isOfUse = (folder) => {',
+  '  let path = "";',
+  '  try { path = folder.startsWith("/") ? realpathSync(folder) : ""; } catch {}',
+  '  if (!path || holds.has(path)) return true;',
+  '  while (path && !has.has(path)) path = path.slice(0, path.lastIndexOf("/"));',
+  '  return path !== "";',
+  '};',
+  'const ofUse = (process.env.PATH || "").split(":").filter(isOfUse).join(":");',
+  'if (process.env.PATH && ofUse !== process.env.PATH) { process.env.PATH = ofUse; libc.setenv(Buffer.from("PATH\\0"), Buffer.from(ofUse + "\\0"), 1); }',
   'if (cfg.first) libc.setenv(Buffer.from("PATH\\0"), Buffer.from(cfg.first + ":" + (process.env.PATH || "") + "\\0"), 1);',
   'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), 1);',
   'libc.unsetenv(Buffer.from("BUN_BE_BUN\\0"));',
@@ -582,7 +596,26 @@ export function buildLandlockWrappedCommand(
     for (const git of options.gitFoldersInFixed ?? []) {
       if (isSafeLandlockExtra(git.path, true)) grantGitFolder(git.path, git.fixed);
     }
-    const isReadable = (path: string): boolean => [...roSet].some((root) => isPathAtOrInside(path, root));
+    /** The folders above the ones of the command. They can be listed, but not what else is in them. */
+    const above = (shared: SharedTmp): readonly LandlockEntry[] => {
+      const seen = new Set<string>();
+      return [realCwd, ...(options.ownFolders ?? []), ...(options.ownHome ? [options.ownHome] : [])].flatMap((folder) => {
+        const entries: LandlockEntry[] = [];
+        let way: ((path: string) => string | null) | undefined;
+        for (let at = dirname(folder), below = folder; at !== below && !seen.has(at); below = at, at = dirname(at)) {
+          seen.add(at);
+          if (held.has(at) || isInOneOf(at, roSet) || isInOneOf(at, rwSet)) continue;
+          if (!denied.holds(at)) {
+            entries.push(['above', at]);
+            continue;
+          }
+          way ??= showWay(shared.above, folder);
+          const instead = way(at);
+          if (instead) entries.push(['above', at], ['instead', instead]);
+        }
+        return entries;
+      });
+    };
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
       ['tmpdir', tmpTarget],
@@ -592,14 +625,17 @@ export function buildLandlockWrappedCommand(
       ...[...rwSet].map((path) => ['rw', path] as const),
       ...[...held].flatMap(([folder, names]) => [
         ['held', folder] as const,
-        ...(isReadable(folder) ? [] : [['unread', ''] as const]),
+        ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
         ...[...names].map(([name, kind]) => [kind, name] as const),
       ]),
       ...(options.shared
         ? [
             ['list', options.shared.path] as const,
+            ['list', options.shared.above] as const,
+            ...above(options.shared),
             ['shared', options.shared.path] as const,
             ['names', options.shared.names] as const,
+            ['taken', options.shared.taken] as const,
             ['pool', options.shared.pool] as const,
             ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
           ]

@@ -3,7 +3,7 @@
  * Resume reaches that machine as soon as it can be reached, and what is still to come is shown until then.
  */
 import { randomUUID } from 'node:crypto';
-import { unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { ownTurnName, unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
 import type {
   ClusterJobLeaseManager,
@@ -15,7 +15,9 @@ import type {
 } from '@goodvibes/mod-cluster';
 import type { WorkflowEngine, WorkflowStepRunContext } from '@goodvibes/mod-workflows';
 import { z } from 'zod';
+import { shortenAgentText } from './after-restart.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
+import { machineName } from './mesh-asker.ts';
 import { noteReadOutside } from './workflow-sources.ts';
 
 /** So long the other machines have to be heard of again after this one was off, asleep or frozen. */
@@ -27,10 +29,29 @@ const UNANSWERED_STOP_MS = 10 * 60_000;
 const KEPT_STOP_MS = 7 * 24 * 60 * 60_000;
 /** Begins what an agent's message says while the link is off, and goes again when the link is back. */
 const LINK_IS_OFF = '[The link to the other machines is off.';
+/** Ends what an agent's message says while its machine is lost. */
+const MAY_GO_ON = 'It may still be working on it.]';
 /** The ids of what the agent has written, and of what the user has written to it from the fleet. */
 const FROM_AGENT = 'rmsg_';
 const TO_AGENT = 'rsteer_';
+/** Begins the id of the note that says which agent here still gets the result. */
+const RESULT_FOR = 'rtold_';
 export const BETWEEN_REPLIES = '\n\n';
+/** For an agent here that waited for one whose machine was lost. */
+export const RESULT_TO_COME = '[If its result arrives after all, you get it as a message.]';
+
+/** Keeps that an agent here was told that the one it waits for was lost. False when that one is over. */
+export function tellMayStillFinish({ sink, engine }: Pick<ClusterBridgeDaemonPort, 'sink' | 'engine'>, parentSessionId: string, sessionId: string): boolean {
+  const written = sink.listMessages(sessionId).findLast((message) => message.id.startsWith(FROM_AGENT))?.content ?? '';
+  if (!written.endsWith(MAY_GO_ON) && !written.includes(LINK_IS_OFF)) return false;
+  engine.addNote({
+    sessionId,
+    id: `${RESULT_FOR}${parentSessionId}`,
+    text: 'The agent that started this one was told. It gets the result when it arrives.',
+    tone: 'plain',
+  });
+  return true;
+}
 
 export function newAgentMessageId(): string {
   return `${FROM_AGENT}${randomUUID().slice(0, 12)}`;
@@ -93,6 +114,8 @@ export class JobsElsewhere {
   /** Since when a machine that can be reached has been asked to stop a job without a word about it. */
   private readonly unansweredSince = new Map<string, number>();
   private readonly detach: Array<() => void> = [];
+  /** The agents here that were given a result just now, by their session. */
+  private readonly answered = new Set<string>();
   private lastSweepAt = Date.now();
 
   /** `link` is the last one there was while the link is off. */
@@ -387,9 +410,7 @@ export class JobsElsewhere {
   }
 
   labelOf(nodeId: string): string {
-    return this.svc.coordinator.listNodes().find((n) => n.id === nodeId)?.label
-      ?? this.svc.group.listMembers().find((m) => m.nodeId === nodeId)?.label
-      ?? nodeId;
+    return machineName(this.svc, nodeId);
   }
 
   /** This machine was asleep or frozen itself: nothing could be heard of the others meanwhile. */
@@ -685,7 +706,7 @@ export class JobsElsewhere {
   }
 
   private lostNotice(nodeId: string): string {
-    return `[Remote worker "${this.labelOf(nodeId)}" disconnected before completing the delegated task. It may still be working on it.]`;
+    return `[Remote worker "${this.labelOf(nodeId)}" disconnected before completing the delegated task. ${MAY_GO_ON}`;
   }
 
   private current(of: { readonly jobId: string; readonly fencingEpoch: number }): AgentElsewhere | undefined {
@@ -762,6 +783,7 @@ export class JobsElsewhere {
   private settle(agent: AgentElsewhere, state: 'sent' | 'failed' | 'cancelled', text: string, failure?: string, isStopped = state === 'cancelled'): void {
     if (!this.agents.delete(agent.jobId)) return;
     const { daemon } = this;
+    this.answered.clear();
     if (daemon.sink.getSession(agent.sessionId)) {
       if (text || state !== 'sent' || daemon.sink.getMessage(agent.messageId)) this.write(agent, text, state);
       this.setIdle(agent);
@@ -782,8 +804,46 @@ export class JobsElsewhere {
     daemon.releaseDelegatedChild(agent.sessionId);
     agent.onEnd?.(state === 'failed' ? failure : undefined);
     daemon.live.ciWatchService?.sessionEnded(agent.sessionId, state === 'sent' ? 'completed' : isStopped ? 'stopped' : 'failed', true);
+    if (!isStopped && !text.endsWith(MAY_GO_ON)) this.giveLateResult(agent, state === 'sent', failure);
     // What the user wrote meanwhile is next.
     daemon.engine.drainSessionQueue(agent.sessionId);
+  }
+
+  /** An agent here gets the answer of the one it waited for. */
+  noteAnswered(parentSessionId: string): void {
+    this.answered.add(parentSessionId);
+  }
+
+  /** Whoever was told that the agent was lost gets what became of it, as a message to work on. */
+  private giveLateResult(agent: AgentElsewhere, isDone: boolean, failure: string | undefined): void {
+    const { sink, engine, exposure, policy, narrowSessionCeiling } = this.daemon;
+    const title = sink.getSession(agent.sessionId)?.title;
+    for (const { id } of sink.listNotes(agent.sessionId)) {
+      const parentId = id.startsWith(RESULT_FOR) ? id.slice(RESULT_FOR.length) : '';
+      const parent = sink.getSession(parentId);
+      // It has just got the result itself when it waits again.
+      if (!parent || this.answered.has(parentId)) continue;
+      exposure.inherit(agent.sessionId, parentId);
+      policy.taintLedger.inherit(agent.sessionId, parentId);
+      narrowSessionCeiling(parentId, agent.sessionId);
+      const who = `The agent "${title}" (session ${agent.sessionId}) on ${this.labelOf(agent.nodeId)} could not be reached before.`;
+      const end = isDone ? 'It has finished now. This is its answer:' : `It did not finish. ${failure ?? ''}\nThis is what it wrote:`;
+      try {
+        engine.startOwnTurn(parentId, {
+          messageId: `rlater_${agent.jobId}_${parentId}`,
+          driverId: parent.driverId,
+          reason: { isHeld: false, causes: [{ kind: 'helper', result: isDone ? 'finished' : 'failed', ...ownTurnName(title) }] },
+          content: `${who} ${end}\n\n${shortenAgentText(agent.text) || '(nothing)'}`,
+        });
+      } catch (err) {
+        engine.addNote({
+          sessionId: parentId,
+          id: `rlater_${agent.jobId}`,
+          text: `The agent "${title}" is over, but this session could not go on with its result: ${err instanceof Error ? err.message : String(err)}`,
+          tone: 'error',
+        });
+      }
+    }
   }
 
   private setIdle(agent: AgentElsewhere): void {

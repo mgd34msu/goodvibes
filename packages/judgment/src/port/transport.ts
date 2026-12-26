@@ -3,7 +3,7 @@ import { APIError, APITimeoutError, type Questions } from './wire-types.ts';
 import { checkAnswers, markCheckedAnswers, projectAnswers } from './answers.ts';
 import { PreparedBody, toJudgmentError } from './client.ts';
 import { acceptsBackendModel, askBackend, CLOUDFLARE_MAX_QUESTIONS, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';
-import { DEFAULT_ATTEMPT_TIMEOUT_MS, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
+import { DEFAULT_ATTEMPT_TIMEOUT_MS, HOSTED_BASE_URL, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
 import { AnswerWatch, type AnswerWatches } from './answer-watch.ts';
 import { JudgmentContextLimitError, JudgmentError, type JudgmentFailureReason } from './errors.ts';
 import { partitionJudgmentInput, type JudgmentPart, type RequestLimit } from './fit.ts';
@@ -612,6 +612,20 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     model: defaultModel,
     // The extra second lets a target's own timer fire first, so the miss is counted for that target.
     callLimitMs: targets.length * timeoutMs + 1_000,
+    takes: ({ state, questions, sharedContext, withoutSharedContext }) => {
+      const asked = targets.filter(({ endpoint }, index) => !isSkipped(index) && (endpoint.authentication === 'none' || endpoint.apiKey.trim() !== ''));
+      return asked.length === 0 || asked.some((target) => {
+        const serialized = (part: JudgmentPart): SerializedInput => {
+          const without = withoutSharedContext?.filter(name => Object.hasOwn(part.questions, name));
+          const wire = placeSharedContext(sharedContextForm(target.endpoint), part.state, part.questions, sharedContext, without);
+          return serializeInput(wire.state, wire.questions);
+        };
+        // Even at four characters a token, which is less than dense text has, it is more than Jev reads.
+        if (target.endpoint.baseURL === HOSTED_BASE_URL && serialized({ state, questions }).stateChars / 4 > LIMITS.maxLongContextTokens) return false;
+        const limit = requestLimit(target, serialized);
+        return limit.fits(state, questions) || partitionJudgmentInput(state, questions, limit) !== undefined;
+      });
+    },
     health: () => health.map((item, index) => {
       const remaining = Math.max(0, (cooldowns[index] ?? 0) - Date.now());
       return { ...item, ...(remaining > 0 ? { cooldownRemainingMs: remaining } : {}) };

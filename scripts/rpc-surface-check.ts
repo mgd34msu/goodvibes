@@ -219,6 +219,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'contracts.amend': 'agent',
   'contracts.attempts.add': 'agent',
   'contracts.attempts.judgeBestOfN': 'agent',
+  'contracts.attempts.list': 'ui',
   'contracts.attempts.pickWinner': 'ui',
   'contracts.checks.list': 'agent',
   'contracts.create': 'ui',

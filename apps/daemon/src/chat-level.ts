@@ -31,7 +31,7 @@ const isSameLevel = (a: OwnLevel, b: OwnLevel): boolean =>
 export function changeLevelOf(deps: LevelDeps, sessionId: string, change: () => void): void {
   const { sink, engine, policy } = deps;
   const before = ownLevelOf(deps, sessionId);
-  const agents = engine.agentsOf(sessionId).map((id) => ({
+  const agents = sink.agentsOf(sessionId).map((id) => ({
     id,
     follows: engine.getSessionOverrides(id)?.turnInputParty?.party !== 'other' && isSameLevel(ownLevelOf(deps, id), before),
   }));

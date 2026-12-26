@@ -1286,7 +1286,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'session.created':
       case 'session.updated': {
         const s = event.session;
-        if (event.type === 'session.created' && event.agent && s.parentSessionId) {
+        const isNewAgent = event.type === 'session.created' && event.agent;
+        if (isNewAgent && s.parentSessionId) {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
@@ -1313,6 +1314,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
           s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
         );
+        if (isNewAgent) this.db.query('UPDATE sessions SET is_agent = 1 WHERE id = ?').run(s.id);
         if (s.workspaceRoots !== undefined) {
           treeDurable.syncSessionWorkspacesInDb(this.db, s.id, s.workspaceRoots);
         }
@@ -2177,11 +2179,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return rowToSession(row, roots.length > 0 ? roots : undefined);
   }
 
-  /** Whether an agent or a workflow step works in this session, for a reply of another one. */
+  /** Whether another session's reply started this one as an agent. */
   isAgentSession(sessionId: string): boolean {
-    return this.db.query<{ is_agent: number }, [string]>(
-      "SELECT json_extract(payload_json, '$.agent') = 1 AS is_agent FROM events WHERE session_id = ? AND type = 'session.created' LIMIT 1",
-    ).get(sessionId)?.is_agent === 1;
+    return this.db.query<{ is_agent: number | null }, [string]>('SELECT is_agent FROM sessions WHERE id = ?').get(sessionId)?.is_agent === 1;
+  }
+
+  /** The agents a session's replies started, and those these started in turn. */
+  agentsOf(sessionId: string): string[] {
+    return this.db.query<{ id: string }, [string]>(`
+      WITH RECURSIVE agents(id) AS (
+        SELECT id FROM sessions WHERE parent_session_id = ? AND is_agent = 1
+        UNION SELECT s.id FROM agents JOIN sessions s ON s.parent_session_id = agents.id AND s.is_agent = 1
+      ) SELECT id FROM agents
+    `).all(sessionId).map(({ id }) => id);
   }
 
   listMessages(sessionId: string): MessageRecord[] {
@@ -2584,6 +2594,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** The work of agents and workflow steps a session's replies started, by their session ids. */
   getAgentRuns(sessionId: string, agentIds: readonly string[]): AgentRunRecord[] {
     return readAgentRuns(this.db, sessionId, this.listMessages(sessionId), agentIds);
+  }
+
+  listNotes(sessionId: string): SessionNote[] {
+    return listNotes(this.db, sessionId);
   }
 
   /** Keep text that was shown after the newest message. Nothing happens when its id is there already. */

@@ -69,6 +69,15 @@ export interface VoiceSpokenFinishResult {
   readonly chunks: readonly VoiceSpokenChunk[];
   /** Pieces the speech service failed at. Daemons up to 4.3.0 don't say. */
   readonly failedChunks?: number | undefined;
+  /** Pieces in a language no speech service has a voice for. Daemons up to 4.4.0 don't say. */
+  readonly withoutVoice?: readonly VoiceUnspokenPiece[] | undefined;
+}
+
+export interface VoiceUnspokenPiece {
+  readonly index: number;
+  readonly text: string;
+  /** By its name: "Persian". */
+  readonly language: string;
 }
 
 export interface VoiceSpokenStatus {
@@ -90,6 +99,8 @@ export interface VoiceSpeakOptions {
 export interface VoiceSpeakResult {
   readonly mode: 'streaming' | 'batch' | 'browser';
   readonly chunks: readonly VoiceSpokenChunk[];
+  /** What belongs between the `chunks`, for the voices of the browser. */
+  readonly withoutVoice?: readonly VoiceUnspokenPiece[] | undefined;
   readonly interrupted: boolean;
   readonly sessionId?: string | undefined;
 }
@@ -491,11 +502,13 @@ export class VoiceStreamClient {
       if (this.disposed || this.spokenGeneration !== gen || finished?.interrupted) {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
+      const known = [...(finished?.chunks ?? []), ...(finished?.withoutVoice ?? [])].map((piece) => piece.index).sort((a, b) => a - b);
       // With a piece missing, the whole text is made again in one request.
-      if (finished && finished.chunks.length > 0 && !finished.failedChunks && finished.chunks.every((c, i) => c.index === i)) {
+      if (finished && known.length > 0 && !finished.failedChunks && known.every((index, i) => index === i)) {
         return {
           mode: 'streaming',
           chunks: finished.chunks,
+          withoutVoice: finished.withoutVoice,
           interrupted: false,
           sessionId: finished.id,
         };

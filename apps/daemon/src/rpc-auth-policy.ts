@@ -317,6 +317,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'contracts.amend': SCOPED_WRITE_FORBIDDEN,
   'contracts.attempts.add': SCOPED_WRITE_FORBIDDEN,
   'contracts.attempts.judgeBestOfN': SCOPED_WRITE_FORBIDDEN,
+  'contracts.attempts.list': SCOPED_READ_PEER_FORBIDDEN,
   'contracts.attempts.pickWinner': SCOPED_WRITE_FORBIDDEN,
   'contracts.checks.list': SCOPED_READ_FORBIDDEN,
   'contracts.create': SCOPED_WRITE_FORBIDDEN,

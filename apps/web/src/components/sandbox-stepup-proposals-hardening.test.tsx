@@ -295,7 +295,9 @@ class MiniElement extends MiniNode {
   selected = false;
   defaultSelected = false;
   tabIndex = -1;
-  srcdoc = '';
+  /** What the web app gave the frame's own page (`takeFramePage`). */
+  framePage = '';
+  framePort: MessagePort | undefined;
   referrerPolicy = '';
   contentWindow: unknown = null;
 
@@ -321,7 +323,6 @@ class MiniElement extends MiniNode {
     if (lk === 'value') this.value = String(v);
     if (lk === 'disabled') this.disabled = true;
     if (lk === 'checked') this.checked = true;
-    if (lk === 'srcdoc') this.srcdoc = String(v);
     if (lk === 'referrerpolicy') this.referrerPolicy = String(v);
   }
   removeAttribute(k: string): void {
@@ -329,7 +330,6 @@ class MiniElement extends MiniNode {
     this.attrs.delete(lk);
     if (lk === 'disabled') this.disabled = false;
     if (lk === 'checked') this.checked = false;
-    if (lk === 'srcdoc') this.srcdoc = '';
   }
   getAttribute(k: string): string | null { return this.attrs.get(k.toLowerCase()) ?? null; }
   hasAttribute(k: string): boolean { return this.attrs.has(k.toLowerCase()); }
@@ -479,9 +479,33 @@ function flushMessagePorts(): Promise<void> {
   });
 }
 
+/** Stands in for `public/frame.htm`: says that it is there and takes the page that the web app gives it. */
+async function takeFramePage(win: MiniWindow, iframe: MiniElement): Promise<void> {
+  const frameWindow = {
+    postMessage: (said: { readonly framePage: string }, _to: string, ports: readonly MessagePort[]) => {
+      iframe.framePage = said.framePage;
+      iframe.framePort = ports[0];
+    },
+  };
+  iframe.contentWindow = frameWindow;
+  await act(async () => {
+    triggerLoad(iframe);
+    win.dispatchEvent(new MiniEvent('message', { origin: 'null', source: frameWindow, data: { framePageReady: true } }));
+    await flushMicrotasks();
+  });
+}
+
+/** What `public/frame.htm` says when the frame goes somewhere else. */
+async function leaveFramePage(iframe: MiniElement): Promise<void> {
+  await act(async () => {
+    iframe.framePort!.postMessage('left');
+    await flushMessagePorts();
+  });
+}
+
 function extractMcpNavToken(iframe: MiniElement): string {
-  if (iframe.srcdoc) {
-    const m = /__gvMcpAlivePort:"([A-Za-z0-9_-]+)"/.exec(iframe.srcdoc);
+  if (iframe.framePage) {
+    const m = /__gvMcpAlivePort:"([A-Za-z0-9_-]+)"/.exec(iframe.framePage);
     if (m?.[1]) return m[1];
   }
   const src = iframe.getAttribute('src');
@@ -636,8 +660,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     );
   });
 
-  test('PluginPanelRenderer hardens srcDoc CSP and rejects oversized HTML on Bearer/Relay fetch', async () => {
-    const { rootEl } = installMiniDom();
+  test('PluginPanelRenderer hardens the CSP of the fetched page and rejects oversized HTML on Bearer/Relay fetch', async () => {
+    const { win, rootEl } = installMiniDom();
     const prevFetch = globalThis.fetch;
     let payload = '<head><meta http-equiv="content-security-policy" content="connect-src *"><base href="https://evil.test/"><p>OK</p></head>';
     globalThis.fetch = Object.assign(
@@ -652,11 +676,12 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         root.render(<PluginPanelRenderer panel={panel} client={client} httpBaseUrl="http://127.0.0.1:4878" />);
         await flushMicrotasks();
       });
-      const iframe = rootEl.querySelector('iframe');
-      expect(iframe?.srcdoc).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
-      expect(iframe?.srcdoc).toContain("connect-src 'none'");
-      expect(iframe?.srcdoc).toContain("form-action 'none'");
-      expect(iframe?.srcdoc).not.toContain('https://evil.test');
+      const iframe = rootEl.querySelector('iframe')!;
+      await takeFramePage(win, iframe);
+      expect(iframe.framePage).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
+      expect(iframe.framePage).toContain("connect-src 'none'");
+      expect(iframe.framePage).toContain("form-action 'none'");
+      expect(iframe.framePage).not.toContain('https://evil.test');
 
       // Oversized response fails closed with alert and no iframe
       payload = 'x'.repeat(MAX_SANDBOXED_HTML_BYTES + 10);
@@ -936,7 +961,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       clickBtnByText(win.document.body, 'Verify with Passkey');
       await flushMicrotasks();
     });
-    expect(rootEl.querySelector('iframe')?.srcdoc).toContain('StepUp App');
+    const stepUpFrame = rootEl.querySelector('iframe')!;
+    await takeFramePage(win, stepUpFrame);
+    expect(stepUpFrame.framePage).toContain('StepUp App');
 
     // 3. PluginsManagerTab: plugins.verify triggers StepUpVerificationModal on 428
     const plugClient = new StepUpTestClient({
@@ -1082,7 +1109,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     }
   });
 
-  test('McpAppFrame and PluginPanelRenderer detect unexpected second srcDoc onLoad navigation, tear down iframe, and ignore subsequent postMessage RPCs', async () => {
+  test('McpAppFrame and PluginPanelRenderer detect an unexpected navigation of the frame, tear down iframe, and ignore subsequent postMessage RPCs', async () => {
     const { win, rootEl } = installMiniDom();
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
     const client = new StepUpTestClient(
@@ -1111,12 +1138,13 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
     const iframe = rootEl.querySelector('iframe')!;
     expect(iframe).not.toBeNull();
+    await takeFramePage(win, iframe);
     const posted: Array<Record<string, unknown>> = [];
     const fakeWin = { postMessage: (msg: Record<string, unknown>) => { posted.push(msg); } };
     iframe.contentWindow = fakeWin;
-    const srcDocLivePort = bindLiveMcpAlivePort(win, iframe, fakeWin);
+    const framePageLivePort = bindLiveMcpAlivePort(win, iframe, fakeWin);
 
-    // Initial srcDoc load (count = 1) with bound liveness port permits postMessage RPCs normally
+    // The page that was put in has loaded: with a bound liveness port postMessage RPCs are permitted normally
     await act(async () => {
       triggerLoad(iframe);
       win.dispatchEvent(new MiniEvent('message', {
@@ -1129,12 +1157,15 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(posted).toHaveLength(1);
     expect(posted[0]?.['id']).toBe(1);
 
-    // Unexpected second load (count = 2) indicates self-navigation -> tear down iframe, show error banner, ignore postMessage
+    // One more load alone is a link to a mark in the page (Safari); the page says itself when it is left
+    // -> tear down iframe, show error banner, ignore postMessage
     await act(async () => {
       triggerLoad(iframe);
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
-    srcDocLivePort.close();
+    expect(rootEl.querySelector('iframe')).not.toBeNull();
+    await leaveFramePage(iframe);
+    framePageLivePort.close();
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
     expect(notices.some((n) => n.tone === 'error' && n.msg.includes('navigation'))).toBe(true);
@@ -1158,7 +1189,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(client.calls.length).toBe(prevCalls);
     expect(rootEl.querySelector('[data-testid="mcp-app-tool-confirm"]')).toBeNull();
 
-    // Sibling surface: PluginPanelRenderer srcDoc second onLoad tears down iframe and shows alert
+    // Sibling surface: PluginPanelRenderer tears down iframe and shows alert when its page is left
     const prevFetch = globalThis.fetch;
     globalThis.fetch = Object.assign(
       async (): Promise<Response> => new Response('<p>Plugin View</p>', { status: 200 }),
@@ -1172,15 +1203,13 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       });
       const plugFrame = rootEl.querySelector('iframe')!;
       expect(plugFrame).not.toBeNull();
+      await takeFramePage(win, plugFrame);
       await act(async () => {
         triggerLoad(plugFrame);
         await flushMicrotasks();
       });
       expect(rootEl.querySelector('iframe')).not.toBeNull();
-      await act(async () => {
-        triggerLoad(plugFrame);
-        await flushMicrotasks();
-      });
+      await leaveFramePage(plugFrame);
       expect(rootEl.querySelector('iframe')).toBeNull();
       expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
     } finally {
@@ -1188,7 +1217,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     }
 
     // Sibling surface 2: Direct <iframe src> in McpAppFrame attaches 64-hex navToken, enforces pre-load rejection,
-    // single-shot ui/initialize, and 2nd-onLoad teardown
+    // single-shot ui/initialize, and teardown on another load of a page that doesn't answer
     const directMcpClient = new StepUpTestClient({
       'mcp.apps.readResource': () => ({ ok: true, contents: [] }),
     });
@@ -1252,7 +1281,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
     expect(directPosted).toHaveLength(1);
 
-    // Direct <iframe src> second onLoad also tears down immediately
+    // Direct <iframe src>: another load tears down when the page doesn't answer
     await act(async () => {
       root.render(
         <McpAppFrame
@@ -1279,7 +1308,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
 
-    // Sibling surface 3: McpAppFrame srcDoc pagehide/beforeunload revocation beacon tears down
+    // Sibling surface 3: McpAppFrame pagehide/beforeunload revocation beacon of a fetched page tears down
     // BEFORE a slow-loading navigated page can ever fire onLoad #2 or send postMessage
     await act(async () => {
       root.render(
@@ -1295,7 +1324,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     const beaconFrame = rootEl.querySelector('iframe')!;
     expect(beaconFrame).not.toBeNull();
-    const tokenMatch = /__gvMcpFrameUnloading:"([A-Za-z0-9_-]+)"/.exec(beaconFrame.srcdoc);
+    await takeFramePage(win, beaconFrame);
+    const tokenMatch = /__gvMcpFrameUnloading:"([A-Za-z0-9_-]+)"/.exec(beaconFrame.framePage);
     expect(tokenMatch?.[1]).toBeTruthy();
     const activeToken = tokenMatch![1]!;
     expect(activeToken).toMatch(/^[0-9a-f]{64}$/);
@@ -1334,36 +1364,14 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(beaconPosted).toHaveLength(0);
 
-    // Sibling surface 4: Direct <iframe src> in PluginPanelRenderer tears down on 2nd onLoad
-    const directPlugClient = new StepUpTestClient({});
-    const directPanel: RenderedPluginPanel = { pluginId: 'p2', id: 'direct-nav', title: 'Direct Nav', hasUiHtml: true };
-    await act(async () => {
-      root.render(<PluginPanelRenderer panel={directPanel} client={directPlugClient} httpBaseUrl="http://127.0.0.1:4878" />);
-      await flushMicrotasks();
-    });
-    const directPlugFrame = rootEl.querySelector('iframe')!;
-    expect(directPlugFrame).not.toBeNull();
-    expect(directPlugFrame.getAttribute('src')).toContain('/api/plugins/panel-html/p2/direct-nav');
-    await act(async () => {
-      triggerLoad(directPlugFrame);
-      await flushMicrotasks();
-    });
-    expect(rootEl.querySelector('iframe')).not.toBeNull();
-    await act(async () => {
-      triggerLoad(directPlugFrame);
-      await flushMicrotasks();
-    });
-    expect(rootEl.querySelector('iframe')).toBeNull();
-    expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
-
     await act(async () => { root.unmount(); });
   });
 
-  test('McpAppFrame tears down immediately on missing, dead/closed, or duplicate MessageChannel liveness port for BOTH srcDoc and direct src without calling any daemon RPC', async () => {
+  test('McpAppFrame tears down immediately on missing, dead/closed, or duplicate MessageChannel liveness port for BOTH a fetched page and direct src without calling any daemon RPC', async () => {
     const { win, rootEl } = installMiniDom();
     const root = createRoot(toDomContainer(rootEl));
 
-    for (const mode of ['srcDoc', 'direct'] as const) {
+    for (const mode of ['fetched', 'direct'] as const) {
       const rpcClient = new StepUpTestClient(
         {
           'mcp.apps.readResource': () => ({
@@ -1373,7 +1381,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
           'mcp.apps.callTool': () => ({ ok: true }),
           'mcp.apps.updateModelContext': () => ({ ok: true }),
         },
-        mode === 'srcDoc' ? { token: 'gv_bearer_liveness' } : undefined,
+        mode === 'fetched' ? { token: 'gv_bearer_liveness' } : undefined,
       );
 
       // Case 1: Missing alivePort -> immediate teardown & zero RPC calls
@@ -1392,6 +1400,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       const initialCalls1 = rpcClient.calls.length;
       const frame1 = rootEl.querySelector('iframe')!;
       expect(frame1).not.toBeNull();
+      if (mode === 'fetched') await takeFramePage(win, frame1);
       const fakeWin1 = { postMessage: () => {} };
       frame1.contentWindow = fakeWin1;
       await act(async () => {
@@ -1438,6 +1447,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       const initialCalls2 = rpcClient.calls.length;
       const frame2 = rootEl.querySelector('iframe')!;
       expect(frame2).not.toBeNull();
+      if (mode === 'fetched') await takeFramePage(win, frame2);
       const fakeWin2 = { postMessage: () => {} };
       frame2.contentWindow = fakeWin2;
       const deadPort = bindLiveMcpAlivePort(win, frame2, fakeWin2);
@@ -1487,6 +1497,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       const initialCalls3 = rpcClient.calls.length;
       const frame3 = rootEl.querySelector('iframe')!;
       expect(frame3).not.toBeNull();
+      if (mode === 'fetched') await takeFramePage(win, frame3);
       const fakeWin3 = { postMessage: () => {} };
       frame3.contentWindow = fakeWin3;
       const firstPort = bindLiveMcpAlivePort(win, frame3, fakeWin3);
@@ -1514,7 +1525,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('fetchRelayedPreviewDocument hardens relayed HTML, enforces 2 MiB & convergence caps, and InspectorPanels tears down relayed preview iframe on 2nd onLoad', async () => {
+  test('fetchRelayedPreviewDocument hardens relayed HTML, enforces 2 MiB & convergence caps, and InspectorPanels tears down relayed preview iframe when its page is left', async () => {
     const makeRelayTunnel = (responder: (path: string) => Response): RelayTunnelConnection => ({
       isConnected: true,
       activePipeId: 'pipe_prev_1',
@@ -1615,8 +1626,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(hardErrRes.ok).toBe(false);
     expect(hardErrRes.status).toBe(422);
 
-    // 4. InspectorPanels relayed preview iframe renders hardened srcDoc and tears down on 2nd onLoad
-    const { rootEl } = installMiniDom();
+    // 4. InspectorPanels relayed preview iframe renders the hardened page and tears down when it goes elsewhere
+    const { win, rootEl } = installMiniDom();
     const state: ClientRuntimeState = {
       ...createInitialClientState(),
       connection: 'connected',
@@ -1651,25 +1662,24 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
     const previewFrame = rootEl.querySelector('iframe')!;
     expect(previewFrame).not.toBeNull();
-    expect(previewFrame.srcdoc).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
-    expect(previewFrame.srcdoc).not.toContain('evil.com');
+    expect(previewFrame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+    await takeFramePage(win, previewFrame);
+    expect(previewFrame.framePage).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
+    expect(previewFrame.framePage).not.toContain('evil.com');
 
-    // Initial load #1 stays mounted
+    // The load of the page itself stays mounted
     await act(async () => {
       triggerLoad(previewFrame);
       await flushMicrotasks();
     });
     expect(rootEl.querySelector('iframe')).not.toBeNull();
 
-    // Second load #2 triggers teardown and renders alert banner
-    await act(async () => {
-      triggerLoad(previewFrame);
-      await flushMicrotasks();
-    });
+    // Leaving the page triggers teardown and renders alert banner
+    await leaveFramePage(previewFrame);
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(rootEl.textContent).toContain('Blocked unexpected relayed preview iframe navigation');
 
-    // Reload button bumps previewNonce and cleanly resets load counter + remounts hardened preview
+    // Reload button bumps previewNonce and remounts hardened preview
     const reloadBtn = rootEl.querySelector('button[title="Reload preview"]')!;
     expect(reloadBtn).not.toBeNull();
     await act(async () => {

@@ -14,12 +14,8 @@ import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
-import {
-  getDesktopInfo,
-  isDesktopShell,
-  openExternalUrl,
-  type DesktopInfo,
-} from '../lib/desktop-bridge.ts';
+import { getDesktopInfo, openExternalUrl, type DesktopInfo } from '../lib/desktop-actions.ts';
+import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { validateOAuthAuthorizationUrl } from '../lib/oauth-url.ts';

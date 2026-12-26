@@ -21,11 +21,11 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
-import { runBackendSyncProbe } from './backends.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
+import { isProcessRunning, processName } from './process-start.ts';
 
 /**
  * New files a contained command makes directly in a folder that holds protected entries.
@@ -71,6 +71,8 @@ interface OpenFolder {
 
 const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
+/** Names the process that goes on with the folders when GoodVibes is killed. */
+const USER_NAME = 'used-by';
 const LOOK_EVERY_MS = 500;
 /** The name under which the helper prepares what it is about to show. Nothing of that name is carried over. */
 const HELPER_NAME = '.goodvibes-next';
@@ -125,20 +127,6 @@ function errorCode(err: unknown): string | undefined {
 function linkTargetOrNull(path: string): string | null {
   try {
     return readlinkSync(path);
-  } catch {
-    return null;
-  }
-}
-
-/** Start time of a process, so that a reused process number isn't taken for the old one. */
-function processStart(pid: number): string | null {
-  if (process.platform === 'darwin') {
-    const res = runBackendSyncProbe(['/usr/bin/env', '-i', 'LC_ALL=C', 'TZ=UTC', '/bin/ps', '-o', 'lstart=', '-p', String(pid)], { stdout: 'pipe', stderr: 'ignore' });
-    return res.exitCode === 0 ? new TextDecoder().decode(res.stdout).replace(/\W+/g, '') || null : null;
-  }
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
   } catch {
     return null;
   }
@@ -308,8 +296,8 @@ export class StandInFolders {
   /** The folders of one command for these places, or null where that isn't possible. */
   static open(homeDir: string, places: readonly StandInPlace[]): StandInFolders | null {
     const root = listStandInRoots(homeDir)[0];
-    const start = (ownStart ??= processStart(process.pid));
-    if (!root || start === null) return null;
+    const service = (ownName ??= processName(process.pid));
+    if (!root || service === null) return null;
     if (!checkedForAbandoned.has(root)) StandInFolders.finishAbandoned(homeDir);
     const key = JSON.stringify([root, places]);
     const index = unused.findIndex((folders) => folders.key === key);
@@ -317,7 +305,7 @@ export class StandInFolders {
     if (again?.canBeUsedAgain()) return again;
     again?.remove();
     nextNumber += 1;
-    const dir = join(root, `${process.pid}-${start}-${nextNumber}`);
+    const dir = join(root, `${service}-${nextNumber}`);
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const made = new StandInFolders(dir, key);
@@ -505,6 +493,12 @@ export class StandInFolders {
     return path;
   }
 
+  /** For a command that goes on when GoodVibes is killed: its folders stay as long as this process runs. */
+  keepFor(pid: number): void {
+    const name = processName(pid);
+    if (name !== null) writeFileSync(join(this.dir, USER_NAME), name, { mode: 0o600 });
+  }
+
   private newNames(folder: StandInFolder): string[] {
     const known = new Set([...folder.covered, ...folder.hidden]);
     return readdirSync(folder.path).filter((name) => !known.has(name) && !isMountPoint(join(folder.path, name)));
@@ -638,6 +632,7 @@ export class StandInFolders {
     clearInterval(this.timer);
     this.timer = undefined;
     this.isLeftToHelper = false;
+    rmSync(join(this.dir, USER_NAME), { force: true });
     if (running.delete(this)) this.look();
     const notes: string[] = [...this.gitFolders, ...this.gitSettings].flatMap((git) => git.finish());
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
@@ -786,9 +781,13 @@ export class StandInFolders {
     for (const root of listStandInRoots(homeDir)) {
       checkedForAbandoned.add(root);
       for (const id of namesIn(root)) {
-        const [pid, start] = id.split('-');
-        if (!pid || !start || processStart(Number(pid)) === start) continue;
+        if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
+        if (isInUse(dir)) {
+          // The next command looks again.
+          checkedForAbandoned.delete(root);
+          continue;
+        }
         for (const note of [...GitFolderCopy.carryOverAbandoned(dir), ...GitSettingsCopy.finishAbandoned(dir)]) console.warn(`[goodvibes:sandbox] ${note}`);
         let folders: StandInFolder[] = [];
         try {
@@ -806,6 +805,14 @@ export class StandInFolders {
         for (const note of new StandInFolders(dir, null, folders).finish()) console.warn(`[goodvibes:sandbox] ${note}`);
       }
     }
+  }
+}
+
+function isInUse(dir: string): boolean {
+  try {
+    return isProcessRunning(readFileSync(join(dir, USER_NAME), 'utf8'));
+  } catch {
+    return false;
   }
 }
 
@@ -833,7 +840,7 @@ function readFolderList(text: string, dir: string): StandInFolder[] {
 }
 
 let nextNumber = 0;
-let ownStart: string | null | undefined;
+let ownName: string | null | undefined;
 const running = new Set<StandInFolders>();
 /** Folders of ended commands with nothing but mount points in them, for the next command that needs the same ones. */
 const unused: StandInFolders[] = [];

@@ -234,15 +234,24 @@ export class CheckoutUpdate {
     }
   }
 
-  /** Goes back from a version that is in place and has crashed again and again since, counted as for a release. */
-  async goBackFromCrashes(dataDir: string, bootRollback: BootRollbackCoordinator): Promise<Undone | undefined> {
+  /**
+   * Goes back from a version that is in place and has crashed again and again since, counted as for a release, or that
+   * the last start wanted gone.
+   */
+  async goBackFromFailure(dataDir: string, bootRollback: BootRollbackCoordinator): Promise<Undone | undefined> {
     const plan = this.planOnTrial(dataDir);
-    const crashes = plan && bootRollback.crashesSince(plan.begun);
+    if (!plan) return undefined;
+    const noted = bootRollback.notedUndo();
+    if (noted) return this.undo(dataDir, bootRollback, noted, 1);
+    const crashes = bootRollback.crashesSince(plan.begun);
     if (crashes === undefined) return undefined;
-    return this.undo(dataDir, bootRollback, (version) => ({
-      message: `${version} crashed ${crashes} times in a row after its start`,
-      reason: crashedAgain(crashes),
-    }), crashes);
+    return this.undo(dataDir, bootRollback, crashedAgain(plan.newest.label, crashes), crashes);
+  }
+
+  /** The version in place and the one it can go back to, while that is so. */
+  async versionsOnTrial(dataDir: string): Promise<{ readonly now: string; readonly before: string } | undefined> {
+    const plan = await this.undoablePlan(dataDir);
+    return plan && { now: plan.newest.label, before: plan.old.label };
   }
 
   /** The modules that ran before the update to the version in place, while that one has yet to show that it runs. */
@@ -250,14 +259,19 @@ export class CheckoutUpdate {
     return this.planOnTrial(dataDir)?.modulesBefore ?? [];
   }
 
-  /** Goes back from the version in place. The caller has the data folder, and nothing in it is open. */
-  async undo(dataDir: string, bootRollback: BootRollbackCoordinator, whyIn: (version: string) => UndoReason, failedStarts = 1): Promise<Undone | undefined> {
+  /** Not when the user has brought the checkout to another version since. */
+  private async undoablePlan(dataDir: string): Promise<UpdatePlan | undefined> {
     const plan = this.planOnTrial(dataDir);
-    if (!plan || (await this.git('rev-parse', '--verify', 'HEAD')).trim() !== plan.newest.commit) return undefined;
-    const unlock = this.lock();
+    return plan && (await this.git('rev-parse', '--verify', 'HEAD')).trim() === plan.newest.commit ? plan : undefined;
+  }
+
+  /** Goes back from the version in place. The caller has the data folder, and nothing in it is open. */
+  private async undo(dataDir: string, bootRollback: BootRollbackCoordinator, { message: failed, reason }: UndoReason, failedStarts: number): Promise<Undone | undefined> {
+    const plan = await this.undoablePlan(dataDir);
+    const unlock = plan && this.lock();
     if (!unlock) return undefined;
     try {
-      const why = { kind: 'rollback', ...whyIn(plan.newest.label) } as const;
+      const why = { kind: 'rollback', message: failed, reason } as const;
       const message = await this.goBack({ ...plan, step: 'back', why }, bootRollback, true, false);
       return {
         rolledBack: true,

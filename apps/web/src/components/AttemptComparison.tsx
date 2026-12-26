@@ -35,6 +35,18 @@ export function getAttemptUnifiedDiff(att: ContractAttemptView): string | undefi
   return att.unifiedDiff ?? att.diff;
 }
 
+const parsedDiffs = new WeakMap<ContractAttemptView, ReturnType<typeof parseUnifiedDiff>>();
+
+/** The files an attempt changed. Read once for each attempt, since a contract can have hundreds of them. */
+function worktreeDiffOf(att: ContractAttemptView): ReturnType<typeof parseUnifiedDiff> {
+  const known = parsedDiffs.get(att);
+  if (known) return known;
+  const rawDiff = getAttemptUnifiedDiff(att);
+  const parsed = rawDiff ? parseUnifiedDiff(rawDiff) : [];
+  parsedDiffs.set(att, parsed);
+  return parsed;
+}
+
 export function getAttemptEffectiveStatus(
   att: ContractAttemptView,
 ): 'pending' | 'running' | 'passed' | 'completed' | 'failed' | 'cancelled' | undefined {
@@ -55,6 +67,8 @@ interface JudgeVerdict {
   readonly evaluatedBy: string;
   readonly satisfied: boolean;
   readonly reason?: string | undefined;
+  /** How many characters of a very long answer the decision model did not get. */
+  readonly leftOut?: number | undefined;
 }
 
 export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[], currentId: string): string {
@@ -65,13 +79,13 @@ export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[],
 export function AttemptComparison(props: {
   readonly client: GoodVibesClient | null;
   readonly contractId: string;
-  readonly contractGoal: string;
   readonly attempts: readonly ContractAttemptView[];
   readonly onWinnerPicked: () => Promise<void>;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, contractId, contractGoal, attempts, onWinnerPicked, onNotify } = props;
-  const [selectedWinnerId, setSelectedWinnerId] = useState<string>(() => resolveInitialWinnerId(attempts, ''));
+  const { client, contractId, attempts, onWinnerPicked, onNotify } = props;
+  /** The attempt that was clicked on. Until then it is the winner, which can be on a later page, or the first one. */
+  const [clickedId, setClickedId] = useState('');
   const [leftId, setLeftId] = useState<string>('');
   const [rightId, setRightId] = useState<string>('');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
@@ -109,14 +123,13 @@ export function AttemptComparison(props: {
     setVerdicts({});
     setExpandedDiffId(null);
     setWholeId(null);
+    setClickedId('');
     setLeftId('');
     setRightId('');
   }, [client, contractId]);
 
-  // Re-sync selected winner whenever async attempts arrive or winner changes,
-  // and reconcile/close confirmPick if the staged candidate becomes ineligible (failed/cancelled/winner/removed).
+  // Reconcile/close confirmPick if the staged candidate becomes ineligible (failed/cancelled/winner/removed).
   useEffect(() => {
-    setSelectedWinnerId((prev) => resolveInitialWinnerId(attempts, prev));
     setConfirmPick((prev) => {
       if (!prev) return null;
       const latest = attempts.find((a) => a.id === prev.id);
@@ -149,16 +162,13 @@ export function AttemptComparison(props: {
     try {
       const res = await reqClient.call<JudgeVerdict>('contracts.judgeDeliverable', {
         contractId: reqContractId,
-        acceptanceCriteria: [contractGoal || 'Deliverable satisfies contract goal'],
-        summary: att.summary,
-        evidence: `${att.label} (${att.driverId}${att.model ? ` / ${att.model}` : ''}): ${att.summary}`,
-        finalAnswer: att.summary,
+        attemptId: att.id,
       });
       if (!isCurrentContext(reqClient, reqContractId)) return;
       setVerdicts((prev) => ({ ...prev, [att.id]: res }));
       onNotify(
         res.evaluatedBy === 'system-one'
-          ? `Judge verdict for ${att.label}: ${res.satisfied ? 'Accepted' : 'Needs review'}`
+          ? `Judge verdict for ${att.label}: ${res.satisfied ? 'Accepted' : 'Needs review'}${res.leftOut === undefined ? '' : `. The answer is too long for the decision model: it read the beginning and the end, without ${res.leftOut.toLocaleString()} characters between them.`}`
           : (res.reason ?? 'Owner review required (no System One judge configured)'),
         res.satisfied ? 'success' : 'info',
       );
@@ -182,7 +192,8 @@ export function AttemptComparison(props: {
     return <div className="gv-muted" style={{ fontSize: 12 }}>No candidate attempts recorded yet.</div>;
   }
 
-  const chosenAttempt = attempts.find((a) => a.id === selectedWinnerId) ?? attempts[0]!;
+  const chosenId = resolveInitialWinnerId(attempts, clickedId);
+  const chosenAttempt = attempts.find((a) => a.id === chosenId) ?? attempts[0]!;
 
   return (
     <div className="gv-dest-stack">
@@ -193,8 +204,7 @@ export function AttemptComparison(props: {
           const effectiveStatus = getAttemptEffectiveStatus(att);
           const isFailed = isAttemptFailed(att);
           const isPassed = isAttemptPassed(att);
-          const rawDiff = getAttemptUnifiedDiff(att);
-          const parsedWorktreeDiff = rawDiff ? parseUnifiedDiff(rawDiff) : [];
+          const parsedWorktreeDiff = worktreeDiffOf(att);
           return (
             <div key={att.id} className={`gv-attempt-card ${isSelected ? 'selected' : ''}`}>
               <div className="gv-row-between">
@@ -203,7 +213,7 @@ export function AttemptComparison(props: {
                     type="radio"
                     name={`winner-${contractId}`}
                     checked={isSelected}
-                    onChange={() => setSelectedWinnerId(att.id)}
+                    onChange={() => setClickedId(att.id)}
                   />
                   <strong>{att.label}</strong>
                 </label>

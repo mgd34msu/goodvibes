@@ -165,12 +165,12 @@ describe('PluginRuntimeHost allowedPlugins policy & untrusted quarantine', () =>
       const byId = new Map(statuses.map((s) => [`${s.kind ?? 'plugin'}:${s.id}`, s]));
       expect(byId.get('plugin:allowed-plug')?.state).toBe('active');
       expect(byId.get('plugin:blocked-plug')?.state).toBe('quarantined');
-      expect(byId.get('plugin:blocked-plug')?.reason).toBe('managed_policy_not_allowed');
+      expect(byId.get('plugin:blocked-plug')?.reason).toBe('The managed policy of this computer does not allow it.');
       expect(byId.get('skill:blocked-skill')?.state).toBe('quarantined');
-      expect(byId.get('skill:blocked-skill')?.reason).toBe('managed_policy_not_allowed');
+      expect(byId.get('skill:blocked-skill')?.reason).toBe('The managed policy of this computer does not allow it.');
       // Even when listed in allowedPlugins, an untrusted plugin with ONLY safe capabilities MUST remain quarantined
       expect(byId.get('plugin:safe-untrusted-plug')?.state).toBe('quarantined');
-      expect(byId.get('plugin:safe-untrusted-plug')?.reason).toBe('untrusted');
+      expect(byId.get('plugin:safe-untrusted-plug')?.reason).toStartWith('It is not trusted yet');
       expect(host1.listTools().map((t) => t.name)).toEqual(['allowed_ping']);
       expect(host1.listPanels()).toEqual([]);
       expect(host1.listSkillBundles()).toEqual([]);
@@ -206,7 +206,7 @@ describe('PluginRuntimeHost allowedPlugins policy & untrusted quarantine', () =>
     });
     try {
       const statuses = await host3.loadAll();
-      expect(statuses.every((s) => s.state === 'quarantined' && s.reason === 'managed_policy_not_allowed')).toBe(true);
+      expect(statuses.every((s) => s.state === 'quarantined' && s.reason === 'The managed policy of this computer does not allow it.')).toBe(true);
       expect(host3.activeVmCount).toBe(0);
     } finally {
       host3.dispose();

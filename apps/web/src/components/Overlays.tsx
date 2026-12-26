@@ -12,20 +12,22 @@ import {
   type redeemPairingCodeOverRelay,
 } from '@goodvibes/client-runtime';
 import {
+  getDaemonBootDiagnostics,
+  restartLocalDaemon,
+  startLocalDaemon,
+  type DaemonBootDiagnostics,
+} from '../lib/desktop-actions.ts';
+import {
   bootstrapLocalLoopbackSessionDetailed,
   defaultSameOriginWsUrl,
   discoverLocalDaemon,
-  getDaemonBootDiagnostics,
   isLoopbackBrowserOrigin,
   isTauriDesktop,
   parseSafeDaemonUrl,
-  restartLocalDaemon,
-  startLocalDaemon,
   subscribeDesktopDaemonEvents,
   triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
   waitForDesktopDaemon,
-  type DaemonBootDiagnostics,
 } from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';

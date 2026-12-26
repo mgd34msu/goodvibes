@@ -26,6 +26,7 @@ function fixturePort(port: JudgmentPort, returned: Set<string>, models: Set<stri
     ...(port.recorder === undefined ? {} : { recorder: port.recorder }),
     ...(port.health === undefined ? {} : { health: () => port.health!() }),
     ...(port.callLimitMs === undefined ? {} : { callLimitMs: port.callLimitMs }),
+    ...(port.takes === undefined ? {} : { takes: port.takes }),
     async ask(request) {
       const result = await port.ask(request);
       models.add(result.model);

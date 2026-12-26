@@ -88,16 +88,17 @@ export class UserCommits {
     let under: CommitUnderWay | undefined;
     try {
       const hooks = await this.findHooks(place);
-      if (this.isEnding) throw new Error('GoodVibes is ending. Nothing was committed.');
       const { isTrusted } = this.trustOf(cwd);
       if (hooks.fault && isTrusted) {
         throw new Error(`Git can't use the hooks in its settings for this folder. Nothing was committed.\n\n${hooks.fault}`);
       }
       const hookRun = hooks.programs.length > 0 && isTrusted
-        ? new CommitHookRun({ hooks, ...place, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
+        ? await CommitHookRun.prepare({ hooks, ...place, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
         : undefined;
       under = { id, startedAt: Date.now(), hooks, hookRun, stoppedBy: null };
       this.underWay.set(place.worktree, under);
+      // From here on, `dispose()` stops it.
+      if (this.isEnding) throw new Error('GoodVibes is ending. Nothing was committed.');
       const made = await commitStaged(cwd, message, { ...this.containment, hookRun });
       const ended = hookRun?.ended() ?? [];
       const hookOutput = printed(ended);

@@ -42,12 +42,12 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
-import { buildSeatbeltProfile } from './seatbelt.ts';
+import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
 import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
-import { foldersOfPerson, linksToFolders, sessionMounts, sharedTmp } from './session-folder.ts';
+import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { closedIn, gitAccessFor, gitFolderView, type GitFolder, removePlanted, settingsFileOf } from './worktree-git.ts';
 
 export interface WrappedCommand {
@@ -62,6 +62,8 @@ export interface WrappedCommand {
    * home folder in their place for good, and returns what is worth telling about them.
    */
   readonly release?: (() => readonly string[]) | undefined;
+  /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
+  readonly keepFor?: ((pid: number) => void) | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -1212,6 +1214,7 @@ export function wrapContainedCommand(
                   if (!helper?.canWatch) removePlanted(gitFolders);
                   return standIns?.finish() ?? [];
                 }),
+                keepFor: (pid: number) => standIns?.keepFor(pid),
               }
             : {}),
           cmd: helper && standIns
@@ -1260,7 +1263,11 @@ export function wrapContainedCommand(
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })));
     gitCopies?.begin([], [], true);
-    const release = gitCopies ? { release: onlyOnce(() => gitCopies.finish()) } : {};
+    const shared = !seatbelt && landlockHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
+    const release = {
+      ...(gitCopies || shared ? { release: onlyOnce(() => [...(gitCopies?.finish() ?? []), ...(shared ? noteOnTaken(shared) : [])]) } : {}),
+      ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
+    };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];
@@ -1299,9 +1306,7 @@ export function wrapContainedCommand(
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
-            // Git gives up when it can't open the person's own settings, so it gets others in their place.
-            '/usr/bin/env', `GIT_CONFIG_GLOBAL=${gitIdentity ? join(gitIdentity, '0') : '/dev/null'}`,
-            ...(gitCommand ? ['/bin/sh', '-c', 'PATH=$0:$PATH; export PATH; exec "$@"', gitCommand.folder] : []),
+            ...seatbeltStart(gitIdentity ? join(gitIdentity, '0') : '/dev/null', gitCommand?.folder, seatbeltRoFiles),
             ...before,
             ...argv,
           ],
@@ -1335,7 +1340,7 @@ export function wrapContainedCommand(
             helper: landlockHelper,
             gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
             gitCommand,
-            shared: landlockHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined,
+            shared,
             extraRwBinds: options.extraRwBinds,
             ownFolders,
             ownHome,

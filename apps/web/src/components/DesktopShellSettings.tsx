@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ExternalLink, Play, Plus, RefreshCw, Server, SquarePlus } from 'lucide-react';
 import {
-  isDesktopShell,
-  listDesktopHosts,
   openDeepLink,
-  openNewDesktopWindow,
   restartLocalDaemon,
   saveDesktopHost,
   startLocalDaemon,
   switchDesktopHost,
+  type DesktopInfo,
+} from '../lib/desktop-actions.ts';
+import {
+  isDesktopShell,
+  listDesktopHosts,
+  openNewDesktopWindow,
   type DesktopHostProfile,
   type DesktopHostsStore,
-  type DesktopInfo,
 } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 

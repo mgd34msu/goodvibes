@@ -46,6 +46,7 @@ import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { indexedText, UNINDEXED_ROWS } from './search-index.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
+import { keepTextsWhole } from './whole-texts.ts';
 import {
   AUTONOMY_LEVELS,
   foldedSearchTerms,
@@ -286,7 +287,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.filesystemType = null;
     }
 
-    this.db = new Database(dbPath);
+    this.db = keepTextsWhole(new Database(dbPath));
     this.transcript = new TranscriptProjection(this.db);
     this.db.exec('PRAGMA busy_timeout = 5000;');
     if (!dbAlreadyExists) {

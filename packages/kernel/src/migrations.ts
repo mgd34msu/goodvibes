@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { runStatements } from '@goodvibes/sandbox';
 import { rejoinLostBranches } from './lost-parents.ts';
+import { mendTexts } from './whole-texts.ts';
 
 const SAFE_SQLITE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -1065,5 +1066,11 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_lost_branches',
     checksumSource: '-- data:sessions(parent_session_id)',
     up: rejoinLostBranches,
+  },
+  {
+    version: 19,
+    name: 'core_v4_whole_texts',
+    checksumSource: '-- data:every text column,messages(parts_json)',
+    up: mendTexts,
   },
 ];

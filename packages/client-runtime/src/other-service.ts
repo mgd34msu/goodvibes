@@ -52,6 +52,7 @@ export async function callOtherService(send: SendRequest, call: OtherServiceCall
   const line: CallLine = {
     connection: () => connection,
     isInOrder: () => false,
+    larger: () => undefined,
     traffic: () => '',
     send: async ({ stepUpAssertion: _forPeople, ...request }) => {
       try {

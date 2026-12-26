@@ -259,17 +259,16 @@ export function formatPluginPanelList(
   commandPrefix = '/panels',
 ): string {
   if (panels.length === 0) {
-    return 'No plugin panels registered.\n';
+    return 'No plugin has a page.\n';
   }
   const lines = panels.map((p) => {
     const key = p.pluginId ? `${p.pluginId}:${p.id}` : p.id;
-    const interactiveBadge = p.hasActions ? ' [interactive]' : '';
-    return `  ${sanitizeDisplayText(key)} — ${sanitizeDisplayText(p.title)}${interactiveBadge}`;
+    return `  ${sanitizeDisplayText(key)} — ${sanitizeDisplayText(p.title)}${p.hasActions ? ' (with actions)' : ''}`;
   });
   return [
-    `Plugin Panels (${panels.length}):`,
+    `Pages of plugins (${panels.length}):`,
     ...lines,
-    `Use ${commandPrefix} <panelId> to render a panel, or ${commandPrefix} <panelId> <actionId> to invoke an action.`,
+    `${commandPrefix} <page> shows one, ${commandPrefix} <page> <action> does one of its actions.`,
     '',
   ].join('\n');
 }
@@ -297,7 +296,7 @@ export function formatRenderedPluginPanel(
   if (bodyParts.length > 0) {
     lines.push(bodyParts.join('\n\n'));
   } else {
-    lines.push('(empty panel)');
+    lines.push('This page is empty.');
   }
 
   const actions = Array.isArray(structured?.actions) ? structured.actions : [];
@@ -309,11 +308,11 @@ export function formatRenderedPluginPanel(
       lines.push(`  ${idx + 1}. ${sanitizeDisplayText(act.label)} [${sanitizeDisplayText(act.id)}]${styleTag}`);
     });
     if (panelKey) {
-      lines.push(`Use ${commandPrefix} ${sanitizeDisplayText(panelKey)} <actionId>`);
+      lines.push(`${commandPrefix} ${sanitizeDisplayText(panelKey)} <action> does one.`);
     }
   } else if (panel.hasActions && panelKey) {
     lines.push('');
-    lines.push(`Interactive panel — use ${commandPrefix} ${sanitizeDisplayText(panelKey)} <actionId>`);
+    lines.push(`This page has actions. ${commandPrefix} ${sanitizeDisplayText(panelKey)} <action> does one.`);
   }
 
   return `${lines.join('\n')}\n`;
@@ -327,15 +326,15 @@ export function formatPluginPanelActionResult(
   const safePanel = sanitizeDisplayText(panelId);
   const safeAction = sanitizeDisplayText(actionId);
   if (typeof invoked['message'] === 'string' && invoked['message'].trim()) {
-    return `Panel "${safePanel}" action "${safeAction}": ${sanitizeDisplayText(invoked['message'].trim())}\n`;
+    return `${safePanel}, ${safeAction}: ${sanitizeDisplayText(invoked['message'].trim())}\n`;
   }
   if (invoked['result'] !== undefined) {
     const formatted = typeof invoked['result'] === 'string'
       ? sanitizeDisplayText(invoked['result'])
       : sanitizeDisplayText(JSON.stringify(invoked['result'], null, 2));
-    return `Panel "${safePanel}" action "${safeAction}": ${formatted}\n`;
+    return `${safePanel}, ${safeAction}: ${formatted}\n`;
   }
-  return `Invoked action "${safeAction}" on panel "${safePanel}".\n`;
+  return `${safePanel}, ${safeAction}: done.\n`;
 }
 
 export interface PluginReloadSummary {

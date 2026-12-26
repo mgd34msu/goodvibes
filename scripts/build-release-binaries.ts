@@ -178,8 +178,9 @@ function main(): void {
       process.execPath,
       'build',
       '--compile',
-      // A compiled program would otherwise read the `.env` of whatever folder it is started in.
+      // A compiled program would otherwise read the `.env` of whatever folder it is started in, and run what its `bunfig.toml` names.
       '--no-compile-autoload-dotenv',
+      '--no-compile-autoload-bunfig',
       '--root',
       '.',
       ...(target.bunTarget ? [`--target=${target.bunTarget}`] : []),

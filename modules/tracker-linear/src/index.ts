@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -183,7 +183,7 @@ export class LinearTrackerService {
           : `HTTP ${resp.status}`;
         const safeRawMsg = redactKnownValues(rawMsg, [apiKey]);
         const msg = safeRawMsg.length > MAX_LINEAR_ERROR_CHARS
-          ? `${safeRawMsg.slice(0, MAX_LINEAR_ERROR_CHARS)}…`
+          ? `${firstChars(safeRawMsg, MAX_LINEAR_ERROR_CHARS)}…`
           : safeRawMsg;
         throw new Error(`Linear API error: ${msg}`);
       }

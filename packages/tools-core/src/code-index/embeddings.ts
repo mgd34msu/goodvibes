@@ -7,7 +7,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { CODE_VECTOR_DIMS, normalizeVector } from './sqlite-vec-loader.ts';
-import { foldSearchText, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, foldSearchText, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Shared 384-dim embedding provider registry with deterministic hashed fallback and HTTP batch
@@ -251,7 +251,7 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
               await res.body?.cancel().catch(() => {});
               return { text: '', truncated: false };
             });
-            const safeErr = redactLocalText(errBody.text, cfg.apiKey ? [cfg.apiKey] : undefined).slice(0, 240);
+            const safeErr = firstChars(redactLocalText(errBody.text, cfg.apiKey ? [cfg.apiKey] : undefined), 240);
             throw new Error(`Embedding HTTP ${res.status}: ${safeErr}`);
           } else {
             const parsed = await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response');

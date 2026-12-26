@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -293,12 +293,11 @@ export interface NativeDriverOptions {
 }
 
 export const DEFAULT_MAX_TOOL_ROUNDS = 200;
-export const MAX_CONFIGURABLE_TOOL_ROUNDS = 1000;
 
 /**
  * Normalize a configured `maxToolRounds` value:
  * - `0` => `Number.POSITIVE_INFINITY` (unlimited; stopped only by completion, user cancel, or circuit breakers)
- * - positive finite number => integer clamped to `[1, MAX_CONFIGURABLE_TOOL_ROUNDS]` (`1..1000`)
+ * - positive finite number => that number, as a whole one of at least 1
  * - unset / negative / non-numeric => `DEFAULT_MAX_TOOL_ROUNDS` (`200`)
  */
 export function normalizeMaxToolRounds(raw: unknown): number {
@@ -316,7 +315,7 @@ export function normalizeMaxToolRounds(raw: unknown): number {
   if (num === 0) {
     return Number.POSITIVE_INFINITY;
   }
-  return Math.max(1, Math.min(MAX_CONFIGURABLE_TOOL_ROUNDS, Math.floor(num)));
+  return Math.max(1, Math.floor(num));
 }
 
 export function normalizeAutoCompactThresholdPercent(raw: unknown): number | undefined {
@@ -1112,7 +1111,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (judgeReadiness) {
                 const readiness = await this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
-                  taskSummary: prompt.slice(0, 600),
+                  taskSummary: firstChars(prompt, 600),
                   signal: localAbort.signal,
                 });
                 if (!readiness.capable) {
@@ -2241,7 +2240,7 @@ export class NativeAgentDriver implements AgentDriver {
                 && !localAbort.signal.aborted
               ) {
                 try {
-                  const promptForReview = prompt.slice(0, 4_000);
+                  const promptForReview = firstChars(prompt, 4_000);
                   let checkNeeded = toolsExecutedThisTurn;
                   if (!checkNeeded) {
                     const app = await completionApplicabilityBattery.run(
@@ -2260,7 +2259,7 @@ export class NativeAgentDriver implements AgentDriver {
                       .map((m) => ({
                         role: m.role,
                         ...(m.toolName ? { toolName: m.toolName } : {}),
-                        content: m.content.slice(0, 600),
+                        content: firstChars(m.content, 600),
                       }));
                     const review = await responseCompletionBattery.run(
                       judgmentPort,
@@ -2268,7 +2267,7 @@ export class NativeAgentDriver implements AgentDriver {
                         request: promptForReview,
                         transcript: recentTranscript,
                         tools: tools.map((t) => t.name),
-                        response: res.text.slice(0, 8_000),
+                        response: firstChars(res.text, 8_000),
                       },
                       { signal: localAbort.signal },
                     );
@@ -2365,7 +2364,7 @@ export class NativeAgentDriver implements AgentDriver {
             }
           }
           if (hitToolRoundLimit && !localAbort.signal.aborted) {
-            const limitNotice = `[Reached the tool-call round limit (${maxRounds} rounds) before completing the task. Reply "continue" to keep going, or adjust \`agent.maxToolRounds\` in Settings (0 = unlimited).]`;
+            const limitNotice = `[This reply stops here: it used tools ${maxRounds} times one after another, as often as the setting "Tool rounds in a reply" allows. Write "continue" to go on.]`;
             needsSemanticRepairSeparator = false;
             const noticeChunk = fullText.length > 0 && !fullText.endsWith('\n\n')
               ? (fullText.endsWith('\n') ? `\n${limitNotice}` : `\n\n${limitNotice}`)

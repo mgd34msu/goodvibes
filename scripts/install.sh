@@ -169,6 +169,8 @@ EOF
     fi
     chmod 0755 "${STAGE_DIR}/${bin_name}"
   done
+  # The programs up to 4.4.0 run what a `bunfig.toml` names in the folder they are started in, which may be a project's.
+  cd /
   if ! NEW_VERSION="$("${STAGE_DIR}/goodvibes" --version </dev/null | version_in)" || [ -z "$NEW_VERSION" ]; then
     echo "The new GoodVibes does not run on this computer. Nothing was changed." >&2
     exit 1

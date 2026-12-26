@@ -1,3 +1,4 @@
+import { lastChars } from '@goodvibes/contracts';
 import type {
   GhosttyWasmRuntime,
   TerminalBackend,
@@ -317,7 +318,7 @@ class GhosttyWasmTerminalBackend implements TerminalBackend {
   extractRecentText(maxLines = 120, maxChars = 2400): string {
     const runtimeLines = this.runtime.snapshotLines();
     const lines = runtimeLines.length > 0 ? runtimeLines : this.shadow.getLines();
-    return lines.slice(-maxLines).join('\n').trim().slice(-maxChars);
+    return lastChars(lines.slice(-maxLines).join('\n').trim(), maxChars);
   }
 
   dispose(): void {

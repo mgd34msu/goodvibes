@@ -54,25 +54,24 @@ Connections are kept in `~/.goodvibes/v4/providers.json` (JSON array or `{ "prov
 - An id must not be that of a built-in provider or `multi`, and must not contain `/`, `:`, or whitespace. An entry that can't be used is shown in the settings with the reason.
 - The address must be `http` or `https`. Addresses that give out the credentials of a cloud machine are refused.
 
-### Provider-First Navigation & Separated Search
+### Finding a Model
 
-Opening `/model` shows the **Provider List** first (`Multi-Provider Synthetic`, configured providers, and catalog providers):
+Opening `/model` shows the providers first: the ones that are ready (with a key or a sign-in), then the others. **Several Providers** holds the models that more than one of them has.
 
-- Press `Enter` on a provider to browse its models (`Esc` or `←` steps back to the provider list).
-- Start typing at any time to search globally with **strict visual separation**:
-  1. **`✦ providers`** — matched strictly on provider ID and display name (so searching `open` lists `openai`, `openai-codex`, `opencode-go`, `opencode-zen`, `openrouter` without noise from nested model paths).
-  2. **`✦ multi-provider synthetic`** — matching `multi/<slug>` failover pools.
-  3. **`✦ models`** — matched strictly on the bare model name (never provider or upstream vendor prefixes).
+- Press `Enter` on a provider to see its models (`Esc` or `←` goes back to the providers).
+- Start typing at any time to search in all of them. What is found stands in three groups:
+  1. **`✦ providers`**: found by the ID and name of the provider, so `open` lists `openai`, `openai-codex`, `opencode-go`, `opencode-zen` and `openrouter`.
+  2. **`✦ several providers`**: models that more than one provider has (`multi/<name>`).
+  3. **`✦ models`**: found by the name of the model alone, not by that of its provider.
 
 ---
 
-## Same-Tier Multi-Provider Synthetic Failover (`multi/<slug>`)
+## The Same Model at Several Providers (`multi/<name>`)
 
-When the same canonical model is available from **two or more providers in the same billing tier** (`free`, `paid`, or `subscription`), GoodVibes automatically synthesizes a failover pool named `multi/<slug>` (for example, `multi/gpt-oss-120b` across configured free backends):
+When **two or more of your providers** have the same model and bill it the same way (`free`, `paid`, or `subscription`), GoodVibes offers it once more as `multi/<name>`, for example `multi/gpt-oss-120b`. When the provider that answers is overloaded (`429`) or fails (`5xx`), the next one goes on.
 
-- **Strict billing-tier isolation**: A `free` synthetic pool **never** fails over onto a `paid` backend, and `subscription` pools stay within `subscription` backends.
-- **Executable in `NativeAgentDriver`**: Selecting a `multi/<slug>` model automatically expands into ordered configured backends and fails over cleanly on rate limits (`429`) or provider outages (`5xx`).
-- Pools show live readiness counts (`ready/total providers`) inside `/model`.
+- A free one is never followed by a paid one, and a subscription only by another subscription.
+- `/model` shows how many of the providers are ready.
 
 ---
 

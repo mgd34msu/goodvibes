@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import { NOT_REACHED, STOPPING_CODE } from './not-reached.ts';
 import { relayBase64UrlEncode } from './relay-client.ts';
 
@@ -118,7 +119,7 @@ export function parseStructuredRpcError(
     ?? nestedErrorString
     ?? readNonEmptyString(top?.['message'])
     ?? code
-    ?? (rawText && rawText.trim().length > 0 ? rawText.trim().slice(0, 200) : undefined)
+    ?? (rawText && rawText.trim().length > 0 ? firstChars(rawText.trim(), 200) : undefined)
     ?? (status !== undefined ? `RPC failed (${status})` : 'RPC error');
 
   return new GoodVibesRpcError(message, {

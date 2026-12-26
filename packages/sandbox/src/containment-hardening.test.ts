@@ -36,6 +36,10 @@ import {
   type ContainedProcessOptions,
 } from './index.ts';
 
+/** What a command confined by Landlock may read and write. */
+const landlockFolders = (wrapped: readonly string[]) =>
+  JSON.parse(wrapped[wrapped.indexOf('--') + 1] ?? '') as { readonly ro: readonly string[]; readonly rw: readonly string[] };
+
 describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop ALL, and tightened Seatbelt SBPL', () => {
   test('spawnContainedProcess strips ambient secret env vars by default and honors allowSecretEnvKeys', async () => {
     const work = mkdtempSync(join(tmpdir(), 'gv-sb-secret-'));
@@ -513,10 +517,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           cwd: work,
         },
       );
-      expect(wrapped[0]).toBe(landlock.launcherPath);
-      expect(wrapped[1]).toBe('-e');
-      expect(wrapped[2]).not.toContain('python3');
-      const cfg = JSON.parse(wrapped[4]!) as { ro: string[]; rw: string[] };
+      expect(wrapped).toContain(landlock.launcherPath);
+      expect(wrapped.slice(0, wrapped.indexOf('--')).join('\n')).not.toContain('python3');
+      const cfg = landlockFolders(wrapped);
       expect(cfg.ro).not.toContain('/dev');
       expect(cfg.ro).toContain('/dev/urandom');
       expect(cfg.ro).toContain('/dev/null');
@@ -670,7 +673,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         homeDir: fakeHome,
         privateTmpDir: join(dir, 'tmp'),
       });
-      const llHomeCfg = JSON.parse(llHome[4]!) as { ro: string[]; rw: string[] };
+      const llHomeCfg = landlockFolders(llHome);
       expect(llHomeCfg.rw).not.toContain(cargoDir);
       expect(llHomeCfg.rw).not.toContain(customCargo);
       expect(llHomeCfg.rw).not.toContain(xdgCfg);
@@ -683,7 +686,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         homeDir: fakeHome,
         privateTmpDir: join(dir, 'tmp'),
       });
-      const llCargoCfg = JSON.parse(llCargo[4]!) as { ro: string[]; rw: string[] };
+      const llCargoCfg = landlockFolders(llCargo);
       expect(llCargoCfg.rw).not.toContain(cargoDir);
       expect(llCargoCfg.rw).not.toContain(join(cargoDir, 'config.toml'));
 
@@ -852,7 +855,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         privateTmpDir: join(dir, 'tmp'),
         extraRwBinds: [join(fakeHome, '.bun'), homeBin],
       });
-      const llCfg = JSON.parse(ll[4]!) as { ro: string[]; rw: string[] };
+      const llCfg = landlockFolders(ll);
       expect(llCfg.rw).not.toContain(join(fakeHome, '.bun'));
       expect(llCfg.rw).not.toContain(join(fakeHome, '.local'));
       expect(llCfg.rw).not.toContain(join(fakeHome, '.cargo'));
@@ -1033,9 +1036,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         launcherPath: process.execPath,
         abiVersion: 1,
       });
-      const cfgRaw = wrapped[4];
-      expect(typeof cfgRaw).toBe('string');
-      const cfg = JSON.parse(cfgRaw!) as { readonly ro: readonly string[]; readonly rw: readonly string[] };
+      const cfg = landlockFolders(wrapped);
       expect(cfg.ro).not.toContain('/dev/shm');
       expect(cfg.ro).not.toContain('/run');
       expect(cfg.ro).not.toContain('/tmp');
@@ -1268,12 +1269,12 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         cwd: ws,
         homeDir: fakeHome,
       });
-      const launcherSrc = wrapped[2] ?? '';
+      const launcherSrc = wrapped.slice(0, wrapped.indexOf('--')).join('\n');
       expect(launcherSrc).toContain('O_NOFOLLOW');
       expect(launcherSrc).toContain('isSymbolicLink');
-      const cfgJson = JSON.parse(wrapped[4] ?? '{}') as { ro?: string[] };
-      expect(cfgJson.ro ?? []).not.toContain(sshBin);
-      expect((cfgJson.ro ?? []).some((p) => p.includes('.ssh'))).toBe(false);
+      const { ro } = landlockFolders(wrapped);
+      expect(ro).not.toContain(sshBin);
+      expect(ro.some((p) => p.includes('.ssh'))).toBe(false);
 
       // Seatbelt: if own execPath is inside /tmp, must NOT grant (subpath "/tmp"), only literal execPath
       const sbpl = buildSeatbeltProfile(ws, true, fakeHome, undefined, {
@@ -1352,7 +1353,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         readOnlyCwd: true,
         homeDir: base,
       });
-      const llExplicitCfg = JSON.parse(llExplicitRo[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      const llExplicitCfg = landlockFolders(llExplicitRo);
       expect(llExplicitCfg.rw ?? []).not.toContain(realRoRoot);
       expect(llExplicitCfg.ro ?? []).toContain(realRoRoot);
 
@@ -1363,7 +1364,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         extraRoBinds: [roRoot],
         homeDir: base,
       });
-      const llRoSubCfg = JSON.parse(llRoSub[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      const llRoSubCfg = landlockFolders(llRoSub);
       expect(llRoSubCfg.rw ?? []).not.toContain(realRoSub);
       expect(llRoSubCfg.rw ?? []).not.toContain(realRoRoot);
       expect(llRoSubCfg.ro ?? []).toContain(realRoRoot);
@@ -1376,7 +1377,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         extraRoBinds: [wsNestedRo],
         homeDir: base,
       });
-      const llNestedCfg = JSON.parse(llNestedRo[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      const llNestedCfg = landlockFolders(llNestedRo);
       expect(llNestedCfg.rw ?? []).not.toContain(realWs);
       expect(llNestedCfg.rw ?? []).not.toContain(realWsSub);
       expect(llNestedCfg.rw ?? []).not.toContain(realWsNestedRo);
@@ -1462,7 +1463,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         extraRwBinds: [rwAncestor],
         homeDir: base,
       });
-      const llAncestorCfg = JSON.parse(llAncestorRw[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      const llAncestorCfg = landlockFolders(llAncestorRw);
       expect(llAncestorCfg.rw ?? []).not.toContain(realRwAncestor);
       expect(llAncestorCfg.rw ?? []).not.toContain(realRwSub);
       expect(llAncestorCfg.rw ?? []).not.toContain(realNestedRoCwd);
@@ -1480,7 +1481,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         privateTmpDir: rwAncestor,
         homeDir: base,
       });
-      const llTmpCfg = JSON.parse(llTmpAncestor[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      const llTmpCfg = landlockFolders(llTmpAncestor);
       expect(llTmpCfg.rw ?? []).not.toContain(realRwAncestor);
       expect(llTmpCfg.rw ?? []).not.toContain(realNestedRoCwd);
 
@@ -1754,7 +1755,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         extraRoBinds: [v4Wt1, ...rejectedRoBinds],
         extraRwBinds: [v4Wt1],
       });
-      const llCfg = JSON.parse(ll[4]!) as { ro: string[]; rw: string[] };
+      const llCfg = landlockFolders(ll);
       expect(llCfg.ro).toContain(v4Wt1);
       expect(llCfg.rw).not.toContain(v4Wt1);
       for (const rejected of rejectedRoBinds) {
@@ -1878,7 +1879,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         homeDir: fakeHome,
         privateTmpDir: join(base, 'tmp-rw'),
       });
-      const llRwCfg = JSON.parse(llRw[4]!) as { ro: string[]; rw: string[] };
+      const llRwCfg = landlockFolders(llRw);
       expect(llRwCfg.rw).not.toContain(v4Wt);
       expect(llRwCfg.ro).not.toContain(v4Wt);
       expect(llRwCfg.rw).not.toContain(kubeDirect);
@@ -1897,7 +1898,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         readOnlyCwd: true,
         privateTmpDir: join(base, 'tmp-ro'),
       });
-      const llRoCfg = JSON.parse(llRo[4]!) as { ro: string[]; rw: string[] };
+      const llRoCfg = landlockFolders(llRo);
       expect(llRoCfg.rw).not.toContain(v4Wt);
       expect(llRoCfg.ro).not.toContain(v4Wt);
       expect(llRoCfg.ro).not.toContain(kubeDirect);

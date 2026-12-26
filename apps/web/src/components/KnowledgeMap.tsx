@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Network } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -110,7 +111,7 @@ export function buildKnowledgeSvgDataUri(
       if (!from || !to) return '';
       const mx = (from.x + to.x) / 2;
       const my = (from.y + to.y) / 2;
-      const rel = escapeXml(edge.relation.slice(0, 18));
+      const rel = escapeXml(firstChars(edge.relation, 18));
       return [
         `<line x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}" stroke="${escapeXml(palette.edgeStroke)}" stroke-width="1.5" />`,
         `<text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" fill="${escapeXml(palette.muted)}" font-size="9" font-family="sans-serif" text-anchor="middle">${rel}</text>`,
@@ -122,7 +123,7 @@ export function buildKnowledgeSvgDataUri(
     .map((node) => {
       const pos = positions.get(node.id)!;
       const active = node.id === selectedId;
-      const label = escapeXml(node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title);
+      const label = escapeXml(node.title.length > 22 ? `${firstChars(node.title, 21)}…` : node.title);
       return [
         `<circle cx="${pos.x.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="${active ? 15 : 11}" fill="${escapeXml(active ? palette.nodeActiveFill : palette.nodeFill)}" stroke="${escapeXml(active ? palette.nodeActiveStroke : palette.nodeStroke)}" stroke-width="2" />`,
         `<text x="${pos.x.toFixed(1)}" y="${(pos.y + 24).toFixed(1)}" fill="${escapeXml(palette.text)}" font-size="11" font-family="sans-serif" text-anchor="middle">${label}</text>`,

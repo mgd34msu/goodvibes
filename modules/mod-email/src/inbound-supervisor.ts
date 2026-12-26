@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/kernel';
 
 /**
@@ -279,12 +279,12 @@ export class InboundMailSupervisor {
       ? input.ttlMs
       : 7 * 24 * 3600_000;
     const expiresAt = now + Math.max(60_000, Math.min(ttl, 30 * 24 * 3600_000));
-    const label = input.label.trim().slice(0, MAX_EXPECTATION_TEXT_CHARS);
+    const label = firstChars(input.label.trim(), MAX_EXPECTATION_TEXT_CHARS);
     if (!label) {
       throw new Error('Email expectation label cannot be empty');
     }
-    const fromPattern = input.fromPattern?.trim().toLowerCase().slice(0, MAX_EXPECTATION_TEXT_CHARS) || null;
-    const subjectPattern = input.subjectPattern?.trim().toLowerCase().slice(0, MAX_EXPECTATION_TEXT_CHARS) || null;
+    const fromPattern = firstChars(input.fromPattern?.trim().toLowerCase() ?? '', MAX_EXPECTATION_TEXT_CHARS) || null;
+    const subjectPattern = firstChars(input.subjectPattern?.trim().toLowerCase() ?? '', MAX_EXPECTATION_TEXT_CHARS) || null;
     if (!fromPattern && !subjectPattern) {
       throw new Error('Email expectation requires at least one of fromPattern or subjectPattern (wildcard expectations are disallowed)');
     }

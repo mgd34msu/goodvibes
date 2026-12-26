@@ -24,6 +24,7 @@ import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
   getSettingsTopics,
+  goToListedChat,
   handleHostsModalHit,
   handleWorkspaceModalKey,
   showSelectedChange,
@@ -166,7 +167,7 @@ function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId
   void tui.client.loadSessionDetail(sessionId).then((detail) => {
     if (isStale()) return;
     if (tui.deps.sshActive && detail?.session?.driverId !== 'native') {
-      actions.setTransientStatus('This agent cannot be opened while --ssh is active');
+      actions.setTransientStatus('With --ssh only chats with GoodVibes’ own agent can be opened');
       return;
     }
     actions.setSessionId(sessionId);
@@ -461,26 +462,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             const target = Number.isFinite(idx) ? shownSessions(tui.activeWorkspaceModal)[idx] : undefined;
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
-                if (tui.deps.sshActive && target.driverId !== 'native') {
-                  actions.setTransientStatus(`Refused switching to "${target.title}" (driver "${target.driverId}") while --ssh is active`);
-                  return;
-                }
-                actions.closeModal(null);
-                const hostGen = tui.hostGen;
-                const switchGen = ++tui.sessionSwitchGen;
-                void tui.client.loadSessionDetail(target.id).then((detail) => {
-                  if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-                  if (tui.deps.sshActive && (!detail?.session || detail.session.driverId !== 'native')) {
-                    actions.setTransientStatus(`Refused switching to "${target.title}" while --ssh is active (non-native or unknown driver)`);
-                    return;
-                  }
-                  tui.activeModeOverride = undefined;
-                  actions.setSessionId(target.id);
-                  actions.setTransientStatus(`Switched to "${target.title}"`);
-                }).catch((err) => {
-                  if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-                  actions.setTransientStatus(`Switch session error: ${err instanceof Error ? err.message : String(err)}`);
-                });
+                goToListedChat(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.renderNow();
@@ -1228,7 +1210,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (ev.name === 'escape') {
     if (tui.pendingYoloConfirmUntil > 0) {
       tui.pendingYoloConfirmUntil = 0;
-      actions.setTransientStatus('Cancelled YOLO! autonomy confirmation');
+      actions.setTransientStatus('YOLO! is not switched on');
       actions.renderNow();
       return;
     }
@@ -1341,7 +1323,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
       tui.onePress.spend(PRESS_AGAIN_MS);
-      actions.setTransientStatus('Press Shift+Tab again within 5s to confirm YOLO! autonomy', 5_000);
+      actions.setTransientStatus('Press Shift+Tab again within 5s to switch YOLO! on', 5_000);
       return;
     }
     tui.pendingYoloConfirmUntil = 0;

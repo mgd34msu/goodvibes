@@ -1,5 +1,18 @@
 /** What stands behind some of the switches in Settings and Setup. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { PermissionMode } from '@goodvibes/contracts';
+
+/** What each permission mode does, in one line of a list. */
+export const MODE_MEANINGS: Readonly<Record<PermissionMode, string>> = {
+  plan: 'Reads and plans, and changes nothing',
+  ask: 'Asks you before it writes, runs commands or goes online',
+  'jev-decides': 'The decision model decides. Without one it is like just-vibes',
+  'just-vibes': 'Runs everything but purchases without asking you',
+  yolo: 'Like just-vibes, and your own refusals don\'t count either',
+};
+
+/** The question before YOLO. */
+export const YOLO_QUESTION = 'Enable YOLO? Only what may never run is still refused, and you are asked about purchases.';
 
 /** Switches that turn a module on and off. */
 const MODULE_BEHIND: Readonly<Record<string, string>> = {
@@ -25,7 +38,9 @@ export async function setModuleSwitch(client: GoodVibesClient, settingKey: strin
   await client.call('modules.setEnabled', { moduleId: moduleBehind(settingKey), enabled });
 }
 
-export const MODULE_SWITCH_OVER_SSH = 'This switch cannot be changed while --ssh is active.';
+export const MODULE_SWITCH_OVER_SSH = 'You started with --ssh, so nothing runs on this computer. Modules cannot be switched on or off.';
+export const PROGRAM_OVER_SSH = 'You started with --ssh, and only GoodVibes can work on the other computer.';
+export const MCP_OVER_SSH = 'You started with --ssh, so nothing runs on this computer. Its MCP servers cannot be changed.';
 
 export const SIGN_IN_SETTING = 'auth.defaultProvider';
 export const NO_SIGN_IN_PROVIDER = 'none';

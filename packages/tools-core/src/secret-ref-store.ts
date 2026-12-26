@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  firstChars,
   unrefTimer,
   type OneUseSecretPromptRecord,
 } from '@goodvibes/contracts';
@@ -669,7 +670,7 @@ export function createRequestUserSecretTool(store: OneUseSecretRefStore): CoreTo
       timeoutMs: z.number().int().positive().max(MAX_SECRET_PROMPT_TTL_MS).optional().describe('Prompt expiration timeout in ms'),
     }),
     describeActivity(input) {
-      return { label: `Asking for a secret (${input.label.slice(0, 64)})`, detail: input.label };
+      return { label: `Asking for a secret (${firstChars(input.label, 64)})`, detail: input.label };
     },
     async execute(input, ctx) {
       const handle = store.requestSecretPrompt({

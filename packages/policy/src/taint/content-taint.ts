@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { JudgmentError, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { askEach } from '../batteries/ask-each.ts';
 import {
@@ -60,7 +61,7 @@ function normalizeSpan(value: string): string {
 }
 
 function truncate(value: string, limit = 120): string {
-  return value.length <= limit ? value : `${value.slice(0, limit)}…`;
+  return value.length <= limit ? value : `${firstChars(value, limit)}…`;
 }
 
 function normalizeAddress(value: string): string {

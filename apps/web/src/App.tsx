@@ -9,6 +9,7 @@ import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
+import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
 import {
   ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
@@ -401,13 +402,16 @@ export function App() {
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    aboutToChange();
     setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
     const timer = setTimeout(() => {
+      aboutToChange();
       toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3500);
     toastTimersRef.current.set(id, timer);
   }, []);
+  useEffect(() => tellOfClicks(notify), [notify]);
 
   const {
     callWithStepUp,

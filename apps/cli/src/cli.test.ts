@@ -150,8 +150,8 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
     );
     expect(TUI_THEME_IDS.length).toBeGreaterThanOrEqual(13);
     expect(parseCliArgs(['--agent', '--standalone', '--just-vibes']).mode).toBe('just-vibes');
-    expect(renderAgentCockpitPane(true, [])).toContain('Agent / Autonomy & Fleet Cockpit');
-    expect(renderAgentCockpitPane(false, [])).toContain('collapsed');
+    expect(renderAgentCockpitPane(true, [])).toContain('No agent is at work.');
+    expect(renderAgentCockpitPane(false, [])).toContain('no longer shown');
     expect(renderMarkdownAnsi('# Heading\n```ts\nconst x = 1;\n```')).toContain('Heading');
     expect(renderStatusBar({ driverId: 'native', permissionMode: 'jev-decides', themeId: 'dracula', activeFleetCount: 2, pendingApprovals: 1, queuedCount: 0 })).toContain('GoodVibes v4');
   });

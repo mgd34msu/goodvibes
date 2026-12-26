@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { EventEnvelope, ModuleContext } from '@goodvibes/contracts';
+import { firstChars, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 
@@ -146,7 +146,7 @@ function deriveProposalMetadata(
     .slice(0, MAX_PROPOSAL_NAME_CHARS) || `curated-skill-${randomUUID().slice(0, 6)}`;
 
   const firstSummaryLine = lines.find((l) => !l.startsWith('#') && !l.startsWith('```')) ?? headingLine ?? 'From a conversation';
-  const description = (suggestedDescription?.trim() || firstSummaryLine).slice(0, MAX_PROPOSAL_DESC_CHARS);
+  const description = firstChars(suggestedDescription?.trim() || firstSummaryLine, MAX_PROPOSAL_DESC_CHARS);
   const body = [
     `# ${rawName}`,
     '',

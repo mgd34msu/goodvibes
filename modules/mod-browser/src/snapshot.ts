@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import type { CardFieldGuard } from './secret-fill.ts';
 
 export interface BrowserControlSnapshot {
@@ -546,9 +547,9 @@ export function buildControlSnapshot(params: {
   return {
     pageId: params.pageId,
     url: scrub(params.url),
-    title: scrub(params.title || 'Untitled page').slice(0, 200),
+    title: firstChars(scrub(params.title || 'Untitled page'), 200),
     capturedAt: Date.now(),
-    textExcerpt: scrub(params.textExcerpt).slice(0, 16_384),
+    textExcerpt: firstChars(scrub(params.textExcerpt), 16_384),
     controls,
   };
 }

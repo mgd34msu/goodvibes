@@ -169,6 +169,7 @@ export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilte
 export {
   CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
+export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';
@@ -193,10 +194,11 @@ export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, typ
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export {
-  commandsEnded,
   endCommand,
+  endingGroups,
   keepLauncher,
   launchDetachedCommand,
+  letCommandsFinish,
   readPieces,
   readStreamBounded,
   runContained,
@@ -212,6 +214,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
+export { byProgram, endToldPrograms, processesOfGroups, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

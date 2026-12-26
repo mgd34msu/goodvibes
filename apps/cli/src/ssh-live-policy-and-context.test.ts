@@ -334,7 +334,7 @@ describe('ssh live policy and context', () => {
     });
     const lowAtTopText = stripAnsi(lowAtTop.lines.map((l) => l.map((c) => c.char).join('')).join('\n'));
     expect(lowAtTopText).toContain('#1 [user] msg-1');
-    expect(lowAtTopText).not.toContain('Context >= 80% full');
+    expect(lowAtTopText).not.toContain('More than 80% is used');
 
     const highMsgs = Array.from({ length: 25 }, (_, i) => ({
       role: 'user' as const,
@@ -354,7 +354,7 @@ describe('ssh live policy and context', () => {
     });
     const highAtTopText = stripAnsi(highAtTop.lines.map((l) => l.map((c) => c.char).join('')).join('\n'));
     expect(highAtTopText).toContain('#1 [user] heavy-1');
-    expect(highAtTopText).toContain('Context >= 80% full');
+    expect(highAtTopText).toContain('More than 80% is used');
 
     // 2. Full-screen session-loop test: press Up past top, then press Down ONCE -> MUST immediately advance by 1 row (zero dead Down keypress!) for BOTH <80% and >=80%
     const verifyNoDeadDownKeypress = async (heavy: boolean): Promise<void> => {
@@ -430,9 +430,9 @@ describe('ssh live policy and context', () => {
       // Verify initial render shows warning iff heavy (>= 80%)
       const initialText = readModalText();
       if (heavy) {
-        expect(initialText).toContain('Context >= 80% full');
+        expect(initialText).toContain('More than 80% is used');
       } else {
-        expect(initialText).not.toContain('Context >= 80% full');
+        expect(initialText).not.toContain('More than 80% is used');
       }
       expect(initialText).toContain('#25 [user] item-25');
 

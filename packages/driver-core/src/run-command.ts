@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { unrefTimer } from '@goodvibes/contracts';
+import { lastChars, unrefTimer } from '@goodvibes/contracts';
 import { spawnContainedProcess, stopChildGracefully } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
 import { processorTime } from './processes.ts';
@@ -72,11 +72,11 @@ class Output {
   }
 
   private add(part: string): void {
-    this.text = (this.text + part).slice(-KEPT_OUTPUT);
+    this.text = lastChars(this.text + part, KEPT_OUTPUT);
     if (!this.onLine) return;
     // A progress bar begins its line anew with a carriage return.
     const lines = `${this.line}${part}`.split(/[\r\n]+/);
-    this.line = (lines.pop() ?? '').slice(-KEPT_OUTPUT);
+    this.line = lastChars(lines.pop() ?? '', KEPT_OUTPUT);
     for (const line of lines) if (line.trim()) this.onLine(line.trim());
   }
 }

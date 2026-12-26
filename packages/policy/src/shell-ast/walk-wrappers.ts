@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import { canDynamicWordBeFlag } from './option-flag-specs.ts';
 import { isEnvAssignmentToken, stripRedirectFdPrefix, tokenizeShell, type ShellWord } from './tokenizer.ts';
 import {
@@ -579,14 +580,14 @@ export function createWrapperHelpers(ctx: WalkContext) {
                   return;
                 }
               }
-              noteUnread(`${prog} ${flagName} executes piped shell command "${line.slice(0, 64)}"`);
+              noteUnread(`${prog} ${flagName} executes piped shell command "${firstChars(line, 64)}"`);
               return;
             }
             const pipeMatch = /^[^|]+\|\s*([\s\S]+)$/.exec(cmdTok === '|' ? line.slice(1) : cmdRest);
             if (pipeMatch?.[1]) {
               walkText(pipeMatch[1], targetState, depth + 1, pipedStdin);
             } else {
-              noteUnread(`${prog} ${flagName} executes piped shell command "${line.slice(0, 64)}"`);
+              noteUnread(`${prog} ${flagName} executes piped shell command "${firstChars(line, 64)}"`);
             }
             return;
           }
@@ -599,7 +600,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (sep?.[1]) {
               inspectDebuggerLine(sep[1], nestDepth + 1);
             } else {
-              noteUnread(`${prog} ${flagName} executes wrapped command "${line.slice(0, 64)}"`);
+              noteUnread(`${prog} ${flagName} executes wrapped command "${firstChars(line, 64)}"`);
             }
             return;
           }
@@ -615,11 +616,11 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (cmdRest) {
               ctx.visitor?.onCode?.({ language: isGuile ? 'guile' : 'python', code: cmdRest });
             }
-            noteUnread(`${prog} ${flagName} executes inline scripting command "${line.slice(0, 64)}"`);
+            noteUnread(`${prog} ${flagName} executes inline scripting command "${firstChars(line, 64)}"`);
             return;
           }
           if (matchesAbbrev(cmdTok, 'source', 2) || matchesAbbrev(cmdTok, 'eval', 2)) {
-            noteUnread(`${prog} ${flagName} evaluates/sources external command "${line.slice(0, 64)}"`);
+            noteUnread(`${prog} ${flagName} evaluates/sources external command "${firstChars(line, 64)}"`);
             return;
           }
           if (cmdTok.toLowerCase() === 'cd') {
@@ -631,7 +632,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             || matchesAbbrev(cmdTok, 'start', 4)
             || matchesAbbrev(cmdTok, 'starti', 6)
           ) {
-            noteUnread(`${prog} ${flagName} launches target program via "${line.slice(0, 64)}"`);
+            noteUnread(`${prog} ${flagName} launches target program via "${firstChars(line, 64)}"`);
             if (cmdRest && /[$`<>]/.test(cmdRest)) {
               // GDB defaults to `startup-with-shell on`: shell substitutions/redirections in `run` args execute in `/bin/sh`.
               walkText(`: ${cmdRest}`, targetState, depth + 1, pipedStdin);
@@ -653,14 +654,14 @@ export function createWrapperHelpers(ctx: WalkContext) {
             || matchesAbbrev(cmdTok, 'disassemble', 4)
             || (matchesAbbrev(cmdTok, 'set', 3) && /^(?:pagination|confirm|width|height|print)\b/i.test(cmdRest));
           if (!isBenignGdbQuery) {
-            noteUnread(`${prog} ${flagName} executes unverified debugger command "${line.slice(0, 64)}"`);
+            noteUnread(`${prog} ${flagName} executes unverified debugger command "${firstChars(line, 64)}"`);
           }
           return;
         } else {
           if (matchesAbbrev(cmdTok, 'shell', 2)) {
             const shellCmd = stripLldbShellOptions(cmdRest);
             if (shellCmd) walkText(shellCmd, targetState, depth + 1, pipedStdin);
-            else noteUnread(`lldb ${flagName} invokes shell command "${line.slice(0, 64)}"`);
+            else noteUnread(`lldb ${flagName} invokes shell command "${firstChars(line, 64)}"`);
             return;
           }
           if (matchesAbbrev(cmdTok, 'platform', 2)) {
@@ -668,7 +669,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (matchesAbbrev(subTok, 'shell', 2)) {
               const shellCmd = stripLldbShellOptions(subRest);
               if (shellCmd) walkText(shellCmd, targetState, depth + 1, pipedStdin);
-              else noteUnread(`lldb ${flagName} invokes platform shell "${line.slice(0, 64)}"`);
+              else noteUnread(`lldb ${flagName} invokes platform shell "${firstChars(line, 64)}"`);
               return;
             }
           }
@@ -676,7 +677,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (cmdRest) {
               ctx.visitor?.onCode?.({ language: 'python', code: cmdRest });
             }
-            noteUnread(`lldb ${flagName} executes inline scripting command "${line.slice(0, 64)}"`);
+            noteUnread(`lldb ${flagName} executes inline scripting command "${firstChars(line, 64)}"`);
             return;
           }
           if (matchesAbbrev(cmdTok, 'command', 2)) {
@@ -685,7 +686,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
               if (subRest) {
                 ctx.visitor?.onCode?.({ language: 'python', code: subRest });
               }
-              noteUnread(`lldb ${flagName} executes inline scripting command "${line.slice(0, 64)}"`);
+              noteUnread(`lldb ${flagName} executes inline scripting command "${firstChars(line, 64)}"`);
               return;
             }
             if (
@@ -693,18 +694,18 @@ export function createWrapperHelpers(ctx: WalkContext) {
               || matchesAbbrev(subTok, 'alias', 1)
               || matchesAbbrev(subTok, 'regex', 1)
             ) {
-              noteUnread(`lldb ${flagName} sources/defines external command "${line.slice(0, 64)}"`);
+              noteUnread(`lldb ${flagName} sources/defines external command "${firstChars(line, 64)}"`);
               return;
             }
           }
           if (matchesAbbrev(cmdTok, 'run', 1)) {
-            noteUnread(`lldb ${flagName} launches target program via "${line.slice(0, 64)}"`);
+            noteUnread(`lldb ${flagName} launches target program via "${firstChars(line, 64)}"`);
             return;
           }
           if (matchesAbbrev(cmdTok, 'process', 2)) {
             const [subTok] = splitFirstWord(cmdRest);
             if (matchesAbbrev(subTok, 'launch', 1) || matchesAbbrev(subTok, 'attach', 1)) {
-              noteUnread(`lldb ${flagName} launches/attaches process via "${line.slice(0, 64)}"`);
+              noteUnread(`lldb ${flagName} launches/attaches process via "${firstChars(line, 64)}"`);
               return;
             }
           }
@@ -716,7 +717,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             || matchesAbbrev(cmdTok, 'frame', 2)
             || matchesAbbrev(cmdTok, 'disassemble', 3);
           if (!isBenignLldbQuery) {
-            noteUnread(`lldb ${flagName} executes unverified debugger command "${line.slice(0, 64)}"`);
+            noteUnread(`lldb ${flagName} executes unverified debugger command "${firstChars(line, 64)}"`);
           }
         }
       };

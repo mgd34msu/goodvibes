@@ -24,6 +24,7 @@ import {
   loadProgramSetups,
   nameOfProgram,
   newIdempotencyKey,
+  parseContractCriteria,
   readUpdate,
   versionLine,
   withNewestVersion,
@@ -881,7 +882,8 @@ export async function handleDaemonManagementCommand(input: {
       }
       await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
       const proj = await projectToStartIn(client, cwd);
-      const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal: parsed.subArgs.slice(2).join(' ') });
+      const goal = parsed.subArgs.slice(2).join(' ');
+      const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal, criteria: parseContractCriteria(goal) });
       out(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }

@@ -10,6 +10,7 @@ import {
   lookForUpdate,
   nameOfProgram,
   newIdempotencyKey,
+  parseContractCriteria,
   readWholeList,
   searchChats,
   sendToChannel,
@@ -985,6 +986,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             projectId: ctx.projectId,
             title,
             goal,
+            criteria: parseContractCriteria(goal),
           });
           ctx.write(`The work contract "${sanitizeDisplayText(created.title)}" is saved (${sanitizeDisplayText(created.id)}).\n`);
           return;

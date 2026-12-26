@@ -521,12 +521,11 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       env: { OPENAI_API_KEY: 'test-key-posture' },
       fetchImpl: async () =>
         Response.json({
-          id: 'chatcmpl-test',
-          object: 'chat.completion',
-          created: Math.floor(Date.now() / 1000),
+          object: 'response',
+          status: 'completed',
           model: 'gpt-4.1',
-          choices: [{ index: 0, message: { role: 'assistant', content: 'ok-reply' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok-reply' }] }],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
         }),
     });
 

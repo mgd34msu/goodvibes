@@ -157,12 +157,12 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
   const previewRoutes = createPreviewRouteHandlers(daemon, state);
   const webhookRoutes = createWebhookRouteHandlers(daemon);
 
-  const serveWebDistStatic = (
+  const serveWebDistStatic = async (
     req: Request,
     httpCtx: HttpRequestContext,
     url: URL,
     isRelayedContext: boolean,
-  ): Response | null => {
+  ): Promise<Response | null> => {
     if (!options.webDistDir || !existsSync(options.webDistDir)) {
       return null;
     }
@@ -224,7 +224,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (resolvedCandidate !== null && resolvedCandidate !== distRoot && !resolvedCandidate.startsWith(`${distRoot}${sep}`)) {
       return new Response('Forbidden', { status: 403 });
     }
-    const tryServeLocalBootstrapHtml = (filePath: string): Response | null => {
+    const tryServeLocalBootstrapHtml = async (filePath: string): Promise<Response | null> => {
       if (req.method !== 'GET') return null;
       // Never inject owner loopback auto-login metadata on explicit guest share-link navigations.
       if (url.searchParams.has('share') || url.pathname === '/share' || url.pathname.startsWith('/share/')) {
@@ -240,7 +240,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
         : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
       // An open page asks again after a restart, to sign in without being loaded anew.
-      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext)) {
+      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !await canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext)) {
         return null;
       }
       const html = injectLocalBootstrapMeta(readFileSync(filePath, 'utf8'), state.localSessionBootstrapToken);
@@ -276,7 +276,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const isFramePage = rel === 'frame.htm';
         const noCacheShell = isServiceWorker || rel === 'index.html' || isManifest || isFramePage;
         if (rel === 'index.html') {
-          const bootstrapped = tryServeLocalBootstrapHtml(realCandidate);
+          const bootstrapped = await tryServeLocalBootstrapHtml(realCandidate);
           if (bootstrapped) return bootstrapped;
         }
         const file = Bun.file(realCandidate);
@@ -331,7 +331,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         if (classified !== 'enoent') return new Response('Not Found', { status: 404 });
       }
       if (realFallback && isFallbackFile) {
-        const bootstrapped = tryServeLocalBootstrapHtml(realFallback);
+        const bootstrapped = await tryServeLocalBootstrapHtml(realFallback);
         if (bootstrapped) return bootstrapped;
         const fallbackFile = Bun.file(realFallback);
         return new Response(req.method === 'HEAD' ? null : fallbackFile, {
@@ -657,11 +657,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     ) {
       return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
     }
-    const staticResp = serveWebDistStatic(req, httpCtx, url, isRelayedContext);
-    if (staticResp) {
-      return staticResp;
-    }
-    return new Response('Not Found', { status: 404 });
+    return serveWebDistStatic(req, httpCtx, url, isRelayedContext)
+      .then((page) => page ?? new Response('Not Found', { status: 404 }));
   };
 
   const createBunServer = (): ReturnType<typeof Bun.serve<WsData>> =>

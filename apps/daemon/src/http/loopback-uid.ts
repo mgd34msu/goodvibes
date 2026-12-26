@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { isHeldByUser, ownLoopbackPeerSockets } from '@goodvibes/sandbox';
+import { isUsersConnection, ownLoopbackPeerSockets } from '@goodvibes/sandbox';
 import {
   FORWARDING_HEADERS,
   hasRelayedHeader,
@@ -50,16 +50,17 @@ export function isOwnPageFetch(headers: Headers): boolean {
  * Whether this request may sign in as the user without a code or a key: it comes from a browser that the user started on this
  * computer, not from another account or from anything the service started. The last look goes through all processes, so it comes last.
  */
-export function canUseLocalSessionBootstrap(
+export async function canUseLocalSessionBootstrap(
   { host, sink, pty, options }: Pick<DaemonContext, 'host' | 'sink' | 'pty' | 'options'>,
   req: Request,
-  httpCtx: HttpRequestContext,
+  { remoteAddress, remotePort, boundPort }: HttpRequestContext,
   isRelayed: boolean,
-): boolean {
+): Promise<boolean> {
   const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
   if (
     !isLoopbackHostName(host)
-    || !isLoopbackAddress(httpCtx.remoteAddress)
+    || !isLoopbackAddress(remoteAddress)
+    || remotePort === undefined
     || hasForwardingHeader
     || isRelayed
     || hasRelayedHeader(req.headers)
@@ -69,6 +70,6 @@ export function canUseLocalSessionBootstrap(
   if (sink.getSetting<boolean>('daemon.localSessionAutoLogin', true) === false) {
     return false;
   }
-  const sockets = ownLoopbackPeerSockets(httpCtx.remoteAddress, httpCtx.remotePort, httpCtx.boundPort);
-  return sockets.length > 0 && (options.ownRequestsAreUsers === true || isHeldByUser(sockets, { terminals: pty.usersTerminals() }));
+  if (options.ownRequestsAreUsers === true) return ownLoopbackPeerSockets(remoteAddress, remotePort, boundPort).length > 0;
+  return isUsersConnection({ remoteAddress, remotePort, boundPort, terminals: pty.usersTerminals() });
 }

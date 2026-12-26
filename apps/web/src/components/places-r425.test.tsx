@@ -475,8 +475,8 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
       expect(slackInput?.value).toBe('U_OWNER');
       expect(discordInput?.value).toBe('D_OWNER');
 
-      // The accounts are saved on the channel, so Start Socket on Slack sends only the channel
-      const startSocketBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Start Socket'));
+      // The accounts are saved on the channel, so "Start listening" at Slack sends only the channel
+      const startSocketBtn = rootEl.querySelectorAll('button').filter((b) => b.textContent.includes('Start listening'))[1];
       expect(startSocketBtn).toBeDefined();
       await act(async () => {
         startSocketBtn!.click();

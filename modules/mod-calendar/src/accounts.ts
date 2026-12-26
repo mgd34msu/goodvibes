@@ -251,7 +251,9 @@ function feedVersion(resp: Response, pieces: readonly string[]): string {
 function ifFeedChanged(version: string | undefined): Record<string, string> {
   const known = headerText(version);
   if (!known) return {};
-  if (!known.startsWith(OWN_FEED_VERSION)) return { 'if-none-match': known };
+  // Apache names a compressed answer "…-gzip", but knows only the version without that when it is asked again.
+  const plain = known.replace(/-gzip"$/, '"');
+  if (!known.startsWith(OWN_FEED_VERSION)) return { 'if-none-match': plain === known ? known : `${known}, ${plain}` };
   const time = known.slice(known.indexOf(' ') + 1);
   return known.includes(' ') ? { 'if-modified-since': time } : {};
 }
@@ -833,6 +835,7 @@ export class CalendarAccountRegistry {
         ...(init.headers ? { headers: init.headers } : {}),
         ...(init.body !== undefined ? { body: init.body } : {}),
         ...(init.signal ? { signal: init.signal } : {}),
+        isPacked: true,
       });
       // 304 says that a feed has not changed.
       if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {

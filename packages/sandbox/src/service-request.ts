@@ -19,7 +19,7 @@ export function requestFromService(service: string, url: URL, { addresses, fetch
   return requestUntilSilent(
     service,
     (signal) => (fetchImpl === fetch
-      ? pinnedHttpRequestAnyAddress(url, addresses, { ...request, signal })
+      ? pinnedHttpRequestAnyAddress(url, addresses, { ...request, signal, isPacked: true })
       : fetchImpl(url.toString(), { ...request, signal, redirect: 'error' })),
     stop,
   );

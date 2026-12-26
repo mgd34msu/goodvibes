@@ -37,9 +37,11 @@ export function ReadingLine({ reading, what, onLoad }: {
       : <div className="gv-muted" role="status" style={LINE}>Loading…</div>;
   }
   if (reading.problem !== undefined) {
+    // The form for a missing sign-in names its fields in plain words, so the name the key is stored under says nothing here.
+    const problem = reading.code === 'SIGN_IN_NEEDED' ? reading.problem.replace(/ \([A-Z][A-Z0-9_]+\)/, '') : reading.problem;
     return (
       <div className="gv-row-wrap" role="alert" style={WARNING}>
-        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{whyNotDone(`${what} could not be loaded`, reading.problem)}</span>
+        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{whyNotDone(`${what} could not be loaded`, problem)}</span>
         {onLoad && !reading.isRefused && <button type="button" className="gv-btn" onClick={() => onLoad()}>Try again</button>}
       </div>
     );

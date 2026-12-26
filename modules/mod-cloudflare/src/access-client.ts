@@ -86,7 +86,7 @@ export function withCloudflareAccess(
   protectedHostname: string,
   credentials: CloudflareAccessCredentials,
 ): CloudflareFetchLike {
-  const host = assertValidHostname(protectedHostname, 'protectedHostname');
+  const host = assertValidHostname(protectedHostname);
   const clientId = cleanString(credentials.clientId);
   const clientSecret = cleanString(credentials.clientSecret);
   if (!clientId || !clientSecret) {
@@ -222,7 +222,7 @@ function validatePolicyRule(rule: CloudflareAccessPolicyRule, contextLabel: stri
     return { email: { email } };
   }
   if (rule.email_domain !== undefined) {
-    const domain = assertValidHostname(rule.email_domain.domain, `Access policy email_domain (${contextLabel})`);
+    const domain = assertValidHostname(rule.email_domain.domain);
     return { email_domain: { domain } };
   }
   if (rule.service_token !== undefined) {
@@ -310,23 +310,13 @@ export function validateAccessPolicyInput(input: CloudflareAccessPolicyInput): C
   };
 }
 
-function withAllowedEmail(
+const withAllowedEmails = (
   include: readonly CloudflareAccessPolicyRule[],
-  rawEmail: string,
-): readonly CloudflareAccessPolicyRule[] {
-  const wanted = validatePolicyRule({ email: { email: rawEmail } }, 'include');
-  const rules = include.filter((r) => r.everyone === undefined);
-  if (rules.some((r) => cleanString(r.email?.email).toLowerCase() === wanted.email?.email)) return rules;
-  const emails = rules.filter((r) => r.email !== undefined);
-  if (emails.length > 1) {
-    throw new CloudflareControlPlaneError(
-      `This policy names ${emails.length} email addresses, so it isn't clear which one to replace. Nothing was changed. Change it in the Cloudflare dashboard.`,
-      'CLOUDFLARE_ACCESS_POLICY_INVALID',
-      409,
-    );
-  }
-  return emails.length === 1 ? rules.map((r) => (r.email !== undefined ? wanted : r)) : [wanted, ...rules];
-}
+  emails: readonly string[],
+): readonly CloudflareAccessPolicyRule[] => [
+  ...emails.map((email) => validatePolicyRule({ email: { email } }, 'include')),
+  ...include.filter((r) => r.email === undefined && r.everyone === undefined),
+];
 
 /** A policy as it was read, to be sent back. */
 function policyInputOf(record: CloudflareAccessPolicyRecord): CloudflareAccessPolicyInput {
@@ -358,7 +348,7 @@ export function applyAccessPolicyChanges(
     ...(changes.name !== undefined ? { name: checked.name } : {}),
     ...(changes.decision !== undefined ? { decision: checked.decision } : {}),
     ...(changes.precedence !== undefined ? { precedence: checked.precedence } : {}),
-    include: changes.allowedEmail !== undefined ? withAllowedEmail(include, changes.allowedEmail) : include,
+    include: changes.allowedEmails !== undefined ? withAllowedEmails(include, changes.allowedEmails) : include,
     ...(changes.exclude !== undefined ? { exclude: checked.exclude ?? [] } : {}),
     ...(changes.require !== undefined ? { require: checked.require ?? [] } : {}),
     ...(checked.sessionDuration ? { sessionDuration: checked.sessionDuration } : {}),
@@ -459,7 +449,7 @@ export class CloudflareAccessManager {
     readonly previousApp?: CloudflareAccessAppRecord | undefined;
     readonly previousPolicies?: CloudflareAccessPoliciesBefore | undefined;
   }> {
-    const domain = assertValidHostname(input.domain, 'Access application domain');
+    const domain = assertValidHostname(input.domain);
     const appName = cleanString(input.appName) || ACCESS_APP_NAME;
     const validatedPolicies = (input.policies ?? []).map((p) => validateAccessPolicyInput(p));
     const seenPolicyNames = new Set<string>();

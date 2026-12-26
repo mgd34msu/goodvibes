@@ -820,6 +820,7 @@ export function createPaymentsModule(
         windowId: win.id,
         forAgent: `The order for ${nameOrder(win)} (${win.summary}) was sent, but GoodVibes ended before the shop answered. ${openOrderSteps(win)}`,
         forUser: `GoodVibes ended after the order for ${nameOrder(win)} was sent and before the shop answered, so it isn't known yet whether the shop took it.`,
+        noteTold: () => w.noteCutOffTold(win),
       })));
       unregisterStoredSecrets = redactor.registerStoredSecretProvider(() =>
         cardStore.collectRedactionValues(s.listProfiles().map((p) => p.id)),

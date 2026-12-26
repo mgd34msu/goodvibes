@@ -58,8 +58,8 @@ export function KnowledgeEntry({ client, isConnected, id, changes, onOpen }: {
             <button key={i} type="button" className="gv-nav-item" onClick={() => onOpen(link.nodeId)}>
               <span>
                 {link.direction === 'outgoing'
-                  ? <><span className="gv-muted">{link.relation}</span> {link.title}</>
-                  : <>{link.title} <span className="gv-muted">{link.relation} this</span></>}
+                  ? <><span className="gv-muted">{link.relation.replaceAll('_', ' ')}</span> {link.title}</>
+                  : <>{link.title} <span className="gv-muted">{link.relation.replaceAll('_', ' ')} this</span></>}
               </span>
             </button>
           ))}

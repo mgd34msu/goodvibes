@@ -49,11 +49,7 @@ import {
   claimModuleStorageNamespace,
   createModuleStorageOwnershipRegistry,
 } from './module-storage-namespace.ts';
-import {
-  buildDeltaAckEnvelope,
-  ClientLiveDeltaTracker,
-  deltaKindFromEventType,
-} from './delta-coalescer.ts';
+import { ClientLiveDeltaTracker } from './delta-coalescer.ts';
 import { RpcLatencyTracker, type RpcLatencySnapshot } from './rpc-latency.ts';
 import { lengthOf, WebSocketMessageAssembler } from './ws-transport.ts';
 
@@ -1116,7 +1112,6 @@ export class KernelWsHub {
   private readonly lightFrameCache = new WeakMap<EventEnvelope, string | null>();
   private readonly unsubSink: () => void;
   private readonly unsubLiveDelta: () => void;
-  private lastAck: { readonly of: EventEnvelope; readonly ack: EventEnvelope | null } | undefined;
   private memoHits = 0;
   private memoMisses = 0;
   private broadcastDeliveries = 0;
@@ -1143,30 +1138,11 @@ export class KernelWsHub {
     return !client.domainFilter || client.domainFilter.has(getEventDomain(envelope.event));
   }
 
-  /** Gives a client an event that it wants. Of a piece of a reply it has got already, it only hears that it is stored now. */
+  /** Gives a client an event that it wants. */
   private giveEvent(client: ClientSubState, envelope: EventEnvelope): void {
     if (!this.wants(client, envelope)) return;
-    const { liveDeltas } = client;
-    const ev = envelope.event;
-    if (ev.type === 'turn.started') liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
-    if ((ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') && ev.offset !== undefined) {
-      const piece = [ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKindFromEventType(ev.type), ev.offset, ev.delta.length] as const;
-      const ack = envelope.seq > 0 && liveDeltas.coversRange(...piece) ? this.ackOf(envelope) : null;
-      if (this.deliverEvent(client, ack ?? envelope) && !ack) liveDeltas.recordRange(...piece);
-      return;
-    }
-    this.deliverEvent(client, envelope);
-    if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
-      liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
-    } else if (ev.type === 'session.deleted' || ev.type === 'session.rewound') {
-      liveDeltas.clearSession(ev.sessionId);
-    }
-  }
-
-  /** One for all clients, so that it is made into a text only once. */
-  private ackOf(envelope: EventEnvelope): EventEnvelope | null {
-    if (this.lastAck?.of !== envelope) this.lastAck = { of: envelope, ack: buildDeltaAckEnvelope(envelope) };
-    return this.lastAck.ack;
+    const sent = client.liveDeltas.inPlaceOf(envelope);
+    if (sent && this.deliverEvent(client, sent)) client.liveDeltas.given(envelope);
   }
 
   /**

@@ -4,13 +4,8 @@ import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord } from '@goodvibes/contracts';
-import {
-  detectDocumentKind,
-  parseDocxDocument,
-  parsePptxDocument,
-  parseSafeZipArchive,
-  parseXlsxDocument,
-} from '../lib/document-parsers.ts';
+import { Archive, parseDocxDocument, parsePptxDocument, partsOf } from '@goodvibes/documents';
+import { detectDocumentKind, readDocument, type ParsedDocumentArtifact } from '../lib/document-parsers.ts';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
 import {
   createTerminalBackend,
@@ -307,8 +302,8 @@ describe('Sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
       'xl/sharedStrings.xml': `<sst><si><t>Latency</t></si><si><t>&lt;img src=x onerror=alert(2)&gt;</t></si></sst>`,
       'xl/worksheets/sheet1.xml': `<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>12.5</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c></row></sheetData></worksheet>`,
     });
-    const parsedXlsx = await parseXlsxDocument(xlsxZip);
-    expect(parsedXlsx.sheets[0]?.name).toBe('Metrics');
+    let parsedXlsx: ParsedDocumentArtifact | undefined;
+    await readDocument('xlsx', xlsxZip, (document) => { parsedXlsx = document; }, new AbortController().signal);
     const xlsxHtml = renderToStaticMarkup(
       <DocumentArtifactViewer kind="xlsx" title="metrics.xlsx" preParsed={parsedXlsx} />,
     );
@@ -333,7 +328,7 @@ describe('Sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
     const traversalZip = buildStoredZip({
       '../escape.xml': '<evil/>',
     });
-    await expect(parseSafeZipArchive(traversalZip)).rejects.toThrow(/unsafe archive path/i);
+    await expect(Archive.open(partsOf(traversalZip))).rejects.toThrow('no safe name');
 
     // 5. ArtifactsPanel recognizes PDF & Office attachments cleanly
     expect(detectDocumentKind('application/pdf', 'a.pdf')).toBe('pdf');

@@ -1,5 +1,5 @@
 import { openEscapeIn, stripAnsiSequences } from './ansi.ts';
-import { HIDDEN, Identity, type Breaks } from './identity.ts';
+import { endToKeep, HIDDEN, Identity, type Breaks } from './identity.ts';
 import type { ExportRedactionContext } from './index.ts';
 import { applySpans, placeAfterSpans } from './spans.ts';
 
@@ -20,7 +20,7 @@ export class TextCleaner {
   private held = '';
   /** The beginning of an escape sequence, after that. */
   private escape = '';
-  /** What stands in front of both: the character given out last. */
+  /** What stands in front of both: the end of what was given out, as much as counts for what comes next. */
   private before = '';
   private hides = false;
   private givenChars = 0;
@@ -99,8 +99,8 @@ export class TextCleaner {
     // Whether the last word is hidden may be decided by what follows it.
     const spans = identity.find(text, from, breaks).filter((span) => span.end <= end);
     if (spans.length > 0) this.hides = true;
-    const isWordOver = breaks.has(end) || spans.at(-1)?.end === end;
-    this.before = isWordOver ? HIDDEN : text.slice(end - (endsInHalf(text.slice(0, end - 1)) ? 2 : 1), end);
+    const lastHidden = spans.at(-1);
+    this.before = endToKeep(text, end, lastHidden ? new Set([...breaks, lastHidden.end]) : breaks);
     const out = applySpans(text.slice(0, end), spans).slice(from);
     if (this.openPlaces.length > 0) {
       const passed = end - from;

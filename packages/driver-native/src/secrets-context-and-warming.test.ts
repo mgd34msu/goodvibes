@@ -49,7 +49,7 @@ describe('NativeAgentDriver async op:// secrets, message IDs, empty tierModels g
       const headers = new Headers(init?.headers);
       const key = headers.get('x-api-key') ?? headers.get('authorization') ?? '';
       seenApiKeys.push(key);
-      if (url.endsWith('/models')) {
+      if (url.includes('/models')) {
         return Response.json({ data: [{ id: 'claude-sonnet-4-6' }] }, { status: 200 });
       }
       return sseAnthropicText('hello from op-resolved key');

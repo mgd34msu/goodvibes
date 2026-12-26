@@ -1275,8 +1275,8 @@ export class MemoryStore {
         seenPairs.add(pairKey(primary.id, secondary.id));
         const isExact = primary.content.trim().toLowerCase() === secondary.content.trim().toLowerCase();
         const summary = isExact
-          ? `Exact duplicate of "${primary.title}" (${primary.id} vs ${secondary.id})`
-          : `Divergent entries sharing title "${primary.title}" (${primary.id} vs ${secondary.id})`;
+          ? `"${primary.title}" is there twice, word for word`
+          : `Two memories are called "${primary.title}" and say different things`;
         proposals.push({
           id: `prop_${randomUUID().slice(0, 10)}`,
           kind: isExact ? 'duplicate' : 'contradiction',
@@ -1306,7 +1306,7 @@ export class MemoryStore {
           status: 'pending',
           primaryId: primary.id,
           secondaryId: secondary.id,
-          summary: `Exact duplicate content across "${primary.title}" and "${secondary.title}" (${primary.id} vs ${secondary.id})`,
+          summary: `"${primary.title}" and "${secondary.title}" say the same, word for word`,
           createdAt: now,
         });
       }
@@ -1320,8 +1320,8 @@ export class MemoryStore {
         status: 'pending',
         primaryId: item.id,
         summary: item.isUnused
-          ? `Unreferenced memory "${item.title}" (0/${item.assessedCount} assessed turns)`
-          : `Stale memory "${item.title}" (>90 days since last update)`,
+          ? `"${item.title}" was given to the model in ${item.assessedCount} replies and used in none`
+          : `"${item.title}" has not changed for more than 90 days`,
         createdAt: now,
       });
     }
@@ -1417,7 +1417,7 @@ export class MemoryStore {
           status: 'pending',
           primaryId: primary.id,
           secondaryId: secondary.id,
-          summary: `Semantic overlap (${keep}): "${item.title}" vs "${other.title}"`,
+          summary: `"${item.title}" and "${other.title}" mean the same`,
           createdAt: now,
         });
       }

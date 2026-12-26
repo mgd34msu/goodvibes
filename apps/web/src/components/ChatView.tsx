@@ -2383,7 +2383,7 @@ export function ChatView(props: {
               )}
               {lastUsage && (
                 <span className="gv-pill" title={`Tokens and cost of the last reply${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
-                  {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
+                  {lastUsage.inputTokens.toLocaleString()} in, {lastUsage.outputTokens.toLocaleString()} out
                   {lastUsage.costUsd !== undefined ? ` · ${costText(lastUsage)}` : ''}
                 </span>
               )}

@@ -238,7 +238,7 @@ describe('mod-cloudflare regressions', () => {
       expect(st.tunnelId).toBe('tun_cf3');
       expect(st.detail).not.toContain(rawSecret);
 
-      // Case 2: launch() throws AFTER creating token file (Security invariant violated when binary path leaks token)
+      // Case 2: launch() throws AFTER creating token file (the path of the binary holds the token)
       //         -> start() cleans up token file, sets redacted failed status, and rethrows redacted error
       const tokenFolder = mkdtempSync(join(tmpdir(), 'gv-cf3-tok-'));
       try {
@@ -255,7 +255,7 @@ describe('mod-cloudflare regressions', () => {
           secErr = err as Error;
         }
         expect(secErr).not.toBeNull();
-        expect(secErr!.message).toContain('Security invariant violated');
+        expect(secErr!.message).toContain('would stand in the command');
         expect(secErr!.message).not.toContain(rawSecret);
         expect(connectorSecViolation.status().state).toBe('failed');
         expect(connectorSecViolation.status().tunnelId).toBe('tun_sec');

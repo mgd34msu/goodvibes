@@ -15,6 +15,7 @@ import {
   type GoodVibesClient,
   type KeptOfChat,
   type MailOnServer,
+  type ModelLists,
 } from '@goodvibes/client-runtime';
 import type { TypedHost } from '@goodvibes/client-runtime/hosts';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
@@ -248,7 +249,8 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       refreshing: boolean;
       statusNotice?: string | undefined;
-      fetchedAt?: number | null | undefined;
+      /** Where the models are from, and which lists are missing. */
+      lists: ModelLists;
       loadTicket: number;
     }
   | {
@@ -671,9 +673,8 @@ export interface RpcModelCatalogItem {
   } | undefined;
 }
 
-export interface RpcModelCatalogResponse {
+export interface RpcModelCatalogResponse extends ModelLists {
   readonly models: readonly RpcModelCatalogItem[];
-  readonly fetchedAt?: number | null | undefined;
   readonly stale?: boolean | undefined;
   readonly refreshedProviders?: number | undefined;
   readonly modelsDevStatus?: string | undefined;
@@ -959,6 +960,10 @@ export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): 
   }
   return readFileSync(targetReal, 'utf8');
 }
+
+/** What an answer says of the lists, without the models themselves. */
+export const modelListsOf = (answer: ModelLists | null): ModelLists =>
+  ({ fetchedAt: answer?.fetchedAt, reports: answer?.reports, modelsDevProblem: answer?.modelsDevProblem });
 
 export function mapRpcModelToEntry(m: RpcModelCatalogItem, curModel: string | undefined): ModelCatalogEntry {
   return {

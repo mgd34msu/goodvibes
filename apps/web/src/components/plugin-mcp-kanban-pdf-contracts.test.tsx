@@ -648,7 +648,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     expect(notices.some((n) => n.tone === 'error' && n.msg.includes('Missing goodvibes-bundle.json'))).toBe(true);
 
     const catUrlIn = rootEl.querySelector('input[aria-label="Address of the catalog"]')!;
-    const fpIn = rootEl.querySelector('input[placeholder="Trusted key fingerprints"]')!;
+    const fpIn = rootEl.querySelector('input[aria-label="Fingerprints of the keys you trust (optional)"]')!;
     await act(async () => {
       changeInput(catUrlIn, 'https://catalog.example.test/v2.json');
       changeInput(fpIn, 'f'.repeat(64));

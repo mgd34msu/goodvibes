@@ -407,6 +407,7 @@ describe('mod-payments', () => {
     });
     const sweep = mgr.runRecoverySweep(w2.expiresAt + 1000);
     expect(sweep.cutOffOrders.map(({ id }) => id)).toEqual([w1.id]);
+    mgr.noteCutOffTold(sweep.cutOffOrders[0]!);
     expect(sweep.expiredCount).toBe(1);
     expect(mgr.getWindow(w1.id)?.state).toBe('submitted');
     expect(mgr.getWindow(w2.id)?.state).toBe('expired');

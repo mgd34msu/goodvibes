@@ -59,7 +59,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
         readonly heading?: string;
       }> = [
         { nav: 'Work', heading: 'Work' },
-        { nav: 'Places', heading: 'Places, Automation & Infrastructure' },
+        { nav: 'Places', heading: 'Places' },
         { nav: 'Library', heading: 'Library' },
         { nav: 'Personal', heading: 'Personal' },
         { nav: 'Chat' },
@@ -78,8 +78,8 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       // 1b. Verify Phase 5 PlacesView Channels (all 7 kinds) & zero phantom relay.goodvibes.dev
       await openDestination(page, 'Places');
       await page.getByRole('button', { name: 'Channels', exact: true }).click();
-      const enableChannelsBtn = page.getByRole('button', { name: 'Enable mod-channels', exact: true });
-      const kindSelect = page.getByLabel('Channel kind');
+      const enableChannelsBtn = page.getByRole('button', { name: 'Switch on', exact: true });
+      const kindSelect = page.locator('form', { hasText: 'Add a Channel' }).locator('select').first();
       await expect(enableChannelsBtn.or(kindSelect)).toBeVisible();
       if (await enableChannelsBtn.isVisible()) {
         await enableChannelsBtn.click();
@@ -88,7 +88,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       await expect(kindSelect).toContainText('WhatsApp');
       await expect(kindSelect).toContainText('ntfy');
       await expect(kindSelect).toContainText('Home Assistant');
-      await page.getByRole('button', { name: 'Remote & Pairing', exact: true }).click();
+      await page.getByRole('button', { name: 'Remote Access', exact: true }).click();
       await expect(page.locator('body')).not.toContainText('relay.goodvibes.dev');
       await openDestination(page, 'Chat');
 

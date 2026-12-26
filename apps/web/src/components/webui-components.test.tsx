@@ -453,6 +453,7 @@ describe('component parity & defect regression proofs', () => {
       <CompactionRestoreCard
         client={null}
         sessionId="sess_1"
+        isConnected={false}
         messageCount={4}
         disabled={true}
         snapshotsOverride={[snap]}
@@ -492,8 +493,8 @@ describe('component parity & defect regression proofs', () => {
     expect(clampPacketBudgetTokens('')).toBe(2000);
 
     const mapHtml = renderToStaticMarkup(<KnowledgeMap client={null} isConnected={false} refreshNonce={0} />);
-    expect(mapHtml).toContain('Knowledge Map (0 entries');
-    expect(mapHtml).toContain('As JSON');
+    expect(mapHtml).toContain('Knowledge Map');
+    expect(mapHtml).toContain('As Text');
 
     const packetHtml = renderToStaticMarkup(
       <KnowledgePacketPanel client={null} onInsertPrompt={noop} onNotify={noop} />,

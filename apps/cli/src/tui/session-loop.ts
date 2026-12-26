@@ -8,6 +8,7 @@ import {
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
+  providersWithoutList,
   whyNotDone,
   whyNotLoaded,
 } from '@goodvibes/client-runtime';
@@ -189,6 +190,7 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
+  modelListsOf,
   noteAsked,
   openQuestionCard,
   readSafeSavedBookmarkFile,
@@ -209,12 +211,18 @@ import {
 import { openSearchedRow } from './closed-matches.ts';
 import { UnmarkedPastes } from './unmarked-pastes.ts';
 import { loadContextUse } from './context-use.ts';
+import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
+import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
+import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
+import { openProposalScreen } from './proposal-screen.ts';
+import { openRemoteScreen } from './remote-screen.ts';
+import { openSpeechScreen } from './speech-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen, refreshUsage } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
@@ -757,13 +765,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         const curModel = getActiveSession(tui).model;
         if (res && Array.isArray(res.models) && res.models.length > 0) {
           wm.models = res.models.map((m) => mapRpcModelToEntry(m, curModel));
-          wm.fetchedAt = res.fetchedAt ?? Date.now();
+          wm.lists = modelListsOf(res);
           clampModelWorkspaceSelection(wm);
           if (force) {
             const asked = res.refreshedProviders ?? 0;
             const isCatalogNew = res.modelsDevStatus === 'fetched' || res.modelsDevStatus === 'not-modified';
             const from = [asked > 0 ? `${asked} provider${asked === 1 ? '' : 's'}` : '', isCatalogNew ? 'models.dev' : ''].filter(Boolean);
-            wm.statusNotice = doneNotice(`${wm.models.length.toLocaleString()} models${from.length > 0 ? `, read again from ${from.join(' and ')}` : ''}`);
+            const count = `${wm.models.length.toLocaleString()} models`;
+            const without = providersWithoutList(res).map((id) => wm.providerNames[id] ?? id);
+            wm.statusNotice = from.length === 0
+              ? failedNotice(`${count}, but no list could be read again`)
+              : doneNotice(`${count}, read again from ${from.join(' and ')}${without.length > 0 ? `. No list came from ${without.join(', ')}` : ''}`);
           }
           return;
         }
@@ -772,7 +784,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         if (fallback.models.length > 0) {
           wm.models = fallback.models;
-          wm.fetchedAt = Date.now();
+          wm.lists = { fetchedAt: Date.now() };
           clampModelWorkspaceSelection(wm);
         }
         if (force) {
@@ -788,7 +800,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
           if (fallback.models.length > 0) {
             wm.models = fallback.models;
-            wm.fetchedAt = Date.now();
+            wm.lists = { fetchedAt: Date.now() };
             clampModelWorkspaceSelection(wm);
           }
           wm.statusNotice = fallback.discoveredCount > 0
@@ -882,7 +894,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return [...own, ...entries, ...knownProgramAccounts(tui)];
   };
 
-  /** An open list of models or providers follows the plugins that come up, change and go. */
+  /** An open list of models or providers follows the plugins that come up, change and go, and the lists of the providers. */
   const refreshOpenModelList = async (): Promise<void> => {
     const { hostGen, activeWorkspaceModal: wm } = tui;
     if (wm?.kind !== 'model' && wm?.kind !== 'providers') return;
@@ -893,6 +905,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (isPast() || !res?.models?.length) return;
       const curModel = getActiveSession(tui).model;
       wm.models = res.models.map((m) => mapRpcModelToEntry(m, curModel));
+      wm.lists = modelListsOf(res);
       clampModelWorkspaceSelection(wm);
     } else {
       const providers = await loadProvidersForModal();
@@ -1087,6 +1100,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'browser',
     'ssh',
     'cluster',
+    'forges',
+    'board',
+    'proposals',
+    'remote',
+    'linked',
+    'speech',
     'work',
     'mail',
     'calendar',
@@ -1286,6 +1305,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'ssh') { openSshScreen(tui, actions); return; }
     if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
+    if (kind === 'forges') { openForgeScreen(tui, actions); return; }
+    if (kind === 'board') { openBoardScreen(tui, actions); return; }
+    if (kind === 'proposals') { openProposalScreen(tui, actions); return; }
+    if (kind === 'remote') { openRemoteScreen(tui, actions); return; }
+    if (kind === 'linked') { openLinkedScreen(tui, actions); return; }
+    if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -1650,6 +1675,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           value: spokenLanguage ? speechLanguageName(spokenLanguage) : AUTOMATIC_LANGUAGE,
         },
         {
+          id: 'open:speech',
+          category: 'Automation',
+          label: 'Speech Services',
+          description: 'The keys of the services that write down what you say and read answers aloud, and the voice that reads.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
           id: 'toggle:devices',
           category: 'Automation',
           label: 'Paired Devices',
@@ -1820,7 +1853,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         groupBy: 'provider',
         selectedIndex: 0,
         refreshing: false,
-        fetchedAt: catRes?.fetchedAt ?? null,
+        lists: modelListsOf(catRes),
         loadTicket: ticket,
       };
       tui.activeWorkspaceModal = nextModelModal;
@@ -2534,6 +2567,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes (/diff)', category: 'Screen', detail: 'What was changed in the project and in this chat, with your remarks' },
       { id: '__modal:blocks', label: 'Copy, Save or Bookmark', category: 'Screen', detail: 'Any reply or piece of code of this chat' },
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
+      { id: '__modal:forges', label: 'Pull Requests and Issues', category: 'Screen', detail: 'At GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps: read, review and open them' },
+      { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
+      { id: '__modal:proposals', label: 'Proposed Skills', category: 'Screen', detail: 'What GoodVibes would like to remember as a skill: read it, take it or turn it down' },
       { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
@@ -2548,6 +2584,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },
       { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add or remove one' },
       { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
+      { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it with a code, or go through a relay' },
+      { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
+      { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What writes down speech and reads answers aloud: enter a key, choose the voice' },
       { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
       { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
@@ -2579,6 +2618,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:cluster') { await openWorkspaceModal('cluster'); return; }
+    if (picked.id === '__modal:remote') { await openWorkspaceModal('remote'); return; }
+    if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
+    if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
+    if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
+    if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
+    if (picked.id === '__modal:proposals') { await openWorkspaceModal('proposals'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
@@ -3146,6 +3191,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     followSessions(tui, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
+    else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);
       refreshUsage(tui, actions);

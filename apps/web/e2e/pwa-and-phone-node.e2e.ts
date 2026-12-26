@@ -99,23 +99,15 @@ test.describe('PWA manifest, Service Worker lifecycle, offline status, and Phone
       await page.evaluate(() => window.dispatchEvent(new Event('online')));
       await expect(page.locator('header.gv-topbar').getByLabel('Browser offline')).toHaveCount(0);
 
-      // 5. Navigate to Phone Node view and verify Mobile PWA capabilities card renders cleanly
+      // 5. Places says on its Phone page that the web app is installed on this device
       const sidebar = page.locator('aside.gv-sidebar');
       if (!(await sidebar.isVisible())) {
         await page.locator('button[title="Toggle sidebar (Ctrl+B)"]').click();
         await expect(sidebar).toBeVisible();
       }
       await page.locator('aside.gv-sidebar nav.gv-dest-nav').getByRole('button', { name: 'Places', exact: false }).click();
-      await page.getByRole('button', { name: /Phone Node/i }).click();
-      const enableRemoteBtn = page.getByRole('button', { name: /Enable mod-remote-access/i });
-      const pwaHeading = page.getByText('Mobile PWA & Phone Node Capabilities');
-      await expect(enableRemoteBtn.or(pwaHeading)).toBeVisible({ timeout: 10_000 });
-      if (await enableRemoteBtn.isVisible()) {
-        await enableRemoteBtn.click();
-      }
-      await expect(pwaHeading).toBeVisible({ timeout: 10_000 });
-      await expect(page.getByText('PWA Mode')).toBeVisible();
-      await expect(page.getByText('installed')).toBeVisible();
+      await page.getByRole('button', { name: 'Phone', exact: true }).click();
+      await expect(page.getByTestId('this-device').getByText('installed', { exact: true })).toBeVisible({ timeout: 10_000 });
 
       expect(consoleErrors).toEqual([]);
       expect(pageErrors).toEqual([]);

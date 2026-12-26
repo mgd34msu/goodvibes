@@ -75,12 +75,9 @@ export type LocalDiscoveryFetchLike = (input: string | URL | Request, init?: Req
 export interface DiscoverOpenAiModelsOptions {
   readonly apiKey?: string | undefined;
   readonly timeoutMs?: number | undefined;
-  readonly maxModels?: number | undefined;
   readonly fetchImpl?: LocalDiscoveryFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
-  /** Gets everything the server says of each model. */
-  readonly onEntry?: ((id: string, entry: Record<string, unknown>) => void) | undefined;
 }
 
 /** The name a server lists a model under. */
@@ -106,7 +103,6 @@ export async function discoverOpenAiModels(
   });
   const safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
   const timeoutMs = Math.max(250, Math.min(15_000, options.timeoutMs ?? 2_500));
-  const maxModels = Math.max(1, Math.min(1_000, options.maxModels ?? 250));
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Model discovery timed out')), timeoutMs);
@@ -167,17 +163,8 @@ export async function discoverOpenAiModels(
         : Array.isArray(record.models)
           ? record.models.map(listedName)
           : [];
-      const filtered = rawList.filter(Boolean).slice(0, maxModels);
-      if (filtered.length > 0) {
-        // llama.cpp says in one of its two lists what the other leaves out.
-        for (const list of options.onEntry ? [record.models, record.data] : []) {
-          for (const entry of Array.isArray(list) ? list : []) {
-            const name = listedName(entry);
-            if (filtered.includes(name)) options.onEntry?.(name, entry);
-          }
-        }
-        return filtered;
-      }
+      const filtered = rawList.filter(Boolean);
+      if (filtered.length > 0) return filtered;
     }
     return [];
   } catch {

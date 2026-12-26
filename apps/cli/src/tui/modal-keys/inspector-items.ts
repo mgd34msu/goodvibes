@@ -16,7 +16,7 @@ const NEW_SCHEDULE: ResourceInspectorItem = {
   id: 'new',
   isNew: true,
   label: 'New schedule…',
-  detailLines: ['Runs what you write once at a date and time, every so many minutes, hours or days, or by a cron line.'],
+  detailLines: ['Runs what you write once at a date and time, on days of the week, every so many minutes, hours or days, or by a cron line.'],
 };
 
 const NEW_HOOK: ResourceInspectorItem = {
@@ -26,7 +26,14 @@ const NEW_HOOK: ResourceInspectorItem = {
   detailLines: ['Runs by itself before or after a tool or a reply. It can warn, refuse or ask.'],
 };
 
-/** The last row of the other lists. Skills, workflows, channels and the computers of a cluster are not made here. */
+const NEW_CHANNEL: ResourceInspectorItem = {
+  id: 'new',
+  isNew: true,
+  label: 'New channel…',
+  detailLines: ['Lets you write to GoodVibes from Slack, Discord, Telegram and others, or lets GoodVibes write to you there.'],
+};
+
+/** The last row of the other lists. Skills and workflows are not made here. */
 function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
   const entry = NEW_ENTRIES[wm.resourceKind];
   return entry ? [{ id: 'new', isNew: true, label: entry.row, detailLines: [entry.about] }] : [];
@@ -66,6 +73,7 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   if (found) return [...found.items, ...newEntryRow(wm)];
   const filtered = filterInspectorItems(wm.items, wm.query);
   if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
+  if (wm.resourceKind === 'channels') return [...filtered, NEW_CHANNEL];
   if (wm.resourceKind === 'hooks') {
     const { runningHooks = [], hooksThatCannotRun = [], query } = wm;
     return [

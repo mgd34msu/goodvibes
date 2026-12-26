@@ -22,7 +22,7 @@ import {
   type ProjectRecord,
 } from '@goodvibes/contracts';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -110,6 +110,10 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
   const add = async (): Promise<void> => {
     const { id, command, url, project, key, keyHeader } = typed;
     const variables = variableChanges(typed.variables);
+    if (command.trim() && url.trim()) {
+      onNotify('A server has a command or an address, not both. Empty one of the two fields.', 'error');
+      return;
+    }
     if (!url.trim() && 'problem' in variables) {
       onNotify(variables.problem, 'error');
       return;
@@ -214,6 +218,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
       <div className="gv-card">
         <strong>MCP Servers{reading?.isShown ? ` (${servers.length})` : ''}</strong>
         <ReadingLine reading={reading} what="The MCP servers" onLoad={() => void readServers({ isByPerson: true })} />
+        {isRead(reading) && servers.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>None is added yet.</div>}
         {servers.map((server) => {
           const { id, changedTools, lastError } = server;
           const nextLine = mcpServerNextLine(server);

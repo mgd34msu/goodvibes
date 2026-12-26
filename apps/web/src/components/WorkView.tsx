@@ -409,7 +409,7 @@ export function WorkView(props: {
       {subTab === 'contracts' && (
         <div className="gv-dest-stack">
         <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-          <EcosystemOpsPanel client={client} state={state} activeProjectId={projectId} initialSection="kanban" isBoardOff={!contractsEnabled} onNotify={onNotify} />
+          <EcosystemOpsPanel client={client} state={state} activeProjectId={projectId} isBoardOff={!contractsEnabled} onNotify={onNotify} />
         </Suspense>
         {!contractsEnabled ? (
           <div className="gv-card">

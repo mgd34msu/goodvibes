@@ -59,7 +59,7 @@ export function PhonePushKeys({ client, call, isConnected, devices, onNotify }: 
   });
   const saveGoogle = (): Promise<boolean> => act(async () => {
     const emptied = emptiedSince();
-    await call('remote.push.configureFcm',{ serviceAccountJson: typedSecret(googleKey) });
+    await call('remote.push.configureFcm', { serviceAccountJson: typedSecret(googleKey) });
     setGoogleKey(emptied(googleKey));
     void readStored({ isChanged: true });
     return 'The key for Google is saved.';

@@ -639,7 +639,7 @@ export async function provisionOperation(
               steps.push({
                 name: 'zero-trust-access-app-revert',
                 status: 'warning',
-                message: `The new sign-in (Access application ${createdApp.appId}) stays until you switch this off and delete everything, because it could not be deleted:${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+                message: `The new sign-in (Access application ${createdApp.appId}) stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
                 resourceId: createdApp.appId,
               });
             }
@@ -703,7 +703,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-access-service-token-revert',
             status: 'warning',
-            message: `The new service token ${createdSt.tokenId} stays until you switch this off and delete everything, because it could not be deleted:${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+            message: `The new service token ${createdSt.tokenId} stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
             resourceId: createdSt.tokenId,
           });
         }
@@ -740,7 +740,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-tunnel-revert',
             status: 'warning',
-            message: `The new tunnel ${tunnelOutcome.id} stays until you switch this off and delete everything, because it could not be deleted:${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+            message: `The new tunnel ${tunnelOutcome.id} stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
             resourceId: tunnelOutcome.id,
           });
         }
@@ -1343,7 +1343,7 @@ export async function provisionOperation(
               steps.push({
                 name: 'dns-previous-daemon-cname-retired',
                 status: 'warning',
-                message: `The earlier DNS record ${prevRec.name} stays until you switch this off and delete everything, because it could not be deleted:${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+                message: `The earlier DNS record ${prevRec.name} stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
                 resourceId: prevRecId,
               });
             }
@@ -1449,7 +1449,7 @@ export async function provisionOperation(
             steps.push({
               name: 'zero-trust-access-previous-app-retired',
               status: 'warning',
-              message: `The earlier sign-in (Access application ${prevAccessAppId}) stays until you switch this off and delete everything, because it could not be deleted:${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+              message: `The earlier sign-in (Access application ${prevAccessAppId}) stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
               resourceId: prevAccessAppId,
             });
           }

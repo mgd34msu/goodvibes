@@ -10,7 +10,7 @@ interface Worker {
 }
 
 export function CloudflareWorkers({ client, call, act, isOff, changes, accountId }: CloudflarePart & { readonly accountId: string }) {
-  const list = useCloudflareRead<Worker>({ client, changes },'cloudflare.workers.list', { accountId }, ({ workers }: { readonly workers: readonly Worker[] }) => workers);
+  const list = useCloudflareRead<Worker>({ client, changes }, 'cloudflare.workers.list', { accountId }, ({ workers }: { readonly workers: readonly Worker[] }) => workers);
   const [address, setAddress] = useState('');
   const check = (event: FormEvent): void => {
     event.preventDefault();

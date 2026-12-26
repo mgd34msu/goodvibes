@@ -721,7 +721,7 @@ export function LibraryView(props: {
                 </div>
               )}
               <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-                <EcosystemOpsPanel client={client} state={state} initialSection="proposals" onNotify={onNotify} />
+                <EcosystemOpsPanel client={client} state={state} isOnlySkills onNotify={onNotify} />
               </Suspense>
             </div>
           )}

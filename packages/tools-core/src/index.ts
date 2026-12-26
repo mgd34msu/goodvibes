@@ -68,6 +68,7 @@ import { isNoAccessError } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
 import { IGNORE_DIRS } from './file-walk.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
+import { answerForModel } from './long-answer.ts';
 import { writeNewFile } from './new-file.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { inspectSessionFile } from './session-files.ts';
@@ -2464,8 +2465,19 @@ export function createBuiltinCoreTools(options?: {
 export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
 
-  /** `projectOf` tells the folder of a session's project, for tools that belong to one. */
-  constructor(private readonly projectOf?: (sessionId: string) => string | undefined) {}
+  /**
+   * `projectOf` tells the folder of a session's project, for tools that belong to one, `folderOf` that of the session
+   * itself, where long answers are kept.
+   */
+  constructor(
+    private readonly projectOf?: (sessionId: string) => string | undefined,
+    private readonly folderOf?: (sessionId: string) => string | undefined,
+  ) {}
+
+  /** What the model gets of a tool's answer: of one longer than `shown` characters the beginning, the end, and where the rest is. */
+  async answerForModel(answer: string, shown: number, sessionId: string): Promise<string> {
+    return answer.length <= shown ? answer : answerForModel(answer, shown, this.folderOf?.(sessionId));
+  }
 
   register(tool: CoreToolDefinition): void {
     this.tools.set(tool.name, tool);

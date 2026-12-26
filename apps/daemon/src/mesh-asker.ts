@@ -11,6 +11,12 @@ export interface MeshEnvelope {
   readonly payload: unknown;
 }
 
+export function machineName(svc: ClusterService, nodeId: string): string {
+  return svc.coordinator.listNodes().find((n) => n.id === nodeId)?.label
+    ?? svc.group.listMembers().find((m) => m.nodeId === nodeId)?.label
+    ?? nodeId;
+}
+
 interface Asked {
   readonly answer?: unknown;
   /** It is linked, but has not answered in time. */

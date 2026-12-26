@@ -11,6 +11,8 @@ export interface MessagingChannel {
   /** Missing when messages go to the project used last. */
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  /** The names of the secrets it can't listen or answer without and that are not saved. */
+  readonly missingSecrets?: readonly string[] | undefined;
   /** Only added accounts can write to GoodVibes here. */
   readonly accountRequired?: boolean | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
@@ -34,6 +36,11 @@ export function channelListener({ kind, target }: Pick<MessagingChannel, 'kind' 
   if (kind === 'slack') return { start: 'channels.slack.startSocket', stop: 'channels.slack.stopSocket', label: 'Socket' };
   if (kind === 'discord') return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway', label: 'Gateway' };
   return undefined;
+}
+
+/** Which secrets a channel still waits for, if any. */
+export function missingSecretsText({ missingSecrets: missing = [] }: Pick<MessagingChannel, 'missingSecrets'>): string | undefined {
+  return missing.length > 0 ? `${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} missing` : undefined;
 }
 
 /** Several account IDs typed in one line. A phone number may be written with spaces. */

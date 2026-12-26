@@ -15,6 +15,7 @@ export const MOD_CHANNELS_OWNED_TABLES = [
   'mod_channel_dedup',
   'mod_channel_health',
   'mod_channel_offsets',
+  'mod_channel_fetched_updates',
   'mod_channel_delegated_reviews',
 ] as const;
 

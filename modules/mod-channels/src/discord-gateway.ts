@@ -124,6 +124,10 @@ export class DiscordGatewayClient {
     },
   ) {}
 
+  isMadeWith(token: string | undefined): boolean {
+    return this.options.botToken === token;
+  }
+
   getState(): {
     readonly sessionId: string | null;
     readonly lastSeq: number | null;

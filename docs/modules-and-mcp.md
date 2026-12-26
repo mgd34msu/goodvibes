@@ -64,11 +64,11 @@ A message you send from a chat channel runs at your level, as if you typed it in
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
 - **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking. What you write on ntfy while GoodVibes is off is answered when it starts again, as long as the ntfy server still has it (12 hours on ntfy.sh).
 
-A Slack, Discord, or Telegram channel listens as soon as you add it or turn it on, if its tokens are saved. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
+A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
 
 A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time. When there is no project for a message, GoodVibes says so in the chat, and what to do.
 
-You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off.
+You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off. While one of them can't be reached, the others can't know whether it still runs, so the first to take a message shows it in the chat service: with an 👀 reaction in Slack and Discord (in Discord after a short message that disappears again, and in both with a short message that stays if the bot is not allowed to react), and with a note in a separate topic on ntfy. Telegram has no such mark, so the first message after one of them went off can wait for up to a minute there.
 
 In the web app, the project, the code and the account ID field of a channel are under **Places** → **Channels**. In the terminal app, open `/channels` and press `Enter` on the channel. There you choose its project, make a code, enter your account IDs, start and stop listening, turn it on and off, and send a message. A new code replaces the old one.
 

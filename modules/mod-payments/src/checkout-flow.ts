@@ -953,11 +953,13 @@ export class PurchaseWindowManager {
          SELECT 1 FROM mod_payment_checkout_journal AS j WHERE j.window_id = w.id AND j.rowid > (
            SELECT MAX(rowid) FROM mod_payment_checkout_journal WHERE window_id = w.id AND phase = 'state:submitted'))`,
     ).all().filter(({ id }) => !excluded?.has(id));
-    for (const { id, session_id } of cutOff) {
-      this.noteOutcome(id, ORDER_CUT_OFF);
-      this.recordJournal(id, session_id, 'submit:cut-off', ORDER_CUT_OFF);
-    }
+    for (const { id } of cutOff) this.noteOutcome(id, ORDER_CUT_OFF);
     return { expiredCount, cutOffOrders: cutOff.map(({ id }) => this.getWindow(id)!) };
+  }
+
+  /** The user has been told about this order. Until then every sweep gives it, since GoodVibes may end before that. */
+  noteCutOffTold({ id, sessionId }: Pick<PurchaseWindowRecord, 'id' | 'sessionId'>): void {
+    this.recordJournal(id, sessionId, 'submit:cut-off', ORDER_CUT_OFF);
   }
 
   /** What is known by now about an order whose state stays as it is. */

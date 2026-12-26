@@ -202,7 +202,9 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       diffScrollOffset: number;
       commentMode: boolean;
+      /** What was typed about the file at `commentPath`. It is still there after Esc, as the commit message is. */
       commentDraft: string;
+      commentPath?: string | undefined;
       commitMode: boolean;
       commitDraft: string;
       /** The hooks of this repository, and whether they run. */
@@ -211,7 +213,6 @@ export type ActiveWorkspaceModal =
       commitRun?: CommitRun | undefined;
       /** What the hooks or Git printed about the last commit, until another file is looked at. */
       commitReport?: readonly string[] | undefined;
-      comments: Array<{ readonly path: string; readonly comment: string }>;
       isLoading?: boolean | undefined;
       /** Why the changes could not be read. */
       problem?: string | undefined;

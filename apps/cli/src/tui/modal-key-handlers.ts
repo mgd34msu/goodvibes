@@ -104,13 +104,11 @@ export function handleWorkspaceModalKey(
     }
     if (wm.kind === 'changes' && wm.commentMode) {
       wm.commentMode = false;
-      wm.commentDraft = '';
       actions.renderNow();
       return;
     }
     if (wm.kind === 'changes' && wm.commitMode) {
       wm.commitMode = false;
-      wm.commitDraft = '';
       actions.renderNow();
       return;
     }

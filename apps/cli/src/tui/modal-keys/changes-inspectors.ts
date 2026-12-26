@@ -7,7 +7,6 @@ import { formatLeftAlone } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
-  buildSteerMessageFromReviewComments,
   canStopCommit,
   commitViewOf,
   filterBookmarks,
@@ -15,6 +14,7 @@ import {
   measureChangesDiffMaxScroll,
   maxOpenItemScroll,
   measureContextInspectorScroll,
+  withReviewComment,
   type ChangedFileEntry,
   type ChangesViewScope,
   type ResourceInspectorItem,
@@ -77,7 +77,6 @@ export async function openChangesModal(tui: TuiSessionState, actions: ChangesAct
     commentDraft: '',
     commitMode: false,
     commitDraft: '',
-    comments: [],
   };
   tui.activeWorkspaceModal = wm;
   actions.renderNow();
@@ -373,13 +372,12 @@ export function handleChangesModalKey(
     if (ev.name === 'return') {
       const activeFile = wm.files[wm.selectedIndex];
       if (activeFile && wm.commentDraft.trim()) {
-        wm.comments.push({ path: activeFile.path, comment: wm.commentDraft.trim() });
-        const steerMsg = buildSteerMessageFromReviewComments(wm.comments);
+        const message = withReviewComment(tui.composer.getDisplayText(), stripAllAnsi(activeFile.path), wm.commentDraft.trim());
         wm.commentMode = false;
         wm.commentDraft = '';
         actions.closeModal(null);
-        tui.composer.setValue(stripAllAnsi(steerMsg));
-        actions.setTransientStatus('Your comments stand in the message now. Enter sends it.');
+        tui.composer.setValue(message);
+        actions.setTransientStatus('Your comment stands in the message now. Enter sends it.');
         actions.renderNow();
         return;
       }
@@ -599,8 +597,10 @@ export function handleChangesModalKey(
     trustFolder(tui, actions, wm, wm.commitState);
   } else if (ev.char === 'c') {
     clearModalConfirm(wm);
+    const path = wm.files[wm.selectedIndex]?.path;
+    if (wm.commentPath !== path) wm.commentDraft = '';
+    wm.commentPath = path;
     wm.commentMode = true;
-    wm.commentDraft = '';
     actions.renderNow();
   } else if (ev.char === 'q') {
     clearModalConfirm(wm);

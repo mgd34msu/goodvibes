@@ -21,7 +21,7 @@ test('a turn Muse begins by itself is shown with its request, and one nobody wan
           sent.push({ method: message.method, params: message.params ?? {} });
           say({ id: message.id, result: message.method === 'session/start' ? { sessionId: 'muse_1' } : message.method === 'turn/start' ? { turnId: 'typed' } : {} });
           if (message.method === 'turn/start') {
-            notice('item/started', { turnId: 'typed', item: { itemId: 'helper_1', kind: 'subagent', status: 'inProgress', label: 'Read the logs' } });
+            notice('item/started', { turnId: 'typed', item: { itemId: 'helper_1', kind: 'subagent', status: 'inProgress', objective: 'Read the logs' } });
             notice('turn/completed', { turnId: 'typed', status: 'completed' });
           }
           if (message.method === 'turn/interrupt') isStopped.resolve();
@@ -54,7 +54,7 @@ test('a turn Muse begins by itself is shown with its request, and one nobody wan
   const { signal } = new AbortController();
   await session.sendTurn('Have the logs read', callbacks, signal);
 
-  notice('item/completed', { turnId: 'typed', item: { itemId: 'helper_1', kind: 'subagent', status: 'failed', label: 'Read the logs' } });
+  notice('item/completed', { turnId: 'typed', item: { itemId: 'helper_1', kind: 'subagent', status: 'failed', objective: 'Read the logs' } });
   notice('turn/started', { turn: { id: 'own_1' } });
   notice('approval/requested', { turnId: 'own_1', approvalId: 'ask_1', command: 'ls', availableChoices: [{ choiceId: 'yes', kind: 'allow' }] });
   notice('item/delta', { turnId: 'own_1', delta: 'No logs ' });

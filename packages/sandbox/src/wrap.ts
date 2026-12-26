@@ -970,9 +970,13 @@ export function wrapContainedCommand(
       for (const roPath of effectiveNonexistentNestedRoPaths) {
         registerOverlayAncestorsForTarget(roPath, null);
       }
-      // Together with the folders above it, the Git folder of a worktree could be replaced by another one.
+      // Together with the folders above it, the Git folder of a worktree could be replaced by another one. So nothing on the
+      // way to it may be in the command's reach before the helper has looked at it.
+      const foldersToGit = new Set<string>();
       if (ownFolders.length > 0) {
-        for (const { path, isInFixed } of gitFolders) if (!isInFixed) registerOverlayAncestorsForTarget(path, pathEntryLstat(path));
+        const others = new Set(overlayDirs.keys());
+        for (const { path, isInFixed } of gitFolders) if (!isInFixed) registerOverlayAncestorsForTarget(path, pathEntryLstat(path), canWatch());
+        for (const folder of overlayDirs.keys()) if (!others.has(folder)) foldersToGit.add(folder);
       }
       const sortedParentOverlays = [...overlayDirs.keys()].sort(shallowFirst);
       const isDirectChildOfOverlay = (targetPath: string): boolean => overlayDirs.has(dirname(targetPath));
@@ -1025,7 +1029,7 @@ export function wrapContainedCommand(
       const worktrees = boundGitFolders.length > 0 ? findWorktrees() : null;
       const areChecked = worktrees !== null && !mountHelper?.canWatch && !options.noOtherPrograms;
       const standIns = replacedFolders.length > 0 || mountHelper?.canWatch || areChecked
-        ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{ target: realDir, seenAt: overlayDir, isInProject: isInProject(realDir) }] : [])))
+        ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{ target: realDir, seenAt: overlayDir, isInProject: isInProject(realDir) || foldersToGit.has(overlayDir) }] : [])))
         : null;
       for (const folder of foldersOnTheWay) {
         if (overlayDirs.has(folder)) continue;
@@ -1281,14 +1285,14 @@ export function wrapContainedCommand(
         ...(options.isolateNetwork ? ['--unshare-net'] : []),
       ];
       const watched = helper?.canWatch && standIns ? [...gitViews.flatMap((view) => view.watched), ...standIns.watched()] : [];
-      // A cover in a folder that is replaced stays: no other program gets at that folder.
       const sharedCovers = helper?.canWatch
         ? [
-            ...covers.map(({ kind, source, path }) => ({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' })),
+            // A cover in a folder that is replaced stays: no other program gets at that folder.
+            ...covers.filter(({ path }) => !overlayDirs.has(dirname(path))).map(({ kind, source, path }) => ({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' })),
             // Until the command ends it can only read a new one: which folders are in it and what has to be closed isn't known.
             ...boundGitFolders.map(({ path }) => ({ path, isReadable: true })),
           ].flatMap((cover) => {
-            const root = overlayDirs.has(dirname(cover.path)) ? undefined : [...writableBoundRoots].find((folder) => isPathStrictlyInside(cover.path, folder));
+            const root = [...writableBoundRoots].find((folder) => isPathStrictlyInside(cover.path, folder));
             return root && pathEntryLstat(cover.path) ? [{ ...cover, root }] : [];
           })
         : [];

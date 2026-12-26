@@ -174,6 +174,11 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     return emitUsageError(parsed.parseError, parsed.output, out, errOut);
   }
 
+  if (parsed.command === 'daemon' && !parsed.standalone && !options.standaloneDaemonOptions) {
+    const { waitBehindAnother } = await import('../../../daemon/src/supervised.ts');
+    await waitBehindAnother(dataDir);
+  }
+
   let { typedAhead } = options;
   // `--accessible` leaves the keyboard to the terminal, which shows and edits a line itself.
   const canTypeAhead = options.isTty !== false && !options.stdin && !options.stdout && !parsed.accessible;

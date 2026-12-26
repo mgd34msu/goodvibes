@@ -563,22 +563,6 @@ async function readResourceInspector(
         })),
       };
     }
-    case 'cluster': {
-      const res = await callAutoEnableRpc<{ nodes?: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(tui, 'mod-cluster', 'cluster.listNodes', {}).catch(otherwise({ nodes: [] }));
-      const list = Array.isArray(res?.nodes) ? res.nodes : [];
-      return {
-        title: 'Cluster',
-        emptyMessage: 'No other computer works for this one yet.',
-        items: list.map((n) => ({
-          id: n.id,
-          label: n.label || n.id,
-          desc: n.id,
-          right: `load ${n.loadScore}`,
-          status: n.online ? (n.draining ? ('warn' as const) : ('ok' as const)) : ('off' as const),
-          detailLines: [n.online ? (n.draining ? 'Takes no new work' : 'Online') : 'Not heard of lately', `Load: ${n.loadScore}`, `ID: ${n.id}`],
-        })),
-      };
-    }
     case 'worktrees': {
       if (tui.deps.sshActive) {
         return {

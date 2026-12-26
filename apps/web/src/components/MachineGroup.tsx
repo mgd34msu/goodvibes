@@ -166,7 +166,7 @@ function JoinGroup({ call, others, isOff, act, onNotify, onDone }: {
             type="button"
             className="gv-btn gv-btn-accent"
             disabled={isOff || !joinKey}
-            onClick={() => join(() => joinGroupOf(call, (method, params) => client.call(method, params), group, joinKey))}
+            onClick={() => join(() => joinGroupOf(call, { name, call: (method, params) => client.call(method, params) }, group, joinKey))}
           >
             Join it
           </button>

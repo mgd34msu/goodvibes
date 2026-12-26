@@ -8,6 +8,7 @@ import {
   type FoundChat,
   type FoundChats,
 } from '@goodvibes/contracts/search-text';
+import { UNINDEXED_ROWS } from './search-index.ts';
 import { buildFts5MatchQuery, isFts5StructuralCorruptionError } from './sqlite-read-worker.ts';
 
 export interface ChatSearch {
@@ -61,12 +62,12 @@ function withSource<T>(query: string, isIndexed: boolean, onBroken: () => void, 
   return read({ ...BY_CHARACTERS, param: query.toLowerCase() }, false);
 }
 
-/** The messages that are being written now, which the index of words doesn't have yet. */
-function streamingRows(all: ReadAll, query: string): TextRow[] {
+/** The messages with the words of a search that the index of words doesn't hold. */
+function unindexedRows(all: ReadAll, query: string): TextRow[] {
   const terms = foldedSearchTerms(query).filter((term) => /[\p{L}\p{N}]/u.test(term));
-  return all<TextRow>(
-    "SELECT session_id, rowid AS row, 0 AS score, created_at AS at, content FROM messages WHERE delivery_state = 'streaming'", [],
-  ).filter(({ content }) => holdsEveryTerm(foldSearchText(content), terms));
+  return all<{ row: number }>(UNINDEXED_ROWS, []).flatMap(({ row }) => all<TextRow>(
+    'SELECT session_id, rowid AS row, 0 AS score, created_at AS at, content FROM messages WHERE rowid = ?', [row],
+  ).filter(({ content }) => holdsEveryTerm(foldSearchText(content), terms)));
 }
 
 interface Hits extends Fit {
@@ -81,7 +82,7 @@ function hitsPerChat(all: ReadAll, query: string, isIndexed: boolean, onBroken: 
     const chats = new Map(all<Hits & { readonly session_id: string }>(`
       WITH found AS MATERIALIZED (SELECT m.session_id, ${row} AS row, m.created_at AS at, ${score} AS score FROM ${from})
       SELECT session_id, COUNT(*) AS hits, MIN(score) AS score, row, at FROM found GROUP BY session_id`, [param]).map((chat) => [chat.session_id, chat]));
-    for (const written of isByWords ? streamingRows(all, query) : []) {
+    for (const written of isByWords ? unindexedRows(all, query) : []) {
       const known = chats.get(written.session_id);
       chats.set(written.session_id, known ? { ...known, hits: known.hits + 1 } : { ...written, hits: 1 });
     }
@@ -141,7 +142,7 @@ export function foundTexts(all: ReadAll, typed: string, after: number, isIndexed
       FROM ${from} AND ${row} > ? ORDER BY ${row} LIMIT ${TEXTS_PER_PIECE}`, [param, after]);
     const isLast = rows.length < TEXTS_PER_PIECE;
     return {
-      texts: [...rows, ...(isLast && isByWords ? streamingRows(all, query) : [])]
+      texts: [...rows, ...(isLast && isByWords ? unindexedRows(all, query) : [])]
         .map(({ session_id: sessionId, content: text, score: fit, at }) => ({ sessionId, text, score: fit, at })),
       ...(isLast ? {} : { next: rows.at(-1)?.row }),
     };

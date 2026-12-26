@@ -128,14 +128,18 @@ export class TranscriptProjection {
     };
   }
 
-  /** The turn is about to get its last content; `undefined` when it failed. */
-  settle(messageId: string, final: string | undefined, now: number): void {
+  /**
+   * The turn is about to get its last content; `undefined` when it failed. `unstored` is what it wrote after the content
+   * stored so far. Gives the parts to store with it, if it has any.
+   */
+  settle(messageId: string, final: string | undefined, now: number, unstored = ''): string | null {
     this.open.delete(messageId);
     const row = this.db.query<{ content: string; parts_json: string | null }, [string]>(
       'SELECT content, parts_json FROM messages WHERE id = ?',
     ).get(messageId);
     const parts = parseParts(row?.parts_json);
-    if (row && parts) writeParts(this.db, messageId, settleParts(parts, row.content, final, now));
+    if (!row || !parts) return null;
+    return JSON.stringify(settleParts(addTextPart(parts, row.content.length, unstored, now), row.content + unstored, final, now));
   }
 
   addNote(note: SessionNote): void {

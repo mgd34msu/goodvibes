@@ -1041,7 +1041,7 @@ describe('@goodvibes/redaction tiers', () => {
     expect(redactLocalText(plain)).toBe(plain);
   });
 
-  test('a log hides a password behind the option of a program and in a field named for it, and leaves a sentence whole', () => {
+  test('a log hides a password behind the option of a program, in a field named for it and in a sentence, and leaves other text whole', () => {
     const password = ['Xq7v', 'Lm2p'].join('');
     for (const [before, after] of [
       ['mysql -u root -p', ' shop'], ['curl -sSu dan:', ' https://example.com'], ['{"command":"sshpass -p ', ' ssh dan@host"}'],
@@ -1051,11 +1051,12 @@ describe('@goodvibes/redaction tiers', () => {
       ["mysql -e \"ALTER USER 'dan'@'%' IDENTIFIED BY '", "'\""], ['{"sql":"CREATE ROLE dan WITH LOGIN PASSWORD \'', '\';","ms":4}'],
       ['machine example.com\n  login dan\n  password ', '\n'], ['{"value":"', '","type":"secret","name":"DB_PASSWORD"}'],
       ['docker run -e "DB_PASSWORD=', '" nginx'], ['{"msg":"password: ', '","user":"dan"}'], ['curl -H "X-Api-Key: ', '" https://example.com'],
+      ['password: |\n  ', '\nport: 5'],
     ]) {
       expect(redactLogText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
     }
     for (const plain of [
-      'Missing token: check your settings', 'Invalid password: must be at least 8 characters', 'docker run -p 8080:80 nginx', 'mysql -u root -p shop',
+      'API key: not set, request 8f3a2bc9d1 failed', 'docker run -p 8080:80 nginx', 'mysql -u root -p shop',
       'curl -u "$USER:$PASS" https://example.com', 'Usage: login <user> <password> [options]', '--token string   the token of the account',
       "Each row is identified by 'id'", 'The machine asks for login and password again', '{"value":"dark","name":"theme"},{"name":"DB_PASSWORD"}',
     ]) {
@@ -1063,6 +1064,10 @@ describe('@goodvibes/redaction tiers', () => {
     }
     // Each on its own is a value, an ordinary word too
     expect(redactLogText('password: swordfish\ntoken: check\n')).toBe('password: [REDACTED]\ntoken: [REDACTED]\n');
+    // In doubt it is one, and it may have several words
+    expect(redactLogText(`API key: set ${password}${password} in the settings`)).toBe('API key: set [REDACTED] in the settings');
+    expect(redactLogText('Missing token: check your settings')).toBe('Missing token: [REDACTED] your settings');
+    expect(redactLogText('password: never gonna give you up\nname: DB_PASSWORD\nvalue: open sesame now')).toBe('password: [REDACTED]\nname: DB_PASSWORD\nvalue: [REDACTED]');
     // Only logs: a command that is judged is not one that holds more secrets than before
     for (const command of [`mysql -u root -p${password} shop`, `curl -u dan:${password} x`, `psql -c "ALTER ROLE dan PASSWORD '${password}'"`]) {
       expect(redactLocalText(command)).toBe(command);

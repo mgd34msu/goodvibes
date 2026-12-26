@@ -550,10 +550,12 @@ function collectHeaderSpans(
     const end = scan.isLog ? quotedHeaderEnd(text, keyStart, start, lineEnd) : lineEnd;
     headerRe.lastIndex = end;
     if (overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
+    // Hidden before: another mark would say nothing more
+    if (scan.isLog && /^\s*\[REDACTED\w*\]\s*$/.test(text.slice(start, end))) continue;
     const name = /^[A-Za-z-]+/.exec(prefix)![0];
     const site = { text, scan, name, nameStart: keyStart, delimiter: ':', tight: prefix.length === name.length + 1 } as const;
     // `Missing cookie: check your browser settings`
-    const sentence = text.slice(start, end).includes('=') ? undefined : readSentence(scan, name, keyStart, start);
+    const sentence = scan.isLog || text.slice(start, end).includes('=') ? undefined : readSentence(scan, name, keyStart, start);
     if ((sentence && !sentence.value) || isQuotedCode(text, start, end) || headerReferenceEnd(site, start, end) !== -1) {
       headerRe.lastIndex = start;
       continue;

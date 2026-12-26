@@ -139,7 +139,7 @@ pub fn clamp_window_state_to_monitors(
     }
 }
 
-pub(crate) fn collect_window_monitors(win: &tauri::WebviewWindow) -> Vec<MonitorBounds> {
+fn collect_window_monitors(win: &tauri::WebviewWindow) -> Vec<MonitorBounds> {
     let primary = win.primary_monitor().ok().flatten();
     let primary_key = primary.as_ref().map(|m| (*m.position(), *m.size()));
     let Ok(available) = win.available_monitors() else {
@@ -172,7 +172,22 @@ pub(crate) fn collect_window_monitors(win: &tauri::WebviewWindow) -> Vec<Monitor
         .collect()
 }
 
-fn capture_window_state(win: &tauri::WebviewWindow) -> Option<WindowState> {
+/// Gives a window the place and the size it had, as far as the monitors are still there.
+pub(crate) fn apply_window_state(win: &tauri::WebviewWindow, state: WindowState) {
+    let validated = clamp_window_state_to_monitors(state, &collect_window_monitors(win));
+    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        validated.width as f64,
+        validated.height as f64,
+    )));
+    if let (Some(x), Some(y)) = (validated.x, validated.y) {
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+    }
+    if validated.maximized {
+        let _ = win.maximize();
+    }
+}
+
+pub(crate) fn capture_window_state(win: &tauri::WebviewWindow) -> Option<WindowState> {
     if win.is_minimized().unwrap_or(false) {
         return None;
     }
@@ -322,6 +337,18 @@ pub(crate) fn cleanup_window_zoom_state(app: &tauri::AppHandle, label: &str) {
     if let Ok(mut map) = app.state::<WindowZoomState>().0.lock() {
         map.remove(label);
     }
+}
+
+pub(crate) fn window_zoom(app: &tauri::AppHandle, label: &str) -> Option<f64> {
+    app.state::<WindowZoomState>().0.lock().ok()?.get(label).copied()
+}
+
+pub(crate) fn set_window_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow, zoom: f64) {
+    let zoom = zoom.clamp(WINDOW_ZOOM_MIN, WINDOW_ZOOM_MAX);
+    if let Ok(mut map) = app.state::<WindowZoomState>().0.lock() {
+        map.insert(win.label().to_string(), zoom);
+    }
+    let _ = win.set_zoom(zoom);
 }
 
 pub(crate) fn apply_window_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow, action: ZoomAction) {

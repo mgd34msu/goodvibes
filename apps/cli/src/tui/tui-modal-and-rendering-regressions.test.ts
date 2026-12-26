@@ -758,7 +758,8 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
         getSize: () => ({ cols: 100, rows: 30 }),
       });
       hydrateSessionTranscript(state);
-      const linked = state.transcriptLines.flatMap((l) => (typeof l === 'string' || isRowGroup(l) ? [] : l.filter((c) => c.link === 'https://example.com/docs')));
+      const cells = state.transcriptLines.flatMap((l) => (typeof l === 'string' ? [] : isRowGroup(l) ? l.rows(100).flatMap(({ line }) => line) : l));
+      const linked = cells.filter((c) => c.link === 'https://example.com/docs');
       expect(linked.map((c) => c.char).join('')).toContain('Docs');
     } finally {
       rmSync(dir, { recursive: true, force: true });

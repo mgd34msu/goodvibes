@@ -1,7 +1,8 @@
 import type { MessageRecord, ToolOutput } from '@goodvibes/contracts';
 import { stripDangerousAnsi } from './ansi-sanitize.ts';
 import type { Line } from './cell-grid.ts';
-import { toolBodyText, type ToolBody } from './code-rows.ts';
+import { forgetPaintedBody, toolBodyText, type ToolBody } from './code-rows.ts';
+import type { FarReply } from './far-replies.ts';
 import { LongMarkdown } from './long-markdown.ts';
 import { renderMarkdownRows } from './renderer.ts';
 import { EventCache, replyEvents, toolBody, type AgentWork, type Bead, type ReplyLook } from './reply-events.ts';
@@ -9,6 +10,7 @@ import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLongText } from './text-pieces.ts';
 import { getThemeTokens, isLightTuiTheme, type TuiThemePalette } from './themes.ts';
 import {
+  forgetKeptRows,
   paintWorkTree,
   type LaneEvent,
   type PaintedWorkTree,
@@ -47,6 +49,12 @@ export interface TurnTree {
   readonly longTexts: Map<string, LongMarkdown>;
   /** When more of the reply is read, once that takes long. */
   readsAgainAt?: number | undefined;
+  /** It is far from the screen, and stands in the transcript as one group. Then it holds no rows of its own. */
+  isFar: boolean;
+  /** That group, as it was last made. */
+  farGroup?: FarReply | undefined;
+  /** Counts up whenever one is near the screen, so the highest was there last. */
+  nearAt: number;
   /** What the events were made from. */
   source: {
     readonly message: MessageRecord;
@@ -70,6 +78,8 @@ export function createTurnTree(id: string): TurnTree {
     liveStep: 0,
     cache: new EventCache(),
     longTexts: new Map(),
+    isFar: false,
+    nearAt: 0,
     source: undefined,
   };
 }
@@ -107,8 +117,8 @@ export function keepToolText(tree: TurnTree, bead: Bead, text: string | undefine
   const body = bodyWith(bead, text);
   if (!body) return;
   tree.bodies.set(bead.id, body);
-  tree.failed.delete(bead.id);
-  tree.version += 1;
+  // A search asks for those of closed rows too, which look the same with it.
+  if (tree.failed.delete(bead.id) || tree.wanted.has(bead.id)) tree.version += 1;
 }
 
 /** The daemon could not be asked for a call's output. */
@@ -163,7 +173,20 @@ let proseRows = new WeakMap<ProseEvent, ProseRows>();
 /** Drop rendered prose when code highlighting becomes available. */
 export function invalidateTreeProse(trees: Iterable<TurnTree>): void {
   proseRows = new WeakMap();
-  for (const tree of trees) tree.version += 1;
+  for (const tree of trees) if (!tree.isFar) tree.version += 1;
+}
+
+/** Give up the rows of a turn. They are painted again when they are needed. */
+export function forgetRows(tree: TurnTree): void {
+  if (!tree.paintKey) return;
+  tree.painted = { lines: [], blocks: [] };
+  tree.paintKey = '';
+  for (const ev of tree.events) {
+    forgetKeptRows(ev);
+    if (ev.kind === 'row' || ev.kind === 'answer') proseRows.delete(ev);
+    if ((ev.kind === 'row' || ev.kind === 'bead') && ev.body) forgetPaintedBody(ev.body);
+  }
+  for (const body of tree.bodies.values()) forgetPaintedBody(body);
 }
 
 function renderProse(ev: ProseEvent, width: number, ctx: TurnTreePaintContext, longTexts: Map<string, LongMarkdown>): readonly TreeRow[] {

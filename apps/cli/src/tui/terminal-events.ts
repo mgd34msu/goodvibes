@@ -62,11 +62,12 @@ import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
 import { clickPurchase } from './purchase-screen.ts';
-import { getActiveSlashCompletions } from './render-frame.ts';
+import { getActiveSlashCompletions, renderTuiFrame } from './render-frame.ts';
 import {
   ClipboardSilentError, copyToClipboard, formatCopyReceipt, readClipboard, SelectionManager, type ClipboardContent,
 } from './selection-clipboard.ts';
 import {
+  bringNextProblem,
   dropSentPrompt,
   forgetDraft,
   getActiveSession,
@@ -77,11 +78,11 @@ import {
   isMeantForAnother,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
-  lastVisibleTreeRow,
   offeredNextMessage,
   persistSessionFolds,
   rebuildTranscriptLines,
   resetMidStreamBuffers,
+  rowToSelect,
   scrollToTreeRow,
   shownTreeRow,
   showKeptNote,
@@ -1384,6 +1385,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   // 4. Live Work Tree keyboard focus (`Alt+Up` or rebound `work-tree.focus`)
   let exitedWorkTreeThisEvent = false;
   if (tui.workTreeFocus.isFocused()) {
+    if (keyInput.name === 'n' && bringNextProblem(tui)) renderTuiFrame(tui);
     const wtAction = tui.workTreeFocus.handleKey(keyInput, tui.cachedWorkTree.blocks);
     if (runTreeAction(tui, actions, wtAction)) return;
     if (wtAction.passThrough) {
@@ -1392,7 +1394,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   }
 
   if (resolvedAction === 'work-tree.focus') {
-    if (tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks, lastVisibleTreeRow(tui))) {
+    const row = rowToSelect(tui, () => renderTuiFrame(tui));
+    if (tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks, row)) {
       const focusedBlk = tui.workTreeFocus.findFocused(tui.cachedWorkTree.blocks);
       if (focusedBlk) scrollToTreeRow(tui, focusedBlk.startRow);
       actions.setTransientStatus(TREE_KEYS_HINT);

@@ -58,6 +58,7 @@ import {
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
+  hasFarReplyOnScreen,
   isAnswering,
   isTurnRunning,
   describeRunning,
@@ -731,8 +732,9 @@ function buildWorkspaceModalLayerUncached(
 export function renderTuiFrame(s: TuiSessionState): void {
   const links = countLinkChanges();
   drawFrame(s);
-  // Drawing a part of a long text can show rows to select in it. With a second look the keys and clicks know them.
-  if (countLinkChanges() !== links) drawFrame(s);
+  // Drawing a part of a long text can show rows to select in it, and those of a reply that just came on the screen aren't
+  // known either. With a second look the keys and clicks know them.
+  if (countLinkChanges() !== links || hasFarReplyOnScreen(s)) drawFrame(s);
 }
 
 function drawFrame(s: TuiSessionState): void {

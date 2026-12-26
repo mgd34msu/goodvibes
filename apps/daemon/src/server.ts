@@ -1761,7 +1761,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // other programs, so the service comes up without them; whoever needs one of them waits for it.
       await pluginHost.loadPacks();
       void pluginHost.loadAll();
-      mcpManager.restoreSavedMcpServers();
+      mcpManager.restoreSavedMcpServers(started.promise);
     }
     bootTimer.endPhase('modulesMs');
 

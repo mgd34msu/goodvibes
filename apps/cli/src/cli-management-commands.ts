@@ -18,8 +18,9 @@ import {
   beginProgramSetup,
   followProgramSetup,
   GoodVibesClient,
-  GoodVibesRpcError,
   groupProgramModels,
+  isRefused,
+  isUnknownMethod,
   loadProgramSetups,
   newIdempotencyKey,
   readUpdate,
@@ -121,9 +122,9 @@ async function discoverTailscale(client: GoodVibesClient): Promise<DiscoveredTai
       words: online ? `online (${host ?? 'ready'})` : (TAILSCALE_STATES[status.backendState] ?? 'offline'),
     };
   } catch (err) {
-    if (err instanceof GoodVibesRpcError && err.code === 'METHOD_NOT_FOUND') return null;
+    if (isUnknownMethod(err)) return null;
     const error = err instanceof Error ? err.message : String(err);
-    const installed = !error.includes('is not installed');
+    const installed = !isRefused(err, 'NO_TAILSCALE');
     return {
       report: { installed, online: false, host: null, state: null, error },
       words: installed ? `no answer (${error})` : 'not installed',
@@ -487,7 +488,8 @@ export async function handleDoctorCommand(input: {
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', waiting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      ...(holder?.why === undefined ? [] : [`             ${sanitizeDisplayText(holder.why)}`]),
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
@@ -496,7 +498,7 @@ export async function handleDoctorCommand(input: {
     ];
     if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {
       lines.push(
-        `  WARNING:   SQLite integrity issue detected (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'unknown')}). Stop the daemon and run \`goodvibes db salvage\` to recover safely.`,
+        `  WARNING:   SQLite integrity issue detected (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'unknown')}). To repair it: goodvibes service stop, then goodvibes db salvage`,
       );
     }
     lines.push('');
@@ -674,7 +676,7 @@ export async function handleDaemonManagementCommand(input: {
     const sub = parsed.subArgs[0];
     /** What the service answers about a session, or null when it has no such session. */
     const askAbout = <T>(answer: Promise<T>): Promise<T | null> => answer.catch((err: unknown) => {
-      if (err instanceof Error && err.message.startsWith('Session not found')) return null;
+      if (isRefused(err, 'SESSION_NOT_FOUND')) return null;
       throw err;
     });
     const noSession = async (sessionId: string): Promise<number> => {

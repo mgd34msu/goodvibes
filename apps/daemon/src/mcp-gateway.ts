@@ -7,6 +7,7 @@ import {
   assertNoUnconsumedSecretRefs,
   mcpFiles,
   parseToolInput,
+  ResourceTooLargeError,
   toolFailureText,
   type McpReadResourceResult,
   type McpResourceContentItem,
@@ -86,11 +87,8 @@ export async function readBoundedMcpResource(input: {
   try {
     readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
   } catch (err) {
-    const msg = cleanText(err instanceof Error ? err.message : String(err));
-    if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
-      return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
-    }
-    return { ok: false, code: 'UPSTREAM_ERROR', message: msg };
+    if (err instanceof ResourceTooLargeError) return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
+    return { ok: false, code: 'UPSTREAM_ERROR', message: cleanText(err instanceof Error ? err.message : String(err)) };
   }
 
   let totalBytes = 0;
@@ -1056,14 +1054,14 @@ export class McpUpstreamGateway {
       });
       if (!gate.allowed) {
         return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${gate.reason}` }, { status: 403 }),
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `This page may not be shown: ${gate.reason}` }, { status: 403 }),
         );
       }
       if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
         const rewrittenUri = gate.updatedInput['uri'];
         if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim().toLowerCase().startsWith('ui://')) {
           return helpers.withCors(
-            Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Invalid updatedInput uri for MCP App resource' }, { status: 400 }),
+            Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'A hook gave this page an address it can\'t load.' }, { status: 400 }),
           );
         }
         effectiveUri = rewrittenUri.trim();
@@ -1086,7 +1084,7 @@ export class McpUpstreamGateway {
       });
       if (decision.action !== 'allow') {
         return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${decision.reason}` }, { status: 403 }),
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `This page may not be shown: ${decision.reason}` }, { status: 403 }),
         );
       }
     }

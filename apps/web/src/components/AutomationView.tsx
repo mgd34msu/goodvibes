@@ -24,6 +24,7 @@ import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '
 import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { useForgeList, type ForgeList, type ReadForgePage } from '../lib/use-forge-list.ts';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
@@ -315,7 +316,7 @@ export function AutomationView(props: {
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
-    onSuccess?: (result: T) => void | Promise<void>,
+    onSuccess?: (result: T, emptied: Emptied) => void | Promise<void>,
     lockKey?: string,
   ): Promise<void> => {
     const reqClient = client;
@@ -326,10 +327,11 @@ export function AutomationView(props: {
       busyActionRef.current = lockKey;
       setBusyAction(lockKey);
     }
+    const emptied = emptiedSince();
     try {
       const res = await fn(reqClient);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (onSuccess) await onSuccess(res);
+      if (onSuccess) await onSuccess(res, emptied);
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     } finally {
@@ -746,10 +748,10 @@ export function AutomationView(props: {
                           : {}),
                         steps: builtSteps,
                       }),
-                      async () => {
-                        setWfId('');
-                        setWfName('');
-                        setWfSteps([createDraftStep(1)]);
+                      async (_, emptied) => {
+                        setWfId(emptied(wfId));
+                        setWfName(emptied(wfName));
+                        setWfSteps((now) => (now === wfSteps ? [createDraftStep(1)] : now));
                         await loadTab();
                         onNotify(`Saved the workflow (${builtSteps.length} step${builtSteps.length === 1 ? '' : 's'})`, 'success');
                       },
@@ -841,8 +843,11 @@ export function AutomationView(props: {
                         ? { actionPrompt: trPrompt.trim() || trGrant.description, grantId: trGrant.id, grantDigest: trGrant.digest }
                         : { actionPrompt: trPrompt.trim() }),
                     }),
-                    async () => {
-                      setTrName(''); setTrContains(''); setTrPrompt(''); setTrGrantId('');
+                    async (_, emptied) => {
+                      setTrName(emptied(trName));
+                      setTrContains(emptied(trContains));
+                      setTrPrompt(emptied(trPrompt));
+                      setTrGrantId(emptied(trGrantId));
                       await loadTab();
                       onNotify('Added the trigger', 'success');
                     },
@@ -944,8 +949,12 @@ export function AutomationView(props: {
                         ...(grantCwd.trim() ? { cwd: grantCwd.trim() } : {}),
                         confirmedBy: grantConfirmedBy.trim(),
                       }),
-                      async () => {
-                        setGrantId(''); setGrantDesc(''); setGrantCmd(''); setGrantArgs(''); setGrantCwd('');
+                      async (_, emptied) => {
+                        setGrantId(emptied(grantId));
+                        setGrantDesc(emptied(grantDesc));
+                        setGrantCmd(emptied(grantCmd));
+                        setGrantArgs(emptied(grantArgs));
+                        setGrantCwd(emptied(grantCwd));
                         await loadTab();
                         onNotify('Added the command', 'success');
                       },
@@ -1017,8 +1026,9 @@ export function AutomationView(props: {
                         path: watcherPath.trim(),
                         ...(watcherLabel.trim() ? { label: watcherLabel.trim() } : {}),
                       }),
-                      async () => {
-                        setWatcherPath(''); setWatcherLabel('');
+                      async (_, emptied) => {
+                        setWatcherPath(emptied(watcherPath));
+                        setWatcherLabel(emptied(watcherLabel));
                         await loadTab();
                         onNotify('Watching it now', 'success');
                       },
@@ -1159,8 +1169,9 @@ export function AutomationView(props: {
                   disabled={!ciOwner.trim() || !ciRepo.trim() || !ciRef.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('ci.watch.add', { ...madeHere, owner: ciOwner.trim(), repo: ciRepo.trim(), ref: ciRef.trim() }),
-                    async () => {
-                      setCiOwner(''); setCiRepo('');
+                    async (_, emptied) => {
+                      setCiOwner(emptied(ciOwner));
+                      setCiRepo(emptied(ciRepo));
                       await loadTab();
                       onNotify('Watching the checks now', 'success');
                     },
@@ -1281,8 +1292,9 @@ export function AutomationView(props: {
                       targetBranch: glTarget.trim() || 'main',
                       title: glTitle.trim(),
                     }),
-                    async () => {
-                      setGlTitle(''); setGlSource('');
+                    async (_, emptied) => {
+                      setGlTitle(emptied(glTitle));
+                      setGlSource(emptied(glSource));
                       await loadMergeRequests({ isChanged: true });
                       onNotify('Created the merge request', 'success');
                     },
@@ -1354,8 +1366,8 @@ export function AutomationView(props: {
                   disabled={busyAction !== null || !linTeamId.trim() || !linTitle.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() }),
-                    async () => {
-                      setLinTitle('');
+                    async (_, emptied) => {
+                      setLinTitle(emptied(linTitle));
                       await loadLinearIssues({ isChanged: true });
                       onNotify('Created Linear issue', 'success');
                     },
@@ -1401,8 +1413,8 @@ export function AutomationView(props: {
                   disabled={busyAction !== null || !jiraProj.trim() || !jiraSummary.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('jira.issues.create', { projectKey: jiraProj.trim(), summary: jiraSummary.trim() }),
-                    async () => {
-                      setJiraSummary('');
+                    async (_, emptied) => {
+                      setJiraSummary(emptied(jiraSummary));
                       await loadJiraIssues({ isChanged: true });
                       onNotify('Created Jira issue', 'success');
                     },

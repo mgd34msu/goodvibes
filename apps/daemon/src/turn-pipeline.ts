@@ -100,7 +100,7 @@ import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
-import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
   attachmentFilesDir, earlierMessages, fileOfConversation, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts,
@@ -1566,7 +1566,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       live.activeTurnCount += 1;
       activeTurnSignalsByTurnId.set(ctx.turnId, ctx.signal);
       activeTurnSignalsBySessionId.set(ctx.session.id, { turnId: ctx.turnId, signal: ctx.signal });
-      const turnPowerReason = `Active turn: ${ctx.session.title}`;
+      const turnPowerReason = `Works on "${ctx.session.title}"`;
       activeTurnPowerReasons.set(ctx.turnId, turnPowerReason);
       if (live.powerManager) {
         void live.powerManager.setWorkSignal({
@@ -1591,7 +1591,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
         }
         if (pausedFleetSessions.has(ctx.session.id)) {
-          throw new Error(`Session "${ctx.session.id}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
         const cwd = ctx.session.worktreePath ?? project?.path;
@@ -1930,7 +1930,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
             }
             if (pausedFleetSessions.has(ctx.session.id)) {
-              throw new Error(`Session paused via fleet.pause before driver start: ${ctx.session.id}`);
+              throw new Error(CHAT_IS_PAUSED);
             }
             const attemptMcpGen = live.mcpConfigGeneration;
             const problem = await programAccounts.problem({ driverId: driver.id, acpAgentId: liveSec.acpAgentId });
@@ -2062,7 +2062,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 throw new Error(`Daemon stopped or turn aborted during driver startup: ${ctx.session.id}`);
               }
               if (pausedFleetSessions.has(ctx.session.id)) {
-                throw new Error(`Session paused via fleet.pause during driver startup: ${ctx.session.id}`);
+                throw new Error(CHAT_IS_PAUSED);
               }
               const liveSessAfterStart = sink.getSession(ctx.session.id);
               if (!liveSessAfterStart || liveSessAfterStart.status === 'closed') {
@@ -2707,7 +2707,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (driver.id !== 'native') {
               fleet.finishNode(fleetNodeId);
             }
-            if (result.cancelled || ctx.signal.aborted) {
+            // A pause that came after the end of the reply cut nothing off, so nothing goes on later.
+            const isWhole = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
+            if ((result.cancelled || ctx.signal.aborted) && !isWhole) {
               engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
             } else {
               engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
@@ -2769,7 +2771,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             id: ctx.turnId,
           }).catch(() => {});
         }
-        if (delegatedChildSessions.has(ctx.session.id) && !pausedFleetSessions.has(ctx.session.id)) {
+        // One that was paused after its reply had ended has nothing to go on with either.
+        const goesOnLater = pausedFleetSessions.has(ctx.session.id) && (sink.isClosed() || engine.isCutOffByPause(ctx.session.id));
+        if (delegatedChildSessions.has(ctx.session.id) && !goesOnLater) {
           const liveSess = !live.daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
           const hasNextTurnOrQueued = Boolean(
             liveSess

@@ -5,7 +5,7 @@ import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/sp
 import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
 import { keptDesktopDictations } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { loadPart } from '../lib/lazy-part.ts';
+import { loadAhead, loadPart, whenIdle } from '../lib/lazy-part.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import type { DictationTask } from '../lib/voice/dictation.ts';
@@ -28,8 +28,10 @@ interface Reading {
 /** What dictates. Once it is there, a dictation can also begin while the service is away. */
 let dictation: Promise<typeof import('../lib/voice/dictation.ts')> | undefined;
 
+const importDictation = (): NonNullable<typeof dictation> => import('../lib/voice/dictation.ts');
+
 function loadDictation(): NonNullable<typeof dictation> {
-  dictation ??= loadPart(() => import('../lib/voice/dictation.ts')).catch((err: unknown) => {
+  dictation ??= loadPart(importDictation).catch((err: unknown) => {
     dictation = undefined;
     throw err;
   });
@@ -183,6 +185,14 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   };
 
   useEffect(askForVoices, []);
+  // Loaded ahead, so that a press on the microphone never waits for it
+  useEffect(() => whenIdle(() => {
+    void loadAhead(async () => {
+      const part = importDictation();
+      await part;
+      dictation = part;
+    });
+  }), []);
 
   useEffect(() => {
     const onWakeChanged = (): void => {
@@ -266,7 +276,6 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
             return;
           }
           const { done, ...task } = beginRecording('command');
-          task.onStart();
           const onEnd = (): void => {
             task.onEnd();
             onRecorded();

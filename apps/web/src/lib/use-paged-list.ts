@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isSameList, rowsById, withKeptRows, withoutRepeats, withRestOf } from './same-rows.ts';
 
@@ -21,7 +21,7 @@ export interface PagedList<T, A = undefined> extends ListPage<T, A> {
   /** The search that `items` and `total` belong to; it follows the field after a short pause. */
   readonly shownQuery: string;
   readonly hasMore: boolean;
-  readonly setQuery: (query: string) => void;
+  readonly setQuery: (query: SetStateAction<string>) => void;
   /**
    * Searches at once, for a search that is started with a button. Rejects when that fails. False when something else was
    * asked for meanwhile, so that this is not what the list shows.
@@ -159,7 +159,9 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     return reload();
   }, [lookFor, reload]);
 
-  const setQuery = useCallback((next: string): void => {
+  const setQuery = useCallback((changed: SetStateAction<string>): void => {
+    const next = typeof changed === 'function' ? changed(queryRef.current) : changed;
+    if (next === queryRef.current) return;
     lookFor(next);
     typingPause.current = setTimeout(() => {
       readFromStart().catch((err: unknown) => latest.current.onError(err));

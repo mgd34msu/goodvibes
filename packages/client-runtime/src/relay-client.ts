@@ -109,17 +109,33 @@ export interface RelayTunnelDialer {
   dial(options: ClientRelayDialOptions, signal?: AbortSignal): Promise<RelayTunnelConnection>;
 }
 
+const importTunnel = (): Promise<typeof import('./relay-tunnel.ts')> => import('./relay-tunnel.ts');
+const importRedeem = (): Promise<typeof import('./relay-pair-redeem.ts')> => import('./relay-pair-redeem.ts');
+/** Each answers undefined while its part can't be had. */
+let getTunnel: () => Promise<typeof import('./relay-tunnel.ts') | undefined> = importTunnel;
+let getRedeem: () => Promise<typeof import('./relay-pair-redeem.ts') | undefined> = importRedeem;
+
+/** For an app whose files come from a server that can be away: `asPart` makes sure that a part comes later by itself then. */
+export function loadRelayPartsWith(asPart: <T>(load: () => Promise<T>) => () => Promise<T | undefined>): void {
+  getTunnel = asPart(importTunnel);
+  getRedeem = asPart(importRedeem);
+}
+
+async function relayPart<T>(get: () => Promise<T | undefined>): Promise<T> {
+  let cause: unknown;
+  const part = await get().catch((err: unknown) => {
+    cause = err;
+    return undefined;
+  });
+  if (part !== undefined) return part;
+  throw new Error('The part of GoodVibes for connections over a relay is not loaded yet. It loads as soon as the network is back.', { cause });
+}
+
 /**
  * Loads what a connection over a relay needs. A client does it as soon as it knows such a route: then nothing waits for it
  * later, and an installed web app has it stored for when nothing but the relay can be reached.
  */
-export async function loadRelayTunnel(): Promise<typeof import('./relay-tunnel.ts')> {
-  try {
-    return await import('./relay-tunnel.ts');
-  } catch (err) {
-    throw new Error('The part of GoodVibes for connections over a relay could not be loaded. Reload the page when the network is back.', { cause: err });
-  }
-}
+export const loadRelayTunnel = (): Promise<typeof import('./relay-tunnel.ts')> => relayPart(getTunnel);
 
 /** Opens the WebSocket to the relay, does the handshake and returns the tunnel. */
 export const relayDialer: RelayTunnelDialer = {
@@ -138,6 +154,5 @@ export async function parseRelayPairingPayload(
 export async function redeemPairingCodeOverRelay(
   opts: RedeemPairingCodeOverRelayOptions,
 ): Promise<RelayedPairingRedeemResult> {
-  const { redeemPairingCodeOverRelay: runRedeem } = await import('./relay-pair-redeem.ts');
-  return runRedeem(opts);
+  return (await relayPart(getRedeem)).redeemPairingCodeOverRelay(opts);
 }

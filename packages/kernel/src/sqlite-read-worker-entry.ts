@@ -21,6 +21,7 @@ import {
   type SessionWorkspaceRoot,
   type TurnUsage,
 } from '@goodvibes/contracts';
+import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
 import {
@@ -35,7 +36,6 @@ import {
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
 import { tornTexts } from './torn-texts.ts';
-import { UNINDEXED_ROWS } from './search-index.ts';
 import { storedEvent } from './stored-events.ts';
 import {
   readArchivedThroughSeqFromDb,

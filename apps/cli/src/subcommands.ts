@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isUnknownMethod, nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
@@ -497,8 +497,7 @@ async function ensureModuleRpc<T>(
   try {
     return await client.call<T>(method, params);
   } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+    if (isUnknownMethod(err)) {
       if (opts?.autoEnable === false) {
         throw new Error(
           `Opt-in module "${moduleId}" is disabled. Run \`goodvibes modules enable ${moduleId}\` to enable it.`,

@@ -289,9 +289,10 @@ const hangs = (program: string): string => (
 export function onceEach(say: Say): (line: string, program?: number) => void {
   const said = new Set<number | string>();
   return (line, program) => {
-    const what = program ?? line;
-    if (!said.has(what)) say(line);
-    said.add(what);
+    if (!said.has(line) && !(program !== undefined && said.has(program))) say(line);
+    said.add(line);
+    // What waits for a command and what waits for the rest of the service may have different numbers for one program.
+    if (program !== undefined) said.add(program);
   };
 }
 

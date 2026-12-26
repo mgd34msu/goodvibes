@@ -25,6 +25,7 @@ import {
   type SignInField,
 } from '@goodvibes/contracts/programs';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -154,7 +155,8 @@ function PasteField(props: {
   const [text, setText] = useState('');
   const send = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
-    if (text.trim() && await props.onSend(text.trim())) setText('');
+    const emptied = emptiedSince();
+    if (text.trim() && await props.onSend(text.trim())) setText(emptied(text));
   };
   return (
     <form className="gv-row" onSubmit={(event) => void send(event)}>
@@ -184,7 +186,7 @@ function FieldsForm(props: {
   const isComplete = props.fields.every((field) => values[field.name]?.trim() || field.isStored || field.isOptional);
   const send = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
-    if (isComplete && await props.onSend({ ...values })) setValues({});
+    if (isComplete && await props.onSend({ ...values })) setValues((now) => (now === values ? {} : now));
   };
   return (
     <form style={{ display: 'flex', flexDirection: 'column', gap: 6 }} onSubmit={(event) => void send(event)}>

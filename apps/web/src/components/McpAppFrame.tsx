@@ -1,7 +1,7 @@
 /** The page an MCP server has for one of its tools, in a frame kept apart from the web app. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { AppWindow, Code, RefreshCw } from 'lucide-react';
-import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { isRefused, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { CallOfPage, McpCallResult, ToolActivitySummary } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
@@ -188,7 +188,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
     try {
       return await use(false);
     } catch (error) {
-      if (!isStepUpRequiredError(error) && !errMsg(error).includes('Explicit user approval')) throw error;
+      if (!isStepUpRequiredError(error) && !isRefused(error, 'APPROVAL_NEEDED')) throw error;
     }
     return onceAllowed({ tool, args }, () => use(true));
   };

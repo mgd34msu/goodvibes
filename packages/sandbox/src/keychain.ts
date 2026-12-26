@@ -14,7 +14,10 @@ export const KEYCHAIN_ALLOWED_EXECUTABLES: ReadonlySet<string> = new Set([
 export interface ContainedKeychainCommandOptions {
   readonly stdin?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** `Infinity`: as long as it takes, for one that waits for a person. */
   readonly timeoutMs?: number | undefined;
+  /** Ends the command. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface ContainedKeychainCommandResult {
@@ -70,7 +73,9 @@ export function createContainedKeychainRunner(
     }
 
     const rawTimeout = options?.timeoutMs ?? defaultTimeoutMs;
-    const timeoutMs = Math.max(100, Math.min(60_000, Number.isFinite(rawTimeout) ? rawTimeout : defaultTimeoutMs));
+    const timeoutMs = rawTimeout === Infinity
+      ? undefined
+      : Math.max(100, Math.min(60_000, Number.isFinite(rawTimeout) ? rawTimeout : defaultTimeoutMs));
 
     let proc: ContainedProcessHandle;
     try {
@@ -96,6 +101,14 @@ export function createContainedKeychainRunner(
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const end = (): void => {
+      try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+      killTimer ??= setTimeout(() => {
+        try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+        readerKillController.abort();
+      }, 1_000);
+      unrefTimer(killTimer);
+    };
 
     try {
       // Pipe secret payload via stdin only, zeroing the intermediate UTF-8 buffer immediately.
@@ -116,16 +129,15 @@ export function createContainedKeychainRunner(
         }
       }
 
-      timer = setTimeout(() => {
-        timedOut = true;
-        try { proc.kill('SIGTERM'); } catch { /* already exited */ }
-        killTimer = setTimeout(() => {
-          try { proc.kill('SIGKILL'); } catch { /* already exited */ }
-          readerKillController.abort();
-        }, 1_000);
-        unrefTimer(killTimer);
-      }, timeoutMs);
-      unrefTimer(timer);
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          end();
+        }, timeoutMs);
+        unrefTimer(timer);
+      }
+      if (options?.signal?.aborted) end();
+      options?.signal?.addEventListener('abort', end, { once: true });
 
       const [stdoutRes, stderrRes, exitCode] = await Promise.all([
         readStreamBounded(proc.stdout, maxOutputBytes, readerKillController.signal),
@@ -147,6 +159,7 @@ export function createContainedKeychainRunner(
         stderr: stderrRes.text,
       };
     } finally {
+      options?.signal?.removeEventListener('abort', end);
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
     }

@@ -6,7 +6,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
-import { assertWithinWorkspace, BROWSER_FOLDERS, isWindowsStylePath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, BROWSER_FOLDERS, foldCase, inPlainLetters, isWindowsStylePath, knownBrowserFolders, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
@@ -224,19 +224,19 @@ const TEE_HEAD_RE = /\btee\b/;
 const TEE_RAW_DEV_RE = new RegExp(`\\s${RAW_BLOCK_DEV_SUFFIX_SRC}(?=$|[\\s;|&)])`);
 
 export const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly test: (s: string) => boolean; readonly label: string }> = [
-  { test: (s) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(s), label: 'shell fork bomb' },
-  { test: (s) => /\bmkfs(?:\.[a-z0-9]+)?\b/.test(s), label: 'formatting a filesystem with mkfs' },
+  { test: (s) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(s), label: 'a command that starts itself over and over until nothing else can run (fork bomb)' },
+  { test: (s) => /\bmkfs(?:\.[a-z0-9]+)?\b/.test(s), label: 'formatting a disk (mkfs)' },
   {
     test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, DD_HEAD_RE, DD_OF_RAW_DEV_RE),
-    label: 'overwriting a raw block device with dd',
+    label: 'overwriting a disk (dd)',
   },
   {
     test: (s) => s.includes('/dev/') && new RegExp(`(?:&>>?|>>?|>\\||<>)\\s*${RAW_BLOCK_DEV_SUFFIX_SRC}`).test(s),
-    label: 'redirecting output onto a raw block device',
+    label: 'writing straight onto a disk',
   },
   {
     test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, TEE_HEAD_RE, TEE_RAW_DEV_RE),
-    label: 'writing directly to a raw block device with tee',
+    label: 'writing straight onto a disk (tee)',
   },
 ];
 
@@ -624,9 +624,28 @@ function segmentMatchesSensitiveGlob(seg: string): boolean {
   return false;
 }
 
-export function pathMatchesSensitivePattern(rawPath: string): boolean {
+/** Whether this names the folder of a browser that was found where nobody expects one, or something in it. */
+function namesFoundBrowser(text: string): boolean {
+  const folders = knownBrowserFolders();
+  if (folders.size === 0) return false;
+  const home = process.env['HOME']?.trim() || homedir();
+  const lowerText = foldCase(text);
+  return [...folders].some((folder) => {
+    const inHome = folder.startsWith(`${home}/`) ? ['~', '$HOME', '${HOME}'].map((name) => `${name}${folder.slice(home.length)}`) : [];
+    return [folder, ...inHome].some((name) => {
+      const lowerName = foldCase(name);
+      for (let at = lowerText.indexOf(lowerName); at >= 0; at = lowerText.indexOf(lowerName, at + 1)) {
+        if (/^(?:$|[\s/"';|&><)`*?[\]{}])/.test(lowerText.slice(at + lowerName.length, at + lowerName.length + 1))) return true;
+      }
+      return false;
+    });
+  });
+}
+
+export function pathMatchesSensitivePattern(asWritten: string): boolean {
+  const rawPath = inPlainLetters(asWritten);
   const slashPath = rawPath.replace(/\\/g, '/');
-  if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath) || re.test(slashPath))) return true;
+  if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath) || re.test(slashPath)) || namesFoundBrowser(rawPath)) return true;
   const braceRes = rawPath.includes('{') && rawPath.includes('}') ? expandShellBraces(rawPath, 64) : { values: [rawPath], truncated: false };
   if (braceRes.truncated) {
     // Truncated brace expansion touching dotfiles, extensions, wildcards, or brace-led path segments: fail closed.

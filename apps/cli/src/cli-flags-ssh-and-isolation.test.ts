@@ -21,7 +21,7 @@ import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands, executeWriteQuit, type SlashCommandContext } from './commands.ts';
 import { NativeConversationIntakeJournal, validateIntakeBinding } from './intake-journal.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
-import { installSshToolOverrides, parseSshTarget, PYTHON_SSH_TOOL_SHIM, sanitizeRemoteEnv, SshToolShimClient } from './ssh-remote.ts';
+import { installSshToolOverrides, parseSshTarget, PYTHON_SSH_TOOL_SHIM, sanitizeRemoteEnv, sshToolProgram, SshToolShimClient } from './ssh-remote.ts';
 import { handleExtendedSubcommand, handleServiceSubcommand } from './subcommands.ts';
 import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
 
@@ -212,7 +212,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
         {
           cwd: dir,
           spawnImpl: () => {
-            const p = Bun.spawn(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+            const p = Bun.spawn(['python3', '-u', '-c', sshToolProgram()], {
               cwd: dir,
               stdin: 'pipe',
               stdout: 'pipe',

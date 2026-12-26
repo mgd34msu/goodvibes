@@ -5,14 +5,13 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { RefusedError, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import {
   evaluateAppGlobalShortcut,
   evaluateChatSearchKeydown,
   isEditableKeyTarget,
 } from '../lib/keyboard-shortcut-guards.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
-import { isRpcForbidden } from '../lib/rpc-helpers.ts';
 import { StepUpCancelledError, type StepUpChallengePrompt, type StepUpRpcClient } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -941,13 +940,6 @@ describe('H4: ConnectionGate Passkey Step-Up Dismiss button & defensive non-stri
 });
 
 describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDevices', () => {
-  test('isRpcForbidden recognizes daemon scope denial & HTTP 403 while ignoring non-forbidden errors', () => {
-    expect(isRpcForbidden(new Error('Paired device "dev-1" lacks "admin" scope required for "remote.listDevices"'))).toBe(true);
-    expect(isRpcForbidden(new Error('HTTP 403 Forbidden'))).toBe(true);
-    expect(isRpcForbidden(new Error('Unknown RPC method: remote.listDevices'))).toBe(false);
-    expect(isRpcForbidden(new Error('Request timed out'))).toBe(false);
-  });
-
   test('resolveSelectedPushDeviceId preserves saved deviceId on empty/403 list and clears when all listed devices are revoked', () => {
     expect(
       resolveSelectedPushDeviceId({
@@ -971,7 +963,7 @@ describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDe
     const notifications: Array<{ msg: string; tone?: string | undefined }> = [];
     const client = makeMockClient(async (method) => {
       if (method === 'remote.listDevices') {
-        throw new Error('Paired device "dev-phone-99" lacks "admin" scope required for "remote.listDevices"');
+        throw new RefusedError('FORBIDDEN', 'Paired device "dev-phone-99" lacks "admin" scope required for "remote.listDevices"');
       }
       return {};
     });
@@ -1630,7 +1622,7 @@ describe('H5 standalone PhoneNodeView 403 fallback', () => {
     const errors: string[] = [];
     const client = makeMockClient(async (method) => {
       if (method === 'remote.listDevices') {
-        throw new Error('Paired device "dev-solo-1" lacks "admin" scope required for "remote.listDevices"');
+        throw new RefusedError('FORBIDDEN', 'Paired device "dev-solo-1" lacks "admin" scope required for "remote.listDevices"');
       }
       return {};
     });

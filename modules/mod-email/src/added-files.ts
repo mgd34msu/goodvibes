@@ -100,7 +100,6 @@ export class AddedFiles {
         for (let part: ArrivedPart = { received: 0, isWhole: false }; !part.isWhole;) {
           signal?.throwIfAborted();
           const bytes = await read(part.received, Math.min(part.received + READ_BYTES, sizeBytes));
-          if (bytes.length === 0 && sizeBytes > 0) throw new Error(`"${name}" became smaller while it was read, so the mail was not sent.`);
           part = this.addPiece({ fileId: id, name, sizeBytes, offset: part.received, bytes });
         }
         named.push({ id, name });

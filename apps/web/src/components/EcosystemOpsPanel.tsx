@@ -4,6 +4,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useForgeList, type ForgeList, type ReadForgePage } from '../lib/use-forge-list.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -128,7 +129,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
 
   const disabled = !client || busy;
 
-  const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<unknown> => {
+  const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string, onDone?: () => void): Promise<unknown> => {
     if (!client || busy) return undefined;
     const req = hostGuard.capture();
     setBusy(true);
@@ -137,6 +138,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
       if (!hostGuard.isCurrent(req)) return undefined;
       setResultTitle(label);
       setResultJson(previewJson(res));
+      onDone?.();
       if (okMsg) onNotify(okMsg, 'success');
       return res;
     } catch (err) {
@@ -302,17 +304,18 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 className="gv-btn"
                 disabled={disabled || (!bbToken && !bbWebhookSecret)}
                 onClick={() => {
-                  const tokenVal = bbToken;
-                  const whVal = bbWebhookSecret;
-                  setBbToken('');
-                  setBbWebhookSecret('');
+                  const emptied = emptiedSince();
                   void runRpc(
                     'bitbucket.configure',
                     () => callWithStepUp('bitbucket.configure', {
-                      ...(tokenVal ? { token: tokenVal } : {}),
-                      ...(whVal ? { webhookSecret: whVal } : {}),
+                      ...(bbToken ? { token: bbToken } : {}),
+                      ...(bbWebhookSecret ? { webhookSecret: bbWebhookSecret } : {}),
                     }),
                     'Saved Bitbucket credentials to vault',
+                    () => {
+                      setBbToken(emptied(bbToken));
+                      setBbWebhookSecret(emptied(bbWebhookSecret));
+                    },
                   );
                 }}
               >
@@ -400,17 +403,18 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 className="gv-btn"
                 disabled={disabled || (!azPat && !azWebhookSecret)}
                 onClick={() => {
-                  const patVal = azPat;
-                  const whVal = azWebhookSecret;
-                  setAzPat('');
-                  setAzWebhookSecret('');
+                  const emptied = emptiedSince();
                   void runRpc(
                     'azdo.configure',
                     () => callWithStepUp('azdo.configure', {
-                      ...(patVal ? { pat: patVal } : {}),
-                      ...(whVal ? { webhookSecret: whVal } : {}),
+                      ...(azPat ? { pat: azPat } : {}),
+                      ...(azWebhookSecret ? { webhookSecret: azWebhookSecret } : {}),
                     }),
                     'Saved Azure DevOps credentials to vault',
+                    () => {
+                      setAzPat(emptied(azPat));
+                      setAzWebhookSecret(emptied(azWebhookSecret));
+                    },
                   );
                 }}
               >
@@ -495,8 +499,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 const primary = extPrimarySecret;
                 const webhook = extWebhookSecret;
                 const server = extServer.trim();
-                setExtPrimarySecret('');
-                setExtWebhookSecret('');
+                const emptied = emptiedSince();
                 const payload: Record<string, string> = {};
                 if (server) payload[EXTENDED_SERVERS[extAdapter].field] = server;
                 if (extAdapter === 'matrix' && primary) payload['matrixAccessToken'] = primary;
@@ -513,6 +516,10 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                   'channels.extended.configure',
                   () => callWithStepUp('channels.extended.configure', payload),
                   `Saved for ${EXTENDED_SERVERS[extAdapter].name}`,
+                  () => {
+                    setExtPrimarySecret(emptied(primary));
+                    setExtWebhookSecret(emptied(webhook));
+                  },
                 );
               }}
             >

@@ -9,7 +9,7 @@ import { startDaemon, type RunningDaemon } from '@goodvibes/daemon';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { createLiveSshPolicyEvaluator, runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { parseSshTarget, PYTHON_SSH_TOOL_SHIM, SshToolShimClient } from './ssh-remote.ts';
+import { parseSshTarget, sshToolProgram, SshToolShimClient } from './ssh-remote.ts';
 import {
   buildContextInspectorModal,
   computeContextInspectorMaxScrollBack,
@@ -139,7 +139,7 @@ describe('ssh live policy and context', () => {
         {
           cwd: dir,
           spawnImpl: () =>
-            spawnContainedProcess([pythonBin!, '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+            spawnContainedProcess([pythonBin!, '-u', '-c', sshToolProgram()], {
               cwd: dir,
               sandboxPolicy: 'host',
               stdin: 'pipe',
@@ -262,7 +262,7 @@ describe('ssh live policy and context', () => {
       stderr: (chunk) => { stderrBuf += chunk; },
       standaloneDaemonOptions: { dataDir: dir, dbPath: ':memory:', writeDiscoveryFile: false },
       sshSpawnImpl: () =>
-        spawnContainedProcess([pythonBin!, '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+        spawnContainedProcess([pythonBin!, '-u', '-c', sshToolProgram()], {
           cwd: dir,
           sandboxPolicy: 'host',
           stdin: 'pipe',

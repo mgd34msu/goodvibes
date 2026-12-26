@@ -1,4 +1,4 @@
-import type { GoodVibesRpcCallOptions } from '@goodvibes/client-runtime';
+import { GoodVibesRpcError, type GoodVibesRpcCallOptions } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 
 export interface VoiceRpcCaller {
@@ -35,6 +35,8 @@ export type VoiceCaptureStartResult =
   | {
       readonly mode: 'fallback';
       readonly reason: string;
+      /** The service has tried the microphone, so `reason` tells about that one. */
+      readonly isTried?: boolean | undefined;
     };
 
 export interface VoiceCaptureDiagnosis {
@@ -123,18 +125,6 @@ export interface VoiceSpeakResult {
 const MAX_SPOKEN_PUSH_CHARS = 4096;
 /** The chat shows that a message is being read aloud, with a button that stops it. */
 const SPOKEN_CALL = { isShown: true };
-
-function isCaptureUnavailableError(err: unknown): boolean {
-  if (isRpcNotFound(err)) return true;
-  const msg = errMsg(err).toLowerCase();
-  return (
-    msg.includes('no program that can record')
-    || msg.includes('could not be started')
-    || msg.includes('no microphone')
-    || msg.includes('enoent')
-    || msg.includes('disabled')
-  );
-}
 
 /**
  * Streaming voice client wrapping `mod-voice` push-to-talk capture (`voice.capture.*`)
@@ -265,10 +255,9 @@ export class VoiceStreamClient {
         this.activeCaptureSpec = null;
         this.captureState = 'idle';
       }
-      if (isCaptureUnavailableError(err)) {
-        return { mode: 'fallback', reason: errMsg(err) };
-      }
-      throw err;
+      // Not one without the method, one that doesn't allow it, or a lost connection
+      const isTried = err instanceof GoodVibesRpcError && err.code === 'INTERNAL_ERROR';
+      return { mode: 'fallback', reason: errMsg(err), isTried };
     }
   }
 

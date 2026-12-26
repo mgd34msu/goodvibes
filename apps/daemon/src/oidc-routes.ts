@@ -42,6 +42,26 @@ function transactionCookie(redirectUri: string | undefined, state: string, maxAg
   return `${OIDC_TX_COOKIE_NAME}=${state}; HttpOnly; SameSite=Lax; Path=${path}; Max-Age=${maxAgeSec}${isSecure ? '; Secure' : ''}`;
 }
 
+const NOT_SET_UP = 'Single sign-on is not switched on here.';
+
+const escaped = (text: string): string => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+
+const notSignedInPage = (message: string, back: string): string => `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Not signed in - GoodVibes</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:36em;margin:20vh auto;padding:0 1em;overflow-wrap:anywhere}</style></head>
+<body><h1>Not signed in</h1><p>${escaped(message)}</p><p><a href="${escaped(back)}">Back to GoodVibes</a></p></body></html>`;
+
+/** Why nobody was signed in: a page in the browser of the person, and data for a program. */
+function notSignedIn(req: Request, url: URL, code: string, message: string, status: number, cookie?: string): Response {
+  const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+  if (cookie !== undefined) headers.append('set-cookie', cookie);
+  if (!req.headers.get('accept')?.toLowerCase().includes('text/html')) {
+    return Response.json({ ok: false, code, message }, { status, headers });
+  }
+  headers.set('content-type', 'text/html; charset=utf-8');
+  return new Response(notSignedInPage(message, rootFrom(url.pathname)), { status, headers });
+}
+
 export interface StoredOidcConfig extends OidcSsoConfig {
   readonly enabled: boolean;
   readonly workspaceIds?: readonly string[] | undefined;
@@ -120,10 +140,9 @@ function computeOidcOpenAllowlistStatus(cfg: {
   if (!openToAllVerifiedAccounts) {
     return { openToAllVerifiedAccounts: false };
   }
-  const effectiveDefaultRole = cfg.defaultRole ?? 'viewer';
   return {
     openToAllVerifiedAccounts: true,
-    warning: `OIDC SSO is enabled with no allowed emails or email domains configured: any verified account at this identity provider can sign in with defaultRole "${effectiveDefaultRole}". Configure allowedEmails or allowedEmailDomains to restrict access.`,
+    warning: `Every account of the sign-in service can sign in here, with the role "${cfg.defaultRole ?? 'viewer'}". Enter email addresses or domains to let in only those.`,
   };
 }
 
@@ -261,9 +280,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
 
   const revokeUserLocally = (userId: string, reason?: string): { readonly epoch: number } => {
     const trimmed = userId.trim();
-    if (!trimmed) {
-      throw new Error('userId cannot be empty');
-    }
+    if (!trimmed) throw new Error('Say which account.');
     const currentMap = readRevokedUsers();
     const prevEpoch = currentMap[trimmed]?.epoch ?? 0;
     const nextEpoch = prevEpoch + 1;
@@ -286,9 +303,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
 
   const unrevokeUserLocally: DaemonOidcAuthService['unrevokeUserLocally'] = (userId) => {
     const trimmed = userId.trim();
-    if (!trimmed) {
-      throw new Error('userId cannot be empty');
-    }
+    if (!trimmed) throw new Error('Say which account.');
     const currentMap = readRevokedUsers();
     const existing = currentMap[trimmed];
     if (!existing) {
@@ -342,7 +357,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
   };
 
   const handleOidcStart: DaemonOidcAuthService['handleOidcStart'] = async (req, helpers) => {
-    const { isHttpsRequest, withCors } = helpers;
+    const { url, isHttpsRequest, withCors } = helpers;
     if (req.method !== 'GET') {
       return withCors(
         new Response('Method Not Allowed', {
@@ -354,14 +369,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) return withCors(badRelay);
     const active = await getOidcService();
-    if (!active) {
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_NOT_CONFIGURED', message: 'OIDC SSO is not configured or enabled' },
-          { status: 404, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-        ),
-      );
-    }
+    if (!active) return withCors(notSignedIn(req, url, 'OIDC_NOT_CONFIGURED', NOT_SET_UP, 404));
     try {
       const started = await active.service.beginAuthorization();
       const maxAgeSec = Math.max(60, Math.floor(OIDC_TRANSACTION_TTL_MS / 1000));
@@ -375,12 +383,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       return withCors(new Response(null, { status: 302, headers }));
     } catch (err) {
       const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), daemon.secretValuesProvider());
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_START_FAILED', message: safeMsg },
-          { status: 502, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-        ),
-      );
+      return withCors(notSignedIn(req, url, 'OIDC_START_FAILED', safeMsg, 502));
     }
   };
 
@@ -388,6 +391,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const { url, isHttpsRequest, withCors } = helpers;
     const secureAttr = isHttpsRequest ? '; Secure' : '';
     const clearTxCookie = transactionCookie(readStoredConfig()?.redirectUri, '', 0, isHttpsRequest);
+    const refuse = (code: string, message: string, status: number): Response =>
+      withCors(notSignedIn(req, url, code, message, status, clearTxCookie));
 
     if (req.method !== 'GET') {
       return withCors(
@@ -400,41 +405,20 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) return withCors(badRelay);
     const active = await getOidcService();
-    if (!active) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_NOT_CONFIGURED', message: 'OIDC SSO is not configured or enabled' },
-          { status: 404, headers },
-        ),
-      );
-    }
-
-    const idpError = url.searchParams.get('error')?.trim();
-    if (idpError) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_IDP_ERROR', message: `OIDC identity provider returned error: ${idpError}` },
-          { status: 401, headers },
-        ),
-      );
-    }
+    if (!active) return refuse('OIDC_NOT_CONFIGURED', NOT_SET_UP, 404);
 
     const code = url.searchParams.get('code')?.trim() ?? '';
     const state = url.searchParams.get('state')?.trim() ?? '';
     const txCookieState = daemon.auth.readCookieValue(req, OIDC_TX_COOKIE_NAME)?.trim() ?? '';
-    if (!code || !state || !txCookieState || !constantTimeEqualUtf8(state, txCookieState)) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_STATE_MISMATCH', message: 'Missing or mismatched OIDC transaction state cookie' },
-          { status: 400, headers },
-        ),
-      );
+    const isBegunHere = Boolean(state && txCookieState) && constantTimeEqualUtf8(state, txCookieState);
+    const idpError = url.searchParams.get('error')?.trim();
+    if (idpError) {
+      // Anybody can write a link with any words in it, so they are shown only for a sign-in that this browser began
+      const words = isBegunHere ? firstChars(url.searchParams.get('error_description')?.trim() || idpError, 500) : '';
+      return refuse('OIDC_IDP_ERROR', words ? `The sign-in service says: ${words}` : 'The sign-in service did not sign you in.', 401);
+    }
+    if (!code || !isBegunHere) {
+      return refuse('OIDC_STATE_MISMATCH', 'This sign-in was not begun in this browser, or too long ago. Begin it again.', 400);
     }
 
     let verified: Awaited<ReturnType<OidcSsoService['completeAuthorization']>>;
@@ -442,32 +426,14 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       verified = await active.service.completeAuthorization({ code, state });
     } catch (err) {
       const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), daemon.secretValuesProvider());
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_VERIFICATION_FAILED', message: safeMsg },
-          { status: 401, headers },
-        ),
-      );
+      return refuse('OIDC_VERIFICATION_FAILED', safeMsg, 401);
     }
 
     const userId = verified.sub;
     const nowMs = daemon.clockNow();
     const revokedRecord = readRevokedUsers()[userId];
     if (revokedRecord && revokedRecord.blocked !== false) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          {
-            ok: false,
-            code: 'USER_REVOKED',
-            message: `User "${userId}" has been revoked by an administrator`,
-          },
-          { status: 403, headers },
-        ),
-      );
+      return refuse('USER_REVOKED', `The account "${userId}" is blocked here and can't sign in.`, 403);
     }
     // Re-authenticated user after explicit unrevocation receives a fresh epoch > revoked.epoch,
     // UNLESS the cluster authority document carries a permanent revocation tombstone for this user.
@@ -477,14 +443,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       try {
         const doc = cluster.group.getAuthorityDocument();
         if (doc && clusterRt.isEffectivelyRevoked(doc, 'user', userId)) {
-          const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-          headers.append('set-cookie', clearTxCookie);
-          return withCors(
-            Response.json(
-              { ok: false, code: 'USER_REVOKED', message: `User "${userId}" is revoked in cluster authority` },
-              { status: 403, headers },
-            ),
-          );
+          return refuse('USER_REVOKED', `The account "${userId}" is blocked in your group of machines and can't sign in.`, 403);
         }
       } catch {
         // ignore
@@ -523,14 +482,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         daemon.auth.revokeCookieConnections,
       )
     ) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: 'Too many active browser sessions' },
-          { status: 429, headers },
-        ),
-      );
+      return refuse('RATE_LIMITED', 'Too many browsers are signed in here already. Sign out in one of them first.', 429);
     }
 
     const sessionCookie = randomBytes(24).toString('base64url');
@@ -823,7 +775,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(clusterRevoked
             ? {
                 clusterRevoked: true,
-                warning: `Local revocation cleared for "${p.userId}", but cluster authority still carries an active revocation tombstone; this user remains blocked while in the cluster.`,
+                warning: `"${p.userId}" is no longer blocked by this machine, but still in your group of machines, and can't sign in while this machine is in it.`,
               }
             : {}),
         };

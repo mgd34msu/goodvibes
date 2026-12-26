@@ -6,11 +6,11 @@
 import { homedir } from 'node:os';
 import { isAbsolute, posix, relative, resolve } from 'node:path';
 import { normalizeCandidatePath } from '@goodvibes/policy';
-import { isCaseInsensitivePlatform, isPathAtOrInside, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { foldCase, isCaseInsensitivePlatform, isPathAtOrInside, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
 const withSlashes = (path: string): string => path.replaceAll('\\', '/');
-const sameCase = (path: string): string => (isCaseInsensitivePlatform() ? path.toLowerCase() : path);
+const sameCase = (path: string): string => (isCaseInsensitivePlatform() ? foldCase(path) : path);
 
 function followed(path: string): string {
   try {

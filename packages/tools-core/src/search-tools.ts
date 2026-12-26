@@ -18,7 +18,8 @@ import {
 import { z } from 'zod';
 import { canOpenFolder, canRead, isNoAccessError, leftOutNote, ripgrepMessages } from './file-search.ts';
 import { encodeFileText } from './file-text.ts';
-import { fitsPattern, folderOf, patternOfFiles, walkFiles, type LeftOut } from './file-walk.ts';
+import { filesIn, filesLike, fitsPattern, patternOfFiles, walkFiles, type FilesToSearch, type LeftOut } from './file-walk.ts';
+import { Ignored, ignoresPlacesEverywhere, repositoryAbove } from './ignored-files.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRunOutput } from './index.ts';
 import { paceProgress } from './mcp/progress.ts';
 import { resolveWorkspaceRoots, type ResolvedWorkspaceRoots } from './multi-workspace.ts';
@@ -340,9 +341,6 @@ async function searchIn(folder: SearchedFolder, file: SearchedFile, open: () => 
   }
 }
 
-/** These folders are only searched when the pattern names them, also when it is for hidden files. */
-const NOT_ALL_HIDDEN = ['.git', '.goodvibes'];
-
 /**
  * Whether ripgrep has searched all of it. It goes by names, and a command could put a link in the place of a folder, a file
  * or a `.gitignore` at any time, so it runs in the sandbox with nothing of the person's in it but the workspace.
@@ -351,7 +349,7 @@ async function searchWithRipgrep(
   program: string,
   { query, regex }: GrepInput,
   wanted: Wanted | undefined,
-  glob: string | undefined,
+  { glob, named: { folder: below, isHidden, never } }: FilesToSearch,
   search: Search,
   ctx: ToolExecutionContext,
   roots: ResolvedWorkspaceRoots,
@@ -366,19 +364,12 @@ async function searchWithRipgrep(
       continue;
     }
     // What the pattern names is searched although it is hidden or ignored.
-    let path = folder.file ? `./${folder.file}` : '.';
-    const args: string[] = [];
-    // These follow the pattern that was given, so that it can't take them back.
-    let left = SENSITIVE_RIPGREP_EXCLUDE_GLOBS;
-    if (glob && !glob.startsWith('!')) {
-      const below = folderOf(glob);
-      if (below && !folder.file && isFolder(join(folder.dir, below))) path = `./${below}`;
-      if (/(?:^|[/{,])\.[^./]/.test(glob)) {
-        args.push('--hidden');
-        left = [...left, ...NOT_ALL_HIDDEN.filter((name) => !glob.split(/[/{},]/).includes(name)).map((name) => `!${name}`)];
-      }
-    }
-    for (const one of [...(glob ? [glob] : []), ...left]) args.push('--glob', one);
+    const path = folder.file ? `./${folder.file}` : below && isFolder(join(folder.dir, below)) ? `./${below}` : '.';
+    const args: string[] = isHidden ? ['--hidden'] : [];
+    // It doesn't see all of a repository whose top is the home folder.
+    if (repositoryAbove(folder.dir)) args.push('--no-require-git');
+    // The last ones count, so that the pattern that was given can't take those before it back.
+    for (const one of [...(glob ? [glob] : []), ...SENSITIVE_RIPGREP_EXCLUDE_GLOBS, ...never.map((name) => `!${name}`)]) args.push('--glob', one);
     args.push('-e', query, ...(marksOldFiles ? ['-e', OLD_BYTES] : []), '--', path);
     const run = async (how: readonly string[], onOutput: (piece: Uint8Array) => void): Promise<boolean> => {
       const messages: Uint8Array[] = [];
@@ -436,7 +427,7 @@ async function searchWithRipgrep(
   return true;
 }
 
-async function searchAlone(wanted: Wanted, glob: string | undefined, search: Search, ctx: ToolExecutionContext): Promise<void> {
+async function searchAlone(wanted: Wanted, { glob, named }: FilesToSearch, search: Search, ctx: ToolExecutionContext): Promise<void> {
   const { wanted: pattern, excluded } = patternOfFiles(glob ?? '**', true);
   const isExcluded = (path: string): boolean => excluded !== undefined && fitsPattern(excluded, path);
   const pace = searchPace(ctx.signal);
@@ -470,7 +461,8 @@ async function searchAlone(wanted: Wanted, glob: string | undefined, search: Sea
     const top = openedFolder(folder, search.unreadable);
     if (!top) continue;
     try {
-      for await (const { path, name, folder: held } of walkFiles(top, pattern, left, ctx.signal, isLeftOut)) {
+      const above = await Ignored.above(folder.dir, folder.root, pace);
+      for await (const { path, name, folder: held } of walkFiles(top, pattern, left, ctx.signal, isLeftOut, { named, above })) {
         search.isAtLeast ||= enough.isOver(() => found.hasEnough());
         if (search.isAtLeast) break;
         await searchOne(folder, found.file(number, path), () => held.open(name, TO_READ));
@@ -495,7 +487,7 @@ async function searchHere(program: string | null, input: GrepInput, named: strin
   // What may hold secrets is left out, whether it could be opened or not.
   if (unreached.length > 0 && isSensitiveWorkspaceFilePath(join(dir!, '_').replaceAll('\\', '/'))) unreached.length = 0;
   const isOfFolder = named !== undefined && !named.startsWith('!') && folders.some((folder) => !folder.file && isFolder(join(folder.dir, named)));
-  const glob = isOfFolder ? `${named.replace(/\/+$/, '')}/**` : named;
+  const files = isOfFolder ? filesIn(named) : filesLike(named);
   let [wanted, fault]: [Wanted | undefined, string] = [undefined, ''];
   try {
     wanted = regex ? wantedPattern(query) : wantedText(query);
@@ -520,13 +512,15 @@ async function searchHere(program: string | null, input: GrepInput, named: strin
   };
   let search = newSearch();
   try {
+    // For ripgrep, `?` and `[a-z]` stand for a byte of a name, and most letters have more than one outside ASCII.
+    const isForRipgrep = program !== null && !/(?:^|[^\\])[?[]/.test(files.glob ?? '') && !await ignoresPlacesEverywhere(searchPace(ctx.signal));
     // The sandbox, for one, doesn't take a workspace that lies in a protected place.
-    const isDone = program !== null && await searchWithRipgrep(program, input, wanted, glob, search, ctx, roots).catch(() => false);
+    const isDone = isForRipgrep && await searchWithRipgrep(program, input, wanted, files, search, ctx, roots).catch(() => false);
     ctx.signal.throwIfAborted();
     if (!isDone) {
       if (!wanted) return fault;
       search = newSearch();
-      await searchAlone(wanted, glob, search, ctx);
+      await searchAlone(wanted, files, search, ctx);
     }
   } finally {
     progress?.end();
@@ -540,7 +534,7 @@ export function createGrepTool(env: Readonly<Record<string, string | undefined>>
   return {
     name: 'grep',
     riskClass: 'read',
-    description: 'Search text or regex across workspace files of any size with optional glob filter. Files that are hidden, hold no text or are ignored (by .gitignore where ripgrep is there, otherwise those in folders like node_modules and dist) are left out, unless `dir` or `glob` names their folder. Files that hold secrets, such as .env and keys, always are.',
+    description: 'Search text or regex across workspace files of any size with optional glob filter. Files that are hidden, hold no text or are ignored by .gitignore and the like are left out, unless `dir` or `glob` names their folder. Files that hold secrets, such as .env and keys, always are.',
     inputSchema: z.object({
       query: z.string().min(1).describe('Text or regular expression to search for, within one line'),
       dir: z.string().optional().describe('Subdirectory inside workspace, or one file'),

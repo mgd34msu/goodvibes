@@ -77,6 +77,7 @@ export * from './text-piece.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
+export * from './saved-keys.ts';
 export type * from './mcp-pages.ts';
 export * from './time-zone.ts';
 export * from './transcript.ts';
@@ -684,7 +685,10 @@ export interface FoundFile {
 
 /** A file that a tool holds open. It stays the same one until it is closed, whatever becomes of its path. */
 export interface OpenedFile extends FoundFile {
-  /** The bytes from one place up to another, or to the end if that comes first. */
+  /**
+   * The bytes from one place up to another, piece by piece from the beginning to `sizeBytes`. Throws when they have changed
+   * since the file was opened; what was only added to its end does no harm.
+   */
   readonly read: (from: number, to: number) => Promise<Uint8Array>;
   readonly close: () => void;
 }

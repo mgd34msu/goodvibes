@@ -2379,7 +2379,7 @@ export function createMemoryModule(
       ctx.registerRpc({
         method: 'memory.curate',
         riskClass: 'read',
-        description: 'Score candidate memory durability, secret safety, and class via System One batteries',
+        description: 'Have the decision model tell what is worth remembering, and of what kind it is',
         inputSchema: z.object({ text: z.string().trim().min(1).max(16_384) }),
         handler: async (p) => {
           assertActive();

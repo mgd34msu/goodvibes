@@ -5,8 +5,8 @@ import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
-import { removeTree, removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
-import { BootRollbackCoordinator, crashedAgain, CRASH_LOOP_WINDOW_MS, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
+import { removeTree, removeTreeSync, SILENCE_MS, STUCK_AFTER_MS, writeFileAtomic } from '@goodvibes/sandbox';
+import { BootRollbackCoordinator, failedAgain, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
 import { whatIsKept } from './kept-database.ts';
 import {
   byHand,
@@ -95,11 +95,16 @@ export class CheckoutUpdate {
     // The service may have been started without the folder Bun is in.
     env['PATH'] = [dirname(process.execPath), env['PATH']].filter(Boolean).join(delimiter);
     env['GIT_TERMINAL_PROMPT'] = '0';
+    // Any command of Git may load what a partial clone has left out. Neither tells then how far it is.
+    env['GIT_HTTP_LOW_SPEED_LIMIT'] ??= '1';
+    env['GIT_HTTP_LOW_SPEED_TIME'] ??= String(SILENCE_MS / 1_000);
+    env['BUN_CONFIG_HTTP_IDLE_TIMEOUT'] ??= String(SILENCE_MS / 1_000);
     return { ...env, ...more };
   }
 
   private async do(argv: readonly string[], options: Partial<CommandOptions> = {}): Promise<string> {
     const { exitCode, stdout, stderr, stopped } = await this.run(argv, { cwd: this.root, ...options, env: this.env(options.env) });
+    if (stopped === 'timeout') throw new Error('the Git server has not answered for a minute');
     if (stopped) throw new Error('GoodVibes was ended');
     if (exitCode !== 0) throw new Error(reasonIn(stderr) ?? reasonIn(stdout) ?? `${argv.slice(0, 2).join(' ')} ended with ${exitCode}`);
     return stdout;
@@ -132,12 +137,12 @@ export class CheckoutUpdate {
   }
 
   /** What is there now, and what its branch has. */
-  async look(): Promise<{ readonly installed: CheckoutVersion; readonly newest: CheckoutVersion; readonly isNewer: boolean }> {
+  async look(signal?: AbortSignal): Promise<{ readonly installed: CheckoutVersion; readonly newest: CheckoutVersion; readonly isNewer: boolean }> {
     const installed = await this.installed();
     await this.git('rev-parse', '--verify', '--quiet', '@{upstream}').catch(() => {
       throw new Error(`the checkout in ${this.root} is not on a branch that is updated from a server`);
     });
-    await this.git('fetch', '--quiet');
+    await this.do(['git', 'fetch', '--progress'], { signal, silentAfterMs: SILENCE_MS });
     const [own, missing] = (await this.git('rev-list', '--left-right', '--count', 'HEAD...@{upstream}')).trim().split(/\s+/).map(Number);
     if (!missing) return { installed, newest: installed, isNewer: false };
     const newest = await this.version('@{upstream}');
@@ -234,17 +239,17 @@ export class CheckoutUpdate {
   }
 
   /**
-   * Goes back from a version that is in place and has crashed again and again since, counted as for a release, or that
-   * the last start wanted gone.
+   * Goes back from a version that is in place and has failed to start again and again since, counted as for a release, or
+   * that the last start wanted gone.
    */
   async goBackFromFailure(dataDir: string, bootRollback: BootRollbackCoordinator): Promise<Undone | undefined> {
     const plan = this.planOnTrial(dataDir);
     if (!plan) return undefined;
     const noted = bootRollback.notedUndo();
     if (noted) return this.undo(dataDir, bootRollback, noted, 1);
-    const crashes = bootRollback.crashesSince(plan.begun);
-    if (crashes === undefined) return undefined;
-    return this.undo(dataDir, bootRollback, crashedAgain(plan.newest.label, crashes), crashes);
+    const failures = bootRollback.failuresSince(plan.begun);
+    if (failures === undefined) return undefined;
+    return this.undo(dataDir, bootRollback, failedAgain(plan.newest.label, failures), failures);
   }
 
   /** The version in place and the one it can go back to, while that is so. */
@@ -506,7 +511,7 @@ export class CheckoutUpdate {
     const { exitCode, stderr, stopped } = await this.run([bun, ...startArgs(args)], {
       env: this.env({ [CHECK_START_ENV]: '1', GOODVIBES_HOME: dataDir }),
       cwd: existsSync(cwd) ? cwd : this.root,
-      stuckAfterMs: CRASH_LOOP_WINDOW_MS,
+      stuckAfterMs: STUCK_AFTER_MS,
     });
     if (stopped) return 'the new version does not come up';
     return exitCode === 0 ? undefined : `the new version does not start: ${reasonIn(stderr) ?? `it ended with ${exitCode}`}`;

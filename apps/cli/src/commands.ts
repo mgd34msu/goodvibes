@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   approvalChoices,
@@ -6,6 +6,7 @@ import {
   commitDoneLine,
   commitRunLine,
   foundText,
+  isUnknownMethod,
   lookForUpdate,
   newIdempotencyKey,
   readWholeList,
@@ -398,8 +399,7 @@ async function callWithAutoEnable<T>(
   try {
     return await ctx.client.call<T>(method, params);
   } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+    if (isUnknownMethod(err)) {
       await ctx.client.call('modules.setEnabled', { moduleId, enabled: true });
       return ctx.client.call<T>(method, params);
     }
@@ -2204,10 +2204,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', {});
             plugins = ` ${reloadedPluginsLine(summarizePluginsReloadResponse(res))}`;
           } catch (err) {
-            const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-            if (!msg.includes('unknown rpc') && !msg.includes('unknown method') && !msg.includes('method not found')) {
-              throw err;
-            }
+            if (!isUnknownMethod(err)) throw err;
           }
         }
         await ctx.onPluginsReloaded?.();
@@ -2423,7 +2420,9 @@ export interface WriteQuitStatusFile {
 function isInsideGitRepo(cwd: string): boolean {
   let cur = resolve(cwd);
   for (;;) {
-    if (existsSync(join(cur, '.git'))) return true;
+    const dotGit = join(cur, '.git');
+    // Git passes over an empty folder of this name, as Codex leaves one in /tmp. In a worktree it is a file
+    if (existsSync(join(dotGit, 'HEAD')) || statSync(dotGit, { throwIfNoEntry: false })?.isFile()) return true;
     const parent = dirname(cur);
     if (parent === cur) return false;
     cur = parent;

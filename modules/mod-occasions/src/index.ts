@@ -1117,7 +1117,7 @@ export function createOccasionsModule(
       ctx.registerRpc({
         method: 'occasions.save',
         riskClass: 'admin',
-        description: 'Save a recurring date or occasion (auto-classifies subject & interest via System One when configured)',
+        description: 'Save a date that comes every year',
         inputSchema: z.object({
           title: z.string().trim().min(1).max(512),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),

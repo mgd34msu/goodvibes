@@ -22,20 +22,26 @@ import { SshHostKeyNote } from './SshHostKeyNote.tsx';
 const addressOf = ({ username, host, port }: SshHost): string => `${username}@${host}:${port}`;
 
 /** The same fields for a new host and for one that is changed. */
-function HostForm({ host, onSave, onCancel }: {
+function HostForm({ host, onSave, onClose }: {
   readonly host: SshHost | undefined;
   /** False when the service did not take it, and what is filled in stays then. */
   readonly onSave: (input: Omit<SshHost, 'id'>) => Promise<boolean>;
-  readonly onCancel: () => void;
+  readonly onClose: () => void;
 }) {
   const [draft, setDraft] = useState(host ? sshHostDraftOf(host) : EMPTY_SSH_HOST);
   const [isSaving, setIsSaving] = useState(false);
+  const latest = useRef(draft);
+  latest.current = draft;
   const { problem, input } = sshHostOf(draft);
   const save = async (): Promise<void> => {
     if (!input || isSaving) return;
     setIsSaving(true);
-    if (await onSave(input) && !host) setDraft(EMPTY_SSH_HOST);
+    const isSaved = await onSave(input);
     setIsSaving(false);
+    // What was typed since stays
+    if (!isSaved || latest.current !== draft) return;
+    if (host) onClose();
+    else setDraft(EMPTY_SSH_HOST);
   };
   return (
     <form className="gv-card" onSubmit={(event) => { event.preventDefault(); void save(); }}>
@@ -55,7 +61,7 @@ function HostForm({ host, onSave, onCancel }: {
       {problem !== undefined && SSH_HOST_FIELDS.some(({ id }) => draft[id] !== '') && <div className="gv-muted" style={{ fontSize: 12 }}>{problem}</div>}
       <div className="gv-row">
         <button type="submit" className="gv-btn gv-btn-accent" disabled={!input || isSaving}>{host ? 'Save' : 'Add Host'}</button>
-        {host && <button type="button" className="gv-btn" onClick={onCancel}>Cancel</button>}
+        {host && <button type="button" className="gv-btn" onClick={onClose}>Cancel</button>}
       </div>
     </form>
   );
@@ -106,7 +112,6 @@ export function SshHosts({ client, isConnected, hosts, heading, onChanged, onNot
     }, (found) => note(id, found));
   };
   const save = (input: Omit<SshHost, 'id'>): Promise<boolean> => ask((c) => c.call<SshHost>('ssh.hosts.upsert', { ...input, id: changing?.id }), async (host) => {
-    setChanging(undefined);
     onNotify(`${changing ? 'Saved' : 'Added'} "${host.label}"`, 'success');
     void look(host);
     await onChanged();
@@ -114,7 +119,7 @@ export function SshHosts({ client, isConnected, hosts, heading, onChanged, onNot
 
   return (
     <div className="gv-dest-grid">
-      <HostForm key={changing?.id ?? ''} host={changing} onSave={save} onCancel={() => setChanging(undefined)} />
+      <HostForm key={changing?.id ?? ''} host={changing} onSave={save} onClose={() => setChanging((now) => (now === changing ? undefined : now))} />
       <div className="gv-card">
         <strong>{heading}</strong>
         {hosts.map((host) => {

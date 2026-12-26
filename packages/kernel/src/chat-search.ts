@@ -8,7 +8,7 @@ import {
   type FoundChat,
   type FoundChats,
 } from '@goodvibes/contracts/search-text';
-import { UNINDEXED_ROWS } from './search-index.ts';
+import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { buildFts5MatchQuery, isFts5StructuralCorruptionError } from './sqlite-read-worker.ts';
 import type { NextWord } from './word-index.ts';
 

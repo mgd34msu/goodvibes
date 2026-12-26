@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { pinnedHttpRequestAnyAddress, resolveSafePublicDestination, runStatements, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
@@ -896,16 +896,12 @@ export class RemoteAccessService {
     };
   }
 
-  listDevices(limit = 200, options?: { readonly includeRevoked?: boolean | undefined }): PairedDeviceRecord[] {
-    const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
-    const includeRevoked = options?.includeRevoked ?? true;
-    const sql = includeRevoked
-      ? 'SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices ORDER BY created_at DESC LIMIT ?'
-      : 'SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT ?';
+  listDevices(options?: { readonly includeRevoked?: boolean | undefined }): PairedDeviceRecord[] {
+    const which = options?.includeRevoked === false ? 'WHERE revoked_at IS NULL' : '';
     return this.db.query<
       { id: string; name: string; principal_id: string; scopes_json: string; revoked_at: number | null; created_at: number },
-      [number]
-    >(sql).all(clamped).map((r) => ({
+      []
+    >(`SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices ${which} ORDER BY created_at DESC`).all().map((r) => ({
       id: r.id,
       name: r.name,
       principalId: r.principal_id,
@@ -1347,7 +1343,7 @@ export class RemoteAccessService {
     readonly body: string;
     readonly data?: Readonly<Record<string, unknown>> | undefined;
   }): Promise<number> {
-    const devices = this.listDevices(500, { includeRevoked: false });
+    const devices = this.listDevices({ includeRevoked: false });
     return Promise.all(
       devices.map((d) => this.dispatchPush({
         deviceId: d.id,
@@ -1680,6 +1676,7 @@ export function createRemoteAccessModule(
   let service: RemoteAccessService | null = null;
   let unsubRevoked: (() => void) | null = null;
   let unsubCompanionRevoked: (() => void) | null = null;
+  let unsubDevices: (() => void) | null = null;
   const getService = (): RemoteAccessService => {
     if (!service) {
       service = new RemoteAccessService(db, undefined, pushDispatcher, {
@@ -1694,20 +1691,20 @@ export function createRemoteAccessModule(
   const assertOwnerOnly = (action: string): void => {
     const caller = getCallerPrincipal?.();
     if (caller && caller.kind !== 'owner') {
-      throw new Error(`Forbidden: only the local owner may ${action}`);
+      throw new RefusedError('FORBIDDEN', `Forbidden: only the local owner may ${action}`);
     }
   };
   const requireCallerDeviceId = (caller: RemoteAccessCallerPrincipal): string => {
     const callerDeviceId = caller.deviceId?.trim();
     if (!callerDeviceId || callerDeviceId === 'owner') {
-      throw new Error('Forbidden: paired device caller lacks a valid deviceId');
+      throw new RefusedError('FORBIDDEN', 'Forbidden: paired device caller lacks a valid deviceId');
     }
     return callerDeviceId;
   };
   const assertNonContinuationCaller = (action: string): RemoteAccessCallerPrincipal | undefined => {
     const caller = getCallerPrincipal?.();
     if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-      throw new Error(`Forbidden: short-lived or continuation credentials cannot ${action}`);
+      throw new RefusedError('FORBIDDEN', `Forbidden: short-lived or continuation credentials cannot ${action}`);
     }
     return caller;
   };
@@ -1719,7 +1716,7 @@ export function createRemoteAccessModule(
     if (caller && caller.kind !== 'owner') {
       const callerDeviceId = requireCallerDeviceId(caller);
       if (callerDeviceId !== targetDeviceId.trim()) {
-        throw new Error(`Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
+        throw new RefusedError('FORBIDDEN', `Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
       }
     }
     return caller;
@@ -1830,6 +1827,7 @@ export function createRemoteAccessModule(
       ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_REMOTE_ACCESS_OWNED_TABLES);
       const svc = getService();
       onServiceReady?.(svc);
+      unsubDevices = svc.authority.onChange(() => ctx.listChanged?.('devices'));
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {
@@ -1887,16 +1885,16 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'remote.listDevices',
         riskClass: 'admin',
-        description: 'List paired remote devices (without bearer tokens)',
+        description: 'List paired remote devices (without bearer tokens). A paired device gets only itself, and `isOnlyOwn` says so',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           const caller = getCallerPrincipal?.();
           if (caller && caller.kind !== 'owner') {
             const callerDeviceId = requireCallerDeviceId(caller);
             const own = getService().getDevice(callerDeviceId);
-            return { devices: own ? [own] : [] };
+            return { devices: own ? [own] : [], isOnlyOwn: true };
           }
-          return { devices: getService().listDevices() };
+          return { devices: getService().listDevices(), isOnlyOwn: false };
         },
       });
       ctx.registerRpc({
@@ -2042,7 +2040,7 @@ export function createRemoteAccessModule(
           }
           const relayUrl = (p.relayUrl ?? options?.defaultRelayUrl?.() ?? '').trim();
           if (!relayUrl) {
-            throw new Error('Relay URL is not configured; set remote.relayUrl or pass relayUrl explicitly');
+            throw new Error('No relay is set up yet. Enter its address in Places, Remote Access.');
           }
           // Validate relayUrl and target device/caller BEFORE resolving identity or starting DB transaction!
           validateRelayUrl(relayUrl);
@@ -2616,6 +2614,8 @@ export function createRemoteAccessModule(
       unsubRevoked = null;
       unsubCompanionRevoked?.();
       unsubCompanionRevoked = null;
+      unsubDevices?.();
+      unsubDevices = null;
       service?.dispose();
       onServiceReady?.(null);
       service = null;

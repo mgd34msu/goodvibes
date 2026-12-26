@@ -5,6 +5,7 @@
  */
 import { LostAnswerError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { LONGEST_PART_MS, PART_MAY_END_MS, joinSpoken, type RecordingPiece } from '@goodvibes/contracts/recordings';
+import { PCM, PCM_RATE, wavHeader } from '@goodvibes/contracts/wav';
 import { isRpcNotFound } from '../rpc-helpers.ts';
 import { blobAsBase64 } from '../safe-browser.ts';
 import { StepUpCancelledError, isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } from '../step-up-rpc.ts';
@@ -25,14 +26,25 @@ const REMEMBERED_MS = 10_000;
 /** Speech has pauses in this time. What sounds the same all through it is a fan or an engine. */
 const STEADY_MS = 3_000;
 
-/** Waits for the connection, however long it is gone. */
-const untilConnected = (client: GoodVibesClient): Promise<void> => new Promise((resolve) => {
+const readsSound = (): boolean => typeof AudioContext !== 'undefined' && 'audioWorklet' in AudioContext.prototype;
+
+export const canRecord = (): boolean => selectSupportedAudioMimeType() !== undefined || readsSound();
+
+const soundReaderUrl = async (): Promise<string> => (await import('./sound-reader.worklet.ts?worker&url')).default;
+
+// What is said after a wake phrase follows it at once, so what records it is here before
+if (selectSupportedAudioMimeType() === undefined && readsSound()) void soundReaderUrl().then((url) => fetch(url)).catch(() => {});
+
+/** Waits for the connection, however long it is gone, or until `stop`. */
+export const untilConnected = (client: GoodVibesClient, stop?: AbortSignal): Promise<void> => new Promise((resolve) => {
   const look = (): void => {
-    if (client.getState().connection !== 'connected') return;
+    if (client.getState().connection !== 'connected' && !stop?.aborted) return;
     drop();
+    stop?.removeEventListener('abort', look);
     resolve();
   };
   const drop = client.subscribeState(look);
+  stop?.addEventListener('abort', look);
   look();
 });
 
@@ -228,8 +240,10 @@ export class SentRecording {
       const texts: string[] = [];
       for (const { pieces, mimeType } of this.parts) {
         if (pieces.length === 0) continue;
-        const audioBase64 = await blobAsBase64(new Blob(pieces), 'The recording');
-        texts.push(await attention.writeDown({ audioBase64, mimeType, language: this.language }));
+        const sound = new Blob(pieces);
+        const isPcm = mimeType === PCM;
+        const audioBase64 = await blobAsBase64(isPcm ? new Blob([wavHeader(sound.size, PCM_RATE), sound]) : sound, 'The recording');
+        texts.push(await attention.writeDown({ audioBase64, mimeType: isPcm ? 'audio/wav' : mimeType, language: this.language }));
       }
       return joinSpoken(texts);
     } finally {
@@ -248,13 +262,110 @@ export class SentRecording {
   }
 }
 
-/**
- * Records until `stop`, or with `untilQuiet` until nothing more is said. Gives back why it ended before that, if it did.
- * Throws when it can't begin.
- */
-export function recordInto(sent: SentRecording, stream: MediaStream, stop: AbortSignal, untilQuiet = false): Promise<string | undefined> {
-  const meter = levelOf(stream);
+interface Task {
+  readonly stream: MediaStream;
+  readonly stop: AbortSignal;
+  /** The first of the sound is there. */
+  readonly onBegun: () => void;
+  /** It also ends when nothing more is said. */
+  readonly untilQuiet: boolean;
+}
+
+/** Records until `stop`. Gives back why it ended before that, if it did. Throws when it can't begin. */
+export function recordInto(sent: SentRecording, task: Task): Promise<string | undefined> {
   const wanted = selectSupportedAudioMimeType();
+  return wanted === undefined ? recordSound(sent, task) : recordFiles(sent, task, wanted);
+}
+
+/**
+ * For a browser that records neither WebM nor Ogg. What it makes instead some speech services can't read, but plain
+ * sound they all do.
+ */
+async function recordSound(sent: SentRecording, { stream, stop, onBegun, untilQuiet }: Task): Promise<string | undefined> {
+  let context: AudioContext | undefined;
+  const letGo = (): void => {
+    for (const track of stream.getTracks()) track.stop();
+    void context?.close().catch(() => {});
+    sent.end();
+  };
+  let reader: AudioWorkletNode;
+  try {
+    const opened = new AudioContext({ sampleRate: PCM_RATE });
+    context = opened;
+    if (opened.sampleRate !== PCM_RATE) throw new Error('This browser can\'t record what you say');
+    await opened.audioWorklet.addModule(await soundReaderUrl());
+    reader = new AudioWorkletNode(opened, 'sound-reader', { channelCount: 1, channelCountMode: 'explicit' });
+    // Some browsers only run what leads to the speakers. It gives them silence
+    opened.createMediaStreamSource(stream).connect(reader).connect(opened.destination);
+    const goOn = (): void => { if (opened.state !== 'running' && opened.state !== 'closed') void opened.resume().catch(() => {}); };
+    goOn();
+    // As after a call on a phone
+    opened.onstatechange = goOn;
+  } catch (err) {
+    letGo();
+    throw err;
+  }
+
+  return new Promise((resolve) => {
+    const quiet = untilQuiet ? new Quiet() : undefined;
+    const beginPart = (): SoundPart => Object.assign(sent.begin(), { mimeType: PCM });
+    let part = beginPart();
+    let levels: number[] = [];
+    let waiting: Int16Array<ArrayBuffer>[] = [];
+    let isOver = false;
+
+    const handOver = (): void => {
+      const samples = waiting.reduce((sum, piece) => sum + piece.length, 0);
+      if (samples === 0) return;
+      const power = waiting.reduce((sum, piece) => piece.reduce((of, sample) => of + (sample / 32_768) ** 2, sum), 0);
+      const level = Math.sqrt(power / samples);
+      const ms = samples / (PCM_RATE / 1000);
+      part.pieces.push(new Blob(waiting));
+      part.durationMs += ms;
+      waiting = [];
+      levels.push(level);
+      sent.more();
+      if (isOver) return;
+      if (quiet?.isOver(level, ms)) end();
+      else if (mayEnd(part.durationMs, level, levels)) {
+        part.isOver = true;
+        sent.more();
+        part = beginPart();
+        levels = [];
+      }
+    };
+    const end = (why?: string): void => {
+      if (isOver) return;
+      isOver = true;
+      window.removeEventListener('pagehide', leave);
+      handOver();
+      part.isOver = true;
+      letGo();
+      resolve(why);
+    };
+    const leave = (): void => {
+      end('The page was closed');
+      sent.leave();
+    };
+    let hasBegun = false;
+    reader.port.onmessage = ({ data }: MessageEvent<Int16Array<ArrayBuffer>>) => {
+      if (isOver) return;
+      if (!hasBegun) onBegun();
+      hasBegun = true;
+      waiting.push(data);
+      if (waiting.length * data.length >= PIECE_MS * (PCM_RATE / 1000)) handOver();
+    };
+    reader.onprocessorerror = () => end('The browser could not go on recording');
+    for (const track of stream.getTracks()) track.addEventListener('ended', () => end('The microphone is not there any more'));
+    window.addEventListener('pagehide', leave);
+    if (stop.aborted) end();
+    else stop.addEventListener('abort', () => end(), { once: true });
+  });
+}
+
+/** Records with the recorder of the browser, a file for each part. */
+function recordFiles(sent: SentRecording, { stream, stop, onBegun, untilQuiet }: Task, mimeType: string): Promise<string | undefined> {
+  const meter = levelOf(stream);
   return new Promise<string | undefined>((resolve, reject) => {
     let current: MediaRecorder | undefined;
     let isEnding = false;
@@ -278,7 +389,7 @@ export function recordInto(sent: SentRecording, stream: MediaStream, stop: Abort
       sent.leave();
     };
     const next = (): void => {
-      const recorder = new MediaRecorder(stream, { ...(wanted ? { mimeType: wanted } : {}), audioBitsPerSecond: BITS_PER_SECOND });
+      const recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: BITS_PER_SECOND });
       const before = current;
       const part = sent.begin();
       const levels: number[] = [];
@@ -289,7 +400,7 @@ export function recordInto(sent: SentRecording, stream: MediaStream, stop: Abort
         if (data.size > 0) {
           part.pieces.push(data);
           part.durationMs = now - begunAt;
-          part.mimeType = wanted || recorder.mimeType || 'audio/webm';
+          part.mimeType = mimeType;
           sent.more();
         }
         const level = meter.now();
@@ -331,6 +442,7 @@ export function recordInto(sent: SentRecording, stream: MediaStream, stop: Abort
       reject(err);
       return;
     }
+    onBegun();
     window.addEventListener('pagehide', leave);
     if (stop.aborted) end();
     else stop.addEventListener('abort', () => end(), { once: true });

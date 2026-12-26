@@ -223,6 +223,9 @@ function verifyJwsSignatureWithKey(
   }
 }
 
+/** The service may have changed its keys since they were read. */
+class UnknownSigningKeyError extends Error {}
+
 export class OidcSsoService {
   private readonly secrets?: OidcSecretStorePort | undefined;
   private readonly nowFn: () => number;
@@ -238,11 +241,11 @@ export class OidcSsoService {
     options?: OidcSsoServiceOptions,
   ) {
     const issuerTrimmed = config.issuerUrl.trim();
-    if (!issuerTrimmed) throw new Error('OIDC issuerUrl is required');
-    if (!config.clientId.trim()) throw new Error('OIDC clientId is required');
-    if (!config.redirectUri.trim()) throw new Error('OIDC redirectUri is required');
-    this.assertAllowedEndpointScheme(issuerTrimmed, 'OIDC issuerUrl');
-    this.assertAllowedEndpointScheme(config.redirectUri.trim(), 'OIDC redirectUri');
+    if (!issuerTrimmed) throw new Error('Enter the address of the sign-in service.');
+    if (!config.clientId.trim()) throw new Error('Enter the client ID.');
+    if (!config.redirectUri.trim()) throw new Error('Enter the address the sign-in leads back to.');
+    this.assertAllowedEndpointScheme(issuerTrimmed, 'address of the sign-in service');
+    this.assertAllowedEndpointScheme(config.redirectUri.trim(), 'address the sign-in leads back to');
 
     this.secrets = options?.secrets;
     this.nowFn = options?.nowFn ?? (() => Date.now());
@@ -257,7 +260,7 @@ export class OidcSsoService {
     }
     const trimmed = secret.trim();
     if (!trimmed || /[\r\n\0]/.test(trimmed)) {
-      throw new Error('OIDC client secret cannot be empty or contain control characters');
+      throw new Error(trimmed ? 'The client secret has a line break in it.' : 'Enter the client secret.');
     }
     this.secrets.set('oidc.clientSecret', trimmed, 'daemon-needed');
   }
@@ -280,10 +283,10 @@ export class OidcSsoService {
     try {
       parsed = new URL(rawUrl.trim());
     } catch {
-      throw new Error(`Invalid ${label}: malformed URL`);
+      throw new Error(`The ${label} is not a web address. It begins with https://.`);
     }
     if (parsed.username || parsed.password) {
-      throw new Error(`Embedded credentials are not allowed in ${label}`);
+      throw new Error(`The ${label} has a name or password in it. Leave them out.`);
     }
     if (parsed.protocol === 'https:') {
       return parsed;
@@ -291,9 +294,7 @@ export class OidcSsoService {
     if (parsed.protocol === 'http:' && this.config.allowInsecureLoopback === true && isLoopbackHost(parsed.hostname)) {
       return parsed;
     }
-    throw new Error(
-      `${label} must use https:// (got ${parsed.protocol} for "${parsed.hostname}"). Enable allowInsecureLoopback only for local loopback development.`,
-    );
+    throw new Error(`The ${label} has to begin with https://, and here it is ${parsed.protocol}//${parsed.host}.`);
   }
 
   private async resolvePinnedEndpoint(rawUrl: string, label: string): Promise<ResolvedDestination> {
@@ -305,16 +306,16 @@ export class OidcSsoService {
     });
     if (dest.url.protocol === 'http:') {
       if (this.config.allowInsecureLoopback !== true || !isLoopbackHost(dest.url.hostname)) {
-        throw new Error(`${label} must use https://`);
+        throw new Error(`The ${label} has to begin with https://.`);
       }
       for (const addr of dest.addresses) {
         if (!isLoopbackHost(addr)) {
-          throw new Error(`Blocked plaintext http:// ${label} resolving to non-loopback address "${addr}"`);
+          throw new Error(`The ${label} has to begin with https://, as ${dest.url.hostname} is not on this computer.`);
         }
       }
     }
     if (dest.addresses.length === 0) {
-      throw new Error(`Blocked ${label}: DNS resolution returned no addresses`);
+      throw new Error(`Nothing is found on the internet under ${dest.url.hostname}, the ${label}.`);
     }
     return dest;
   }
@@ -337,7 +338,7 @@ export class OidcSsoService {
     });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`${label} redirect rejected (HTTP ${resp.status})`);
+      throw new Error(`The ${label} leads on to another one (HTTP ${resp.status}). Enter the one it really has.`);
     }
     return resp;
   }
@@ -362,17 +363,17 @@ export class OidcSsoService {
     }
     const baseIssuer = this.config.issuerUrl.trim().replace(/\/+$/, '');
     const discoveryUrl = `${baseIssuer}/.well-known/openid-configuration`;
-    const resp = await this.sendPinnedRequest(discoveryUrl, 'OIDC discovery endpoint', {
+    const resp = await this.sendPinnedRequest(discoveryUrl, 'address of the sign-in service', {
       method: 'GET',
       headers: { accept: 'application/json' },
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`OIDC discovery failed: HTTP ${resp.status}`);
+      throw new Error(`No sign-in service answers at ${baseIssuer} (HTTP ${resp.status}). Check its address.`);
     }
-    const raw = await readBoundedJsonStrict(resp, MAX_DISCOVERY_BYTES, 'OIDC discovery document');
+    const raw = await readBoundedJsonStrict(resp, MAX_DISCOVERY_BYTES, 'answer of the sign-in service');
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('OIDC discovery response must be a JSON object');
+      throw new Error(`What answers at ${baseIssuer} is not a sign-in service. Check its address.`);
     }
     const obj = raw as Record<string, unknown>;
     const issuer = asOptionalString(obj['issuer']);
@@ -381,17 +382,16 @@ export class OidcSsoService {
     const jwksUri = asOptionalString(obj['jwks_uri']);
     const userinfoEndpoint = asOptionalString(obj['userinfo_endpoint']);
     if (!issuer || !authorizationEndpoint || !tokenEndpoint || !jwksUri) {
-      throw new Error('OIDC discovery document is missing required endpoints (issuer, authorization_endpoint, token_endpoint, jwks_uri)');
+      throw new Error(`The sign-in service at ${baseIssuer} does not say everything that is needed for signing in with it.`);
     }
-    const normalizedExpectedIssuer = baseIssuer;
-    if (issuer.replace(/\/+$/, '') !== normalizedExpectedIssuer) {
-      throw new Error(`OIDC discovery issuer mismatch: expected "${normalizedExpectedIssuer}", got "${issuer}"`);
+    if (issuer.replace(/\/+$/, '') !== baseIssuer) {
+      throw new Error(`The sign-in service gives its address as ${issuer}, and ${baseIssuer} is entered here. Enter it as the service gives it.`);
     }
-    this.assertAllowedEndpointScheme(authorizationEndpoint, 'OIDC authorization_endpoint');
-    this.assertAllowedEndpointScheme(tokenEndpoint, 'OIDC token_endpoint');
-    this.assertAllowedEndpointScheme(jwksUri, 'OIDC jwks_uri');
+    this.assertAllowedEndpointScheme(authorizationEndpoint, 'address of the page for signing in');
+    this.assertAllowedEndpointScheme(tokenEndpoint, 'address at which the sign-in is completed');
+    this.assertAllowedEndpointScheme(jwksUri, 'address of the keys of the sign-in service');
     if (userinfoEndpoint) {
-      this.assertAllowedEndpointScheme(userinfoEndpoint, 'OIDC userinfo_endpoint');
+      this.assertAllowedEndpointScheme(userinfoEndpoint, 'address of the account at the sign-in service');
     }
 
     const doc: OidcDiscoveryDocument = {
@@ -410,21 +410,18 @@ export class OidcSsoService {
     if (!forceRefresh && this.cachedJwks && this.cachedJwks.uri === jwksUri && this.cachedJwks.expiresAt > now) {
       return this.cachedJwks.jwks;
     }
-    const resp = await this.sendPinnedRequest(jwksUri, 'OIDC JWKS endpoint', {
+    const resp = await this.sendPinnedRequest(jwksUri, 'address of the keys of the sign-in service', {
       method: 'GET',
       headers: { accept: 'application/json' },
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`OIDC JWKS fetch failed: HTTP ${resp.status}`);
+      throw new Error(`The sign-in service did not give the keys its sign-ins are checked with (HTTP ${resp.status}).`);
     }
-    const raw = await readBoundedJsonStrict(resp, MAX_JWKS_BYTES, 'OIDC JWKS');
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('OIDC JWKS response must be a JSON object');
-    }
-    const rawKeys = (raw as { keys?: unknown }).keys;
+    const raw = await readBoundedJsonStrict(resp, MAX_JWKS_BYTES, 'answer of the sign-in service');
+    const rawKeys = raw && typeof raw === 'object' && 'keys' in raw ? raw.keys : undefined;
     if (!Array.isArray(rawKeys)) {
-      throw new Error('OIDC JWKS response is missing keys array');
+      throw new Error('GoodVibes does not understand the keys of the sign-in service.');
     }
     const keys: OidcJwksKey[] = [];
     for (const entry of rawKeys) {
@@ -510,10 +507,10 @@ export class OidcSsoService {
     // Delete immediately (single-use) even if expired
     this.transactions.delete(trimmed);
     if (!tx) {
-      throw new Error('OIDC callback state is unknown or already consumed');
+      throw new Error('This sign-in was used already, or GoodVibes was started anew since. Begin it again.');
     }
     if (tx.expiresAt <= now) {
-      throw new Error('OIDC authorization transaction has expired');
+      throw new Error('This sign-in took too long and has expired. Begin it again.');
     }
     return tx;
   }
@@ -594,7 +591,7 @@ export class OidcSsoService {
       return true;
     });
     if (candidateKeys.length === 0) {
-      throw new Error(kid ? `No matching JWKS verification key found for kid "${kid}"` : 'No matching JWKS verification key found');
+      throw new UnknownSigningKeyError('The answer of the sign-in service is signed with a key it has not published.');
     }
     const verifiedSig = candidateKeys.some((k) => verifyJwsSignatureWithKey(alg, signingInputBuf, signatureBuf, k));
     if (!verifiedSig) {
@@ -658,7 +655,7 @@ export class OidcSsoService {
     const emailVerified = claims['email_verified'] === true;
     const requireEmailVerified = this.config.requireEmailVerified !== false;
     if (requireEmailVerified && !emailVerified) {
-      throw new Error('OIDC ID token rejected: email_verified must be true');
+      throw new Error('The sign-in service has not verified the email address of this account.');
     }
 
     const email = asOptionalString(claims['email']);
@@ -670,7 +667,7 @@ export class OidcSsoService {
       .filter((d) => d.length > 0);
     if (allowedEmails.length > 0 || allowedEmailDomains.length > 0) {
       if (!email) {
-        throw new Error('OIDC ID token rejected: email claim is required when email or domain allowlists are configured');
+        throw new Error('Only certain email addresses may sign in here, and the sign-in service did not say the one of this account.');
       }
       const normalizedEmail = email.toLowerCase();
       const atIdx = normalizedEmail.lastIndexOf('@');
@@ -678,7 +675,7 @@ export class OidcSsoService {
       const emailMatched = allowedEmails.includes(normalizedEmail);
       const domainMatched = emailDomain.length > 0 && allowedEmailDomains.includes(emailDomain);
       if (!emailMatched && !domainMatched) {
-        throw new Error('OIDC ID token rejected: email is not permitted by configured allowlist');
+        throw new Error(`${email} is not among the email addresses that may sign in here.`);
       }
     }
     const name = asOptionalString(claims['name']);
@@ -722,7 +719,7 @@ export class OidcSsoService {
 
     let tokenBody: Record<string, unknown>;
     try {
-      const resp = await this.sendPinnedRequest(discovery.tokenEndpoint, 'OIDC token endpoint', {
+      const resp = await this.sendPinnedRequest(discovery.tokenEndpoint, 'address at which the sign-in is completed', {
         method: 'POST',
         headers: {
           'content-type': 'application/x-www-form-urlencoded',
@@ -732,11 +729,13 @@ export class OidcSsoService {
       });
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`OIDC token exchange failed: HTTP ${resp.status}`);
+        throw new Error(resp.status === 400 || resp.status === 401
+          ? `The sign-in service refused to complete the sign-in (HTTP ${resp.status}). Check the client ID, its secret and the address the sign-in leads back to.`
+          : `The sign-in service could not complete the sign-in (HTTP ${resp.status}).`);
       }
-      const parsed = await readBoundedJsonStrict(resp, MAX_TOKEN_RESPONSE_BYTES, 'OIDC token response');
+      const parsed = await readBoundedJsonStrict(resp, MAX_TOKEN_RESPONSE_BYTES, 'answer of the sign-in service');
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('OIDC token response must be a JSON object');
+        throw new Error('GoodVibes does not understand the answer of the sign-in service.');
       }
       tokenBody = parsed as Record<string, unknown>;
     } catch (err) {
@@ -745,7 +744,7 @@ export class OidcSsoService {
 
     const idToken = asOptionalString(tokenBody['id_token']);
     if (!idToken) {
-      throw new Error('OIDC token response is missing id_token');
+      throw new Error('The sign-in service did not say who signed in. The client needs the scope openid there.');
     }
     const accessToken = asOptionalString(tokenBody['access_token']);
 
@@ -762,8 +761,7 @@ export class OidcSsoService {
       };
     } catch (err) {
       // Retry once with refreshed JWKS on key rotation (`kid` miss)
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('No matching JWKS verification key')) {
+      if (err instanceof UnknownSigningKeyError) {
         jwks = await this.fetchJwks(discovery.jwksUri, true);
         const verified = this.verifyIdToken(idToken, {
           expectedNonce: tx.nonce,

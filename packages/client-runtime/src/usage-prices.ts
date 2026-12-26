@@ -1,6 +1,7 @@
 /** What the user says about the models in the usage history: their prices, and which ones do not count. */
 import type { ModelRates, OwnPrice, UsagePrices } from '@goodvibes/contracts/usage';
-import { isUnknownMethod, type UsageMachine } from './usage-machines.ts';
+import { isUnknownMethod } from './rpc-error.ts';
+import type { UsageMachine } from './usage-machines.ts';
 
 /** What went wrong on a machine, or `undefined` where it is saved. */
 export type UsageSaving = ReadonlyMap<string, string | undefined>;

@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { isUnknownMethod, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   mcpServerAfterCallsLine,
@@ -58,11 +58,6 @@ export interface OfflineMcpRepinResult {
 }
 
 const VALID_MCP_SERVER_NAME_RE = /^[A-Za-z0-9._@-]{1,128}$/;
-
-function isUnknownRpcMethodError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found');
-}
 
 const PIN_LOCK_TIMEOUT_MS = 2_000;
 const PIN_LOCK_STALE_MS = 30_000;
@@ -685,7 +680,7 @@ export async function handleMcpRepinCommand(input: {
       }
       return 0;
     } catch (err) {
-      if (!isUnknownRpcMethodError(err)) {
+      if (!isUnknownMethod(err)) {
         throw err;
       }
       // Fall through cleanly to offline pin-store update when daemon lacks `mcp.repin`

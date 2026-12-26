@@ -20,6 +20,7 @@ import {
   holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
+  RefusedError,
   sameValues,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
@@ -106,7 +107,7 @@ import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
-import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -726,7 +727,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const principal = requestPrincipalStorage.getStore();
       const detail = await sink.getSessionDetailAsync(p.sessionId);
-      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
       const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       if ((p.format ?? 'markdown') === 'json') {
@@ -855,7 +856,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.sessionId,
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
-      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
       return sanitizeSessionDetailForPrincipal(
@@ -1196,7 +1197,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!session) throw new Error(`Session not found: ${p.sessionId}`);
       if (session.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (pausedFleetSessions.has(p.sessionId)) {
-        throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+        throw new Error(CHAT_IS_PAUSED);
       }
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       await assertSessionTurnDriverAllowed(session, p.content);
@@ -1236,7 +1237,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is closed`);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
         let inPlaceSteerDelivered = false;
@@ -1288,7 +1289,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is closed`);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         // Pass the message itself on fallback because SessionEngine runs `onPreTurn` hooks
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
@@ -1639,7 +1640,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const outside = await outsideProgram(sess);
       if (outside?.canCompact) {
         if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         const focus = p.focus?.trim();
         const content = `/${COMPACT_COMMAND.name}${focus ? ` ${focus}` : ''}`;
@@ -2094,7 +2095,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
         }
         if (!matchedLink) {
-          throw new Error(`Active peer link not found: ${resolvedPeerRef}`);
+          throw new Error(`No linked computer fits "${resolvedPeerRef}".`);
         }
         resolvedLinkId = matchedLink.id;
         peerLabel = matchedLink.label;
@@ -2236,7 +2237,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             body: JSON.stringify({ method: 'session.receiveHandoff', params: bundle }),
           });
           if (!resp.ok) {
-            throw new Error(`Peer RPC "session.receiveHandoff" failed: HTTP ${resp.status}`);
+            throw new Error(`The other computer did not take the chat: it answered HTTP ${resp.status}.`);
           }
           remoteResult = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff response');
         }

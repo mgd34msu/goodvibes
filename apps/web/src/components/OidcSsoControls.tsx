@@ -6,7 +6,7 @@ import { validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
 import { useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { emptied } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
@@ -505,6 +505,7 @@ export function OidcAdminPanel(props: {
             const parsedEmails = parseCsvList(form.allowedEmails);
             const parsedScopes = parseCsvList(form.scopes);
             const parsedRoleMapping = parseRoleMappingLines(form.roleMapping);
+            const emptied = emptiedSince();
             void run(
               () => callWithStepUp('auth.oidc.configure', {
                 enabled: form.enabled,
@@ -550,6 +551,7 @@ export function OidcAdminPanel(props: {
           onClick={() => {
             const targetUserId = revokeUserId.trim();
             if (!targetUserId) return;
+            const emptied = emptiedSince();
             void run(
               () => callWithStepUp('auth.oidc.revokeUser', { userId: targetUserId }),
               `Revoked OIDC user ${targetUserId}`,

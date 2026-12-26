@@ -27,6 +27,9 @@ function isExplicitBuiltinProviderModel(modelId: string): boolean {
   return false;
 }
 
+/** Why a chat that was paused takes nothing for now. */
+export const CHAT_IS_PAUSED = 'This chat is paused. Resume it first.';
+
 /** Who a card of an external program says is asking. */
 export function programAsking(driverId: DriverId): string {
   return driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[driverId];

@@ -211,7 +211,7 @@ describe('mod-power', () => {
     expect(refused.status.active).toBe(false);
     expect(refused.status.backend).toBe('none');
     expect(refused.status.keepAwake.state).toBe('refused');
-    expect(refused.status.keepAwake.note).toContain('no sleep-inhibit support');
+    expect(refused.status.keepAwake.note).toContain("can't keep this computer awake");
     await nonePm.dispose();
     expect(fakeTimers.pendingCount()).toBe(0);
 

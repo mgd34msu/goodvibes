@@ -367,6 +367,7 @@ class MiniDocument extends MiniNode {
   createElementNS(ns: string, tag: string): MiniElement { return new MiniElement(tag, this, ns); }
   createTextNode(data: string): MiniText { return new MiniText(data, this); }
   createComment(data: string): MiniComment { return new MiniComment(data, this); }
+  querySelectorAll(selector: string): MiniElement[] { return this.documentElement.querySelectorAll(selector); }
   getElementById(id: string): MiniElement | null {
     const walk = (n: MiniNode): MiniElement | null => {
       for (const c of n.childNodes) {

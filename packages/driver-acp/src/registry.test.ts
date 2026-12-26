@@ -162,7 +162,7 @@ describe('DynamicAcpRegistry & First-Party ACP Adapters', () => {
       allowedAcpAgents: ['goose'],
     });
     expect(registry.getAgent('partner-acp')).toBeUndefined();
-    expect(() => registry.buildDriverOptions('partner-acp', { cwd: '/tmp/ws' })).toThrow(/ManagedPolicy/i);
+    expect(() => registry.buildDriverOptions('partner-acp', { cwd: '/tmp/ws' })).toThrow(/allowedAcpAgents/);
   });
 
   test('attaches AcpRunnerCeilingTask only to a launch with limits and passes adapter addDirFlag', async () => {

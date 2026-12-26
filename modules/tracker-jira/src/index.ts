@@ -1,5 +1,19 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import {
+  addressNotSaved,
+  cantBe,
+  cantBeRead,
+  defineModule,
+  type GoodVibesModule,
+  hasLineBreak,
+  type ListPage,
+  notEncrypted,
+  notEntered,
+  readListPage,
+  sayMorePages,
+  serviceMoved,
+  ServiceRefusedError,
+} from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -31,12 +45,12 @@ const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z
 
 function assertResolvedCredential(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(`${envKey} contains invalid control characters`);
+    throw new Error(hasLineBreak(envKey));
   }
   const val = raw?.trim();
-  if (!val) throw new Error(`${envKey} is not configured`);
+  if (!val) throw new Error(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(val)) {
-    throw new Error(`${envKey} contains an unresolved secret reference`);
+    throw new Error(cantBeRead(envKey));
   }
   return val;
 }
@@ -47,10 +61,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function validateJiraBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error('JIRA_BASE_URL contains invalid control characters');
+    throw new Error(hasLineBreak('JIRA_BASE_URL'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error('JIRA_BASE_URL contains an unresolved secret reference');
+    throw new Error(cantBeRead('JIRA_BASE_URL'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Jira base URL');
   const parsed = new URL(safe);
@@ -58,7 +72,7 @@ function validateJiraBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(`Refusing to send Jira credentials over cleartext http:// to public host "${host}"; use https://`);
+      throw new Error(notEncrypted('JIRA_API_TOKEN', host));
     }
   }
   return safe;
@@ -95,49 +109,47 @@ export class JiraTrackerService {
     const rawTokenVault = this.options?.vaultSecretResolver?.('JIRA_API_TOKEN');
     const rawTokenEnv = this.env['JIRA_API_TOKEN'];
     if (rawBaseVault !== undefined && /[\r\n\0]/.test(rawBaseVault)) {
-      throw new Error('JIRA_BASE_URL contains invalid control characters');
+      throw new Error(hasLineBreak('JIRA_BASE_URL'));
     }
     if (rawTokenVault !== undefined && /[\r\n\0]/.test(rawTokenVault)) {
-      throw new Error('JIRA_API_TOKEN contains invalid control characters');
+      throw new Error(hasLineBreak('JIRA_API_TOKEN'));
     }
     const vaultBase = rawBaseVault?.trim();
     const envBase = rawBaseEnv?.trim();
     const vaultToken = rawTokenVault?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error('JIRA_BASE_URL is configured in the vault but could not be resolved (check external secret provider)');
+      throw new Error(cantBeRead('JIRA_BASE_URL'));
     }
     if (vaultHasToken && !vaultToken) {
-      throw new Error('JIRA_API_TOKEN is configured in the vault but could not be resolved (check external secret provider)');
+      throw new Error(cantBeRead('JIRA_API_TOKEN'));
     }
     const tokenFromVault = Boolean(vaultToken);
     if (!tokenFromVault && !vaultBase && rawBaseEnv !== undefined && /[\r\n\0]/.test(rawBaseEnv)) {
-      throw new Error('JIRA_BASE_URL contains invalid control characters');
+      throw new Error(hasLineBreak('JIRA_BASE_URL'));
     }
-    if (!vaultBase && !envBase) throw new Error('JIRA_BASE_URL is not configured');
+    if (!vaultBase && !envBase) throw new Error(notEntered('JIRA_BASE_URL'));
     if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(
-        'Refusing to send vault-stored JIRA_API_TOKEN to ambient process.env JIRA_BASE_URL; store JIRA_BASE_URL in the encrypted vault.',
-      );
+      throw new Error(addressNotSaved('JIRA_API_TOKEN', 'JIRA_BASE_URL'));
     }
     const rawBase = tokenFromVault ? rawBaseVault : (vaultBase ? rawBaseVault : rawBaseEnv);
-    if (!rawBase?.trim()) throw new Error('JIRA_BASE_URL is not configured');
+    if (!rawBase?.trim()) throw new Error(notEntered('JIRA_BASE_URL'));
     const token = assertResolvedCredential(tokenFromVault ? rawTokenVault : rawTokenEnv, 'JIRA_API_TOKEN');
     const vaultHasEmail = Boolean(this.options?.hasVaultKey?.('JIRA_EMAIL'));
     const rawEmailVault = this.options?.vaultSecretResolver?.('JIRA_EMAIL');
     const rawEmailEnv = this.env['JIRA_EMAIL'];
     if (rawEmailVault !== undefined && /[\r\n\0]/.test(rawEmailVault)) {
-      throw new Error('JIRA_EMAIL contains invalid control characters');
+      throw new Error(hasLineBreak('JIRA_EMAIL'));
     }
     if (vaultHasEmail && !rawEmailVault?.trim()) {
-      throw new Error('JIRA_EMAIL is configured in the vault but could not be resolved (check external secret provider)');
+      throw new Error(cantBeRead('JIRA_EMAIL'));
     }
     if (!tokenFromVault && !rawEmailVault?.trim() && rawEmailEnv !== undefined && /[\r\n\0]/.test(rawEmailEnv)) {
-      throw new Error('JIRA_EMAIL contains invalid control characters');
+      throw new Error(hasLineBreak('JIRA_EMAIL'));
     }
     const selectedRawEmail = tokenFromVault ? rawEmailVault : (rawEmailVault?.trim() ? rawEmailVault : rawEmailEnv);
     const email = selectedRawEmail?.trim() ? assertResolvedCredential(selectedRawEmail, 'JIRA_EMAIL') : undefined;
     if (email && email.includes(':')) {
-      throw new Error('JIRA_EMAIL must not contain ":" (invalid for HTTP Basic Auth)');
+      throw new Error('The email address for Jira can\'t have a colon in it.');
     }
     const basicEncoded = email ? Buffer.from(`${email}:${token}`).toString('base64') : undefined;
     const authHeader = basicEncoded ? `Basic ${basicEncoded}` : `Bearer ${token}`;
@@ -150,9 +162,7 @@ export class JiraTrackerService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(
-            `Refusing to send Jira credentials over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-          );
+          throw new Error(notEncrypted('JIRA_API_TOKEN', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -180,11 +190,11 @@ export class JiraTrackerService {
           });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Jira API redirect rejected: HTTP ${resp.status}`);
+        throw new Error(serviceMoved('Jira', resp.status));
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Jira API failed: HTTP ${resp.status}`);
+        throw new ServiceRefusedError('Jira', resp.status);
       }
       if (resp.status === 204) {
         await resp.body?.cancel().catch(() => {});
@@ -237,9 +247,9 @@ export class JiraTrackerService {
     readonly issueType?: string | undefined;
   }): Promise<JiraIssueRecord> {
     const projectKey = input.projectKey.trim().toUpperCase();
-    if (!PROJECT_KEY_RE.test(projectKey)) throw new Error(`Invalid Jira projectKey: "${input.projectKey}"`);
+    if (!PROJECT_KEY_RE.test(projectKey)) throw new Error(cantBe(input.projectKey, 'key of a project', 'Jira'));
     const summary = input.summary.trim();
-    if (!summary) throw new Error('Jira issue summary cannot be empty');
+    if (!summary) throw new Error('An issue in Jira needs a title.');
     const fields: Record<string, unknown> = {
       project: { key: projectKey },
       summary,
@@ -267,9 +277,9 @@ export class JiraTrackerService {
 
   async transitionIssue(input: { readonly issueKey: string; readonly transitionId: string }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
     const issueKey = input.issueKey.trim().toUpperCase();
-    if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(`Invalid Jira issueKey: "${input.issueKey}"`);
+    if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(cantBe(input.issueKey, 'key of an issue', 'Jira'));
     const transitionId = input.transitionId.trim();
-    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(`Invalid Jira transitionId: "${input.transitionId}"`);
+    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(input.transitionId, 'number of a step', 'Jira'));
     await this.request(`/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions`, {
       method: 'POST',
       body: { transition: { id: transitionId } },

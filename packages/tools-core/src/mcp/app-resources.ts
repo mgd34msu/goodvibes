@@ -210,6 +210,8 @@ export function extractMcpToolUiResourceUri(meta: unknown): string | undefined {
   }
 }
 
+export class ResourceTooLargeError extends Error {}
+
 /**
  * Parse and bound the JSON-RPC result of `resources/read`, enforcing payload byte limits and
  * item count limits.
@@ -272,7 +274,7 @@ export function parseMcpReadResourceResult(
     const isMeta = meta !== null && typeof meta === 'object' && !Array.isArray(meta);
     if (isMeta) totalBytes += Buffer.byteLength(JSON.stringify(meta), 'utf8');
     if (totalBytes > maxBytes) {
-      throw new Error(`MCP resource "${requestedUri}" exceeded maximum allowed size of ${maxBytes} bytes.`);
+      throw new ResourceTooLargeError(`MCP resource "${requestedUri}" exceeded maximum allowed size of ${maxBytes} bytes.`);
     }
     contents.push({
       uri: itemUri,

@@ -4,6 +4,7 @@ import { ArrowRightLeft } from 'lucide-react';
 import { takeInChat, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -62,12 +63,12 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
   const chosen = links.find(({ id }) => id === linkId) ?? (linkId === undefined ? links[0] : undefined);
   const isReady = chosen !== undefined || (address.trim() !== '' && token.trim() !== '');
   const move = async (): Promise<void> => {
-    const typed = token;
+    const emptied = emptiedSince();
     const isMoved = await act(async () => {
       const { waiting, warnings = [] } = await call('session.handoff', {
         sessionId,
         ...(chosen ? { peerId: chosen.id } : { targetUrl: address.trim() }),
-        ...(typed.trim() ? { targetBearerToken: typed.trim() } : {}),
+        ...(token.trim() ? { targetBearerToken: token.trim() } : {}),
         includeDiff: withFiles,
         includeGit: withFiles,
         version: 2,
@@ -75,7 +76,7 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
       return waiting ? 'The chat moves as soon as nothing runs in it.' : ['The chat moved.', ...warnings].join(' ');
     });
     void loadWaiting();
-    if (isMoved) setToken((now) => (now === typed ? '' : now));
+    if (isMoved) setToken(emptied(token));
   };
   const stay = (): Promise<boolean> => act(async () => {
     const { ok } = await call('session.handoff', { sessionId, stay: true }) as { readonly ok: boolean };

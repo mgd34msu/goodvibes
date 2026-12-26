@@ -1,6 +1,6 @@
 import { constants, existsSync, readlinkSync, realpathSync } from 'node:fs';
 import { runBackendSyncProbe } from './backends.ts';
-import { BUN_HELPER, BUN_START, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
+import { BUN_HELPER, BUN_START, HELPER, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
 
 /** One thing a command sees in its sandbox. */
 export interface Mount {
@@ -65,6 +65,14 @@ export interface SharedCover {
   readonly root: string;
   /** Whether the command can read it. */
   readonly isReadable: boolean;
+}
+
+/** What is hidden from a command as soon as it is there, though that may be long after the command has started. */
+export interface LaterCovers {
+  /** Each with the folder shown to the command that it lies in. */
+  readonly named: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>>;
+  /** All folders shown to the command, and a file to which the service adds what it finds, one after the other with a zero byte behind each. */
+  readonly found?: { readonly file: string; readonly roots: Iterable<string> } | undefined;
 }
 
 /**
@@ -315,6 +323,7 @@ export function helperList(
   closed: readonly string[],
   watched: readonly WatchedFolder[] = [],
   shared: readonly SharedCover[] = [],
+  later: LaterCovers = { named: [] },
 ): HelperList {
   const real = (path: string): string => `${HOST_FOLDER}/real${path}`;
   const toClose = new Set(closed);
@@ -344,10 +353,39 @@ export function helperList(
     return source === null ? [] : ['ro', real(source), path];
   });
   const all = (parts: readonly string[]): string => parts.map((part) => `${part}\0`).join('');
-  const first = all([...watching, ...shared.flatMap(({ path, root, isReadable }) => [isReadable ? 'fixed' : 'hidden', root, path])]);
+  const first = all([
+    ...watching,
+    ...shared.flatMap(({ path, root, isReadable }) => [isReadable ? 'fixed' : 'hidden', root, path]),
+    ...later.named.flatMap(({ path, root }) => ['later', root, path]),
+    ...[...later.found?.roots ?? []].flatMap((root) => ['found', root, later.found!.file]),
+  ]);
   const rest = all(['devices', '', '', ...system, ...fields, ...[...toClose].flatMap((path) => ['closed', '', path])]);
   return { text: first + rest, watching: Buffer.byteLength(first) };
 }
+
+/**
+ * With job control, the command gets a process group of its own, and the terminal writes to that one. So what is typed there
+ * reaches neither bubblewrap, which Ctrl+C would end with all that is in it, nor a helper. Nobody could go on with a command
+ * that was stopped, so it goes on at once, as it does where the terminal is its own alone.
+ */
+const JOB = `set -m
+"$@"
+code=$?
+while jobs %% >/dev/null 2>&1; do fg >/dev/null; code=$?; done
+exec 2>/dev/null`;
+
+/**
+ * A shell in front of a command. Told by PWR that GoodVibes ends, it doesn't end with the command but waits until the rest
+ * in the sandbox has ended too. The helper in Perl hears that itself. In Bun, it would be another thread that gets the
+ * signal and forgets it.
+ */
+export const behindShell = (argv: readonly string[], hasOwnTerminal: boolean): readonly string[] => ['/bin/sh', '-c', `# ${HELPER}
+waits=
+trap : HUP INT QUIT TERM
+trap 'waits=1' PWR
+${hasOwnTerminal ? JOB : '"$@"\ncode=$?'}
+[ -z "$waits" ] || kill -s STOP $$
+exit "$code"`, 'sh', ...argv];
 
 /** Bubblewrap's last arguments for a command whose mounts the helper makes. `file` is where the list is. */
 export const helperArgs = (

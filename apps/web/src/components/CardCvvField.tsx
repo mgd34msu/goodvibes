@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { emptiedSince } from '../lib/typed-text.ts';
 
 /** Whether the CVV of a stored card is stored too, and the field to enter it. */
 export function CardCvvField(props: {
@@ -15,7 +16,9 @@ export function CardCvvField(props: {
       style={{ width: '100%' }}
       onSubmit={(e) => {
         e.preventDefault();
-        if (cvv.length >= 3) onEnter(cvv, () => setCvv(''));
+        if (cvv.length < 3) return;
+        const emptied = emptiedSince();
+        onEnter(cvv, () => setCvv(emptied(cvv)));
       }}
     >
       <span className={stored ? 'gv-pill gv-pill-ok' : 'gv-pill gv-pill-warn'}>{stored ? 'CVV stored' : 'CVV missing'}</span>

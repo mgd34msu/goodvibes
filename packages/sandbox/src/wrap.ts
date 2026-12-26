@@ -11,19 +11,21 @@ import {
   detectSeatbeltPath,
   type SandboxBackend,
 } from './backends.ts';
+import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
-import { detectLandlockHelper } from './landlock-helper.ts';
+import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
-import { detectMountHelper, helperArgs, helperList, mountArgs, mountsOf, type Mount } from './mounts.ts';
+import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
 import {
   assertIsFolder,
   assertNotForbiddenSystemCwd,
+  browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
@@ -50,7 +52,8 @@ import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
-import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
+import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
+import { startSeatbelt } from './seatbelt-start.ts';
 import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
@@ -65,6 +68,11 @@ const OWN_PROGRAM_AT = '/run/goodvibes-program';
 export interface WrappedCommand {
   readonly cmd: string[];
   readonly sandboxedWithBwrap: boolean;
+  /**
+   * How many processes of the sandbox stand above the command, one below the other: bubblewrap, and helpers that do something
+   * for it. The first of them is the one that is started.
+   */
+  readonly processesAbove: number;
   readonly sandboxBackend: SandboxBackend;
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
@@ -81,9 +89,10 @@ export interface WrappedCommand {
 }
 
 function applyPostWrapResourceLimits(
-  result: Omit<WrappedCommand, 'resourceLimitsApplied'>,
+  given: Omit<WrappedCommand, 'resourceLimitsApplied' | 'processesAbove'> & { readonly processesAbove?: number },
   resourceLimits?: ContainmentResourceLimits,
 ): WrappedCommand {
+  const result = { processesAbove: 0, ...given };
   if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
     return result;
   }
@@ -188,6 +197,12 @@ export function wrapContainedCommand(
      * process group it starts in: a signal to that group ends the command also while the sandbox is still being set up.
      */
     readonly isDetached?: boolean | undefined;
+    /**
+     * The caller starts the command in a new terminal that belongs to nothing else. Anything else gets a session of its own
+     * from bubblewrap: otherwise it could type into the terminal GoodVibes runs in. In that session, a command can't be the
+     * one the terminal writes to.
+     */
+    readonly hasOwnTerminal?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): WrappedCommand {
@@ -241,7 +256,10 @@ export function wrapContainedCommand(
     const rawHome = process.env['HOME']?.trim() || homedir();
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
     const productHomes = listGoodVibesProductHomes(realHome);
-    const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
+    const relocatedEnvEntries = [
+      ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
+      ...otherBrowserFolders(realHome, [options.cwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
+    ];
     const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
     const closedHomeSubpaths = realHome ? closedInHome(realHome) : [];
@@ -960,6 +978,15 @@ export function wrapContainedCommand(
           // Ignore cyclic/unreadable symlink target during overlay discovery
         }
       }
+      // So that nothing the command makes under the name of a browser's folder is there for a browser that is installed later.
+      const toCome = browsersToCome(realHome, 'linux').map((path) => ({ path, folder: dirname(path) }));
+      const foldersToCome = new Set(toCome.map(({ folder }) => folder));
+      const alreadyThere = new Set<string>();
+      for (let folder of foldersToCome) {
+        while (isStrictlyInsideAnyRoot(folder, writableBoundRoots) && !pathEntryLstat(folder)) folder = dirname(folder);
+        alreadyThere.add(folder);
+      }
+      for (const folder of alreadyThere) registerOverlayAncestorsForTarget(join(folder, 'a browser'), null, true);
       // Also register intermediate ancestors for nested RO binds, nested read-only cwd,
       // and nonexistent nested safeExtraRoPaths strictly inside writableBoundRoots so Linux VFS
       // blocks `mv <ancestor> <ancestor>.moved` with EBUSY and nonexistent RO targets cannot be
@@ -1276,12 +1303,26 @@ export function wrapContainedCommand(
         ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'))
         : null;
       if (check) standIns?.watchWorktrees(check);
-      mounts = standIns?.begin(mounts, protectedPaths, helper?.canWatch) ?? mounts;
+      // A browser may be installed while the command runs, or found where nobody expects one.
+      const found = fileWithBrowserFolders();
+      const rootOf = new Map([...foldersToCome].map((folder) => {
+        let root = folder;
+        while (!hostBoundRoots.has(root) && root !== dirname(root)) root = dirname(root);
+        return [folder, root];
+      }));
+      const later: LaterCovers = {
+        named: toCome.flatMap(({ path, folder }) => {
+          const root = rootOf.get(folder) ?? '/';
+          return root === '/' ? [] : [{ path, root }];
+        }),
+        found: found !== undefined && (isOfSession || isShown(realHome)) ? { file: found, roots: hostBoundRoots } : undefined,
+      };
+      mounts = standIns?.begin(mounts, [...protectedPaths, ...later.named.map(({ path }) => path)], helper?.canWatch) ?? mounts;
       const networkAndGroup = [
         '--unshare-pid',
         '--unshare-ipc',
         '--unshare-uts',
-        ...(options.isDetached ? [] : ['--new-session']),
+        ...(options.isDetached || options.hasOwnTerminal ? [] : ['--new-session']),
         '--die-with-parent',
         ...(options.isolateNetwork ? ['--unshare-net'] : []),
       ];
@@ -1297,7 +1338,10 @@ export function wrapContainedCommand(
             return root && pathEntryLstat(cover.path) ? [{ ...cover, root }] : [];
           })
         : [];
-      const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers);
+      const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canWatch ? later : undefined);
+      const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
+      const command = [...before, ...effectiveArgv];
+      const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
 
       return applyPostWrapResourceLimits(
         {
@@ -1313,7 +1357,7 @@ export function wrapContainedCommand(
           cmd: helper && standIns
             ? [
                 bwrap, ...sessionArgs, ...settingsArgs, ...networkAndGroup,
-                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, [...before, ...effectiveArgv]),
+                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox),
               ]
             : [
                 bwrap,
@@ -1336,9 +1380,10 @@ export function wrapContainedCommand(
                 '--chdir', realCwd,
                 '--cap-drop', 'ALL',
                 '--',
-                ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession([...before, ...effectiveArgv]) : [...before, ...effectiveArgv]),
+                ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession(inSandbox) : inSandbox),
               ],
           sandboxedWithBwrap: true,
+          processesAbove: hasShell ? 3 : 2,
           sandboxBackend: 'bwrap',
           containmentStatus: 'active',
         },
@@ -1401,34 +1446,38 @@ export function wrapContainedCommand(
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const { args, end } = startSeatbelt(rawHome, buildSeatbeltRules(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
+        extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable && !git.isInFixed ? closedIn(git) : []))],
+        extraRwBinds: options.extraRwBinds,
+        writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
+        worktrees: worktrees?.all,
+        neverLocked: [...(worktrees?.folders.map((folder) => dirname(folder)) ?? []), ...(gitCommand?.writable ?? [])],
+        around,
+        extraRoFiles: seatbeltRoFiles,
+        programFolders,
+        ownProgram,
+        settingsFolders: [gitIdentity, options.settingsFolder],
+        gitCommand,
+        ownFolders,
+        ownHome,
+        isSessionTmp,
+        readOnlyCwd: options.readOnlyCwd,
+      }));
       return applyPostWrapResourceLimits(
         {
           cmd: [
             seatbelt,
-            '-p',
-            buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
-              extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable && !git.isInFixed ? closedIn(git) : []))],
-              extraRwBinds: options.extraRwBinds,
-              writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
-              worktrees: worktrees?.all,
-              neverLocked: [...(worktrees?.folders.map((folder) => dirname(folder)) ?? []), ...(gitCommand?.writable ?? [])],
-              around,
-              extraRoFiles: seatbeltRoFiles,
-              programFolders,
-              ownProgram,
-              settingsFolders: [gitIdentity, options.settingsFolder],
-              gitCommand,
-              ownFolders,
-              ownHome,
-              isSessionTmp,
-              readOnlyCwd: options.readOnlyCwd,
-            }),
+            ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, { GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
             ...before,
             ...command,
           ],
           ...release,
+          release: onlyOnce(() => {
+            end();
+            return release.release?.() ?? [];
+          }),
           sandboxedWithBwrap: false,
           sandboxBackend: 'seatbelt',
           containmentStatus: 'active',
@@ -1440,42 +1489,44 @@ export function wrapContainedCommand(
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const cmd = buildLandlockWrappedCommand(command, {
+        launcherPath: landlock.launcherPath,
+        abiVersion: landlock.abiVersion,
+        cwd: realCwd,
+        isCheckedCwd: options.isCheckedCwd,
+        isolateNetwork: options.isolateNetwork,
+        privateTmpDir: effectivePrivateTmpDir,
+        around,
+        // Without the helper no new file can be made in a folder that holds something fixed, and Git has to make some
+        // in the folder of the worktree. A repository without one can be read but not committed to.
+        extraRoBinds: [
+          ...(options.extraRoBinds ?? []),
+          ...gitFolders.flatMap((git) => (landlockHelper ? (git.isInFixed ? [] : closedIn(git)) : [...git.fixed, ...(git.rebase ? [git.rebase] : [])].filter((path) => dirname(path) === git.path))),
+        ],
+        helper: landlockHelper,
+        worktrees: new Map(landlockHelper ? gitFolders.filter((git) => git.writable).map((git) => [worktreesOf(git), ownWorktreeIn(git)] as const) : []),
+        gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
+        gitCommand,
+        gitSettings,
+        shared,
+        extraRwBinds: options.extraRwBinds,
+        ownFolders,
+        ownHome,
+        before,
+        isSessionTmp,
+        readOnlyCwd: options.readOnlyCwd,
+        homeDir: rawHome,
+        ownProgram,
+        gitIdentity,
+        settingsFolder: options.settingsFolder,
+        noOtherPrograms: options.noOtherPrograms,
+      });
       return applyPostWrapResourceLimits(
         {
-          cmd: buildLandlockWrappedCommand(command, {
-            launcherPath: landlock.launcherPath,
-            abiVersion: landlock.abiVersion,
-            cwd: realCwd,
-            isCheckedCwd: options.isCheckedCwd,
-            isolateNetwork: options.isolateNetwork,
-            privateTmpDir: effectivePrivateTmpDir,
-            around,
-            // Without the helper no new file can be made in a folder that holds something fixed, and Git has to make some
-            // in the folder of the worktree. A repository without one can be read but not committed to.
-            extraRoBinds: [
-              ...(options.extraRoBinds ?? []),
-              ...gitFolders.flatMap((git) => (landlockHelper ? (git.isInFixed ? [] : closedIn(git)) : [...git.fixed, ...(git.rebase ? [git.rebase] : [])].filter((path) => dirname(path) === git.path))),
-            ],
-            helper: landlockHelper,
-            worktrees: new Map(landlockHelper ? gitFolders.filter((git) => git.writable).map((git) => [worktreesOf(git), ownWorktreeIn(git)] as const) : []),
-            gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
-            gitCommand,
-            gitSettings,
-            shared,
-            extraRwBinds: options.extraRwBinds,
-            ownFolders,
-            ownHome,
-            before,
-            isSessionTmp,
-            readOnlyCwd: options.readOnlyCwd,
-            homeDir: rawHome,
-            ownProgram,
-            gitIdentity,
-            settingsFolder: options.settingsFolder,
-            noOtherPrograms: options.noOtherPrograms,
-          }),
+          cmd,
           ...release,
           sandboxedWithBwrap: false,
+          processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
           sandboxBackend: 'landlock',
           containmentStatus: 'active',
         },

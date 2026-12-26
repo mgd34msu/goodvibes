@@ -116,10 +116,10 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
         throw err;
       }
       if (unmountedRef.current) {
-        throw new StepUpCancelledError('View closed before passkey step-up completed.');
+        throw new StepUpCancelledError('View closed before passkey step-up completed.', { cause: err });
       }
       if (latestClientRef.current !== reqClient) {
-        throw new StepUpCancelledError('Connection changed before passkey step-up completed.');
+        throw new StepUpCancelledError('Connection changed before passkey step-up completed.', { cause: err });
       }
       const paramSessionId = typeof params?.['sessionId'] === 'string' ? params['sessionId'] : undefined;
       const binding = resolveStepUpRpcBinding(reqClient, method, paramSessionId);

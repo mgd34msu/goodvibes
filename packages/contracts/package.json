@@ -32,6 +32,10 @@
       "types": "./src/key-hold.ts",
       "default": "./src/key-hold.ts"
     },
+    "./long-json": {
+      "types": "./src/long-json.ts",
+      "default": "./src/long-json.ts"
+    },
     "./message-parts": {
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
@@ -55,6 +59,10 @@
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
+    },
+    "./recorder-failure": {
+      "types": "./src/recorder-failure.ts",
+      "default": "./src/recorder-failure.ts"
     },
     "./recordings": {
       "types": "./src/recordings.ts",
@@ -103,6 +111,10 @@
     "./version": {
       "types": "./src/version.ts",
       "default": "./src/version.ts"
+    },
+    "./wav": {
+      "types": "./src/wav.ts",
+      "default": "./src/wav.ts"
     }
   },
   "dependencies": {

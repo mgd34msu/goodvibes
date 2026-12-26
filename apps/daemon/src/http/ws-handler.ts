@@ -6,8 +6,10 @@ import {
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   type RiskClass,
 } from '@goodvibes/contracts';
+import { isLongerThan, jsonOf } from '@goodvibes/contracts/long-json';
 import { WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import { closeRunningBrowsers } from '@goodvibes/sandbox';
 import { describeStepUpRefusal } from '../opt-in-ports.ts';
 import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
 import {
@@ -67,6 +69,10 @@ export function createBunWebsocketHandler(
       if (!principal) {
         try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
         return;
+      }
+      // Whoever opens the app here has a browser running, or starts one now and then.
+      if (ws.data.kind !== 'preview-tunnel' && isOwnerPrincipal(principal) && !isWsDataRemoteNonLoopback(ws.data)) {
+        void closeRunningBrowsers(daemon.pty.usersTerminals());
       }
       const closeSocket = (code: number, reason: string): void => {
         try { ws.close(code, reason); } catch { /* already closed */ }
@@ -317,7 +323,8 @@ export function createBunWebsocketHandler(
         auth.activeDeviceWsEntries.add(deviceWsEntry);
         const remoteSignalId = `ws_${principal.deviceId}_${randomUUID().slice(0, 8)}`;
         ws.data.remotePowerSignalId = remoteSignalId;
-        const remoteReason = `Remote device session: ${principal.deviceId}`;
+        const deviceName = live.remoteAccessService?.getDevice(principal.deviceId)?.name;
+        const remoteReason = `Connected: ${deviceName ?? (peerWs ? 'a linked computer' : 'one of your devices')}`;
         activeRemotePowerIds.set(remoteSignalId, remoteReason);
         if (live.powerManager) {
           void live.powerManager.setWorkSignal({
@@ -424,8 +431,8 @@ export function createBunWebsocketHandler(
               snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
             }];
           }
-          const payloads = outFrames.map((outFrame) => JSON.stringify(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
-          if (payloads.some(({ length }) => length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS)) return WS_FRAME_TOO_LARGE;
+          const payloads = outFrames.map((outFrame) => jsonOf(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
+          if (payloads.some((payload) => isLongerThan(payload, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS))) return WS_FRAME_TOO_LARGE;
           for (const payload of payloads) outbox.send(payload);
           return true;
         },

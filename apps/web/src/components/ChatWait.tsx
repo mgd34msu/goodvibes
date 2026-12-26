@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { PauseCircle, Send } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall, SessionSignalSummary, SessionSuspensionSummary } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -42,9 +43,10 @@ export function ChatWait({ client, call, isConnected, session, wait, lastSignal,
         return;
       }
     }
+    const emptied = emptiedSince();
     if (!await signal(name.trim(), payload)) return;
-    setName((now) => (now === name ? '' : now));
-    setData((now) => (now === data ? '' : now));
+    setName(emptied(name));
+    setData(emptied(data));
   };
 
   return (

@@ -4,6 +4,8 @@ import { unrefTimer } from '@goodvibes/contracts';
 export type RenderPriority = 'immediate' | 'frame';
 
 export const TUI_FRAME_INTERVAL_MS = 16;
+/** Two frames are no further apart than this while something changes, however long one takes. */
+const MAX_INTERVAL_MS = 100;
 
 export interface FrameSchedulerTimerHandle {
   readonly cancel: () => void;
@@ -73,6 +75,7 @@ export function createFrameScheduler(
   let batchCap: RenderPriority = 'immediate';
   let pendingTimer: FrameSchedulerTimerHandle | null = null;
   let lastRenderAt = -Infinity;
+  let intervalMs = frameIntervalMs;
 
   const cancelTimer = (): void => {
     if (pendingTimer) {
@@ -85,9 +88,12 @@ export function createFrameScheduler(
     if (disposed) return;
     cancelTimer();
     dirty = false;
+    const from = now();
     renderFn();
     // From its end on: a frame that took longer than the interval would otherwise be followed by the next one at once.
     lastRenderAt = now();
+    // What comes in gets as much time as the drawing of it. Otherwise a busy computer would do nothing but draw.
+    intervalMs = Math.max(frameIntervalMs, Math.min(MAX_INTERVAL_MS, lastRenderAt - from));
   };
 
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => {
@@ -104,12 +110,12 @@ export function createFrameScheduler(
       return;
     }
     const elapsed = now() - lastRenderAt;
-    if (elapsed >= frameIntervalMs && !pendingTimer) {
+    if (elapsed >= intervalMs && !pendingTimer) {
       paint();
       return;
     }
     if (!pendingTimer) {
-      const remaining = Math.max(1, frameIntervalMs - Math.max(0, elapsed));
+      const remaining = Math.max(1, intervalMs - Math.max(0, elapsed));
       pendingTimer = scheduleTimer(() => {
         pendingTimer = null;
         if (!disposed && dirty) {

@@ -79,6 +79,7 @@ import {
   rebuildTranscriptLines,
   resetMidStreamBuffers,
   scrollToTreeRow,
+  shownTreeRow,
   showKeptNote,
   shownBackgroundWork,
   shownFilesOnTheWay,
@@ -242,13 +243,15 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   tui.pressedTreeRow = undefined;
   // The transcript can move between pressing and letting go.
   if (block?.id !== pressed) return;
-  const link = tui.compositor.getLastFrame()?.historyLines[historyRow]?.[col]?.link;
+  const line = tui.compositor.getLastFrame()?.historyLines.at(historyRow);
+  const shown = block && shownTreeRow(tui, block.startRow);
+  const link = line?.[col]?.link;
   if (link && /^(?:https?|mailto):/i.test(link)) {
     if (tui.deps.openFile?.(link) ?? openWithDesktop(link, tui.cwd)) actions.setTransientStatus(`Opened ${link}`);
     else actions.setTransientStatus(link);
   } else if (!block) {
     tui.workTreeFocus.leaveFocus();
-  } else if (block.table && tui.cachedWorkTree.lines[block.startRow]?.[col]?.underline) {
+  } else if (block.table && shown?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
     runTreeAction(tui, actions, { handled: true, openTable: block.table });
   } else if (block.code || (block.moreRow !== undefined && treeRowAt(tui, historyRow) === block.moreRow)) {
@@ -256,8 +259,7 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
     runTreeAction(tui, actions, tui.workTreeFocus.toggleRest(block));
   } else if (tui.workTreeFocus.findFocused(blocks)?.id === block.id) {
     // What an opened row shows can be clicked without closing it.
-    const line = tui.compositor.getLastFrame()?.historyLines[historyRow];
-    if (line === tui.cachedWorkTree.lines[block.startRow]) runTreeAction(tui, actions, tui.workTreeFocus.handleKey({ name: 'return' }, blocks));
+    if (line === shown) runTreeAction(tui, actions, tui.workTreeFocus.handleKey({ name: 'return' }, blocks));
   } else {
     tui.workTreeFocus.select(block.id);
     actions.setTransientStatus(TREE_KEYS_HINT);

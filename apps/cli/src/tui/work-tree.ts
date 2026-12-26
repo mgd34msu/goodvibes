@@ -13,6 +13,7 @@ import {
   type Line,
 } from './cell-grid.ts';
 import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
+import { isRowGroup, type RowGroup } from './row-group.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
 import { countOf, formatCost, type ResultPart, type ToolGroup } from './tool-words.ts';
@@ -442,11 +443,14 @@ export interface PaintWorkTreeOptions {
   readonly bodyOf?: ((bead: Extract<LaneEvent, { kind: 'bead' }>) => ToolBody | undefined) | undefined;
   readonly now?: number | undefined;
   /** Transcript rows (`GUTTER_X` chrome columns, then text) for a prose event, wrapped to `width`. */
-  readonly renderProse?: ((ev: ProseEvent, width: number) => readonly Line[]) | undefined;
+  readonly renderProse?: ((ev: ProseEvent, width: number) => readonly TreeRow[]) | undefined;
 }
 
+/** A row of a turn, or a group of them that is drawn when it comes on the screen. */
+export type TreeRow = Line | RowGroup;
+
 export interface PaintedWorkTree {
-  readonly lines: readonly Line[];
+  readonly lines: readonly TreeRow[];
   readonly blocks: readonly PaintedWorkTreeBlock[];
   /** The names of the columns, for the row above; only a turn with agents or workflows has them. */
   readonly columnNames?: Line | undefined;
@@ -543,7 +547,11 @@ function buildGutterCells(
 }
 
 /** Opened calls beside the lanes they were last drawn next to, so a turn that grows reuses their rows. */
-const placedBodies = new WeakMap<PaintedBody, { readonly key: string; readonly lines: readonly Line[] }>();
+const placedBodies = new WeakMap<PaintedBody, { readonly key: string; readonly lines: readonly TreeRow[] }>();
+/** The same for the groups of long text. */
+const placedText = new WeakMap<RowGroup, { readonly key: string; readonly group: RowGroup }>();
+
+const gutterKey = (cells: Line): string => cells.map((c) => `${c.char}${c.fg}${c.bold}`).join();
 
 /** With less room than this for text, agents and workflows take one row each until they are opened. */
 const NARROW_TEXT = 40;
@@ -613,7 +621,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   if (width - GUTTER_X - arranged.layout.gutterWidth < NARROW_TEXT && arranged.layout.maxSlots > 1) arranged = arrange(true);
   const { visibleEvents, layout } = arranged;
   const textCol = GUTTER_X + layout.gutterWidth;
-  const lines: Line[] = [];
+  const lines: TreeRow[] = [];
   const blocks: PaintedWorkTreeBlock[] = [];
   const live: LiveTreeRow[] = [];
 
@@ -668,11 +676,12 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   });
   /** An opened call's rows beside the lanes. */
   const pushBody = (painted: PaintedBody, gutter: Line, level: number): void => {
-    const key = `${width}:${level}:${gutter.map((c) => `${c.char}${c.fg}${c.bold}`).join()}`;
+    const key = `${width}:${level}:${gutterKey(gutter)}`;
     let placed = placedBodies.get(painted);
     if (placed?.key !== key) {
       const indent = indentCells(level * LEVEL_INDENT);
-      placed = { key, lines: painted.rows.map((row) => finalizeRow([...gutter, ...indent, ...row])) };
+      const place = (row: Line): Line => finalizeRow([{ ...gutter[0]! }, ...gutter.slice(1), ...indent, ...row]);
+      placed = { key, lines: painted.rows.map((row) => (isRowGroup(row) ? row.placed(place, width) : place(row))) };
       placedBodies.set(painted, placed);
     }
     for (const row of placed.lines) lines.push(row);
@@ -709,22 +718,13 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     }
     if ((ev.kind === 'row' || ev.kind === 'answer') && options.renderProse && ev.markdown !== undefined) {
       const rows = options.renderProse(ev, width - from);
-      if (rows.every((row) => row.every((cell) => cell.char.trim() === ''))) continue;
+      if (rows.every((row) => !isRowGroup(row) && row.every((cell) => cell.char.trim() === ''))) continue;
       pushGap();
       const indent = indentCells(level * LEVEL_INDENT + PROSE_INDENT);
-      let nth = 0;
-      rows.forEach((drawn, r) => {
-        let row = drawn;
-        let focused = false;
-        const block = textRowBlock(row, `${ev.id}:${nth + 1}`, lines.length);
-        if (block) {
-          nth += 1;
-          const ownerId = (ev.kind === 'row' ? spawns.get(ev.lane)?.id : undefined) ?? headId;
-          focused = options.focusedId === block.id;
-          if (focused) row = selectTextRow(row, glyphs.focusBar, tokens);
-          blocks.push({ ...block, ...(ownerId ? { ownerId } : {}) });
-        }
-        const cells = [...buildGutterCells(r === 0 ? gRow : cRow, look, focused), ...indent, ...row.slice(GUTTER_X)];
+      const ownerId = (ev.kind === 'row' ? spawns.get(ev.lane)?.id : undefined) ?? headId;
+      /** A row beside the lanes; the first of all has the mark of the text. */
+      const place = (row: Line, isFirst: boolean, focused: boolean): Line => {
+        const cells = [...buildGutterCells(isFirst ? gRow : cRow, look, focused), ...indent, ...row.slice(GUTTER_X)];
         // Copying joins wrapped rows by what the first cell says.
         const { wrapJoin, verbatim, copyAs } = row[0]!;
         cells[0] = {
@@ -733,7 +733,29 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
           ...(verbatim !== undefined ? { verbatim } : {}),
           ...(copyAs !== undefined ? { copyAs } : {}),
         };
-        lines.push(finalizeRow(cells));
+        return finalizeRow(cells);
+      };
+      const laneKey = `${width}:${level}:${ownerId ?? ''}:${gutterKey(buildGutterCells(cRow, look, false))}`;
+      const firstKey = `${laneKey}:${gutterKey(buildGutterCells(gRow, look, false))}`;
+      let nth = 0;
+      rows.forEach((row, r) => {
+        if (isRowGroup(row)) {
+          const key = r === 0 ? firstKey : laneKey;
+          let placed = placedText.get(row);
+          if (placed?.key !== key) {
+            placed = { key, group: row.placed((line, at, focused) => place(line, r === 0 && at === 0, focused), width, ownerId) };
+            placedText.set(row, placed);
+          }
+          lines.push(placed.group);
+          return;
+        }
+        const block = textRowBlock(row, `${ev.id}:${nth + 1}`, lines.length, ownerId);
+        if (block) {
+          nth += 1;
+          blocks.push(block);
+        }
+        const focused = block !== undefined && options.focusedId === block.id;
+        lines.push(place(focused ? selectTextRow(row, glyphs.focusBar, tokens) : row, r === 0, focused));
       });
       before = { ev, at: i, opened: false };
       continue;

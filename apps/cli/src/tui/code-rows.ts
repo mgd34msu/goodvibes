@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { parseDiffLines, type DiffLine } from '@goodvibes/contracts';
+import { firstChars, lastChars, parseDiffLines, type DiffLine } from '@goodvibes/contracts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { createEmptyCell, mixHex, stringToLine, type Cell, type FoldedCode, type Line } from './cell-grid.ts';
 import { changedWords, type TextRange } from './changed-words.ts';
+import { RowGroup } from './row-group.ts';
 import {
   codeRoleStyles,
   FENCE_TO_LANG_ID,
@@ -11,6 +12,7 @@ import {
   type RoleLine,
   type SyntaxHighlighter,
 } from './syntax-highlighter.ts';
+import { isLongText, PIECE_CHARS, PIECE_LINES, rowsOfLine, textGroups, type TextPiece } from './text-pieces.ts';
 import type { TuiThemeTokens } from './themes.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
@@ -44,10 +46,11 @@ export interface CodeLook {
 }
 
 export interface PaintedBody {
-  readonly rows: readonly Line[];
+  /** All of a long text is in groups, which are drawn when they come on the screen. */
+  readonly rows: ReadonlyArray<Line | RowGroup>;
   /** The row that says how much is left out, when some is. */
   readonly moreRow?: number | undefined;
-  /** How many lines thinking takes in full. */
+  /** How many lines thinking takes in full. Not known while it is being written. */
   readonly lineCount?: number | undefined;
   /** False while better colours are still being worked out. */
   readonly settled: boolean;
@@ -55,6 +58,8 @@ export interface PaintedBody {
 
 /** Lines an opened call shows before the rest has to be asked for. */
 export const BODY_LINES = 12;
+/** And of lines that are very long, so many characters. */
+const BODY_CHARS = 6_000;
 /** Leaving out fewer lines than this saves nothing. */
 const MIN_LEFT_OUT = 3;
 /** Longer code in a reply shows this many lines and folds the rest. */
@@ -167,7 +172,7 @@ function moreRow(text: string, width: number, indent: number, tokens: TuiThemeTo
   return row;
 }
 
-const countLines = (n: number, which: string): string => `… ${n.toLocaleString('en-US')} ${which} line${n === 1 ? '' : 's'}`;
+const countLines = (n: number, which: string, what = 'line'): string => `… ${n.toLocaleString('en-US')} ${which} ${what}${n === 1 ? '' : 's'}`;
 
 /** The colour a change is drawn on: the theme's green or red over the darkest (or lightest) the theme gets. */
 function changeFill(tone: string, look: CodeLook, amount: number): string {
@@ -180,12 +185,62 @@ function codeTint(look: CodeLook): string {
   return mixHex(look.terminalBg ?? look.tokens.backgroundPanel, look.tokens.text, 0.07);
 }
 
+/** The lines of a piece of text. A line rewritten in place, as progress bars do, shows what it ended as. */
+const cleanPiece = (text: string): string[] =>
+  stripAllAnsi(text.replace(/\r\n/g, '\n')).split('\n').map((line) => line.slice(line.lastIndexOf('\r') + 1));
+
+const withoutLastBreak = (text: string): string => text.replace(/\r?\n$/, '');
+
 const cleanLines = (text: string): string[] => {
-  const lines = stripAllAnsi(text.replace(/\r\n/g, '\n')).split('\n');
+  const lines = cleanPiece(text);
   if (lines.at(-1) === '') lines.pop();
-  // A line rewritten in place, as progress bars do, shows what it ended as.
-  return lines.map((line) => line.slice(line.lastIndexOf('\r') + 1));
+  return lines;
 };
+
+const charsIn = (lines: ReadonlyArray<{ readonly text: string }>): number => lines.reduce((sum, { text }) => sum + text.length, 0);
+
+/** As many characters of some lines as an opened call shows, from the beginning or from the end. */
+function withinBody<T extends { readonly text: string }>(lines: readonly T[], fromEnd = false): T[] {
+  const kept: T[] = [];
+  let room = BODY_CHARS;
+  for (const line of fromEnd ? [...lines].reverse() : lines) {
+    if (room <= 0) break;
+    kept.push(line.text.length <= room ? line : { ...line, text: (fromEnd ? lastChars : firstChars)(line.text, room) });
+    room -= line.text.length;
+  }
+  return fromEnd ? kept.reverse() : kept;
+}
+
+/** The lines that an opened call shows, and what stands in place of the others. */
+function shownLines<T extends { readonly text: string }>(
+  all: readonly T[],
+  whole: boolean,
+  fromEnd = false,
+): { readonly shown: readonly T[]; readonly more?: string | undefined } {
+  if (whole) return { shown: all };
+  const limit = all.length < BODY_LINES + MIN_LEFT_OUT ? all.length : BODY_LINES;
+  const lines = fromEnd ? all.slice(all.length - limit) : all.slice(0, limit);
+  const shown = withinBody(lines, fromEnd);
+  const which = fromEnd ? 'earlier' : 'more';
+  if (charsIn(shown) < charsIn(lines)) return { shown, more: countLines(charsIn(all) - charsIn(shown), which, 'character') };
+  return { shown, ...(limit < all.length ? { more: countLines(all.length - limit, which) } : {}) };
+}
+
+/** The colours of a piece of a long code, which is looked at as a whole as long as that is not too long. */
+export function pieceRoles(whole: () => string, lines: readonly string[], piece: TextPiece, lang: string, look: CodeLook): readonly RoleLine[] {
+  const parsed = piece.isPart || PLAIN_LANGUAGES.has(lang) ? undefined
+    : look.highlighter?.highlight(whole(), lang)?.slice(piece.line, piece.line + lines.length);
+  const isSame = parsed && lines.every((line, i) => (parsed[i] ?? []).map(({ text }) => text).join('') === line);
+  return isSame ? parsed : highlight(lines, lang, { ...look, highlighter: undefined }).lines;
+}
+
+/** Better colours for code can come after it was drawn. */
+export const coloursOf = (look: CodeLook) => (): unknown => look.highlighter?.generation;
+
+export function onceMade<T>(make: () => T): () => T {
+  let made: { readonly value: T } | undefined;
+  return () => (made ??= { value: make() }).value;
+}
 
 const isCodeLine = (line: DiffLine): boolean => line.kind === 'context' || line.kind === 'added' || line.kind === 'removed';
 
@@ -218,17 +273,99 @@ function markChanges(lines: readonly DiffLine[]): Map<DiffLine, readonly TextRan
   return marks;
 }
 
+/** Columns for the line numbers of a change. */
+const diffDigits = (lines: readonly DiffLine[]): number =>
+  lines.reduce((most, l) => Math.max(most, String(l.newLine ?? l.oldLine ?? 0).length), 4);
+
+interface DiffPart {
+  readonly lines: readonly DiffLine[];
+  readonly path: string | undefined;
+  readonly digits: number;
+  /** Code stands above it. */
+  readonly isInside: boolean;
+}
+
 function paintDiff(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
-  const { tokens } = look;
   const all = parseDiffLines(cleanLines(body.text));
+  if (whole && isLongText(body.text)) return { rows: diffGroups(all, body.path, width, look), settled: true };
   const total = all.filter(isCodeLine).length;
   const limit = whole || total < BODY_LINES + MIN_LEFT_OUT ? total : BODY_LINES;
-  const shown: DiffLine[] = [];
+  const lines: DiffLine[] = [];
   for (let i = 0, n = 0; i < all.length && n < limit; i += 1) {
-    shown.push(all[i]!);
+    lines.push(all[i]!);
     if (isCodeLine(all[i]!)) n += 1;
   }
+  const shown = whole ? lines : withinBody(lines);
+  const { rows, settled } = paintDiffPart({ lines: shown, path: body.path, digits: diffDigits(shown), isInside: false }, width, look);
+  const isCut = charsIn(shown) < charsIn(lines);
+  if (limit === total && !isCut) return { rows, settled };
+  const more = isCut ? countLines(charsIn(all.filter(isCodeLine)) - charsIn(shown.filter(isCodeLine)), 'more', 'character') : countLines(total - limit, 'more');
+  rows.push(moreRow(more, width, BODY_INDENT, look.tokens, '→', 'show all'));
+  return { rows, moreRow: rows.length - 1, settled };
+}
 
+/** A long change in parts that are drawn on their own. Lines that took each other's place stay together, so that the changed words show. */
+function diffGroups(all: readonly DiffLine[], firstPath: string | undefined, width: number, look: CodeLook): RowGroup[] {
+  const digits = diffDigits(all);
+  const room = Math.max(2, width - RIGHT_MARGIN - BODY_INDENT - digits - 4);
+  const groups: RowGroup[] = [];
+  let path = firstPath;
+  let part: DiffLine[] = [];
+  let chars = 0;
+  let rows = 0;
+  let at = { path, isInside: false };
+  const endPart = (): void => {
+    if (part.length === 0) return;
+    const done: DiffPart = { lines: part, digits, ...at };
+    const text = onceMade(() => done.lines.map((line) => line.text).join('\n'));
+    const known = groups.length;
+    if (part.length === 1 && isCodeLine(part[0]!) && chars > PIECE_CHARS) {
+      const [line] = part;
+      groups.push(...textGroups(line!.text, `diff:${known}`, { cols: width, width: room }, (piece, { join }) => {
+        const drawn = { ...line!, text: piece };
+        return join === undefined
+          ? paintDiffPart({ ...done, lines: [drawn] }, width, look).rows
+          : codeRows(toCells([{ text: piece, role: 'plain' }], look), { width, indent: BODY_INDENT, ...diffLead(drawn, digits, look, true) });
+      }));
+    } else {
+      groups.push(new RowGroup({
+        cols: width, estimate: rows, draw: () => paintDiffPart(done, width, look).rows, text, key: `diff:${known}`, version: coloursOf(look),
+      }));
+    }
+    at = { path, isInside: isCodeLine(part.at(-1)!) };
+    part = [];
+    chars = 0;
+    rows = 0;
+  };
+  const isChange = (line: DiffLine | undefined): boolean => line?.kind === 'added' || line?.kind === 'removed';
+  for (const line of all) {
+    const isRun = isChange(line) && isChange(part.at(-1)) && part.length < 4 * PIECE_LINES;
+    if (chars + line.text.length > 2 * PIECE_CHARS || (part.length >= PIECE_LINES && !isRun)) endPart();
+    if (line.kind === 'file') path = line.text;
+    part.push(line);
+    chars += line.text.length;
+    rows += rowsOfLine(line.text.length, room);
+    if (chars > PIECE_CHARS) endPart();
+  }
+  endPart();
+  return groups;
+}
+
+/** The number and the sign left of a line of a change, and what it is drawn on. */
+function diffLead(line: DiffLine, digits: number, look: CodeLook, goesOn = false): { readonly lead: Cell[]; readonly fill: string; readonly tone: string } {
+  const { tokens } = look;
+  const tone = line.kind === 'added' ? tokens.success : line.kind === 'removed' ? tokens.error : '';
+  const fill = tone && changeFill(tone, look, 0.2);
+  const sign = line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ' ';
+  const number = String(line.newLine !== undefined ? line.newLine : line.oldLine ?? '').padStart(digits);
+  const lead = goesOn
+    ? blank(digits + 4, fill)
+    : [...blank(1, fill), ...chrome(number, tone || tokens.textFaint, fill), ...chrome(` ${sign} `, tone, fill, true)];
+  return { lead, fill, tone };
+}
+
+function paintDiffPart({ lines: shown, path: firstPath, digits, isInside }: DiffPart, width: number, look: CodeLook): { readonly rows: Line[]; readonly settled: boolean } {
+  const { tokens } = look;
   // Each side of a file's changes is coloured on its own, as the file it was or became.
   const roles = new Map<DiffLine, RoleLine | undefined>();
   let settled = true;
@@ -238,7 +375,7 @@ function paintDiff(body: ToolBody, width: number, whole: boolean, look: CodeLook
     settled &&= done.settled;
     lines.forEach((l, i) => roles.set(l, done.lines[i]));
   };
-  let path = body.path;
+  let path = firstPath;
   let part: DiffLine[] = [];
   const endPart = (): void => {
     const lang = languageOf(path);
@@ -257,12 +394,11 @@ function paintDiff(body: ToolBody, width: number, whole: boolean, look: CodeLook
   endPart();
 
   const marks = markChanges(shown);
-  const digits = Math.max(4, ...shown.map((l) => String(l.newLine ?? l.oldLine ?? 0).length));
   const rows: Line[] = [];
-  let afterFile = true;
+  let afterFile = !isInside;
   for (const line of shown) {
     if (line.kind === 'file' || line.kind === 'hunk') {
-      if (rows.length > 0 && !afterFile) rows.push(blank(width));
+      if (!afterFile) rows.push(blank(width));
       afterFile = line.kind === 'file';
       if (line.kind === 'file') {
         const name = [...blank(BODY_INDENT + 1), ...chrome(line.text, tokens.textMuted)].slice(0, width);
@@ -271,9 +407,7 @@ function paintDiff(body: ToolBody, width: number, whole: boolean, look: CodeLook
       continue;
     }
     afterFile = false;
-    const tone = line.kind === 'added' ? tokens.success : line.kind === 'removed' ? tokens.error : '';
-    const fill = tone && changeFill(tone, look, 0.2);
-    const sign = line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ' ';
+    const { lead, fill, tone } = diffLead(line, digits, look);
     const cells = toCells(roles.get(line), look);
     const hot = marks.get(line);
     if (hot && hot.length > 0) {
@@ -290,59 +424,98 @@ function paintDiff(body: ToolBody, width: number, whole: boolean, look: CodeLook
         column += wide;
       }
     }
-    const number = String(line.newLine !== undefined ? line.newLine : line.oldLine ?? '').padStart(digits);
-    const lead = [...blank(1, fill), ...chrome(number, tone || tokens.textFaint, fill), ...chrome(` ${sign} `, tone, fill, true)];
     rows.push(...codeRows(cells, { width, indent: BODY_INDENT, lead, fill }));
   }
-  if (limit === total) return { rows, settled };
-  rows.push(moreRow(countLines(total - limit, 'more'), width, BODY_INDENT, tokens, '→', 'show all'));
+  return { rows, settled };
+}
+
+/** Lines of a file, the first of them with this number. */
+function fileRows(lines: readonly (RoleLine | undefined)[], first: number, digits: number, width: number, look: CodeLook, goesOn = false): Line[] {
+  return lines.flatMap((line, i) => codeRows(toCells(line, look), {
+    width,
+    indent: BODY_INDENT,
+    lead: goesOn ? blank(digits + 4) : [...blank(1), ...chrome(String(first + i).padStart(digits), look.tokens.textFaint), ...blank(3)],
+    fill: '',
+  }));
+}
+
+const fileDigits = (last: number): number => Math.max(4, String(last).length);
+
+function paintCode(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
+  const lang = languageOf(body.path);
+  const firstLine = body.firstLine ?? 1;
+  if (whole && isLongText(body.text)) {
+    const text = withoutLastBreak(body.text);
+    const code = onceMade(() => cleanPiece(text).join('\n'));
+    const room = Math.max(2, width - RIGHT_MARGIN - BODY_INDENT - 8);
+    const digits = fileDigits(firstLine + newLinesIn(text));
+    const draw = (slice: string, piece: TextPiece): Line[] =>
+      fileRows(pieceRoles(code, cleanPiece(slice), piece, lang, look), firstLine + piece.line, digits, width, look, piece.join !== undefined);
+    return { rows: textGroups(text, 'code', { cols: width, width: room }, draw, coloursOf(look)), settled: true };
+  }
+  const { shown, more } = shownLines(cleanLines(body.text).map((text) => ({ text })), whole);
+  const { lines, settled } = highlight(shown.map(({ text }) => text), lang, look);
+  const rows = fileRows(shown.map((_, i) => lines[i]), firstLine, fileDigits(firstLine + shown.length - 1), width, look);
+  if (!more) return { rows, settled };
+  rows.push(moreRow(more, width, BODY_INDENT, look.tokens, '→', 'show all'));
   return { rows, moreRow: rows.length - 1, settled };
 }
 
-function paintCode(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
-  const all = cleanLines(body.text);
-  const limit = whole || all.length < BODY_LINES + MIN_LEFT_OUT ? all.length : BODY_LINES;
-  const { lines, settled } = highlight(all.slice(0, limit), languageOf(body.path), look);
-  const firstLine = body.firstLine ?? 1;
-  const digits = Math.max(4, String(firstLine + limit - 1).length);
-  const rows = Array.from({ length: limit }, (_, i) => codeRows(toCells(lines[i], look), {
-    width,
-    indent: BODY_INDENT,
-    lead: [...blank(1), ...chrome(String(firstLine + i).padStart(digits), look.tokens.textFaint), ...blank(3)],
-    fill: '',
-  })).flat();
-  if (limit === all.length) return { rows, settled };
-  rows.push(moreRow(countLines(all.length - limit, 'more'), width, BODY_INDENT, look.tokens, '→', 'show all'));
-  return { rows, moreRow: rows.length - 1, settled };
+function newLinesIn(text: string): number {
+  let count = 0;
+  for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) count += 1;
+  return count;
+}
+
+/** GoodVibes' own commands put stderr last, under this line. */
+const STDERR = '[stderr]';
+
+function plainRows(text: string, fg: string, width: number, look: CodeLook): Line[] {
+  const cells = toCells([{ text, role: 'plain' }], look);
+  for (const c of cells) c.fg = fg;
+  return codeRows(cells, { width, indent: BODY_INDENT, lead: [], fill: '' });
+}
+
+/** All of a text in one colour, or from the line about stderr on in another. */
+function plainGroups(whole: string, key: string, [fg, errorFg]: readonly [string, string], width: number, look: CodeLook): RowGroup[] {
+  const text = withoutLastBreak(whole);
+  const errorsAt = errorFg === fg ? -1 : text.search(/^\[stderr\]\r?$/m);
+  return textGroups(text, key, { cols: width, width: Math.max(2, width - RIGHT_MARGIN - BODY_INDENT) }, (slice, { from }) => {
+    let color = errorsAt >= 0 && from > errorsAt ? errorFg : fg;
+    return cleanPiece(slice).flatMap((line) => {
+      if (line !== STDERR) return plainRows(line, color, width, look);
+      color = errorFg;
+      return [];
+    });
+  });
 }
 
 function paintText(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
   const { tokens } = look;
+  const errorFg = body.failed ? tokens.error : tokens.textMuted;
+  const rows: Array<Line | RowGroup> = [];
+  if (body.error && isLongText(body.error)) rows.push(...plainGroups(body.error, 'error', [tokens.error, tokens.error], width, look));
+  else if (body.error) for (const text of cleanLines(body.error)) rows.push(...plainRows(text, tokens.error, width, look));
+  if (whole && isLongText(body.text)) {
+    return { rows: [...rows, ...plainGroups(body.text, 'text', [tokens.textMuted, errorFg], width, look)], settled: true };
+  }
   let fg = tokens.textMuted;
   const all: Array<{ readonly text: string; readonly fg: string }> = [];
   for (const text of cleanLines(body.text)) {
-    // GoodVibes' own commands put stderr last, under this line.
-    if (text === '[stderr]') fg = body.failed ? tokens.error : tokens.textMuted;
+    if (text === STDERR) fg = errorFg;
     else all.push({ text, fg });
   }
-  const limit = whole || all.length < BODY_LINES + MIN_LEFT_OUT ? all.length : BODY_LINES;
-  const left = all.length - limit;
-  const rows: Line[] = [];
-  const draw = (text: string, color: string): void => {
-    const cells = toCells([{ text, role: 'plain' }], look);
-    for (const c of cells) c.fg = color;
-    rows.push(...codeRows(cells, { width, indent: BODY_INDENT, lead: [], fill: '' }));
+  const { shown, more } = shownLines(all, whole, body.failed);
+  let moreAt: number | undefined;
+  const drawMore = (): void => {
+    if (!more) return;
+    moreAt = rows.length;
+    rows.push(moreRow(more, width, BODY_INDENT - 1, tokens, '→', 'show all'));
   };
-  if (body.error) for (const text of cleanLines(body.error)) draw(text, tokens.error);
-  let more: number | undefined;
-  const drawMore = (which: string): void => {
-    more = rows.length;
-    rows.push(moreRow(countLines(left, which), width, BODY_INDENT - 1, tokens, '→', 'show all'));
-  };
-  if (left > 0 && body.failed) drawMore('earlier');
-  for (const line of body.failed ? all.slice(left) : all.slice(0, limit)) draw(line.text, line.fg);
-  if (left > 0 && !body.failed) drawMore('more');
-  return { rows, moreRow: more, settled: true };
+  if (body.failed) drawMore();
+  for (const line of shown) rows.push(...plainRows(line.text, line.fg, width, look));
+  if (!body.failed) drawMore();
+  return { rows, moreRow: moreAt, settled: true };
 }
 
 /** `[x] id: text`, as the plan tool writes its steps. */
@@ -364,30 +537,67 @@ function paintPlan(body: ToolBody, width: number, _whole: boolean, look: CodeLoo
   return { rows, settled: true };
 }
 
-/** Thinking beside a bar: its latest lines while it is being written, then its first. */
-function paintThinking(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
-  const { tokens } = look;
-  const bar = chrome('▌ ', tokens.reasoning);
-  const all: Array<{ readonly cells: Line; readonly isWrapped: boolean }> = [];
-  for (const text of cleanLines(body.text.trim().replace(/\n{3,}/g, '\n\n'))) {
+const thinkingBar = (look: CodeLook): Cell[] => chrome('▌ ', look.tokens.reasoning);
+
+/** Lines of thinking beside its bar, or the first rows of them. */
+function thinkingRows(lines: Iterable<string>, width: number, look: CodeLook, most = Infinity): Line[] {
+  const bar = thinkingBar(look);
+  const rows: Line[] = [];
+  for (const text of lines) {
+    if (rows.length >= most) break;
     const cells = toCells([{ text, role: 'plain' }], look);
     for (const c of cells) {
-      c.fg = tokens.textMuted;
+      c.fg = look.tokens.textMuted;
       c.italic = true;
     }
-    wrapCells(cells, Math.max(2, width - RIGHT_MARGIN - bar.length)).forEach((piece, i) => all.push({ cells: piece, isWrapped: i > 0 }));
+    wrapCells(cells, Math.max(2, width - RIGHT_MARGIN - bar.length)).forEach((piece, i) => {
+      const [row] = codeRows(piece, { width, indent: 0, lead: bar, fill: '' });
+      const first = row!.find((c) => c.chrome !== true);
+      if (first && i > 0) first.wrapJoin = '';
+      rows.push(row!);
+    });
   }
-  const cut = !body.live && !whole && all.length >= BODY_LINES + MIN_LEFT_OUT;
-  const rows = (body.live ? all.slice(-BODY_LINES) : cut ? all.slice(0, BODY_LINES) : all).map(({ cells, isWrapped }) => {
-    const [row] = codeRows(cells, { width, indent: 0, lead: bar, fill: '' });
-    const first = row!.find((c) => c.chrome !== true);
-    if (first && isWrapped) first.wrapJoin = '';
-    return row!;
-  });
-  if (!cut) return { rows, lineCount: all.length, settled: true };
-  const more = moreRow(countLines(all.length - BODY_LINES, 'more'), width, 1, tokens, '→', 'show all');
-  if (more[0]) more[0] = bar[0]!;
-  return { rows: [...rows, more], moreRow: rows.length, lineCount: all.length, settled: true };
+  return rows.slice(0, most);
+}
+
+/** How many rows `wrapCells` makes of a line. */
+function countRows(text: string, width: number, look: CodeLook): number {
+  if (/[^\x20-\x7e]/.test(text)) return wrapCells(toCells([{ text, role: 'plain' }], look), width).length;
+  let rows = 1;
+  for (let at = 0; text.length - at > width; rows += 1) {
+    const nearest = at + Math.floor(width * 0.6);
+    let space = at + width;
+    while (space > nearest && text.charCodeAt(space - 1) !== 0x20) space -= 1;
+    at = space > nearest ? space : at + width;
+  }
+  return rows;
+}
+
+/** The last rows of thinking that is still being written. */
+function latestThinking(text: string, width: number, look: CodeLook): Line[] {
+  const end = text.trimEnd();
+  let from = end.length;
+  for (let lines = 0; lines < BODY_LINES && from > 0 && end.length - from < BODY_LINES * width; lines += 1) from = end.lastIndexOf('\n', from - 1);
+  // A very long line begins to be drawn at the same place while it grows.
+  const far = end.length - Math.max(0, from) - PIECE_CHARS;
+  const start = Math.max(0, from) + Math.max(0, Math.floor(far / PIECE_CHARS)) * PIECE_CHARS;
+  return thinkingRows(cleanLines(end.slice(start).trimStart().replace(/\n{3,}/g, '\n\n')), width, look).slice(-BODY_LINES);
+}
+
+/** Thinking beside a bar: its latest lines while it is being written, then its first. */
+function paintThinking(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
+  if (body.live) return { rows: latestThinking(body.text, width, look), settled: true };
+  const text = body.text.trim().replace(/\n{3,}/g, '\n\n');
+  const room = Math.max(2, width - RIGHT_MARGIN - 2);
+  const lines = cleanLines(text);
+  const lineCount = lines.reduce((sum, line) => sum + countRows(line, room, look), 0);
+  if (whole && isLongText(text)) {
+    return { rows: textGroups(text, 'thinking', { cols: width, width: room }, (slice) => thinkingRows(cleanPiece(slice), width, look)), lineCount, settled: true };
+  }
+  if (whole || lineCount < BODY_LINES + MIN_LEFT_OUT) return { rows: thinkingRows(lines, width, look), lineCount, settled: true };
+  const more = moreRow(countLines(lineCount - BODY_LINES, 'more'), width, 1, look.tokens, '→', 'show all');
+  if (more[0]) more[0] = thinkingBar(look)[0]!;
+  return { rows: [...thinkingRows(lines, width, look, BODY_LINES), more], moreRow: BODY_LINES, lineCount, settled: true };
 }
 
 const PAINTERS: Readonly<Record<ToolBody['kind'], (body: ToolBody, width: number, whole: boolean, look: CodeLook) => PaintedBody>> = {
@@ -432,10 +642,54 @@ const tagCells = (lang: string, look: CodeLook, fill: string): Cell[] =>
 const replyLead = (n: number, digits: number, look: CodeLook, fill: string): Cell[] =>
   [...blank(1, fill), ...chrome(String(n).padStart(digits), look.tokens.textFaint, fill), ...blank(2, fill)];
 
-const replyDigits = (last: number): number => Math.max(2, String(last).length);
+/** Columns for the line numbers of reply code. */
+export const replyDigits = (last: number): number => Math.max(2, String(last).length);
 
 /** Whether a reply's code is long enough to leave part of it out. */
 export const isLongReplyCode = (lines: number): boolean => lines >= REPLY_CODE_LINES + MIN_LEFT_OUT;
+
+/** Names long code by its start, so it stays the same code while the rest of it is being written. */
+export const replyCodeId = (start: string): string => `code:${createHash('sha256').update(start).digest('hex').slice(0, 16)}`;
+
+/** Where some lines of code stand in all of it. */
+export interface ReplyCodePlace {
+  /** The number of the first of them. */
+  readonly first: number;
+  readonly digits: number;
+  readonly lang: string;
+  /** The first of them goes on with a line that began above. */
+  readonly goesOn?: boolean | undefined;
+}
+
+export function paintReplyCodeLines(
+  lines: ReadonlyArray<RoleLine | undefined>,
+  { first, digits, lang, goesOn }: ReplyCodePlace,
+  width: number,
+  look: CodeLook,
+): ReplyCodeRow[] {
+  const fill = codeTint(look);
+  return lines.flatMap((line, i) => codeRows(toCells(line, look), {
+    width: width + RIGHT_MARGIN,
+    indent: 0,
+    lead: goesOn && i === 0 ? blank(digits + 3, fill) : replyLead(first + i, digits, look, fill),
+    fill,
+    ...(first + i === 1 && !goesOn ? { tag: tagCells(lang, look, fill) } : {}),
+  })).map((line) => ({ line }));
+}
+
+/** The beginning of long code, which shows while the rest is put away. */
+export const paintReplyCodeStart = (start: string, lang: string, width: number, look: CodeLook): ReplyCodeRow[] => {
+  const { lines } = highlight(start.split('\n'), lang, look);
+  return paintReplyCodeLines(lines, { first: 1, digits: 2, lang }, width, look);
+};
+
+/** The last row of long code, where the rest of it is shown or put away again. */
+export function paintReplyCodeEnd(folds: FoldedCode, lines: number, leftChars: number, width: number, look: CodeLook): ReplyCodeRow {
+  const { open } = folds;
+  const text = open ? `${lines.toLocaleString('en-US')} line${lines === 1 ? '' : 's'}`
+    : leftChars > 0 ? countLines(leftChars, 'more', 'character') : countLines(lines - REPLY_CODE_LINES, 'more');
+  return { line: moreRow(text, width + RIGHT_MARGIN, 0, look.tokens, open ? '←' : '→', open ? 'show fewer' : 'show all', codeTint(look)), folds };
+}
 
 /** How much more of a reply's code has been written than is shown, while it is being written. */
 export function paintReplyCodeWaiting(lines: number, width: number, look: CodeLook): ReplyCodeRow[] {
@@ -449,15 +703,8 @@ export function paintReplyCodeWaiting(lines: number, width: number, look: CodeLo
 /** A line of reply code while the rest is still being written; none once enough of it is shown. */
 export function paintReplyCodeLine(raw: string, n: number, lang: string, width: number, look: CodeLook): ReplyCodeRow[] {
   if (n > REPLY_CODE_LINES) return [];
-  const fill = codeTint(look);
-  const line = highlight([stripAllAnsi(raw)], lang, { ...look, highlighter: undefined }).lines[0];
-  return codeRows(toCells(line, look), {
-    width: width + RIGHT_MARGIN,
-    indent: 0,
-    lead: replyLead(n, replyDigits(n), look, fill),
-    fill,
-    ...(n === 1 ? { tag: tagCells(lang, look, fill) } : {}),
-  }).map((row) => ({ line: row }));
+  const { lines } = highlight([stripAllAnsi(raw)], lang, { ...look, highlighter: undefined });
+  return paintReplyCodeLines(lines, { first: n, digits: replyDigits(n), lang }, width, look);
 }
 
 /** Code in a reply, `width` columns wide. Long code shows its beginning unless `isOpen` says it was unfolded. */
@@ -469,30 +716,14 @@ export function paintReplyCode(
   isOpen: (id: string) => boolean,
 ): ReplyCodeRow[] {
   const all = stripAllAnsi(source).split('\n');
-  const { tokens } = look;
-  const fill = codeTint(look);
   const long = isLongReplyCode(all.length);
   const start = all.slice(0, REPLY_CODE_LINES);
-  // Named by its start, so it stays the same code while the rest of it is being written.
-  const id = long ? `code:${createHash('sha256').update(start.join('\n')).digest('hex').slice(0, 16)}` : '';
+  const id = long ? replyCodeId(start.join('\n')) : '';
   const open = long && isOpen(id);
   const shown = long && !open ? start : all;
   const { lines } = highlight(shown, lang, look);
-  const digits = replyDigits(shown.length);
-  const rows: ReplyCodeRow[] = shown.flatMap((_, i) => codeRows(toCells(lines[i], look), {
-    width: width + RIGHT_MARGIN,
-    indent: 0,
-    lead: replyLead(i + 1, digits, look, fill),
-    fill,
-    ...(i === 0 ? { tag: tagCells(lang, look, fill) } : {}),
-  }).map((line) => ({ line })));
-  if (long) {
-    const text = open ? `${all.length} lines` : countLines(all.length - shown.length, 'more');
-    rows.push({
-      line: moreRow(text, width + RIGHT_MARGIN, 0, tokens, open ? '←' : '→', open ? 'show fewer' : 'show all', fill),
-      folds: { id, code: source, open },
-    });
-  }
+  const rows = paintReplyCodeLines(shown.map((_, i) => lines[i]), { first: 1, digits: replyDigits(shown.length), lang }, width, look);
+  if (long) rows.push(paintReplyCodeEnd({ id, code: source, open }, all.length, 0, width, look));
   return rows;
 }
 

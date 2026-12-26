@@ -50,6 +50,7 @@ import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/ses
 import { resolveTuiTheme } from './tui/themes.ts';
 import { stripAnsi } from './tui/width.ts';
 import { paintWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -574,7 +575,7 @@ describe('ssh overrides and acp', () => {
       width: 100,
       expandedIds: new Set(['b1']),
     });
-    for (const row of wt.lines) {
+    for (const row of wt.lines.filter(isLine)) {
       for (const cell of row) {
         expect(cell.link).toBeUndefined();
         expect(cell.char).not.toContain('\x1b');

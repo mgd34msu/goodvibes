@@ -48,9 +48,12 @@ import {
   type TuiThemePalette,
   type TuiThemeTokens,
 } from './themes.ts';
+import type { GroupLink } from './row-group.ts';
+import { isLongText, textGroups } from './text-pieces.ts';
+import { TranscriptRows, type FoundRow, type LineList } from './transcript-rows.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
-import { computeWrappedTranscriptRows, TranscriptWrapCache, type TranscriptRow, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
+import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrapCacheStats } from './wrap-cache.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
 export const SYNC_OUTPUT_END = '\x1b[?2026l';
@@ -1042,6 +1045,8 @@ export interface CompositorRenderState {
     meta: { readonly transcriptStartRow: number; readonly transcriptHeight: number; readonly scrollTop: number; readonly historyLength: number },
   ) => void) | undefined;
   readonly transformGrid?: ((grid: TerminalBuffer) => void) | undefined;
+  /** The rows of the transcript from this one on have other numbers from now on. */
+  readonly onRowsMoved?: ((from: number, by: number) => void) | undefined;
 }
 
 export interface CursorPosition {
@@ -1053,7 +1058,7 @@ export interface CursorPosition {
 export interface ScreenFrame {
   readonly rows: string[];
   readonly grid: TerminalBuffer;
-  readonly historyLines: readonly Line[];
+  readonly historyLines: LineList;
   readonly transcriptStartRow: number;
   readonly transcriptHeight: number;
   readonly scrollTop: number;
@@ -1178,41 +1183,54 @@ export function renderUserMessageCard(
   theme: TuiThemePalette,
   noColor = false,
 ): string[] {
+  const { top, bottom, draw } = messageCard(colsRaw, theme, noColor);
+  return [...top, ...draw(text).map((row) => row.text), ...bottom];
+}
+
+/** Screen columns left of the text of a card. */
+const CARD_TEXT_AT = 5;
+
+interface CardRow {
+  readonly text: string;
+  /** What a copy of a line that takes several rows puts between this one and the one before; `undefined` on its first. */
+  readonly join?: string | undefined;
+  readonly isWrapped: boolean;
+  readonly width: number;
+}
+
+function messageCard(colsRaw: number, theme: TuiThemePalette, noColor: boolean) {
   const cols = clampTerminalDimension(colsRaw, 1);
-  const colorOn = !noColor && Boolean(theme.accent);
   const tokens = getThemeTokens(theme);
   const fillWidth = Math.max(1, cols - 5);
   const innerWidth = Math.max(1, fillWidth - 4);
-  const cleanLines = stripAllAnsi(text).replace(/\r\n?/g, '\n').split('\n');
-  const wrapped: string[] = [];
-  for (const raw of cleanLines) {
-    const segs = wrapAnsiLineDetailed(raw, innerWidth);
-    if (segs.length === 0) wrapped.push('');
-    else for (const s of segs) wrapped.push(s.text);
-  }
-  if (wrapped.length === 0) wrapped.push('');
-
-  if (!colorOn) {
-    return [
-      '',
-      ...wrapped.map((line) => `  ┃  ${line}`),
-      '',
-    ];
-  }
-
+  const colorOn = !noColor && Boolean(theme.accent);
   const barFg = hexToFgSgr(tokens.secondary);
   const capFillFg = hexToFgSgr(tokens.backgroundElement);
-  const fillBg = hexToBgSgr(tokens.backgroundElement);
-  const textFg = hexToFgSgr(tokens.text);
-  const rows: string[] = [];
-  rows.push(`  ${barFg}╻\x1b[0m${capFillFg}${'▄'.repeat(fillWidth)}\x1b[0m`);
-  for (const line of wrapped) {
-    const fitted = fitDisplayWidth(line, innerWidth);
-    rows.push(`  ${barFg}┃\x1b[0m${fillBg}${textFg}  ${fitted}  \x1b[0m`);
-  }
-  rows.push(`  ${barFg}╹\x1b[0m${capFillFg}${'▀'.repeat(fillWidth)}\x1b[0m`);
-  rows.push('');
-  return rows;
+  const fill = `${hexToBgSgr(tokens.backgroundElement)}${hexToFgSgr(tokens.text)}`;
+  const place = (line: string): string =>
+    (colorOn ? `  ${barFg}┃\x1b[0m${fill}  ${fitDisplayWidth(line, innerWidth)}  \x1b[0m` : `  ┃  ${line}`);
+  const cap = (corner: string, edge: string): string => (colorOn ? `  ${barFg}${corner}\x1b[0m${capFillFg}${edge.repeat(fillWidth)}\x1b[0m` : '');
+  const draw = (text: string): CardRow[] => stripAllAnsi(text).replace(/\r\n?/g, '\n').split('\n').flatMap((raw): CardRow[] => {
+    const parts = wrapAnsiLineDetailed(raw, innerWidth);
+    if (parts.length <= 1) return [{ text: place(parts[0]?.text ?? ''), isWrapped: false, width: 0 }];
+    return parts.map((part, i) => ({
+      text: place(part.text), isWrapped: true, width: getDisplayWidth(part.text), ...(i > 0 ? { join: part.wrapJoin ?? '' } : {}),
+    }));
+  });
+  return { cols, innerWidth, top: [cap('╻', '▄')], bottom: [cap('╹', '▀'), ...(colorOn ? [''] : [])], draw };
+}
+
+/** The user's message as rows of the transcript. A long one is drawn piece by piece, as it comes on the screen. */
+export function userMessageRows(text: string, colsRaw: number, theme: TuiThemePalette, noColor: boolean, key: string): TranscriptRow[] {
+  const { cols, innerWidth, top, bottom, draw } = messageCard(colsRaw, theme, noColor);
+  const rows = (piece: string): DrawnRow[] => draw(piece).map(({ text: row, join, isWrapped, width }) => {
+    if (!isWrapped) return row;
+    // A line over several rows is copied as the one line it is.
+    const line = computeWrappedTranscriptRows(row, cols)[0]!.line.map((cell, at) => (at >= CARD_TEXT_AT + width ? { ...cell, chrome: true } : cell));
+    if (join !== undefined && line[CARD_TEXT_AT]) line[CARD_TEXT_AT] = { ...line[CARD_TEXT_AT], wrapJoin: join };
+    return line;
+  });
+  return [...top, ...(isLongText(text) ? textGroups(text, key, { cols, width: innerWidth }, rows) : rows(text)), ...bottom];
 }
 
 /** Render a clean turn-failure block matching `main:turn-failure-row.ts`. */
@@ -1246,7 +1264,9 @@ export function buildScreenFrame(
   state: CompositorRenderState,
   scrollOffsetRaw: number,
   spinnerTick = 0,
-  wrapCache?: TranscriptWrapCache,
+  transcript = new TranscriptRows(),
+  /** Somebody scrolls down: when it only turns out now how many rows something takes, the first row on the screen stays there. */
+  keepsTop = false,
 ): ScreenFrame {
   const cols = clampTerminalDimension(colsRaw, 1);
   const height = clampTerminalDimension(heightRaw, 1);
@@ -1792,7 +1812,7 @@ export function buildScreenFrame(
   const viewportHeight = Math.max(1, height - headerRows.length - footerTotalHeight);
   const viewportRows: string[] = [];
   const viewportCellLines: Line[] = [];
-  let historyLines: readonly Line[] = [];
+  transcript.update(state.transcriptLines, cols);
   let clampedScroll = 0;
   let maxScroll = 0;
   let scrollTop = 0;
@@ -1819,61 +1839,43 @@ export function buildScreenFrame(
       viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
     }
   } else {
-    let wrappedTranscript: readonly WrappedTranscriptRow[];
-    if (wrapCache) {
-      const resolved = wrapCache.resolveTranscript(state.transcriptLines, cols);
-      wrappedTranscript = resolved.wrapped;
-      historyLines = resolved.historyLines;
-    } else {
-      const uncachedWrapped: WrappedTranscriptRow[] = [];
-      const uncachedHistory: Line[] = [];
-      for (const rawLine of state.transcriptLines) {
-        for (const row of computeWrappedTranscriptRows(rawLine, cols)) {
-          uncachedWrapped.push(row);
-          uncachedHistory.push(row.line);
-        }
-      }
-      wrappedTranscript = uncachedWrapped;
-      historyLines = uncachedHistory;
-    }
-
     const searchQuery = state.search?.active ? state.search.query.trim() : '';
-    const matchLineIndices: number[] = [];
+    const isClosedMatch = (line: Line): boolean => state.search?.closedRows?.has(line) ?? false;
+    const qLower = searchQuery.toLowerCase();
+    let found: FoundRow | undefined;
     if (searchQuery) {
-      const qLower = searchQuery.toLowerCase();
-      wrappedTranscript.forEach((entry, idx) => {
-        if (entry.plainLower.includes(qLower) || state.search?.closedRows?.has(entry.line)) {
-          matchLineIndices.push(idx);
-        }
-      });
-      searchMatchCount = matchLineIndices.length;
+      const { count, at } = transcript.search(qLower, isClosedMatch, state.search?.matchIndex ?? 0);
+      searchMatchCount = count;
+      found = at;
+    } else {
+      transcript.forgetSearch();
     }
 
     const scrolledSliceHeight = viewportHeight > 1 ? viewportHeight - 1 : viewportHeight;
-    maxScroll = wrappedTranscript.length > viewportHeight
-      ? wrappedTranscript.length - scrolledSliceHeight
-      : 0;
-    clampedScroll = Math.max(0, Math.min(maxScroll, scrollOffsetRaw));
-
-    const activeMatchLine = searchMatchCount > 0 && state.search
-      ? matchLineIndices[((state.search.matchIndex % searchMatchCount) + searchMatchCount) % searchMatchCount]
-      : undefined;
-
-    if (activeMatchLine !== undefined) {
-      searchRow = activeMatchLine;
-      const targetOffsetFromBottom = Math.max(
-        0,
-        Math.min(maxScroll, wrappedTranscript.length - 1 - activeMatchLine - Math.floor(scrolledSliceHeight / 2)),
-      );
-      clampedScroll = targetOffsetFromBottom;
+    clampedScroll = transcript.follow(scrollOffsetRaw);
+    if (found) {
+      // Drawing what is around the row can move it.
+      for (let before = -1; before !== transcript.length;) {
+        searchRow = transcript.rowOf(found, qLower, isClosedMatch, state.onRowsMoved);
+        before = transcript.length;
+        clampedScroll = transcript.settle(
+          transcript.length - 1 - searchRow - Math.floor(scrolledSliceHeight / 2), scrolledSliceHeight, false, state.onRowsMoved,
+        );
+      }
+    } else {
+      clampedScroll = transcript.settle(clampedScroll, scrolledSliceHeight, keepsTop, state.onRowsMoved);
     }
+    const activeMatchLine = searchRow;
+    maxScroll = transcript.length > viewportHeight ? transcript.length - scrolledSliceHeight : 0;
+    clampedScroll = Math.max(0, Math.min(maxScroll, clampedScroll));
 
     const hasScrollPill = clampedScroll > 0 && viewportHeight > 1;
     const transcriptSliceHeight = hasScrollPill ? viewportHeight - 1 : viewportHeight;
-    const endIndex = wrappedTranscript.length - clampedScroll;
+    const endIndex = transcript.length - clampedScroll;
     const startIndex = Math.max(0, endIndex - transcriptSliceHeight);
     scrollTop = startIndex;
-    const slice = wrappedTranscript.slice(startIndex, endIndex);
+    transcript.noteTop(startIndex);
+    const slice = transcript.slice(startIndex, endIndex);
 
     // BOTTOM-ALIGN transcript content (pad blank rows at TOP, matching main:conversation-layout.ts!)
     const topBlankRows = Math.max(0, transcriptSliceHeight - slice.length);
@@ -1990,7 +1992,7 @@ export function buildScreenFrame(
       gridRows[y] = vpLine ?? stringToLine(rows[y] ?? '', { width: cols });
     } else {
       const rowText = rows[y] ?? '';
-      gridRows[y] = wrapCache ? wrapCache.getChromeLine(rowText, cols) : stringToLine(rowText, { width: cols, chrome: true });
+      gridRows[y] = transcript.cache.getChromeLine(rowText, cols);
     }
   }
   const grid = new TerminalBuffer(cols, height, gridRows);
@@ -2000,7 +2002,7 @@ export function buildScreenFrame(
     transcriptStartRow,
     transcriptHeight,
     scrollTop,
-    historyLength: historyLines.length,
+    historyLength: transcript.length,
   });
 
   // 6. Overlay Composer Popup (slash / @file) & Borderless Dimmed Surface-Kit Modals
@@ -2239,7 +2241,7 @@ export function buildScreenFrame(
   return {
     rows,
     grid,
-    historyLines,
+    historyLines: transcript,
     transcriptStartRow,
     transcriptHeight,
     scrollTop,
@@ -2284,9 +2286,10 @@ export class TuiCompositor {
   private frontBuffer: TerminalBuffer | null = null;
   private readonly diffEngine: DiffEngine;
   private readonly lifecycle: TerminalLifecycleController;
-  private readonly wrapCache = new TranscriptWrapCache();
+  private readonly transcript = new TranscriptRows();
   private active = false;
   private scrollOffset = 0;
+  private keepsTop = false;
   private spinnerTick = 0;
   private lastFrame: ScreenFrame | null = null;
 
@@ -2335,6 +2338,23 @@ export class TuiCompositor {
     this.lifecycle.restore();
   }
 
+  /** To be called before all rows between two are read: numbers of rows that were only estimated are put right. */
+  settleBetween(from: number, to: number, moved: (from: number, by: number) => void): void {
+    const frame = this.lastFrame;
+    let end = frame ? frame.scrollTop + frame.transcriptHeight : 0;
+    this.transcript.settleBetween(from, to, (row, by) => {
+      // The screen stays where it is: how far it is from the end changes with the rows below it.
+      if (row < end) end += by;
+      else if (this.scrollOffset > 0) this.scrollOffset += by;
+      moved(row, by);
+    });
+  }
+
+  /** The number that a row of the transcript has now, or -1. */
+  rowOf(row: Line | GroupLink): number {
+    return Array.isArray(row) ? this.transcript.indexOf(row) : this.transcript.indexOfLink(row);
+  }
+
   /** Scroll directly to an absolute transcript history row (used by Work Tree focus navigation). */
   scrollToHistoryRow(row: number): void {
     const frame = this.lastFrame;
@@ -2345,18 +2365,24 @@ export class TuiCompositor {
     const scrolledSliceHeight = frame.scrollOffset > 0
       ? frame.transcriptHeight
       : (frame.transcriptHeight > 1 ? frame.transcriptHeight - 1 : frame.transcriptHeight);
-    const offset = Math.max(0, Math.min(frame.maxScrollOffset, total - 1 - row - Math.floor(scrolledSliceHeight / 2)));
+    const offset = Math.max(0, Math.min(total - scrolledSliceHeight, total - 1 - row - Math.floor(scrolledSliceHeight / 2)));
     this.scrollOffset = offset;
+    this.keepsTop = false;
   }
 
   invalidate(): void {
     this.frontBuffer = null;
     this.diffEngine.reset();
-    this.wrapCache.clear();
+    this.clearTranscript();
+  }
+
+  private clearTranscript(): void {
+    this.transcript.cache.clear();
+    this.transcript.clear();
   }
 
   getWrapCacheStats(): WrapCacheStats {
-    return this.wrapCache.getStats();
+    return this.transcript.cache.getStats();
   }
 
   getScrollOffset(): number {
@@ -2366,19 +2392,24 @@ export class TuiCompositor {
   scrollBy(deltaLines: number): void {
     const max = this.lastFrame?.maxScrollOffset ?? 0;
     this.scrollOffset = Math.max(0, Math.min(max, this.scrollOffset + deltaLines));
+    this.keepsTop = deltaLines < 0;
   }
 
   scrollToBottom(): void {
     this.scrollOffset = 0;
+    this.keepsTop = false;
   }
 
   /** Go to an offset from an earlier `getScrollOffset`; the next frame limits it to what there is. */
   setScrollOffset(offset: number): void {
     this.scrollOffset = Math.max(0, offset);
+    this.keepsTop = false;
+    this.transcript.forgetTop();
   }
 
   scrollToTop(): void {
     this.scrollOffset = this.lastFrame?.maxScrollOffset ?? 0;
+    this.keepsTop = true;
   }
 
   tickSpinner(): void {
@@ -2391,8 +2422,9 @@ export class TuiCompositor {
 
   render(state: CompositorRenderState): ScreenFrame {
     const { cols, rows } = this.getSize();
-    if (state.transcriptLines.length === 0) this.wrapCache.clear();
-    const frame = buildScreenFrame(cols, rows, state, this.scrollOffset, this.spinnerTick, this.wrapCache);
+    if (state.transcriptLines.length === 0) this.clearTranscript();
+    // At the end, what is new shows by itself.
+    const frame = buildScreenFrame(cols, rows, state, this.scrollOffset, this.spinnerTick, this.transcript, this.keepsTop && this.scrollOffset > 0);
     state.transformGrid?.(frame.grid);
     this.scrollOffset = frame.scrollOffset;
     this.lastFrame = frame;

@@ -1,9 +1,15 @@
 import { createEmptyCell, stringToLine, type Cell, type Line } from './cell-grid.ts';
 import type { MarkdownRow } from './markdown-table.ts';
+import type { RowGroup } from './row-group.ts';
 import { fitDisplayWidth, getDisplayWidth, stripAnsi, wrapAnsiLineDetailed } from './width.ts';
 
 /** A transcript line still to be wrapped, or a row already painted to the full width. */
-export type TranscriptRow = string | Line;
+export type DrawnRow = string | Line;
+
+/** What the transcript is made of: such rows, and groups of them that are drawn when they come on the screen. */
+export type TranscriptRow = DrawnRow | RowGroup;
+
+export const isLine = (row: TranscriptRow | undefined): row is Line => Array.isArray(row);
 
 export interface WrappedTranscriptRow {
   readonly text: string;
@@ -19,20 +25,13 @@ export interface WrapCacheStats {
   readonly cols: number;
 }
 
-export interface ResolvedTranscriptCacheResult {
-  readonly wrapped: readonly WrappedTranscriptRow[];
-  readonly historyLines: readonly Line[];
-}
-
 const DEFAULT_MAX_WRAP_CACHE_ENTRIES = 12_000;
 const MAX_CHROME_LINE_CACHE_ENTRIES = 256;
 
 /**
  * Bounded width-keyed LRU/ring cache for transcript line wrapping (`wrapAnsiLineDetailed` +
- * `stringToLine`) plus incremental prefix tracking and chrome-row cell caching.
- * Invalidated automatically whenever terminal width (`cols`) changes or explicitly on
- * transcript clear/resize, so spinner ticks and streaming deltas only wrap newly
- * appended/mutated lines instead of O(N) full transcript history every frame.
+ * `stringToLine`) and for the cells of chrome rows. Invalidated automatically whenever terminal
+ * width (`cols`) changes or explicitly on transcript clear/resize.
  */
 export class TranscriptWrapCache {
   private cachedCols = -1;
@@ -41,28 +40,12 @@ export class TranscriptWrapCache {
   private hits = 0;
   private misses = 0;
 
-  // Incremental prefix cache for `resolveTranscript(...)`
-  private prefixCols = -1;
-  private prefixRawLines: TranscriptRow[] = [];
-  private prefixWrappedCounts: number[] = [];
-  private prefixWrapped: WrappedTranscriptRow[] = [];
-  private prefixHistory: Line[] = [];
-
   constructor(private readonly maxEntries: number = DEFAULT_MAX_WRAP_CACHE_ENTRIES) {}
 
   clear(): void {
     this.entries.clear();
     this.chromeLines.clear();
     this.cachedCols = -1;
-    this.resetPrefix();
-  }
-
-  private resetPrefix(): void {
-    this.prefixCols = -1;
-    this.prefixRawLines = [];
-    this.prefixWrappedCounts = [];
-    this.prefixWrapped = [];
-    this.prefixHistory = [];
   }
 
   getStats(): WrapCacheStats {
@@ -79,7 +62,6 @@ export class TranscriptWrapCache {
       this.entries.clear();
       this.chromeLines.clear();
       this.cachedCols = cols;
-      this.resetPrefix();
     }
     const existing = this.chromeLines.get(raw);
     if (existing !== undefined) return existing;
@@ -97,7 +79,6 @@ export class TranscriptWrapCache {
       this.entries.clear();
       this.chromeLines.clear();
       this.cachedCols = cols;
-      this.resetPrefix();
     }
     const existing = this.entries.get(rawLine);
     if (existing !== undefined) {
@@ -117,61 +98,13 @@ export class TranscriptWrapCache {
     return rows;
   }
 
-  /**
-   * Incrementally resolve the entire wrapped transcript + history Line[] array in O(delta)
-   * when lines are appended or unchanged (e.g., spinner ticks / streaming tokens).
-   */
-  resolveTranscript(transcriptLines: readonly TranscriptRow[], cols: number): ResolvedTranscriptCacheResult {
-    // Settle the width up front: `wrapLine` resets the prefix on a width change, which would drop painted rows before it.
-    if (this.cachedCols !== cols) {
-      this.entries.clear();
-      this.chromeLines.clear();
-      this.cachedCols = cols;
-    }
-    if (this.prefixCols !== cols) {
-      this.resetPrefix();
-      this.prefixCols = cols;
-    }
-    const prevLen = this.prefixRawLines.length;
-    const nextLen = transcriptLines.length;
-    const minLen = Math.min(prevLen, nextLen);
-    let matchCount = 0;
-    while (matchCount < minLen && this.prefixRawLines[matchCount] === transcriptLines[matchCount]) {
-      matchCount += 1;
-    }
+  wrap(row: DrawnRow, cols: number): readonly WrappedTranscriptRow[] {
+    return typeof row === 'string' ? this.wrapLine(row, cols) : computeWrappedTranscriptRows(row, cols);
+  }
 
-    if (matchCount === prevLen && matchCount === nextLen) {
-      this.hits += nextLen;
-      return { wrapped: this.prefixWrapped, historyLines: this.prefixHistory };
-    }
-
-    if (matchCount > 0) {
-      this.hits += matchCount;
-    }
-
-    if (matchCount < prevLen) {
-      let dropWrapped = 0;
-      for (let i = matchCount; i < prevLen; i += 1) {
-        dropWrapped += this.prefixWrappedCounts[i]!;
-      }
-      this.prefixRawLines.length = matchCount;
-      this.prefixWrappedCounts.length = matchCount;
-      this.prefixWrapped.length = Math.max(0, this.prefixWrapped.length - dropWrapped);
-      this.prefixHistory.length = Math.max(0, this.prefixHistory.length - dropWrapped);
-    }
-
-    for (let i = matchCount; i < nextLen; i += 1) {
-      const rawLine = transcriptLines[i]!;
-      const rowsForLine = typeof rawLine === 'string' ? this.wrapLine(rawLine, cols) : computeWrappedTranscriptRows(rawLine, cols);
-      this.prefixRawLines.push(rawLine);
-      this.prefixWrappedCounts.push(rowsForLine.length);
-      for (const row of rowsForLine) {
-        this.prefixWrapped.push(row);
-        this.prefixHistory.push(row.line);
-      }
-    }
-
-    return { wrapped: this.prefixWrapped, historyLines: this.prefixHistory };
+  /** So many lines of the transcript were wrapped before and are still the same. */
+  noteKept(lines: number): void {
+    this.hits += lines;
   }
 }
 
@@ -182,7 +115,7 @@ const TEXT_INDENT = 3;
  * A rendered Markdown row as a transcript row. Tables and code are already as wide as they will be,
  * so their rows become finished cells here: a box never copies, and each table row copies once, whole.
  */
-export function markdownToTranscriptRow(row: MarkdownRow, cols: number): TranscriptRow {
+export function markdownToTranscriptRow(row: MarkdownRow, cols: number): DrawnRow {
   if (!row.table && !row.opens && !row.code) return row.text;
   const known = tableLines.get(row);
   if (known?.length === cols) return known;
@@ -223,7 +156,7 @@ const HANGING_INDENT_RE = /^(?:[│▎] |\s*(?:(?:[•✓○]|\d{1,3}[.)])\s+)?)
 /** Painted rows that were read before; a turn that grows keeps most of its rows. */
 const finishedRows = new WeakMap<Line, { readonly cols: number; readonly rows: readonly WrappedTranscriptRow[] }>();
 
-export function computeWrappedTranscriptRows(rawLine: TranscriptRow, cols: number): readonly WrappedTranscriptRow[] {
+export function computeWrappedTranscriptRows(rawLine: DrawnRow, cols: number): readonly WrappedTranscriptRow[] {
   if (typeof rawLine !== 'string') {
     const known = finishedRows.get(rawLine);
     if (known?.cols === cols) return known.rows;

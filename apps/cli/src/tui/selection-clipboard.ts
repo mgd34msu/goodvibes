@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import type { CopySource, Line, TerminalBuffer } from './cell-grid.ts';
+import type { CopySource, TerminalBuffer } from './cell-grid.ts';
+import type { LineList } from './transcript-rows.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { getDisplayWidth } from './width.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
@@ -23,6 +24,10 @@ export interface NormalizedSelection {
   readonly start: SelectionPoint;
   readonly end: SelectionPoint;
 }
+
+/** A place in the transcript, after the rows from `from` on have got other numbers. */
+export const movedPoint = (point: SelectionPoint | null, from: number, by: number): SelectionPoint | null =>
+  (point && point.row >= from ? { ...point, row: Math.max(0, point.row + by) } : point);
 
 export class SelectionManager {
   private anchor: SelectionPoint | null = null;
@@ -80,6 +85,12 @@ export class SelectionManager {
     if (!this.anchor) this.anchor = from;
     this.focus = to;
     this.dragging = false;
+  }
+
+  /** The rows from this one on have numbers by so much higher now. */
+  moveRows(from: number, by: number): void {
+    this.anchor = movedPoint(this.anchor, from, by);
+    this.focus = movedPoint(this.focus, from, by);
   }
 
   getNormalized(): NormalizedSelection | null {
@@ -158,7 +169,7 @@ export class SelectionManager {
    * Extract clean selected plain text from `history`, stripping all layout `chrome` cells
    * and rejoining soft-wrapped rows via `wrapJoin` while preserving `verbatim` code indentation.
    */
-  getSelectedText(history: readonly Line[]): string {
+  getSelectedText(history: LineList): string {
     const norm = this.getNormalized();
     if (!norm || history.length === 0) return '';
     const startRow = Math.max(0, Math.min(history.length - 1, norm.start.row));
@@ -170,7 +181,7 @@ export class SelectionManager {
     let prevCopyAs: CopySource | undefined;
 
     for (let r = startRow; r <= endRow; r += 1) {
-      const line = history[r];
+      const line = history.at(r);
       if (!line || line.length === 0) continue;
       // Skip rows made exclusively of layout chrome (code-block frames, borders)
       if (line.every((c) => c.chrome === true)) continue;
@@ -204,7 +215,7 @@ export class SelectionManager {
       const firstContent = line.find((c) => c.chrome !== true);
       const isVerbatim = head?.verbatim === true || firstContent?.verbatim === true;
       const wrapJoin = head?.wrapJoin ?? firstContent?.wrapJoin;
-      const nextLine = r < endRow ? history[r + 1] : undefined;
+      const nextLine = r < endRow ? history.at(r + 1) : undefined;
       const nextFirstContent = nextLine?.find((c) => c.chrome !== true);
       const nextContinuesRaw = (nextLine?.[0]?.wrapJoin ?? nextFirstContent?.wrapJoin) === '';
 

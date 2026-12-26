@@ -69,9 +69,9 @@ import {
 import { DraftImages, withoutImages } from './draft-images.ts';
 import {
   renderTurnFailureLines,
-  renderUserMessageCard,
   TerminalInputDecoder,
   TuiCompositor,
+  userMessageRows,
   type CompositorModalState,
   type CompositorSearchState,
   type RunningKey,
@@ -135,11 +135,14 @@ import type { PagesModal } from './pages.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
 import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
+import { LongMarkdown } from './long-markdown.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
-import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
+import { isRowGroup, type GroupLink, type RowGroup, type SelectedLook } from './row-group.ts';
+import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
+import { isLongText, textGroups } from './text-pieces.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
-import { selectTextRow, textRowBlock } from './tree-row.ts';
+import { linkBlock, selectTextRow, textRowBlock } from './tree-row.ts';
 import type { AgentWork } from './reply-events.ts';
 import { countOf } from './tool-words.ts';
 import { createTurnTree, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
@@ -148,10 +151,10 @@ import {
   LANE_GLYPHS,
   WorkTreeFocusController,
   WorkTreeFoldStore,
-  type PaintedWorkTree,
   type PaintedWorkTreeBlock,
+  type TreeRow,
 } from './work-tree.ts';
-import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
+import { isLine, markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 
 export const MAX_TRANSCRIPT_LINES = 10_000;
 
@@ -471,9 +474,21 @@ export type TranscriptBlock =
     readonly attachedFiles: readonly string[];
     readonly sent?: SentPrompt | undefined;
     renderedCount: number;
+    /** The rows of the text, and what they were made for. */
+    drawn?: { readonly look: string; readonly rows: readonly TranscriptRow[] } | undefined;
   }
-  /** The text of a reply that is all text. */
-  | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly replyId?: string | undefined }
+  /** The text of a reply that is all text; of a long one also while it is being written. */
+  | {
+    readonly kind: 'markdown';
+    source: string;
+    renderedCount: number;
+    readonly replyId?: string | undefined;
+    long?: LongMarkdown | undefined;
+    /** The reply as it is now, until its text is read for the next frame. */
+    newest?: MessageRecord | undefined;
+    /** When more of it is read, once that takes long. */
+    readsAgainAt?: number | undefined;
+  }
   /** A reply that did more than write: its rows are painted at render time, so it holds none of `transcriptLines`. */
   | { readonly kind: 'tree'; readonly tree: TurnTree; renderedCount: 0 }
   | { readonly kind: 'end'; readonly endOf: string; readonly end: ReplyEnd; renderedCount: number };
@@ -601,6 +616,10 @@ export interface FullScreenTuiDeps {
   readonly frameSchedulerOptions?: Omit<FrameSchedulerOptions, 'syncRender'> | undefined;
 }
 
+/** Whether every change is drawn at once. */
+export const drawsAtOnce = (deps: FullScreenTuiDeps): boolean =>
+  deps.syncRender ?? Boolean(deps.onReadyController || deps.subscribeStdin || deps.writeStdout);
+
 export interface RpcModelCatalogItem {
   readonly id: string;
   readonly bareModelName?: string | undefined;
@@ -698,7 +717,9 @@ export interface TuiSessionState {
   /** What was being written in the sessions that were left. */
   readonly drafts: Map<string, ComposerDraft>;
   /** Every tree in the transcript as last painted, one after the other, for keyboard focus. */
-  cachedWorkTree: PaintedWorkTree;
+  cachedWorkTree: SelectableRows;
+  /** The last frame left something for the next one, which is to be drawn in this many milliseconds. */
+  drawsAgainIn: number | undefined;
   /** The row the mouse button went down on. */
   pressedTreeRow: string | undefined;
   workspaceModalCache?: {
@@ -1045,6 +1066,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     openedFrom: [],
     drafts: new Map(),
     cachedWorkTree: { lines: [], blocks: [] },
+    drawsAgainIn: undefined,
     pressedTreeRow: undefined,
     compactionHistory: [],
     keybindings,
@@ -1509,15 +1531,34 @@ function refreshTrees(s: TuiSessionState): void {
     const i = at.get(tree.id);
     if (i === undefined) continue;
     const message = messages[i]!;
-    updateTurnTree(tree, message, {
+    readReply(s, tree, message, () => updateTurnTree(tree, message, {
       model: session.model ?? session.driverId,
       thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '',
       showThinking: s.showThinking,
       isPast: hasEnded(message) && i < lastAsked,
       programServers: st.programServers,
       workOf,
-    });
+    }));
   }
+}
+
+/** Reading a reply that takes longer than this is noticed when every frame does it. */
+const QUICK_MS = 5;
+
+/**
+ * Read what has come of a reply. Of one with many megabytes that takes a while each time, so while more
+ * of it comes, that is done a fifth of the time at most, and what the user does comes in between.
+ */
+function readReply(s: TuiSessionState, shown: { readsAgainAt?: number | undefined }, m: MessageRecord, read: () => void): void {
+  const from = performance.now();
+  const rest = (shown.readsAgainAt ?? 0) - from;
+  if (rest > 0 && !hasEnded(m)) {
+    s.drawsAgainIn = Math.min(s.drawsAgainIn ?? rest, rest);
+    return;
+  }
+  read();
+  const took = performance.now() - from;
+  shown.readsAgainAt = took > QUICK_MS && !drawsAtOnce(s.deps) ? from + 5 * took : 0;
 }
 
 /**
@@ -1530,7 +1571,7 @@ function putBlock(s: TuiSessionState, next: TranscriptBlock | undefined, isOld: 
   const rows = next ? drawBlock(s, next) : [];
   if (next && firstOld < 0 && (after < 0 || after === blocks.length - 1)) {
     s.transcriptBlocks.push(next);
-    s.transcriptLines.push(...rows);
+    for (const row of rows) s.transcriptLines.push(row);
     pruneTranscriptOverflow(s);
     return;
   }
@@ -1562,6 +1603,23 @@ function stopStream(s: TuiSessionState): void {
   s.mdStream.reset();
 }
 
+/** What a reply that is all text says. */
+const replyText = (m: MessageRecord): string => [...partTexts(partsOf(m), m.content).values()].join('\n\n');
+
+/** Take over what has come of a long reply since the last frame: many pieces of it can come between two. */
+function readLongReply(s: TuiSessionState): void {
+  const block = s.transcriptBlocks.findLast((b) => b.kind === 'markdown' && b.newest !== undefined);
+  if (block?.kind !== 'markdown' || !block.newest) return;
+  const { newest } = block;
+  readReply(s, block, newest, () => {
+    const text = replyText(newest);
+    block.newest = undefined;
+    if (text === block.source) return;
+    block.source = text;
+    putBlock(s, block, (b) => b === block);
+  });
+}
+
 /** Draw what is new of a reply that is all text so far. */
 function streamReply(s: TuiSessionState, id: string, text: string): void {
   if (s.streamedReplyId !== id || !text.startsWith(s.streamedRawMarkdown)) {
@@ -1576,8 +1634,6 @@ function streamReply(s: TuiSessionState, id: string, text: string): void {
   const lines = markdownTranscriptRows(s, rows);
   putBlock(s, { kind: 'lines', lines, renderedCount: lines.length, replyId: id }, () => false, s.transcriptBlocks.findLastIndex(isReplyBlock(id)));
 }
-
-const MAX_STREAMED_CHARS = 2 * 1024 * 1024;
 
 /** The painted rows of trees count toward the transcript's limit too; the oldest blocks go first. */
 function dropOldestReplies(s: TuiSessionState): void {
@@ -1605,10 +1661,12 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   } else if (parts.some((p) => p.kind !== 'text')) {
     if (s.streamedReplyId === m.id) stopStream(s);
     putBlock(s, { kind: 'tree', tree, renderedCount: 0 }, isIts);
+  } else if (shown?.kind === 'markdown' && shown.long) {
+    shown.newest = m;
   } else {
-    const text = [...partTexts(parts, m.content).values()].join('\n\n');
-    if (!isOver) {
-      streamReply(s, m.id, firstChars(text, MAX_STREAMED_CHARS));
+    const text = replyText(m);
+    if (!isOver && !isLongText(text)) {
+      streamReply(s, m.id, text);
     } else if (shown?.kind !== 'markdown' || shown.source !== text) {
       if (s.streamedReplyId === m.id) stopStream(s);
       if (text.trim()) putBlock(s, { kind: 'markdown', source: text, renderedCount: 0, replyId: m.id }, isIts);
@@ -1640,7 +1698,9 @@ function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
   const own = s.transcriptBlocks.findLast((b) => b.kind === 'card' && b.sent !== undefined
     && (b.sent.messageId === undefined ? b.sent.content === m.content : b.sent.messageId === m.id));
   if (own) putBlock(s, undefined, (b) => b === own);
-  putBlock(s, { kind: 'card', ...readSentPrompt(m.content), renderedCount: 0 }, () => false);
+  const read = readSentPrompt(m.content);
+  const drawn = own?.kind === 'card' && own.text === read.text ? own.drawn : undefined;
+  putBlock(s, { kind: 'card', ...read, renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
 }
 
 /** Show why the program went on by itself, where the user's message stands otherwise. */
@@ -1697,25 +1757,95 @@ function showMessage(s: TuiSessionState, m: MessageRecord, newest: MessageRecord
   else s.shownMessages.add(m.id);
 }
 
+/** The theme's and terminal's colours as text. */
+export const themeKeyOf = (s: TuiSessionState, theme: TuiThemePalette): string => [...Object.values(theme), s.probedPalette?.background].join(' ');
+
 /** The selected look of reply rows, kept so an unchanged screen is made of unchanged rows. */
 const selectedRows = new WeakMap<Line, { readonly themeKey: string; readonly line: Line }>();
+
+/** The rows of the transcript that can be selected, and what each stands for. */
+export interface SelectableRows {
+  readonly lines: ReadonlyArray<TreeRow | GroupLink>;
+  readonly blocks: readonly PaintedWorkTreeBlock[];
+}
+
+/** A group that may have rows to select which aren't known, and before which row of `SelectableRows` it stands. */
+interface HidingGroup {
+  readonly group: RowGroup;
+  readonly before: number;
+}
 
 /**
  * The transcript in order: its text lines, with each turn's painted rows where the turn happened.
  * `cachedWorkTree` gets the rows of it that can be selected.
  */
 export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext): readonly TranscriptRow[] {
+  s.drawsAgainIn = undefined;
   refreshTrees(s);
-  const canSelect = (row: TranscriptRow): row is Line => typeof row !== 'string' && (row[0]?.opens ?? row[0]?.folds) !== undefined;
-  if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(canSelect)) {
+  readLongReply(s);
+  const until = performance.now() + LOOK_MS;
+  let laid = layOut(s, ctx);
+  while (showNextLinks(s, laid.hiding, ctx, until)) laid = layOut(s, ctx);
+  return laid.rows;
+}
+
+/** How long one frame draws parts of long texts only to find rows to select in them. The next one goes on with it. */
+const LOOK_MS = 25;
+
+/** Draws groups until the next row to select above and below the selected one is known, for the keys that go there. True when that showed new ones. */
+function showNextLinks(s: TuiSessionState, hiding: readonly HidingGroup[], { focus, cols }: TurnTreePaintContext, until: number): boolean {
+  const { blocks } = s.cachedWorkTree;
+  const id = focus.getFocusedId();
+  const at = hiding.length > 0 && id !== undefined ? blocks.findIndex((b) => b.id === id) : -1;
+  if (at < 0) return false;
+  const row = blocks[at]!.startRow;
+  const last = blocks[at - 1]?.startRow ?? -1;
+  const next = blocks[at + 1]?.startRow ?? Infinity;
+  const showsLink = (groups: readonly HidingGroup[]): boolean => {
+    for (const { group } of groups) {
+      if (!group.hidesLinks()) continue;
+      if (performance.now() > until) {
+        s.drawsAgainIn = 0;
+        return false;
+      }
+      group.rows(cols);
+      if (group.links().length > 0) return true;
+    }
+    return false;
+  };
+  const isAbove = showsLink(hiding.filter(({ before }) => before > last && before <= row).reverse());
+  const isBelow = showsLink(hiding.filter(({ before }) => before > row && before <= next));
+  return isAbove || isBelow;
+}
+
+function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {
+  const hiding: HidingGroup[] = [];
+  const canSelect = (row: TranscriptRow): row is Line => isLine(row) && (row[0]?.opens ?? row[0]?.folds) !== undefined;
+  const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
+  if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
     s.cachedWorkTree = { lines: [], blocks: [] };
-    return s.transcriptLines;
+    return { rows: s.transcriptLines, hiding };
   }
   const rows: TranscriptRow[] = [];
-  const treeLines: Line[] = [];
+  const treeLines: Array<TreeRow | GroupLink> = [];
   const treeBlocks: PaintedWorkTreeBlock[] = [];
   let textRow = 0;
   const timesSeen = new Map<string, number>();
+  const selectedLook: SelectedLook = {
+    look: ctx.themeKey,
+    paint: (line) => selectTextRow(line, LANE_GLYPHS[detectLaneGlyphMode()].focusBar, getThemeTokens(ctx.theme)),
+  };
+  const pushLinks = (group: RowGroup): void => {
+    if (group.hidesLinks()) hiding.push({ group, before: treeLines.length });
+    let selected: number | undefined;
+    for (const link of group.links()) {
+      const block = linkBlock(link, link.name, treeLines.length, group.ownerId);
+      if (block.id === ctx.focus.getFocusedId()) selected = link.at;
+      treeBlocks.push(block);
+      treeLines.push(link);
+    }
+    group.select(selected, selectedLook);
+  };
   const pushSelectable = (line: Line): void => {
     const source = (line[0]!.opens ?? line[0]!.folds)!.id;
     const nth = (timesSeen.get(source) ?? 0) + 1;
@@ -1724,9 +1854,7 @@ export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext):
     let shown = line;
     if (ctx.focus.getFocusedId() === block.id) {
       const known = selectedRows.get(line);
-      shown = known?.themeKey === ctx.themeKey
-        ? known.line
-        : selectTextRow(line, LANE_GLYPHS[detectLaneGlyphMode()].focusBar, getThemeTokens(ctx.theme));
+      shown = known?.themeKey === ctx.themeKey ? known.line : selectedLook.paint(line);
       selectedRows.set(line, { themeKey: ctx.themeKey, line: shown });
     }
     treeBlocks.push(block);
@@ -1736,8 +1864,12 @@ export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext):
   const pushText = (count: number): void => {
     for (const end = Math.min(s.transcriptLines.length, textRow + count); textRow < end; textRow += 1) {
       const row = s.transcriptLines[textRow]!;
-      if (canSelect(row)) pushSelectable(row);
-      else rows.push(row);
+      if (canSelect(row)) {
+        pushSelectable(row);
+        continue;
+      }
+      rows.push(row);
+      if (isRowGroup(row)) pushLinks(row);
     }
   };
   // Lines older than the oldest kept block come first.
@@ -1753,45 +1885,75 @@ export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext):
       if (rows.at(-1) === '') rows.pop();
       rows.push(painted.columnNames);
     }
-    for (const b of painted.blocks) {
-      treeBlocks.push({ ...b, startRow: b.startRow + treeLines.length, endRow: b.endRow + treeLines.length });
-    }
+    // Rows to select inside a group come after it, so the rows below have other numbers than in the turn.
+    const numbers: number[] = [];
+    const firstLink = treeBlocks.length;
     for (const line of painted.lines) {
+      numbers.push(treeLines.length);
       rows.push(line);
       treeLines.push(line);
+      if (isRowGroup(line)) pushLinks(line);
     }
+    const links = treeBlocks.splice(firstLink);
+    const own = painted.blocks.map((b) => ({
+      ...b,
+      startRow: numbers[b.startRow]!,
+      endRow: numbers[b.endRow]!,
+      ...(b.moreRow !== undefined ? { moreRow: numbers[b.moreRow]! } : {}),
+    }));
+    for (const b of links.length > 0 ? [...own, ...links].sort((x, y) => x.startRow - y.startRow) : own) treeBlocks.push(b);
   }
   s.cachedWorkTree = { lines: treeLines, blocks: treeBlocks };
-  return rows;
+  return { rows, hiding };
+}
+
+/** A row of `cachedWorkTree` as it stands on the screen, while it is drawn. */
+export function shownTreeRow(s: TuiSessionState, row: number): Line | undefined {
+  const line = s.cachedWorkTree.lines[row];
+  if (line === undefined || isRowGroup(line)) return undefined;
+  return Array.isArray(line) ? line : line.group.shown(line.at);
+}
+
+/** The rows from this one on have other numbers now; what is selected goes with them. */
+export function moveSelectedRows(s: TuiSessionState, from: number, by: number): void {
+  s.selection.moveRows(from, by);
+  s.kbSelCursor = movedPoint(s.kbSelCursor, from, by);
 }
 
 /** Bring a row of `cachedWorkTree` into view, wherever its turn sits in the transcript. */
 export function scrollToTreeRow(s: TuiSessionState, row: number): void {
   const line = s.cachedWorkTree.lines[row];
   const frame = s.compositor.getLastFrame();
-  if (!line || !frame) return;
-  const at = frame.historyLines.indexOf(line);
+  if (!line || isRowGroup(line) || !frame) return;
+  const at = s.compositor.rowOf(line);
   // A row that is already on screen stays where it is.
   if (at < 0 || (at >= frame.scrollTop && at < frame.scrollTop + frame.transcriptHeight)) return;
-  s.compositor.scrollToHistoryRow(at);
+  // What stands around it then is drawn first: that can take more or fewer rows than was thought.
+  s.compositor.settleBetween(at - frame.transcriptHeight, at + frame.transcriptHeight, (from, by) => moveSelectedRows(s, from, by));
+  s.compositor.scrollToHistoryRow(s.compositor.rowOf(line));
+}
+
+/** The number of a drawn row in `cachedWorkTree`, or -1. */
+function numberOf({ lines }: SelectableRows, line: Line): number {
+  const at = lines.findIndex((row) => row === line || (!isRowGroup(row) && !Array.isArray(row) && row.group.shown(row.at) === line));
+  return at >= 0 ? at : lines.findIndex((row) => isRowGroup(row) && row.has(line));
 }
 
 /** The lowest row of `cachedWorkTree` that is on screen. */
 export function lastVisibleTreeRow(s: TuiSessionState): number | undefined {
   const frame = s.compositor.getLastFrame();
-  if (!frame) return undefined;
-  const rows = new Map(s.cachedWorkTree.lines.map((line, i) => [line, i]));
+  if (!frame || s.cachedWorkTree.lines.length === 0) return undefined;
   for (let at = Math.min(frame.historyLines.length, frame.scrollTop + frame.transcriptHeight) - 1; at >= Math.max(0, frame.scrollTop); at -= 1) {
-    const row = rows.get(frame.historyLines[at]!);
-    if (row !== undefined) return row;
+    const row = treeRowAt(s, at);
+    if (row >= 0) return row;
   }
   return undefined;
 }
 
 /** Which row of `cachedWorkTree` is at a transcript row, or -1. */
 export function treeRowAt(s: TuiSessionState, historyRow: number): number {
-  const line = s.compositor.getLastFrame()?.historyLines[historyRow];
-  return line ? s.cachedWorkTree.lines.indexOf(line) : -1;
+  const line = historyRow < 0 ? undefined : s.compositor.getLastFrame()?.historyLines.at(historyRow);
+  return line ? numberOf(s.cachedWorkTree, line) : -1;
 }
 
 /** The row of a turn's work under a transcript row, if there is one there. */
@@ -1834,13 +1996,27 @@ export function describeRunning(s: TuiSessionState): string {
 export const isTreeRunning = (tree: TurnTree): boolean => (tree.painted.live?.length ?? 0) > 0;
 
 export function pushRenderedLines(s: TuiSessionState, raw: string, isError = false, allowOsc8 = false): string[] {
-  const theme = getTuiTheme(s);
+  const inColour = isError ? inErrorColour(s) : undefined;
   // Strip untrusted OSC 8 hyperlinks by default (preventing `!cmd` / plugin / external output
   // from injecting spoofed clickable hyperlinks); preserve validated OSC 8 only for trusted markdown renders.
   const normalized = (allowOsc8 ? sanitizeTranscriptAnsi(raw) : stripDangerousAnsi(raw)).replace(/\r\n?/g, '\n');
   const pieces = normalized.split('\n');
   if (pieces.length > 1 && pieces[pieces.length - 1] === '') pieces.pop();
-  return pieces.map((piece) => (isError ? ansiWrap(theme.danger, piece) : piece));
+  return inColour ? pieces.map(inColour) : pieces;
+}
+
+function inErrorColour(s: TuiSessionState): (line: string) => string {
+  const { danger } = getTuiTheme(s);
+  return (line) => ansiWrap(danger, line);
+}
+
+/** Text that is no reply, as rows. */
+function textRows(s: TuiSessionState, raw: string, isError = false): readonly TranscriptRow[] {
+  if (!isLongText(raw)) return pushRenderedLines(s, raw, isError);
+  const inColour = isError ? inErrorColour(s) : (line: string): string => line;
+  const text = stripDangerousAnsi(raw).replace(/\r\n?/g, '\n').replace(/\n$/, '');
+  const { cols } = s.getSize();
+  return textGroups(text, 'text', { cols, width: Math.max(2, cols - 4) }, (piece) => piece.split('\n').map(inColour));
 }
 
 function markdownTranscriptRows(s: TuiSessionState, rows: readonly MarkdownRow[]): TranscriptRow[] {
@@ -1848,15 +2024,36 @@ function markdownTranscriptRows(s: TuiSessionState, rows: readonly MarkdownRow[]
   return rows.flatMap((row) => (row.table || row.opens || row.code ? [markdownToTranscriptRow(row, cols)] : pushRenderedLines(s, row.text, false, true)));
 }
 
-function renderMarkdownBlock(s: TuiSessionState, source: string): TranscriptRow[] {
-  const rows = renderMarkdownRows(source, getTuiTheme(s), Math.max(40, s.getSize().cols - 4), {
+/** Counts the long texts that belong to no reply, to tell them apart. */
+let longTexts = 0;
+
+function renderMarkdownBlock(s: TuiSessionState, block: Extract<TranscriptBlock, { kind: 'markdown' }>): readonly TranscriptRow[] {
+  const { cols } = s.getSize();
+  const columns = Math.max(40, cols - 4);
+  const theme = getTuiTheme(s);
+  const options = {
     syntaxHighlighter: s.syntaxHighlighter,
     inlineImages: false,
-    isCodeOpen: (id) => s.workTreeFocus.getExpandedIds().has(id),
+    isCodeOpen: (id: string) => s.workTreeFocus.getExpandedIds().has(id),
     terminalBg: () => s.probedPalette?.background,
-  });
+  };
+  if (block.long || isLongText(block.source)) {
+    block.long ??= new LongMarkdown(block.replyId ?? `text:${longTexts += 1}`);
+    return block.long.rows(block.source, { cols, columns, theme, themeKey: themeKeyOf(s, theme), options });
+  }
+  const rows = renderMarkdownRows(block.source, theme, columns, options);
   if (rows.length > 1 && rows.at(-1)!.text === '') rows.pop();
   return markdownTranscriptRows(s, rows);
+}
+
+function cardRows(s: TuiSessionState, block: CardBlock): readonly TranscriptRow[] {
+  const theme = getTuiTheme(s);
+  const { cols } = s.getSize();
+  const look = `${cols} ${themeKeyOf(s, theme)}`;
+  if (block.drawn?.look !== look) block.drawn = { look, rows: userMessageRows(block.text, cols, theme, s.deps.noColor, 'message') };
+  return block.attachedFiles.length > 0
+    ? [...block.drawn.rows, ...pushRenderedLines(s, attachedFilesNotice(block.attachedFiles))]
+    : block.drawn.rows;
 }
 
 /** The rows a block takes in `transcriptLines`. */
@@ -1864,12 +2061,8 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
   const rows = ((): readonly TranscriptRow[] => {
     switch (block.kind) {
       case 'lines': return block.lines;
-      case 'markdown': return renderMarkdownBlock(s, block.source);
-      case 'card':
-        return [
-          ...renderUserMessageCard(block.text, s.getSize().cols, getTuiTheme(s), s.deps.noColor),
-          ...(block.attachedFiles.length > 0 ? [attachedFilesNotice(block.attachedFiles)] : []),
-        ].flatMap((l) => pushRenderedLines(s, l));
+      case 'markdown': return renderMarkdownBlock(s, block);
+      case 'card': return cardRows(s, block);
       case 'end': return drawReplyEnd(s, block.end);
       case 'tree': return [];
     }
@@ -1928,7 +2121,7 @@ export function pruneTranscriptOverflow(s: TuiSessionState): void {
 
 export function rebuildTranscriptLines(s: TuiSessionState): void {
   s.transcriptLines.length = 0;
-  for (const block of s.transcriptBlocks) s.transcriptLines.push(...drawBlock(s, block));
+  for (const block of s.transcriptBlocks) for (const row of drawBlock(s, block)) s.transcriptLines.push(row);
   pruneTranscriptOverflow(s);
 }
 
@@ -1941,7 +2134,7 @@ export function setReplyDetails(s: TuiSessionState, showThinking: boolean, showU
 }
 
 export function appendTextToTranscript(s: TuiSessionState, raw: string, isError = false): void {
-  const lines = pushRenderedLines(s, raw, isError);
+  const lines = textRows(s, raw, isError);
   putBlock(s, { kind: 'lines', lines, renderedCount: lines.length }, () => false);
 }
 
@@ -1968,7 +2161,7 @@ export function showNote(
 }
 
 function putCommand(s: TuiSessionState, running: RunningCommand, text: string, hasEnded: boolean): void {
-  const lines = pushRenderedLines(s, text);
+  const lines = textRows(s, text);
   putBlock(
     s,
     { kind: 'lines', lines, renderedCount: lines.length, ...(hasEnded ? {} : { command: running }) },

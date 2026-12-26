@@ -363,7 +363,7 @@ describe('BootRollbackCoordinator hardening', () => {
       newCoord.recordPreviousVersion('4.2.0', '4.3.0');
 
       // Attempt 1: checkRollbackOnly does not rollback; ensurePreMigrationDbBackup snapshots pre-upgrade v4.2.0 DB
-      expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
+      expect((await newCoord.checkAndApplyRollbackOnly()).rolledBack).toBe(false);
       expect(await newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(true);
       expect(existsSync(newCoord.getDbRollbackBackupPath()!)).toBe(true);
 
@@ -381,16 +381,16 @@ describe('BootRollbackCoordinator hardening', () => {
       newCoord.recordBootAttempt();
 
       // Attempt 2: ensurePreMigrationDbBackup MUST NOT overwrite the pre-upgrade v4.2.0 backup with migrated v2 DB!
-      expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
+      expect((await newCoord.checkAndApplyRollbackOnly()).rolledBack).toBe(false);
       expect(await newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(false);
       newCoord.recordBootAttempt();
 
       // Attempt 3: fails again
-      expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
+      expect((await newCoord.checkAndApplyRollbackOnly()).rolledBack).toBe(false);
       newCoord.recordBootAttempt();
 
       // Attempt 4: checkAndApplyRollbackOnly triggers atomic rollback of BOTH binary AND DB snapshot!
-      const rolled = newCoord.checkAndApplyRollbackOnly();
+      const rolled = await newCoord.checkAndApplyRollbackOnly();
       expect(rolled.rolledBack).toBe(true);
       if (rolled.rolledBack) {
         expect(rolled.restored).toEqual(['goodvibes-daemon', 'goodvibes.db']);

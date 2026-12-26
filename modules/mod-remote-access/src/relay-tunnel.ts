@@ -1,6 +1,5 @@
 import {
   DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
-  DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES,
   MAX_CONCURRENT_FRAGMENT_STREAMS,
   MAX_TUNNEL_FRAGMENTS,
   RELAY_CODE_HEADER,
@@ -12,8 +11,8 @@ import {
   encodeTunnelMessage,
   fragmentTunnelBytes,
   isRelayTunneledRequest,
+  tunnelFragmentFrameBytes,
   tunnelFragmentRawChunkBytes,
-  tunnelFrameLimit,
   type FragmentJoinOutcome,
   type RelayCipherSuite,
   type RelayKeyAgreement,
@@ -26,7 +25,6 @@ import type { RelaySocket } from './relay-server.ts';
 
 export {
   DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
-  DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES,
   MAX_CONCURRENT_FRAGMENT_STREAMS,
   MAX_TUNNEL_FRAGMENTS,
   RELAY_CODE_HEADER,
@@ -37,8 +35,8 @@ export {
   encodeTunnelMessage,
   fragmentTunnelBytes,
   isRelayTunneledRequest,
+  tunnelFragmentFrameBytes,
   tunnelFragmentRawChunkBytes,
-  tunnelFrameLimit,
   type FragmentJoinOutcome,
   type RelayTunnelMessage,
 };

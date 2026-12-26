@@ -6,6 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { freemem } from 'node:os';
 import type { FrameSender, MeshExecutionFrame, sendMeshExecutionFrame } from './job-lease.ts';
+import { pack, unpack } from './long-texts.ts';
 import { MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
 
 /** What is shorter goes as a whole. */
@@ -18,7 +19,7 @@ const FAST_PART_MS = 500;
 const SLOW_PART_MS = 4_000;
 const MAX_KEPT_ENDS = 500;
 
-/** A part of a long message: its JSON from `at` on, of `length` altogether. One without text asks what is missing there. */
+/** A part of a long message: what `pack` made of it from `at` on, of `length` altogether. One without text asks what is missing there. */
 export interface FramePartFrame {
   readonly kind: 'mesh.frame.part';
   /** The same for the same message, however often it goes. */
@@ -62,7 +63,8 @@ export interface LongFrameOptions {
 interface OnTheWay extends LongFrameOptions {
   readonly nodeId: string;
   readonly frameKind: string;
-  readonly json: string;
+  /** The message, as `pack` has made it. */
+  readonly text: string;
   readonly behind: Array<{ readonly frame: MeshExecutionFrame; readonly options: LongFrameOptions }>;
   partChars: number;
   hasBegun: boolean;
@@ -77,6 +79,7 @@ interface Arriving {
 }
 
 const megabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
+const jsonBytes = (frame: MeshExecutionFrame): number => Buffer.byteLength(JSON.stringify(frame), 'utf8');
 
 export class LongFrames {
   private readonly takeParts = new Map<string, boolean>();
@@ -109,19 +112,19 @@ export class LongFrames {
       before.behind.push({ frame, options });
       return;
     }
-    const json = JSON.stringify(frame);
+    const text = pack(frame);
     const takesParts = this.takeParts.get(nodeId);
-    const isWhole = json.length <= SHORT_FRAME_CHARS || takesParts === false
-      || (takesParts === undefined && Buffer.byteLength(json, 'utf8') <= this.maxWholeBytes);
+    const isWhole = text.length <= SHORT_FRAME_CHARS || takesParts === false
+      || (takesParts === undefined && jsonBytes(frame) <= this.maxWholeBytes);
     if (isWhole) {
-      this.sendAsWhole(group, frame, json, nodeId, options);
+      this.sendAsWhole(group, frame, nodeId, options);
       return;
     }
     // What arrived of it before a restart here only fits when the message is the same to the letter.
     const id = options.name === undefined ? randomUUID()
-      : `${options.name} ${createHash('sha256').update(json).digest('hex').slice(0, 16)}`;
+      : `${options.name} ${createHash('sha256').update(text).digest('hex').slice(0, 16)}`;
     const long: OnTheWay = {
-      ...options, nodeId, frameKind: frame.kind, json, behind: [], partChars: FIRST_PART_CHARS, hasBegun: false, sentAt: 0, sentChars: 0,
+      ...options, nodeId, frameKind: frame.kind, text, behind: [], partChars: FIRST_PART_CHARS, hasBegun: false, sentAt: 0, sentChars: 0,
     };
     this.outgoing.set(id, long);
     try {
@@ -170,8 +173,8 @@ export class LongFrames {
     if (long?.nodeId !== senderId || !Number.isSafeInteger(ask.at) || ask.at < 0) return undefined;
     if (ask.isTooMuch) {
       this.outgoing.delete(ask.id);
-      long.onRefused?.(new FrameRefusedError(`has too little free memory for ${megabytes(long.json.length)} MB at once`));
-    } else if (ask.at >= long.json.length) {
+      long.onRefused?.(new FrameRefusedError(`has too little free memory for ${megabytes(long.text.length)} MB at once`));
+    } else if (ask.at >= long.text.length) {
       this.outgoing.delete(ask.id);
       long.onArrived?.();
       this.sendBehind(group, long);
@@ -214,7 +217,7 @@ export class LongFrames {
       this.incoming.set(key, { senderId, jobId, text });
     } else {
       this.incoming.delete(key);
-      const frame = JSON.parse(text) as MeshExecutionFrame;
+      const frame = unpack(text) as MeshExecutionFrame;
       if (frame.kind === part.frameKind) take(frame);
       this.ended.add(key);
       for (const oldest of this.ended) {
@@ -243,7 +246,7 @@ export class LongFrames {
     // It has gone back to an earlier version.
     this.outgoing.delete(id);
     try {
-      this.sendAsWhole(group, JSON.parse(long.json) as MeshExecutionFrame, long.json, long.nodeId, long);
+      this.sendAsWhole(group, unpack(long.text) as MeshExecutionFrame, long.nodeId, long);
     } catch (err) {
       if (!(err instanceof FrameRefusedError)) throw err;
       long.onRefused?.(err);
@@ -270,13 +273,13 @@ export class LongFrames {
       ...(long.jobId !== undefined ? { jobId: long.jobId } : {}),
       ...(long.fencingEpoch !== undefined ? { fencingEpoch: long.fencingEpoch } : {}),
       at,
-      length: long.json.length,
-      text: long.json.slice(at, at + chars),
+      length: long.text.length,
+      text: long.text.slice(at, at + chars),
     }, long.nodeId);
   }
 
-  private sendAsWhole(group: FrameSender, frame: MeshExecutionFrame, json: string, nodeId: string, { onPiece, onArrived }: LongFrameOptions): void {
-    const bytes = Buffer.byteLength(json, 'utf8');
+  private sendAsWhole(group: FrameSender, frame: MeshExecutionFrame, nodeId: string, { onPiece, onArrived }: LongFrameOptions): void {
+    const bytes = jsonBytes(frame);
     if (bytes > this.maxWholeBytes) {
       throw new FrameRefusedError(`runs an earlier version of GoodVibes, which takes at most ${this.maxWholeBytes / (1024 * 1024)} MB at once, and this has ${megabytes(bytes)} MB. Update GoodVibes there`);
     }

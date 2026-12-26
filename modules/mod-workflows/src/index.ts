@@ -319,8 +319,12 @@ export interface WorkflowEngineOptions {
   readonly maxConcurrentRuns?: number | undefined;
   readonly maxRecursionDepth?: number | undefined;
   readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
+  /** Does one write of a very long text, so that nothing else waits for the disk because of it. */
+  readonly writeLarge?: ((write: () => void) => void) | undefined;
 }
 
+/** What a step wrote is a large write above it. */
+const LARGE_WRITE_CHARS = 100_000;
 const MAX_RETAINED_RUNS = 500;
 const MAX_RETRY_ATTEMPTS = 5;
 const MAX_RETRY_BACKOFF_MS = 30_000;
@@ -439,18 +443,18 @@ interface RawWorkflowRunRow {
   readonly status: string;
   readonly started_at: number;
   readonly finished_at: number | null;
-  readonly results_json: string;
   readonly context_json: string;
   readonly pending_approvals_json: string | null;
-  readonly max_concurrency: number | null;
-  readonly definition_json: string | null;
 }
+
+const RUN_COLUMNS = 'run_id, workflow_id, project_id, caller_session_id, parent_run_id, status, started_at, finished_at, context_json, pending_approvals_json';
 
 function snapshotWorkflowDefinition(def: WorkflowDefinition): WorkflowDefinition {
   return JSON.parse(JSON.stringify(def)) as WorkflowDefinition;
 }
 
 interface StepCheckpointPayload {
+  /** Up to version 4.4.0; what a step wrote is in its own row. */
   readonly output?: string | undefined;
   readonly error?: string | undefined;
   readonly attempts?: number | undefined;
@@ -482,6 +486,7 @@ export class WorkflowEngine {
   private readonly maxConcurrentRuns: number;
   private readonly maxRecursionDepth: number;
   private readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
+  private readonly writeLarge: (write: () => void) => void;
   private disposed = false;
   /** The sessions the steps of each unfinished run work in. */
   private readonly stepSessions = new Map<string, Map<string, string>>();
@@ -504,6 +509,7 @@ export class WorkflowEngine {
     this.maxConcurrentRuns = Math.max(1, Math.min(256, Math.floor(options?.maxConcurrentRuns ?? MAX_CONCURRENT_WORKFLOW_RUNS)));
     this.maxRecursionDepth = Math.max(1, Math.min(16, Math.floor(options?.maxRecursionDepth ?? MAX_WORKFLOW_RECURSION_DEPTH)));
     this.resolveParentRunId = options?.resolveParentRunId;
+    this.writeLarge = options?.writeLarge ?? ((write) => write());
     if (db) {
       runSchemaMigrations(db, 'mod-workflows', MOD_WORKFLOWS_MIGRATIONS, {
         allowBaselineChecksumAdoption: true,
@@ -573,7 +579,7 @@ export class WorkflowEngine {
             ).run(JSON.stringify(cleaned), now, orphan.run_id, cp.step_id);
           }
         }
-        const steps = this.loadRunSteps(orphan.run_id, '[]');
+        const steps = this.loadRunSteps(orphan.run_id, false);
         const inputs = safeParseJsonValue<Record<string, string> | undefined>(orphan.context_json, undefined);
         const existingPendingRaw = safeParseJsonValue<unknown>(orphan.pending_approvals_json, []);
         const existingPending = Array.isArray(existingPendingRaw)
@@ -585,13 +591,7 @@ export class WorkflowEngine {
         const pendingJson = reconciledPending.length > 0
           ? JSON.stringify(reconciledPending)
           : null;
-        if (steps.length > 0) {
-          db.query('UPDATE mod_workflow_runs SET results_json = ?, pending_approvals_json = ? WHERE run_id = ?').run(
-            JSON.stringify(steps),
-            pendingJson,
-            orphan.run_id,
-          );
-        } else if (pendingJson !== null) {
+        if (steps.length > 0 || pendingJson !== null) {
           db.query('UPDATE mod_workflow_runs SET pending_approvals_json = ? WHERE run_id = ?').run(
             pendingJson,
             orphan.run_id,
@@ -687,8 +687,9 @@ export class WorkflowEngine {
     return [...this.defs.values()];
   }
 
-  private loadRunSteps(runId: string, fallbackResultsJson: string): WorkflowStepResult[] {
-    if (!this.db) return safeParseStepResults(fallbackResultsJson);
+  /** What the steps wrote can be many megabytes, and is read only where it is wanted. */
+  private loadRunSteps(runId: string, withOutput = true): WorkflowStepResult[] {
+    if (!this.db) return [];
     const stepRows = this.db.query<
       {
         step_id: string;
@@ -702,7 +703,7 @@ export class WorkflowEngine {
         fencing_token: number | null;
       },
       [string]
-    >('SELECT step_id, status, attempts, output, error, started_at, finished_at, node_id, fencing_token FROM mod_workflow_step_runs WHERE run_id = ? ORDER BY rowid ASC').all(runId);
+    >(`SELECT step_id, status, attempts, ${withOutput ? 'output' : 'NULL AS output'}, error, started_at, finished_at, node_id, fencing_token FROM mod_workflow_step_runs WHERE run_id = ? ORDER BY rowid ASC`).all(runId);
     const checkpointRows = this.db.query<
       { step_id: string; status: string; output_json: string | null; updated_at: number },
       [string]
@@ -713,7 +714,10 @@ export class WorkflowEngine {
       if (payload) checkpointByStep.set(cp.step_id, payload);
     }
     if (stepRows.length === 0) {
-      if (checkpointRows.length === 0) return safeParseStepResults(fallbackResultsJson);
+      if (checkpointRows.length === 0) {
+        const run = this.db.query<{ results_json: string }, [string]>('SELECT results_json FROM mod_workflow_runs WHERE run_id = ?').get(runId);
+        return safeParseStepResults(run?.results_json);
+      }
       return checkpointRows.map((cp) => {
         const payload = checkpointByStep.get(cp.step_id);
         return {
@@ -825,8 +829,6 @@ export class WorkflowEngine {
 
   private persistPendingApprovals(
     runId: string,
-    ordered: readonly WorkflowStepDef[],
-    stepState: ReadonlyMap<string, WorkflowStepResult>,
     pendingApprovals: ReadonlyMap<string, WorkflowPendingApproval>,
   ): void {
     if (this.disposed || !this.db) return;
@@ -835,22 +837,15 @@ export class WorkflowEngine {
       const pendingJson = list.length > 0
         ? JSON.stringify(list)
         : null;
-      const results = ordered.map((s) => stepState.get(s.id) ?? { stepId: s.id, status: 'pending' as const, attempts: 0 });
-      this.db.query(
-        'UPDATE mod_workflow_runs SET pending_approvals_json = ?, results_json = ? WHERE run_id = ?',
-      ).run(
-        pendingJson,
-        JSON.stringify(results),
-        runId,
-      );
+      this.db.query('UPDATE mod_workflow_runs SET pending_approvals_json = ? WHERE run_id = ?').run(pendingJson, runId);
     } catch (err) {
       if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
       throw err;
     }
   }
 
-  private hydrateRunRow(r: RawWorkflowRunRow): WorkflowRunRecord {
-    const results = this.loadRunSteps(r.run_id, r.results_json);
+  private hydrateRunRow(r: RawWorkflowRunRow, withOutput = true): WorkflowRunRecord {
+    const results = this.loadRunSteps(r.run_id, withOutput);
     let inputs: Record<string, string> | undefined;
     try {
       const parsed = JSON.parse(r.context_json) as Record<string, string>;
@@ -900,7 +895,8 @@ export class WorkflowEngine {
     return row?.count ?? 0;
   }
 
-  listRuns(workflowId?: string, limit = 50, offset = 0): WorkflowRunRecord[] {
+  /** `withOutput` false leaves out what the steps wrote, which can be long. */
+  listRuns(workflowId?: string, limit = 50, offset = 0, withOutput = true): WorkflowRunRecord[] {
     if (this.disposed) return [];
     const withWaits = (run: WorkflowRunRecord): WorkflowRunRecord => {
       const [waitsOn] = this.stepWaits.get(run.runId)?.values() ?? [];
@@ -909,22 +905,25 @@ export class WorkflowEngine {
     if (this.db) {
       const rows = workflowId
         ? this.db.query<RawWorkflowRunRow, [string, number, number]>(
-            'SELECT * FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?',
+            `SELECT ${RUN_COLUMNS} FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?`,
           ).all(workflowId, limit, offset)
         : this.db.query<RawWorkflowRunRow, [number, number]>(
-            'SELECT * FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?',
+            `SELECT ${RUN_COLUMNS} FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?`,
           ).all(limit, offset);
-      return rows.map((r) => withWaits(this.hydrateRunRow(r)));
+      return rows.map((r) => withWaits(this.hydrateRunRow(r, withOutput)));
     }
-    const filtered = workflowId ? this.runs.filter((r) => r.workflowId === workflowId) : this.runs;
-    return filtered.slice(offset, offset + limit).map(withWaits);
+    const filtered = (workflowId ? this.runs.filter((r) => r.workflowId === workflowId) : this.runs).slice(offset, offset + limit);
+    return (withOutput
+      ? filtered
+      : filtered.map((run) => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) }))
+    ).map(withWaits);
   }
 
   getRunDetail(runId: string): WorkflowRunRecord | null {
     if (this.disposed) return null;
     if (this.db) {
       const r = this.db.query<RawWorkflowRunRow, [string]>(
-        'SELECT * FROM mod_workflow_runs WHERE run_id = ?',
+        `SELECT ${RUN_COLUMNS} FROM mod_workflow_runs WHERE run_id = ?`,
       ).get(runId);
       if (!r) return null;
       return this.hydrateRunRow(r);
@@ -1198,7 +1197,6 @@ export class WorkflowEngine {
           parent_run_id = COALESCE(mod_workflow_runs.parent_run_id, excluded.parent_run_id),
           status = excluded.status,
           finished_at = excluded.finished_at,
-          results_json = excluded.results_json,
           pending_approvals_json = excluded.pending_approvals_json,
           max_concurrency = COALESCE(excluded.max_concurrency, mod_workflow_runs.max_concurrency),
           definition_json = COALESCE(mod_workflow_runs.definition_json, excluded.definition_json)
@@ -1211,7 +1209,8 @@ export class WorkflowEngine {
         record.status,
         record.startedAt,
         isActive ? null : record.finishedAt ?? null,
-        JSON.stringify(record.results),
+        // Every step has its own row, with what it wrote.
+        '[]',
         JSON.stringify(record.inputs ?? {}),
         pendingJson,
         maxConcurrency ?? null,
@@ -1256,7 +1255,7 @@ export class WorkflowEngine {
   ): void {
     if (this.disposed || !this.db) return;
     try {
-      this.db.query(`
+      const keep = this.db.query(`
         INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at, node_id, fencing_token)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, step_id) DO UPDATE SET
@@ -1268,21 +1267,25 @@ export class WorkflowEngine {
           finished_at = excluded.finished_at,
           node_id = excluded.node_id,
           fencing_token = excluded.fencing_token
-      `).run(
-        runId,
-        step.stepId,
-        step.status,
-        step.attempts,
-        step.output ?? null,
-        step.error ?? null,
-        step.startedAt ?? null,
-        step.finishedAt ?? null,
-        step.executedOnNodeId ?? null,
-        step.fencingToken ?? null,
-      );
+      `);
+      const write = (): void => {
+        keep.run(
+          runId,
+          step.stepId,
+          step.status,
+          step.attempts,
+          step.output ?? null,
+          step.error ?? null,
+          step.startedAt ?? null,
+          step.finishedAt ?? null,
+          step.executedOnNodeId ?? null,
+          step.fencingToken ?? null,
+        );
+      };
+      if ((step.output?.length ?? 0) > LARGE_WRITE_CHARS) this.writeLarge(write);
+      else write();
       const checkpointPayload: StepCheckpointPayload = {
         attempts: step.attempts,
-        ...(step.output !== undefined ? { output: step.output } : {}),
         ...(step.error !== undefined ? { error: step.error } : {}),
         ...(step.approval ? { approval: step.approval } : {}),
         ...(pendingApproval ? { pendingApproval } : {}),
@@ -1850,7 +1853,7 @@ export class WorkflowEngine {
               );
               // Persist pending_approvals_json immediately on mod_workflow_runs so a crash/restart
               // while sibling parallel branches are still running never drops the approval gate.
-              this.persistPendingApprovals(runId, ordered, stepState, pendingApprovals);
+              this.persistPendingApprovals(runId, pendingApprovals);
               if (!this.disposed) {
                 this.upsertInMemoryRun({
                   runId,
@@ -2363,21 +2366,13 @@ export class WorkflowEngine {
     if (this.db) {
       try {
         this.db.transaction(() => {
-          const row = this.db!.query<{ status: string; results_json: string }, [string]>(
-            'SELECT status, results_json FROM mod_workflow_runs WHERE run_id = ?',
-          ).get(runId);
+          const row = this.db!.query<{ status: string }, [string]>('SELECT status FROM mod_workflow_runs WHERE run_id = ?').get(runId);
           if (!row || (row.status !== 'interrupted' && row.status !== 'running')) {
             return;
           }
-          const currentSteps = this.loadRunSteps(runId, row.results_json);
-          const updatedResults: WorkflowStepResult[] = currentSteps.map((r) =>
-            r.status === 'pending' || r.status === 'running' || r.status === 'waiting_approval'
-              ? { ...r, status: 'failed' as const, error: r.error ?? errMsg, finishedAt: now }
-              : r,
-          );
-          for (const step of updatedResults) {
-            if (step.status === 'failed') {
-              this.persistStepState(runId, step);
+          for (const r of this.loadRunSteps(runId)) {
+            if (r.status === 'pending' || r.status === 'running' || r.status === 'waiting_approval') {
+              this.persistStepState(runId, { ...r, status: 'failed', error: r.error ?? errMsg, finishedAt: now });
             }
           }
           this.db!.query(
@@ -2402,8 +2397,8 @@ export class WorkflowEngine {
             ).run(JSON.stringify(cleaned), now, runId, cp.step_id);
           }
           this.db!.query(
-            "UPDATE mod_workflow_runs SET status = 'failed', finished_at = ?, pending_approvals_json = NULL, results_json = ? WHERE run_id = ? AND status IN ('interrupted', 'running')",
-          ).run(now, JSON.stringify(updatedResults), runId);
+            "UPDATE mod_workflow_runs SET status = 'failed', finished_at = ?, pending_approvals_json = NULL WHERE run_id = ? AND status IN ('interrupted', 'running')",
+          ).run(now, runId);
         }).immediate();
       } catch {
         // Ignore DB error if closed during teardown
@@ -2521,6 +2516,7 @@ export interface WorkflowsModuleOptions {
   /** Settles once these tools can be called; an interrupted run waits for it before it goes on. */
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
+  readonly writeLarge?: WorkflowEngineOptions['writeLarge'];
   readonly resolveProject?: ProjectResolver | undefined;
   /** The time zone of the user's profile, if it has one. */
   readonly getTimeZone?: (() => string | undefined) | undefined;
@@ -2552,6 +2548,7 @@ export function createWorkflowsModule(
     engine ??= new WorkflowEngine(db, {
       toolRunner: options?.toolRunner,
       resolveParentRunId: options?.resolveParentRunId,
+      writeLarge: options?.writeLarge,
     });
     return engine;
   };
@@ -2694,11 +2691,8 @@ export function createWorkflowsModule(
         }).optional(),
         handler: async (p) => {
           const active = assertActive();
-          const runs = active.listRuns(p?.workflowId, p?.limit, p?.offset);
           return {
-            runs: p?.withOutput === false
-              ? runs.map((run) => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) }))
-              : runs,
+            runs: active.listRuns(p?.workflowId, p?.limit, p?.offset, p?.withOutput),
             total: active.countRuns(p?.workflowId),
           };
         },
@@ -2858,7 +2852,7 @@ export function createWorkflowsModule(
           const total = active.countRuns(id);
           if (total === 0) return { output: `No run of a workflow "${id}" is kept.` };
           const zone = userTimeZone(options?.getTimeZone?.());
-          const runs = active.listRuns(id, AGENT_RUNS, offset);
+          const runs = active.listRuns(id, AGENT_RUNS, offset, false);
           const last = offset + runs.length;
           const lines = runs.map((run) => {
             const why = failedStepsText(run, MAX_FAILED_STEPS_CHARS / runs.length);

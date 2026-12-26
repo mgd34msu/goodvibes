@@ -22,6 +22,7 @@ import {
   type InboundPeerSocketData,
   type OutboundAuthDecision,
   type OutboundPeerAuthenticator,
+  type PeerDisconnectedHandler,
   type WsLikeSocket,
   type WsMeshListenOptions,
   type WsMeshListeningInfo,
@@ -64,6 +65,8 @@ function classifyWireControlKind(raw: string): string | null {
 }
 
 const MAX_PRE_AUTH_AUTHORITY_NOTICES_PER_OUTBOUND_CONN = 2;
+/** What a WebSocket reports when the connection broke off instead of being closed. */
+const CLOSED_WITHOUT_A_WORD = 1006;
 
 interface OutboundPeerSocketState {
   readonly ws: WsLikeSocket;
@@ -733,7 +736,7 @@ export class WsMeshTransport implements ClusterTransport {
   private readonly inboundSockets = new Map<string, ServerWebSocket<InboundPeerSocketData>>();
   private readonly listeners = new Set<(fromPeerId: string, raw: string) => void>();
   private readonly authListeners = new Set<(peerId: string) => void>();
-  private readonly disconnectListeners = new Set<(peerId: string) => void>();
+  private readonly disconnectListeners = new Set<PeerDisconnectedHandler>();
   private inboundAuthenticator: InboundPeerAuthenticator | null = null;
   private outboundAuthenticator: OutboundPeerAuthenticator | null = null;
   private canAuthenticateOutboundPeer: ((peerId: string) => boolean) | null = null;
@@ -834,7 +837,7 @@ export class WsMeshTransport implements ClusterTransport {
     };
   }
 
-  onPeerDisconnected(handler: (peerId: string) => void): () => void {
+  onPeerDisconnected(handler: PeerDisconnectedHandler): () => void {
     if (this.closed) return () => {};
     this.disconnectListeners.add(handler);
     return () => {
@@ -873,10 +876,10 @@ export class WsMeshTransport implements ClusterTransport {
     }
   }
 
-  private notifyPeerDisconnected(peerId: string): void {
+  private notifyPeerDisconnected(peerId: string, isBroken = false): void {
     for (const fn of [...this.disconnectListeners]) {
       try {
-        fn(peerId);
+        fn(peerId, isBroken);
       } catch {
         // isolate disconnect listener errors
       }
@@ -1544,7 +1547,7 @@ export class WsMeshTransport implements ClusterTransport {
             }
           }
         },
-        close(ws) {
+        close(ws, code) {
           const disconnectedPeerId = ws.data.authenticated ? ws.data.verifiedPeerId : null;
           ws.data.authenticated = false;
           ws.data.verifiedPeerId = null;
@@ -1557,7 +1560,7 @@ export class WsMeshTransport implements ClusterTransport {
             disconnectedPeerId !== null &&
             !self.hasAuthenticatedConnectionForPeer(disconnectedPeerId)
           ) {
-            self.notifyPeerDisconnected(disconnectedPeerId);
+            self.notifyPeerDisconnected(disconnectedPeerId, code === CLOSED_WITHOUT_A_WORD);
           }
         },
       },
@@ -1914,7 +1917,7 @@ export class WsMeshTransport implements ClusterTransport {
             }
           }
         });
-        ws.addEventListener('close', () => {
+        ws.addEventListener('close', ({ code }) => {
           const wasAuthed = state.authenticated;
           state.authenticated = false;
           state.pendingQueue.length = 0;
@@ -1923,7 +1926,7 @@ export class WsMeshTransport implements ClusterTransport {
           if (wasActive) this.outboundSockets.delete(peerId);
           this.rejectOutboundWaiters(state, new Error(`WebSocket closed for cluster mesh peer "${peerId}"`));
           if (wasActive && wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
-            this.notifyPeerDisconnected(peerId);
+            this.notifyPeerDisconnected(peerId, code === undefined || code === CLOSED_WITHOUT_A_WORD);
           }
         });
         this.outboundSockets.set(peerId, state);

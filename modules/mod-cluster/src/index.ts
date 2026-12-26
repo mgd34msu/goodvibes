@@ -21,6 +21,7 @@ import {
 } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
 import { AddressCards } from './address-cards.ts';
+import { Farewells, HEARD_MS } from './farewells.ts';
 import { GroupJoining } from './group-joining.ts';
 import { MemberWorkers } from './member-workers.ts';
 import { MeshLinks } from './mesh-links.ts';
@@ -33,7 +34,7 @@ import {
   type WsMeshListeningInfo,
   type WsMeshPeerConfig,
 } from './mesh-transport.ts';
-import { createEphemeralClusterSecretStore } from './mesh-types.ts';
+import { createEphemeralClusterSecretStore, LEFT_REASON } from './mesh-types.ts';
 import { ANY_ADDRESS, isForOthers, ownAddresses } from './own-addresses.ts';
 import { AuthorityEntryIdSchema, MeshPeerIdSchema, MutableAuthorityKindSchema } from './schemas.ts';
 
@@ -402,6 +403,10 @@ export class ClusterService {
   onChanged: (() => void) | undefined;
   private readonly cards: AddressCards;
   private readonly workers: MemberWorkers;
+  private readonly farewells: Farewells;
+  /** The other machines of the group as of its last change. */
+  private knownMembers: readonly string[];
+  private isLeaving = false;
   private shown = '';
   private wsMesh: WsMeshTransport | null = null;
   private disposed = false;
@@ -436,17 +441,33 @@ export class ClusterService {
       onChanged: () => {
         if (this.disposed) return;
         this.cards.groupChanged();
+        this.noticeRemoved();
         this.workers.sync();
         this.tellChanged();
       },
       isDisconnected: (nodeId) => this.links.isClosed(nodeId),
+      farewellFor: (attempt) => this.farewells.answer(attempt),
+    });
+    this.farewells = new Farewells({
+      nodeId: this.group.nodeId,
+      secretStore,
+      now: () => (options?.clock ?? Date).now(),
+      groupId: () => {
+        const { inGroup, groupId } = this.group.getStatus();
+        return inGroup && !this.isLeaving ? groupId : null;
+      },
+      sign: (payload) => this.group.signAsMember(payload),
+      isMember: (nodeId) => this.otherMembers().has(nodeId),
+      isInUse: (address) => this.ownAddresses().includes(address)
+        || [...this.otherMembers().keys()].some((nodeId) => this.links.addressesOf(nodeId).includes(address)),
+      openTransport: () => new WsMeshTransport(undefined, this.dnsLookupFn, this.clock ? { nowFn: () => this.clock!.now() } : undefined),
     });
 
-    const memberKeys = (): Map<string, string> =>
-      new Map(this.group.listMembers().filter(({ revoked }) => !revoked).map(({ nodeId, identityPublicPem }) => [nodeId, identityPublicPem]));
+    this.knownMembers = [...this.otherMembers().keys()];
     this.links = new MeshLinks(db, {
       isInGroup: () => !this.disposed && this.group.getStatus().inGroup,
-      knowsOthers: () => [...memberKeys().keys()].some((nodeId) => nodeId !== this.group.nodeId),
+      knowsOthers: () => this.otherMembers().size > 0,
+      isAwaited: () => this.farewells.isAwaited() || this.group.getStatus().removedFrom !== undefined,
       isRevoked: (peerId) => this.group.isMemberRevoked(peerId),
       isListening: () => this.wsMesh?.getListeningInfo() != null,
       listen: (place) => { this.openListener(place); },
@@ -459,7 +480,7 @@ export class ClusterService {
       nodeId: this.group.nodeId,
       now: () => (options?.clock ?? Date).now(),
       groupId: () => this.group.getStatus().groupId,
-      keyOf: (nodeId) => memberKeys().get(nodeId),
+      keyOf: (nodeId) => this.memberKeys().get(nodeId),
       sign: (payload) => this.group.signAsMember(payload),
       send: (card, target) => {
         if (!this.group.hasTransport()) return;
@@ -540,6 +561,7 @@ export class ClusterService {
   openLinksAgain(): void {
     this.links.start();
     this.workers.sync();
+    this.farewells.start();
   }
 
   /**
@@ -733,9 +755,54 @@ export class ClusterService {
     return isRemoved;
   }
 
+  /** Leaves the group. The others hear of it at once, or as soon as one of them can be reached or asks for this machine. */
   async leaveGroup(): Promise<void> {
-    await this.group.leaveGroup();
+    const others = [...this.otherMembers()].map(([id, publicPem]) => ({ id, publicPems: [publicPem], addresses: [...this.links.addressesOf(id)] }));
+    this.isLeaving = true;
+    try {
+      await this.group.leaveGroup((goodbye) => this.farewells.left(goodbye, others, (peerId, notice) => this.tellLinked(peerId, notice)));
+    } finally {
+      this.isLeaving = false;
+    }
     this.links.closeAll();
+  }
+
+  /** Whether a linked machine has heard this: it closes its link then. */
+  private tellLinked(peerId: string, notice: string): Promise<boolean> {
+    const mesh = this.wsMesh;
+    if (!mesh?.connectedPeerIds().includes(peerId)) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const settle = (hasHeard: boolean): void => {
+        clearTimeout(timer);
+        stopWaiting();
+        resolve(hasHeard);
+      };
+      const timer = setTimeout(() => settle(false), HEARD_MS);
+      const stopWaiting = mesh.onPeerDisconnected((closed, isBroken) => { if (closed === peerId) settle(!isBroken); });
+      mesh.send(peerId, notice);
+    });
+  }
+
+  /** The machines of the group with the keys by which it knows them. */
+  private memberKeys(): Map<string, string> {
+    return new Map(this.group.listMembers().filter(({ revoked }) => !revoked).map(({ nodeId, identityPublicPem }) => [nodeId, identityPublicPem]));
+  }
+
+  private otherMembers(): Map<string, string> {
+    const others = this.memberKeys();
+    others.delete(this.group.nodeId);
+    return others;
+  }
+
+  /** A machine that was removed from the group while it was away doesn't know it yet. */
+  private noticeRemoved(): void {
+    const others = this.otherMembers();
+    for (const nodeId of this.knownMembers) {
+      if (others.has(nodeId)) continue;
+      const tombstones = this.group.tombstonesOf(nodeId);
+      if (tombstones[0]?.revoked?.reason !== LEFT_REASON) this.farewells.removed(nodeId, tombstones, this.links.addressesOf(nodeId));
+    }
+    this.knownMembers = [...others.keys()];
   }
 
   private closeMesh(): void {
@@ -789,6 +856,7 @@ export class ClusterService {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
     this.links.stop();
+    this.farewells.stop();
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;

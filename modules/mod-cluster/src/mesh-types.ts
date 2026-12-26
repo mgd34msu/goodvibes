@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import type { AuthorityEntry } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
 import type { ClusterRoleName, SurfaceElectionSnapshot } from './election.ts';
 import type { NodeKeyBundle } from './group-crypto.ts';
@@ -103,8 +104,11 @@ export interface WsLikeSocket {
   readonly bufferedAmount?: number | undefined;
   send(data: string): void;
   close(): void;
-  addEventListener(type: string, listener: (ev: { readonly data?: unknown }) => void): void;
+  addEventListener(type: string, listener: (ev: { readonly data?: unknown; readonly code?: unknown }) => void): void;
 }
+
+/** `isBroken`: neither side closed the connection. The other machine may have ended in the middle of something. */
+export type PeerDisconnectedHandler = (peerId: string, isBroken: boolean) => void;
 
 export const MAX_WIRE_FRAME_BYTES = MAX_ENVELOPE_BYTES * 4; // 128 KiB hard ceiling for signed authority deltas + sealed epochs
 export const MAX_PEER_WRITE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap per stalled/half-open peer socket
@@ -201,6 +205,8 @@ export interface ClusterMemberView {
 
 export interface ClusterGroupStatus {
   readonly inGroup: boolean;
+  /** The name of the group this machine was in until another one removed it. */
+  readonly removedFrom?: string | undefined;
   readonly nodeId: string;
   readonly label: string;
   readonly version: string;
@@ -229,6 +235,19 @@ export interface ClusterGroupRuntimeOptions {
   readonly onChanged?: (() => void) | undefined;
   /** Whether the user has disconnected that machine here. */
   readonly isDisconnected?: ((nodeId: string) => boolean) | undefined;
+  /** The answer to a machine that connects to this one and doesn't know yet who is no longer in the group (see `farewells.ts`). */
+  readonly farewellFor?: ((attempt: InboundAuthAttempt) => InboundAuthDecision | undefined) | undefined;
+}
+
+/** Why a machine is no longer in a group that it left itself. */
+export const LEFT_REASON = 'left';
+
+/** What tells the other machines of a group that this one has left it. */
+export interface Goodbye {
+  readonly groupId: string;
+  readonly entries: readonly AuthorityEntry[];
+  /** The key by which the others know this machine. */
+  readonly privatePem: string;
 }
 
 export interface ClusterRuntimeTelemetry {

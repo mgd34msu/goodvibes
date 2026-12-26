@@ -94,6 +94,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const known = parseKnown(resume?.['known']);
     const work = Array.isArray(resume?.['backgroundWork']) ? resume['backgroundWork'].flatMap(parseWork) : [];
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
+    const openCalls = Array.isArray(resume?.['openCalls']) ? resume['openCalls'].filter((id): id is string => typeof id === 'string') : [];
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
       ...(typeof place === 'string' ? { place } : {}),
@@ -116,6 +117,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
         ...(known ? { known } : {}),
         ...(work.length > 0 ? { backgroundWork: work } : {}),
         ...(resume?.['stoppedOnFailure'] === true ? { stoppedOnFailure: true } : {}),
+        ...(openCalls.length > 0 ? { openCalls } : {}),
       },
     };
   } catch {

@@ -2013,6 +2013,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(resume ? { resumeKnown: knownPosition(resume, storedMessages.find((m) => m.id === shared?.lastMessageId)) } : {}),
               ...(resume?.backgroundWork ? { resumeBackgroundWork: resume.backgroundWork } : {}),
               ...(resume?.stoppedOnFailure ? { resumeStoppedOnFailure: true } : {}),
+              ...(resume?.openCalls ? { resumeOpenCalls: resume.openCalls } : {}),
               ...(driver.id === 'native'
                 ? {}
                 : {
@@ -2027,6 +2028,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       const seenThrough = idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                       void programActivities.refresh(ctx.session.id);
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
+                    },
+                    onLateResult: ({ callId, status, ...rest }) => {
+                      if (!live.daemonStopped) engine.emitLateToolResult(ctx.session.id, callId, status, rest);
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
                     onUsageOutsideTurn: (usage) => {

@@ -1368,6 +1368,19 @@ export class SessionEngine {
     }
   }
 
+  /** The end of a call that went on after its reply, for the row it has there. */
+  emitLateToolResult(
+    sessionId: string,
+    callId: string,
+    status: 'done' | 'error' | 'cancelled',
+    { detail = '', error, output }: { readonly detail?: string | undefined; readonly error?: string | undefined; readonly output?: ToolOutput | undefined },
+  ): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    const turnId = this.sink.turnOfCall(sessionId, callId);
+    // Without words of its own, the end still replaces what the row said while the call ran.
+    if (turnId) this.emitToolResult(sessionId, turnId, callId, status, detail, error, output);
+  }
+
   /** A reply of its own for text a program hands over after the turn `turnId` has ended. */
   addLateReply(sessionId: string, turnId: string, text: string): void {
     if (this.disposed || this.sink.isClosed() || this.getSessionUnavailableReason(sessionId)) return;

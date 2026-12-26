@@ -338,15 +338,16 @@ export async function handleServiceSubcommand(
   const binPath = resolveBinaryFn() ?? 'goodvibes';
   const ownHome = process.env['GOODVIBES_HOME']?.trim();
   const home = ownHome ? resolve(cwd, ownHome) : undefined;
-  /** The service manager answers when the service has ended, and that has stored everything first. */
-  const untilDone = async (argv: readonly string[]): ReturnType<typeof runContained> => {
+  /** For what ends when the service has ended, and that has stored everything first. */
+  const whileWaiting = async <T>(job: Promise<T>): Promise<T> => {
     const notice = setTimeout(() => errOut('Waiting until GoodVibes has stored everything and ended…\n'), 1_000);
     try {
-      return await runContained(argv, { cwd, useBubblewrap: false });
+      return await job;
     } finally {
       clearTimeout(notice);
     }
   };
+  const run = (argv: readonly string[]): ReturnType<typeof runContained> => runContained(argv, { cwd, useBubblewrap: false });
 
   if (action === 'print' || action === 'systemd' || action === 'launchd') {
     out(generateServiceConfig(kind, binPath, home));
@@ -414,9 +415,9 @@ export async function handleServiceSubcommand(
     });
     if (!confirmed) return 2;
     if (kind === 'systemd' && Bun.which('systemctl')) {
-      await untilDone(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT]).catch(() => {});
+      await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])).catch(() => {});
     } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
-      await untilDone(['launchctl', 'unload', unitPath]).catch(() => {});
+      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
     }
     if (existsSync(unitPath)) rmSync(unitPath, { force: true });
     out(`Removed ${kind} service (${unitPath}).\n`);
@@ -425,15 +426,16 @@ export async function handleServiceSubcommand(
   if (action === 'status' || action === 'start' || action === 'stop' || action === 'restart') {
     if (kind === 'systemd') {
       if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
-      const res = await untilDone(['systemctl', '--user', action, SYSTEMD_UNIT]);
+      const job = run(['systemctl', '--user', action, SYSTEMD_UNIT]);
+      const res = await (action === 'stop' || action === 'restart' ? whileWaiting(job) : job);
       if (res.stdout) out(res.stdout);
       if (res.stderr) errOut(res.stderr);
       return res.exitCode;
     }
     if (!Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }
     if (action === 'restart') {
-      await untilDone(['launchctl', 'unload', unitPath]).catch(() => {});
-      const loadRes = await untilDone(['launchctl', 'load', '-w', unitPath]);
+      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
+      const loadRes = await run(['launchctl', 'load', '-w', unitPath]);
       if (loadRes.stdout) out(loadRes.stdout);
       if (loadRes.stderr) errOut(loadRes.stderr);
       return loadRes.exitCode;
@@ -443,7 +445,7 @@ export async function handleServiceSubcommand(
       : action === 'stop'
         ? ['launchctl', 'unload', unitPath]
         : ['launchctl', 'list', 'dev.goodvibes.daemon'];
-    const res = await untilDone(cmdArgs);
+    const res = await (action === 'stop' ? whileWaiting(run(cmdArgs)) : run(cmdArgs));
     if (res.stdout) out(res.stdout);
     if (res.stderr) errOut(res.stderr);
     return res.exitCode;

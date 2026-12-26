@@ -502,13 +502,13 @@ export function buildSettingsModal(input: {
           showedWidget = true;
           frame.canvas.put(p.l, y, `${live.sessionCount} active session${live.sessionCount === 1 ? '' : 's'} in daemon`, { fg: tokens.brand, bg: p.bg });
           y += 2;
-        } else if (focused?.id === 'open:mcp' && live && y <= p.bottom) {
+        } else if (focused?.id === 'open:mcp' && live?.mcpServerCount !== undefined && y <= p.bottom) {
           showedWidget = true;
-          frame.canvas.put(p.l, y, `Configured MCP servers: ${live.mcpServerCount ?? 0}`, { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, `Configured MCP servers: ${live.mcpServerCount}`, { fg: tokens.brand, bg: p.bg });
           y += 2;
-        } else if (focused?.id === 'open:modules' && live && y <= p.bottom) {
+        } else if (focused?.id === 'open:modules' && live?.modulesTotal !== undefined && y <= p.bottom) {
           showedWidget = true;
-          frame.canvas.put(p.l, y, `Opt-in modules: ${live.modulesEnabled ?? 0}/${live.modulesTotal ?? 0} enabled`, { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, `Opt-in modules: ${live.modulesEnabled ?? 0}/${live.modulesTotal} enabled`, { fg: tokens.brand, bg: p.bg });
           y += 2;
         } else if (focused?.id === 'open:setup' && live && y <= p.bottom) {
           const summary = [live.version ? `GoodVibes ${live.version}` : '', live.connectionLabel ?? ''].filter(Boolean).join(' · ');

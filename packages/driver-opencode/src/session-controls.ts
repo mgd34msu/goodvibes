@@ -82,6 +82,11 @@ export function requestOpenCode(
   return server.fetchImpl(`${server.baseClean}${path}`, request);
 }
 
+/** Encode `x-opencode-directory` safely for Fetch ByteString headers (ASCII stays verbatim; non-ASCII/control bytes percent-encode). */
+export function encodeOpenCodeDirectoryHeader(cwd: string): string {
+  return /[^\x20-\x7E]/.test(cwd) ? encodeURIComponent(cwd) : cwd;
+}
+
 /** Gives up a body nobody reads; the connection would stay taken otherwise. */
 export async function discardBody(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => {});

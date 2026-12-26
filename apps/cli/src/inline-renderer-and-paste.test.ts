@@ -806,11 +806,12 @@ describe('inline renderer and paste', () => {
 
     // 13d. copyToClipboard spawns resolved binary path from whichImpl and cleans up its timeout cleanly
     const oscOut: string[] = [];
-    const trueBin = Bun.which('true') ?? '/usr/bin/true';
+    // Takes all it is given. One that ends before that has copied nothing.
+    const catBin = Bun.which('cat') ?? '/usr/bin/cat';
     const outcome = await copyToClipboard('clipboard-ok', {
       platform: 'linux',
       env: { WAYLAND_DISPLAY: 'wayland-0' },
-      whichImpl: () => trueBin,
+      whichImpl: () => catBin,
       cwd: dataDir,
       writeTerminal: (s) => { oscOut.push(s); },
     });

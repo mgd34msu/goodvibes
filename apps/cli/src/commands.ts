@@ -2585,6 +2585,11 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
     ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    // Only Git knows it for a folder on another computer, and for one below a `.git` with nothing in it.
+    if (/not a git repository \(or any/i.test(msg)) {
+      ctx.exit();
+      return;
+    }
     ctx.write(`Not committed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }

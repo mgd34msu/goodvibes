@@ -180,7 +180,7 @@ export async function restoreHiddenCheckpoint(input: RestoreInput): Promise<Roll
     };
     const isBelow = (name: string): boolean => below === '' || name.startsWith(`${below}/`);
     const pace = new Pace();
-    for (const name of now.repositories) {
+    for (const name of now.repositories.keys()) {
       if (isBelow(name)) holdsRepositories(name);
       if (pace.isDue()) await pace.rest();
     }

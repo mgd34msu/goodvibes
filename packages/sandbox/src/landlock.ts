@@ -9,6 +9,7 @@ import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
@@ -26,7 +27,6 @@ import {
   listGoodVibesProductHomes,
   remembered,
   resolveRealOrParent,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
@@ -254,7 +254,7 @@ export function buildLandlockWrappedCommand(
   const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
-    ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+    ...(realHome ? closedInHome(realHome).map((s) => join(realHome, s)) : []),
     ...productHomes,
     ...relocatedEnvEntries.map((e) => e.path),
   ];

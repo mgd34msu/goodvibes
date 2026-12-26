@@ -251,6 +251,10 @@ export function clipboardWritePrograms(
   return progs;
 }
 
+/** `pbcopy` and `pbpaste` go by the language of the terminal. In one that names none they lose every letter outside ASCII. */
+const inUtf8 = (platform: NodeJS.Platform): { readonly env?: Record<string, string | undefined> } =>
+  platform === 'darwin' ? { env: { ...process.env, LC_ALL: 'en_US.UTF-8' } } : {};
+
 export function encodeOsc52Copy(text: string): string {
   return `\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`;
 }
@@ -272,7 +276,8 @@ export async function copyToClipboard(
   if (!text) return 'failed';
   const env = options?.env ?? process.env;
   const which = options?.whichImpl ?? ((bin: string) => Bun.which(bin));
-  const programs = clipboardWritePrograms(options?.platform ?? process.platform, env);
+  const platform = options?.platform ?? process.platform;
+  const programs = clipboardWritePrograms(platform, env);
 
   for (const argv of programs) {
     const resolvedBin = which(argv[0]!);
@@ -280,6 +285,7 @@ export async function copyToClipboard(
     try {
       const child = spawnContainedProcess([resolvedBin, ...argv.slice(1)], {
         cwd: options?.cwd ?? process.cwd(),
+        ...inUtf8(platform),
         sandboxPolicy: 'host',
         stdin: 'pipe',
         stdout: 'ignore',
@@ -390,6 +396,7 @@ export async function readClipboard(options: ReadClipboardOptions): Promise<Clip
   const run = async (argv: readonly string[]): Promise<Uint8Array | undefined> => {
     const child = spawnContainedProcess(argv, {
       cwd: options.cwd,
+      ...inUtf8(platform),
       sandboxPolicy: 'host',
       stdin: 'ignore',
       stdout: 'pipe',

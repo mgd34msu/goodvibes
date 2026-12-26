@@ -12,6 +12,7 @@ import {
   type ParsedCliArgs,
 } from './args-parse.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
+import type { ReadyOnHost } from './default-host.ts';
 
 async function handleEarlyCliCommandsLazy(input: {
   readonly parsed: ParsedCliArgs;
@@ -173,6 +174,11 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     return emitUsageError(parsed.parseError, parsed.output, out, errOut);
   }
 
+  if (parsed.command === 'daemon' && !parsed.standalone && !options.standaloneDaemonOptions) {
+    const { waitBehindAnother } = await import('../../../daemon/src/supervised.ts');
+    await waitBehindAnother(dataDir);
+  }
+
   let { typedAhead } = options;
   // `--accessible` leaves the keyboard to the terminal, which shows and edits a line itself.
   const canTypeAhead = options.isTty !== false && !options.stdin && !options.stdout && !parsed.accessible;
@@ -253,6 +259,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (daemonRelayExit !== null) return daemonRelayExit;
 
     const lifecycle = createDaemonSessionLifecycleState();
+    const defaultHost = parsed.command === 'tui' ? (await import('./default-host.ts')).callDefaultHost(parsed, dataDir) : undefined;
+    let onHost: ReadyOnHost | undefined;
 
     try {
       const { wsUrl, token, switchableClient, activeClient, snapshot } = await connectCliDaemonSession({
@@ -325,45 +333,48 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       });
       if (extCode !== null) return extCode;
 
+      const start = { parsed, options, cwd, dataDir, intakePrep, typedAhead, out, errOut };
       const { prepareSessionAndMaybeRunHeadless } = await import('./cmd-run.ts');
-      const sessionResult = await prepareSessionAndMaybeRunHeadless({
-        parsed,
-        options,
-        cwd,
-        dataDir,
-        wsUrl,
-        activeClient,
-        snapshot,
-        lifecycle,
-        intakePrep,
-        typedAhead,
-        out,
-        errOut,
-      });
-      if (sessionResult.kind === 'exit') return sessionResult.exitCode;
+      const there = await defaultHost?.startThere({ ...start, wsUrl, snapshot });
+      if (there?.kind === 'interactive') onHost = there;
+      const ready = there ?? await prepareSessionAndMaybeRunHeadless({ ...start, wsUrl, activeClient, snapshot, lifecycle });
+      if (ready.kind === 'exit') return ready.exitCode;
 
       const { runInteractiveCliSession } = await import('./cmd-interactive.ts');
       return await runInteractiveCliSession({
         options,
-        parsed,
+        parsed: onHost?.parsed ?? parsed,
         cwd,
         dataDir,
         wsUrl,
         token,
         switchableClient,
         activeClient,
-        snapshot,
+        snapshot: onHost?.opened.snapshot ?? snapshot,
         lifecycle,
-        project: sessionResult.project,
-        session: sessionResult.session,
-        activeAutonomyLevel: sessionResult.activeAutonomyLevel,
-        activeModeOverride: sessionResult.activeModeOverride,
-        startNote: sessionResult.startNote,
+        startOn: onHost?.opened,
+        project: ready.project,
+        session: ready.session,
+        isNewChat: ready.isNewChat,
+        activeAutonomyLevel: ready.activeAutonomyLevel,
+        activeModeOverride: ready.activeModeOverride,
+        startNote: ready.startNote,
         typedAhead,
+        followDefaultHost: defaultHost && !onHost
+          ? (window) => defaultHost.follow(start, {
+              ...window,
+              goOnThere: (chat, said) => {
+                onHost = chat;
+                window.goOnThere(chat, said);
+              },
+            })
+          : undefined,
         out,
         errOut,
       });
     } finally {
+      await defaultHost?.stop();
+      if (onHost) await cleanupCliDaemonSession(onHost.lifecycle, errOut);
       await cleanupCliDaemonSession(lifecycle, errOut);
     }
   } catch (err) {

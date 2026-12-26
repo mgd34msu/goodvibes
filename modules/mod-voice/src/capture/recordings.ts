@@ -55,6 +55,8 @@ interface Recording extends z.infer<typeof storedRecording> {
   writing?: Promise<void> | undefined;
   stopper: AbortController;
   gone?: ReturnType<typeof setTimeout> | undefined;
+  /** Its page has said that it is going away. What still comes was on its way then. */
+  isLeft?: boolean | undefined;
 }
 
 export interface SpeechPart {
@@ -204,7 +206,7 @@ export class Recordings {
     this.onChange(this.list());
   }
 
-  private store({ writing: _writing, stopper: _stopper, gone: _gone, ...recording }: Recording): void {
+  private store({ writing: _writing, stopper: _stopper, gone: _gone, isLeft: _isLeft, ...recording }: Recording): void {
     onDisk(() => writeFileAtomic(this.path(recording.id, 'recording.json'), JSON.stringify(recording)));
   }
 
@@ -313,7 +315,7 @@ export class Recordings {
     const known = recording.parts[index];
     const size = known ? sizeOf(this.partPath(id, index, known)) : 0;
     if (size !== offset || index < recording.parts.length - 1) return { received: size };
-    if (recording.isOver) {
+    if (recording.isOver && !recording.isLeft) {
       recording.isOver = false;
       this.tell();
     }
@@ -328,6 +330,10 @@ export class Recordings {
     }
     part.durationMs = durationMs;
     part.text = undefined;
+    if (recording.isOver && !recording.problem) {
+      void this.write(recording);
+      this.tell();
+    }
     return { received: size + bytes.length };
   }
 
@@ -411,6 +417,7 @@ export class Recordings {
   stop(id: string): boolean {
     const recording = this.find(id);
     if (!recording.isOver) {
+      recording.isLeft = true;
       this.end(id);
       return true;
     }

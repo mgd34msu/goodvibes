@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { emptyHost } from '@goodvibes/client-runtime/hosts';
 import {
   captureDesktopScreenshot,
   closeDesktopPreviewWindow,
@@ -9,7 +10,6 @@ import {
   openWorkspaceFile,
   runLocalDaemon,
   revealInFileManager,
-  saveDesktopHost,
   transcribeDesktopSpeech,
 } from './desktop-actions.ts';
 import {
@@ -27,6 +27,7 @@ import {
   type DaemonBootErrorEvent,
   type DaemonReadyEvent,
 } from './desktop-bridge.ts';
+import { saveHost } from './desktop-hosts.ts';
 import {
   assessPairingOrigin,
   getDefaultPairingOrigin,
@@ -455,51 +456,33 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(inspectorCount).toBe(1);
   });
 
-  test('saveDesktopHost sends exact camelCase DesktopHostProfile fields', async () => {
-    const invocations: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];
+  test('a host reaches the desktop app under the names that it reads', async () => {
+    const sent: unknown[] = [];
+    let hosts: readonly unknown[] = [];
     installFakeWindow('tauri://localhost/', {
       tauriInvoke: async (cmd, args) => {
-        invocations.push({ cmd, args });
-        return {
-          activeHostId: 'prod-box',
-          hosts: [
-            {
-              id: 'prod-box',
-              label: 'Prod Box',
-              url: 'https://prod.example.ts.net',
-              relayUrl: 'https://relay.example.test',
-              routeTier: 'tailscale',
-              isDefault: true,
-            },
-          ],
-        };
+        if (cmd === 'save_desktop_host') {
+          sent.push(args?.['host']);
+          hosts = [args?.['host']];
+        }
+        return { activeHostId: 'local', hosts };
       },
     });
 
-    const saved = await saveDesktopHost({
-      id: 'prod-box',
+    const saved = await saveHost(
+      { ...emptyHost(), label: 'Prod Box', url: 'https://prod.example.ts.net', routeTier: 'tailnet', isDefault: true },
+      new AbortController().signal,
+    );
+    // Rust leaves out what it doesn't know, without a word
+    expect(sent).toEqual([{
+      id: saved.id,
       label: 'Prod Box',
       url: 'https://prod.example.ts.net',
-      relayUrl: 'https://relay.example.test',
+      relayUrl: null,
       routeTier: 'tailscale',
       isDefault: true,
-    });
-    expect(saved?.activeHostId).toBe('prod-box');
-    expect(invocations).toHaveLength(1);
-    expect(invocations[0]?.cmd).toBe('save_desktop_host');
-    const hostPayload = invocations[0]?.args?.['host'] as Record<string, unknown>;
-    expect(hostPayload).toEqual({
-      id: 'prod-box',
-      label: 'Prod Box',
-      url: 'https://prod.example.ts.net',
-      relayUrl: 'https://relay.example.test',
-      routeTier: 'tailscale',
-      isDefault: true,
-    });
-    // Zero snake_case keys that Rust serde(rename_all = "camelCase") would silently drop!
-    expect('relay_url' in hostPayload).toBe(false);
-    expect('route_tier' in hostPayload).toBe(false);
-    expect('is_default' in hostPayload).toBe(false);
+    }]);
+    expect(saved.routeTier).toBe('tailnet');
   });
 
   test('Desktop Shell v2 IPC wrappers validate inputs, map arguments cleanly, and every command is allowed', async () => {

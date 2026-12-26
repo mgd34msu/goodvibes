@@ -31,18 +31,17 @@ import {
   bootstrapLocalLoopbackSessionDetailed,
   defaultSameOriginWsUrl,
   discoverLocalDaemon,
+  HOST_ENV,
   isLoopbackBrowserOrigin,
   isTauriDesktop,
-  listDesktopHosts,
   parseSafeDaemonUrl,
   resolveDaemonConnection,
   validateDaemonWsUrl,
-  type DesktopHostProfile,
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
 import { aboutToChange } from '../lib/click-place.ts';
-import { forgetDraft } from '../lib/drafts.ts';
-import { noteServiceAway } from '../lib/lazy-part.ts';
+import { forgetDeletedDraft, forgetDeletedDrafts } from '../lib/drafts.ts';
+import { loadPart, noteServiceAway } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import {
   applyPluginStatusUpdate,
@@ -169,15 +168,13 @@ export interface UseClientPoolResult {
     },
   ) => void;
   readonly handleSwitchPoolEnvironment: (envId: string) => void;
-  readonly handleDesktopSwitchHost: (hostId: string) => void;
+  readonly ensurePool: () => MultiEnvironmentConnectionPool;
+  /** Goes to a host by its id or name. False when the window stays where it is, which is said on the screen then. */
+  readonly handleSwitchHost: (hostId: string) => Promise<boolean>;
   readonly handleConnectClusterRoute: (route: ClusterNodeRouteEntry) => void;
   readonly handleDisconnectPoolEnvironment: (envId: string) => void;
   readonly handleSignOut: () => void;
 }
-
-export type DesktopHostSwitchAction =
-  | { readonly action: 'local'; readonly url: string }
-  | { readonly action: 'cluster'; readonly route: ClusterNodeRouteEntry };
 
 /** What a machine is called among the others, with its id where two have the same name. */
 function machineName(machines: readonly EnvironmentPoolRecord[], envId: string): string {
@@ -198,43 +195,6 @@ function relayEnvironment({ environmentId, routeId, label, relay }: RelayPairing
       daemonStaticPub: relay.daemonStaticPub,
       relayCode: relay.relayCode,
     } satisfies ClientRelayOptions,
-  };
-}
-
-/**
- * Resolve a saved desktop host profile into either a local loopback reconnect or a cluster/relay route.
- * Maps both Rust canonical `"tailscale"` and `"tailnet"` tiers to `'tailnet'`, preserves `gvrelay1.*`
- * relay pairing payloads, and never routes `'local'` through the reserved `'default'` cluster nodeId.
- */
-export function resolveDesktopHostSwitchAction(match: DesktopHostProfile): DesktopHostSwitchAction | null {
-  const rawUrl = (match.url ?? '').trim();
-  if (match.id === 'local') {
-    return rawUrl ? { action: 'local', url: rawUrl } : null;
-  }
-  const tier = (match.routeTier ?? match.route_tier ?? 'local').trim().toLowerCase();
-  const kind: ClusterNodeRouteEntry['kind'] =
-    tier === 'tailscale' || tier === 'tailnet'
-      ? 'tailnet'
-      : tier === 'lan' || tier === 'relay'
-        ? tier
-        : 'loopback';
-  const relayRaw = (match.relayUrl ?? match.relay_url ?? '').trim();
-  const targetUrl = (kind === 'relay' ? (relayRaw || rawUrl) : rawUrl).trim();
-  if (!targetUrl) return null;
-  const relayPayload = kind === 'relay' && targetUrl.startsWith('gvrelay1.') ? targetUrl : undefined;
-  return {
-    action: 'cluster',
-    route: {
-      id: `desktop_${match.id}`,
-      nodeId: match.id,
-      label: match.label || match.id,
-      url: relayPayload ? (rawUrl || targetUrl) : targetUrl,
-      ...(relayPayload ? { relayPayload } : {}),
-      kind,
-      online: true,
-      draining: false,
-      awake: true,
-    },
   };
 }
 
@@ -676,24 +636,27 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const activeClient = activeClientState ?? clientRef.current;
     if (connection !== 'connected' || signedOut || !activeClient) return undefined;
     let cancelled = false;
-    const refreshClusterMembership = (): void => {
-      void import('../lib/cluster-routes.ts')
+    /** Known once the service has told its cluster. */
+    let isAlone = false;
+    const knowsOtherServices = (): boolean => !isAlone || (poolRef.current?.listEnvironments().length ?? 0) > 1;
+    const refreshClusterMembership = (): Promise<void> =>
+      loadPart(() => import('../lib/cluster-routes.ts'))
         .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
         .then((res) => {
+          isAlone = new Set(res.routes.map(({ nodeId }) => nodeId)).size <= 1;
           if (!cancelled && res.available && res.routes.length > 0) {
             syncClusterRoutesToPool(res.routes);
           }
         })
         .catch(() => {});
-    };
-    refreshClusterMembership();
+    void refreshClusterMembership().then(() => (cancelled ? undefined : forgetDeletedDrafts(activeClient, knowsOtherServices())));
     const unsubEvents = activeClient.subscribeEvents((env) => {
       const rawEv = (env as { event?: Record<string, unknown> })?.event;
       const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';
       if (evType.startsWith('cluster.')) {
-        refreshClusterMembership();
+        void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
-        forgetDraft(rawEv['sessionId']);
+        forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
       } else if (evType === 'plugin.notify' && rawEv) {
         const parsed = parsePluginNotifyEvent(rawEv);
         if (parsed?.kind === 'status') {
@@ -846,11 +809,13 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   }, [activeEnvId, activeEnvIdRef, goOnWith, hostEpochRef, isSessionRefused, pendingPair, signedOut]);
 
   // A pairing over the relay that is refused stays refused, as after its device was removed in GoodVibes.
+  // For a host of the desktop app its own line says so, and asks for a new code.
   useEffect(() => {
     const client = rawClientRef.current;
     if (
       !isSessionRefused
       || signedOut
+      || activeEnvId.startsWith(HOST_ENV)
       || client?.getActiveRoute()?.kind !== 'relay'
       || !/\b401\b/.test(client.getState().lastError ?? '')
     ) {
@@ -1207,7 +1172,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       void pool.connectEnvironment(envId).catch(() => {});
     }
     setPoolEnvironments(pool.listEnvironments());
-    notify(`Switched active host to ${record.label ?? envId}`, 'info');
+    notify(`Now on ${record.label ?? envId}`, 'info');
   }, [
     activeEnvIdRef,
     cancelAllGlobalStepUps,
@@ -1330,7 +1295,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         primary: true,
       }],
     });
-    notify(`Switched active host to ${route.label} (${route.kind})`, 'info');
+    notify(`Now on ${route.label}`, 'info');
   }, [
     clientRef,
     connectClient,
@@ -1343,47 +1308,35 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginPromptQueue,
   ]);
 
-  const handleDesktopSwitchHost = useCallback((rawHostId: string) => {
-    const hostId = rawHostId.trim();
-    if (!hostId) return;
-    const pool = poolRef.current;
-    if (pool && !pool.isDisposed) {
-      const existing = pool.listEnvironments().find(
-        (env) => env.environmentId === hostId || env.label === hostId,
-      );
-      if (existing) {
-        handleSwitchPoolEnvironment(existing.environmentId);
-        return;
-      }
-      if (hostId === 'local' && pool.getClient('default')) {
-        handleSwitchPoolEnvironment('default');
-        return;
-      }
-    }
-    const reqEpoch = hostEpochRef.current;
-    void listDesktopHosts().then((store) => {
-      if (signedOutRef.current || hostEpochRef.current !== reqEpoch) return;
-      const match = store?.hosts.find((h) => h.id === hostId || h.label === hostId);
-      if (!match) return;
-      const action = resolveDesktopHostSwitchAction(match);
-      if (!action) return;
-      if (action.action === 'local') {
-        if (isTauriDesktop()) {
-          void discoverLocalDaemon().then((info) => {
-            if (signedOutRef.current || hostEpochRef.current !== reqEpoch) return;
-            handleReconnect(info?.wsUrl ?? action.url, info?.token ?? '');
-          }).catch(() => {
-            if (signedOutRef.current || hostEpochRef.current !== reqEpoch) return;
-            handleReconnect(action.url, '');
-          });
-        } else {
-          handleReconnect(action.url, '');
+  const handleSwitchHost = useCallback(async (hostId: string): Promise<boolean> => {
+    const goTo = (envId: string): true => {
+      if (rawClientRef.current === null || rawClientRef.current !== poolRef.current?.getClient(envId)) handleSwitchPoolEnvironment(envId);
+      return true;
+    };
+    try {
+      if (isTauriDesktop()) {
+        const { openChosenHost, readHosts } = await loadPart(() => import('../lib/desktop-hosts.ts'));
+        const host = (await readHosts()).find(({ id, label }) => id === hostId || label === hostId);
+        if (host) {
+          const envId = await openChosenHost(ensurePool(), host);
+          if (envId === undefined) return false;
+          if (poolRef.current?.getClient(envId)) return goTo(envId);
+          // The window went to its host before it had looked for the service on this computer
+          const info = await discoverLocalDaemon();
+          handleReconnect(info?.wsUrl ?? host.url, info?.token ?? '');
+          return true;
         }
-        return;
       }
-      handleConnectClusterRoute(action.route);
-    }).catch(() => {});
-  }, [handleConnectClusterRoute, handleReconnect, handleSwitchPoolEnvironment]);
+      const machines = poolRef.current?.listEnvironments() ?? [];
+      const machine = machines.find(({ environmentId, label }) => environmentId === hostId || label === hostId)
+        ?? (hostId === 'local' ? machines.find(({ environmentId }) => environmentId === 'default') : undefined);
+      if (machine) return goTo(machine.environmentId);
+      notify(`“${hostId}” isn't in the list of hosts.`, 'error');
+    } catch (err) {
+      notify(errMsg(err), 'error');
+    }
+    return false;
+  }, [ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
 
   const handleDisconnectPoolEnvironment = useCallback((envId: string) => {
     const pool = poolRef.current;
@@ -1508,7 +1461,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
-    handleDesktopSwitchHost,
+    ensurePool,
+    handleSwitchHost,
     handleConnectClusterRoute,
     handleDisconnectPoolEnvironment,
     handleSignOut,

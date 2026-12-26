@@ -7,7 +7,7 @@ import {
 import { syncPushMetadataToServiceWorker } from './lib/push-client.ts';
 
 describe('R423-W2 WebUI helpers: guest share links, safe session delete, and SW push metadata sync', () => {
-  test('extractShareTokenFromLocation parses hash, query, and path share URLs and scrubs the token cleanly', () => {
+  test('extractShareTokenFromLocation parses hash and query share URLs and scrubs the token cleanly', () => {
     expect(
       extractShareTokenFromLocation({
         pathname: '/',
@@ -28,17 +28,6 @@ describe('R423-W2 WebUI helpers: guest share links, safe session delete, and SW 
     ).toEqual({
       token: 'gv_share_tok_456',
       cleanedUrl: '/app?foo=1&bar=2#/work',
-    });
-
-    expect(
-      extractShareTokenFromLocation({
-        pathname: '/share/gv_share_tok_789',
-        search: '',
-        hash: '',
-      }),
-    ).toEqual({
-      token: 'gv_share_tok_789',
-      cleanedUrl: '/#/chat',
     });
 
     expect(

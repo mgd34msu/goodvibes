@@ -1,6 +1,6 @@
 import * as net from 'node:net';
 import * as tls from 'node:tls';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { SILENCE_MS, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   assertNoHeaderInjection,
@@ -21,7 +21,7 @@ const SMTP_ANSWER_MS = 5 * 60_000;
 
 /** The server refused the mail itself, for the reason it gives. */
 function notTaken({ code, lines }: { readonly code: number; readonly lines: readonly string[] }): Error {
-  const reason = lines.map((line) => line.slice(4).trim()).filter(Boolean).join(' ').slice(0, 400);
+  const reason = firstChars(lines.map((line) => line.slice(4).trim()).filter(Boolean).join(' '), 400);
   return new Error(`The mail server did not take the mail: ${reason ? `${reason} (${code})` : code}`);
 }
 

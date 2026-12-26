@@ -59,6 +59,8 @@ export const REPLICATED_CONFIG_DOMAINS: readonly string[] = Object.freeze([
   'memory.',
   'knowledge.',
   'schedules.',
+  // What the user decides about one of the machines, for all of them (see `member-workers.ts`)
+  'machines.',
 ]);
 
 /** Exact daemon-owned keys explicitly allowlisted for group replication despite their machine-local parent domain. */

@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import {
   firstChars,
   PURCHASE_TOOL,
-  unrefTimer,
+  shortTitle,
   type EventEnvelope,
   type ProjectRecord,
   type SessionRecord,
@@ -21,6 +21,7 @@ import type { TriggerRule } from '@goodvibes/mod-triggers';
 import type { WatcherChange } from '@goodvibes/mod-watchers';
 import {
   createProtectedSourceOwner,
+  piecesToScreen,
   type ExposureTracker,
   type PolicyGate,
 } from '@goodvibes/policy';
@@ -47,7 +48,14 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { SharedChats } from './shared-chats.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
+/** What a notification says. */
+const PUSH_TITLE_CHARS = 120;
+const PUSH_BODY_CHARS = 180;
+/** How much of a text is read for that. */
+const PUSH_READ_CHARS = 4_000;
+
 export interface DaemonChannelBridge {
+  /** Tells devices something. Of a long text they get the beginning, and those with limited rights without the owner's details. */
   readonly dispatchScopedPush: (input: {
     readonly title: string;
     readonly body: string;
@@ -240,7 +248,6 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const screenUntrustedContent: DaemonChannelBridge['screenUntrustedContent'] = async (origin, rawText) => {
-    const trimmed = firstChars(rawText, 39_000);
     const ac = new AbortController();
     const rev = `screen_${++sourceScreeningSeq}`;
     const owner = createProtectedSourceOwner({
@@ -261,12 +268,15 @@ export function createDaemonChannelBridge(deps: {
       declaredSecrets: secretValuesProvider,
     });
     try {
-      const captured = owner.capture([trimmed]);
-      const screened = await owner.screen(captured, { signal: daemonShutdownAbort.signal });
-      if (screened.status === 'settled') return { text: trimmed, held: false };
-      return { text: trimmed, held: true, holdReason: screened.reason };
+      for (const piece of piecesToScreen(rawText)) {
+        const captured = owner.capture([piece]);
+        const screened = await owner.screen(captured, { signal: daemonShutdownAbort.signal });
+        if (screened.status === 'held') return { text: rawText, held: true, holdReason: screened.reason };
+        await owner.release(captured);
+      }
+      return { text: rawText, held: false };
     } catch {
-      return { text: trimmed, held: true, holdReason: 'route-unavailable' };
+      return { text: rawText, held: true, holdReason: 'route-unavailable' };
     } finally {
       await owner.close().catch(() => {});
     }
@@ -278,24 +288,28 @@ export function createDaemonChannelBridge(deps: {
     const exportCtx = buildDefaultExportRedactionContext({
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
-    const safeTitle = redactExportText(input.title, exportCtx);
-    const safeBody = redactExportText(input.body, exportCtx);
-    const safeData = input.data
-      ? (redactValue(input.data, 'export', exportCtx) as Readonly<Record<string, unknown>>)
-      : undefined;
+    const { data } = input;
+    const safeData = data && (redactValue(data, 'export', exportCtx) as typeof data);
     const authorizedDevices = remote.listDevices(500, { includeRevoked: false }).filter((d) => {
       if (d.revokedAt !== undefined) return false;
       return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
     });
     const sent = await Promise.all(
-      authorizedDevices.map((d) =>
-        remote.dispatchPush({
+      authorizedDevices.map((d) => {
+        // One with all rights sees the same in the app, too.
+        const hasAllRights = d.scopes.includes('admin');
+        const shown = (text: string, maxChars: number): string => {
+          const start = firstChars(text.trim(), PUSH_READ_CHARS);
+          return shortTitle(hasAllRights ? start : redactExportText(start, exportCtx), maxChars);
+        };
+        const sentData = hasAllRights ? data : safeData;
+        return remote.dispatchPush({
           deviceId: d.id,
-          title: safeTitle,
-          body: safeBody,
-          ...(safeData ? { data: safeData } : {}),
-        }).then((r) => r.sent, () => 0),
-      ),
+          title: shown(input.title, PUSH_TITLE_CHARS),
+          body: shown(input.body, PUSH_BODY_CHARS),
+          ...(sentData ? { data: sentData } : {}),
+        }).then((r) => r.sent, () => 0);
+      }),
     );
     return sent.reduce((sum, n) => sum + n, 0);
   };
@@ -329,7 +343,7 @@ export function createDaemonChannelBridge(deps: {
     const push = (body: string): void => {
       dispatchScopedPush({
         title: `CI failed: ${repo}@${target.ref}`,
-        body: firstChars(body, 180),
+        body,
         requiredAnyScopes: ['admin', 'session:read'],
       });
     };
@@ -1087,7 +1101,7 @@ export function createDaemonChannelBridge(deps: {
     return new Promise<string>((resolveReply, rejectReply) => {
       let settled = false;
       const cleanup = (): void => {
-        clearTimeout(timer);
+        hangWatch.cancel();
         unsub();
         daemonShutdownAbort.signal.removeEventListener('abort', onShutdown);
       };
@@ -1103,17 +1117,23 @@ export function createDaemonChannelBridge(deps: {
         safeCancelTurn();
         rejectReply(new Error('Daemon shutting down'));
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        safeCancelTurn();
-        rejectReply(new Error('Home Assistant turn timed out'));
-      }, 60_000);
-      unrefTimer(timer);
+      const hangWatch = watchForHang({
+        sessionId: sess.id,
+        getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
+        isTurnRunning: (id) => engine.isTurnRunning(id),
+        isPaused: (id) => engine.isCutOffByPause(id),
+        onHang: () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          safeCancelTurn();
+          rejectReply(new Error(`The answer was ${TURN_HUNG}`));
+        },
+      });
       daemonShutdownAbort.signal.addEventListener('abort', onShutdown, { once: true });
       const unsub = sink.subscribe((envelope) => {
         if (settled) return;
+        hangWatch.onEnvelope(envelope);
         if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
         if (envelope.event.type === 'turn.completed') {
           settled = true;
@@ -1296,13 +1316,9 @@ export function createDaemonChannelBridge(deps: {
             requiredAnyScopes: ['admin'],
           });
         } else if (ev.type === 'turn.failed') {
-          const exportCtx = buildDefaultExportRedactionContext({
-            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-          });
-          const safeError = redactExportText(ev.error.trim(), exportCtx).trim();
           dispatchScopedPush({
             title: 'GoodVibes turn failed',
-            body: firstChars(safeError, 140) || 'Turn failed',
+            body: ev.error.trim() || 'Turn failed',
             data: {
               kind: 'failure',
               sessionId: ev.sessionId,
@@ -1317,13 +1333,9 @@ export function createDaemonChannelBridge(deps: {
 
   const announceFinished: DaemonChannelBridge['announceFinished'] = ({ sessionId, turnId, content }) => {
     if (!live.remoteAccessService) return;
-    const exportCtx = buildDefaultExportRedactionContext({
-      profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-    });
-    const safeContent = redactExportText(content, exportCtx).trim();
     dispatchScopedPush({
       title: 'GoodVibes turn completed',
-      body: firstChars(safeContent, 140) || 'Completed',
+      body: content.trim() || 'Completed',
       data: { kind: 'completion', sessionId, turnId },
       requiredAnyScopes: ['admin', 'session:read'],
     });

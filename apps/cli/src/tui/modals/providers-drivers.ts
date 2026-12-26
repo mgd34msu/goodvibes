@@ -692,7 +692,7 @@ export function buildProvidersModal(input: {
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, 'Search providers',`${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
+  searchRow(frame, frame.top, input.query, 'Search providers', `${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
   if (frame.top + 2 <= frame.bottom) {
     drawTabs(
       frame.canvas,

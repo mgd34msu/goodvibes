@@ -1,6 +1,7 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pace, removeUnfinishedFiles, WrittenFolders } from '@goodvibes/sandbox';
+import { draftsLeftBehind } from './unsent-drafts.ts';
 
 /** Where the terminal app, the commands and the threads of the service write, none of which note anything. */
 const WRITTEN_BY_OTHERS = [
@@ -34,5 +35,14 @@ export async function clearUnfinishedWrites(dataDir: string, written: WrittenFol
   }
   // The files themselves have the names that others gave them
   for (const name of names) await clear(join(opened, name), 'project');
+  for (const folder of draftsLeftBehind(dataDir)) {
+    await clear(folder, 'own');
+    try {
+      // The app ended before the first text in it was whole.
+      rmdirSync(folder);
+    } catch {
+      // It holds a text.
+    }
+  }
   await written.clear();
 }

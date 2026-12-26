@@ -25,6 +25,7 @@ import {
   openFolder,
   openInPlace,
   openOrMakeFolder,
+  OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readPieces,
@@ -33,9 +34,11 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  startExpendable,
   startIn,
   temporaryPath,
   TO_READ,
+  watchMemory,
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
@@ -1643,7 +1646,7 @@ export function createBuiltinCoreTools(options?: {
           output: rendered,
           error: res.timedOut
             ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
-            : `Exited with code ${res.exitCode}${netHint}`,
+            : `Exited with code ${res.exitCode}${res.outOfMemory ? `. ${OUT_OF_MEMORY}` : ''}${netHint}`,
           summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
         };
       }
@@ -1851,7 +1854,7 @@ export function createBuiltinCoreTools(options?: {
         const body = await readBoundedTextStream(resp, 256 * 1024);
         const parsedRes = parseSearchJson<{ data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> }>('Firecrawl Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
+        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${firstChars(r.description ?? r.markdown ?? '', 400)}`);
         return saveCache('api.firecrawl.dev', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
@@ -2209,6 +2212,7 @@ export function createBuiltinCoreTools(options?: {
       let release: (() => readonly string[]) | undefined;
       let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
+      let hasRunOut: ReturnType<typeof watchMemory>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
@@ -2228,14 +2232,15 @@ export function createBuiltinCoreTools(options?: {
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
         const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
         hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
-        proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
+        hasRunOut = watchMemory();
+        proc = startIn(safeCwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: commandEnv,
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
           detached: true,
-        }));
+        })));
       } catch (err) {
         release?.();
         void hearPushes?.();
@@ -2280,7 +2285,7 @@ export function createBuiltinCoreTools(options?: {
           streamAbort.abort();
         }, 250);
         unrefTimer(drainGraceTimer);
-        const newFileNotes = release?.() ?? [];
+        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
         if (tell) {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
           void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
@@ -2290,7 +2295,10 @@ export function createBuiltinCoreTools(options?: {
         } finally {
           clearTimeout(drainGraceTimer);
         }
-        if (newFileNotes.length > 0) void output.add(Buffer.from(`${newFileNotes.join('\n')}\n`));
+        if (notes.length > 0) {
+          const said = output.text();
+          void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
+        }
         await output.finish();
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
@@ -2332,7 +2340,7 @@ export function createBuiltinCoreTools(options?: {
       prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
       driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
       model: z.string().optional().describe('Optional model override for the child subagent'),
-      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional target cluster node ID for remote execution'),
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
       requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
       fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),

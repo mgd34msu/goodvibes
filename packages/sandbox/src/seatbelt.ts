@@ -4,6 +4,7 @@ import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
@@ -19,7 +20,6 @@ import {
   normalizePathForCompare,
   resolveRealOrParent,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import type { KnownWorktree } from './worktree-check.ts';
@@ -172,7 +172,7 @@ export function buildSeatbeltProfile(
   const relocatedEnvTargets = collectRelocatedSensitiveEnvPaths(realHome || homeDir).map((e) => e.path);
   const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
   const nonProductDeniedTargets = [
-    ...homeRoots.flatMap((h) => SEATBELT_DENIED_HOME_SUBPATHS.filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
+    ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
     ...relocatedEnvTargets,
   ];
   const writeOnlyDeniedTargets = [

@@ -4,11 +4,12 @@
  */
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { constants, createReadStream, lstatSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { constants, copyFileSync, createReadStream, linkSync, lstatSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
 import {
-  assertNotSymlinkOrDir, ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivatePartsAside, writePrivateTextAtomic,
+  assertNotSymlinkOrDir, ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAside, writePrivateTextAtomic,
 } from './private-state-file.ts';
 import { countLineBreaks } from './tui/composer.ts';
 import type { PickerItem } from './tui/palette.ts';
@@ -23,7 +24,7 @@ const FILE_NAME = /^\d+-[0-9a-f]+\.txt$/;
 const MAX_LISTED_CHARS = 2_000;
 /** As much as Ctrl+R shows. */
 const BEGIN_CHARS = 1_000;
-/** Read or written at once, while keys are typed. */
+/** Read at once, while keys are typed. */
 const ASIDE_BYTES = 1024 * 1024;
 /** A character of the text takes at most this many bytes in a file. */
 const MAX_CHAR_BYTES = 3;
@@ -36,7 +37,7 @@ export class LongPrompt {
   constructor(private readonly path: string, readonly begin: string, readonly lines: number) {}
 
   static of(path: string, text: string, lines = countLineBreaks(text) + 1): LongPrompt {
-    return new LongPrompt(path, text.slice(0, BEGIN_CHARS), lines);
+    return new LongPrompt(path, firstChars(text, BEGIN_CHARS), lines);
   }
 
   /** Whether it is certain, without reading it, that it has more characters. */
@@ -61,6 +62,19 @@ export class LongPrompt {
     } catch {
       return this.begin.toLowerCase();
     }
+  }
+
+  /** Puts its text also at `path`, where it stays when the history lets go of it. Whether that is so. */
+  keepAt(path: string): boolean {
+    if (!lstatSync(this.path, { throwIfNoEntry: false })?.isFile()) return false;
+    rmSync(path, { force: true });
+    try {
+      linkSync(this.path, path);
+    } catch {
+      // Not every disk can give a file a second name.
+      copyFileSync(this.path, path, constants.COPYFILE_FICLONE);
+    }
+    return true;
   }
 
   delete(): void {
@@ -155,20 +169,9 @@ interface TypedPrompt {
 const isLong = ({ text }: TypedPrompt): boolean => text.length > MAX_LISTED_CHARS;
 const newFile = (dataDir: string): string => join(dataDir, LONG_PROMPTS, `${Date.now()}-${randomBytes(6).toString('hex')}.txt`);
 
-/** Writes a long prompt while other work goes on: on a busy disk one of 20 MB would hold up the window for 0.2 s. */
 async function writeAside(dataDir: string, text: string): Promise<TextAside> {
   let lines = 1;
-  const parts = function* (): Generator<string> {
-    for (let from = 0, to = 0; from < text.length; from = to) {
-      to = from + ASIDE_BYTES;
-      // A character of two halves stays whole.
-      if (/[\ud800-\udbff]/.test(text.charAt(to - 1))) to += 1;
-      const part = text.slice(from, to);
-      lines += countLineBreaks(part);
-      yield part;
-    }
-  };
-  const path = await writePrivatePartsAside(newFile(dataDir), parts(), LABEL);
+  const path = await writePrivateTextAside(newFile(dataDir), text, LABEL, (part) => { lines += countLineBreaks(part); });
   return { path, lines };
 }
 
@@ -178,7 +181,10 @@ function save(dataDir: string, typed: readonly TypedPrompt[], isLastTry: boolean
   ensurePrivateStateDir(dataDir, LABEL);
   assertNotSymlinkOrDir(list, LABEL);
   return inTurn(dataDir, isLastTry, () => {
-    const prompts = [...typed, ...promptsIn(dataDir).map((prompt) => typeof prompt === 'string' ? { text: prompt } : prompt)];
+    const prompts: (TypedPrompt | LongPrompt)[] = [
+      ...typed,
+      ...promptsIn(dataDir).map((prompt) => typeof prompt === 'string' ? { text: prompt } : prompt),
+    ];
     const written: LongPrompt[] = [];
     try {
       const stored = prompts.slice(0, MAX_HISTORY_ENTRIES).map((prompt) => {

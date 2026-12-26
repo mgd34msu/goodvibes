@@ -23,8 +23,17 @@ const FOLDERS = 2n ** 32n;
 /** Programs that let someone in over SSH. What runs below them may have come from a command that connects to this computer itself. */
 const SSH_SERVICES = /^(?:sshd|sshd-session|sshd-auth|dropbear)$/;
 
-/** Set while everything that is started carries the mark. `around` is the mark that this process was itself started with. */
-let marking: { readonly around: bigint | null } | null = null;
+/** Everything that is started carries the mark. `around` is the mark that this process was itself started with. */
+export interface Marking {
+  readonly around: bigint | null;
+}
+
+let marking: Marking | null = null;
+
+/** `null` while what is started carries no mark. */
+export function currentMarking(): Marking | null {
+  return marking;
+}
 
 /** The limit that a process and all below it can't raise. `null` when there is none, `undefined` when it can't be read. */
 function lockLimit(pid: number): bigint | null | undefined {
@@ -91,15 +100,21 @@ function linuxProcess(pid: number): ProcessFacts | null {
   }
 }
 
-/** Connections found to be held by someone else. An open page that isn't signed in asks every few seconds over the same one. */
-const refused = new Set<string>();
-const MOST_REFUSED = 64;
+/** One of `of` parts of all processes. Several threads together go through all of them in a fraction of the time. */
+export interface Part {
+  readonly at: number;
+  readonly of: number;
+}
 
-/** Every process of this user that has one of the sockets open. What it can't look into doesn't count. */
-function linuxHolders(inodes: ReadonlySet<string>): number[] {
-  const holders: number[] = [];
-  for (const pid of readdirSync('/proc')) {
-    if (!/^\d+$/.test(pid)) continue;
+/**
+ * For each of the sockets every process of this user that has it open, and how many processes there are. What it can't look into
+ * doesn't count. The part goes by the number of the process, so that each belongs to one, whichever moment a thread lists them.
+ */
+function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holders: ReadonlyMap<string, ReadonlySet<number>>; readonly processes: number } {
+  const holders = new Map([...inodes].map((inode) => [inode, new Set<number>()]));
+  const pids = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+  for (const pid of holders.size === 0 ? [] : pids) {
+    if (Number(pid) % part.of !== part.at) continue;
     let files: string[];
     try {
       files = readdirSync(`/proc/${pid}/fd`);
@@ -113,13 +128,10 @@ function linuxHolders(inodes: ReadonlySet<string>): number[] {
       } catch {
         continue;
       }
-      if (target.startsWith('socket:[') && inodes.has(target.slice(8, -1))) {
-        holders.push(Number(pid));
-        break;
-      }
+      if (target.startsWith('socket:[')) holders.get(target.slice(8, -1))?.add(Number(pid));
     }
   }
-  return holders;
+  return { holders, processes: pids.length };
 }
 
 /** Whether a login over SSH started it, even when its parents have ended: it stays in the group of the login or of the SSH service. */
@@ -147,16 +159,33 @@ function withParents(pid: number, about: ProcessLookup): Map<number, ProcessFact
   return line;
 }
 
-export interface HolderOptions {
+export interface HeldConnection {
+  /** What the system shows of the other end. */
+  readonly sockets: readonly LoopbackTcpSocketRecord[];
   /** The first process of every terminal that the user has open in GoodVibes. */
   readonly terminals: readonly number[];
+}
+
+/** Who holds the other end of a connection: only programs of the user, also or only others, or nobody that could be found. */
+export type Holder = 'users' | 'others' | 'none';
+
+export interface HolderOptions {
+  readonly marking: Marking | null;
+  /** The processes to go through, if not all. */
+  readonly part?: Part | undefined;
   /** The process of the service. */
   readonly service?: number | undefined;
   /** Stands in for macOS in tests. */
   readonly darwinProcess?: ProcessLookup | undefined;
 }
 
-function isUsersOnLinux(pid: number, line: ReadonlyMap<number, ProcessFacts>, isInTerminal: boolean, service: number): boolean {
+function isUsersOnLinux(
+  pid: number,
+  line: ReadonlyMap<number, ProcessFacts>,
+  isInTerminal: boolean,
+  service: number,
+  marking: Marking | null,
+): boolean {
   const limit = lockLimit(pid);
   if (!marking || limit === undefined) return false;
   if (isInTerminal) return limit === lockLimit(service);
@@ -176,27 +205,31 @@ function isUsersOnDarwin(line: ReadonlyMap<number, ProcessFacts>, isInTerminal: 
 }
 
 /**
- * Whether only programs of the user hold the other end of a connection: not the service, nothing it has started, and nothing that
- * came in over SSH. When no holder can be found, the answer is no.
+ * For each connection who holds its other end. Programs of the user are not the service, nothing it has started, and nothing that
+ * came in over SSH. It goes through the processes once, however many connections there are. Linux: also how many processes there are.
  */
-export function isHeldByUser(sockets: readonly LoopbackTcpSocketRecord[], options: HolderOptions): boolean {
+export function holdersOf(connections: readonly HeldConnection[], options: HolderOptions): { readonly holders: Holder[]; readonly processes: number } {
   const service = options.service ?? process.pid;
   const isDarwin = options.darwinProcess !== undefined || process.platform === 'darwin';
   const about = isDarwin ? options.darwinProcess ?? darwinProcess : linuxProcess;
-  const isUsers = (pid: number): boolean => {
+  const isUsers = (pid: number, terminals: readonly number[]): boolean => {
     if (pid === service) return false;
     const line = withParents(pid, about);
     if (line.size === 0) return false;
-    const isInTerminal = [...line].some(([at, { session }]) => options.terminals.includes(at) || options.terminals.includes(session));
-    return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, line, isInTerminal, service);
+    const isInTerminal = [...line].some(([at, { session }]) => terminals.includes(at) || terminals.includes(session));
+    return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, line, isInTerminal, service, options.marking);
   };
-  const areUsers = (holders: readonly number[]): boolean => holders.length > 0 && holders.every(isUsers);
-  if (isDarwin) return areUsers([...new Set(sockets.flatMap(({ ownerPid }) => ownerPid ?? []))]);
-  const inodes = new Set(sockets.flatMap(({ inode }) => inode ?? []));
-  const connection = [...inodes].join(' ');
-  if (refused.has(connection)) return false;
-  if (areUsers(linuxHolders(inodes))) return true;
-  if (refused.size >= MOST_REFUSED) refused.clear();
-  refused.add(connection);
-  return false;
+  const whose = (pids: ReadonlySet<number>, terminals: readonly number[]): Holder => {
+    if (pids.size === 0) return 'none';
+    return [...pids].every((pid) => isUsers(pid, terminals)) ? 'users' : 'others';
+  };
+  if (isDarwin) {
+    return { holders: connections.map(({ sockets, terminals }) => whose(new Set(sockets.flatMap(({ ownerPid }) => ownerPid ?? [])), terminals)), processes: 0 };
+  }
+  const asked = connections.map(({ sockets, terminals }) => ({ inodes: sockets.flatMap(({ inode }) => inode ?? []), terminals }));
+  const { holders, processes } = linuxHolders(new Set(asked.flatMap(({ inodes }) => inodes)), options.part ?? { at: 0, of: 1 });
+  return {
+    holders: asked.map(({ inodes, terminals }) => whose(new Set(inodes.flatMap((inode) => [...holders.get(inode) ?? []])), terminals)),
+    processes,
+  };
 }

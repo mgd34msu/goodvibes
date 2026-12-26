@@ -109,7 +109,7 @@ GoodVibes can generate and manage a user-level background service (`systemd --us
 goodvibes service print      # Inspect the generated service unit/plist
 goodvibes service install    # Install the user service
 goodvibes service start      # Start the background daemon
-goodvibes service status     # Check daemon reachability and service status
+goodvibes service status     # Which GoodVibes runs, and what systemd or launchd says of the service
 goodvibes service check      # Verify installed unit/plist health
 goodvibes service restart    # Restart the service
 goodvibes service refresh    # Once the running replies are finished, restart GoodVibes with the installed version
@@ -117,9 +117,15 @@ goodvibes service stop       # Stop the service
 goodvibes service uninstall  # Remove the user service
 ```
 
+On Linux the unit is written to the folder your systemd reads: `~/.config/systemd/user`, or `systemd/user` in your `XDG_CONFIG_HOME`. If there is one already, `install` changes only the program, the data folder when you name one with `GOODVIBES_HOME`, and the lines GoodVibes needs. What you have written into it stays, and `install` names it. The same holds for the plist on macOS.
+
+A data folder has one GoodVibes at a time, and a command or the desktop app may have started one before the service. `install` and `start` then have the service take over: they wait until the running replies are finished, end the other one and start the service. When GoodVibes runs in an open terminal window, the service starts as soon as you close that window. `stop` and `restart` reach whichever GoodVibes runs for the data folder, and don't wait for running replies. `status` says which one runs, and ends with 0 when one does and with 3 otherwise.
+
 Before it ends, GoodVibes stores everything and ends the commands, shells and servers it has started. One that still works then, like a database that writes what it has in memory, gets up to 90 seconds for it. One that does nothing for 5 seconds is ended by force. A program that hangs in the system, for example on a network folder that doesn't answer, can't be ended: it is left behind and does not keep the service from stopping or starting again. `stop`, `restart` and `refresh` say what they wait for when it takes longer than a moment. After a crash the same happens before systemd starts GoodVibes again.
 
-For this the systemd unit has the line `TimeoutStopSec=infinity`, and the lines `KillMode=process` and `ExecStopPost=`, which leave the ending to GoodVibes also after a crash. A unit that lacks them, from an earlier version or written by hand, gets them at the next start. If you have set `TimeoutStopSec=` or `KillMode=` yourself, yours stays, and with your own `KillMode=process` the programs GoodVibes has started go on without it.
+When a command of the agent needs more memory than there is, Linux ends that command and not GoodVibes, and the agent is told why it ended.
+
+For this the systemd unit has the lines `TimeoutStopSec=infinity` and `OOMPolicy=continue`, and the lines `KillMode=process` and `ExecStopPost=`, which leave the ending to GoodVibes also after a crash. A unit that lacks them, from an earlier version or written by hand, gets them at the next start. If you have set `TimeoutStopSec=`, `OOMPolicy=` or `KillMode=` yourself, yours stays, and with your own `KillMode=process` the programs GoodVibes has started go on without it. If you put an older version of GoodVibes back by hand, the line `ExecStopPost=` also ends what that one leaves behind.
 
 ---
 
@@ -178,10 +184,22 @@ goodvibes doctor --strict
 
 ## Uninstalling
 
-Stop GoodVibes and remove its commands, its programs and the background service, without touching your v3 or v4 user data:
+For a release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/uninstall.sh | bash
+```
+
+For a Git checkout, in its folder:
 
 ```sh
 ./scripts/uninstall.sh
 ```
 
-To also remove v4 state, delete `~/.goodvibes/v4/` (or your custom `$GOODVIBES_HOME`) after exporting any sessions or backups you want to keep, and `~/.cache/goodvibes/files`, where the copies of attached files are that commands and programs work on.
+This ends GoodVibes, waits until it has stored everything, and then removes its commands, its programs and the background service. Your data stays, and so does the folder of the checkout. Run it in a terminal of your system, not in one inside GoodVibes.
+
+To delete your data as well, export the sessions and backups you want to keep, and add `--purge-state` (`| bash -s -- --purge-state` for a release). This deletes `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`) and the copies of attached files in `~/.cache/goodvibes/files`. `~/.goodvibes/v3/` always stays.
+
+The uninstaller finds the folders that you chose when you installed GoodVibes by its commands and its background service. If it doesn't, name them with `--bin-dir <folder of the commands>` and `--install-dir <folder of the programs>`.
+
+The desktop app is removed the way it was installed: with your package manager, or by deleting its file. The GoodVibes it has started runs on after the app is closed. While it runs, the uninstaller names it and doesn't delete your data.

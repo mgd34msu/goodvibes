@@ -10,6 +10,7 @@ import {
   unofferedApprovalText,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   type ApprovalQuestion,
   type ApprovalRecord,
@@ -113,6 +114,7 @@ import {
   isLightTuiTheme,
   type TuiThemePalette,
 } from '../tui/themes.ts';
+import type { OpenedWindow } from '../tui/tui-state.ts';
 import { expandAtFileMentions } from '../tui-helpers.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
@@ -188,6 +190,8 @@ export interface InlineReplSessionInput {
   readonly startNote?: string | undefined;
   /** What was typed before the chat was open. */
   readonly typedAhead?: string | undefined;
+  /** Told what the window can do as long as nobody uses it. */
+  readonly onOpen?: ((window: OpenedWindow) => void) | undefined;
 }
 
 export async function runInlineReplSession(input: InlineReplSessionInput): Promise<number> {
@@ -1156,6 +1160,27 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       });
     };
 
+    /** Clears host-scoped prompts and streaming/tool state without sending Host A's prompt cancels to Host B. */
+    const enterHost = async (nextSid: string | undefined): Promise<void> => {
+      pendingPluginPrompts.length = 0;
+      approvalShownAtById.clear();
+      state.activeModeOverride = undefined;
+      state.activeAutonomyLevel = undefined;
+      streamedRawTurn = false;
+      inlineTurnActive = false;
+      pendingInlineUsage = null;
+      activeTools.clear();
+      inlineDeltaDedup.reset();
+      mdStream.reset();
+      followCommits();
+      if (nextSid) {
+        buildCmdContext().setSessionId(nextSid);
+      } else {
+        renderWaitingRequests();
+      }
+      await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
+    };
+
     const buildCmdContext = (): SlashCommandContext => ({
       client: activeClient,
       sessionId: state.activeSessionId,
@@ -1227,26 +1252,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
       },
       listHosts: () => hostController.refreshFromClusterRoutes(),
-      switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
-        // Clear host-scoped prompts and streaming/tool state without sending Host A's prompt cancels to Host B.
-        pendingPluginPrompts.length = 0;
-        approvalShownAtById.clear();
-        state.activeModeOverride = undefined;
-        state.activeAutonomyLevel = undefined;
-        streamedRawTurn = false;
-        inlineTurnActive = false;
-        pendingInlineUsage = null;
-        activeTools.clear();
-        inlineDeltaDedup.reset();
-        mdStream.reset();
-        followCommits();
-        if (nextSid) {
-          buildCmdContext().setSessionId(nextSid);
-        } else {
-          renderWaitingRequests();
-        }
-        await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
-      }),
+      switchHost: (target) => switchInteractiveHost(target, enterHost),
       clearScreen: () => {
         inlineViewport.clearInline();
         if (!inlineAccessible) out('\x1b[2J\x1b[H');
@@ -2102,6 +2108,33 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     });
     safePrompt();
+    if (input.onOpen) {
+      let isUsed = Boolean(parsed.prompt?.trim());
+      const typed: NodeJS.ReadableStream = options.stdin ?? process.stdin;
+      typed.once('data', () => { isUsed = true; });
+      input.onOpen({
+        // The terminal itself has the line of `--accessible` until it is sent, so nobody knows here whether there is one.
+        isUsed: () => isUsed || inlineAccessible || rlClosed,
+        say: (text) => {
+          if (rlClosed) return;
+          writeInline(`${text}\n`);
+          safePrompt();
+        },
+        // That has been sent before this mode asks for a line.
+        sendPrompt: () => {},
+        enter: (go) => {
+          const { host: { host }, id, modeOverride, autonomyLevel, said } = go();
+          void enterHost(id);
+          state.activeModeOverride = modeOverride;
+          state.activeAutonomyLevel = autonomyLevel;
+          void activeClient.loadSessionDetail(id).catch(() => {});
+          writeInline(`Now on ${sanitizeDisplayText(host.label)} (${formatRouteTierBadge(host.routeTier)})\n${said && `${said}\n`}`);
+          printStatus();
+          safePrompt();
+        },
+        howToChoose: 'Choose it with /hosts.',
+      });
+    }
   });
   return 0;
 }

@@ -2,8 +2,9 @@
  * The service as launchd of macOS runs it. `launchctl load` and `unload` report success whatever happened, and nothing
  * says that `unload` waits for the end of the service. So what is loaded, and which process runs, tells whether it worked.
  */
+import { existsSync, readFileSync } from 'node:fs';
 import { runCommand } from '@goodvibes/driver-core';
-import { LAUNCHD_LABEL } from '../../daemon/src/service-entry.ts';
+import { LAUNCHD_LABEL, usualDataDir, type KeptService } from '../../daemon/src/service-entry.ts';
 import { isSpawnedPidAlive } from './cli-daemon-bootstrap.ts';
 
 const LOOK_MS = 100;
@@ -20,6 +21,18 @@ export async function launchdJob(): Promise<{ readonly pid?: number } | undefine
   if (exitCode !== 0) return undefined;
   const pid = /"PID" = (\d+);/.exec(words)?.[1];
   return pid === undefined ? {} : { pid: Number(pid) };
+}
+
+const XML_NAMES: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+export async function serviceOfLaunchd(entry: string): Promise<KeptService> {
+  const isInstalled = existsSync(entry);
+  const stated = isInstalled ? /<key>GOODVIBES_HOME<\/key>\s*<string>([^<]*)<\/string>/.exec(readFileSync(entry, 'utf8'))?.[1] : undefined;
+  return {
+    isInstalled,
+    ...await launchdJob(),
+    dataDir: stated?.replace(/&(amp|lt|gt|quot|apos);/g, (_all, name: string) => XML_NAMES[name] ?? '') ?? usualDataDir(),
+  };
 }
 
 /** Starts the service, now and at every login. Throws with what launchd says. */

@@ -1,9 +1,12 @@
 /** A command on a registered SSH host, started with `/ssh exec` or `goodvibes ssh exec`. */
-import { followSshRun, sshOutputMissing, startSshCommand, stopSshCommand, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { SshRun } from '@goodvibes/contracts/ssh-runs';
+import { followSshRun, sshOutputMissing, startSshCommand, stopSshCommand, trustSshKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { sshHostKeyHelp, type SshRun } from '@goodvibes/contracts/ssh-runs';
 import { RemoteCommandError } from './ssh-commands.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { PieceText, type CommandStarter } from './typed-command.ts';
+
+/** What can be done about the key of a host. */
+const UNDER_SSH_HOSTS = 'You can do something about that in the app under SSH Hosts, which /ssh opens in the terminal app.';
 
 type OnPiece = (piece: Uint8Array, stream: 0 | 1) => Promise<void> | void;
 
@@ -28,8 +31,8 @@ async function runToEnd(client: GoodVibesClient, hostId: string, command: string
 
 /** For `/ssh exec`, which shows it like a command typed with `!`. */
 export const onSshHost = (client: GoodVibesClient, hostId: string, command: string): CommandStarter => async (onPiece, signal) => {
-  const { exitCode, ending = 'Ended.', mayStillRun } = await runToEnd(client, hostId, command, onPiece, signal);
-  if (exitCode === undefined) throw new RemoteCommandError(ending, mayStillRun ? undefined : true);
+  const { exitCode, ending = 'Ended.', mayStillRun, hostKey } = await runToEnd(client, hostId, command, onPiece, signal);
+  if (exitCode === undefined) throw new RemoteCommandError(`${ending}${hostKey ? ` ${UNDER_SSH_HOSTS}` : ''}`, mayStillRun ? undefined : true);
   return { exitCode, ending };
 };
 
@@ -39,8 +42,7 @@ const written = (to: NodeJS.WriteStream, what: string | Uint8Array): Promise<Nod
 
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
-/** For `goodvibes ssh exec`. The first Ctrl+C ends the command, the second one doesn't wait for that. */
-export async function runSshHostCommand({ client, hostId, command, isJson, streams, out, errOut }: {
+interface HostCommand {
   readonly client: GoodVibesClient;
   readonly hostId: string;
   readonly command: string;
@@ -50,7 +52,29 @@ export async function runSshHostCommand({ client, hostId, command, isJson, strea
   readonly streams?: readonly [NodeJS.WriteStream, NodeJS.WriteStream] | undefined;
   readonly out: (text: string) => void;
   readonly errOut: (text: string) => void;
+}
+
+/** For `goodvibes ssh exec`. When the host shows a key that nobody has trusted, a person in a terminal is asked. */
+export async function runSshHostCommand({ confirm, ...what }: HostCommand & {
+  /** Missing when there is nobody to ask. */
+  readonly confirm?: ((question: string) => Promise<boolean>) | undefined;
 }): Promise<number> {
+  const { code, run } = await runOnce(what);
+  if (!run?.hostKey || what.isJson) return code;
+  const { hostKey, host } = run;
+  what.errOut(`${sshHostKeyHelp(host, hostKey)}\n`);
+  if (hostKey.known.length > 0 || !confirm) {
+    what.errOut(`${UNDER_SSH_HOSTS}${hostKey.known.length > 0 ? '' : ' Or run this command in a terminal, which asks.'}\n`);
+    return code;
+  }
+  if (!await confirm(`Trust this key of ${host} and run the command?`)) return code;
+  await trustSshKey(what.client, what.hostId, hostKey);
+  await what.client.call('ssh.forget', { runId: run.id });
+  return (await runOnce(what)).code;
+}
+
+/** The first Ctrl+C ends the command, the second one doesn't wait for that. */
+async function runOnce({ client, hostId, command, isJson, streams, out, errOut }: HostCommand): Promise<{ readonly code: number; readonly run?: SshRun }> {
   const collected: [Uint8Array[], Uint8Array[]] = [[], []];
   const texts = [new PieceText(stripAllAnsi), new PieceText(stripAllAnsi)] as const;
   let isInLine = false;
@@ -85,16 +109,16 @@ export async function runSshHostCommand({ client, hostId, command, isJson, strea
     if (!run) {
       ran.catch(() => {});
       errOut('\nLeft before it was known whether the command has ended.\n');
-      return 130;
+      return { code: 130 };
     }
-    const { id: runId, exitCode, ending = 'Ended.', bytes, kept } = run;
+    const { id: runId, exitCode, ending = 'Ended.', bytes, kept, hostKey } = run;
     if (isJson) {
       const [stdout, stderr] = collected.map((pieces) => Buffer.concat(pieces).toString('utf8'));
-      out(`${JSON.stringify({ hostId, runId, exitCode: exitCode ?? 255, stdout, stderr, ending, timedOut: false, truncated: kept < bytes }, null, 2)}\n`);
+      out(`${JSON.stringify({ hostId, runId, exitCode: exitCode ?? 255, stdout, stderr, ending, timedOut: false, truncated: kept < bytes, hostKey }, null, 2)}\n`);
     } else if (exitCode !== 0 && isRead) {
       errOut(`${isInLine ? '\n' : ''}${ending}\n`);
     }
-    return stopper.signal.aborted ? 130 : exitCode === 0 ? 0 : 1;
+    return { code: stopper.signal.aborted ? 130 : exitCode === 0 ? 0 : 1, run };
   } finally {
     for (const name of SIGNALS) process.off(name, onSignal);
   }

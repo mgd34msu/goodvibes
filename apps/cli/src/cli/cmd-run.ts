@@ -74,11 +74,21 @@ export type SessionPrepOrRunResult =
       readonly kind: 'interactive';
       readonly project: StartedIn;
       readonly session: SessionRecord;
+      /** The chat was made for this start. */
+      readonly isNewChat: boolean;
       readonly activeAutonomyLevel: AutonomyLevel | undefined;
       readonly activeModeOverride: PermissionMode | undefined;
       /** Something to say about this start once the chat is open. */
       readonly startNote?: string | undefined;
     };
+
+/** Whether the chat opens over the whole terminal, and not line by line. */
+export function opensFullScreen({ options, parsed }: { readonly options: CliRunOptions; readonly parsed: ParsedCliArgs }): boolean {
+  return (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY))
+    && !parsed.noAltScreen
+    && process.env['TERM'] !== 'dumb'
+    && !options.stdout;
+}
 
 const setsYolo = (override: { readonly key: string; readonly value: unknown }): boolean =>
   ['autonomy.level', 'permissions.mode'].includes(override.key.toLowerCase()) && override.value === 'yolo';
@@ -99,6 +109,8 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   readonly intakePrep: HeadlessIntakePrepContinue;
   /** What was typed since the program started. */
   readonly typedAhead?: TypedAhead | undefined;
+  /** The chat is on another computer. */
+  readonly host?: { readonly label: string; readonly isWindowOpen: boolean } | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<SessionPrepOrRunResult> {
@@ -112,6 +124,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     snapshot,
     lifecycle,
     intakePrep,
+    host,
     out,
     errOut,
   } = input;
@@ -128,7 +141,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   let isWithoutYolo = false;
   if (parsed.command !== 'run' && parsed.command !== 'acp') {
-    const answer = await askWorkspaceTrust({ options, parsed, cwd, client: activeClient, typedAhead: input.typedAhead, out });
+    const answer = await askWorkspaceTrust({ options, parsed, cwd, client: activeClient, typedAhead: input.typedAhead, host, out });
     if ('exitCode' in answer) return { kind: 'exit', exitCode: answer.exitCode };
     const wantsYolo = parsed.mode === 'yolo' || parsed.autonomy === 'yolo' || (parsed.configOverrides ?? []).some(setsYolo);
     if (wantsYolo && !parsed.trust && !parsed.sshTarget) {
@@ -250,7 +263,12 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       } else {
         return {
           kind: 'exit',
-          exitCode: emitUsageError(`Session not found: ${parsed.resumeSessionId}`, parsed.output, out, errOut),
+          exitCode: emitUsageError(
+            `Session not found: ${parsed.resumeSessionId}${host ? `. It is neither on this computer nor on “${sanitizeDisplayText(host.label)}”.` : ''}`,
+            parsed.output,
+            out,
+            errOut,
+          ),
         };
       }
     } else {
@@ -273,7 +291,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (!existingSessions[0]) {
       return {
         kind: 'exit',
-        exitCode: emitUsageError('No prior session exists to --continue', parsed.output, out, errOut),
+        exitCode: emitUsageError(`No prior session exists to --continue${host ? ` on “${sanitizeDisplayText(host.label)}”` : ''}`, parsed.output, out, errOut),
       };
     }
     if (parsed.sshTarget && existingSessions[0].driverId !== 'native') {
@@ -405,6 +423,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     kind: 'interactive',
     project,
     session,
+    isNewChat: !snapshot.sessions.some(({ id }) => id === session.id),
     activeAutonomyLevel,
     activeModeOverride,
     ...(isWithoutYolo && opensAt !== 'yolo' ? { startNote: withoutYoloText(opensAt) } : {}),

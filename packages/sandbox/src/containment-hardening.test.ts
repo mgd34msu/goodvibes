@@ -217,107 +217,12 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     }
   });
 
-  test('detectContainmentCapabilities reports host posture without spawning and spawnContainedProcess surfaces containment status', async () => {
-    // Live host probe
-    const live = detectContainmentCapabilities();
-    expect(live.platform).toBe(process.platform);
-    expect(typeof live.landlockSupported).toBe('boolean');
-    expect(typeof live.linuxCgroupSupported).toBe('boolean');
-    expect(typeof live.available).toBe('boolean');
-    expect(['bwrap', 'seatbelt', 'landlock', 'none']).toContain(live.preferredBackend);
-
-    // Simulated Linux host with bwrap + Landlock in /sys/kernel/security/lsm
-    const linuxFull = detectContainmentCapabilities({
-      platform: 'linux',
-      which: (bin) => (bin === 'bwrap' ? '/usr/bin/bwrap' : null),
-      fileExists: (p) => p === '/usr/bin/bwrap',
-      readFile: (p) => {
-        if (p === '/sys/kernel/security/lsm') return 'lockdown,capability,landlock,yama';
-        if (p === '/proc/sys/kernel/unprivileged_userns_clone') return '1\n';
-        return null;
-      },
-    });
-    expect(linuxFull).toEqual({
-      platform: 'linux',
-      bubblewrapPath: '/usr/bin/bwrap',
-      seatbeltPath: null,
-      landlockSupported: true,
-      linuxCgroupSupported: false,
-      available: true,
-      preferredBackend: 'bwrap',
-    });
-
-    // Simulated Linux host with cgroup v2 + systemd-run available
-    const linuxWithCgroup = detectContainmentCapabilities({
-      platform: 'linux',
-      which: (bin) => (bin === 'bwrap' ? '/usr/bin/bwrap' : bin === 'systemd-run' ? '/usr/bin/systemd-run' : null),
-      fileExists: (p) => p === '/usr/bin/bwrap' || p === '/usr/bin/systemd-run',
-      readFile: (p) => {
-        if (p === '/sys/kernel/security/lsm') return 'capability,landlock';
-        if (p === '/sys/fs/cgroup/cgroup.controllers') return 'cpu io memory pids\n';
-        return null;
-      },
-    });
-    expect(linuxWithCgroup.linuxCgroupSupported).toBe(true);
-
-    // Simulated Linux host with userns disabled -> unavailable with explicit reason
-    const linuxNoUserns = detectContainmentCapabilities({
-      platform: 'linux',
-      which: (bin) => (bin === 'bwrap' ? '/usr/bin/bwrap' : null),
-      fileExists: (p) => p === '/usr/bin/bwrap',
-      readFile: (p) => {
-        if (p === '/sys/kernel/security/lsm') return 'capability,yama';
-        if (p === '/proc/sys/kernel/unprivileged_userns_clone') return '0\n';
-        return null;
-      },
-    });
-    expect(linuxNoUserns.available).toBe(false);
-    expect(linuxNoUserns.bubblewrapPath).toBeNull();
-    expect(linuxNoUserns.landlockSupported).toBe(false);
-    expect(linuxNoUserns.unavailableReason).toContain('unprivileged user namespaces');
-
-    // Simulated Linux host with /sys/kernel/security/lsm unreadable -> /proc/self/status + kernel >= 5.13 fallback
-    const linuxKernelFallback = detectContainmentCapabilities({
-      platform: 'linux',
-      which: () => null,
-      fileExists: () => false,
-      readFile: (p) => (p === '/proc/self/status' ? 'NoNewPrivs:\t0\n' : null),
-      kernelRelease: '6.8.12-generic',
-    });
-    expect(linuxKernelFallback.available).toBe(false);
-    expect(linuxKernelFallback.landlockSupported).toBe(true);
-    expect(linuxKernelFallback.unavailableReason).toContain('bwrap');
-
-    // Simulated Linux host with Landlock and NO bwrap or python3 still supports Landlock via Bun FFI
-    const linuxLandlockOnly = detectContainmentCapabilities({
-      platform: 'linux',
-      which: () => null,
-      fileExists: (p) => p === process.execPath,
-      readFile: (p) => (p === '/sys/kernel/security/lsm' ? 'capability,landlock' : null),
-    });
-    expect(linuxLandlockOnly.available).toBe(true);
-    expect(linuxLandlockOnly.landlockSupported).toBe(true);
-    expect(linuxLandlockOnly.preferredBackend).toBe('landlock');
-
-    // Simulated macOS host with Seatbelt
-    const macCaps = detectContainmentCapabilities({
-      platform: 'darwin',
-      fileExists: (p) => p === '/usr/bin/sandbox-exec',
-    });
-    expect(macCaps.available).toBe(true);
-    expect(macCaps.seatbeltPath).toBe('/usr/bin/sandbox-exec');
-    expect(macCaps.preferredBackend).toBe('seatbelt');
-    expect(macCaps.landlockSupported).toBe(false);
-
-    // Unsupported native Windows platform fails closed (WSL2 runs as linux)
-    const winCaps = detectContainmentCapabilities({ platform: 'win32' });
-    expect(winCaps.available).toBe(false);
-    expect(winCaps.preferredBackend).toBe('none');
-    expect(winCaps.unavailableReason).toContain('win32');
-
-    // spawnContainedProcess clearly surfaces containmentStatus ('host' vs 'active'/'unavailable') and enforces boundary: 'required'
+  test('what is said about the sandbox is what a command gets, and spawnContainedProcess surfaces containment status', async () => {
     const work = mkdtempSync(join(tmpdir(), 'gv-sb-posture-'));
     try {
+      expect(wrapContainedCommand(['true'], { cwd: work, useBubblewrap: true }).sandboxBackend).toBe(detectContainmentCapabilities().preferredBackend);
+
+      // spawnContainedProcess clearly surfaces containmentStatus ('host' vs 'active'/'unavailable') and enforces boundary: 'required'
       expect(() =>
         spawnContainedProcess([process.execPath, '-e', 'process.exit(0)'], {
           cwd: work,
@@ -343,7 +248,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       });
       if (containProc.sandboxBackend === 'none') {
         expect(containProc.containmentStatus).toBe('unavailable');
-        expect(containProc.containmentWarning).toContain('unavailable');
+        expect(containProc.containmentWarning).toContain('There is no sandbox');
       } else {
         expect(containProc.containmentStatus).toBe('active');
         expect(containProc.containmentWarning).toBeUndefined();

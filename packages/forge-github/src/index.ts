@@ -29,12 +29,11 @@ import {
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
-  runGitAlsoOutsideSparse,
   spawnContainedProcess,
   type DnsLookupFn,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
-import { commitStaged } from '@goodvibes/vcs-git';
+import { commitStaged, leavesSubmodules, stageFiles } from '@goodvibes/vcs-git';
 import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
 
 export { ForgeGitHardeningError };
@@ -751,6 +750,7 @@ export class GitHubForgeService {
       ...(options?.pinnedCurloptResolves !== undefined
         ? { pinnedCurloptResolves: options.pinnedCurloptResolves }
         : {}),
+      ...(leavesSubmodules(args) ? { submodules: [] } : {}),
       onRepository: (found) => { repository = found; },
     });
     const filters = await planGitFilters({
@@ -853,15 +853,10 @@ export class GitHubForgeService {
     if (!message.trim()) {
       throw new Error('Commit message cannot be empty');
     }
-    if (stageAll) {
-      const add = await runGitAlsoOutsideSparse(['add', '-A', '--', '.'], () => discoverRepoLayout(safeCwd).gitDir, (args) => this.runHardenedGit(safeCwd, args));
-      if (add.exitCode !== 0) throw new Error(`git add failed: ${redactKnownValues(add.stderr, this.secretValues())}`);
-    }
+    const containment = { requireOsContainment: this.requireOsContainment, useBubblewrap: this.useBubblewrap };
     try {
-      const { sha } = await commitStaged(safeCwd, message, {
-        requireOsContainment: this.requireOsContainment,
-        useBubblewrap: this.useBubblewrap,
-      });
+      if (stageAll) await stageFiles(safeCwd, ['.'], containment);
+      const { sha } = await commitStaged(safeCwd, message, containment);
       return { sha };
     } catch (err) {
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), this.secretValues()));

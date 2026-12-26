@@ -7,11 +7,11 @@
  * entrypoints so QuickJS-WASM plugins, QuickJS-WASM codemode, the SQLite
  * off-thread WAL read worker, the reader of Claude Code's stored
  * conversations, the readers of attached Office files and pictures, the
- * usage history and the copies of databases for a backup all run inside
- * real OS Worker threads in compiled binaries — and verifies every
- * compiled executable actually embeds:
+ * usage history, the copies of databases for a backup and the look at who
+ * holds a connection all run inside real OS Worker threads in compiled
+ * binaries — and verifies every compiled executable actually embeds:
  *   1. QuickJS WASM (`emscripten-module-*.wasm` + `\x00asm\x01\x00\x00\x00` magic header)
- *   2. All 8 Worker scripts under `/$bunfs/root/...`
+ *   2. All 9 Worker scripts under `/$bunfs/root/...`
  *   3. The target OS/arch `@ast-grep/napi` native `.node` binding
  *
  * Usage:
@@ -30,6 +30,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/documents/src/media-worker-entry.ts',
   'packages/usage-history/src/usage-worker-entry.ts',
   'packages/secrets/src/backup-database-worker-entry.ts',
+  'packages/sandbox/src/holder-worker-entry.ts',
 ] as const;
 
 export const EXPECTED_BUNDLED_WORKER_PATHS = [
@@ -41,6 +42,7 @@ export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/documents/src/media-worker-entry.js',
   'packages/usage-history/src/usage-worker-entry.js',
   'packages/secrets/src/backup-database-worker-entry.js',
+  'packages/sandbox/src/holder-worker-entry.js',
 ] as const;
 
 interface BinarySpec {

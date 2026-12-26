@@ -68,7 +68,7 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
+import { foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
@@ -89,6 +89,7 @@ import {
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
 import { refreshChanges } from './modal-keys/changes-inspectors.ts';
+import { enterSwitchedHost } from './modal-keys/hosts.ts';
 import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
@@ -140,6 +141,7 @@ import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
+  forgetDeletedSessions,
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
@@ -2909,7 +2911,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
     const isSent = isMessage || command === 'steer';
     const messageHooks = messageHooksFor(line, isSent || isShellCommand ? draft : undefined, sending?.sent);
-    if (isSent) followMessage(line, draft ?? { text: trimmed, cursor: trimmed.length, pasteBlocks: [] });
+    if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
       const isAnswer = /^[yawAn]$/.test(trimmed) && tui.client.getState().approvals.some((a) => a.sessionId === line.sessionId);
@@ -2953,8 +2955,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return true;
   };
 
-  const resyncActiveSession = (notice?: string): void => {
+  /** Said once the chat is there, also when it was asked for once more meanwhile. */
+  let resyncNotice: string | undefined;
+  let resyncLines: string | undefined;
+  const sayAfterResync = (): void => {
+    const [notice, lines] = [resyncNotice, resyncLines];
+    resyncNotice = resyncLines = undefined;
+    if (lines) appendTextToTranscript(tui, lines);
+    if (notice) setTransientStatus(notice);
+    else renderNow();
+  };
+  const resyncActiveSession = (notice?: string, lines?: string): void => {
     if (tui.closed) return;
+    resyncNotice = notice ?? resyncNotice;
+    resyncLines = lines ?? resyncLines;
     const hostGen = tui.hostGen;
     const switchGen = tui.sessionSwitchGen;
     const targetSid = tui.activeSessionId;
@@ -2976,13 +2990,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.pendingApprovalScopeConfirm = null;
         hydrateSessionTranscript(tui);
         syncSpinner();
-        if (notice) setTransientStatus(notice);
-        else renderNow();
+        sayAfterResync();
       })
       .catch(() => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeSessionId === targetSid) {
           syncSpinner();
-          renderNow();
+          sayAfterResync();
         }
       });
   };
@@ -3059,6 +3072,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
       resyncActiveSession();
+      void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
     if (st.approvals !== prevState.approvals) noteAsked(tui);
@@ -3236,7 +3250,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     restoreTtySync();
     try {
       noteUnsent(tui);
-      tui.live.flush();
+      tui.live.end();
     } catch { /* what was written down before is there */ }
   };
 
@@ -3300,6 +3314,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
+    void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({
       getLastFrame: () => tui.compositor.getLastFrame(),
@@ -3310,15 +3325,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       exit: () => tui.finishLoop?.(),
     });
 
-    if (deps.initialPrompt?.trim()) {
-      const promptText = deps.initialPrompt.trim();
+    const prompt = deps.initialPrompt?.trim();
+    const sendInitialPrompt = (promptText: string): void => {
+      tui.isUsed = true;
       const line = newLine();
       const { sessionId } = line;
       const { errOut } = hooksFor(line);
       typedHistory.add(promptText);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
-      const draft: ComposerDraft = { text: promptText, cursor: promptText.length, pasteBlocks: [] };
+      const draft = foldDraft(promptText);
       const messageHooks = messageHooksFor(line, draft, sent);
       const { onFailed } = messageHooks;
       followMessage(line, draft);
@@ -3351,8 +3367,41 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           });
         })
         .catch(onFailed);
+    };
+    // What was typed after it has to go where it goes.
+    let isPromptWaiting = Boolean(prompt && deps.onOpen && !deps.typedAhead);
+    if (prompt && isPromptWaiting) {
+      tui.composer.setEarlier(prompt);
+      renderNow();
+    } else if (prompt) {
+      sendInitialPrompt(prompt);
     }
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
+    deps.onOpen?.({
+      isUsed: () => tui.isUsed || tui.closed,
+      say: (text) => {
+        if (tui.closed) return;
+        appendTextToTranscript(tui, text);
+        renderNow();
+      },
+      sendPrompt: () => {
+        if (!prompt || !isPromptWaiting || tui.isUsed || tui.closed) return;
+        isPromptWaiting = false;
+        tui.composer.clear();
+        sendInitialPrompt(prompt);
+      },
+      enter: (go) => frameScheduler.batch(() => {
+        // The message goes along, and isn't kept as a draft of the chat that is left.
+        if (isPromptWaiting) tui.composer.clear();
+        const { host, id, modeOverride, autonomyLevel, said } = go();
+        screenHooks.resetHostState();
+        enterSwitchedHost(tui, actions, { ...host, switchedSessionId: id }, said);
+        if (modeOverride) screenHooks.setModeOverride(modeOverride);
+        if (autonomyLevel) screenHooks.setAutonomyLevel(autonomyLevel, modeOverride);
+        void screenHooks.refreshTools();
+      }),
+      howToChoose: 'Choose it under Hosts in the menu (Ctrl+K).',
+    });
   }).finally(async () => {
     tui.closed = true;
     tui.onePress.stopWaiting();

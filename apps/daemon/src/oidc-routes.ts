@@ -27,10 +27,20 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestHelpers } from './http/shared.ts';
+import { rootFrom } from './http/web-page.ts';
 
 export const OIDC_CONFIG_SETTING_KEY = 'auth.oidc.config';
 export const OIDC_REVOKED_USERS_SETTING_KEY = 'auth.oidc.revokedUsers';
 export const OIDC_TX_COOKIE_NAME = 'gv_oidc_tx';
+
+/**
+ * Holds a sign-in that is under way. The browser gives it only to the address the identity provider sends it back to,
+ * which has the path of a proxy in front where there is one.
+ */
+function transactionCookie(redirectUri: string | undefined, state: string, maxAgeSec: number, isSecure: boolean): string {
+  const path = redirectUri && URL.canParse(redirectUri) ? new URL(redirectUri).pathname : '/api/auth/oidc/callback';
+  return `${OIDC_TX_COOKIE_NAME}=${state}; HttpOnly; SameSite=Lax; Path=${path}; Max-Age=${maxAgeSec}${isSecure ? '; Secure' : ''}`;
+}
 
 export interface StoredOidcConfig extends OidcSsoConfig {
   readonly enabled: boolean;
@@ -354,9 +364,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     }
     try {
       const started = await active.service.beginAuthorization();
-      const secureAttr = isHttpsRequest ? '; Secure' : '';
       const maxAgeSec = Math.max(60, Math.floor(OIDC_TRANSACTION_TTL_MS / 1000));
-      const txCookie = `${OIDC_TX_COOKIE_NAME}=${started.state}; HttpOnly; SameSite=Lax; Path=/api/auth/oidc/callback; Max-Age=${maxAgeSec}${secureAttr}`;
+      const txCookie = transactionCookie(active.config.redirectUri, started.state, maxAgeSec, isHttpsRequest);
       const headers = new Headers({
         location: started.authorizationUrl,
         'cache-control': 'no-store',
@@ -378,7 +387,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
   const handleOidcCallback: DaemonOidcAuthService['handleOidcCallback'] = async (req, helpers) => {
     const { url, isHttpsRequest, withCors } = helpers;
     const secureAttr = isHttpsRequest ? '; Secure' : '';
-    const clearTxCookie = `${OIDC_TX_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/auth/oidc/callback; Max-Age=0${secureAttr}`;
+    const clearTxCookie = transactionCookie(readStoredConfig()?.redirectUri, '', 0, isHttpsRequest);
 
     if (req.method !== 'GET') {
       return withCors(
@@ -562,7 +571,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       );
     }
 
-    headers.set('location', '/');
+    headers.set('location', rootFrom(url.pathname));
     return withCors(new Response(null, { status: 302, headers }));
   };
 
@@ -586,7 +595,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const secureAttr = isHttpsRequest ? '; Secure' : '';
     const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
     headers.append('set-cookie', `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`);
-    headers.append('set-cookie', `${OIDC_TX_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/auth/oidc/callback; Max-Age=0${secureAttr}`);
+    headers.append('set-cookie', transactionCookie(readStoredConfig()?.redirectUri, '', 0, isHttpsRequest));
     return withCors(Response.json({ ok: true }, { status: 200, headers }));
   };
 

@@ -79,7 +79,7 @@ export async function processesOfGroups(groups: readonly number[]): Promise<Runn
 }
 
 /** Waits until all of them have ended, and ends those by force that do nothing or take too long. */
-export async function endToldPrograms({ left, kill, say, allTold }: {
+export async function endToldPrograms({ left, kill, say, allTold, timeIsUp }: {
   /** Those that are still there. */
   readonly left: () => Promise<RunningPrograms>;
   readonly kill: (programs: RunningPrograms) => void;
@@ -87,6 +87,8 @@ export async function endToldPrograms({ left, kill, say, allTold }: {
   readonly say?: SayWaiting | undefined;
   /** Aborted when no more are told to end. Without it, all have been. */
   readonly allTold?: AbortSignal | undefined;
+  /** Aborted when those that are left get no more time, whatever they still do. */
+  readonly timeIsUp?: AbortSignal | undefined;
 }): Promise<void> {
   const seen = new Map<number, { readonly since: number; work: string; idleSince: number; isNamed: boolean }>();
   /** Processes, since a program may have started others after it was killed. */
@@ -106,7 +108,7 @@ export async function endToldPrograms({ left, kill, say, allTold }: {
         one.work = work;
         one.idleSince = now;
       }
-      if (now - one.idleSince >= IDLE_MS || now - one.since >= WORKING_MS) {
+      if (timeIsUp?.aborted || now - one.idleSince >= IDLE_MS || now - one.since >= WORKING_MS) {
         tooLong.set(program, pids);
       } else if (say && !one.isNamed && now - one.since >= SAY_AFTER_MS) {
         one.isNamed = true;

@@ -739,6 +739,8 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected writeAuthorityEntriesInTx(authority: AuthorityDocument | null): void {
+    // As soon as it is in use as well.
+    queueMicrotask(() => this.opts.onChanged?.());
     this.opts.db.exec('DELETE FROM mod_cluster_authority');
     if (!authority) return;
     const stmt = this.opts.db.query('INSERT INTO mod_cluster_authority (entry_key, entry_json) VALUES (?, ?)');
@@ -759,6 +761,7 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected writeConfigReplicaInTx(configState: ConfigReplicaState): void {
+    queueMicrotask(() => this.opts.onChanged?.());
     this.opts.db.exec('DELETE FROM mod_cluster_config_replica');
     const stmt = this.opts.db.query('INSERT INTO mod_cluster_config_replica (path, entry_json) VALUES (?, ?)');
     for (const [path, entry] of Object.entries(configState.entries)) {
@@ -1773,8 +1776,10 @@ export abstract class ClusterGroupStateBase {
       occasions: { held: this.roles.holds('occasions'), holder: this.roles.holder('occasions') },
       automation: { held: this.roles.holds('automation'), holder: this.roles.holder('automation') },
     };
+    const isRemoved = this.material !== null && this.isMemberRevoked(this.nodeId);
     return {
-      inGroup: this.material !== null,
+      inGroup: this.material !== null && !isRemoved,
+      ...(isRemoved ? { removedFrom: this.material?.groupName } : {}),
       nodeId: this.nodeId,
       label: this.label,
       version: this.version,
@@ -1794,6 +1799,13 @@ export abstract class ClusterGroupStateBase {
   protected memberEntriesForNode(nodeId: string): AuthorityEntry[] {
     if (!this.authority) return [];
     return authorityMemberEntriesForNode(this.authority, nodeId);
+  }
+
+  /** What proves to others that a machine is no longer in the group, the newest first. */
+  tombstonesOf(nodeId: string): readonly AuthorityEntry[] {
+    return this.memberEntriesForNode(nodeId)
+      .filter(({ revoked }) => revoked !== undefined)
+      .sort((a, b) => (b.revoked?.at ?? 0) - (a.revoked?.at ?? 0));
   }
 
   protected findActiveMemberEntry(nodeId: string): AuthorityEntry | null {

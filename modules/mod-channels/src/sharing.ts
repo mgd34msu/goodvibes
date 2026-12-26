@@ -55,6 +55,8 @@ export interface MessageTaker {
 export interface MessageSharing {
   /** Whether another machine takes messages from this place too. */
   isShared(place: string): boolean;
+  /** Whether one of those machines has an earlier version, which can't be asked what it has answered. */
+  isSharedWithEarlier(place: string): boolean;
   /** Settles which machine answers the message. True once it is answered, here or there. */
   settle(message: ArrivedMessage): Promise<boolean>;
   /** Whether one of the linked machines has taken this message, or has written it itself. */

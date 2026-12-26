@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { browserFoldersIn } from './browser-folders.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
@@ -1013,7 +1014,7 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
   return verifiedFallback;
 }
 
-export const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
+const CLOSED_HOME_SUBPATHS: readonly string[] = [
   '.ssh',
   '.aws',
   '.gnupg',
@@ -1057,16 +1058,6 @@ export const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   '.config/op',
   '.password-store',
   '.local/share/keyrings',
-  '.mozilla',
-  '.cache/mozilla',
-  '.config/google-chrome',
-  '.config/chromium',
-  '.config/BraveSoftware',
-  '.config/microsoft-edge',
-  '.cache/google-chrome',
-  '.cache/chromium',
-  '.cache/BraveSoftware',
-  '.cache/microsoft-edge',
   '.bash_history',
   '.zsh_history',
   '.local/share/fish/fish_history',
@@ -1078,13 +1069,13 @@ export const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   'Library/Cookies',
   'Library/Messages',
   'Library/Mail',
-  'Library/Safari',
   'Library/LaunchAgents',
-  'Library/Application Support/Firefox',
-  'Library/Application Support/Google/Chrome',
-  'Library/Application Support/Chromium',
-  'Library/Application Support/BraveSoftware',
 ];
+
+/** Everything in this home folder that commands can't read or write, by its path there. */
+export function closedInHome(home: string): readonly string[] {
+  return [...CLOSED_HOME_SUBPATHS, ...browserFoldersIn(home)];
+}
 
 export const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
   '.bun',
@@ -1192,10 +1183,6 @@ const XDG_CONFIG_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; reado
   { sub: 'autostart', kind: 'dir' },
   { sub: 'systemd', kind: 'dir' },
   { sub: 'environment.d', kind: 'dir' },
-  { sub: 'google-chrome', kind: 'dir' },
-  { sub: 'chromium', kind: 'dir' },
-  { sub: 'BraveSoftware', kind: 'dir' },
-  { sub: 'microsoft-edge', kind: 'dir' },
   { sub: 'git/config', kind: 'file' },
   { sub: 'git/credentials', kind: 'file' },
 ];
@@ -1203,14 +1190,6 @@ const XDG_CONFIG_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; reado
 const XDG_DATA_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
   { sub: 'keyrings', kind: 'dir' },
   { sub: 'fish/fish_history', kind: 'file' },
-];
-
-const XDG_CACHE_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
-  { sub: 'google-chrome', kind: 'dir' },
-  { sub: 'chromium', kind: 'dir' },
-  { sub: 'mozilla', kind: 'dir' },
-  { sub: 'BraveSoftware', kind: 'dir' },
-  { sub: 'microsoft-edge', kind: 'dir' },
 ];
 
 const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
@@ -1225,8 +1204,8 @@ const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
  * Collect relocated sensitive credential/state/dotfile paths configured via environment
  * variables (`GNUPGHOME`, `KUBECONFIG`, `DOCKER_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`,
  * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
- * `AZURE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `CARGO_HOME`,
- * `ZDOTDIR`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
+ * `AZURE_CONFIG_DIR`, `CHROME_USER_DATA_DIR`, `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+ * `XDG_CACHE_HOME`, `CARGO_HOME`, `ZDOTDIR`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
  */
 export function collectRelocatedSensitiveEnvPaths(
   homeDir: string | undefined,
@@ -1267,7 +1246,7 @@ export function collectRelocatedSensitiveEnvPaths(
     }
   };
 
-  for (const dirVar of ['GNUPGHOME', 'DOCKER_CONFIG', 'GH_CONFIG_DIR', 'CLOUDSDK_CONFIG', 'AZURE_CONFIG_DIR'] as const) {
+  for (const dirVar of ['GNUPGHOME', 'DOCKER_CONFIG', 'GH_CONFIG_DIR', 'CLOUDSDK_CONFIG', 'AZURE_CONFIG_DIR', 'CHROME_USER_DATA_DIR'] as const) {
     add(resolveEnvTarget(env[dirVar]), 'dir');
   }
   for (const fileVar of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'NPM_CONFIG_USERCONFIG', 'HISTFILE', 'GIT_CONFIG_GLOBAL'] as const) {
@@ -1291,11 +1270,14 @@ export function collectRelocatedSensitiveEnvPaths(
       add(join(xdgData, item.sub), item.kind);
     }
   }
-  const xdgCache = resolveEnvTarget(env['XDG_CACHE_HOME']);
-  if (xdgCache) {
-    for (const item of XDG_CACHE_SENSITIVE_SUBPATHS) {
-      add(join(xdgCache, item.sub), item.kind);
-    }
+  for (const [folder, usual] of [
+    [xdgConfig, '.config'],
+    // Only Chrome and Chromium go by this one.
+    [resolveEnvTarget(env['CHROME_CONFIG_HOME']), '.config'],
+    [xdgData, '.local/share'],
+    [resolveEnvTarget(env['XDG_CACHE_HOME']), '.cache'],
+  ] as const) {
+    if (folder) for (const browser of browserFoldersIn(folder, usual)) add(join(folder, browser), 'dir');
   }
   const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
   if (cargoHome) {

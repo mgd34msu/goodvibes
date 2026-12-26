@@ -6,6 +6,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./home-lock": {
+      "types": "./src/home-lock.ts",
+      "default": "./src/home-lock.ts"
     }
   },
   "dependencies": {

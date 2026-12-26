@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { release } from 'node:os';
 import { dlopen, FFIType } from 'bun:ffi';
-import { detectLinuxCgroupStaticHint } from './linux-cgroup.ts';
 
 export class ContainmentUnavailableError extends Error {
   constructor(message: string) {
@@ -33,25 +32,21 @@ export interface ContainmentCapabilities {
   readonly bubblewrapPath: string | null;
   readonly seatbeltPath: string | null;
   readonly landlockSupported: boolean;
-  readonly linuxCgroupSupported: boolean;
   readonly available: boolean;
   readonly preferredBackend: SandboxBackend;
-  readonly unavailableReason?: string | undefined;
+  /** Why there is no sandbox, or only the second best, and what helps. */
+  readonly problem?: string | undefined;
 }
 
-export interface DetectContainmentCapabilitiesOptions {
-  readonly platform?: NodeJS.Platform | undefined;
-  readonly readFile?: ((path: string) => string | null) | undefined;
-  readonly fileExists?: ((path: string) => boolean) | undefined;
-  readonly which?: ((bin: string) => string | null) | undefined;
-  readonly kernelRelease?: string | undefined;
-  readonly linuxCgroupProbe?: (() => boolean) | undefined;
+interface ProbeOutput {
+  readonly stdout: 'pipe' | 'ignore';
+  readonly stderr: 'pipe' | 'ignore';
 }
 
 export type BackendSyncProbeRunner = (
   cmd: readonly string[],
-  options: { readonly stdout: 'pipe' | 'ignore'; readonly stderr: 'ignore' },
-) => { readonly exitCode: number; readonly stdout: Uint8Array };
+  options: ProbeOutput,
+) => { readonly exitCode: number; readonly stdout: Uint8Array; readonly stderr?: Uint8Array };
 
 let syncProbeRunner: BackendSyncProbeRunner | undefined;
 
@@ -61,8 +56,8 @@ export function setBackendSyncProbeRunner(runner: BackendSyncProbeRunner): void 
 
 export function runBackendSyncProbe(
   cmd: readonly string[],
-  options: { readonly stdout: 'pipe' | 'ignore'; readonly stderr: 'ignore' },
-): { readonly exitCode: number; readonly stdout: Uint8Array } {
+  options: ProbeOutput,
+): ReturnType<BackendSyncProbeRunner> {
   if (!syncProbeRunner) {
     throw new Error('Sandbox backend sync probe runner is not initialized; import via @goodvibes/sandbox');
   }
@@ -169,6 +164,14 @@ export function detectLandlockBackend(): LandlockBackendInfo | null {
   return null;
 }
 
+function tryBubblewrap(bwrap: string, more: readonly string[]): { readonly exitCode: number; readonly stderr: string } {
+  const { exitCode, stderr } = runBackendSyncProbe(
+    [bwrap, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', ...more, '--new-session', '--cap-drop', 'ALL', '--', 'true'],
+    { stdout: 'ignore', stderr: 'pipe' },
+  );
+  return { exitCode, stderr: new TextDecoder().decode(stderr) };
+}
+
 export function detectBubblewrapPath(): string | null {
   if (cachedBwrapPath !== undefined) return cachedBwrapPath;
   if (process.platform !== 'linux') {
@@ -184,20 +187,12 @@ export function detectBubblewrapPath(): string | null {
   }
   // Probe whether user namespaces AND --proc /proc + --unshare-pid/ipc/uts + --new-session + --cap-drop ALL are actually permitted on this Linux host
   try {
-    const probeNet = runBackendSyncProbe(
-      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net', '--new-session', '--cap-drop', 'ALL', '--', 'true'],
-      { stdout: 'ignore', stderr: 'ignore' },
-    );
-    if (probeNet.exitCode === 0) {
+    if (tryBubblewrap(found, ['--unshare-net']).exitCode === 0) {
       cachedBwrapPath = found;
       cachedBwrapNetIsolated = true;
       return cachedBwrapPath;
     }
-    const probe = runBackendSyncProbe(
-      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session', '--cap-drop', 'ALL', '--', 'true'],
-      { stdout: 'ignore', stderr: 'ignore' },
-    );
-    cachedBwrapPath = probe.exitCode === 0 ? found : null;
+    cachedBwrapPath = tryBubblewrap(found, []).exitCode === 0 ? found : null;
     cachedBwrapNetIsolated = false;
   } catch {
     cachedBwrapPath = null;
@@ -223,116 +218,56 @@ export function detectSeatbeltPath(): string | null {
 }
 
 /**
- * Inspect host OS containment capabilities (`bwrap`, macOS Seatbelt, Linux Landlock ABI,
- * Linux cgroup v2) safely without spawning any child processes.
+ * Settings of Linux that forbid user namespaces, without which bubblewrap can't do anything. Each has a file of its own,
+ * so that allowing one doesn't take back another. For the last one, it is that of Ubuntu's release notes for 24.04.
  */
-export function detectContainmentCapabilities(
-  options?: DetectContainmentCapabilitiesOptions,
-): ContainmentCapabilities {
-  const platform = options?.platform ?? process.platform;
-  const hasCustomProbes = Boolean(
-    options?.platform !== undefined
-    || options?.readFile !== undefined
-    || options?.fileExists !== undefined
-    || options?.which !== undefined
-    || options?.kernelRelease !== undefined
-    || options?.linuxCgroupProbe !== undefined,
-  );
-  const readFile = options?.readFile ?? readTextFileSafe;
-  const fileExists = options?.fileExists ?? existsSync;
-  const which = options?.which ?? ((bin: string) => Bun.which(bin));
+const FORBIDS_NAMESPACES: ReadonlyArray<readonly [name: string, forbids: string, allows: string, who: string, file: string]> = [
+  ['kernel.unprivileged_userns_clone', '0', '1', 'this system', '60-user-namespaces.conf'],
+  ['user.max_user_namespaces', '0', '15000', 'this system', '60-max-user-namespaces.conf'],
+  ['kernel.apparmor_restrict_unprivileged_userns', '1', '0', 'AppArmor', '60-apparmor-namespace.conf'],
+];
 
-  let bubblewrapPath: string | null = null;
-  let seatbeltPath: string | null = null;
-  let landlockSupported = false;
-  let landlockLauncherAvailable = false;
-  let linuxCgroupSupported = false;
-  let unavailableReason: string | undefined;
-
-  if (platform === 'linux') {
-    // Check Landlock via kernel LSM list first; fall back to /proc/self/status + kernel ABI >= 5.13
-    const lsmList = readFile('/sys/kernel/security/lsm');
-    if (lsmList !== null) {
-      landlockSupported = lsmList
-        .split(',')
-        .map((s) => s.trim().toLowerCase())
-        .includes('landlock');
-    } else {
-      const procStatus = readFile('/proc/self/status');
-      const ver = parseLinuxKernelMinor(options?.kernelRelease ?? release());
-      landlockSupported =
-        procStatus !== null
-        && ver !== null
-        && (ver.major > 5 || (ver.major === 5 && ver.minor >= 13));
-    }
-
-    if (!hasCustomProbes && cachedBwrapPath !== undefined) {
-      bubblewrapPath = cachedBwrapPath;
-      if (!bubblewrapPath) {
-        unavailableReason = 'bwrap is missing or unprivileged user namespaces are unavailable on this Linux host';
-      }
-    } else {
-      const found = which('bwrap');
-      const usernsClone = readFile('/proc/sys/kernel/unprivileged_userns_clone')?.trim();
-      const usernsDisabled = usernsClone === '0';
-      if (usernsDisabled) {
-        bubblewrapPath = null;
-        unavailableReason = 'unprivileged user namespaces are disabled (/proc/sys/kernel/unprivileged_userns_clone=0)';
-      } else if (found && fileExists(found)) {
-        bubblewrapPath = found;
-      } else {
-        bubblewrapPath = null;
-        unavailableReason = 'bwrap executable not found in PATH';
-      }
-    }
-
-    if (!bubblewrapPath && landlockSupported) {
-      if (!hasCustomProbes && cachedLandlockBackend !== undefined) {
-        landlockLauncherAvailable = cachedLandlockBackend !== null;
-      } else {
-        landlockLauncherAvailable = Boolean(process.execPath && fileExists(process.execPath));
-      }
-    }
-
-    linuxCgroupSupported = options?.linuxCgroupProbe !== undefined
-      ? Boolean(options.linuxCgroupProbe())
-      : detectLinuxCgroupStaticHint({
-          platform: 'linux',
-          which,
-          fileExists,
-          readFile,
-          hasCustomProbes,
-        });
-  } else if (platform === 'darwin') {
-    const sb = '/usr/bin/sandbox-exec';
-    if (fileExists(sb)) {
-      seatbeltPath = sb;
-    } else {
-      unavailableReason = '/usr/bin/sandbox-exec not found on macOS host';
-    }
-  } else {
-    unavailableReason = `no OS containment backend (bwrap/seatbelt/landlock) is available on platform "${platform}" (Linux, macOS, and Windows via WSL2 are supported)`;
+/** Why bubblewrap is not used on this Linux, and what helps when that is known. */
+function explainNoBubblewrap(): readonly [why: string, help?: string] {
+  const found = Bun.which('bwrap');
+  if (!found) return ['Bubblewrap is not installed', 'Install the package "bubblewrap", then restart GoodVibes.'];
+  for (const [name, forbids, allows, who, file] of FORBIDS_NAMESPACES) {
+    if (readTextFileSafe(`/proc/sys/${name.replace('.', '/')}`)?.trim() !== forbids) continue;
+    return [
+      `Bubblewrap is installed, but ${who} forbids it user namespaces`,
+      `To allow them, run this and restart GoodVibes: echo ${name}=${allows} | sudo tee /etc/sysctl.d/${file} && sudo sysctl -p /etc/sysctl.d/${file}`,
+    ];
   }
+  const said = tryBubblewrap(found, []).stderr.trim().split('\n').at(-1);
+  return [`Bubblewrap is installed, but does not work here${said ? ` ("${said}")` : ''}`];
+}
 
-  const preferredBackend: SandboxBackend = bubblewrapPath
-    ? 'bwrap'
-    : seatbeltPath
-      ? 'seatbelt'
-      : landlockLauncherAvailable
-        ? 'landlock'
-        : 'none';
-  const available = preferredBackend !== 'none';
+function explainNoSandbox(isLandlockThere: boolean): string {
+  if (process.platform === 'darwin') return 'The program /usr/bin/sandbox-exec, which belongs to macOS, is missing.';
+  if (process.platform !== 'linux') return `GoodVibes has a sandbox only for Linux, macOS and WSL2, not for ${process.platform}.`;
+  const [why, help] = explainNoBubblewrap();
+  return `${why}${isLandlockThere ? '' : ', and Landlock does not work here either'}.${help ? ` ${help}` : ''}`;
+}
 
-  return {
-    platform,
+let cachedCapabilities: ContainmentCapabilities | undefined;
+
+/** What programs are confined with on this computer: found out by trying, once, and the same that `wrapContainedCommand` uses. */
+export function detectContainmentCapabilities(): ContainmentCapabilities {
+  if (cachedCapabilities) return cachedCapabilities;
+  const bubblewrapPath = detectBubblewrapPath();
+  const seatbeltPath = detectSeatbeltPath();
+  const landlockSupported = detectLandlockBackend() !== null;
+  const preferredBackend = bubblewrapPath ? 'bwrap' : seatbeltPath ? 'seatbelt' : landlockSupported ? 'landlock' : 'none';
+  cachedCapabilities = {
+    platform: process.platform,
     bubblewrapPath,
     seatbeltPath,
     landlockSupported,
-    linuxCgroupSupported,
-    available,
+    available: preferredBackend !== 'none',
     preferredBackend,
-    ...(!available && unavailableReason !== undefined ? { unavailableReason } : {}),
+    ...(bubblewrapPath || seatbeltPath ? {} : { problem: explainNoSandbox(landlockSupported) }),
   };
+  return cachedCapabilities;
 }
 
 /**

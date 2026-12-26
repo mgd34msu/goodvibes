@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import {
+  AdmissionBundleSchema,
   authorityDigest,
   buildSignedAuthorityDelta,
   classifyConfigPath,
@@ -9,7 +10,6 @@ import {
   ClusterService,
   collectEntryParentKeys,
   compactAuthority,
-  createClusterModule,
   createEphemeralClusterSecretStore,
   deriveJoinVerifier,
   detectAuthorityRollbacks,
@@ -330,14 +330,14 @@ describe('mod-cluster regression suite', () => {
       },
     ]);
 
-    // 7. Zod `AuthorityEntrySchema` in `index.ts` preserves `parentKeys` over `cluster.group.join` RPC
+    // 7. `AdmissionBundleSchema` preserves `parentKeys` of what a new machine joins with
     const dbHost = new Database(':memory:');
     const dbJoiner = new Database(':memory:');
     const storeHost = createEphemeralClusterSecretStore();
     const storeJoiner = createEphemeralClusterSecretStore();
     const clock = new FakeClusterClock(1_769_000_000_000);
-    const joinerSvcBox: { current: ClusterService | null } = { current: null };
     const host = new ClusterGroupRuntime({ db: dbHost, nodeId: 'host', secretStore: storeHost, clock });
+    const joiner = new ClusterGroupRuntime({ db: dbJoiner, nodeId: 'joiner', secretStore: storeJoiner, clock });
     try {
       const created = await host.createGroup({ name: 'ParentKeys RPC Group' });
       const joinerKeys = generateNodeKeyBundle();
@@ -387,46 +387,14 @@ describe('mod-cluster regression suite', () => {
         ],
       });
 
-      const mod = createClusterModule(dbJoiner, {
-        nodeId: 'joiner',
-        secretStore: storeJoiner,
-        clock,
-        onServiceReady: (s) => {
-          joinerSvcBox.current = s;
-        },
-      });
-      const rpcs = new Map<
-        string,
-        {
-          inputSchema: { parse(v: unknown): unknown };
-          handler: (p: unknown) => Promise<unknown>;
-        }
-      >();
-      mod.setup({
-        registerRpc(def: {
-          method: string;
-          inputSchema: { parse(v: unknown): unknown };
-          handler: (p: unknown) => Promise<unknown>;
-        }) {
-          rpcs.set(def.method, def);
-        },
-      } as never);
-      const joinRpc = rpcs.get('cluster.group.join')!;
-      const parsedInput = joinRpc.inputSchema.parse({
-        nodeKeys: joinerKeys,
-        bundle: {
-          ...admitted.bundle,
-          authorityDelta: deltaWithMultiParent,
-        },
-      });
-      const joinRes = (await joinRpc.handler(parsedInput)) as { ok: boolean };
-      expect(joinRes.ok).toBe(true);
-      const joinedEntry = joinerSvcBox.current!.group.getAuthorityDocument()?.entries['device-token:rpc-tok-1'];
+      const bundle = AdmissionBundleSchema.parse({ ...admitted.bundle, authorityDelta: deltaWithMultiParent });
+      expect(joiner.joinFromAdmissionBundle({ nodeKeys: joinerKeys, bundle }).ok).toBe(true);
+      const joinedEntry = joiner.getAuthorityDocument()?.entries['device-token:rpc-tok-1'];
       expect(joinedEntry?.parentKey).toBe('member:host');
       expect(joinedEntry?.parentKeys).toEqual(['member:host', 'member:joiner']);
     } finally {
       await host.dispose();
-      await joinerSvcBox.current?.dispose();
+      await joiner.dispose();
       dbHost.close();
       dbJoiner.close();
     }
@@ -737,7 +705,7 @@ describe('mod-cluster regression suite', () => {
       await svc.group.waitUntilSettled();
 
       // Start connectMeshPeer (awaits async loopback WS open), then immediately call dispose()
-      // which sets svc.disposed = true and pauses inside slowGate.stop() BEFORE stopMesh() closes wsMesh!
+      // which sets svc.disposed = true and pauses inside slowGate.stop() BEFORE wsMesh is closed!
       const connectPromise = svc.connectMeshPeer({
         peerId: 'peer-listen',
         url: listenInfo.url,

@@ -53,7 +53,7 @@ import { discoverAcpPresets, resolveHarnessBinary, type DiscoveredAcpPreset, typ
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
-import { detectContainmentCapabilities, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
+import { detectWhatConfines, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
 import {
@@ -364,7 +364,7 @@ export async function handleDoctorCommand(input: {
 
   // Now, with the look at where it runs: the check of a large database takes a while.
   const holder = discovery ? null : homeHolder(dataDir);
-  const containmentCaps = detectContainmentCapabilities();
+  const containmentCaps = await detectWhatConfines();
   const shouldCollectDbDiagnostics =
     parsed.output === 'json'
     || Boolean(parsed.strict)
@@ -405,9 +405,10 @@ export async function handleDoctorCommand(input: {
       bwrap: Boolean(containmentCaps.bubblewrapPath),
       seatbelt: Boolean(containmentCaps.seatbeltPath),
       landlock: containmentCaps.landlockSupported,
-      linuxCgroup: containmentCaps.linuxCgroupSupported,
+      linuxCgroup: containmentCaps.linuxCgroup,
       available: containmentCaps.available,
       preferredBackend: containmentCaps.preferredBackend,
+      ...(containmentCaps.problem === undefined ? {} : { problem: containmentCaps.problem }),
     },
     ...(dbDiagnostics ? { dbDiagnostics } : {}),
     ...(subView ? { view: subView } : {}),
@@ -490,6 +491,7 @@ export async function handleDoctorCommand(input: {
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
+      ...(report.sandbox.problem === undefined ? [] : [`             ${sanitizeDisplayText(report.sandbox.problem)}`]),
       dbLine,
     ];
     if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {

@@ -10,10 +10,21 @@ import {
   type EnvironmentPowerState,
   type RouteKind,
 } from '@goodvibes/client-runtime';
-import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
+import {
+  connectOrFail,
+  formatRouteTierBadge,
+  HostNotPairedError,
+  isPlaintextRemoteDaemonUrl,
+  neverPaired,
+  normalizeDaemonWsUrl,
+  sameEndpointUrl,
+  whyNoConnection,
+  type HostAccess,
+} from '@goodvibes/client-runtime/hosts';
+import { firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
+import { createHostClient, readHostAccess, type OpenHost } from './host-connection.ts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export const SAFE_HOST_PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HOST_TOKEN_REF_RE = /^(?:vault|env):[A-Za-z0-9._:-]{1,128}$/;
@@ -158,18 +169,6 @@ export function createSwitchableGoodVibesClient(initialClient: GoodVibesClient):
 }
 
 const VALID_ROUTE_KINDS = new Set<string>(['loopback', 'lan', 'tailnet', 'public', 'ssh', 'relay']);
-
-/** Human-facing display label for a `RouteKind` tier in TUI chrome & modals. */
-export function formatRouteTierBadge(tier: RouteKind): string {
-  switch (tier) {
-    case 'loopback':
-      return 'local';
-    case 'tailnet':
-      return 'tailscale';
-    default:
-      return tier;
-  }
-}
 
 /** Format active host chrome (`<label> · <tier> · <powerState>`) for TUI header & settings. */
 export function formatHostChromeBadge(host: {
@@ -359,23 +358,6 @@ export function removeSavedHostProfile(dataDir: string, id: string): SavedHostPr
   return saveHostProfiles(dataDir, filtered);
 }
 
-function isLoopbackHostName(hostname: string): boolean {
-  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
-}
-
-function isPlaintextRemoteDaemonUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    const proto = parsed.protocol.toLowerCase();
-    return (proto === 'http:' || proto === 'ws:') && Boolean(parsed.hostname) && !isLoopbackHostName(parsed.hostname);
-  } catch {
-    return false;
-  }
-}
-
 function deriveDirectHostEnvironmentId(httpBaseUrl: string): string {
   const parsed = new URL(httpBaseUrl);
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
@@ -384,59 +366,6 @@ function deriveDirectHostEnvironmentId(httpBaseUrl: string): string {
 function isUnknownRpcError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found');
-}
-
-/**
- * Normalize an `http://`, `https://`, `ws://`, or `wss://` daemon URL into canonical
- * WebSocket (`/ws`) and HTTP base URLs. Rejects embedded credentials, unsupported protocols,
- * and plaintext `http://` / `ws://` URLs targeting non-loopback hosts.
- */
-export function normalizeDaemonWsUrl(
-  rawUrl: string,
-): { readonly wsUrl: string; readonly httpBaseUrl: string } | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  const proto = parsed.protocol.toLowerCase();
-  if (proto !== 'http:' && proto !== 'https:' && proto !== 'ws:' && proto !== 'wss:') {
-    return null;
-  }
-  if (!parsed.hostname || parsed.username || parsed.password) {
-    return null;
-  }
-  if ((proto === 'http:' || proto === 'ws:') && !isLoopbackHostName(parsed.hostname)) {
-    return null;
-  }
-  const wsParsed = new URL(parsed.toString());
-  if (wsParsed.protocol === 'http:') wsParsed.protocol = 'ws:';
-  else if (wsParsed.protocol === 'https:') wsParsed.protocol = 'wss:';
-  wsParsed.search = '';
-  wsParsed.hash = '';
-  const cleanWsPath = wsParsed.pathname.replace(/\/+$/, '');
-  if (cleanWsPath === '') {
-    wsParsed.pathname = '/ws';
-  } else if (cleanWsPath.endsWith('/ws')) {
-    wsParsed.pathname = cleanWsPath;
-  } else {
-    wsParsed.pathname = `${cleanWsPath}/ws`;
-  }
-
-  const httpParsed = new URL(parsed.toString());
-  if (httpParsed.protocol === 'ws:') httpParsed.protocol = 'http:';
-  else if (httpParsed.protocol === 'wss:') httpParsed.protocol = 'https:';
-  httpParsed.search = '';
-  httpParsed.hash = '';
-  httpParsed.pathname = httpParsed.pathname.replace(/\/ws\/?$/, '').replace(/\/+$/, '');
-
-  return {
-    wsUrl: wsParsed.toString(),
-    httpBaseUrl: httpParsed.toString().replace(/\/+$/, ''),
-  };
 }
 
 function resolveRouteTier(rawKind: string | undefined, wsUrl: string): RouteKind {
@@ -521,22 +450,6 @@ export function formatCliHostList(result: CliHostsListResult): string {
   return `${lines.join('\n')}\n`;
 }
 
-function sameEndpointUrl(a: string, b: string): boolean {
-  const na = normalizeDaemonWsUrl(a);
-  const nb = normalizeDaemonWsUrl(b);
-  if (na && nb) {
-    return na.wsUrl.toLowerCase() === nb.wsUrl.toLowerCase();
-  }
-  return a.trim().replace(/\/+$/, '').toLowerCase() === b.trim().replace(/\/+$/, '').toLowerCase();
-}
-
-export type CliHostClientFactory = (opts: {
-  readonly environmentId: string;
-  readonly routes: readonly ClientRoute[];
-  readonly token?: string | undefined;
-  readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
-}) => GoodVibesClient;
-
 type HostProvenance =
   | { readonly kind: 'bootstrap' }
   | { readonly kind: 'user' }
@@ -552,11 +465,11 @@ type HostProvenance =
 export class CliMultiHostController {
   private readonly pool: MultiEnvironmentConnectionPool;
   private client: GoodVibesClient;
-  private readonly createClient: CliHostClientFactory;
-  private readonly connectTimeoutMs: number;
   private readonly dataDir?: string | undefined;
   private readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   private readonly savedProfiles = new Map<string, SavedHostProfile>();
+  /** Which version of a saved host the pool knows. */
+  private readonly registeredAsOf = new Map<string, number | undefined>();
   private initialHostId: string;
   private initialHostWsUrl: string;
   private readonly renewAccess: (() => Promise<ClientAccess | null>) | undefined;
@@ -598,24 +511,12 @@ export class CliMultiHostController {
     readonly peerTokens?: Readonly<Record<string, string | undefined>> | undefined;
     readonly initialHostId?: string | undefined;
     readonly initialLabel?: string | undefined;
-    readonly connectTimeoutMs?: number | undefined;
-    readonly clientFactory?: CliHostClientFactory | undefined;
     readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   }) {
     this.client = options.client;
     this.dataDir = options.dataDir;
-    this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
     this.onClientSwapped = options.onClientSwapped;
     this.renewAccess = options.renewAccess;
-    this.createClient = options.clientFactory ?? ((opts) => new GoodVibesClient({
-      environmentId: opts.environmentId,
-      routes: opts.routes,
-      ...(opts.token ? { token: opts.token } : {}),
-      ...(opts.renewAccess ? { renewAccess: opts.renewAccess } : {}),
-      reconnect: true,
-      compact: true,
-      showsFiles: false,
-    }));
     const normalized = normalizeDaemonWsUrl(options.initialWsUrl);
     const initialWsUrl = normalized?.wsUrl ?? options.initialWsUrl;
     const initialHttpUrl = normalized?.httpBaseUrl ?? options.initialWsUrl;
@@ -677,47 +578,40 @@ export class CliMultiHostController {
     });
     this.provenanceByEnv.set(this.activeHostId, { kind: 'bootstrap' });
 
-    if (this.dataDir) {
-      for (const profile of loadSavedHostProfiles(this.dataDir)) {
-        this.registerSavedProfileInPool(profile);
-      }
+    this.readSavedHosts();
+  }
+
+  /** Any window may have added, changed or removed one since the last time. */
+  private readSavedHosts(): void {
+    if (!this.dataDir) return;
+    const profiles = loadSavedHostProfiles(this.dataDir);
+    for (const id of this.savedProfiles.keys()) {
+      if (profiles.some((profile) => profile.id === id)) continue;
+      this.savedProfiles.delete(id);
+      this.registeredAsOf.delete(id);
+      if (id === this.activeHostId || id === this.initialHostId) continue;
+      this.pool.removeEnvironment(id);
+      this.metaByEnv.delete(id);
+      this.provenanceByEnv.delete(id);
+      this.tokenByEnv.delete(id);
     }
+    for (const profile of profiles) this.registerSavedProfileInPool(profile);
   }
 
   private registerSavedProfileInPool(profile: SavedHostProfile): void {
     this.savedProfiles.set(profile.id, profile);
-    if (profile.id === this.activeHostId || profile.id === this.initialHostId) {
+    if (profile.id === this.activeHostId || profile.id === this.initialHostId || this.registeredAsOf.get(profile.id) === profile.updatedAt) {
       return;
     }
     const norm = normalizeDaemonWsUrl(profile.url);
     if (!norm) return;
-    const routes: ClientRoute[] = [
-      {
-        id: profile.id,
-        kind: profile.routeTier,
-        url: norm.wsUrl,
-        httpBaseUrl: norm.httpBaseUrl,
-        label: profile.label,
-        primary: true,
-      },
-    ];
-    if (profile.relayUrl) {
-      const normRelay = normalizeDaemonWsUrl(profile.relayUrl);
-      if (normRelay) {
-        routes.push({
-          id: `${profile.id}:relay`,
-          kind: 'relay',
-          url: normRelay.wsUrl,
-          httpBaseUrl: normRelay.httpBaseUrl,
-          label: `${profile.label} (relay)`,
-        });
-      }
-    }
+    this.registeredAsOf.set(profile.id, profile.updatedAt);
     this.pool.registerEnvironment({
       environmentId: profile.id,
       label: profile.label,
-      routes,
-      powerState: 'online',
+      // The ways it is really reached over come with its key.
+      routes: [{ id: profile.id, kind: profile.routeTier, url: norm.wsUrl, httpBaseUrl: norm.httpBaseUrl, label: profile.label, primary: true }],
+      powerState: 'unknown',
       clearToken: true,
     });
     this.metaByEnv.set(profile.id, {
@@ -727,49 +621,6 @@ export class CliMultiHostController {
       status: 'online',
     });
     this.provenanceByEnv.set(profile.id, { kind: 'user' });
-  }
-
-  getSavedHostProfiles(): readonly SavedHostProfile[] {
-    return [...this.savedProfiles.values()];
-  }
-
-  saveHostProfile(
-    profile: Omit<SavedHostProfile, 'routeTier'> & { readonly routeTier?: string | undefined },
-  ): readonly SavedHostProfile[] {
-    const clean = validateSavedHostProfile(profile);
-    if (this.dataDir) {
-      const all = upsertSavedHostProfile(this.dataDir, clean);
-      this.savedProfiles.clear();
-      for (const p of all) this.registerSavedProfileInPool(p);
-      return all;
-    }
-    if (clean.isDefault) {
-      for (const [k, existing] of this.savedProfiles.entries()) {
-        if (existing.isDefault && k !== clean.id) {
-          const { isDefault: _drop, ...rest } = existing;
-          this.savedProfiles.set(k, rest);
-        }
-      }
-    }
-    this.registerSavedProfileInPool(clean);
-    return this.getSavedHostProfiles();
-  }
-
-  removeHostProfile(id: string): readonly SavedHostProfile[] {
-    const cleanId = id.trim();
-    const updated = this.dataDir ? removeSavedHostProfile(this.dataDir, cleanId) : undefined;
-    this.savedProfiles.delete(cleanId);
-    if (cleanId !== this.activeHostId && cleanId !== this.initialHostId) {
-      this.pool.removeEnvironment(cleanId);
-      this.metaByEnv.delete(cleanId);
-      this.provenanceByEnv.delete(cleanId);
-    }
-    if (updated) {
-      this.savedProfiles.clear();
-      for (const p of updated) this.savedProfiles.set(p.id, p);
-      return updated;
-    }
-    return this.getSavedHostProfiles();
   }
 
   getActiveHostSummary(): CliHostSummary {
@@ -1028,6 +879,7 @@ export class CliMultiHostController {
   }
 
   async refreshFromClusterRoutes(): Promise<CliHostsListResult> {
+    this.readSavedHosts();
     try {
       const res = await this.client.call<ClusterRoutesSnapshot>('cluster.routes', {});
       const routes = Array.isArray(res?.routes) ? res.routes : [];
@@ -1128,17 +980,24 @@ export class CliMultiHostController {
 
   /** A connection of its own to a host other than the active one, which stays as it is. The caller disposes of it. */
   async connectBeside(hostId: string): Promise<GoodVibesClient> {
-    const routes = this.pool.listEnvironments().find(({ environmentId }) => environmentId === hostId)
-      ?.routes.filter((route) => normalizeDaemonWsUrl(route.url) !== null) ?? [];
+    const access = await this.accessOfSaved(hostId);
+    const known = this.pool.listEnvironments().find(({ environmentId }) => environmentId === hostId);
+    const routes = access?.routes ?? known?.routes.filter((route) => normalizeDaemonWsUrl(route.url) !== null) ?? [];
     if (routes.length === 0) throw new Error('it has no TLS or loopback address');
-    const client = this.createBoundClient(hostId, routes, this.knownToken(hostId, routes)?.token);
+    const token = access ? access.token : this.knownToken(hostId, routes)?.token;
+    const client = this.createBoundClient(hostId, routes, token);
     try {
-      await this.connectWithFailFast(client);
+      await connectOrFail(client, hostId);
       return client;
     } catch (err) {
       client.dispose();
-      throw err;
+      throw await whyNoConnection(err, this.nameOf(hostId, known?.label, routes), { routes, token });
     }
+  }
+
+  private nameOf(id: string, label: string | undefined, routes: readonly ClientRoute[]): Pick<SavedHostProfile, 'id' | 'label' | 'url'> {
+    const saved = this.savedProfiles.get(id);
+    return { id, label: saved?.label ?? label ?? id, url: saved?.url ?? routes[0]?.httpBaseUrl ?? '' };
   }
 
   /** The token given for a host, as long as it was given for every one of these routes. */
@@ -1179,7 +1038,7 @@ export class CliMultiHostController {
   }
 
   private createBoundClient(environmentId: string, routes: readonly ClientRoute[], token: string | undefined): GoodVibesClient {
-    const client = this.createClient({
+    const client = createHostClient({
       environmentId,
       routes,
       ...(token !== undefined ? { token } : {}),
@@ -1195,39 +1054,13 @@ export class CliMultiHostController {
     return client;
   }
 
-  private async connectWithFailFast(targetClient: GoodVibesClient): Promise<void> {
-    let unsubDial: (() => void) | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await new Promise<void>((resolveDial, rejectDial) => {
-        let settled = false;
-        const settleOk = (): void => {
-          if (settled) return;
-          settled = true;
-          resolveDial();
-        };
-        const settleErr = (err: Error): void => {
-          if (settled) return;
-          settled = true;
-          rejectDial(err);
-        };
-        unsubDial = targetClient.subscribeState((st) => {
-          if (st.connection === 'reconnecting' || (st.connection === 'disconnected' && st.lastError)) {
-            settleErr(new Error(st.lastError || 'Host connection failed'));
-          }
-        });
-        timer = setTimeout(() => {
-          settleErr(new Error(`Timed out connecting to host after ${this.connectTimeoutMs}ms`));
-        }, this.connectTimeoutMs);
-        unrefTimer(timer);
-        void targetClient.connect().then(settleOk, (e: unknown) => {
-          settleErr(e instanceof Error ? e : new Error(String(e)));
-        });
-      });
-    } finally {
-      unsubDial?.();
-      if (timer !== undefined) clearTimeout(timer);
-    }
+  /** The ways to a host the user saved, and what this computer signs in with there. */
+  private async accessOfSaved(hostId: string): Promise<HostAccess | undefined> {
+    const saved = hostId === this.initialHostId ? undefined : this.savedProfiles.get(hostId);
+    if (!saved || !this.dataDir) return undefined;
+    const access = await readHostAccess(this.dataDir, saved);
+    if (access.routes.length === 0) throw neverPaired(saved);
+    return access;
   }
 
   async switchHost(
@@ -1256,6 +1089,7 @@ export class CliMultiHostController {
     let targetEnvId: string;
     let targetLabel: string;
     let targetRoutes: readonly ClientRoute[];
+    let savedAccess: HostAccess | undefined;
 
     if (matchedEnv) {
       if (matchedEnv.powerState === 'sleeping' || matchedEnv.powerState === 'offline') {
@@ -1263,7 +1097,8 @@ export class CliMultiHostController {
           `Host "${sanitizeDisplayText(matchedEnv.environmentId)}" is currently ${matchedEnv.powerState}; wake the node before switching.`,
         );
       }
-      const safeRoutes = matchedEnv.routes.filter((r) => normalizeDaemonWsUrl(r.url) !== null);
+      savedAccess = await this.accessOfSaved(matchedEnv.environmentId);
+      const safeRoutes = savedAccess?.routes ?? matchedEnv.routes.filter((r) => normalizeDaemonWsUrl(r.url) !== null);
       if (safeRoutes.length === 0) {
         throw new Error(`Host "${sanitizeDisplayText(matchedEnv.environmentId)}" has no valid TLS or loopback routes.`);
       }
@@ -1305,27 +1140,20 @@ export class CliMultiHostController {
     // Use an explicitly configured peer token (if any) or omit the token before dialing.
     const isSameHost = targetEnvId === prevHostId
       && targetRoutes.some((r) => sameEndpointUrl(r.url, prevHostWsUrl));
-    const known = this.knownToken(targetEnvId, targetRoutes);
+    const known = savedAccess ?? this.knownToken(targetEnvId, targetRoutes);
     const targetToken: string | undefined = opts?.token !== undefined
       ? (opts.token.trim() || undefined)
       : known
         ? known.token
         : (isSameHost ? prevToken : undefined);
 
-    const needsNewClient = !isSameHost || (opts?.token !== undefined && targetToken !== prevToken);
+    const needsNewClient = !isSameHost || ((opts?.token !== undefined || savedAccess !== undefined) && targetToken !== prevToken);
     const nextClient = needsNewClient ? this.createBoundClient(targetEnvId, targetRoutes, targetToken) : this.client;
 
     try {
-      await this.connectWithFailFast(nextClient);
+      await connectOrFail(nextClient, targetEnvId);
       const snapshot = await nextClient.call<ShellSnapshot>('shell.snapshot', {});
-      const primary = nextClient.getActiveRoute() ?? targetRoutes[0]!;
-      const nextDisplayUrl = primary.httpBaseUrl ?? primary.url;
-      if (opts?.token !== undefined) {
-        this.tokenByEnv.set(targetEnvId, {
-          token: targetToken,
-          wsUrls: targetRoutes.map((r) => r.url),
-        });
-      } else if (!this.tokenByEnv.has(targetEnvId)) {
+      if (opts?.token !== undefined || savedAccess !== undefined || !this.tokenByEnv.has(targetEnvId)) {
         this.tokenByEnv.set(targetEnvId, {
           token: targetToken,
           wsUrls: targetRoutes.map((r) => r.url),
@@ -1346,43 +1174,15 @@ export class CliMultiHostController {
         this.pool.setRoutes(targetEnvId, targetRoutes);
         this.pool.setPowerState(targetEnvId, 'online');
       }
-      this.metaByEnv.set(targetEnvId, {
-        label: targetLabel,
-        url: nextDisplayUrl,
-        wsUrl: primary.url,
-        status: 'online',
-      });
-      const prevClient = this.client;
-      this.client = nextClient;
-      this.activeHostId = targetEnvId;
-      this.activeHostLabel = targetLabel;
-      this.activeHostWsUrl = primary.url;
+      const { previous, ...switched } = this.goOnWith(targetEnvId, targetLabel, targetRoutes, nextClient, snapshot);
       if (needsNewClient) {
-        this.onClientSwapped?.(nextClient, prevClient);
         try {
-          prevClient.dispose();
+          previous.dispose();
         } catch {
           // ignore cleanup errors on superseded client
         }
       }
-
-      const hostSummary = this.listHosts().find((h) => h.id === targetEnvId) ?? {
-        id: targetEnvId,
-        label: targetLabel,
-        url: nextDisplayUrl,
-        wsUrl: primary.url,
-        routeTier: primary.kind,
-        status: 'online',
-        powerState: 'online',
-        active: true,
-        connection: this.client.getState().connection,
-      };
-      return {
-        host: hostSummary,
-        previousHostId: prevHostId,
-        snapshot,
-        client: nextClient,
-      };
+      return switched;
     } catch (err) {
       // Dedicated target client failed before swap: dispose it and leave the existing host client
       // completely untouched (preserving its boundEndpointKeys, auth token, cursor, and state).
@@ -1393,10 +1193,45 @@ export class CliMultiHostController {
           // ignore
         }
       }
-      throw new Error(
-        `Failed to switch to host "${sanitizeDisplayText(target)}": ${err instanceof Error ? err.message : String(err)} (reverted to "${sanitizeDisplayText(prevHostId)}")`,
-      );
+      const host = this.nameOf(targetEnvId, targetLabel, targetRoutes);
+      const why = await whyNoConnection(err, host, { routes: targetRoutes, token: targetToken });
+      throw why instanceof HostNotPairedError ? why : new Error(`Failed to switch to “${sanitizeDisplayText(host.label)}”: ${why.message}`, { cause: err });
     }
+  }
+
+  /** From here on the terminal works with this connection. The one until now is the caller's to end. */
+  private goOnWith(id: string, label: string, routes: readonly ClientRoute[], client: GoodVibesClient, snapshot: ShellSnapshot):
+  CliHostSwitchResult & { readonly previous: GoodVibesClient } {
+    const route = client.getActiveRoute() ?? routes[0]!;
+    const url = route.httpBaseUrl ?? route.url;
+    this.metaByEnv.set(id, { label, url, wsUrl: route.url, status: 'online' });
+    const { client: previous, activeHostId: previousHostId } = this;
+    this.client = client;
+    this.activeHostId = id;
+    this.activeHostLabel = label;
+    this.activeHostWsUrl = route.url;
+    if (client !== previous) this.onClientSwapped?.(client, previous);
+    const host = this.listHosts().find((h) => h.id === id) ?? {
+      id,
+      label,
+      url,
+      wsUrl: route.url,
+      routeTier: route.kind,
+      status: 'online',
+      powerState: 'online',
+      active: true,
+      connection: client.getState().connection,
+    };
+    return { host, previousHostId, snapshot, client, previous };
+  }
+
+  /** Goes on with a saved host that is open already. The connection until now is the caller's to end. */
+  moveTo({ host, access, client, snapshot }: OpenHost): CliHostSwitchResult & { readonly previous: GoodVibesClient } {
+    this.readSavedHosts();
+    this.tokenByEnv.set(host.id, { token: access.token, wsUrls: access.routes.map((r) => r.url) });
+    this.pool.setRoutes(host.id, access.routes);
+    this.pool.setPowerState(host.id, 'online');
+    return this.goOnWith(host.id, host.label, access.routes, client, snapshot);
   }
 
   dispose(): void {

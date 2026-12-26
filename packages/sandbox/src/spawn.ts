@@ -2,9 +2,11 @@ import { mkdtempSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type ContainmentCapabilities,
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
   detectBubblewrapPath,
+  detectContainmentCapabilities,
   detectLandlockBackend,
   detectSeatbeltPath,
   type SandboxBackend,
@@ -23,7 +25,9 @@ import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
+import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
+import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
@@ -40,8 +44,19 @@ setBackendSyncProbeRunner((cmd, options) => {
   return {
     exitCode: res.exitCode,
     stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
+    ...(res.stderr instanceof Uint8Array ? { stderr: res.stderr } : {}),
   };
 });
+
+/** All that programs are confined and limited with here. The tries run at the same time. */
+export async function detectWhatConfines(): Promise<ContainmentCapabilities & { readonly linuxCgroup: boolean }> {
+  const systemdRun = process.platform === 'linux' ? Bun.which('systemd-run') : null;
+  const scope = systemdRun === null ? undefined : Bun.spawn(scopeTry(systemdRun), { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const capabilities = detectContainmentCapabilities();
+  const exitCode = await scope?.exited;
+  const { available } = detectLinuxCgroupAvailability(exitCode === undefined ? undefined : { runProbe: () => ({ exitCode, stdout: new Uint8Array() }) });
+  return { ...capabilities, linuxCgroup: available };
+}
 
 /** Kept, because their input ends when they are forgotten. */
 const forAfterEnd: Bun.Subprocess[] = [];
@@ -124,6 +139,8 @@ export interface ContainedRunOptions {
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
+  /** Then `startExpendable` is not for it. */
+  readonly typedByUser?: boolean | undefined;
 }
 
 export interface ContainedRunResult {
@@ -132,6 +149,8 @@ export interface ContainedRunResult {
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly aborted: boolean;
+  /** It failed, and while it ran the system has ended a program because there was no memory left. `OUT_OF_MEMORY` says so. */
+  readonly outOfMemory?: boolean | undefined;
   readonly truncated: boolean;
   /** With `longOutput`, when `stdout` or `stderr` isn't all of it. */
   readonly wholeStdout?: WholeOutput | undefined;
@@ -418,14 +437,16 @@ export async function runContained(
     let timedOut = false;
     let aborted = false;
 
-    const proc = startIn(cwd, () => Bun.spawn(cmd, {
+    const hasRunOut = watchMemory();
+    const start = () => Bun.spawn(cmd, {
       cwd,
       env,
       stdin: options.input ?? 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: true,
-    }));
+    });
+    const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -478,6 +499,7 @@ export async function runContained(
       stderr: stderrRes.text,
       timedOut,
       aborted,
+      ...(exitCode !== 0 && hasRunOut() ? { outOfMemory: true } : {}),
       truncated: stdoutRes.truncated || stderrRes.truncated,
       ...(stdoutRes.whole ? { wholeStdout: stdoutRes.whole } : {}),
       ...(stderrRes.whole ? { wholeStderr: stderrRes.whole } : {}),
@@ -727,7 +749,7 @@ export function spawnContainedProcess(
     }
 
     const launcher = useSandbox ? undefined : options.launcher;
-    const proc = startIn(safeCwd, () => (launcher
+    const proc = startIn(safeCwd, () => startExpendable(() => (launcher
       ? Bun.spawn([...launcher, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
@@ -741,7 +763,7 @@ export function spawnContainedProcess(
           stdout: options.stdout ?? 'pipe',
           stderr: options.stderr ?? 'pipe',
           detached: true,
-        })));
+        }))));
 
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;

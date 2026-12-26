@@ -7,6 +7,7 @@
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import {
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   isPathAtOrInside,
@@ -15,7 +16,6 @@ import {
   listGoodVibesProductHomes,
   realPathsOf,
   resolveRealOrParent,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { foldersOfPerson } from './session-folder.ts';
@@ -47,7 +47,7 @@ const alsoReal = (paths: readonly string[]): readonly string[] => [...new Set([.
 /** What no command can read, by the paths these places are known by and by their real ones. */
 export function placesClosedToCommands(realHome = realHomeFolder()): readonly string[] {
   return alsoReal([
-    ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((sub) => join(realHome, sub)) : []),
+    ...(realHome ? closedInHome(realHome).map((sub) => join(realHome, sub)) : []),
     ...listGoodVibesProductHomes(realHome),
     ...collectRelocatedSensitiveEnvPaths(realHome).map(({ path }) => path),
   ]);

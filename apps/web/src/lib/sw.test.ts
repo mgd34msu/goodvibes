@@ -426,9 +426,14 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     sw.setFetchHandler(async () => {
       throw new Error('offline again');
     });
-    const cachedFallback = await sw.dispatchFetch('https://gv.example/places', { mode: 'navigate' });
+    const cachedFallback = await sw.dispatchFetch('https://gv.example/?from=home', { mode: 'navigate' });
     expect(cachedFallback.response?.status).toBe(200);
     expect(await cachedFallback.response?.text()).toContain('GoodVibes');
+
+    // The page finds its files next to itself, so any other address leads to it instead of showing it there
+    const elsewhere = await sw.dispatchFetch('https://gv.example/share/tok_1', { mode: 'navigate' });
+    expect(elsewhere.response?.status).toBe(302);
+    expect(elsewhere.response?.headers.get('location')).toBe('https://gv.example/#/share/tok_1');
   });
 
   test('the page for panels is answered offline and never without the sandbox that keeps it apart', async () => {

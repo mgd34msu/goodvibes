@@ -90,6 +90,8 @@ What GoodVibes sends can have any length. A text that is too long for one messag
 
 A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
 
+A token for Matrix, Microsoft Teams, Mattermost, or ntfy, and the password for IRC, go only to the server you saved them with. When you enter another server without a new token, nothing is sent, and the channel names both servers until you enter the token for the new one or change the server back.
+
 A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time. When there is no project for a message, GoodVibes says so in the chat, and what to do.
 
 You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off. While one of them can't be reached, the others can't know whether it still runs, so the first to take a message shows it in the chat service: with an 👀 reaction in Slack and Discord (in Discord after a short message that disappears again, and in both with a short message that stays if the bot is not allowed to react), and with a note in a separate topic on ntfy. Telegram has no such mark, so the first message after one of them went off can wait for up to a minute there.

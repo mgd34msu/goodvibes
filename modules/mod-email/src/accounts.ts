@@ -4,6 +4,7 @@ import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
   readBoundedJsonStrict,
+  runStatements,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import type { AccountRequest } from './api-attachments.ts';
@@ -229,7 +230,7 @@ export class EmailAccountRegistry {
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
   ) {
-    this.db.exec(EMAIL_ACCOUNTS_DDL);
+    runStatements(this.db, EMAIL_ACCOUNTS_DDL);
     this.db.exec(MAIL_WALKS_DDL);
   }
 

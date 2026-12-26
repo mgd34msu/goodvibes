@@ -12,6 +12,7 @@ import {
   type ClientRuntimeState,
   type EventDraft,
   type GoodVibesClient,
+  type PurchasePage,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -119,8 +120,16 @@ export function PersonalView(props: {
   const [addresses, setAddresses] = useState<Array<{ id: string; label: string; recipient: string; street: string; city: string; region: string; postalCode: string; country: string }>>([]);
   const [standingRules, setStandingRules] = useState<Array<{ id: string; merchantPattern: string; maxAmountUsd: number; profileId: string }>>([]);
   const [, showPurchases] = useReducer((n: number) => n + 1, 0);
+  /** What the purchases are read with, and why that did not go the last time. */
+  const purchasesReadRef = useRef<{ readonly from?: Asker; failure?: unknown }>({});
   const purchaseList = useMemo(
-    () => client && new PurchaseList((params) => client.call('payments.windows.list', params), showPurchases),
+    () => client && new PurchaseList((params) => {
+      const now = purchasesReadRef.current;
+      return (now.from ?? client).call<PurchasePage>('payments.windows.list', params).catch((err: unknown) => {
+        now.failure = err;
+        throw err;
+      });
+    }, showPurchases),
     [client],
   );
   const purchasesWaiting = purchaseList?.purchases?.filter(waitsForUser).length ?? 0;
@@ -317,7 +326,6 @@ export function PersonalView(props: {
         from.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(insteadOf({ addresses: [] })),
         from.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(insteadOf({ rules: [] })),
         from.call<{ value?: unknown }>('settings.get', { key: PURCHASE_WAIT.key }).catch(insteadOf(null)),
-        purchaseList?.read(),
       ]);
       const profiles = profRes.profiles ?? [];
       return () => {
@@ -360,13 +368,22 @@ export function PersonalView(props: {
   const { readings, load } = useReadings(client);
   const loadTab = async (expectedTab: PersonalTab = tab, why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
     if (activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
-    await load(expectedTab, async (from, isNewest) => {
-      const show = await readTab(from, expectedTab);
-      if (!isNewest()) return false;
-      show();
-      return true;
-    }, why);
+    await Promise.all([
+      load(expectedTab, async (from, isNewest) => {
+        const show = await readTab(from, expectedTab);
+        if (!isNewest()) return false;
+        show();
+        return true;
+      }, why),
+      expectedTab === 'payments' ? loadPurchases(why) : undefined,
+    ]);
   };
+  const loadPurchases = (why?: WhyRead, read = () => purchaseList?.read()): Promise<void> => load('purchases', async (from) => {
+    const now: typeof purchasesReadRef.current = { from };
+    purchasesReadRef.current = now;
+    await read();
+    if (now.failure !== undefined) throw now.failure;
+  }, why);
 
   useEffect(() => {
     setConfirmAction(null);
@@ -393,7 +410,7 @@ export function PersonalView(props: {
 
   // The agent opened a purchase or went on with one, or it was decided somewhere else.
   useEffect(() => {
-    if (tab === 'payments' && state.purchaseChanges !== undefined) void purchaseList?.read();
+    if (tab === 'payments' && state.purchaseChanges !== undefined) void loadPurchases({ isChanged: true });
   }, [state.purchaseChanges]);
 
   /** After a sync, or a change of what the calendar gets its events from. */
@@ -1103,12 +1120,8 @@ export function PersonalView(props: {
                   <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                   <button type="button" className="gv-btn" onClick={() => void loadTab('payments')}>Refresh</button>
                 </div>
-                {purchaseList?.problem !== undefined && (
-                  <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>The purchases could not be loaded: {purchaseList.problem}</div>
-                )}
-                {purchaseList?.purchases === undefined ? (
-                  purchaseList?.problem === undefined && <div className="gv-muted" style={{ fontSize: 12 }}>Loading…</div>
-                ) : purchaseList.purchases.length === 0 ? (
+                <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
+                {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
                 ) : (
                   purchaseList.purchases.map((purchase) => {
@@ -1149,9 +1162,9 @@ export function PersonalView(props: {
                       </div>
                     );
                   })
-                )}
+                ))}
                 {purchaseList?.hasOlder && (
-                  <button type="button" className="gv-btn" onClick={() => void purchaseList.readOlder()}>Show older</button>
+                  <button type="button" className="gv-btn" onClick={() => void loadPurchases({ isByPerson: true }, () => purchaseList.readOlder())}>Show older</button>
                 )}
 
                 <div className="gv-section-label">Cards ({cards.length})</div>

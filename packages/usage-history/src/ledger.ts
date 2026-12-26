@@ -1,7 +1,7 @@
 /** What every reply in GoodVibes used, as the program that gave it said. */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { costsFromRunningTotals, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { costsFromRunningTotals, runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 export const MAX_RECORDED_TOKENS_PER_TURN = 1_000_000_000;
 export const MAX_RECORDED_COST_USD = 1_000_000;
@@ -57,7 +57,7 @@ const MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   name: 'usage_ledger_v1',
   checksumSource: LEDGER_DDL + CARRY_FORWARD,
   up(db) {
-    db.exec(LEDGER_DDL);
+    runStatements(db, LEDGER_DDL);
     if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_usage_ledger'").get()) return;
     db.exec(CARRY_FORWARD);
     correctClaudeCodeCosts(db);

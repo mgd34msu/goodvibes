@@ -1,7 +1,7 @@
 /** Which mails stand on one page of a folder, and which of them a search is after. */
 import type { Database } from 'bun:sqlite';
 import { foldSearchText } from '@goodvibes/contracts';
-import { rowsWithWord, searchedWords, type IndexedTexts, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { rowsWithWord, runStatements, searchedWords, type IndexedTexts, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { EmailFolder } from './headers-and-attachments.ts';
 
 const MAIL_TEXTS: IndexedTexts = { table: 'mod_emails', index: 'mod_emails_fts', text: 'body' };
@@ -29,7 +29,7 @@ export const MAIL_LIST_MIGRATION: SchemaMigrationSpec = {
   name: 'mod_email_v6_list_and_search',
   checksumSource: MAIL_LIST_DDL,
   up(db: Database): void {
-    db.exec(MAIL_LIST_DDL);
+    runStatements(db, MAIL_LIST_DDL);
     db.exec("INSERT INTO mod_emails_fts(mod_emails_fts) VALUES ('rebuild')");
   },
 };

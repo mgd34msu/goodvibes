@@ -20,7 +20,7 @@ import { whyFetchFailed } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acpInitializeParams, type AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { SERVICE_ENDS, type FetchOptions } from '@goodvibes/driver-core';
-import { freeSpaceIn, readBoundedJsonStrict, removeTreeSync, requestUntilSilent, sizeText } from '@goodvibes/sandbox';
+import { freeSpaceIn, isDiskFull, readBoundedJsonStrict, removeTreeSync, requestUntilSilent, sizeText } from '@goodvibes/sandbox';
 import { readLines, stopProgram } from './agy-process.ts';
 import { antigravitySetupEnvironment } from './environment.ts';
 import { AntigravityError } from './error.ts';
@@ -197,10 +197,6 @@ async function fetchRest(release: AntigravityRelease, archive: PartialArchive, d
     if (isDiskFull(err)) throw new AntigravityError('The disk filled up while Antigravity was downloaded.');
     throw new Interrupted(whyFetchFailed(err, release.url));
   }
-}
-
-function isDiskFull(err: unknown): boolean {
-  return err instanceof Error && 'code' in err && (err.code === 'ENOSPC' || err.code === 'EDQUOT');
 }
 
 /** Goes on after each break, and gives up only when several tries in a row brought nothing more. */

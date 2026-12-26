@@ -14,7 +14,7 @@ const LAYER_PRIORITY: Record<ModalLayer, number> = {
 /** The notices lie above every dialog and stay in reach while one is open: their controls come after its last one. */
 export const NOTICES_ID = 'gv-notices';
 
-const FOCUSABLE_SELECTOR = [
+export const FOCUSABLE_SELECTOR = [
   'a[href]',
   'area[href]',
   'button:not([disabled])',
@@ -114,6 +114,17 @@ function restoreModalFocus(prev: HTMLElement | null): void {
     }
   }
   focusModalEntry(top);
+}
+
+export const canTakeFocus = (el: HTMLElement): boolean => canRestoreFocusTo(el, null);
+
+/** The dialog that lies on top of the others, if one is open. */
+export const openDialog = (): HTMLElement | null => getTopmostEntry()?.getDialog() ?? null;
+
+/** Puts the focus on the first control of that dialog. */
+export function enterOpenDialog(): void {
+  const top = getTopmostEntry();
+  if (top) focusModalEntry(top);
 }
 
 function isElementFocusable(el: HTMLElement, dialog: HTMLElement): boolean {

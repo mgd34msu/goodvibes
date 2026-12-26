@@ -295,7 +295,7 @@ export function handleTerminalEvent(
       }
     } else if (tui.modal.kind === 'shortcuts') {
       const { cols, rows } = tui.getSize();
-      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows, tui.keybindings);
       const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
       const nextIdx = up
         ? Math.max(0, cur - 3)
@@ -989,7 +989,7 @@ export function handleTerminalEvent(
     }
     if (tui.modal.kind === 'shortcuts') {
       const { cols, rows } = tui.getSize();
-      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows, tui.keybindings);
       const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
       if (nav === 'choose' || ev.char === '?' || ev.char === 'q') {
         actions.closeModal(null);

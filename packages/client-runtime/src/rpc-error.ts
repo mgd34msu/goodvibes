@@ -1,3 +1,4 @@
+import { NOT_REACHED, STOPPING_CODE } from './not-reached.ts';
 import { relayBase64UrlEncode } from './relay-client.ts';
 
 export interface GoodVibesRpcErrorFields {
@@ -61,6 +62,8 @@ export interface GoodVibesRpcCallOptions {
   readonly signal?: AbortSignal | undefined;
   /** The caller shows how it goes on and what stops it, so that it isn't among `state.waitingCalls`. */
   readonly isShown?: boolean | undefined;
+  /** The service says that it works on the call. It is asked when the answer isn't there after a second. */
+  readonly onRunning?: (() => void) | undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -110,7 +113,8 @@ export function parseStructuredRpcError(
   const details = pick('details');
 
   const message =
-    readNonEmptyString(nestedErrorObj?.['message'])
+    (code === STOPPING_CODE ? NOT_REACHED : undefined)
+    ?? readNonEmptyString(nestedErrorObj?.['message'])
     ?? nestedErrorString
     ?? readNonEmptyString(top?.['message'])
     ?? code

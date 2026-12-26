@@ -50,7 +50,7 @@ Connections are kept in `~/.goodvibes/v4/providers.json` (JSON array or `{ "prov
 ```
 
 - Supported `protocol` values: `"openai"` (default), `"anthropic"`, or `"gemini"`.
-- `apiKeyEnv` names an environment variable or a stored key. Leave it out if the server needs no key. A key that you type in the settings is used instead of it.
+- `apiKeyEnv` names an environment variable or a stored key. Leave it out if the server needs no key. When you type a key in the settings, the name of that stored key takes its place. It begins with `provider.connection.<id>`.
 - An id must not be that of a built-in provider or `multi`, and must not contain `/`, `:`, or whitespace. An entry that can't be used is shown in the settings with the reason.
 - The address must be `http` or `https`. Addresses that give out the credentials of a cloud machine are refused.
 

@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, loadConnections, loadDecisionModel } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, loadConnections, loadDecisionModel, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -30,11 +30,13 @@ import {
 } from '@goodvibes/contracts';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { followBegunCommits } from '../begun-commits.ts';
 import {
   CORE_SLASH_COMMANDS,
   isVimQuitShortcut,
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
+  type ResourceInspectorModalKind,
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
@@ -83,6 +85,7 @@ import {
   openChangesModal,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
+import { refreshChanges } from './modal-keys/changes-inspectors.ts';
 import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
@@ -91,7 +94,8 @@ import {
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
 import { openConnection } from './connections.ts';
-import { searchMemories } from './modal-keys/inspector-items.ts';
+import { reloadList, searchMemories } from './modal-keys/inspector-items.ts';
+import { mustFillAgain, whatStays } from './fill-again.ts';
 import {
   filterProviderModalEntries,
   newConnectionEntry,
@@ -112,7 +116,7 @@ import {
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
-import { answered, doneNotice, failedNotice } from './modals/notice.ts';
+import { answered, doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { DecisionModelState } from './modals/settings.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
@@ -248,6 +252,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
       })
       .catch(() => {});
+  };
+
+  let stopFollowingCommits = (): void => {};
+  /** For the commits on this computer whose app was closed before they ended. */
+  const followCommits = (): void => {
+    stopFollowingCommits();
+    if (tui.deps.sshActive) return;
+    stopFollowingCommits = followBegunCommits(tui.dataDir, tui.client, (note, isError) => {
+      if (tui.closed) return;
+      showNote(tui, note, isError);
+      refreshGitDirty();
+      renderNow();
+    });
   };
 
   /** Use the saved choice of what replies show, unless the command line made it. */
@@ -739,7 +756,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             : failedNotice('Stale daemon: restart dev:daemon for live models.dev catalog');
           return;
         }
-        if (force) wm.statusNotice = failedNotice('Offline or unavailable — using cached model catalog');
+        const isEmpty = wm.models.length === 0;
+        if (force || isEmpty) wm.statusNotice = failure(whyNotLoaded(err), `The models could not be ${isEmpty ? 'loaded' : 'refreshed'}`);
       })
       .finally(() => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -1045,7 +1063,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const reader = () => {
     const notRead = new Map<string, string>();
     const ask = <T>(row: string, asked: Promise<T>): Promise<T | undefined> => asked.catch((err: unknown) => {
-      notRead.set(row, `This could not be loaded: ${(err instanceof Error ? err.message : String(err)).replace(/[.\s]+$/, '')}.`);
+      notRead.set(row, `This could not be loaded: ${whyNotLoaded(err).replace(/[.\s]+$/, '')}.`);
       return undefined;
     });
     return {
@@ -1055,7 +1073,51 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
   };
 
-  const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions): Promise<void> => {
+  /** The lists that are read again on every change, and when the connection is back. */
+  const FOLLOWED_LISTS: ReadonlySet<ResourceInspectorModalKind> = new Set(['channels', 'schedules', 'work']);
+  let opened: {
+    readonly screen: ActiveWorkspaceModal;
+    readonly kind: WorkspaceModalKind;
+    readonly opts: WorkspaceModalOptions | undefined;
+    /** There was no connection to fill it with. */
+    readonly isUnfilled: boolean;
+  } | undefined;
+  const isAway = (): boolean => tui.client.getState().connection !== 'connected';
+
+  /** `before` is the same screen as it is open now. It stays until there is something to show in its place. */
+  const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
+    const wasAway = isAway();
+    const building = buildWorkspaceModal(kind, opts, before);
+    const { modalGen } = tui;
+    await building;
+    if (tui.closed || tui.modalGen !== modalGen) return;
+    const screen = tui.activeWorkspaceModal;
+    opened = screen ? { screen, kind, opts, isUnfilled: wasAway || isAway() } : undefined;
+    if (wasAway && !isAway()) await fillOpenScreen();
+  };
+
+  /** Reads what the open screen shows again, now that the connection is back. The other screens do that themselves. */
+  const fillOpenScreen = async (): Promise<void> => {
+    const screen = tui.activeWorkspaceModal;
+    if (screen?.kind === 'changes') {
+      void refreshChanges(tui, { renderNow }, screen);
+      return;
+    }
+    if (screen?.kind === 'inspector') {
+      if (FOLLOWED_LISTS.has(screen.resourceKind)) return;
+      if (await reloadList(tui, screen, () => !tui.closed && tui.activeWorkspaceModal === screen)) renderNow();
+      return;
+    }
+    if (!screen || opened?.screen !== screen || !mustFillAgain(screen, opened.isUnfilled)) return;
+    const { kind, opts } = opened;
+    await openWorkspaceModal(kind, { initialQuery: opts?.initialQuery, initialTab: opts?.initialTab }, screen);
+    const filled = tui.activeWorkspaceModal;
+    if (tui.closed || !filled || filled === screen || filled.kind !== screen.kind) return;
+    Object.assign(filled, whatStays(screen));
+    renderNow();
+  };
+
+  const buildWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
     if (tui.deps.sshActive && SSH_DISABLED_WORKSPACE_MODALS.has(kind)) {
@@ -1072,17 +1134,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       || tui.hostGen !== hostGen
       || tui.modalGen !== modalGen
       || tui.sessionSwitchGen !== switchGen
-      || tui.activeSessionId !== openSessionId;
-    cancelActiveOAuthIfAny();
-    if (tui.modalResolve) {
-      const prev = tui.modalResolve;
-      tui.modalResolve = null;
-      prev(null);
+      || tui.activeSessionId !== openSessionId
+      || (before !== undefined && tui.activeWorkspaceModal !== before);
+    if (!before) {
+      cancelActiveOAuthIfAny();
+      if (tui.modalResolve) {
+        const prev = tui.modalResolve;
+        tui.modalResolve = null;
+        prev(null);
+      }
+      // Clear any active modal immediately before awaiting async RPCs so masked input submodes
+      // or zombie pickers can never remain live while the replacement modal is loading.
+      tui.activeWorkspaceModal = null;
+      tui.modal = null;
     }
-    // Clear any active modal immediately before awaiting async RPCs so masked input submodes
-    // or zombie pickers can never remain live while the replacement modal is loading.
-    tui.activeWorkspaceModal = null;
-    tui.modal = null;
 
     if (kind === 'help') {
       openShortcutsModal();
@@ -1474,7 +1539,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'open:mail',
           category: 'Workspace',
           label: 'Mail',
-          description: 'Read the mail of your email accounts, and open or save the files that came with it.',
+          description: 'Read, answer and write mail with your email accounts, and open or save the files that came with it.',
           kind: 'action',
           value: 'Open',
         },
@@ -2107,7 +2172,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
+  let isClosing = (): void => {};
+  const untilClosed = new Promise<void>((resolve) => { isClosing = resolve; });
   const screenHooks = {
+    untilClosed,
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
@@ -2266,6 +2334,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       syncSpinner();
       refreshAutonomyFallback();
       refreshGitDirty();
+      followCommits();
       renderNow();
     },
     exitTui: () => {
@@ -2406,7 +2475,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
-      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
+      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read, answer and write mail, and open or save the files that came with it' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Modal', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
@@ -2881,6 +2950,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     openInBrowser: openUrlInBrowserBestEffort,
     lendTerminal,
     refreshGitDirty,
+    followCommits,
     refreshAutonomyFallback,
     resyncActiveSession,
     setThemeId: screenHooks.setThemeId,
@@ -2936,10 +3006,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
-    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
+    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
-    if (reconnectedNow) refreshDecisionModel(tui, actions);
+    if (reconnectedNow) {
+      refreshDecisionModel(tui, actions);
+      void fillOpenScreen();
+    }
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
@@ -3084,7 +3157,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.finishLoop = (): void => {
       if (tui.closed) return;
       tui.closed = true;
-    frameScheduler.dispose();
+      isClosing();
+      frameScheduler.dispose();
       resolveLoop();
     };
 
@@ -3127,6 +3201,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     loadReplyDetails();
     refreshGitDirty();
+    followCommits();
     void refreshPluginCommands();
 
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
@@ -3208,6 +3283,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const unanswered = tui.pendingPluginPrompts.shift()!;
       void tui.client.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
     }
+    stopFollowingCommits();
     unsubEvents();
     unsubState();
     unsubSyntax();

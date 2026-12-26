@@ -31,7 +31,7 @@ import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } fro
 const SHOWN_AT = '/run/goodvibes-git-settings';
 const FILE_NAME = 'config';
 /** The settings are held several times while they are compared. A command can make its copy as large as it wants. */
-const MEMORY_SHARE = 16;
+export const MEMORY_SHARE = 16;
 const NAMED_SETTINGS = 20;
 
 /** The values of each setting. Null is a setting without a value. */

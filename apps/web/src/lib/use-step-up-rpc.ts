@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { NotReachedError } from '@goodvibes/client-runtime';
 import {
   StepUpCancelledError,
   callRpcWithStepUp,
@@ -6,6 +7,7 @@ import {
   isStepUpCancelledError,
   nextStepUpPromptId,
   resolveStepUpRpcBinding,
+  untilRunning,
   unwrapStepUpRawClient,
   type CallRpcWithStepUpOptions,
   type StepUpChallengePrompt,
@@ -104,7 +106,7 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
   ): Promise<TResult> => {
     const reqClient = rawClient;
     if (!reqClient) {
-      throw new Error('GoodVibes client is not connected');
+      throw new NotReachedError();
     }
     try {
       return await callRpcWithStepUp<TResult>(reqClient, method, params, undefined, options);
@@ -176,15 +178,12 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
       current.reject(new StepUpCancelledError('Connection changed before passkey step-up completed.'));
       return;
     }
-    let result: unknown;
+    let result: Promise<unknown> | undefined;
     try {
-      result = await callRpcWithStepUp(
-        current.client,
-        current.method,
-        current.params,
-        assertion,
-        current.options,
-      );
+      await untilRunning((onRunning) => {
+        result = callRpcWithStepUp(current.client, current.method, current.params, assertion, { ...current.options, onRunning });
+        return result;
+      });
     } catch (err) {
       if (unmountedRef.current || queueRef.current[0] !== current || latestClientRef.current !== current.client) {
         return;

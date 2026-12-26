@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_CALENDAR_EVENTS_DDL } from '@goodvibes/contracts';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_CALENDAR_V1_DDL = `
   ${MOD_CALENDAR_EVENTS_DDL}
@@ -117,10 +117,10 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of MOD_CALENDAR_V2_COLUMNS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_calendar_events ADD COLUMN ${col} ${def}`);
       }
-      db.exec(MOD_CALENDAR_V2_MARK_ALL_DAY);
+      runStatements(db, MOD_CALENDAR_V2_MARK_ALL_DAY);
       if (hasTable(db, 'mod_calendar_subscriptions')) {
         db.exec(MOD_CALENDAR_READ_FEEDS_AGAIN);
-        db.exec(MOD_CALENDAR_V2_FEED_EVENTS);
+        runStatements(db, MOD_CALENDAR_V2_FEED_EVENTS);
       }
       if (hasTable(db, 'mod_calendar_accounts')) db.exec(MOD_CALENDAR_V2_ACCOUNT_EVENTS);
     },

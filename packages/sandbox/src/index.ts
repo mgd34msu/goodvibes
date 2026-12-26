@@ -9,6 +9,7 @@ export {
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
+  ONLY_TO_SAVE,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,
@@ -41,7 +42,8 @@ export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, write
 export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
-export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
+export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
+export { runStatements } from './sql-statements.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -90,6 +92,7 @@ export {
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
   resolvePathThroughSymlinks,
+  startIn,
 } from './paths.ts';
 export {
   buildSanitizedEnv,
@@ -127,7 +130,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
-export { discardFolder, madeSessionFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
+export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,
@@ -175,7 +178,7 @@ export {
   type RoomFor,
   type TooLargeMessage,
 } from './messages.ts';
-export { JoinedOutput, LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
   endCommand,
   launchDetachedCommand,

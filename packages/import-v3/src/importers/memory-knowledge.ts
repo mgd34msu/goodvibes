@@ -157,7 +157,8 @@ export function importMemoryAndKnowledge(ctx: ImportContext): {
 
   // 4. Read-only import of v3 memories & knowledge graph (`shared/memory.sqlite` + `shared/knowledge.sqlite`)
   const ensureKnowledgeTables = (): void => {
-    ctx.sink.db.exec(`${MOD_KNOWLEDGE_NODES_DDL}\n${MOD_KNOWLEDGE_EDGES_DDL}`);
+    ctx.sink.db.exec(MOD_KNOWLEDGE_NODES_DDL);
+    ctx.sink.db.exec(MOD_KNOWLEDGE_EDGES_DDL);
   };
 
   for (const sqliteRel of [

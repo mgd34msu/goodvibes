@@ -46,6 +46,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
 }) {
   const [typed, setTypedState] = useState(unsaved.current ?? NOTHING_TYPED);
   const [toRemove, setToRemove] = useState<CalendarFeed>();
+  const [isAddingFeed, setIsAddingFeed] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const formRef = useRef<HTMLDivElement>(null);
   const typedRef = useRef(typed);
@@ -185,13 +186,13 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
       <button
         type="button"
         className="gv-btn"
-        disabled={!feed.label.trim() || !feed.url.trim()}
+        disabled={isAddingFeed || !feed.label.trim() || !feed.url.trim()}
         onClick={() => {
-          setFeed({ ...feed, url: '' });
+          setIsAddingFeed(true);
           void run((c) => c.call('calendar.subscriptions.add', { label: feed.label.trim(), url: feed.url.trim() }), () => {
             setFeed(NOTHING_TYPED.feed);
             done(`Following ${feed.label.trim()}`);
-          });
+          }).finally(() => setIsAddingFeed(false));
         }}
       >
         Follow Feed

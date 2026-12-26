@@ -171,8 +171,9 @@ export class LongOutput {
 
   /** How much there is, and where: with a path once there is a file. */
   get all(): WholeOutput {
+    const { bytes, newLines, isInLine } = this;
     const path = this.place && this.inFile > 0 ? join(this.place.shownAs, this.name) : undefined;
-    return { bytes: this.bytes, lines: this.newLines + (this.isInLine ? 1 : 0), path };
+    return { bytes, lines: linesOf({ newLines, isInLine }), path };
   }
 
   /** All of it, or its beginning and its end, and between them what is missing there and where it can be read. */
@@ -182,28 +183,48 @@ export class LongOutput {
     const startSize = Math.min(startSizeOf(shown), this.startSize);
     const start = kept.subarray(0, startSize);
     const end = (this.end ? Buffer.concat(this.end) : kept).subarray(-Math.min(shown - startSize, this.endSize));
-    // Whole lines, unless they are so long that little would be left.
-    const lastLine = start.lastIndexOf(NEW_LINE) + 1;
-    const until = lastLine > start.length / 2 ? lastLine : wholeCharacters(start);
-    const nextLine = end.indexOf(NEW_LINE) + 1;
-    const beginsLine = nextLine > 0 && nextLine < end.length / 2;
-    let from = beginsLine ? nextLine : 0;
-    while (from < 3 && ((end[from] ?? 0) & 0xc0) === 0x80) from += 1;
-    const [first, last] = [start.subarray(0, until), end.subarray(from)];
-    return `${first.toString('utf8').replace(/\n$/, '')}\n${this.note(first, last, beginsLine)}\n${last.toString('utf8')}`;
+    const { bytes, newLines, isInLine, inFile } = this;
+    return shownOutput({ start, end, bytes, newLines, isInLine, inFile, path: this.all.path });
   }
+}
 
-  private note(first: Uint8Array, last: Uint8Array, beginsLine: boolean): string {
-    const { bytes, lines, path } = this.all;
-    const from = newLinesIn(first) + 1;
-    const to = Math.max(from, this.newLines - newLinesIn(last) + (beginsLine ? 0 : 1));
-    const missing = `${amount(bytes - first.length - last.length)} of ${amount(bytes)}`;
-    const what = lines === 1 ? `${missing}, all in one line` : `lines ${from} to ${to} of ${lines}, ${missing}`;
-    const where = !path ? 'The rest could not be kept'
-      : this.inFile < bytes ? `Only the first ${amount(this.inFile)} of it are in ${path}, because the disk has no room for more`
-      : `All of it is in ${path}${lines === 1 ? '' : `, which goes on from line ${from}`}`;
-    return `[Left out here: ${what}. ${where}.]`;
-  }
+/** What there is of an output that is too long to be shown, wherever it was kept. */
+export interface OutputParts {
+  readonly start: Buffer;
+  readonly end: Buffer;
+  /** How long all of it is. */
+  readonly bytes: number;
+  readonly newLines: number;
+  /** Whether it ends in the middle of a line. */
+  readonly isInLine: boolean;
+  /** The file with all of it, and how much of it is in there. */
+  readonly path?: string | undefined;
+  readonly inFile: number;
+}
+
+const linesOf = ({ newLines, isInLine }: Pick<OutputParts, 'newLines' | 'isInLine'>): number => newLines + (isInLine ? 1 : 0);
+
+/** The beginning and the end of a long output, and between them what is missing there and where it can be read. */
+export function shownOutput(output: OutputParts): string {
+  const { start, end, bytes, newLines, path, inFile } = output;
+  // Whole lines, unless they are so long that little would be left.
+  const lastLine = start.lastIndexOf(NEW_LINE) + 1;
+  const until = lastLine > start.length / 2 ? lastLine : wholeCharacters(start);
+  const nextLine = end.indexOf(NEW_LINE) + 1;
+  const beginsLine = nextLine > 0 && nextLine < end.length / 2;
+  let skipped = beginsLine ? nextLine : 0;
+  while (skipped < 3 && ((end[skipped] ?? 0) & 0xc0) === 0x80) skipped += 1;
+  const [first, last] = [start.subarray(0, until), end.subarray(skipped)];
+
+  const lines = linesOf(output);
+  const from = newLinesIn(first) + 1;
+  const to = Math.max(from, newLines - newLinesIn(last) + (beginsLine ? 0 : 1));
+  const missing = `${amount(bytes - first.length - last.length)} of ${amount(bytes)}`;
+  const what = lines === 1 ? `${missing}, all in one line` : `lines ${from} to ${to} of ${lines}, ${missing}`;
+  const where = !path ? 'The rest could not be kept'
+    : inFile < bytes ? `Only the first ${amount(inFile)} of it are in ${path}, because the disk has no room for more`
+    : `All of it is in ${path}${lines === 1 ? '' : `, which goes on from line ${from}`}`;
+  return `${first.toString('utf8').replace(/\n$/, '')}\n[Left out here: ${what}. ${where}.]\n${last.toString('utf8')}`;
 }
 
 /** What several streams of a command write, as one output. None of them cuts into a line of another. */

@@ -813,7 +813,7 @@ export interface StepUpDispatchGate {
 }
 
 export interface RelayRequestFactsProvider {
-  methodFacts(req: { readonly method: string; readonly path: string }): StepUpMethodFacts | null;
+  methodFacts(req: { readonly method: string; readonly path: string; readonly principalId: string }): StepUpMethodFacts | null;
   principalId(
     headers: Readonly<Record<string, string | undefined>>,
     canonicalHeaders?: Headers,
@@ -1132,7 +1132,7 @@ export function wrapDispatchWithStepUp(
       return dispatchWithContext();
     }
 
-    const methodFacts = facts?.methodFacts({ method: normalizedMethod, path: bindingPath }) ?? null;
+    const methodFacts = facts?.methodFacts({ method: normalizedMethod, path: bindingPath, principalId }) ?? null;
     let sessionId: string | undefined;
     const sessionMatch = /^\/api\/sessions\/([^/]+)/.exec(pathname);
     if (sessionMatch) {
@@ -1236,7 +1236,7 @@ export function wrapDispatchWithStepUp(
         };
       }
     } else {
-      const postMethodFacts = facts?.methodFacts({ method: normalizedMethod, path: bindingPath }) ?? methodFacts;
+      const postMethodFacts = facts?.methodFacts({ method: normalizedMethod, path: bindingPath, principalId }) ?? methodFacts;
       if (gate.requireStepUp() && callNeedsStepUp(postMethodFacts, normalizedMethod)) {
         return {
           status: 428,

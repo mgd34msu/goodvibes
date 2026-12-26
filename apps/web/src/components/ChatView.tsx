@@ -153,6 +153,9 @@ const ProgramSignInDialog = lazy(() =>
 const SecretPromptCard = lazy(() =>
   import('./SecretPromptCard.tsx').then((m) => ({ default: m.SecretPromptCard })),
 );
+const KeptDictations = lazy(() =>
+  import('./KeptDictations.tsx').then((m) => ({ default: m.KeptDictations })),
+);
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
@@ -404,6 +407,10 @@ export function ChatView(props: {
     wakePhrase,
     wakeState,
     wakeDetail,
+    language: spokenLanguage,
+    keptDictations,
+    readDesktopDictations,
+    addSpoken,
     toggleVoiceInput,
     bargeInSpeech,
     speakMessage,
@@ -2011,6 +2018,18 @@ export function ChatView(props: {
           phrase={wakePhrase}
           onDisable={() => setWakeSettingsInStorage(false)}
         />
+        {keptDictations.length > 0 && (
+          <Suspense fallback={null}>
+            <KeptDictations
+              dictations={keptDictations}
+              client={client}
+              language={spokenLanguage}
+              onText={addSpoken}
+              onNotify={onNotify}
+              onDesktopChange={readDesktopDictations}
+            />
+          </Suspense>
+        )}
         {elsewhere !== undefined && (
           <div className="gv-background-work" role="status">
             <span className="gv-truncate" title={elsewhere}>{elsewhere}</span>

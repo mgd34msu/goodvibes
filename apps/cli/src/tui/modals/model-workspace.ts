@@ -18,7 +18,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { noticeLine } from './notice.ts';
+import { NOT_LOADED, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 6. Two-Column Model Workspace Modal
@@ -597,6 +597,8 @@ export function buildModelWorkspaceModal(input: {
         ? 'Refreshing live model catalog…'
         : input.query.trim()
           ? `No providers or models matching "${input.query.trim()}".`
+          : input.models.length === 0
+            ? NOT_LOADED
           : 'No providers or models match the active filter.',
       muted: true,
     });

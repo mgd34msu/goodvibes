@@ -30,7 +30,7 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
-import { shellContext, ShellOutputs, type OutputReader } from '../shell-outputs.ts';
+import { shellContext, ShellOutputs } from '../shell-outputs.ts';
 import {
   installSshToolOverrides,
   parseSshTarget,
@@ -268,11 +268,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     return (await answerSoon(activeClient, asked))?.contextWindow;
   };
 
-  /** What the agent of a chat has access to of the outputs that lie here. */
-  const readerOf = (sessionId: string): OutputReader => {
-    if (sshClient || !isOnThisComputer(activeClient)) return 'elsewhere';
-    return activeClient.getState().sessions.find((s) => s.id === sessionId)?.driverId === 'native' ? 'own-agent' : 'program';
-  };
+  /** Whether the agents work on the computer the files of the outputs are on. */
+  const canReadHere = (): boolean => !sshClient && isOnThisComputer(activeClient);
 
   let lastOverSsh: Promise<unknown> = Promise.resolve();
   /** The pieces of an output don't say which command they are of, so those that are typed run one after the other. */
@@ -527,10 +524,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       contentToSend = expanded.expanded;
     }
-    const reader = readerOf(curSid);
-    const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, reader, () =>
+    const canRead = canReadHere();
+    const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
       (activeClient.getState().messagesBySession[curSid] ?? []).flatMap(({ role, content }) => (role === 'user' ? [content] : [])));
-    const content = [...outputs.map((output) => shellContext(output, reader)), contentToSend].join('\n\n');
+    const content = [...outputs.map((output) => shellContext(output, canRead)), contentToSend].join('\n\n');
     hooks.onSend?.(content);
     await sendMessage(activeClient, 'turn.send', {
       sessionId: curSid,
@@ -673,6 +670,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 noteAfterExit = note;
                 io.exitTui();
               },
+              untilClosed: io.untilClosed,
             }),
           });
         } catch (err) {

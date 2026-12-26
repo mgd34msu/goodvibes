@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { approvalChoices, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { addCosts, ApprovalAnswerSchema, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
@@ -646,6 +646,7 @@ function isConfirmedPreStartRpcRefusal(
   if (sawTurnActivity) {
     return false;
   }
+  if (isNotReached(err)) return false;
   const name = err instanceof Error ? err.name : '';
   if (name === 'AbortError' || name === 'TimeoutError' || name === 'TypeError') {
     return false;
@@ -653,7 +654,7 @@ function isConfirmedPreStartRpcRefusal(
   const msg = err instanceof Error ? err.message : String(err);
   if (
     /^RPC\s+"[^"]+"\s+timed out\b/i.test(msg)
-    || /\b(WebSocket disconnected|GoodVibes client is not connected|Client disconnected|Client logged out|WebSocket failed to connect|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|network error|fetch failed)\b/i.test(msg)
+    || /\b(Client disconnected|Client logged out|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|network error|fetch failed)\b/i.test(msg)
     || saysNoAnswer(msg)
   ) {
     return false;

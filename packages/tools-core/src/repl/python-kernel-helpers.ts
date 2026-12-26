@@ -34,15 +34,6 @@ export function shouldRespawnForPosture(
   return false;
 }
 
-export function capTextBytes(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.byteLength <= maxBytes) return { text, truncated: false };
-  return {
-    text: `${buf.subarray(0, maxBytes).toString('utf8')}\n[Output truncated at ${maxBytes} bytes]`,
-    truncated: true,
-  };
-}
-
 export function resolveDesiredPythonPtcPosture(
   liveCtx: ToolExecutionContext,
   input: {

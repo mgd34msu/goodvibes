@@ -360,7 +360,7 @@ describe('P1 High Fixes', () => {
     expect(kittyPngWithParams).toContain('\x1b_Ga=T,f=100');
   });
 
-  test('selection/copy preserves wrapped URLs and wrapped code lines without corrupting spaces or deleting chars, and repairs split wide glyphs', () => {
+  test('selection/copy preserves wrapped URLs and wrapped code lines without corrupting spaces or deleting chars, and repairs split wide glyphs', async () => {
     const theme = resolveTuiTheme('goodvibes-dark', {});
     const composer = new ComposerBuffer();
     const longUrl = 'https://example.com/very/long/path/segment/that/wraps/across/terminal/columns/cleanly';
@@ -391,7 +391,7 @@ describe('P1 High Fixes', () => {
     const sel = new SelectionManager();
     sel.startDrag(0, 0);
     sel.endDrag(frame.cols, frame.historyLines.length - 1);
-    const copied = sel.getSelectedText(frame.historyLines);
+    const copied = await sel.getSelectedText(frame.historyLines);
     expect(copied).toContain(longUrl);
     expect(copied).not.toContain(' /');
     expect(copied).toContain('const veryLongVariableNameInCodeBlockThatWraps = 42;');

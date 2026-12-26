@@ -170,7 +170,6 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
-  moveSelectedRows,
   noteAsked,
   openQuestionCard,
   readSafeSavedBookmarkFile,
@@ -207,6 +206,9 @@ const AUTOMATIC_LANGUAGE = 'Automatic';
 
 /** The service of a host that doesn't know a call this app makes. */
 const OLDER_SERVICE = 'An older GoodVibes runs on this host. Update it to have this.';
+
+/** Copying more rows than this takes a moment, and says so. */
+const LONG_COPY_ROWS = 2_000;
 
 /** How often what a running command writes is drawn at most. */
 const COMMAND_REFRESH_MS = 100;
@@ -2945,21 +2947,26 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     submitPromptText(expanded, images, draft);
   };
 
-  const copyActiveSelection = (): boolean => {
+  /** What is being copied. The next copy takes its place. */
+  let copying: AbortController | undefined;
+  const copyActiveSelection = (): void => {
     const frame = tui.compositor.getLastFrame();
     const selected = tui.selection.hasSelection() ? tui.selection.getNormalized() : null;
-    if (!frame || !selected) return false;
-    tui.compositor.settleBetween(selected.start.row, selected.end.row, (from, by) => moveSelectedRows(tui, from, by));
-    const text = tui.selection.getSelectedText(frame.historyLines);
-    if (!text) return false;
-    void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-      .then((outcome) => {
-        setTransientStatus(formatCopyReceipt(outcome, text.length));
-      })
-      .catch(() => {
-        setTransientStatus(formatCopyReceipt('failed', text.length));
-      });
-    return true;
+    if (!frame || !selected) return;
+    const isLong = selected.end.row - selected.start.row > LONG_COPY_ROWS;
+    if (isLong) setTransientStatus('Copying…', 60 * 60_000);
+    const saysSo = isLong || copying !== undefined;
+    copying?.abort();
+    const own = new AbortController();
+    copying = own;
+    void (async () => {
+      const text = await tui.selection.getSelectedText(frame.historyLines, own.signal);
+      const outcome = text ? await copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }) : undefined;
+      if (own.signal.aborted) return;
+      copying = undefined;
+      if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
+      else if (saysSo) setTransientStatus('There is no text in what you selected');
+    })().catch((err: unknown) => setTransientStatus(`Could not copy: ${err instanceof Error ? err.message : String(err)}`));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3218,6 +3225,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const onResize = (): void => {
     borrower?.onResize();
+    // The rows have other numbers on a window of another width, so other text would be marked.
+    tui.selection.clear();
+    tui.kbSelCursor = null;
     redrawStreamedReply(tui);
     rebuildTranscriptLines(tui);
     tui.compositor.invalidate();
@@ -3412,6 +3422,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
     clearTimeout(againTimer);
+    copying?.abort();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }

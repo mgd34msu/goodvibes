@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { constants, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import { lastChars } from '@goodvibes/contracts';
 import type { SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import { ensurePrivateSafeTmpCwd, LongOutput, runContained, unrefTimer, wholeCharacters } from '@goodvibes/sandbox';
 
@@ -111,7 +112,7 @@ const LINE_BROKE = /(?:^client_loop: |^Connection (?:to .+ )?(?:closed|reset) by
 const CLOSED_THERE = /Connection to \S+ closed by remote host\.\r\n$/;
 
 const reasonIn = (said: string): string =>
-  said.split('\n').map((line) => line.trim()).filter((line) => line && !NOT_A_REASON.test(line)).join(' ').replace(/^ssh: /, '').slice(-600);
+  lastChars(said.split('\n').map((line) => line.trim()).filter((line) => line && !NOT_A_REASON.test(line)).join(' ').replace(/^ssh: /, ''), 600);
 
 /** What a command writes, in one file in the order it comes. */
 class RunOutput {

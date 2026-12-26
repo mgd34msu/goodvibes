@@ -390,17 +390,18 @@ describe('Semantic Code Index', () => {
     writeFileSync(join(ws, '.gitignore'), 'ignored_dir/\n*.secret\n');
     writeFileSync(
       join(ws, 'src', 'auth.ts'),
-      'export function verifyBearerToken(header: string): boolean {\n  return header.startsWith("Bearer ");\n}\n',
+      '// Everything about sessions\nimport { log } from "./log.ts";\n\n/** Turns cookies down. */\nexport function verifyBearerToken(header: string): boolean {\n  return header.startsWith("Bearer ");\n}\n',
     );
     writeFileSync(
       join(ws, 'src', 'worker.py'),
-      'def process_invoice(amount: int) -> int:\n    return amount * 2\n',
+      '# Rounding is up to the bank.\n@audited\ndef process_invoice(amount: int) -> int:\n    return amount * 2\n',
     );
     writeFileSync(join(ws, 'ignored_dir', 'skip.ts'), 'export const hidden = true;\n');
     writeFileSync(join(ws, 'src', 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
 
     const tsChunks = await chunkCodeFile('src/auth.ts', readFileSync(join(ws, 'src', 'auth.ts'), 'utf8'));
-    expect(tsChunks.chunks.some((c) => c.symbol === 'verifyBearerToken')).toBe(true);
+    // A comment belongs to what it stands above.
+    expect(tsChunks.chunks.map(({ symbol, startLine, endLine }) => [symbol, startLine, endLine])).toEqual([['verifyBearerToken', 4, 7], ['', 1, 1]]);
 
     const store = new CodeIndexStore({ workspaceRoot: ws, dbPath: ':memory:' });
     try {
@@ -417,6 +418,7 @@ describe('Semantic Code Index', () => {
       const searchRes = await store.search('verifyBearerToken');
       expect(searchRes.hits.length).toBeGreaterThan(0);
       expect(searchRes.hits[0]!.path).toBe('src/auth.ts');
+      expect((await store.search('rounding bank')).hits[0]).toMatchObject({ path: 'src/worker.py', symbol: 'process_invoice' });
 
       // Scheduler pause/resume tracks missedEdits cleanly
       store.setKeepCurrent(true);

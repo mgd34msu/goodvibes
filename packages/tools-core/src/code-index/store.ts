@@ -683,7 +683,7 @@ export function createCodebaseTools(
   const searchTool: CoreToolDefinition<{ query: string; limit?: number | undefined }> = {
     name: 'codebase_search',
     riskClass: 'read',
-    description: 'Search the workspace semantic code index by meaning and by the words in the code. `files` names those with all the words in their path, also when they hold no text.',
+    description: 'Search the workspace semantic code index by meaning and by the words in the code. `files` names those with all the words in their path, also when they hold no text. Plain import lines are left out: find those with `grep`.',
     inputSchema: z.object({
       query: z.string().min(1).describe('Natural language or symbol query'),
       limit: z.number().int().positive().max(50).optional().describe('Maximum results (default 10)'),

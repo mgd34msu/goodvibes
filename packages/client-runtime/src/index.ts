@@ -25,6 +25,7 @@ export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
 export * from './account-tokens.ts';
 export * from './calendar.ts';
+export * from './mail-accounts.ts';
 export * from './mail-file.ts';
 export * from './older-mail.ts';
 export * from './mail-writing.ts';

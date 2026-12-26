@@ -167,6 +167,7 @@ export {
   endCommand,
   launchDetachedCommand,
   readPieces,
+  readStreamBounded,
   runContained,
   runInteractiveTtyCommand,
   signalCommand,

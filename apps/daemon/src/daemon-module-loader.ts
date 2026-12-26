@@ -1307,13 +1307,10 @@ export async function registerCoreAndBuiltinModules(deps: {
                     const expectedCwd = resolveSessionCwd(sessionId);
                     const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
-                    const sessionFolders = await resolveSessionGitFolders(
-                      [
-                        ...(expectedCwd ? [expectedCwd] : []),
-                        ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
-                      ],
-                      gitOptions,
-                    );
+                    const sessionFolders = resolveSessionGitFolders([
+                      ...(expectedCwd ? [expectedCwd] : []),
+                      ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
+                    ]);
                     const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
                     if (requestedDirs.length === 0) {
                       throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);

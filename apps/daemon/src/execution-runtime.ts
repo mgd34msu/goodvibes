@@ -386,7 +386,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         .map((r) => ({ dir: r.worktreePath ?? r.path, projectId: r.projectId })),
     ];
     const onFailed = (dir: string, error: unknown): void => sayWithoutCheckpoint(daemon, { sessionId, dir, error, signal });
-    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs, signal }, onFailed);
+    const folders = resolveSessionGitFolders(candidates.map((c) => c.dir), onFailed);
     const gitRepos = folders.map((folder) => {
       const projectId = candidates.find((c) => c.dir === folder.dir)?.projectId;
       return { cwd: folder.path, ...(projectId ? { projectId } : {}) };
@@ -455,13 +455,10 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
 
     const wsCtx = getSessionWorkspaceContext(sessionId);
-    const folders = await resolveSessionGitFolders(
-      [
-        ...(primaryCwd ? [primaryCwd] : []),
-        ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
-      ],
-      { requireOsContainment: requireOs },
-    );
+    const folders = resolveSessionGitFolders([
+      ...(primaryCwd ? [primaryCwd] : []),
+      ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
+    ]);
     const placesOf = async (cp: CheckpointRecord): Promise<Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }>> => {
       const candidate = cp.repoPath ?? primaryCwd;
       if (!candidate) return [];

@@ -261,15 +261,10 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
           ...(parsed.model ? { model: parsed.model } : {}),
         });
       } else {
-        return {
-          kind: 'exit',
-          exitCode: emitUsageError(
-            `Session not found: ${parsed.resumeSessionId}${host ? `. It is neither on this computer nor on “${sanitizeDisplayText(host.label)}”.` : ''}`,
-            parsed.output,
-            out,
-            errOut,
-          ),
-        };
+        const where = host
+          ? `. It is neither on this computer nor on “${sanitizeDisplayText(host.label)}”.`
+          : (await import('./default-host.ts')).onlyLookedHere(dataDir, wsUrl);
+        return { kind: 'exit', exitCode: emitUsageError(`Session not found: ${parsed.resumeSessionId}${where}`, parsed.output, out, errOut) };
       }
     } else {
       if (parsed.sshTarget && target.driverId !== 'native') {

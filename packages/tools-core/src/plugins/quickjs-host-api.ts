@@ -31,6 +31,7 @@ import {
   MAX_SANDBOX_UI_PROMPTS_PER_WINDOW,
   SANDBOX_UI_PROMPT_WINDOW_MS,
   isPluginEventEmissionAllowed,
+  pluginIsEnding,
   timeLimit,
   tooLargeForPlugin,
   type LoadLimitedPluginOptions,
@@ -55,18 +56,72 @@ export function attachPluginHostApis(
    * What ends a call that begins now. When its waiter has stopped it before, it is refused, but not at once each time: a
    * script that catches the refusal and asks again and again would do nothing else, until the whole plugin is stopped for it.
    */
-  const stopsOfCall = async (): Promise<readonly AbortSignal[]> => {
-    const stops = stopsOfPlugin(vm.ended.signal);
+  const stopsOfCall = async (end: AbortSignal): Promise<readonly AbortSignal[]> => {
+    const stops = stopsOfPlugin(end);
     if (stops.some(({ aborted }) => aborted)) await refusalPace.wait([vm.ended.signal]);
     return stops;
   };
   // A program can run for as long as it likes, and must not keep the plugin from its files meanwhile
   const turns = { file: new Turns(MAX_PLUGIN_CALLS_AT_ONCE), request: new Turns(MAX_PLUGIN_CALLS_AT_ONCE), program: new Turns(MAX_PLUGIN_CALLS_AT_ONCE) };
 
+  const reject = (deferred: QuickJSDeferredPromise, err: unknown): void => {
+    const errorH = err instanceof PluginTierRefusalError
+      ? vm.stampRefusal(err)
+      : vm.newSafeError(err instanceof Error ? err.message : String(err));
+    try {
+      deferred.reject(errorH ?? ctx.undefined);
+    } catch {
+      try { deferred.dispose(); } catch { /* disposed or OOM */ }
+    } finally {
+      errorH?.dispose();
+    }
+  };
+  const resolve = (deferred: QuickJSDeferredPromise, value: unknown): void => {
+    let valueH: QuickJSHandle;
+    try {
+      valueH = vm.toQuickJsValue(value);
+    } catch (err) {
+      throw err instanceof NotPassedOnError ? tooLargeForPlugin('The answer') : err;
+    }
+    try {
+      deferred.resolve(valueH);
+    } finally {
+      valueH.dispose();
+    }
+  };
+  /** Tells the script how something ended that it waits for. A plugin that was stopped hears nothing any more. */
+  const settle = (deferred: QuickJSDeferredPromise, step: () => void): void => {
+    if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) return;
+    vm.runSettledVmStep(() => {
+      if (!vm.deletePendingDeferred(deferred)) return;
+      try {
+        step();
+      } catch (err) {
+        reject(deferred, err);
+      }
+    });
+  };
+
+  /**
+   * Refuses what an ending plugin can't do any more. Not at once either, and the waiting counts as the script's own time, so
+   * that one that asks on and on ends as well.
+   */
+  const refuseEnding = (): QuickJSHandle => {
+    const deferred = vm.newCheckedPromise();
+    if (!deferred) return ctx.undefined;
+    vm.registerPendingDeferred(deferred);
+    void refusalPace.wait([vm.ended.signal]).then(
+      () => settle(deferred, () => reject(deferred, pluginIsEnding(options.pluginId))),
+      () => {},
+    );
+    return deferred.handle;
+  };
+
   vm.attachFn(apiObj, 'emitEvent', (nameH, payloadH) => {
     if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
       return vm.rejectPromiseWithError(new Error(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`));
     }
+    if (vm.leaving.signal.aborted) return refuseEnding();
     const eventName = vm.readTrimmedString(nameH);
     if (!eventName) {
       return vm.rejectPromiseWithError(new Error('emitEvent requires a non-empty eventName'));
@@ -133,29 +188,7 @@ export function attachPluginHostApis(
       vm.registerPendingDeferred(deferred, over);
 
       const activeDeferred = deferred;
-      const settleRejectArmed = (err: unknown): void => {
-        const msg = err instanceof Error ? err.message : String(err);
-        const eh = err instanceof PluginTierRefusalError
-          ? vm.stampRefusal(err)
-          : vm.newSafeError(msg);
-        if (eh) {
-          try {
-            activeDeferred.reject(eh);
-          } catch {
-            try { activeDeferred.dispose(); } catch { /* disposed or OOM */ }
-          } finally {
-            eh.dispose();
-          }
-          return;
-        }
-        try {
-          activeDeferred.reject(ctx.undefined);
-        } catch {
-          try { activeDeferred.dispose(); } catch { /* disposed or OOM */ }
-        }
-      };
-
-      void stopsOfCall()
+      void stopsOfCall(vm.leaving.signal)
         .then((stops) => eventPace.wait(stops))
         .then(async () => {
           if (vm.isDisposed() || vm.isCpuQuarantined()) return;
@@ -167,24 +200,8 @@ export function attachPluginHostApis(
         })
         .finally(over)
         .then(
-          () => {
-            if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(activeDeferred)) return;
-            vm.runSettledVmStep(() => {
-              if (!vm.deletePendingDeferred(activeDeferred)) return;
-              try {
-                activeDeferred.resolve(ctx.undefined);
-              } catch (err) {
-                settleRejectArmed(err);
-              }
-            });
-          },
-          (err: unknown) => {
-            if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(activeDeferred)) return;
-            vm.runSettledVmStep(() => {
-              if (!vm.deletePendingDeferred(activeDeferred)) return;
-              settleRejectArmed(err);
-            });
-          },
+          () => settle(activeDeferred, () => activeDeferred.resolve(ctx.undefined)),
+          (err: unknown) => settle(activeDeferred, () => reject(activeDeferred, err)),
         );
       scheduled = true;
       return activeDeferred.handle;
@@ -230,6 +247,7 @@ export function attachPluginHostApis(
         if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
           return vm.returnSafeError(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`);
         }
+        if (vm.leaving.signal.aborted) return refuseEnding();
         if (vm.getActiveWaits('prompt') >= MAX_SANDBOX_CONCURRENT_UI_PROMPTS) {
           return vm.rejectPromiseWithError(
             new Error(
@@ -256,61 +274,10 @@ export function attachPluginHostApis(
         uiPromptWindowCount += 1;
         const endUiWait = vm.beginWait('prompt');
         vm.registerPendingDeferred(deferred, endUiWait);
-        const settleRejectArmed = (err: unknown): void => {
-          const msg = err instanceof Error ? err.message : String(err);
-          const eh = vm.newSafeError(msg);
-          if (eh) {
-            try {
-              deferred.reject(eh);
-            } catch {
-              try { deferred.dispose(); } catch { /* disposed or OOM */ }
-            } finally {
-              eh.dispose();
-            }
-            return;
-          }
-          try {
-            deferred.reject(ctx.undefined);
-          } catch {
-            try { deferred.dispose(); } catch { /* disposed or OOM */ }
-          }
-        };
-        let hostPromise: Promise<unknown>;
-        try {
-          hostPromise = fn(...fnArgs);
-        } catch (err) {
-          endUiWait();
-          if (vm.deletePendingDeferred(deferred)) {
-            settleRejectArmed(err);
-          }
-          return deferred.handle;
-        }
-        void hostPromise
-          .then((val) => {
-            endUiWait();
-            if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) return;
-            vm.runSettledVmStep(() => {
-              if (!vm.deletePendingDeferred(deferred)) return;
-              try {
-                const h = vm.toQuickJsValue(val);
-                try {
-                  deferred.resolve(h);
-                } finally {
-                  h.dispose();
-                }
-              } catch (err) {
-                settleRejectArmed(err);
-              }
-            });
-          })
-          .catch((err: unknown) => {
-            endUiWait();
-            if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) return;
-            vm.runSettledVmStep(() => {
-              if (!vm.deletePendingDeferred(deferred)) return;
-              settleRejectArmed(err);
-            });
-          });
+        void fn(...fnArgs).finally(endUiWait).then(
+          (val) => settle(deferred, () => resolve(deferred, val)),
+          (err: unknown) => settle(deferred, () => reject(deferred, err)),
+        );
         return deferred.handle;
       });
     };
@@ -333,7 +300,9 @@ export function attachPluginHostApis(
     uiObj.dispose();
   }
 
-  const callOfPlugin = (): PluginHostCall => ({ signal: stopOfPluginCall(vm.ended.signal), underWay: vm.underWay });
+  /** What ends calls of a kind. Files and storage are there until the end, for what the plugin saves then. */
+  const endOf = (kind: keyof typeof turns): AbortSignal => (kind === 'file' ? vm.ended : vm.leaving).signal;
+  const callOfPlugin = (kind: keyof typeof turns): PluginHostCall => ({ signal: stopOfPluginCall(endOf(kind)), underWay: vm.underWay });
 
   /** The bytes that the call being prepared sends. */
   let bytesTaken = 0;
@@ -359,6 +328,7 @@ export function attachPluginHostApis(
       if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
         return vm.returnSafeError(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`);
       }
+      if (endOf(kind).aborted) return refuseEnding();
       let run: () => Promise<unknown>;
       const bytesOfOther = bytesTaken;
       bytesTaken = 0;
@@ -379,59 +349,20 @@ export function attachPluginHostApis(
       }
       const endHostIoWait = vm.beginWait('host');
       vm.registerPendingDeferred(deferred, endHostIoWait);
-      const settleRejectArmed = (err: unknown): void => {
-        const eh = err instanceof PluginTierRefusalError
-          ? vm.stampRefusal(err)
-          : vm.newSafeError(err instanceof Error ? err.message : String(err));
-        if (eh) {
-          try {
-            deferred.reject(eh);
-          } catch {
-            try { deferred.dispose(); } catch { /* disposed or OOM */ }
-          } finally {
-            eh.dispose();
-          }
-          return;
-        }
-        try {
-          deferred.reject(ctx.undefined);
-        } catch {
-          try { deferred.dispose(); } catch { /* disposed or OOM */ }
-        }
-      };
-      void stopsOfCall().then((stops) => turns[kind].take(stops, async () => {
+      void stopsOfCall(endOf(kind)).then((stops) => turns[kind].take(stops, async () => {
         if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) {
           return undefined;
         }
         return run();
       }))
-        .finally(() => vm.underWay.giveBack(bytes))
-        .then((val) => {
+        .finally(() => {
+          vm.underWay.giveBack(bytes);
           endHostIoWait();
-          if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) return;
-          vm.runSettledVmStep(() => {
-            if (!vm.deletePendingDeferred(deferred)) return;
-            try {
-              const h = vm.toQuickJsValue(val);
-              try {
-                deferred.resolve(h);
-              } finally {
-                h.dispose();
-              }
-            } catch (err) {
-              // A plugin that was stopped hears nothing any more
-              settleRejectArmed(err instanceof NotPassedOnError ? tooLargeForPlugin('The answer') : err);
-            }
-          });
         })
-        .catch((err: unknown) => {
-          endHostIoWait();
-          if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) return;
-          vm.runSettledVmStep(() => {
-            if (!vm.deletePendingDeferred(deferred)) return;
-            settleRejectArmed(err);
-          });
-        });
+        .then(
+          (val) => settle(deferred, () => resolve(deferred, val)),
+          (err: unknown) => settle(deferred, () => reject(deferred, err)),
+        );
       return deferred.handle;
     });
   };
@@ -615,7 +546,7 @@ export function attachPluginHostApis(
       if (!handler) {
         throw new Error('Host filesystem read bridge is not configured');
       }
-      return async () => handler(options.pluginId, relPath, callOfPlugin());
+      return async () => handler(options.pluginId, relPath, callOfPlugin('file'));
     });
 
     bridgeAsyncHost(fsObj, 'writeText', 'file', (relPathH, contentH) => {
@@ -634,7 +565,7 @@ export function attachPluginHostApis(
       }
       const content = takeText(contentH, `The text for "${relPath}"`);
       return async () => {
-        await handler(options.pluginId, relPath, content, callOfPlugin());
+        await handler(options.pluginId, relPath, content, callOfPlugin('file'));
       };
     });
 
@@ -748,7 +679,7 @@ export function attachPluginHostApis(
     if (!handler) {
       throw new Error('Host outbound fetch bridge is not configured');
     }
-    return async () => handler(options.pluginId, safeUrl, fetchInit, callOfPlugin());
+    return async () => handler(options.pluginId, safeUrl, fetchInit, callOfPlugin('request'));
   });
 
   bridgeAsyncHost(apiObj, 'exec', 'program', (commandH, argsH, optsH) => {
@@ -797,6 +728,6 @@ export function attachPluginHostApis(
     if (!handler) {
       throw new Error('Host exec bridge is not configured');
     }
-    return async () => handler(options.pluginId, command, execArgs, execOpts, callOfPlugin());
+    return async () => handler(options.pluginId, command, execArgs, execOpts, callOfPlugin('program'));
   });
 }

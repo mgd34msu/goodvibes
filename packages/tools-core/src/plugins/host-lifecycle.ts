@@ -1,4 +1,4 @@
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
@@ -37,6 +37,7 @@ import {
   notTrusted,
   oldOneRuns,
   REFUSED_BY_POLICY,
+  SAVING,
   UNLOADED,
 } from './not-running.ts';
 import {
@@ -50,6 +51,7 @@ import {
   normalizePluginCommandName,
   PLUGIN_COMMAND_NAME_RE,
   PLUGIN_TOOL_NAME_RE,
+  pluginIsEnding,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,
   validatePluginVirtualModelRegistration,
@@ -78,6 +80,7 @@ import {
   type PluginRuntimeStatus,
   type PluginRuntimeToolRegistration,
   type PluginRuntimeVirtualModelRegistration,
+  type PluginUnloadState,
 } from './schema-zod.ts';
 import {
   buildActivePluginStatus,
@@ -127,6 +130,8 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly unwanted: Set<string>;
   /** Ends the loading of the plugin that is being loaded now. */
   readonly beingLoaded: Map<string, AbortController>;
+  /** Those that end and still save what they want to keep. */
+  readonly saving: Map<ActivePluginRecord, Promise<void>>;
   resolveRawWorkspaceRoot(): string;
   getStatus(): readonly PluginRuntimeStatus[];
   handlePluginQuarantined(pluginId: string, unloadState: { unloaded: boolean }, reason: string): void;
@@ -170,30 +175,36 @@ export function unregisterActiveSynchronously(
   active.eventSubscriptions.length = 0;
 }
 
-export async function deactivateWithTimeout(
-  timeoutMs: number | undefined,
-  instance: SandboxedPluginInstance,
+/**
+ * Ends a plugin. What it registered is gone at once. Then it saves what it wants to keep, which only its own computing time
+ * limits, and `ctx.saving` has it until that is done. With `keepsFiles: false` it can use only its storage for that.
+ */
+export function endPlugin(
+  ctx: PluginHostLifecycleContext,
+  active: ActivePluginRecord,
+  { keepsFiles = true }: { readonly keepsFiles?: boolean } = {},
 ): Promise<void> {
-  const boundMs = Math.max(100, Math.min(timeoutMs ?? 2_000, 2_000));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      instance.deactivate(),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, boundMs);
-        unrefTimer(timer);
-      }),
-    ]);
-  } catch {
-    // ensure VM disposal proceeds regardless of deactivate() error
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
+  const { id, instance } = active;
+  ctx.activePlugins.delete(id);
+  active.unloadState.hasNoFiles = !keepsFiles;
+  unregisterActiveSynchronously(ctx, active);
+  if (!ctx.isDisposed()) setStopped(ctx, active, instance.hasDeactivate ? SAVING : UNLOADED);
+  const end = async (): Promise<void> => {
     try {
-      instance.dispose();
-    } catch {
-      // ignore disposal errors
+      await instance.deactivate();
+    } catch (err) {
+      ctx.callbacks.log?.(id, 'error', `deactivate() failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      try { instance.dispose(); } catch { /* ignore disposal errors */ }
     }
-  }
+  };
+  const saved = end().finally(() => ctx.saving.delete(active));
+  ctx.saving.set(active, saved);
+  return saved;
+}
+
+function setStopped(ctx: PluginHostLifecycleContext, { id, displayName, version, trustTier }: ActivePluginRecord, reason: string): void {
+  ctx.statuses.set(id, buildInactivePluginStatus({ id, displayName, version, trustTier, state: 'disabled', reason }));
 }
 
 export async function performUnloadPlugin(
@@ -216,22 +227,9 @@ export async function performUnloadPlugin(
   let unloadedPlugin = false;
   const active = ctx.activePlugins.get(pluginKey);
   if (active) {
-    ctx.activePlugins.delete(pluginKey);
-    unregisterActiveSynchronously(ctx, active);
-    // Invoke plugin deactivate() hook (bounded by timeout) before terminating & freeing the QuickJS WASM VM
-    await deactivateWithTimeout(ctx.timeoutMs, active.instance);
+    await endPlugin(ctx, active);
     if (ctx.isDisposed()) return true;
-    ctx.statuses.set(
-      pluginKey,
-      buildInactivePluginStatus({
-        id: active.id,
-        displayName: active.displayName,
-        version: active.version,
-        trustTier: active.trustTier,
-        state: 'disabled',
-        reason: UNLOADED,
-      }),
-    );
+    setStopped(ctx, active, UNLOADED);
     unloadedPlugin = true;
   }
 
@@ -245,12 +243,10 @@ export async function performUnloadPlugin(
   return unloadedPlugin || unloadedBundle;
 }
 
-async function deactivateAndUnloadPlugin(ctx: PluginHostLifecycleContext, pluginId: string): Promise<void> {
+/** For one that can't go on running. It keeps its files for its end, unless its rights were taken away. */
+async function deactivateAndUnloadPlugin(ctx: PluginHostLifecycleContext, pluginId: string, keepsFiles = true): Promise<void> {
   const active = ctx.activePlugins.get(pluginId);
-  if (!active) return;
-  ctx.activePlugins.delete(pluginId);
-  unregisterActiveSynchronously(ctx, active);
-  await deactivateWithTimeout(ctx.timeoutMs, active.instance);
+  if (active) await endPlugin(ctx, active, { keepsFiles });
 }
 
 function findToolOwner(
@@ -369,7 +365,7 @@ export async function performPluginReload(
   // 1. Managed policy kill switch: quarantine all plugins & non-plugin bundles and load zero
   if (!ctx.allowThirdPartyPlugins) {
     for (const activeId of [...ctx.activePlugins.keys()]) {
-      await deactivateAndUnloadPlugin(ctx, activeId);
+      await deactivateAndUnloadPlugin(ctx, activeId, false);
       if (ctx.isDisposed()) return ctx.getStatus();
     }
     if (ctx.isDisposed()) return ctx.getStatus();
@@ -460,7 +456,7 @@ export async function performPluginReload(
     if (isStopped(receipt)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
-      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      await deactivateAndUnloadPlugin(ctx, receipt.id, false);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, REFUSED_BY_POLICY);
       continue;
@@ -533,7 +529,8 @@ export async function performPluginReload(
     // (fails closed to 'untrusted' on any post-install tampering without re-reading disk)
     const resolvedTrust = trustStore.tierForSnapshot(manifest.id, snapshot, 'plugin');
     if (resolvedTrust.effectiveTier === 'untrusted') {
-      await deactivateAndUnloadPlugin(ctx, manifest.id);
+      // When only the files on the disk are others, the one that runs is still the one that was trusted.
+      await deactivateAndUnloadPlugin(ctx, manifest.id, resolvedTrust.unappliedTier !== undefined);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, notTrusted(resolvedTrust), { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
@@ -549,8 +546,9 @@ export async function performPluginReload(
     // Plan activation using actual `effectiveTier` so Ed25519-verified 'trusted' plugins
     // with approved high-risk capabilities activate cleanly while 'limited' stays restricted.
     const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
+    const isAsTrusted = ctx.activePlugins.get(manifest.id)?.trustTier === effectiveTier;
     if (plan.quarantine.required) {
-      await deactivateAndUnloadPlugin(ctx, manifest.id);
+      await deactivateAndUnloadPlugin(ctx, manifest.id, isAsTrusted);
       if (ctx.isDisposed()) break;
       ctx.statuses.set(
         manifest.id,
@@ -595,7 +593,7 @@ export async function performPluginReload(
         plan.activeCapabilities,
       );
     if (downgraded) {
-      await deactivateAndUnloadPlugin(ctx, manifest.id);
+      await deactivateAndUnloadPlugin(ctx, manifest.id, isAsTrusted);
       if (ctx.isDisposed()) break;
     }
     // While the one before it ended, a stop found nothing to end. Nothing waits from here until it can be ended.
@@ -605,7 +603,13 @@ export async function performPluginReload(
 
     // Stage new sandboxed instance BEFORE touching any prior working instance (unless downgraded)
     const guard = createBundleCapabilityGuard(manifest.id, plan.activeCapabilities);
-    const unloadState = { unloaded: false };
+    const unloadState: PluginUnloadState = { unloaded: false };
+    const mayUseFiles = (): void => {
+      if (unloadState.hasNoFiles) throw new Error(`Plugin "${manifest.id}" may not run any more. It can still use its storage, but no files.`);
+    };
+    const mayAskOthers = (): void => {
+      if (unloadState.unloaded) throw pluginIsEnding(manifest.id);
+    };
     const activeCommitState: { committed: boolean } = { committed: false };
     const stagedTools: PluginRuntimeToolRegistration[] = [];
     const stagedCommands: PluginRuntimeCommandRegistration[] = [];
@@ -685,9 +689,7 @@ export async function performPluginReload(
             return ctx.callbacks.getConfig?.(manifest.id, key);
           },
           hostFsRead: async (pluginId, relPath, call) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
+            mayUseFiles();
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsRead) {
               resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false);
@@ -696,9 +698,7 @@ export async function performPluginReload(
             return defaultHostFsRead(ctx, relPath, call);
           },
           hostFsWrite: async (pluginId, relPath, content, call) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
+            mayUseFiles();
             if (effectiveTier !== 'trusted') {
               throw new PluginTierRefusalError(
                 `Plugin "${manifest.id}" requires "trusted" tier for "filesystem.write".`,
@@ -715,9 +715,7 @@ export async function performPluginReload(
             await defaultHostFsWrite(ctx, relPath, content, call);
           },
           hostFsListDir: async (pluginId, relPath) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
+            mayUseFiles();
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsListDir) {
               const root = ctx.getEffectiveWorkspaceRoot();
@@ -727,9 +725,7 @@ export async function performPluginReload(
             return defaultHostFsListDir(ctx, relPath);
           },
           hostFsExists: async (pluginId, relPath) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
+            mayUseFiles();
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsExists) {
               resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false);
@@ -738,9 +734,7 @@ export async function performPluginReload(
             return defaultHostFsExists(ctx, relPath);
           },
           hostFetch: async (pluginId, url, init, call) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
+            mayAskOthers();
             if (effectiveTier !== 'trusted') {
               throw new PluginTierRefusalError(
                 `Plugin "${manifest.id}" requires "trusted" tier for "network.outbound".`,
@@ -767,9 +761,7 @@ export async function performPluginReload(
             return defaultHostFetch(pluginId, url, effectiveInit, call);
           },
           hostExec: async (pluginId, command, args, opts, call) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
+            mayAskOthers();
             if (effectiveTier !== 'trusted') {
               throw new PluginTierRefusalError(
                 `Plugin "${manifest.id}" requires "trusted" tier for "shell.exec".`,
@@ -785,9 +777,6 @@ export async function performPluginReload(
             return defaultHostExec(ctx, pluginId, guard, command, args, opts, call);
           },
           hostStorageGet: async (_pluginId, key) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
             if (ctx.callbacks.hostStorageGet) {
               return ctx.callbacks.hostStorageGet(manifest.id, key);
             }
@@ -796,9 +785,6 @@ export async function performPluginReload(
             return hit ? parseJsonExactly(hit.json) : undefined;
           },
           hostStorageSet: async (_pluginId, key, value) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
             if (ctx.callbacks.hostStorageSet) {
               await ctx.callbacks.hostStorageSet(manifest.id, key, value);
               return;
@@ -832,18 +818,12 @@ export async function performPluginReload(
             bucket.set(key, { json: serialized, bytes });
           },
           hostStorageDelete: async (_pluginId, key) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
             if (ctx.callbacks.hostStorageDelete) {
               return Boolean(await ctx.callbacks.hostStorageDelete(manifest.id, key));
             }
             return ctx.fallbackPluginKv.get(manifest.id)?.delete(key) ?? false;
           },
           hostStorageList: async (_pluginId, prefix) => {
-            if (unloadState.unloaded) {
-              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
-            }
             if (ctx.callbacks.hostStorageList) {
               return [...(await ctx.callbacks.hostStorageList(manifest.id, prefix))];
             }
@@ -1552,7 +1532,8 @@ export async function performPluginReload(
               });
             },
             select: async (prompt, choices) => {
-              if (unloadState.unloaded || !ctx.callbacks.uiPrompt) return undefined;
+              mayAskOthers();
+              if (!ctx.callbacks.uiPrompt) return undefined;
               const res = await ctx.callbacks.uiPrompt({
                 pluginId: manifest.id,
                 kind: 'select',
@@ -1562,7 +1543,8 @@ export async function performPluginReload(
               return typeof res === 'string' ? res : undefined;
             },
             confirm: async (prompt) => {
-              if (unloadState.unloaded || !ctx.callbacks.uiPrompt) return false;
+              mayAskOthers();
+              if (!ctx.callbacks.uiPrompt) return false;
               const res = await ctx.callbacks.uiPrompt({
                 pluginId: manifest.id,
                 kind: 'confirm',
@@ -1571,7 +1553,8 @@ export async function performPluginReload(
               return Boolean(res);
             },
             input: async (prompt) => {
-              if (unloadState.unloaded || !ctx.callbacks.uiPrompt) return undefined;
+              mayAskOthers();
+              if (!ctx.callbacks.uiPrompt) return undefined;
               const res = await ctx.callbacks.uiPrompt({
                 pluginId: manifest.id,
                 kind: 'input',
@@ -1630,9 +1613,8 @@ export async function performPluginReload(
       // Atomic swap: tear down replaced prior instance, then publish live status (including
       // upgraded trustTier) BEFORE invoking commit callbacks so callbacks querying getStatus()
       // observe the exact live trustTier during initial load and reload.
-      if (prior && ctx.activePlugins.has(manifest.id)) {
-        await deactivateAndUnloadPlugin(ctx, manifest.id);
-      }
+      const replaced = ctx.activePlugins.get(manifest.id);
+      if (replaced) await endPlugin(ctx, replaced);
 
       if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded || end.signal.aborted) {
         unloadState.unloaded = true;

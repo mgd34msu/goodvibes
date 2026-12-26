@@ -65,8 +65,9 @@ export interface DaemonCleanupRefs {
   browserSessionSweepTimer: ReturnType<typeof setInterval> | null;
   idleMaintenanceTimer: ReturnType<typeof setInterval> | null;
   calibrationWatcher: FSWatcher | null;
-  server: ReturnType<typeof Bun.serve<WsData>> | null;
-  /** Answers at the address until `server` does. */
+  /** One for each address (see `needsLocalAddress`). */
+  servers: ReturnType<typeof Bun.serve<WsData>>[];
+  /** Answers at the addresses until `servers` do. */
   startNotice: StartNotice | null;
   mcpClients: Map<string, McpClientEntry> | null;
   disposeMcpReconnectTimers: (() => Promise<void>) | null;
@@ -102,7 +103,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     browserSessionSweepTimer: null,
     idleMaintenanceTimer: null,
     calibrationWatcher: null,
-    server: null,
+    servers: [],
     startNotice: null,
     mcpClients: null,
     disposeMcpReconnectTimers: null,
@@ -137,6 +138,32 @@ function endServer(server: ReturnType<typeof Bun.serve<WsData>>): void {
   close();
 }
 
+/**
+ * Ends the plugins. The function it returns settles when each has saved what it wants to keep, and tells which of them take
+ * their time for it: here, and to whoever asks what the service does.
+ */
+function endPlugins(host: DaemonPluginHost, say: (line: string) => void, homeLock: HeldHomeLock | null): () => Promise<void> {
+  const saved = host.dispose().catch(() => {});
+  return async () => {
+    const tell = setTimeout(() => {
+      const names = host.stillSaving.map((name) => `"${name}"`);
+      const line = names.length === 1
+        ? `Waiting until the plugin ${names[0]} has saved what it wants to keep…`
+        : `Waiting until these plugins have saved what they want to keep: ${names.join(', ')}…`;
+      say(line);
+      try { homeLock?.noteService('ending', line); } catch { /* ignore */ }
+    }, SAY_AFTER_MS);
+    await saved;
+    clearTimeout(tell);
+  };
+}
+
+function stopServers({ servers }: DaemonCleanupRefs): void {
+  for (const server of servers) {
+    try { void server.stop(true); } catch { /* ignore */ }
+  }
+}
+
 export function createDaemonStopper(deps: {
   readonly options: DaemonOptions;
   readonly discoveryPath: string;
@@ -151,7 +178,6 @@ export function createDaemonStopper(deps: {
   readonly autoUpdater: DaemonAutoUpdater;
   readonly unsubRuntimeEvents: () => void;
   readonly activePreviewTunnels: Set<PreviewTunnelSession>;
-  readonly server: ReturnType<typeof Bun.serve<WsData>>;
   readonly hub: KernelWsHub;
   readonly deviceRequests: DeviceRequests;
   readonly pluginHost: DaemonPluginHost;
@@ -189,7 +215,6 @@ export function createDaemonStopper(deps: {
     autoUpdater,
     unsubRuntimeEvents,
     activePreviewTunnels,
-    server,
     hub,
     deviceRequests,
     pluginHost,
@@ -287,10 +312,10 @@ export function createDaemonStopper(deps: {
       }
       activePreviewTunnels.clear();
       // Stop listening for new HTTP/WS connections and detach live WS hub clients immediately before async teardown
-      try { endServer(server); } catch { /* ignore */ }
+      try { cleanupRefs.servers.forEach(endServer); } catch { /* ignore */ }
       try { hub.dispose(); } catch { /* ignore */ }
       deviceRequests.stop();
-      try { pluginHost.dispose(); } catch { /* ignore */ }
+      const pluginsSaved = endPlugins(pluginHost, say, cleanupRefs.homeLock);
       try { sink.markTurnsStopped(); } catch { /* ignore */ }
       try { engine.dispose(); } catch { /* ignore */ }
       idleDriverSessions.clear();
@@ -344,9 +369,10 @@ export function createDaemonStopper(deps: {
       try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
       // One that does not end must not keep the rest from being stored, which may take any time.
       await runBoundedPhase([registry.disposeAll()], MODULES_END_WITHIN_MS);
-      try { server.stop(true); } catch { /* ignore */ }
+      stopServers(cleanupRefs);
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
+      await pluginsSaved();
       try { await sink.closeAsync(); } catch { /* ignore */ }
       cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
@@ -413,7 +439,8 @@ export async function cleanupFailedStartup(deps: {
   const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows } = deps;
   live.daemonStopped = true;
   await cleanupRefs.startNotice?.stop();
-  try { cleanupRefs.server?.stop(true); cleanupRefs.server = null; } catch { /* ignore */ }
+  stopServers(cleanupRefs);
+  cleanupRefs.servers = [];
   try { daemonShutdownAbort.abort(); } catch { /* ignore */ }
   try {
     cleanupRefs.relayReachability?.dispose();
@@ -461,7 +488,8 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.activePreviewTunnels.clear();
   }
   cleanupRefs.deviceRequests?.stop();
-  try { cleanupRefs.pluginHost?.dispose(); } catch { /* ignore */ }
+  const say = onceEach((line) => console.error(line));
+  const pluginsSaved = cleanupRefs.pluginHost && endPlugins(cleanupRefs.pluginHost, say, cleanupRefs.homeLock);
   try { cleanupRefs.engine?.dispose(); } catch { /* ignore */ }
   if (cleanupRefs.activeDriverSessions) {
     for (const ds of [...cleanupRefs.activeDriverSessions.values()]) {
@@ -507,14 +535,13 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.codeIndexStores.clear();
   }
   try { cleanupRefs.universalHttpMcp?.close(); } catch { /* ignore */ }
-  const say = onceEach((line) => console.error(line));
   const commandsFinished = letCommandsFinish(say);
   try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
   try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
   try { cleanupRefs.hub?.dispose(); } catch { /* ignore */ }
   try { await cleanupRefs.registry?.disposeAll(); } catch { /* ignore */ }
-  try { cleanupRefs.server?.stop(true); } catch { /* ignore */ }
   try { cleanupRefs.decisionLog?.[Symbol.dispose](); } catch { /* ignore */ }
+  await pluginsSaved?.();
   try { cleanupRefs.sink?.close(); } catch { /* ignore */ }
   cleanupRefs.projectPlaces?.stop();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }

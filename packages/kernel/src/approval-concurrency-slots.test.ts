@@ -78,7 +78,7 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
       try {
         // 1. Park all 12 sessions in waiting_approval (exceeds maxConcurrentEffects=8)
         for (const s of parkedSessions) {
-          engine.sendMessage(s.id, 'NEED_APPROVAL');
+          engine.sendMessage(s.id, 'NEED_APPROVAL', { explicitOwnerTurn: false });
         }
         await allParkedReady.promise;
 
@@ -92,8 +92,8 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
         expect(queuedFollowUp.queued).toBe(true);
 
         // 3. Send turns in yolo and jev-decides sessions: BOTH must immediately run & complete with zero stalling
-        engine.sendMessage(yoloSession.id, 'YOLO_TURN');
-        engine.sendMessage(jevSession.id, 'JEV_TURN');
+        engine.sendMessage(yoloSession.id, 'YOLO_TURN', { explicitOwnerTurn: false });
+        engine.sendMessage(jevSession.id, 'JEV_TURN', { explicitOwnerTurn: false });
         const [yoloOut, jevOut] = await Promise.all([
           getCompleted(yoloSession.id).promise,
           getCompleted(jevSession.id).promise,

@@ -33,7 +33,7 @@ import {
   type WalkedProgram,
 } from './shell-ast/index.ts';
 import { remembered } from './shell-ast/remembered.ts';
-import { resolvePathFollowSymlinks, resolvePathThroughSymlinks } from './shell-ast/walk-paths.ts';
+import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 /**
  * Catastrophic never-run patterns enforced EVEN in `yolo` mode.
@@ -624,7 +624,7 @@ function isRawBlockDeviceTarget(rawTarget: string, cwd: string): boolean {
     const norm = resolve(dir);
     if (norm === '/dev' || norm.startsWith('/dev/')) return true;
     try {
-      const real = resolvePathThroughSymlinks(norm);
+      const real = realPathOf(norm);
       return real === '/dev' || real.startsWith('/dev/');
     } catch {
       return false;
@@ -683,7 +683,7 @@ function isRawBlockDeviceTargetOrDynamic(
       const norm = resolve(dir);
       if (norm === '/dev' || norm.startsWith('/dev/')) return true;
       try {
-        const real = resolvePathThroughSymlinks(norm);
+        const real = realPathOf(norm);
         return real === '/dev' || real.startsWith('/dev/');
       } catch {
         return false;
@@ -1147,7 +1147,7 @@ export function hasCatastrophicSystemOpInPrograms(
         const norm = resolve(cwd);
         if (norm === '/dev' || norm.startsWith('/dev/')) return true;
         try {
-          const real = resolvePathThroughSymlinks(norm);
+          const real = realPathOf(norm);
           return real === '/dev' || real.startsWith('/dev/');
         } catch {
           return false;
@@ -1414,7 +1414,7 @@ export function hasCatastrophicSystemOpInPrograms(
                 const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
                 let realSp = normSp;
                 try {
-                  realSp = resolvePathThroughSymlinks(normSp);
+                  realSp = realPathOf(normSp);
                 } catch {
                   // keep lexical path
                 }

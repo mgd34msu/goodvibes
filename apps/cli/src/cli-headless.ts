@@ -157,11 +157,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       return { kind: 'exit', exitCode: emitUsageError(`A run can't start here: ${bindingRes.error}`, parsed.output, out, errOut) };
     }
     const binding = bindingRes.binding;
-    let existing: NativeIntakeJournalRecord | undefined;
+    let cutOff: readonly NativeIntakeJournalRecord[];
     try {
-      existing = intakeJournal.get(binding);
+      cutOff = intakeJournal.cutOff(binding);
     } catch (err) {
-      if (err instanceof NativeIntakeJournalError && (err.code === 'oversize' || err.code === 'mismatch')) {
+      if (err instanceof NativeIntakeJournalError && err.code === 'mismatch') {
         let didReset = false;
         try {
           didReset = intakeJournal.resetCorruptJournal();
@@ -195,9 +195,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
         ),
       };
     }
+    const [existing] = cutOff;
     if (!existing) {
       return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.', parsed.output, out, errOut) };
     }
+    const left = cutOff.length - 1;
     try {
       intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
     } catch (err) {
@@ -209,9 +211,9 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       };
     }
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId })}\n`);
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId, runsLeft: left })}\n`);
     } else {
-      out('The run that was cut off is forgotten.\n');
+      out(`The run that was cut off is forgotten.${left > 0 ? ` ${left} more of this folder ${left === 1 ? 'is' : 'are'} kept: goodvibes run --intake-status` : ''}\n`);
     }
     return { kind: 'exit', exitCode: exitCodeForStopReason('native-cancelled') };
   }
@@ -231,7 +233,8 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       resolvedIntakeBinding = bindingRes.binding;
       let existing: NativeIntakeJournalRecord | undefined;
       try {
-        existing = intakeJournal.get(resolvedIntakeBinding);
+        const cutOff = intakeJournal.cutOff(resolvedIntakeBinding);
+        existing = (parsed.intakeRetry ? cutOff.find((record) => record.state === 'captured') : undefined) ?? cutOff[0];
       } catch (err) {
         return {
           kind: 'exit',
@@ -686,8 +689,7 @@ export async function executeHeadlessRun(
   isolatedDaemon?: boolean | undefined,
 ): Promise<number> {
   // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
-  // Fail closed on EVERY `NativeIntakeJournalError` and any non-ROFS persistence error (`exitCodeForStopReason('native-unknown')`);
-  // allow best-effort fallback strictly for read-only filesystem errno codes (`EROFS`, `EACCES`, `EPERM`).
+  // A run whose message can't be kept doesn't start, unless the folder can only be read.
   let intakeRecord: NativeIntakeJournalRecord | undefined;
   if (intakeMeta) {
     try {
@@ -713,7 +715,10 @@ export async function executeHeadlessRun(
       );
     } catch (err) {
       if (!isReadOnlyFilesystemError(err)) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const why = err instanceof Error ? err.message : String(err);
+        const msg = err instanceof NativeIntakeJournalError && err.code === 'mismatch'
+          ? `The run has not begun, since what was kept of the runs that were cut off can't be read: ${why}\nTo remove it: goodvibes run --intake-cancel`
+          : why;
         if (parsed.output === 'json' || parsed.output === 'stream-json') {
           out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId, error: msg })}\n`);
         } else {

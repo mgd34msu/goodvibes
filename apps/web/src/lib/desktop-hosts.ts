@@ -13,6 +13,7 @@ import {
   typedHostOf,
   whyNoConnection,
   whyNotOpen,
+  withOwnName,
   type HostKey,
   type HostStore,
   type SavedHost,
@@ -208,7 +209,14 @@ export async function openHost(pool: MultiEnvironmentConnectionPool, host: Saved
   });
   if (isOpen && client === before) return envId;
   const call = connectOrFail(client, host.id).then(
-    () => envId,
+    () => {
+      const named = withOwnName(host, client.getState().computerName);
+      if (named) {
+        pool.registerEnvironment({ environmentId: envId, label: named.label, routes: access.routes, powerState: 'online' });
+        void storeHost(named).catch(() => { /* It is stored the next time. */ });
+      }
+      return envId;
+    },
     async (err: unknown) => {
       // The window on this host stays there and goes on calling
       if (pool.getClient(envId) === client && view.shownId !== host.id) pool.removeEnvironment(envId);

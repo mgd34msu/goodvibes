@@ -25,8 +25,12 @@ import { EmailService } from './service.ts';
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
 const MAIL_PIECE_CHARS = 192 * 1024;
 
-/** The files of an email that is written. */
-const CHANGED_FILES = {
+/** The files of an email that is written, and the version of a draft that it goes on with. */
+const OF_WRITTEN_EMAIL = {
+  /** The time of the draft as the writer read it. */
+  draftSavedAt: z.number().optional(),
+  /** The files the draft had then. */
+  draftFiles: z.array(z.object({ id: z.string().min(1), name: z.string() })).optional(),
   /** Added with `email.files.add` before, or files of any email. The names are for what is said of one that is not here any more. */
   files: z.array(z.object({ id: z.string().min(1), name: z.string() })).optional(),
   /** The ids of files of the draft that are not to go with it any more. */
@@ -159,7 +163,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.send',
         riskClass: 'admin',
-        description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder. With stillIn the draft it was sent from is still being deleted there; email.drafts.gone waits for it. draftSavedAt is the time of the draft as it was before the sender; one that says something else since is kept (draftStays)',
+        description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder. With stillIn the draft it was sent from is still being deleted there; email.drafts.gone waits for it. draftSavedAt and draftFiles are the time and the files of the draft as the sender read it; one that says something else since is kept (draftStays)',
         inputSchema: z.object({
           to: z.string().trim().min(1),
           subject: z.string().trim().min(1),
@@ -174,9 +178,8 @@ export function createEmailModule(
             contentType: z.string().trim().min(1).max(128),
             contentBase64: z.string().min(1),
           })).optional(),
-          ...CHANGED_FILES,
+          ...OF_WRITTEN_EMAIL,
           draftId: z.string().trim().min(1).optional(),
-          draftSavedAt: z.number().optional(),
         }),
         handler: async (p, call) => {
           chats.ofCall();
@@ -395,7 +398,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.drafts.save',
         riskClass: 'admin',
-        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured)',
+        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured). draftSavedAt and draftFiles are the time and the files of the draft as the writer read it. When it is gone since then, or says something else (draftStays), this one is stored as another draft; filesGone names the files that are nowhere any more',
         inputSchema: z.object({
           id: z.string().optional(),
           // Whoever keeps a draft may not know yet who it goes to
@@ -407,7 +410,7 @@ export function createEmailModule(
           inReplyTo: z.string().optional(),
           references: z.string().optional(),
           accountId: z.string().optional(),
-          ...CHANGED_FILES,
+          ...OF_WRITTEN_EMAIL,
           syncRemote: z.boolean().optional(),
         }),
         handler: async (p) => {

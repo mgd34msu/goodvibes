@@ -141,7 +141,7 @@ export class CutOffWork {
     const now = Date.now();
     const recent = (this.takenUp.get(sessionId) ?? []).filter((at) => at > now - IN_A_ROW_MS);
     if (recent.length >= MAX_IN_A_ROW) return;
-    if (this.chats.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, false, { continuesReply: false, crashes: 0 }))) {
+    if (this.chats.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, { explicitOwnerTurn: false, beganByItself: false }, { continuesReply: false, crashes: 0 }))) {
       this.takenUp.set(sessionId, [...recent, now]);
     }
   }
@@ -179,12 +179,13 @@ export class CutOffWork {
     };
   }
 
-  private goOn({ sessionId, explicitOwnerTurn }: CutOffTurn, { to, reply, crashes }: CutOffReply): boolean {
+  private goOn(turn: CutOffTurn, { to, reply, crashes }: CutOffReply): boolean {
+    const { sessionId } = turn;
     const foundOut = this.sink.getSession(sessionId)?.driverId === 'native' ? [] : this.foundOut.get(sessionId) ?? [];
     this.foundOut.delete(sessionId);
     return this.chats.goOn(sessionId, { to, reply }, () => {
       this.sayTo(sessionId);
-      return this.engine.continueWork(sessionId, [CONTINUE_REPLY, ...foundOut].join('\n\n'), explicitOwnerTurn, { continuesReply: true, crashes });
+      return this.engine.continueWork(sessionId, [CONTINUE_REPLY, ...foundOut].join('\n\n'), turn, { continuesReply: true, crashes });
     });
   }
 

@@ -508,7 +508,7 @@ export type TranscriptBlock =
     readonly kind: 'markdown';
     source: string;
     renderedCount: number;
-    readonly replyId?: string | undefined;
+    readonly replyId: string;
     long?: LongMarkdown | undefined;
     /** The reply as it is now, until its text is read for the next frame. */
     newest?: MessageRecord | undefined;
@@ -892,18 +892,17 @@ export function extractTranscriptActionBlocks(
   blocks: readonly TranscriptBlock[],
 ): Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> {
   const out: Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> = [];
-  let seq = 0;
+  // Bookmarks are kept by these ids, so they name the message and stay the same wherever it stands in the chat.
   const replies = blocks.flatMap((blk) => {
-    if (blk.kind === 'markdown') return [{ source: blk.source }];
+    if (blk.kind === 'markdown') return [{ id: `prose:${blk.replyId}`, source: blk.source }];
     if (blk.kind !== 'tree') return [];
     return blk.tree.events.flatMap((ev) =>
-      (ev.kind === 'row' || ev.kind === 'answer') && ev.markdown !== undefined ? [{ source: ev.markdown }] : []);
+      (ev.kind === 'row' || ev.kind === 'answer') && ev.markdown !== undefined ? [{ id: ev.id, source: ev.markdown }] : []);
   });
   for (const blk of replies) {
     if (!blk.source.trim()) continue;
-    seq += 1;
-    const firstLine = firstChars((blk.source.trim().split('\n', 1)[0] ?? '').replace(/\s+/g, ' '), 60) || `Reply #${seq}`;
-    out.push({ id: `prose:${seq}`, kind: 'prose', label: `Assistant reply #${seq}: ${firstLine}`, ext: 'md', content: blk.source });
+    const firstLine = firstChars((blk.source.trim().split('\n', 1)[0] ?? '').replace(/\s+/g, ' '), 60);
+    out.push({ id: blk.id, kind: 'prose', label: firstLine, ext: 'md', content: blk.source });
     const fenceRe = /```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g;
     let m: RegExpExecArray | null;
     let codeSeq = 0;
@@ -914,7 +913,7 @@ export function extractTranscriptActionBlocks(
       if (!body.trim()) continue;
       const preview = firstChars(body.trim().split('\n', 1)[0] ?? '', 48) || lang;
       out.push({
-        id: `code:${seq}:${codeSeq}`,
+        id: `${blk.id}:code:${codeSeq}`,
         kind: 'code',
         label: `Code block (${lang}): ${preview}`,
         ext: lang === 'typescript' ? 'ts' : lang === 'javascript' ? 'js' : lang === 'python' ? 'py' : lang || 'txt',
@@ -2380,10 +2379,6 @@ export function redrawStreamedReply(s: TuiSessionState): void {
   if (id === null) return;
   stopStream(s);
   streamReply(s, id, text);
-}
-
-export function appendMarkdownBlock(s: TuiSessionState, source: string): void {
-  putBlock(s, { kind: 'markdown', source, renderedCount: 0 }, () => false);
 }
 
 export function resetMidStreamBuffers(s: TuiSessionState): void {

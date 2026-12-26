@@ -12,7 +12,6 @@ import {
   isPathEqual,
   isWindowsStylePath,
   matchesForbiddenSystemPath,
-  resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
@@ -22,6 +21,7 @@ import {
   normalizeCandidatePath,
 } from './product-reach.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import { realPathOf } from './shell-ast/walk-paths.ts';
 import type { PolicyRequest } from './policy-types.ts';
 import {
   expandCommandPathsForSensitiveCheck,
@@ -69,7 +69,7 @@ export function validateAllowPathPrefix(
   const lexPrefix = stripTrailingSlashes(rawLex);
   let rawReal: string;
   try {
-    rawReal = resolvePathThroughSymlinks(lexPrefix);
+    rawReal = realPathOf(lexPrefix);
   } catch {
     return { ok: false };
   }
@@ -90,7 +90,7 @@ export function validateAllowPathPrefix(
   const normHome = stripTrailingSlashes(homeDir);
   let realHome = normHome;
   try {
-    const rh = resolvePathThroughSymlinks(normHome);
+    const rh = realPathOf(normHome);
     realHome = stripTrailingSlashes(rh);
   } catch {
     // keep normHome
@@ -110,7 +110,7 @@ export function validateAllowPathPrefix(
     const wsLex = stripTrailingSlashes(rawWs);
     let wsReal = wsLex;
     try {
-      const wr = resolvePathThroughSymlinks(wsLex);
+      const wr = realPathOf(wsLex);
       wsReal = stripTrailingSlashes(wr);
     } catch {
       // keep wsLex
@@ -212,7 +212,7 @@ export function canonicalizeWorkspaceRoot(ws: string): { readonly lex: string; r
   const lex = resolve(ws);
   let real = lex;
   try {
-    real = resolvePathThroughSymlinks(lex);
+    real = realPathOf(lex);
   } catch {
     // keep lexical path
   }
@@ -277,7 +277,7 @@ function findOwningWorkspaceRoot(
   if (!abs) return null;
   let real = abs;
   try {
-    real = resolvePathThroughSymlinks(abs);
+    real = realPathOf(abs);
   } catch {
     return null;
   }
@@ -615,7 +615,7 @@ export function matchRulesFromList<
           if (!absWd) return false;
           let realWd: string;
           try {
-            realWd = resolvePathThroughSymlinks(absWd);
+            realWd = realPathOf(absWd);
           } catch {
             return false;
           }
@@ -628,7 +628,7 @@ export function matchRulesFromList<
           if (!absTp) return false;
           let realTp: string;
           try {
-            realTp = resolvePathThroughSymlinks(absTp);
+            realTp = realPathOf(absTp);
           } catch {
             return false;
           }
@@ -641,7 +641,7 @@ export function matchRulesFromList<
           if (!absTp) return false;
           let realTp: string;
           try {
-            realTp = resolvePathThroughSymlinks(absTp);
+            realTp = realPathOf(absTp);
           } catch {
             return false;
           }
@@ -740,7 +740,7 @@ export function matchRulesFromList<
             if (!abs) return false;
             let real: string;
             try {
-              real = resolvePathThroughSymlinks(abs);
+              real = realPathOf(abs);
             } catch {
               return false;
             }
@@ -758,7 +758,7 @@ export function matchRulesFromList<
         let normPrefix = lexPrefix;
         if (!ruleIsCrossPlatformWin) {
           try {
-            normPrefix = resolvePathThroughSymlinks(lexPrefix);
+            normPrefix = realPathOf(lexPrefix);
           } catch {
             // keep lexical path for deny rules
           }
@@ -773,7 +773,7 @@ export function matchRulesFromList<
           let real = abs;
           if (process.platform === 'win32' || !isWinCand) {
             try {
-              real = resolvePathThroughSymlinks(abs);
+              real = realPathOf(abs);
             } catch {
               // keep lexical path
             }

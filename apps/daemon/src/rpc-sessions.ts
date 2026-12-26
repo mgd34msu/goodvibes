@@ -127,6 +127,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     programActivities,
     programServers,
     programAccounts,
+    programAdditions,
     nextMessages,
     modelChoices,
     getTurnInjectionHistory,
@@ -844,6 +845,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
       if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      if (p.before === undefined) programAdditions.lookLater(p.sessionId);
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
       return doInSteps(sanitizeSessionDetailForPrincipal(

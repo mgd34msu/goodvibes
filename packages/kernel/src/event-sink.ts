@@ -2404,6 +2404,46 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ];
   }
 
+  /**
+   * Puts messages that were written elsewhere behind one of the conversation shown, before what was written here since. One
+   * that is there already is only brought up to date. The outputs are compressed with zstd. False when the conversation shown
+   * does not have the message `afterId`.
+   */
+  addMessagesBehind(
+    sessionId: string,
+    afterId: string,
+    added: readonly MessageRecord[],
+    toolOutputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly body: Uint8Array }>,
+  ): boolean {
+    const session = this.getSession(sessionId);
+    const shown = this.listMessages(sessionId);
+    const at = shown.findIndex(({ id }) => id === afterId);
+    if (!session || at < 0) return false;
+    const there = new Map(shown.map((message) => [message.id, message]));
+    const next = shown.slice(at + 1).find(({ id }) => !added.some((message) => message.id === id));
+    let last = shown[at]!;
+    const entries = added.map((message): CommitEntry => {
+      const { parentId, branchId, createdAt } = there.get(message.id) ?? {
+        parentId: last.id,
+        branchId: last.branchId,
+        createdAt: Math.max(last.createdAt, Math.min(message.createdAt, next ? next.createdAt - 1 : Infinity)),
+      };
+      last = {
+        ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}), createdAt, updatedAt: Math.max(createdAt, message.updatedAt),
+      };
+      return { event: { type: 'message.upserted', message: last }, sessionId };
+    });
+    if (last.id !== afterId && session.activeLeafId === afterId) {
+      entries.push({ event: { type: 'session.updated', session: { ...session, activeLeafId: last.id } }, sessionId });
+    }
+    this.commit(entries, [], () => {
+      const insert = this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
+      for (const { turnId, callId, body } of toolOutputs) insert.run(sessionId, turnId, callId, body);
+      if (next) this.db.query('UPDATE messages SET parent_id = ? WHERE id = ? AND parent_id = ?').run(last.id, next.id, afterId);
+    });
+    return true;
+  }
+
   /** List all active streaming messages in a session across all branches. */
   listStreamingMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas([sessionId]);

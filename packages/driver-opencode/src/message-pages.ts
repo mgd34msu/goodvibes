@@ -1,5 +1,5 @@
 /** Reads what OpenCode has stored. The messages of a long conversation come to hundreds of megabytes, so they are read in pages. */
-import { isLongJson, parseLongJson } from '@goodvibes/driver-core';
+import { isLongJson, parseLongJson, type KnownPosition } from '@goodvibes/driver-core';
 import { readBoundedTextStrict, TooLargeError } from '@goodvibes/sandbox';
 import { discardBody, LONGEST_TEXT, refusalOf, requestOpenCode, type OpenCodeServer } from './session-controls.ts';
 
@@ -22,6 +22,11 @@ export function openCodeMessage(value: unknown): OpenCodeMessage {
   const { info, parts } = record(value);
   return { info: record(info), parts: (Array.isArray(parts) ? parts : []).map(record) };
 }
+
+export const createdAt = (about: Fields): number => Number(record(about['time'])['created']) || 0;
+
+/** The place in the conversation where this message of OpenCode, or what OpenCode 1 says about it, is the last. */
+export const positionOf = (about: Fields): KnownPosition => ({ lastId: String(about['id']), at: createdAt(about) });
 
 export interface OpenCodeAnswer {
   readonly body: unknown;

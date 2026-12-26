@@ -77,8 +77,11 @@ export class IdleDriverSessions {
     this.arm(sessionId, entry, IDLE_MS);
   }
 
-  /** Stores what is needed to reopen the program's conversation, also after a restart of the daemon. */
-  remember(sessionId: string, entry: ActiveDriverSessionEntry): void {
+  /**
+   * Stores what is needed to reopen the program's conversation, also after a restart of the daemon. `turnEnds`: the last
+   * message of turns that came to the conversation beside the newest one, by the message each began with.
+   */
+  remember(sessionId: string, entry: ActiveDriverSessionEntry, turnEnds?: Readonly<Record<string, string>>): void {
     if (entry.session.driverId === 'native' || this.sink.isClosed() || !this.sink.getSession(sessionId)) return;
     const resume = entry.session.resumeState?.();
     if (!resume) return;
@@ -96,7 +99,7 @@ export class IdleDriverSessions {
       resume,
       ...(entry.isWorkStopped ? { isWorkStopped: true } : {}),
       lastMessageId: entry.seenThrough,
-    }, entry.turnMessageId);
+    }, turnEnds ?? (entry.turnMessageId === undefined ? undefined : { [entry.turnMessageId]: entry.seenThrough }));
   }
 
   /** `remember` for the program the session has now; returns the last message it has. */

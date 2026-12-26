@@ -833,7 +833,11 @@ const endTurn = (sessions: readonly SessionRecord[], sessionId: string, turnId: 
 /** A message as the service stores it: what is left out in `item` stays as it was. */
 function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): MessageRecord[] {
   const idx = list.findIndex((x) => x.id === item.id);
-  if (idx === -1) return [...list, item];
+  if (idx === -1) {
+    // One the user wrote in the program's own app can be from before what stands at the end.
+    const at = list.findLastIndex(({ createdAt }) => createdAt <= item.createdAt) + 1;
+    return [...list.slice(0, at), item, ...list.slice(at)];
+  }
   const copy = [...list];
   const { tools: _tools, ...before } = list[idx]!;
   copy[idx] = { ...before, ...item };

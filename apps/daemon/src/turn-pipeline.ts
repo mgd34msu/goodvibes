@@ -99,7 +99,7 @@ import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
-import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
+import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
@@ -354,6 +354,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     programActivities,
     cutOffWork,
     ownTurns,
+    programAdditions,
     nextMessages,
     modelChoices,
     activeTurnPowerReasons,
@@ -1989,6 +1990,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(resume?.title ? { resumeTitle: resume.title } : {}),
               ...(resume?.mode ? { resumeMode: resume.mode } : {}),
               ...(resume?.attached ? { resumeAttached: resume.attached } : {}),
+              ...(resume ? { resumeKnown: knownPosition(resume, storedMessages.find((m) => m.id === shared?.lastMessageId)) } : {}),
               ...(resume?.backgroundWork ? { resumeBackgroundWork: resume.backgroundWork } : {}),
               ...(resume?.stoppedOnFailure ? { resumeStoppedOnFailure: true } : {}),
               ...(driver.id === 'native'
@@ -2408,6 +2410,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
+          if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
           // Messages of turns that were stopped or failed first go to the program with this one, those that
           // a rewind has not taken out of the conversation.
           const transcript = sink.listMessages(ctx.session.id);
@@ -2749,6 +2752,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const idleEntry = activeDriverSessions.get(ctx.session.id);
         if (idleEntry && idleEntry.session.driverId !== 'native' && !live.daemonStopped) {
           idleDriverSessions.scheduleRelease(ctx.session.id, idleEntry);
+          programAdditions.lookLater(ctx.session.id, ctx.turnId);
         }
         const loggedModel = latestUsage?.model ?? recordedModel ?? ctx.session.model ?? resolvedDriverId;
         if (live.observeService && !live.daemonStopped && !sink.isClosed()) {

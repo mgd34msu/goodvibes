@@ -92,6 +92,8 @@ import type { NextMessages } from './next-message.ts';
 import type { OwnTurns } from './own-turns.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
+import type { ProgramAdditions } from './program-additions.ts';
+import type { ProgramConversations } from './program-conversations.ts';
 import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
@@ -549,6 +551,8 @@ export interface DaemonContext {
   readonly cutOffWork: CutOffWork;
   readonly sharedChats: SharedChats;
   readonly ownTurns: OwnTurns;
+  readonly programConversations: ProgramConversations;
+  readonly programAdditions: ProgramAdditions;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;

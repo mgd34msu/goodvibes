@@ -2,7 +2,6 @@ import {
   MAX_RPC_BODY_BYTES,
   RPC_ANSWER_PART_HEADER,
   RPC_PARTS_PATH,
-  RPC_RESEND_WITHIN_MS,
   rpcPartsNamedIn,
   type RpcParts,
 } from '@goodvibes/contracts/rpc-parts';
@@ -16,13 +15,15 @@ export interface PostedCall {
   readonly method: string;
   readonly params?: unknown;
   readonly token?: string | undefined;
+  readonly callId?: string | undefined;
   readonly idempotencyKey?: string | undefined;
   readonly stepUpAssertion?: string | undefined;
   /** Whether the call may be made again when its answer got lost. */
   readonly repeatable: boolean;
-  /** How long the answer may take, once the request has left. 0 or less for no limit. */
-  readonly timeoutMs: number;
+  /** Ends the waiting for the answer, which has no limit otherwise. */
   readonly signal?: AbortSignal | undefined;
+  /** Something of the request has left, or something of its answer is here. */
+  readonly onMoved?: (() => void) | undefined;
 }
 
 export interface PostedAnswer {
@@ -35,6 +36,8 @@ export interface PostedAnswer {
 const SLOW_LINE_CHARS_PER_MS = 10;
 /** How long a request may take to leave, a picture for example, before the time for its answer starts. */
 export const sendingTimeMs = (chars: number): number => Math.floor(chars / SLOW_LINE_CHARS_PER_MS);
+/** How long the service may take to answer for one part, which it only stores or reads, on top of the time for sending it. */
+const PART_ANSWER_MS = 30_000;
 
 /** How the parts go. A broken line costs those that were on their way; with more of them everything else has to wait. */
 interface Line {
@@ -93,6 +96,7 @@ function relayLineOf(relay: object): RelayLine {
 
 interface Upload {
   readonly id: string;
+  readonly callId: string | undefined;
   readonly text: string;
   readonly parts: readonly Uint8Array<ArrayBuffer>[];
   /** The parts that the service has not confirmed. */
@@ -102,6 +106,7 @@ interface Upload {
 }
 
 interface Download extends RpcParts {
+  readonly callId: string | undefined;
   readonly text: string;
   readonly answer: PostedAnswer;
   readonly parts: (Uint8Array | undefined)[];
@@ -110,13 +115,22 @@ interface Download extends RpcParts {
 /** By the params of the call, so that the same call made again, on a new line or with a passkey, goes on where it was. */
 const uploads = new WeakMap<object, Upload>();
 const downloads = new WeakMap<object, Download>();
+/** How many times as long as usual a part of the call may take: twice as long as before each time that one didn't make it. */
+const partTimes = new WeakMap<object, number>();
 
 const keyOf = (params: unknown): object | null => (typeof params === 'object' ? params : null);
 
-/** Whether this call can go on where it was: only parts of it were sent so far, or its answer is there to be fetched. */
-export function canGoOn(params: unknown): boolean {
+/** The id of a call that parts were sent of and that was not made yet, which it keeps when it is made with the same params. */
+export function begunCallId(params: unknown): string | undefined {
   const key = keyOf(params);
-  return key !== null && (uploads.get(key)?.called === false || downloads.has(key));
+  const upload = key && uploads.get(key);
+  return upload?.called === false ? upload.callId : undefined;
+}
+
+/** Whether this call can go on where it was: only parts of it were sent so far, or its answer is there to be fetched. */
+export function canGoOn(params: unknown, callId: string): boolean {
+  const key = keyOf(params);
+  return begunCallId(params) === callId || (key !== null && downloads.get(key)?.callId === callId);
 }
 
 function fitsOneRequest(body: string): boolean {
@@ -125,7 +139,7 @@ function fitsOneRequest(body: string): boolean {
     || (body.length <= MAX_RPC_BODY_BYTES && new TextEncoder().encode(body).byteLength <= MAX_RPC_BODY_BYTES);
 }
 
-function uploadOf(text: string, params: unknown, partBytes: number): Upload {
+function uploadOf(text: string, { params, callId }: PostedCall, partBytes: number): Upload {
   const key = keyOf(params);
   const known = key && uploads.get(key);
   if (known && known.text === text) return known;
@@ -134,7 +148,7 @@ function uploadOf(text: string, params: unknown, partBytes: number): Upload {
     { length: Math.ceil(bytes.byteLength / partBytes) },
     (_, part) => bytes.subarray(part * partBytes, (part + 1) * partBytes),
   );
-  const upload: Upload = { id: newIdempotencyKey(), text, parts, missing: new Set(parts.keys()), called: false };
+  const upload: Upload = { id: newIdempotencyKey(), callId, text, parts, missing: new Set(parts.keys()), called: false };
   if (key) uploads.set(key, upload);
   return upload;
 }
@@ -154,7 +168,22 @@ function missingPartsIn(answer: PostedAnswer): readonly number[] {
   }
 }
 
-const readAnswer = async (res: Response): Promise<PostedAnswer> => ({ ok: res.ok, status: res.status, text: await res.text() });
+async function readText(res: Response, onMoved: (() => void) | undefined): Promise<string> {
+  onMoved?.();
+  if (!onMoved || !res.body) return res.text();
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  for (let piece = await reader.read(); !piece.done; piece = await reader.read()) {
+    onMoved();
+    text += decoder.decode(piece.value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
+const readAnswer = async (res: Response, onMoved?: () => void): Promise<PostedAnswer> => (
+  { ok: res.ok, status: res.status, text: await readText(res, onMoved) }
+);
 
 /**
  * Makes a call with `POST /api/rpc`. When it doesn't fit into one request it goes in parts, and over a relay so does a
@@ -162,7 +191,7 @@ const readAnswer = async (res: Response): Promise<PostedAnswer> => ({ ok: res.ok
  * connection when there is one.
  */
 export async function postRpc(sendRequest: SendRequest, call: PostedCall, relay: object | null = null): Promise<PostedAnswer> {
-  const { method, params, stepUpAssertion } = call;
+  const { method, params, callId, stepUpAssertion, onMoved } = call;
   const key = keyOf(params);
   const line = relay ? relayLineOf(relay) : HTTP_LINE;
   const lineHeaders: Record<string, string> = call.token ? { Authorization: `Bearer ${call.token}` } : {};
@@ -173,13 +202,23 @@ export async function postRpc(sendRequest: SendRequest, call: PostedCall, relay:
     ...(call.idempotencyKey ? { 'X-Idempotency-Key': call.idempotencyKey } : {}),
     ...(stepUpAssertion ? { 'x-goodvibes-stepup-assertion': stepUpAssertion } : {}),
   };
-  const send = async (path: string, init: RequestInit, bytesOnTheWay: number): Promise<Response> => {
-    const signals = [
-      ...(call.signal ? [call.signal] : []),
-      ...(call.timeoutMs > 0 ? [AbortSignal.timeout(call.timeoutMs + sendingTimeMs(bytesOnTheWay))] : []),
-    ];
-    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
-    return sendRequest(path, { headers: lineHeaders, ...init, ...(signal ? { signal } : {}) });
+  const partsOnTheWay = line.atOnce * line.partBytes;
+  /** A request for one part. One that comes to no end on a line that seems to work is made again. */
+  const sendPart = async <T>(path: string, init: RequestInit, read: (res: Response) => Promise<T>): Promise<T> => {
+    const times = (key && partTimes.get(key)) ?? 1;
+    const late = AbortSignal.timeout((PART_ANSWER_MS + sendingTimeMs(partsOnTheWay)) * times);
+    try {
+      const result = await read(await sendRequest(path, {
+        headers: lineHeaders,
+        ...init,
+        signal: call.signal ? AbortSignal.any([call.signal, late]) : late,
+      }));
+      onMoved?.();
+      return result;
+    } catch (err) {
+      if (key && late.aborted) partTimes.set(key, times * 2);
+      throw err;
+    }
   };
 
   /** Moves the parts asked for, several at once. Tells the answer of the service when it refuses one. */
@@ -199,10 +238,9 @@ export async function postRpc(sendRequest: SendRequest, call: PostedCall, relay:
     }
     return refusals[0] ?? null;
   };
-  const partsOnTheWay = line.atOnce * line.partBytes;
   /** Tells the service that it needs to keep these parts no longer. */
   const letGo = (id: string): void => {
-    void send(`${RPC_PARTS_PATH}?id=${id}`, { method: 'DELETE' }, 0).catch(() => {});
+    void sendRequest(`${RPC_PARTS_PATH}?id=${id}`, { method: 'DELETE', headers: lineHeaders }).catch(() => {});
   };
   const endUpload = (): void => {
     const upload = key ? uploads.get(key) : undefined;
@@ -211,61 +249,73 @@ export async function postRpc(sendRequest: SendRequest, call: PostedCall, relay:
     letGo(upload.id);
   };
 
-  const sendMissing = (upload: Upload): Promise<PostedAnswer | null> => moveParts(upload.missing, async (part) => {
-    const path = `${RPC_PARTS_PATH}?id=${upload.id}&part=${part}&of=${upload.parts.length}`;
-    const res = await line.take(() => send(path, { method: 'POST', body: upload.parts[part] ?? null }, partsOnTheWay));
-    if (!res.ok) return readAnswer(res);
-    upload.missing.delete(part);
-    return null;
-  });
+  const sendMissing = (upload: Upload): Promise<PostedAnswer | null> => moveParts(upload.missing, (part) => line.take(() => sendPart(
+    `${RPC_PARTS_PATH}?id=${upload.id}&part=${part}&of=${upload.parts.length}`,
+    { method: 'POST', body: upload.parts[part] ?? null },
+    async (res) => {
+      if (!res.ok) return readAnswer(res);
+      upload.missing.delete(part);
+      return null;
+    },
+  )));
   const getMissing = async (download: Download): Promise<PostedAnswer> => {
     const missing = [...download.parts.keys()].filter((part) => download.parts[part] === undefined);
-    const refusal = await moveParts(missing, async (part) => {
-      const res = await line.take(() => send(`${RPC_PARTS_PATH}?id=${download.id}&part=${part}`, { method: 'GET' }, partsOnTheWay));
-      if (!res.ok) return readAnswer(res);
-      download.parts[part] = new Uint8Array(await res.arrayBuffer());
-      return null;
-    });
+    const refusal = await moveParts(missing, (part) => line.take(() => sendPart(
+      `${RPC_PARTS_PATH}?id=${download.id}&part=${part}`,
+      { method: 'GET' },
+      async (res) => {
+        if (!res.ok) return readAnswer(res);
+        download.parts[part] = new Uint8Array(await res.arrayBuffer());
+        return null;
+      },
+    )));
     if (key) downloads.delete(key);
     if (refusal) return refusal;
     letGo(download.id);
     return { ...download.answer, text: joinedText(download.parts) };
   };
 
-  const text = JSON.stringify({ method, ...(params !== undefined ? { params } : {}) });
+  const named = { method, ...(params !== undefined ? { params } : {}), ...(callId !== undefined ? { callId } : {}) };
+  const text = JSON.stringify(named);
   const begun = key && downloads.get(key);
   if (begun && begun.text === text) {
     const answer = await getMissing(begun);
-    if (answer.status !== 404 || !call.repeatable) {
+    if (answer.status !== 404) {
       endUpload();
       return answer;
     }
+    if (!call.repeatable) throw new Error('The answer got lost');
   }
 
   const makeCall = async (body: string): Promise<PostedAnswer> => {
-    const answer = await readAnswer(await send('/api/rpc', { method: 'POST', headers: callHeaders, body }, body.length));
+    const answer = await readAnswer(await sendRequest('/api/rpc', {
+      method: 'POST',
+      headers: callHeaders,
+      body,
+      ...(call.signal ? { signal: call.signal } : {}),
+    }), onMoved);
     const parts = relay ? rpcPartsNamedIn(answer.text) : null;
     if (!parts) return answer;
-    const download: Download = { ...parts, text, answer, parts: new Array<Uint8Array | undefined>(parts.count).fill(undefined) };
+    const download: Download = { ...parts, callId, text, answer, parts: new Array<Uint8Array | undefined>(parts.count).fill(undefined) };
     if (key) downloads.set(key, download);
     return getMissing(download);
   };
 
-  const body = stepUpAssertion ? JSON.stringify({ method, ...(params !== undefined ? { params } : {}), stepUpAssertion }) : text;
+  const body = stepUpAssertion ? JSON.stringify({ ...named, stepUpAssertion }) : text;
   if (fitsOneRequest(body)) return makeCall(body);
 
-  const upload = uploadOf(text, params, line.partBytes);
-  const giveUpAt = Date.now() + RPC_RESEND_WITHIN_MS;
+  const upload = uploadOf(text, call, line.partBytes);
   for (;;) {
     upload.called = false;
     const refusal = await sendMissing(upload);
     if (refusal) return refusal;
     upload.called = true;
     const answer = await makeCall(JSON.stringify({ parts: { id: upload.id, count: upload.parts.length } }));
-    const missing = Date.now() < giveUpAt ? missingPartsIn(answer) : [];
+    const missing = missingPartsIn(answer);
     if (missing.length === 0) {
-      // Asked for a passkey, the call is made once more with it
-      if (answer.status !== 428) endUpload();
+      // Asked for a passkey, nothing was done yet, and the call is made once more with it
+      if (answer.status === 428) upload.called = false;
+      else endUpload();
       return answer;
     }
     for (const part of missing) upload.missing.add(part);

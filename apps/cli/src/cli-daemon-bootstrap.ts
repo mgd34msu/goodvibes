@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { spawn as spawnChildProcess } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
@@ -32,7 +32,7 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from '@goodvibes/policy';
-import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 
 export interface DiscoveryFile {
@@ -865,7 +865,7 @@ export async function handleDaemonOrWebCommand(input: {
     return exitCode;
   } finally {
     if (ephemeralDaemonDir) {
-      rmSync(ephemeralDaemonDir, { recursive: true, force: true });
+      removeTreeSync(ephemeralDaemonDir);
     }
   }
 }
@@ -1389,7 +1389,7 @@ export async function bootstrapDaemonConnection(input: {
       });
       enforceSshNativeOnlyDrivers(embeddedDaemon);
     } catch (startErr) {
-      rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+      removeTreeSync(ephemeralStandaloneDir);
       throw startErr;
     }
     wsUrl = embeddedDaemon.wsUrl;
@@ -1408,7 +1408,7 @@ export async function bootstrapDaemonConnection(input: {
       });
     } catch (startErr) {
       if (ephemeralStandaloneDir) {
-        rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+        removeTreeSync(ephemeralStandaloneDir);
       }
       throw startErr;
     }
@@ -1577,7 +1577,7 @@ export async function withDaemonRpcSession<T>(
     try {
       if (conn.embeddedDaemon) await conn.embeddedDaemon.stop();
     } finally {
-      if (conn.ephemeralStandaloneDir) rmSync(conn.ephemeralStandaloneDir, { recursive: true, force: true });
+      if (conn.ephemeralStandaloneDir) removeTreeSync(conn.ephemeralStandaloneDir);
     }
   }
 }

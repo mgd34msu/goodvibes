@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { removeTreeSync } from './fs-safety.ts';
 
 /**
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
@@ -204,10 +205,10 @@ export class WorktreeCheck {
     const put = (name: Name, text: string | null, isTold = true): void => {
       isRight = false;
       const path = join(folder, name);
-      rmSync(path, { recursive: true, force: true });
+      removeTreeSync(path);
       if (text !== null) {
         const next = `${path}.goodvibes`;
-        rmSync(next, { recursive: true, force: true });
+        removeTreeSync(next);
         writeFileSync(next, text, { flag: 'wx' });
         renameSync(next, path);
       }

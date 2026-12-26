@@ -11,10 +11,11 @@ import {
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
-import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
-import { CALENDAR_SYNC_TIMEOUT_MS, importIcs, loadCalendarEvents } from '../lib/calendar-load.ts';
+import { localDateTimeInput } from '../lib/calendar-dates.ts';
+import { importIcs } from '../lib/calendar-load.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { CalendarEvents } from './CalendarEvents.tsx';
 import { CardBudget } from './CardBudget.tsx';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
@@ -45,33 +46,14 @@ export function PersonalView(props: {
   const [tab, setTab] = useState<PersonalTab>('calendar');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
-  const [events, setEvents] = useState<Array<{
-    readonly id: string;
-    readonly title: string;
-    readonly startIso: string;
-    readonly endIso: string;
-    readonly allDay?: boolean | undefined;
-    readonly cancelled?: boolean | undefined;
-    readonly rrule?: string | undefined;
-    readonly rdates?: readonly string[] | undefined;
-    readonly recurrenceId?: string | undefined;
-    readonly seriesUid?: string | undefined;
-    readonly location?: string | undefined;
-    readonly accountId?: string | undefined;
-    readonly organizer?: string | undefined;
-    readonly attendees?: ReadonlyArray<{
-      readonly email: string;
-      readonly name?: string | undefined;
-      readonly status: 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';
-    }> | undefined;
-  }>>([]);
+  /** Raised whenever the events of the calendar may have changed here. */
+  const [calendarChanges, setCalendarChanges] = useState(0);
   const [calendarAccounts, setCalendarAccounts] = useState<Array<{ id: string; label: string; provider: 'google-oauth' | 'msgraph-oauth' | 'caldav'; emailOrUser: string; caldavUrl?: string }>>([]);
   const [calendarSubs, setCalendarSubs] = useState<Array<{ id: string; label: string; maskedUrl: string; calendarId: string; lastSyncedAt?: number }>>([]);
   const [calSubLabel, setCalSubLabel] = useState('');
   const [calSubUrl, setCalSubUrl] = useState('');
   const [calImportIcs, setCalImportIcs] = useState('');
   const [calImportCalendarId, setCalImportCalendarId] = useState('');
-  const [calRsvpEmail, setCalRsvpEmail] = useState('');
   const [occasions, setOccasions] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -179,9 +161,6 @@ export function PersonalView(props: {
   const [ownerNoteSection, setOwnerNoteSection] = useState<'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general'>('preferences');
   const [ownerNoteText, setOwnerNoteText] = useState('');
   const [ownerNoteDisclosure, setOwnerNoteDisclosure] = useState<'auto' | 'open' | 'closed'>('auto');
-  const [calView, setCalView] = useState<'agenda' | 'month'>('month');
-  const [calMonthOffset, setCalMonthOffset] = useState(0);
-  const [eventsShown, setEventsShown] = useState(500);
   const [calAccLabel, setCalAccLabel] = useState('');
   const [calAccProvider, setCalAccProvider] = useState<'google-oauth' | 'msgraph-oauth' | 'caldav'>('google-oauth');
   const [calAccUser, setCalAccUser] = useState('');
@@ -205,7 +184,6 @@ export function PersonalView(props: {
     readonly confirmLabel: string;
     readonly danger?: boolean | undefined;
     readonly run: () => Promise<void>;
-    readonly alternative?: { readonly label: string; readonly run: () => Promise<void> } | undefined;
   } | null>(null);
   const loadGenRef = useRef(0);
   const payCheckGenRef = useRef(0);
@@ -264,14 +242,12 @@ export function PersonalView(props: {
       setCallingHaService(false);
       setDisabledMod(null);
       setConfirmAction(null);
-      setEvents([]);
       setCalendarAccounts([]);
       setCalendarSubs([]);
       setCalSubLabel('');
       setCalSubUrl('');
       setCalImportIcs('');
       setCalImportCalendarId('');
-      setCalRsvpEmail('');
       setOccasions([]);
       setOccasionPlans([]);
       setPlanTitle('');
@@ -327,15 +303,12 @@ export function PersonalView(props: {
     setDisabledMod(null);
     try {
       if (targetTab === 'calendar') {
-        const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
-        const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
-        const [loaded, accRes, subsRes] = await Promise.all([
-          loadCalendarEvents<(typeof events)[number]>(reqClient, fromIso, toIso),
-          reqClient.call<{ accounts: typeof calendarAccounts }>('calendar.accounts.list', {}).catch(() => ({ accounts: [] })),
-          reqClient.call<{ subscriptions?: typeof calendarSubs }>('calendar.subscriptions.list', {}).catch(() => ({ subscriptions: [] })),
+        // The events load beside this, a month at a time
+        const [accRes, subsRes] = await Promise.all([
+          reqClient.call<{ accounts: typeof calendarAccounts }>('calendar.accounts.list', {}),
+          reqClient.call<{ subscriptions?: typeof calendarSubs }>('calendar.subscriptions.list', {}),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setEvents(loaded);
         setCalendarAccounts(accRes.accounts ?? []);
         setCalendarSubs(subsRes.subscriptions ?? []);
       } else if (targetTab === 'occasions') {
@@ -430,6 +403,12 @@ export function PersonalView(props: {
   useEffect(() => {
     if (tab === 'payments' && state.purchaseChanges !== undefined) void purchaseList?.read();
   }, [state.purchaseChanges]);
+
+  /** After a sync, or a change of what the calendar gets its events from. */
+  const calendarChanged = async (): Promise<void> => {
+    setCalendarChanges((n) => n + 1);
+    await loadTab('calendar');
+  };
 
   /** Only the notes, after one of them changed; the profile's fields may hold text that isn't saved yet. */
   const reloadOwnerNotes = async (): Promise<void> => {
@@ -548,7 +527,7 @@ export function PersonalView(props: {
                       }),
                       async () => {
                         setEvTitle('');
-                        await loadTab();
+                        setCalendarChanges((n) => n + 1);
                         onNotify('Created calendar event', 'success');
                       },
                     );
@@ -606,9 +585,9 @@ export function PersonalView(props: {
                     type="button"
                     className="gv-btn"
                     onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ synced?: number }>('calendar.syncGoogle', {}, { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS }),
+                      (c) => c.call<{ synced?: number }>('calendar.syncGoogle', {}),
                       async (res) => {
-                        await loadTab();
+                        await calendarChanged();
                         onNotify(`Synced Google Calendar (${res.synced ?? 0} events)`, 'success');
                       },
                     )}
@@ -629,10 +608,9 @@ export function PersonalView(props: {
                               ? 'calendar.syncGoogle'
                               : acc.provider === 'msgraph-oauth' ? 'calendar.syncMicrosoftGraph' : 'calendar.syncCalDav',
                             { accountId: acc.id },
-                            { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS },
                           ),
                           async (res) => {
-                            await loadTab();
+                            await calendarChanged();
                             onNotify(`Synced ${acc.label} (${res.synced ?? 0} events)`, 'success');
                           },
                         )}
@@ -646,7 +624,7 @@ export function PersonalView(props: {
                         onClick={() => void runGuardedMutation(
                           (c) => c.call('calendar.accounts.remove', { id: acc.id }),
                           async () => {
-                            await loadTab();
+                            await calendarChanged();
                             onNotify(`Removed calendar account ${acc.label}`, 'info');
                           },
                         )}
@@ -687,7 +665,7 @@ export function PersonalView(props: {
                       }),
                       async () => {
                         setCalSubLabel('');
-                        await loadTab('calendar');
+                        await calendarChanged();
                         onNotify('Subscribed to ICS calendar feed', 'success');
                       },
                     );
@@ -708,9 +686,9 @@ export function PersonalView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={() => void runGuardedMutation(
-                          (c) => c.call<{ imported?: number; skipped?: boolean }>('calendar.subscriptions.sync', { subscriptionId: sub.id }, { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS }),
+                          (c) => c.call<{ imported?: number; skipped?: boolean }>('calendar.subscriptions.sync', { subscriptionId: sub.id }),
                           async (res) => {
-                            await loadTab('calendar');
+                            await calendarChanged();
                             onNotify(
                               res.skipped
                                 ? `${sub.label} unchanged (304 Not Modified)`
@@ -734,7 +712,7 @@ export function PersonalView(props: {
                           run: () => runGuardedMutation(
                             (c) => c.call('calendar.subscriptions.remove', { id: sub.id }),
                             async () => {
-                              await loadTab('calendar');
+                              await calendarChanged();
                               onNotify(`Removed ICS subscription ${sub.label}`, 'info');
                             },
                           ),
@@ -774,7 +752,7 @@ export function PersonalView(props: {
                       async (imported) => {
                         setCalImportIcs('');
                         setCalImportCalendarId('');
-                        await loadTab('calendar');
+                        setCalendarChanges((n) => n + 1);
                         onNotify(`Imported ${imported} calendar event(s)`, 'success');
                       },
                     );
@@ -783,183 +761,14 @@ export function PersonalView(props: {
                   Import ICS
                 </button>
               </div>
-              <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>Calendar ({events.length} events)</strong>
-                  <div className="gv-row-wrap">
-                    <button type="button" className="gv-btn" onClick={() => setCalMonthOffset((o) => o - 1)}>←</button>
-                    <button type="button" className="gv-btn" onClick={() => setCalMonthOffset(0)}>Today</button>
-                    <button type="button" className="gv-btn" onClick={() => setCalMonthOffset((o) => o + 1)}>→</button>
-                    <button type="button" className={`gv-btn ${calView === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setCalView('month')}>Month</button>
-                    <button type="button" className={`gv-btn ${calView === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setCalView('agenda')}>Agenda</button>
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={async () => {
-                        const reqClient = client;
-                        if (!reqClient) return;
-                        const reqHostGen = hostGenRef.current;
-                        try {
-                          const fromIso = new Date(Date.now() - 365 * 86_400_000).toISOString();
-                          const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
-                          const res = await reqClient.call<{ ics: string }>('calendar.exportIcs', { fromIso, toIso });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
-                          const blob = new Blob([res.ics], { type: 'text/calendar' });
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement('a');
-                          a.href = url;
-                          a.download = 'goodvibes-calendar.ics';
-                          a.click();
-                          setTimeout(() => URL.revokeObjectURL(url), 1000);
-                          onNotify('Exported calendar ICS', 'success');
-                        } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                        }
-                      }}
-                    >
-                      Export ICS
-                    </button>
-                  </div>
-                </div>
-                {calView === 'month' && (() => {
-                  const now = new Date();
-                  const viewDate = new Date(now.getFullYear(), now.getMonth() + calMonthOffset, 1);
-                  const year = viewDate.getFullYear();
-                  const month = viewDate.getMonth();
-                  const firstDow = viewDate.getDay();
-                  const daysInMonth = new Date(year, month + 1, 0).getDate();
-                  const cells: Array<number | null> = [...Array<null>(firstDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
-                  const eventDays = new Set(events.filter((ev) => !ev.cancelled).flatMap((ev) => eventDaysInMonth(ev, year, month)));
-                  const monthLabel = viewDate.toLocaleString(undefined, { month: 'long', year: 'numeric' });
-                  const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
-                  return (
-                    <>
-                      <div className="gv-muted" style={{ fontSize: 12, fontWeight: 600 }}>{monthLabel}</div>
-                      <div className="gv-cal-grid">
-                        {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((dow) => (
-                          <div key={dow} className="gv-cal-head">{dow}</div>
-                        ))}
-                        {cells.map((day, idx) => (
-                          <div key={idx} className={`gv-cal-cell ${isCurrentMonth && day === now.getDate() ? 'today' : ''} ${day && eventDays.has(day) ? 'has-event' : ''}`}>
-                            {day ?? ''}
-                          </div>
-                        ))}
-                      </div>
-                    </>
-                  );
-                })()}
-                <input
-                  className="gv-input"
-                  aria-label="RSVP attendee email"
-                  placeholder="RSVP attendee email (uses linked account or attendee email if blank)"
-                  value={calRsvpEmail}
-                  onChange={(e) => setCalRsvpEmail(e.target.value)}
-                />
-                {events.slice(0, eventsShown).map((e) => {
-                  const linkedAccEmail = e.accountId
-                    ? calendarAccounts.find((a) => a.id === e.accountId)?.emailOrUser
-                    : undefined;
-                  const resolvedRsvpEmail = (
-                    calRsvpEmail.trim()
-                    || linkedAccEmail?.trim()
-                    || calendarAccounts[0]?.emailOrUser?.trim()
-                    || ownerEmail.trim()
-                    || e.attendees?.[0]?.email?.trim()
-                    || ''
-                  );
-                  const currentAttendeeStatus = resolvedRsvpEmail
-                    ? e.attendees?.find((a) => a.email.toLowerCase() === resolvedRsvpEmail.toLowerCase())?.status
-                    : undefined;
-                  return (
-                    <div key={e.id} className="gv-card">
-                      <div className="gv-row-between">
-                        <div>
-                          <strong style={e.cancelled ? { textDecoration: 'line-through' } : undefined}>{e.title}</strong>
-                          {e.cancelled && <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>Cancelled</span>}
-                          <div className="gv-muted" style={{ fontSize: 12 }}>{eventWhen(e)}</div>
-                          {e.attendees && e.attendees.length > 0 && (
-                            <div className="gv-muted" style={{ fontSize: 11 }}>
-                              Attendees: {e.attendees.map((a) => `${a.email} (${a.status})`).join(', ')}
-                            </div>
-                          )}
-                        </div>
-                        <div className="gv-row-wrap" style={{ gap: 4, alignItems: 'center' }}>
-                          {([
-                            ['ACCEPTED', 'Accept'],
-                            ['TENTATIVE', 'Tentative'],
-                            ['DECLINED', 'Decline'],
-                          ] as const).map(([status, label]) => (
-                            <button
-                              key={status}
-                              type="button"
-                              className={`gv-btn ${currentAttendeeStatus === status ? 'gv-btn-accent' : ''}`}
-                              aria-label={`RSVP ${label} for ${e.title}`}
-                              disabled={!resolvedRsvpEmail}
-                              onClick={() => {
-                                if (!resolvedRsvpEmail) {
-                                  onNotify('Enter an attendee email to RSVP', 'error');
-                                  return;
-                                }
-                                void runGuardedMutation(
-                                  (c) => c.call('calendar.rsvp', {
-                                    eventId: e.id,
-                                    attendeeEmail: resolvedRsvpEmail,
-                                    status,
-                                  }),
-                                  async () => {
-                                    await loadTab('calendar');
-                                    onNotify(`RSVP ${label.toLowerCase()} for ${e.title}`, 'success');
-                                  },
-                                );
-                              }}
-                            >
-                              {label}
-                            </button>
-                          ))}
-                          <button
-                            type="button"
-                            className="gv-icon-btn"
-                            title="Delete event"
-                            onClick={() => {
-                              const remove = (scope?: 'date' | 'series'): Promise<void> => runGuardedMutation(
-                                (c) => c.call<{ deleted?: boolean }>('calendar.delete', { id: e.id, ...(scope ? { scope } : {}) }),
-                                async (res) => {
-                                  await loadTab('calendar');
-                                  if (res.deleted === false) onNotify(`"${e.title}" was already gone`, 'info');
-                                },
-                              );
-                              const repeats = Boolean(e.rrule || e.rdates?.length || e.recurrenceId || e.seriesUid);
-                              setConfirmAction(repeats
-                                ? {
-                                    title: 'Delete Repeating Event?',
-                                    message: `"${e.title}" repeats. Delete only ${eventWhen(e)}, or the whole series with all its dates?`,
-                                    alternative: { label: 'Delete This Date', run: () => remove('date') },
-                                    confirmLabel: 'Delete Whole Series',
-                                    danger: true,
-                                    run: () => remove('series'),
-                                  }
-                                : {
-                                    title: 'Delete Calendar Event?',
-                                    message: `Delete calendar event "${e.title}"?`,
-                                    confirmLabel: 'Delete Event',
-                                    danger: true,
-                                    run: () => remove(),
-                                  });
-                            }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-                {events.length > eventsShown && (
-                  <button type="button" className="gv-btn" onClick={() => setEventsShown(eventsShown + 500)}>
-                    Show Later Events ({events.length - eventsShown})
-                  </button>
-                )}
-              </div>
+              <CalendarEvents
+                client={client}
+                isConnected={state.connection === 'connected'}
+                changes={calendarChanges}
+                accounts={calendarAccounts}
+                ownerEmail={ownerEmail}
+                onNotify={onNotify}
+              />
             </div>
           )}
 
@@ -2029,14 +1838,6 @@ export function PersonalView(props: {
         message={confirmAction?.message ?? ''}
         confirmLabel={confirmAction?.confirmLabel ?? 'Confirm'}
         danger={confirmAction?.danger}
-        alternative={confirmAction?.alternative && {
-          label: confirmAction.alternative.label,
-          onChoose: () => {
-            const pending = confirmAction.alternative;
-            setConfirmAction(null);
-            if (pending) void pending.run();
-          },
-        }}
         onCancel={() => setConfirmAction(null)}
         onConfirm={() => {
           const pending = confirmAction;

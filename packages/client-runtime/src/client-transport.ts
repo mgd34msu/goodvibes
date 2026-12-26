@@ -107,7 +107,8 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
   stopHeartbeat(ctx);
   const interval = ctx.options.heartbeatIntervalMs ?? 25_000;
   if (interval <= 0) return;
-  ctx.lastPongAt = Date.now();
+  ctx.lastHeardAt = Date.now();
+  let leaving = 0;
   ctx.heartbeatTimer = setInterval(() => {
     if (ctx.ws !== ws) {
       stopHeartbeat(ctx);
@@ -149,7 +150,10 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
       }
       return;
     }
-    if (Date.now() - ctx.lastPongAt > interval * 2.5) {
+    // On a slow line the question waits behind a large message that is still leaving
+    if (ws.bufferedAmount < leaving) ctx.lastHeardAt = Date.now();
+    leaving = ws.bufferedAmount;
+    if (Date.now() - ctx.lastHeardAt > interval * 2.5) {
       try { ws.close(); } catch { /* ignore */ }
       return;
     }
@@ -386,7 +390,7 @@ export async function dialWsRoute(
   const routeToken = ctx.getTokenForRoute(route);
   let protocols: string[] | undefined;
   if (hasBrowserWindow() && routeToken) {
-    const preAuthTimeoutMs = ctx.options.rpcTimeoutMs ?? 15_000;
+    const preAuthTimeoutMs = ctx.options.preAuthTimeoutMs ?? 15_000;
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([signal, AbortSignal.timeout(preAuthTimeoutMs)])
       : signal;
@@ -502,6 +506,7 @@ export function adoptConnectedWebSocket(
   ctx.ws = ws;
   ws.addEventListener('message', (ev) => {
     if (ctx.ws !== ws) return;
+    ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
     const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);
@@ -965,7 +970,7 @@ export function openSocket(ctx: ClientTransportContext, singleAttempt = false): 
     };
     const prevRaceAbort = ctx.activeRaceAbort;
     ctx.activeRaceAbort = abortPreAuth;
-    const preAuthTimeoutMs = ctx.options.rpcTimeoutMs ?? 15_000;
+    const preAuthTimeoutMs = ctx.options.preAuthTimeoutMs ?? 15_000;
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([preAuthAbort.signal, AbortSignal.timeout(preAuthTimeoutMs)])
       : preAuthAbort.signal;
@@ -1141,6 +1146,7 @@ function attachSocket(
 
   ws.addEventListener('message', (ev) => {
     if (ctx.ws !== ws) return;
+    ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
     const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);

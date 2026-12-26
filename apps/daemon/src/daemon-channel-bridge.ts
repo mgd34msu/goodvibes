@@ -1188,7 +1188,7 @@ export function createDaemonChannelBridge(deps: {
           cwd: deletedCwd,
           sessionId: ev.sessionId,
           summary: `Session ${ev.sessionId} deleted`,
-        }).catch(() => {});
+        }, daemonShutdownAbort.signal).catch(() => {});
         live.ciWatchService?.sessionEnded(ev.sessionId, 'stopped');
         live.contractsEngine?.sessionDeleted(ev.sessionId);
         deleteSessionCeiling(sink, ev.sessionId);

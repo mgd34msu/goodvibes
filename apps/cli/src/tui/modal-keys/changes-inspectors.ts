@@ -22,6 +22,7 @@ import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
+import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -201,6 +202,13 @@ async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: Changes
   let problem: string | undefined;
   try {
     files = await loadChangesModalFiles(tui, scope);
+    // Whether a large file is still as it was reviewed shows only in all of its lines
+    const reviewed = new Set(wm.files.filter((file) => file.reviewed && !file.isCut).map(({ path }) => path));
+    if (files.some((file) => file.isCut && reviewed.has(file.path))) {
+      files = await Promise.all(files.map((file) => (file.isCut && reviewed.has(file.path)
+        ? loadCutFile((method, params) => tui.client.call(method, params), sessionFolder(tui), scope, file)
+        : file)));
+    }
   } catch (err) {
     problem = describeChangesError(err);
   }
@@ -226,12 +234,14 @@ export function showSelectedChange(tui: TuiSessionState, actions: Screen, wm: Ch
   actions.renderNow();
   const file = wm.files[wm.selectedIndex];
   if (!file?.isCut) return;
+  const readAs = tui.changesLoadSeq;
   void loadCutFile((method, params) => tui.client.call(method, params), sessionFolder(tui), wm.scope, file)
     .catch((err: unknown): ChangedFileEntry => ({ ...file, isCut: undefined, noLines: describeChangesError(err) }))
     .then((whole) => {
-      const at = wm.files.indexOf(file);
-      if (tui.closed || tui.activeWorkspaceModal !== wm || at < 0) return;
-      wm.files[at] = whole;
+      const at = wm.files.findIndex(({ path }) => path === file.path);
+      // Files that were read again get their lines again
+      if (tui.closed || tui.activeWorkspaceModal !== wm || tui.changesLoadSeq !== readAs || at < 0) return;
+      wm.files[at] = { ...whole, reviewed: wm.files[at]?.reviewed };
       actions.renderNow();
     });
 }
@@ -279,8 +289,8 @@ export function handleContextModalKey(
     actions.renderNow();
   } else if (ev.char === 'c') {
     actions.closeModal(null);
-    tui.lineChain = tui.lineChain
-      .then(() => actions.executeSlashLine('/compact'))
+    void tui.lines
+      .add(() => actions.executeSlashLine('/compact'))
       .catch((err) => {
         if (!tui.closed) actions.setTransientStatus(`Compact error: ${err instanceof Error ? err.message : String(err)}`);
       });
@@ -706,11 +716,12 @@ export function handleInspectorModalKey(
     void searchMemories(tui, actions, wm);
     return;
   }
-  if (selected?.isNew && (nav === 'choose' || ev.name === 'return')) {
-    openSchedule(tui, actions, wm);
+  if ((selected?.isNew || selected?.isRunning) && (nav === 'choose' || ev.name === 'return')) {
+    if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
+    else openSchedule(tui, actions, wm);
     return;
   }
-  const focused = selected?.isSearch || selected?.isNew ? undefined : selected;
+  const focused = selected?.isSearch || selected?.isNew || selected?.isRunning ? undefined : selected;
   if (wm.readFrom === undefined) forgetShownLoss(wm);
   if (focused && wm.readFrom !== undefined) {
     if (handleOpenItemKey(tui, wm, focused, wm.readFrom, ev, nav)) {
@@ -828,6 +839,8 @@ export function handleInspectorModalKey(
     const hostGen = tui.hostGen;
     if (wm.resourceKind === 'schedules') {
       openSchedule(tui, actions, wm, focused.id);
+    } else if (wm.resourceKind === 'hooks') {
+      openHook(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'channels') {
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {

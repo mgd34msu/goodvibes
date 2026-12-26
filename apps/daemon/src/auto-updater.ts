@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -7,6 +7,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
+  removeTreeSync,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -777,7 +778,7 @@ export class DaemonAutoUpdater {
           : await this.mustPutOff()
             ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
             : undefined;
-        if (outcome) rmSync(workDir, { recursive: true, force: true });
+        if (outcome) removeTreeSync(workDir);
         return outcome;
       };
       // Extracting takes the processor from replies that run.
@@ -815,7 +816,7 @@ export class DaemonAutoUpdater {
       this.paused = true;
     } catch (err) {
       // What could not be taken back is for the next start.
-      if (!isUnfinished(binDir, work)) rmSync(workDir, { recursive: true, force: true });
+      if (!isUnfinished(binDir, work)) removeTreeSync(workDir);
       if (this.stopped) {
         return { status: 'disabled' };
       }

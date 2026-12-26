@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { rejoinLostBranches } from './lost-parents.ts';
 
 const SAFE_SQLITE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -1060,5 +1061,11 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'sessions', 'is_agent', 'INTEGER');
       db.exec(CORE_V17_AGENT_SESSIONS_SQL);
     },
+  },
+  {
+    version: 18,
+    name: 'core_v4_lost_branches',
+    checksumSource: '-- data:sessions(parent_session_id)',
+    up: rejoinLostBranches,
   },
 ];

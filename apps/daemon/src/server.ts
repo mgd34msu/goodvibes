@@ -163,6 +163,7 @@ import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
+import { RunningHooks } from './running-hooks.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
@@ -833,6 +834,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       return process.cwd();
     };
 
+    const runningHooks = new RunningHooks({
+      turnOf: (sessionId) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(sessionId)?.activeTurnId ?? undefined),
+      showInReply: (sessionId, turnId, row) => {
+        if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.emitToolCall(sessionId, turnId, row);
+      },
+      tell: (event) => auth.broadcastCustomEvent(event, { adminOnly: true }),
+    });
     const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
@@ -889,6 +897,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
+      onHookRun: runningHooks.watch,
       onUiNotify: (notification) => {
         auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });
       },
@@ -944,7 +953,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
-      });
+      }, daemonShutdownAbort.signal);
       if (!pluginPreSession.allowed) {
         throw new Error(
           `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
@@ -960,6 +969,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       readonly cwd?: string | undefined;
       readonly prompt: string;
     }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }> => {
+      const ofReply = getActiveTurnSignalRef(input.sessionId);
+      const signal = ofReply ? AbortSignal.any([daemonShutdownAbort.signal, ofReply]) : daemonShutdownAbort.signal;
       const res = live.hooksEngine
         ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
             ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
@@ -967,7 +978,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
             summary: input.prompt.slice(0, 200),
             input: { prompt: input.prompt },
             eventPath: 'pre:turn:steer',
-            signal: daemonShutdownAbort.signal,
+            signal,
           })
         : undefined;
       if (res && !res.allowed) {
@@ -981,8 +992,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         target: 'turn',
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         sessionId: input.sessionId,
-        prompt: input.prompt.slice(0, 500),
-      });
+        prompt: input.prompt,
+      }, signal);
       if (!pluginRes.allowed) {
         return {
           allowed: false,
@@ -1187,7 +1198,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         : undefined,
     });
     harnessProviderService.isUpdating = (driverId) => programSetups.busy(driverId) !== undefined;
-    daemonShutdownAbort.signal.addEventListener('abort', () => programSetups.dispose(), { once: true });
+    daemonShutdownAbort.signal.addEventListener('abort', () => {
+      programSetups.dispose();
+      harnessProviderService.dispose();
+    }, { once: true });
     const programServers = new ProgramServers(
       sink,
       drivers,
@@ -1458,6 +1472,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       usageHistory,
       fleet,
       pluginHost,
+      runningHooks,
       exposure,
       pageContexts: new PageContexts(),
       bootRollback,
@@ -1551,6 +1566,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       handleCiFailure: channelBridge.handleCiFailure,
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      whenMcpServerIsUp: async (id) => mcpManager.whenMcpServerIsUp(id),
+      whenMcpServerRunsAgain: async (id, signal) => mcpManager.whenMcpServerRunsAgain(id, signal),
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),

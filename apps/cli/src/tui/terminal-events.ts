@@ -1,6 +1,6 @@
 import {
   AUTONOMY_LEVELS,
-  MAX_ATTACHMENT_BYTES,
+  unrefTimer,
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
@@ -14,7 +14,7 @@ import {
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
+import { trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
@@ -31,7 +31,6 @@ import {
 import {
   filterBookmarks,
   filterModuleModalEntries,
-  filterSessionModalEntries,
   filterSettingsEntries,
   measureShortcutsModalScroll,
   measureSurfaceModalScroll,
@@ -45,6 +44,7 @@ import {
 } from './modals.ts';
 import type { FullTable } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
+import { searchMessages, shownSessions } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
@@ -55,7 +55,7 @@ import { clickProgramAccount, pasteIntoProgramAccounts } from './program-account
 import { openProgramServer } from './program-sign-in.ts';
 import { clickPurchase } from './purchase-screen.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
-import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
+import { ClipboardSilentError, copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
   dropSentPrompt,
   formatCopyReceipt,
@@ -74,6 +74,8 @@ import {
   scrollToTreeRow,
   showKeptNote,
   shownBackgroundWork,
+  shownFilesOnTheWay,
+  shownWaiting,
   stopActiveSession,
   syncMessages,
   treeBlockAt,
@@ -102,31 +104,29 @@ function lastingApprovalName(scope: 'session' | 'workspace' | 'always'): string 
 /** Paste what the clipboard holds: text goes wherever typing would, an image goes into the message. */
 async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActions): Promise<void> {
   let content: ClipboardContent;
+  const reading = 'Reading the clipboard…';
+  const slow = setTimeout(() => actions.setTransientStatus(reading, 60_000), 700);
+  unrefTimer(slow);
   try {
     content = await (tui.deps.readClipboard?.() ?? readClipboard({ cwd: tui.cwd }));
   } catch (err) {
-    content = { kind: 'unavailable', reason: `Could not read the clipboard: ${err instanceof Error ? err.message : String(err)}` };
+    const reason = err instanceof Error ? err.message : String(err);
+    content = { kind: 'unavailable', reason: err instanceof ClipboardSilentError ? reason : `Could not read the clipboard: ${reason}` };
+  } finally {
+    clearTimeout(slow);
   }
   if (tui.closed) return;
+  if (tui.statusMessage === reading) tui.statusMessage = undefined;
   if (content.kind === 'text') {
     handleTerminalEvent(tui, actions, { kind: 'paste', text: content.text });
     return;
   }
-  const driver = getActiveSession(tui).driverId;
   if (content.kind === 'empty') {
     actions.setTransientStatus('The clipboard is empty');
   } else if (content.kind === 'unavailable') {
     actions.setTransientStatus(content.reason);
   } else if (tui.modal || tui.search.active || isInSecretField(tui)) {
     actions.setTransientStatus('The clipboard holds an image — this field takes text');
-  } else if (driver !== 'native') {
-    actions.setTransientStatus(`${driver} sessions cannot receive images — start a native session to send one`);
-  } else if (content.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-    actions.setTransientStatus(`That image is too large to send (${Math.ceil(content.bytes.byteLength / 1024 / 1024)} MB, limit ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB)`);
-  } else if (tui.composer.getImages().length >= MAX_COMPOSER_IMAGES) {
-    actions.setTransientStatus(`A message can carry ${MAX_COMPOSER_IMAGES} images`);
-  } else if (tui.composer.getImages().reduce((sum, i) => sum + i.sizeBytes, content.bytes.byteLength) > MAX_COMPOSER_IMAGE_BYTES) {
-    actions.setTransientStatus(`The images of a message can be ${MAX_COMPOSER_IMAGE_BYTES / 1024 / 1024} MB together — send these first`);
   } else {
     tui.composer.insertImage(content.mimeType, content.bytes);
   }
@@ -402,8 +402,7 @@ export function handleTerminalEvent(
             }
           } else if (hit.id.startsWith('session:') && tui.activeWorkspaceModal?.kind === 'sessions') {
             const idx = Number.parseInt(hit.id.slice('session:'.length), 10);
-            const filtered = filterSessionModalEntries(tui.activeWorkspaceModal.sessions, tui.activeWorkspaceModal.query);
-            const target = Number.isFinite(idx) ? filtered[idx] : undefined;
+            const target = Number.isFinite(idx) ? shownSessions(tui.activeWorkspaceModal)[idx] : undefined;
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
                 if (tui.deps.sshActive && target.driverId !== 'native') {
@@ -935,6 +934,7 @@ export function handleTerminalEvent(
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
+        if (wm.kind === 'sessions') searchMessages(tui, actions, wm);
         actions.renderNow();
       } else if (wm.kind === 'setup') {
         const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
@@ -1125,7 +1125,10 @@ export function handleTerminalEvent(
       actions.renderNow();
       return;
     }
-    if (isTurnRunning(tui)) {
+    const files = shownFilesOnTheWay(tui);
+    if (files) {
+      files.stop();
+    } else if (isTurnRunning(tui)) {
       stopActiveSession(tui, actions.setTransientStatus);
     } else if (!tui.composer.isEmpty()) {
       tui.composer.clear();
@@ -1181,6 +1184,16 @@ export function handleTerminalEvent(
     if (tui.workTreeFocus.isFocused()) {
       tui.workTreeFocus.leaveFocus();
       actions.renderNow();
+      return;
+    }
+    const files = shownFilesOnTheWay(tui);
+    if (files) {
+      files.stop();
+      return;
+    }
+    const waiting = shownWaiting(tui)?.stops;
+    if (waiting) {
+      for (const callId of waiting.callIds) tui.client.stopCall(callId);
       return;
     }
     const suggestion = offeredNextMessage(tui);
@@ -1621,6 +1634,10 @@ export function handleDaemonEvent(
       actions.renderNow();
     }
     return;
+  }
+
+  if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
+    actions.resyncActiveSession('Switched to another branch of this session');
   }
 
   if (env.event.type === 'session.deleted') {

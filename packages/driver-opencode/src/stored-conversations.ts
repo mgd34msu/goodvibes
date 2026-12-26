@@ -3,8 +3,6 @@ import { titleFrom, type AttachmentRecord, type ProgramConversation } from '@goo
 import {
   CannotListConversationsError,
   describeTaskList,
-  isLongJson,
-  parseLongJson,
   readDataUrl,
   readTaskList,
   storedAttachment,
@@ -13,15 +11,16 @@ import {
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { Pace, readBoundedTextStrict } from '@goodvibes/sandbox';
+import { Pace } from '@goodvibes/sandbox';
 import {
-  discardBody,
-  encodeSafePathSegment,
-  refusalOf,
-  requestOpenCode,
-  type OpenCodeGeneration,
-  type OpenCodeServer,
-} from './session-controls.ts';
+  getFromOpenCode,
+  messagePages,
+  PagedMessages,
+  type GetOptions,
+  type OpenCodeAnswer,
+  type OpenCodeMessage,
+} from './message-pages.ts';
+import { encodeSafePathSegment, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { callLabel, callResult, errorText } from './v2.ts';
@@ -30,15 +29,10 @@ type Fields = Readonly<Record<string, unknown>>;
 type ListOptions = Parameters<StoredConversations['list']>[0];
 type Picked = Parameters<StoredConversations['read']>[0];
 
-const LIST_TIMEOUT_MS = 30_000;
-const READ_TIMEOUT_MS = 90_000;
 const MAX_LIST_BYTES = 32 * 1024 * 1024;
-const MAX_MESSAGES_BYTES = 256 * 1024 * 1024;
-const MESSAGES_AT_ONCE = 100;
 /** OpenCode 1 gives a conversation from its end. So much of it is held until its beginning is there. */
 const MAX_HELD_BYTES = 256 * 1024 * 1024;
 const SORTED_AT_ONCE = 1_000;
-const MAX_SORTED_PAGES = 20;
 /** What a conversation is called before it has a title, by OpenCode and by GoodVibes. */
 const NO_TITLE = /^(?:(?:New|Child) session - \d{4}-|GoodVibes [0-9a-f]{8}-[0-9a-f-]{27}$)/;
 
@@ -69,30 +63,8 @@ export function openCodeConversations({ server, generation, hasEnded, close }: R
   };
 }
 
-interface Answer {
-  readonly body: unknown;
-  readonly headers: Headers;
-  readonly bytes: number;
-}
-
-/** Undefined when the server has nothing at this address; OpenCode 1 answers there with its web page. */
-async function get(
-  server: OpenCodeServer,
-  path: string,
-  query: Readonly<Record<string, string | number | undefined>>,
-  limits: { readonly timeoutMs: number; readonly maxBytes: number },
-): Promise<Answer | undefined> {
-  const asked = new URLSearchParams();
-  for (const [name, value] of Object.entries(query)) if (value !== undefined) asked.set(name, String(value));
-  const response = await requestOpenCode(server, 'GET', `${path}?${asked.toString()}`, { signal: AbortSignal.timeout(limits.timeoutMs) });
-  if (response.status === 404 || (response.ok && !response.headers.get('content-type')?.includes('json'))) {
-    await discardBody(response);
-    return undefined;
-  }
-  if (!response.ok) throw new Error(await refusalOf(response));
-  const text = await readBoundedTextStrict(response, limits.maxBytes, 'OpenCode conversations');
-  return { body: isLongJson(text) ? await parseLongJson(text) : JSON.parse(text), headers: response.headers, bytes: text.length };
-}
+const getList = (server: OpenCodeServer, path: string, query: GetOptions['query']): Promise<OpenCodeAnswer | undefined> =>
+  getFromOpenCode(server, path, { query, maxBytes: MAX_LIST_BYTES });
 
 /** Nothing for a helper's conversation. */
 function listed(session: Fields, cwd: string | undefined): ProgramConversation | undefined {
@@ -110,13 +82,12 @@ class FirstGeneration {
   constructor(private readonly server: OpenCodeServer) {}
 
   async list({ cwd, cursor, limit }: ListOptions): Promise<StoredConversationPage> {
-    const limits = { timeoutMs: LIST_TIMEOUT_MS, maxBytes: MAX_LIST_BYTES };
     const wanted = { directory: cwd, roots: 'true', limit };
-    const page = await get(this.server, '/experimental/session', { ...wanted, cursor }, limits);
+    const page = await getList(this.server, '/experimental/session', { ...wanted, cursor });
     if (!page && !cwd) {
       throw new CannotListConversationsError('This version of OpenCode lists its conversations only for one project. A newer one lists all.');
     }
-    const answer = page ?? await get(this.server, '/session', { directory: cwd, roots: 'true' }, limits);
+    const answer = page ?? await getList(this.server, '/session', { directory: cwd, roots: 'true' });
     if (!answer) throw new CannotListConversationsError('This version of OpenCode does not list its conversations. A newer one does.');
     const next = answer.headers.get('x-next-cursor') ?? undefined;
     return {
@@ -130,48 +101,30 @@ class FirstGeneration {
   }
 
   async read({ id, cwd }: Picked): Promise<StoredConversation> {
-    const path = `/session/${encodeSafePathSegment(id, 'sessionId')}`;
-    const found = await get(this.server, path, { directory: cwd }, { timeoutMs: LIST_TIMEOUT_MS, maxBytes: MAX_LIST_BYTES });
+    const found = await getList(this.server, `/session/${encodeSafePathSegment(id, 'sessionId')}`, { directory: cwd });
     if (!found) throw new Error('OpenCode no longer has this conversation.');
     const about = record(found.body);
     const folder = words(about['directory']) ?? cwd;
-    const { pages, leftOut } = await this.messages(`${path}/message`, cwd);
+    const pages: Array<readonly OpenCodeMessage[]> = [];
+    let held = 0;
+    let leftOut = 0;
+    for await (const { messages, bytes } of messagePages(this.server, encodeSafePathSegment(id, 'sessionId'), { directory: cwd })) {
+      held += bytes;
+      if (held <= MAX_HELD_BYTES || pages.length === 0) pages.push(messages);
+      else leftOut += messages.filter(({ info }) => info['role'] === 'user').length * 2;
+    }
     const said = new StoredMessages();
     said.leaveOut(leftOut);
     let plan = 0;
     const pace = new Pace();
     for (const page of pages.toReversed()) {
-      for (const entry of page) {
-        const { info, parts } = record(entry);
-        if (record(info)['role'] === 'user') plan += 1;
-        putMessage(said, record(info), list(parts).map(record), folder, `plan-${plan}`);
+      for (const { info, parts } of page) {
+        if (info['role'] === 'user') plan += 1;
+        putMessage(said, info, parts, folder, `plan-${plan}`);
         if (pace.isDue()) await pace.rest();
       }
     }
     return said.finish({ title: titleOf(about), cwd: folder });
-  }
-
-  /** The newest page first; within a page the oldest message first. */
-  private async messages(path: string, directory: string): Promise<{ readonly pages: ReadonlyArray<readonly unknown[]>; readonly leftOut: number }> {
-    const limits = { timeoutMs: READ_TIMEOUT_MS, maxBytes: MAX_MESSAGES_BYTES };
-    const pages: Array<readonly unknown[]> = [];
-    let held = 0;
-    let leftOut = 0;
-    let before: string | undefined;
-    do {
-      let answer = await get(this.server, path, { directory, limit: MESSAGES_AT_ONCE, before }, limits);
-      const next = answer?.headers.get('x-next-cursor') ?? undefined;
-      if (!before && !next && list(answer?.body).length >= MESSAGES_AT_ONCE) {
-        // An older OpenCode gives no pages and does not say that it left something out.
-        answer = await get(this.server, path, { directory }, limits);
-      }
-      held += answer?.bytes ?? 0;
-      const page = list(answer?.body);
-      if (held <= MAX_HELD_BYTES || pages.length === 0) pages.push(page);
-      else leftOut += page.filter((entry) => record(record(entry)['info'])['role'] === 'user').length * 2;
-      before = next === before ? undefined : next;
-    } while (before);
-    return { pages, leftOut };
   }
 }
 
@@ -257,7 +210,7 @@ class SecondGeneration {
 
   async read({ id, cwd }: Picked): Promise<StoredConversation> {
     const path = `/api/session/${encodeSafePathSegment(id, 'sessionId')}`;
-    const found = await get(this.server, path, {}, { timeoutMs: LIST_TIMEOUT_MS, maxBytes: MAX_LIST_BYTES });
+    const found = await getList(this.server, path, {});
     if (!found) throw new Error('OpenCode no longer has this conversation.');
     const about = record(record(found.body)['data']);
     const folder = words(record(about['location'])['directory']) ?? cwd;
@@ -265,13 +218,9 @@ class SecondGeneration {
     let plan = 0;
     let cursor: string | undefined;
     const pace = new Pace();
+    const paged = new PagedMessages(this.server, `${path}/message`);
     do {
-      const answer = await get(
-        this.server,
-        `${path}/message`,
-        { limit: MESSAGES_AT_ONCE, ...(cursor ? { cursor } : { order: 'asc' }) },
-        { timeoutMs: READ_TIMEOUT_MS, maxBytes: MAX_MESSAGES_BYTES },
-      );
+      const { answer } = await paged.page(cursor ? { cursor } : { order: 'asc' });
       const messages = list(record(answer?.body)['data']).map(record);
       for (const message of messages) {
         if (message['type'] === 'user') plan += 1;
@@ -287,12 +236,11 @@ class SecondGeneration {
   private async rows(cwd: string | undefined): Promise<readonly ProgramConversation[]> {
     const rows: ProgramConversation[] = [];
     let cursor: string | undefined;
-    for (let page = 0; page < MAX_SORTED_PAGES; page += 1) {
-      const answer = await get(
+    while (true) {
+      const answer = await getList(
         this.server,
         '/api/session',
         { limit: SORTED_AT_ONCE, ...(cursor ? { cursor } : { directory: cwd, order: 'desc' }) },
-        { timeoutMs: LIST_TIMEOUT_MS, maxBytes: MAX_LIST_BYTES },
       );
       if (!answer) throw new CannotListConversationsError('This version of OpenCode does not list its conversations.');
       const sessions = list(record(answer.body)['data']).map(record);
@@ -300,8 +248,9 @@ class SecondGeneration {
         const folder = words(record(session['location'])['directory']);
         return cwd && folder !== cwd ? [] : listed(session, folder) ?? [];
       }));
-      cursor = words(record(record(answer.body)['cursor'])['next']);
-      if (!cursor || sessions.length === 0) break;
+      const next = words(record(record(answer.body)['cursor'])['next']);
+      if (!next || next === cursor || sessions.length === 0) break;
+      cursor = next;
     }
     return rows.toSorted((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
   }

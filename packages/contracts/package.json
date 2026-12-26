@@ -16,6 +16,10 @@
       "types": "./src/decision-model.ts",
       "default": "./src/decision-model.ts"
     },
+    "./hook-runs": {
+      "types": "./src/hook-runs.ts",
+      "default": "./src/hook-runs.ts"
+    },
     "./key-hold": {
       "types": "./src/key-hold.ts",
       "default": "./src/key-hold.ts"

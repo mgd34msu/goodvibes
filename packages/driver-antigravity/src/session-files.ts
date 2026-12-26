@@ -4,10 +4,11 @@
  * removed again, since `agy` lists it with the user's own.
  */
 import { Database } from 'bun:sqlite';
-import { lstatSync, readFileSync, realpathSync, rmSync, type Stats } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, type Stats } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { byteFields } from '@goodvibes/driver-core/protobuf';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { ANTIGRAVITY_APP_DATA_NAME, type AntigravityProfilePaths } from './profile.ts';
 
 type Paths = Pick<AntigravityProfilePaths, 'geminiDir'>;
@@ -132,7 +133,7 @@ export function removeAntigravitySession(paths: Paths, sessionId: string | undef
   for (const entry of entries) {
     if (!entry) continue;
     try {
-      rmSync(entry.path, { recursive: true, force: true });
+      removeTreeSync(entry.path);
     } catch (err) {
       console.warn(`[goodvibes] Could not remove ${entry.path}, left by reading the Antigravity account: ${err instanceof Error ? err.message : String(err)}`);
     }

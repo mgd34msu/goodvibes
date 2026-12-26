@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 const FOLDER_PREFIX = 'agy-';
@@ -29,7 +30,7 @@ function runsFolder(paths: Pick<AntigravityProfilePaths, 'profileDir'>): string 
 function removeUnpacked({ folder, unpacked }: Pick<RunRecord, 'folder' | 'unpacked'>): void {
   try {
     for (const name of readdirSync(folder)) {
-      if (!unpacked || unpacked.includes(name)) rmSync(join(folder, name), { recursive: true, force: true });
+      if (!unpacked || unpacked.includes(name)) removeTreeSync(join(folder, name));
     }
     rmdirSync(folder);
   } catch {

@@ -9,6 +9,7 @@ import {
   chmodPrivateFile,
   ensurePrivateDir,
   listGoodVibesProductHomes,
+  removeTreeSync,
   resolvePathThroughSymlinks,
   spawnContainedProcess,
   stopChildGracefully,
@@ -448,7 +449,7 @@ export class CloudflareTunnelConnector {
       return safe;
     } catch (err) {
       try {
-        rmSync(dir, { recursive: true, force: true });
+        removeTreeSync(dir);
       } catch {
         // best effort cleanup
       }
@@ -562,7 +563,7 @@ export class CloudflareTunnelConnector {
     } catch {
       if (dir) {
         try {
-          rmSync(dir, { recursive: true, force: true });
+          removeTreeSync(dir);
         } catch {
           // best effort cleanup
         }
@@ -633,7 +634,7 @@ export class CloudflareTunnelConnector {
     this.ephemeralTokenDir = null;
     if (!dir) return;
     try {
-      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+      removeTreeSync(dir);
     } catch {
       // best effort cleanup
     }
@@ -644,7 +645,7 @@ export class CloudflareTunnelConnector {
     this.ephemeralWorkDir = null;
     if (!dir) return;
     try {
-      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+      removeTreeSync(dir);
     } catch {
       // best effort cleanup
     }
@@ -660,14 +661,14 @@ export class CloudflareTunnelConnector {
     }
     if (tokenDir) {
       try {
-        if (existsSync(tokenDir)) rmSync(tokenDir, { recursive: true, force: true });
+        removeTreeSync(tokenDir);
       } catch {
         // best effort cleanup
       }
     }
     if (workDir) {
       try {
-        if (existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
+        removeTreeSync(workDir);
       } catch {
         // best effort cleanup
       }

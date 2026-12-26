@@ -930,6 +930,12 @@ export class TerminalInputDecoder {
   }
 }
 
+/** Shown at the end of a line about running work, where there is room. */
+export interface RunningKey {
+  readonly key: string;
+  readonly does: string;
+}
+
 export interface CompositorHeaderState {
   readonly driverId: string;
   readonly model?: string | undefined;
@@ -951,8 +957,7 @@ export interface CompositorHeaderState {
   readonly fallbackActive?: boolean | undefined;
   readonly throbberText?: string | undefined;
   readonly throbberElapsedMs?: number | undefined;
-  /** Shown at the end of that line, where there is room. */
-  readonly throbberKey?: { readonly key: string; readonly does: string } | undefined;
+  readonly throbberKey?: RunningKey | undefined;
   readonly failoverNote?: string | undefined;
   readonly pluginStatuses?: ReadonlyArray<{ readonly key: string; readonly text: string }> | undefined;
 }
@@ -1029,6 +1034,8 @@ export interface CompositorRenderState {
   readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
   /** Why no message can be sent now, and what to do. */
   readonly trouble?: string | undefined;
+  /** What GoodVibes works on for long, apart from replies. */
+  readonly waiting?: { readonly text: string; readonly key?: RunningKey | undefined } | undefined;
   readonly modal?: CompositorModalState | null | undefined;
   readonly search?: CompositorSearchState | undefined;
   readonly slashCompletions?: SlashCompletionOverlayState | undefined;
@@ -1509,7 +1516,7 @@ export function buildScreenFrame(
   }
 
   const pluginWidgetRowsCount = state.pluginWidgets ? Math.min(2, state.pluginWidgets.length) : 0;
-  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.trouble ? 1 : 0) + pluginWidgetRowsCount;
+  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.trouble ? 1 : 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
@@ -1590,26 +1597,30 @@ export function buildScreenFrame(
     footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(singleLine(sanitizeDisplayText(state.trouble)), Math.max(12, cols - 6))}${rst}`, cols));
   }
 
-  // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`), or work goes on after it
-  if ((state.header.turnRunning || state.header.throbberText) && !state.pendingApproval) {
-    // The spinner only moves while a reply runs.
-    const glyph = state.header.turnRunning ? SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]! : '▸';
-    const phrase = sanitizeDisplayText(state.header.throbberText ?? 'Thinking…');
-    const elapsed = typeof state.header.throbberElapsedMs === 'number' && state.header.throbberElapsedMs >= 100
-      ? ` · ${formatElapsed(state.header.throbberElapsedMs)}`
+  const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
+    const keyHint = keyShown
+      ? `${renderKeycapPill(keyShown.key, tokens, colorOn)} ${fg(tokens.textFaint)}${keyShown.does}${rst}`
       : '';
-    const { throbberKey } = state.header;
-    const keyHint = throbberKey
-      ? `${renderKeycapPill(throbberKey.key, tokens, colorOn)} ${fg(tokens.textFaint)}${throbberKey.does}${rst}`
-      : '';
-    const leftThrob = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${phrase}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;
+    const left = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${sanitizeDisplayText(phrase)}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;
     // A long text gives way to the key.
     const leftWidth = cols - getDisplayWidth(stripAnsi(keyHint)) - 5;
     footerPreRows.push(
       keyHint && leftWidth >= 20
-        ? fitDisplayWidth(`${fitDisplayWidth(leftThrob, leftWidth)}  ${keyHint}   `, cols)
-        : fitDisplayWidth(leftThrob, cols),
+        ? fitDisplayWidth(`${fitDisplayWidth(left, leftWidth)}  ${keyHint}   `, cols)
+        : fitDisplayWidth(left, cols),
     );
+  };
+
+  if (state.waiting) pushRunningRow('▸', state.waiting.text, '', state.waiting.key);
+
+  // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`), or work goes on after it
+  if ((state.header.turnRunning || state.header.throbberText) && !state.pendingApproval) {
+    // The spinner only moves while a reply runs.
+    const glyph = state.header.turnRunning ? SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]! : '▸';
+    const elapsed = typeof state.header.throbberElapsedMs === 'number' && state.header.throbberElapsedMs >= 100
+      ? ` · ${formatElapsed(state.header.throbberElapsedMs)}`
+      : '';
+    pushRunningRow(glyph, state.header.throbberText ?? 'Thinking…', elapsed, state.header.throbberKey);
   }
 
   // The secret the agent asks for, right over the message box, with the way to its hidden field

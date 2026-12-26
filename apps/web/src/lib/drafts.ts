@@ -1,4 +1,6 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
+import { newIdempotencyKey } from '@goodvibes/client-runtime';
+import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage, withBrowserStore } from './safe-browser.ts';
 
 export interface DraftFile {
@@ -6,7 +8,9 @@ export interface DraftFile {
   readonly name: string;
   readonly mimeType: string;
   readonly sizeBytes: number;
-  readonly dataBase64: string;
+  readonly dataBase64?: string | undefined;
+  /** In place of `dataBase64`, for a file that is too large for a message and goes to the service in pieces. */
+  readonly content?: Blob | undefined;
 }
 
 /** What is on its way, and the client that sends it. */
@@ -16,19 +20,48 @@ export interface Sending {
   readonly files: readonly DraftFile[];
 }
 
+/** How far the large files of a message are, which go before it. */
+export interface FilesOnTheWay {
+  readonly sentBytes: number;
+  readonly totalBytes: number;
+  readonly stop: () => void;
+}
+
 /** What stands in the message box of a session. */
 interface Draft {
   readonly text: string;
   readonly files: readonly DraftFile[];
   readonly sending?: Sending | undefined;
+  readonly onTheWay?: FilesOnTheWay | undefined;
+}
+
+/** A message that got no answer so far, so that nobody here knows whether it is in the conversation. */
+interface Unanswered {
+  readonly key: string;
+  readonly content: string;
+  /** What stood in the box. */
+  readonly text: string;
+  readonly files: readonly string[];
+  /** The newest message before it, if there was one. */
+  readonly after?: string | undefined;
+  /** What waited in the queue before it. */
+  readonly queued: readonly string[];
+}
+
+/** What of a conversation shows whether a message is in it. */
+interface Conversation {
+  readonly messages: readonly Pick<MessageRecord, 'id' | 'role' | 'content'>[];
+  readonly queued: readonly Pick<QueuedMessageRecord, 'id' | 'content'>[];
 }
 
 const TEXT_PREFIX = 'gv_draft:';
+const SENT_PREFIX = 'gv_sent:';
 const NOTHING: Draft = { text: '', files: [] };
 
 const drafts = new Map<string, Draft>();
 /** The kept files of a draft come a moment after its text. */
 const loads = new Map<string, Promise<void>>();
+const unanswered = new Map<string, Unanswered | undefined>();
 const listeners = new Set<() => void>();
 
 /** Runs one request on the kept files. Undefined where the browser keeps none. */
@@ -63,6 +96,8 @@ function change(key: string, next: (now: Draft) => Draft): void {
     if (draft.files.length > 0) void withFiles('readwrite', (store) => store.put(draft.files, key));
     else void withFiles('readwrite', (store) => store.delete(key));
   }
+  // With another text in the box, the same words typed later are a message of their own
+  if (!draft.sending && !draft.text.startsWith(unanswered.get(key)?.text ?? '')) forgetUnanswered(key);
   put(key, draft);
 }
 
@@ -75,28 +110,85 @@ function moveDraft(from: string, to: string): void {
     text: [now.text, draft.text].filter(Boolean).join('\n'),
     files: [...now.files, ...draft.files],
     sending: draft.sending ?? now.sending,
+    onTheWay: draft.onTheWay ?? now.onTheWay,
   }));
 }
 
-/**
- * The draft may stand in another session's box than it began in: there was none yet.
- * @param done what went out; a command takes no files along, and what failed stays as it is
- */
+/** The draft may stand in another session's box than it began in: there was none yet. */
+function changeSent(sending: Sending, next: (now: Draft) => Draft): void {
+  const key = [...drafts.keys()].find((known) => drafts.get(known)?.sending === sending);
+  if (key !== undefined) change(key, next);
+}
+
+export function showOnTheWay(sending: Sending, onTheWay: FilesOnTheWay): void {
+  changeSent(sending, (now) => ({ ...now, onTheWay }));
+}
+
+/** @param done what went out; a command takes no files along, and what failed stays as it is */
 export function endSending(sending: Sending, done: 'message' | 'command' | undefined): void {
-  for (const [key, draft] of drafts) {
-    if (draft.sending !== sending) continue;
-    change(key, ({ text, files }) => ({
-      // More may have been typed or attached by now.
-      text: done && text.startsWith(sending.text) ? text.slice(sending.text.length).trimStart() : text,
-      files: done === 'message' ? files.filter((file) => !sending.files.includes(file)) : files,
-    }));
-    return;
+  changeSent(sending, ({ text, files }) => ({
+    // More may have been typed or attached by now.
+    text: done && text.startsWith(sending.text) ? text.slice(sending.text.length).trimStart() : text,
+    files: done === 'message' ? files.filter((file) => !sending.files.includes(file)) : files,
+  }));
+}
+
+function unansweredIn(sessionId: string): Unanswered | undefined {
+  if (!unanswered.has(sessionId)) {
+    const kept = safeGetLocalStorage(SENT_PREFIX + sessionId);
+    unanswered.set(sessionId, kept === null ? undefined : (JSON.parse(kept) as Unanswered));
   }
+  return unanswered.get(sessionId);
+}
+
+/** The service has answered a message, or refused it. */
+export function forgetUnanswered(sessionId: string): void {
+  if (unanswered.get(sessionId)) safeRemoveLocalStorage(SENT_PREFIX + sessionId);
+  unanswered.set(sessionId, undefined);
+}
+
+/**
+ * The key to send a message with. The same message has the key of its first try for as long as that got no answer,
+ * so that it is in the conversation once.
+ * @param there the conversation without this message
+ */
+export function keyOfSending(sessionId: string, content: string, { text, files }: Sending, there: Conversation): string {
+  const earlier = unansweredIn(sessionId);
+  if (earlier?.content === content) return earlier.key;
+  const sent: Unanswered = {
+    key: newIdempotencyKey(),
+    content,
+    text,
+    files: files.map(({ id }) => id),
+    after: there.messages.at(-1)?.id,
+    queued: there.queued.map(({ id }) => id),
+  };
+  unanswered.set(sessionId, sent);
+  safeSetLocalStorage(SENT_PREFIX + sessionId, JSON.stringify(sent));
+  return sent.key;
+}
+
+/** Takes a message out of the box when it is in the conversation although its answer never came, because the page was loaded anew. */
+export function dropArrived(sessionId: string, { messages, queued }: Conversation): void {
+  const sent = unansweredIn(sessionId);
+  if (!sent || draftOf(sessionId).sending) return;
+  const from = messages.findIndex(({ id }) => id === sent.after) + 1;
+  // Its place isn't there any more, or far up. What is sent now is another message.
+  if (from === 0 && sent.after !== undefined) return forgetUnanswered(sessionId);
+  const hasArrived = messages.slice(from).some(({ role, content }) => role === 'user' && content === sent.content)
+    || queued.some(({ id, content }) => content === sent.content && !sent.queued.includes(id));
+  if (!hasArrived) return;
+  forgetUnanswered(sessionId);
+  void (loads.get(sessionId) ?? Promise.resolve()).then(() => change(sessionId, ({ text, files }) => ({
+    text: text.startsWith(sent.text) ? text.slice(sent.text.length).trimStart() : text,
+    files: files.filter(({ id }) => !sent.files.includes(id)),
+  })));
 }
 
 /** For a deleted session. */
 export function forgetDraft(sessionId: string): void {
   loads.delete(sessionId);
+  forgetUnanswered(sessionId);
   safeRemoveLocalStorage(TEXT_PREFIX + sessionId);
   void withFiles('readwrite', (store) => store.delete(sessionId));
   put(sessionId, NOTHING);
@@ -105,8 +197,11 @@ export function forgetDraft(sessionId: string): void {
 /** For a sign-out. */
 export function forgetAllDrafts(): void {
   loads.clear();
+  unanswered.clear();
   try {
-    for (const key of Object.keys(window.localStorage)) if (key.startsWith(TEXT_PREFIX)) safeRemoveLocalStorage(key);
+    for (const key of Object.keys(window.localStorage)) {
+      if (key.startsWith(TEXT_PREFIX) || key.startsWith(SENT_PREFIX)) safeRemoveLocalStorage(key);
+    }
   } catch {
     // No storage, so nothing is kept in it.
   }

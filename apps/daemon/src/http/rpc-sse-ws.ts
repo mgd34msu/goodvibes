@@ -378,12 +378,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
   const universalHttpMcp = createUniversalHttpMcpHandler({
     tools,
     whenToolsAreThere: async (signal) => {
-      const connecting = daemon.mcpServersInFirstTry();
+      const connecting = daemon.mcpServersInFirstTry(undefined, MCP_RESTART_WAIT_MS);
       if (!daemon.pluginHost.isLoading(['register.tool']) && connecting.length === 0) return;
       const tooLong = AbortSignal.timeout(MCP_RESTART_WAIT_MS);
       const limit = signal ? AbortSignal.any([signal, tooLong]) : tooLong;
       await daemon.pluginHost.whenLoaded(['register.tool'], limit);
-      await daemon.whenFirstTriesAreOver(connecting, limit);
+      await daemon.whenFirstTriesAreOver(connecting, limit, MCP_RESTART_WAIT_MS);
     },
     resolveHttpWorkspaceRoot: (req, session) => resolveHttpMcpRegisteredProject(req, session),
     exposure,
@@ -1228,6 +1228,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                   idempotencyKey,
                   (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
                   toPrincipalIdempotencyScope(livePrincipal),
+                  typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined,
                 );
                 // A step run for another machine ends when that machine drops the request.
                 return methodName === 'workflows.executeStep' ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();

@@ -21,6 +21,7 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
+import { removeTreeSync } from './fs-safety.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
@@ -195,7 +196,7 @@ function moveToFreeName(from: string, folder: string, name: string, st: Stats): 
     const part = join(folder, freeNameBeside(folder, `.${name}`));
     cpSync(from, part, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
     renameSync(part, target);
-    rmSync(from, { recursive: true });
+    removeTreeSync(from);
   }
 }
 
@@ -685,13 +686,13 @@ export class StandInFolders {
         continue;
       }
       this.removePart(folder);
-      rmSync(join(folder.path, HELPER_NAME), { recursive: true, force: true });
+      removeTreeSync(join(folder.path, HELPER_NAME));
       const kept = new Set(folder.covered);
       for (const rel of folder.hidden) {
         const entry = protectedEntry(folder.path, rel);
         if (!entry) continue;
         try {
-          rmSync(entry, { recursive: true });
+          removeTreeSync(entry);
           notes.push(`${join(folder.target, rel)} is protected and was not saved.`);
         } catch {
           kept.add(firstPart(rel));
@@ -773,7 +774,7 @@ export class StandInFolders {
   /** Removes the folders, except for what could not be carried over: the next start tries that again. */
   private remove(): void {
     for (const settings of this.gitSettings) settings.remove();
-    rmSync(join(this.dir, GIT_COMMAND_FOLDER), { recursive: true, force: true });
+    removeTreeSync(join(this.dir, GIT_COMMAND_FOLDER));
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
       try {
@@ -825,7 +826,7 @@ export class StandInFolders {
         if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
         if (id.endsWith(`-${GATES}`)) {
-          rmSync(dir, { recursive: true, force: true });
+          removeTreeSync(dir);
           continue;
         }
         if (isInUse(dir)) {

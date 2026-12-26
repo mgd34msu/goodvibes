@@ -8,6 +8,7 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../driver-acp" },
-    { "path": "../driver-core" }
+    { "path": "../driver-core" },
+    { "path": "../sandbox" }
   ]
 }
